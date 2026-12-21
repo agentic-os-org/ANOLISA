@@ -45,11 +45,11 @@ def _abspath_path(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
 
 
-ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
+ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT")
 
 
 def _build_subprocess_env() -> Dict[str, str]:
-    """Copy os.environ while anchoring relative HOME and stripping Python path overrides."""
+    """Copy os.environ while anchoring relative HOME and isolating Python startup settings."""
     env = os.environ.copy()
     raw_home = env.get("HOME")
     if raw_home and not os.path.isabs(raw_home):
