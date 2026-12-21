@@ -42,6 +42,7 @@ pub struct EnforcerService<B: EnforcementBackend> {
     backend: Arc<B>,
     socket_path: PathBuf,
     allowed_gid: Option<u32>,
+    trusted_uid: Option<u32>,
 }
 
 #[derive(Default)]
@@ -57,6 +58,16 @@ struct RequiredSubscription {
     id: Uuid,
     generation: u64,
     stream: UnixStream,
+}
+
+// 显式可信UID入口限制到8个并发请求；连接退出或panic时也归还预算。
+struct ConnectionPermit(Option<Arc<AtomicU64>>);
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        if let Some(count) = &self.0 {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl<B: EnforcementBackend> EnforcerService<B> {
@@ -81,7 +92,14 @@ impl<B: EnforcementBackend> EnforcerService<B> {
             backend,
             socket_path,
             allowed_gid,
+            trusted_uid: None,
         })
+    }
+
+    /// 限制到明确配置的调用UID；旧PID部署不调用此方法，保持原有授权语义。
+    pub fn with_trusted_uid(mut self, uid: u32) -> Self {
+        self.trusted_uid = Some(uid);
+        self
     }
 
     /// Accepts connections until `stop` is set.
@@ -93,16 +111,46 @@ impl<B: EnforcementBackend> EnforcerService<B> {
     /// transient, peer-driven failure such as descriptor exhaustion.
     pub fn serve_until(self, stop: &AtomicBool) -> Result<(), ServiceError> {
         let required_subscriptions = Arc::new(RequiredSubscriptions::default());
+        let connections = Arc::new(AtomicU64::new(0));
         while !stop.load(Ordering::Acquire) {
             match self.listener.accept() {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
+                    let permit = if self.trusted_uid.is_some() {
+                        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                        if connections
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                                (count < 8).then_some(count + 1)
+                            })
+                            .is_err()
+                        {
+                            let _ = write_frame(
+                                &mut stream,
+                                &error_response(
+                                    Uuid::nil(),
+                                    "capacity_exceeded",
+                                    "concurrent request budget exceeded",
+                                ),
+                            );
+                            continue;
+                        }
+                        ConnectionPermit(Some(Arc::clone(&connections)))
+                    } else {
+                        ConnectionPermit(None)
+                    };
                     let backend = Arc::clone(&self.backend);
                     let required_subscriptions = Arc::clone(&required_subscriptions);
                     let allowed_gid = self.allowed_gid;
+                    let trusted_uid = self.trusted_uid;
                     thread::spawn(move || {
-                        if let Err(error) =
-                            handle_connection(stream, backend, required_subscriptions, allowed_gid)
-                        {
+                        let _permit = permit;
+                        if let Err(error) = handle_connection(
+                            stream,
+                            backend,
+                            required_subscriptions,
+                            allowed_gid,
+                            trusted_uid,
+                        ) {
                             log::error!("agentsight-enforcer connection failed: {error}");
                         }
                     });
@@ -438,8 +486,9 @@ fn handle_connection<B: EnforcementBackend>(
     backend: Arc<B>,
     required_subscriptions: Arc<RequiredSubscriptions>,
     allowed_gid: Option<u32>,
+    trusted_uid: Option<u32>,
 ) -> Result<(), ProtocolError> {
-    if !peer_is_authorized(&stream, allowed_gid)? {
+    if !peer_is_authorized(&stream, allowed_gid, trusted_uid)? {
         return write_frame(
             &mut stream,
             &error_response(uuid::Uuid::nil(), "unauthorized", "peer is not authorized"),
@@ -610,6 +659,21 @@ fn dispatch<B: EnforcementBackend>(
     command: Command,
 ) -> Result<ResponseBody, RemoteError> {
     match command {
+        Command::Cgroup(request) => {
+            request.validate().map_err(|error| RemoteError {
+                code: match error {
+                    agentsight_enforcement_protocol::CgroupControlError::UnsupportedVersion(_) => {
+                        "unsupported_protocol"
+                    }
+                    agentsight_enforcement_protocol::CgroupControlError::InvalidRequest(_) => {
+                        "invalid_request"
+                    }
+                }
+                .into(),
+                message: error.to_string(),
+            })?;
+            backend.cgroup(request).map(ResponseBody::Cgroup)
+        }
         Command::Health => backend
             .health()
             .map(|health| ResponseBody::Health(required_subscriptions.combine_health(health)))
@@ -782,6 +846,7 @@ fn remote_backend_error(error: BackendError) -> RemoteError {
 fn peer_is_authorized(
     stream: &UnixStream,
     allowed_gid: Option<u32>,
+    trusted_uid: Option<u32>,
 ) -> Result<bool, ProtocolError> {
     use std::mem::{size_of, zeroed};
     use std::os::fd::AsRawFd;
@@ -805,6 +870,9 @@ fn peer_is_authorized(
         return Err(std::io::Error::last_os_error().into());
     }
     // SAFETY: `geteuid` has no preconditions and does not dereference pointers.
+    if let Some(uid) = trusted_uid {
+        return Ok(credentials.uid == uid);
+    }
     let service_uid = unsafe { libc::geteuid() };
     Ok(credentials.uid == 0
         || credentials.uid == service_uid
@@ -815,8 +883,9 @@ fn peer_is_authorized(
 fn peer_is_authorized(
     _stream: &UnixStream,
     _allowed_gid: Option<u32>,
+    trusted_uid: Option<u32>,
 ) -> Result<bool, ProtocolError> {
-    Ok(true)
+    Ok(trusted_uid.is_none())
 }
 
 #[cfg(test)]
@@ -1277,7 +1346,13 @@ mod tests {
         drop(client_stream);
 
         let subscriptions = Arc::new(RequiredSubscriptions::default());
-        let result = handle_connection(service_stream, Arc::clone(&backend), subscriptions, None);
+        let result = handle_connection(
+            service_stream,
+            Arc::clone(&backend),
+            subscriptions,
+            None,
+            None,
+        );
 
         // A peer that disappears before its acknowledgement can be written is
         // a normal subscription termination, and the queued recovery frame it

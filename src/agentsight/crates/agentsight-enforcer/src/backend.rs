@@ -3,8 +3,9 @@
 use std::sync::mpsc::Receiver;
 
 use agentsight_enforcement_protocol::{
-    ApplyCredentialPolicy, ApplyPolicy, Binding, HealthStatus, ReplaceFailureCode, ReplaceOutcome,
-    ReplacePolicy, SecurityEvent, ViolationEvent,
+    ApplyCredentialPolicy, ApplyPolicy, Binding, CGROUP_CONTROL_VERSION, CgroupCapabilities,
+    CgroupOperation, CgroupRequest, CgroupResponse, HealthStatus, RemoteError, ReplaceFailureCode,
+    ReplaceOutcome, ReplacePolicy, SecurityEvent, ViolationEvent,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -101,6 +102,24 @@ pub trait EnforcementBackend: Send + Sync + 'static {
     ///
     /// Returns a backend error when readiness cannot be determined.
     fn health(&self) -> Result<HealthStatus, BackendError>;
+
+    /// cgroup 控制入口；未接入对象传递和内核执行时明确拒绝，不创建假绑定。
+    ///
+    /// 不使用旧订阅断连回滚来撤销 cgroup 保护；后续实现须独立维持有效策略。
+    fn cgroup(&self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError> {
+        match request.operation {
+            CgroupOperation::GetCapabilities => Ok(CgroupResponse::Capabilities(CgroupCapabilities {
+                version: CGROUP_CONTROL_VERSION,
+                gaps: vec!["trusted_target_transport_unavailable".into(), "file_resolution_unavailable".into(),
+                    "cgroup_backend_not_integrated".into(), "restart_recovery_unavailable".into()],
+                ..CgroupCapabilities::default()
+            })),
+            _ => Err(RemoteError {
+                code: "unsupported_environment".into(),
+                message: "cgroup control interface is available, but trusted target/file-object transport and persistent enforcement are not integrated; no binding was changed".into(),
+            }),
+        }
+    }
 
     /// Applies desired policy state idempotently.
     ///
