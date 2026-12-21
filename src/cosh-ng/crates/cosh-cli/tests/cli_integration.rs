@@ -2457,6 +2457,26 @@ fn svc_list_with_systemctl_fixture_and_unit_files(
     exit_code: u8,
     state: Option<&str>,
 ) -> (Output, Option<String>) {
+    svc_list_with_systemctl_fixture_split(
+        units_stdout,
+        stderr,
+        exit_code,
+        unit_files_stdout,
+        "",
+        0,
+        state,
+    )
+}
+
+fn svc_list_with_systemctl_fixture_split(
+    units_stdout: &str,
+    units_stderr: &str,
+    units_exit_code: u8,
+    unit_files_stdout: &str,
+    unit_files_stderr: &str,
+    unit_files_exit_code: u8,
+    state: Option<&str>,
+) -> (Output, Option<String>) {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
@@ -2467,7 +2487,8 @@ fn svc_list_with_systemctl_fixture_and_unit_files(
         "#!/bin/sh\n\
          if [ \"$1\" = \"list-unit-files\" ]; then\n\
            printf '%s' \"$COSH_TEST_SYSTEMCTL_UNIT_FILES_STDOUT\"\n\
-           exit 0\n\
+           printf '%s' \"$COSH_TEST_SYSTEMCTL_UNIT_FILES_STDERR\" >&2\n\
+           exit \"$COSH_TEST_SYSTEMCTL_UNIT_FILES_EXIT\"\n\
          fi\n\
          printf '%s\\n' \"$@\" > \"$COSH_TEST_SYSTEMCTL_ARGS\"\n\
          printf '%s' \"$COSH_TEST_SYSTEMCTL_STDOUT\"\n\
@@ -2484,9 +2505,14 @@ fn svc_list_with_systemctl_fixture_and_unit_files(
         .env("PATH", directory.path())
         .env("COSH_TEST_SYSTEMCTL_ARGS", &arguments)
         .env("COSH_TEST_SYSTEMCTL_STDOUT", units_stdout)
+        .env("COSH_TEST_SYSTEMCTL_STDERR", units_stderr)
+        .env("COSH_TEST_SYSTEMCTL_EXIT", units_exit_code.to_string())
         .env("COSH_TEST_SYSTEMCTL_UNIT_FILES_STDOUT", unit_files_stdout)
-        .env("COSH_TEST_SYSTEMCTL_STDERR", stderr)
-        .env("COSH_TEST_SYSTEMCTL_EXIT", exit_code.to_string());
+        .env("COSH_TEST_SYSTEMCTL_UNIT_FILES_STDERR", unit_files_stderr)
+        .env(
+            "COSH_TEST_SYSTEMCTL_UNIT_FILES_EXIT",
+            unit_files_exit_code.to_string(),
+        );
     if let Some(state) = state {
         command.args(["--state", state]);
     }
@@ -2622,6 +2648,29 @@ getty@.service enabled enabled\n";
     assert_eq!(enabled_svcs[1]["name"], "chronyd");
     assert_eq!(enabled_svcs[1]["enabled"], true);
     assert_eq!(enabled_svcs[1]["active"], false);
+}
+
+#[test]
+fn test_svc_list_fixture_reports_unit_file_query_failure() {
+    let units = "demo.service loaded active running Fixture Service\n";
+    let diagnostic = "Failed to list unit files: fixture unavailable";
+    for state in [None, Some("running"), Some("enabled")] {
+        let (output, _) =
+            svc_list_with_systemctl_fixture_split(units, "", 0, "", diagnostic, 7, state);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "state={state:?}: {json}");
+        assert_eq!(json["ok"], false, "state={state:?}: {json}");
+        assert_eq!(json["error"]["code"], "Unknown");
+        assert_eq!(json["error"]["subsystem"], "svc");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(diagnostic),
+            "expected unit-file diagnostic for state={state:?}: {json}"
+        );
+    }
 }
 
 #[test]

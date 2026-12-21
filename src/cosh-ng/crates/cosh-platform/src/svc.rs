@@ -138,11 +138,7 @@ pub fn svc_list(state_filter: Option<&str>) -> Result<SvcListResult, CoshError> 
             .with_hint("Check the systemd service manager and D-Bus connection."));
     }
 
-    let unit_file_states = match load_service_unit_file_states() {
-        Ok(states) => states,
-        Err(err) if unit_file_filter.is_some() => return Err(err),
-        Err(_) => HashMap::new(),
-    };
+    let unit_file_states = load_service_unit_file_states()?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let services = build_svc_list(&stdout, &unit_file_states, unit_file_filter);
