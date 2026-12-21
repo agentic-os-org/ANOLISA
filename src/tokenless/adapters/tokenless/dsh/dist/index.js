@@ -47,6 +47,8 @@ const FILE_TOOLS = new Set([
   'lsp',
   'notebookread',
   'notebook_read',
+  'write',
+  'edit',
 ])
 
 const COMMAND_TOOLS = new Set([

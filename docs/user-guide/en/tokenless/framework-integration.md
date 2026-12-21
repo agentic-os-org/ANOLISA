@@ -96,12 +96,26 @@ skip obvious non-JSON skill files only to avoid an unnecessary subprocess.
 
 Native shell envelopes expose their dominant `stdout` or `stderr` text from 200 characters
 onward, so short logs reach the same domain compressors as plain text. Qoder's native Bash
-selects only string `stdout`, including short or empty values. If `stdout` is missing or is
-not a string, the original result is not replaced. `stderr` and other fields stay unchanged.
+selects string `stdout` (including short or empty values) and keeps an object replacement
+only when `kind` is absent or `"completed"`, `stderr` is empty, and no auxiliary or failure
+field (`returnCodeInterpretation`, `staleReadFileStateHint`, `persistedOutput`,
+`persistedOutputPath`, `persistedOutputSize`, `backgroundTaskId`, `errorMessage`,
+`signal`, `error`, `interrupted`, `timedOut`, `isError`, `isImage`, or multimodal blocks) is set:
+`qodercli` extracts only `stdout` from an object replacement, while CodeMode expects
+`toolUseResult` to stay a completed object. Otherwise Qoder leaves the Bash result unreplaced.
+Qoder's `PowerShell` formats eligible replacements as plain text (`stdout:`, `stderr:`, and any
+`returnCodeInterpretation`) when net benefit holds, skipping nonzero exit codes (across recognized
+exit-code aliases, nested `process`, or payload metadata), `errorMessage`, `staleReadFileStateHint`,
+backgrounded, persisted, interrupted, timed-out, signal-terminated, or error-flagged output; when `qodercli` omits `staleReadFileStateHint` from
+`PowerShell`'s `tool_response`, that host-side hint cannot be preserved across a replacement. Both Qoder and QwenWork omit `suppressOutput` from `PostToolUse` responses because
+`qodercli` and `qoderclicn` overwrite `returnDisplay` with `"[Output suppressed by hook]"` when
+it is `true`.
 Claude Code's Bash selects a non-empty string `stdout` at any length when `stderr` is empty: the
 envelope then carries that single stream, whether the command succeeded or failed. When both are
-empty, the envelope keeps its usual route. Qoder's native Bash stdout and
-Claude Code keep object replacements. QwenWork forwards `exit_code` on shell results, composes
+empty, the envelope keeps its usual route. Qoder's clean native Bash stdout and
+Claude Code keep object replacements. QwenWork skips shell objects that omit both `stdout` and
+`stderr` (and carry no `process`, `error`, or `isError` field) without invoking `tokenless compress`,
+forwards `exit_code` on shell results, composes
 any local `[stderr]`, `[stdout]`, and `[exit code: N]` into a single text string only when net
 benefit holds and no unrecognized metadata, interruption, or image is present, passes through
 non-replaceable envelopes untouched, and keeps object and array types for structured non-shell
@@ -126,7 +140,7 @@ For JSON response cleanup, adapters map host tools to Core's content origins as 
 
 | Class | Default adapter behavior |
 |-------|--------------------------|
-| Content retrieval, including Read/Glob/Grep/LSP/NotebookRead aliases | Skip response compression |
+| Content retrieval and file edits, including Read/Glob/Grep/LSP/NotebookRead aliases plus `Write`/`Edit` | Skip response compression |
 | Shell/exec | 65,536-character strings, 128 retained array items, depth 8 |
 | Other structured tools | 1,048,576-character strings, 65,536 retained array items, depth 32 |
 
@@ -146,7 +160,7 @@ missing or modified commands retain the bypass, as does changed or unconfirmed o
 `recovery: none` for RTK output before receipt lookup, so fallback accepts only lossless candidates;
 it does not enable Stash/retrieve recovery for these calls.
 
-Claude Code requires version 2.1.121 or later for `updatedToolOutput`. On older or unknown versions, response compression is disabled to avoid duplicating the original. Structured tool outputs preserve their host schema and do not switch to textual TOON; JSON carried as a string can use TOON when it is smaller.
+Claude Code requires version 2.1.121 or later for `updatedToolOutput`. On older or unknown versions, response compression is disabled to avoid duplicating the original. `Write` and `Edit` are excluded from the `PostToolUse` matcher and routed as `file_content` so their confirmations stay intact. Structured tool outputs preserve their host schema and do not switch to textual TOON; JSON carried as a string can use TOON when it is smaller. Multimodal MCP content-block results pass through unchanged. For text-only MCP content-block arrays (and `content` arrays inside MCP result objects), bare omission-notice strings emitted by Core are wrapped as `{"type": "text", "text": "..."}` blocks and applied only when serialized size—and, when a notice is wrapped, visible text—strictly decreases in both characters and estimated tokens.
 
 For an MCP `browser_snapshot` result with one text block, the Claude Code adapter sends its text to Core. When Core accepts compression, `updatedToolOutput` retains the MCP array and block metadata and replaces the text in that block.
 
@@ -193,7 +207,9 @@ The `qwenwork` adapter targets QwenWorkCN (千问办公), independently of Qoder
 Qwen Code, and QwenPaw. QwenWorkCN 1.2.5 macOS local sessions have been tested for
 Bash output compression, full MCP response replacement, JSON-to-TOON output, and Read
 passthrough. The adapter also accepts the macOS workspace Shell contract observed
-in QwenWorkCN 1.3.2. Linux VM execution remains unsupported; the hook dispatcher
+in QwenWorkCN 1.3.2. The adapter manifest declares `compatibleVersions`
+`1.2.5 || 1.3.2 || 2.6.2`; `anolisa` and `lifecycle.py` version warnings still
+target `1.2.5` and `1.3.2`. Linux VM execution remains unsupported; the hook dispatcher
 passes through outside macOS.
 
 The adapter uses `PreToolUse` only for standalone `tokenless retrieve <hash>`
@@ -208,7 +224,16 @@ code in text so text slots can use TOON without serializing the shell envelope,
 while passing through interrupted, signal-terminated, image, error-flagged, or
 multimodal shell results), while structured non-shell MCP objects and arrays
 retain their types when the delivered replacement decreases both characters and
-estimated tokens. File-content protection and unsupported-content passthrough apply.
+estimated tokens (for text-only content-block arrays and `content` arrays inside
+result objects, bare omission-notice strings are wrapped as
+`{"type": "text", "text": "..."}` with a leading newline when the preceding text
+block does not end with one, and wrapped results also require net savings in
+visible text). Two host-runtime limits observed in QwenWorkCN 2.6.2 are left as
+documented constraints: `flash-cli` truncates hook `stdout` at 64 KiB before
+`JSON.parse` (falling back to `{}`), and non-plugin `UserSettings` / `Profile`
+hooks require `updatedToolOutput` to be a string; Tokenless does not apply a
+global 64 KiB cap or unconditional string coercion because the hook payload does
+not distinguish those modes from plugin-mode `qoderclicn` / `qwencode`. File-content protection and unsupported-content passthrough apply.
 Statistics use the separate Agent ID `qwenwork`.
 
 On macOS, native `Bash` results pass through unchanged without creating a
@@ -717,6 +742,8 @@ may keep `tokenless` in `plugins.disabled` until the next enable.
 ### Qoder
 
 Qoder IDE and qodercli may cache plugin configuration. Fully restart the IDE after enabling or upgrading. If an old hook path is reported, see [Qoder plugin cache issue](troubleshooting.md#qoder-plugin-cache-issue).
+
+For lazy-loaded MCP calls (`tool_name: "mcp_call"`), the Qoder adapter resolves the target tool name from `mcp_context` (`server_name` and `tool_name`) and falls back to `tool_input.toolName` (plus optional `serverName`/`server_name`), keeping bare names under the `mcp__` namespace so they never collide with native file or shell tool categories and always stay on the `api_response` route, while skipping telemetry-only `mcp_list`, `mcp_get`, and `mcp_call` callbacks (`mcp_operation` + `mcp_invocation_path`). Multimodal MCP content-block results pass through unchanged. Text-only MCP content-block arrays wrap bare omission-notice strings as `{"type": "text", "text": "..."}` (with a leading newline when the preceding block lacks one) and return a raw JSON array when net savings hold, while generic structured objects remain serialized as JSON strings.
 
 ### Claude Code
 

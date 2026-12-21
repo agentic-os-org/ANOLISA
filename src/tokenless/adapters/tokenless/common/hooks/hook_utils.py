@@ -92,6 +92,8 @@ _FALLBACK_SKIP_TOOLS = [
     "NotebookRead",
     "notebook_read",
     "notebookread",
+    "Write",
+    "Edit",
 ]
 _FALLBACK_SHELL_TOOLS = [
     "PowerShell",

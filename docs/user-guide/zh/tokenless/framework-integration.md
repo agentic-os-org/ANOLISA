@@ -90,10 +90,20 @@ Core 策略。Hook 只把宿主对象映射为 v2 字段；它可以跳过明显
 无意义地启动子进程。
 
 原生 Shell 包装中的主要 `stdout` 或 `stderr` 字段从 200 字符起进入文本路由，让短日志
-与纯文本使用相同的领域压缩器；Qoder 原生 Bash 只选择字符串 `stdout`，包括较短或为空的值。
-`stdout` 与 `stderr` 都缺失或均无可用文本时，不替换原始结果。Claude Code 的 Bash 在
+与纯文本使用相同的领域压缩器；Qoder 原生 Bash 仅在 `kind` 缺失或为 `"completed"`、`stderr` 为空，
+且不存在任何附属或异常字段（`returnCodeInterpretation`、`staleReadFileStateHint`、`persistedOutput`、
+`persistedOutputPath`、`persistedOutputSize`、`backgroundTaskId`、
+`errorMessage`、`signal`、`error`、`interrupted`、`timedOut`、`isError`、`isImage` 或多模态块）时，
+才选择字符串 `stdout`（包括较短或为空的值）并保留对象替换：原因是 `qodercli` 对对象替换只读取 `stdout`，
+而 CodeMode 要求 `toolUseResult` 保持为已完成对象；其余情况均原样透传不替换。
+Qoder 的 `PowerShell` 在满足净收益时以纯文本（`stdout:`、`stderr:` 及可选的 `returnCodeInterpretation`）返回，
+并跳过非零退出码（含各退出码别名、嵌套 `process` 与顶层载荷元数据）、`errorMessage`、`staleReadFileStateHint`、后台任务、已落盘、中断、超时、信号终止或报错标记的结果；
+若 `qodercli` 未将 `staleReadFileStateHint` 写入 `PowerShell` 的 `tool_response`，替换该结果时无法保留该宿主侧提示。Qoder 与千问办公均不在
+`PostToolUse` 响应中输出 `suppressOutput`，以免 `qodercli` 和 `qoderclicn` 将 `returnDisplay`
+覆写为 `"[Output suppressed by hook]"`。Claude Code 的 Bash 在
 `stderr` 为空且 `stdout` 非空时直接选择字符串 `stdout`，不限长度，此时信封只有这一个流，命令成功或失败都一样；
-两者都为空时仍按原信封路由。千问办公会在 Shell
+两者都为空时仍按原信封路由。千问办公会直接跳过同时缺少 `stdout` 与 `stderr`（且不含 `process`、`error` 或 `isError`）
+的 Shell 对象而不调用 `tokenless compress`，在 Shell
 调用中透传 `exit_code`，在不存在未识别元数据、中断或图片且具备净收益时，
 按需组合本地 `[stderr]`、`[stdout]` 与 `[exit code: N]` 并以文本字符串替换；其余异常、拒绝或未识别
 Shell 包装保持透传，并为非 Shell 的结构化 MCP 结果保留对象和数组类型。
@@ -113,7 +123,7 @@ OpenClaw、Hermes 与 DeepSeek Harness 已把 PostTool 决策委托给 Core。�
 
 | 类别 | Adapter 默认行为 |
 |------|------------------|
-| 内容读取类，包括 Read/Glob/Grep/LSP/NotebookRead 别名 | 跳过响应压缩 |
+| 内容读取与文件写入/编辑类，包括 Read/Glob/Grep/LSP/NotebookRead 别名及 `Write`/`Edit` | 跳过响应压缩 |
 | Shell/exec | 字符串 65,536 字符、数组保留 128 项、深度 8 |
 | 其他结构化工具 | 字符串 1,048,576 字符、数组保留 65,536 项、深度 32 |
 
@@ -130,7 +140,7 @@ Wrapper（含可选的执行批次参数）。只有完整回执确认成功调�
 以及输出已改变或无法确认时，均保持旁路。三种 Adapter 在回执查询前均为 RTK 输出声明
 `recovery: none`，因此回退仅接受无损候选，不会为这些调用启用 Stash/retrieve 恢复。
 
-Claude Code 需要 2.1.121 或更高版本才能使用 `updatedToolOutput`。版本更旧或无法确定时，响应压缩会关闭，以免重复注入原文。结构化工具输出会保留宿主 Schema，不会转换成文本 TOON；以字符串承载的 JSON 在 TOON 更小时可以使用 TOON。
+Claude Code 需要 2.1.121 或更高版本才能使用 `updatedToolOutput`。版本更旧或无法确定时，响应压缩会关闭，以免重复注入原文。`Write` 与 `Edit` 已从 `PostToolUse` matcher 排除并按 `file_content` 跳过，以保持写入/编辑确认信息完整。结构化工具输出会保留宿主 Schema，不会转换成文本 TOON；以字符串承载的 JSON 在 TOON 更小时可以使用 TOON。含多模态块的 MCP 结果原样透传；对于纯文本 MCP 内容块数组（以及结果对象内的 `content` 数组），Core 生成的裸字符串省略提示会包装为 `{"type": "text", "text": "..."}` 块，仅在序列化结果（以及发生包装时的可见文本）同时减少字符数与估算 Token 数时才应用替换。
 
 对于只含一个文本块的 MCP `browser_snapshot` 结果，Claude Code 适配器会将文本交给 Core。Core 接受压缩后，`updatedToolOutput` 保留 MCP 数组和块元数据，并替换该块中的文本。
 
@@ -172,13 +182,15 @@ $adapter = Join-Path (npm root -g) 'anolisa-tokenless/adapters/tokenless/qwenwor
 `qwenwork` Adapter 面向千问办公 QwenWorkCN，与 Qoder CLI、Qwen Code、QwenPaw 独立。
 已在 QwenWorkCN 1.2.5 的 macOS 本地会话中实测 Bash 输出压缩、完整 MCP 响应替换、
 JSON 转 TOON 输出及 Read 透传。适配器也接受 QwenWorkCN 1.3.2 中观察到的
-macOS 工作区 Shell 契约。Linux VM 执行仍不受支持，Hook 在非 macOS 环境直接透传。
+macOS 工作区 Shell 契约。适配器清单中的 `compatibleVersions` 已声明为
+`1.2.5 || 1.3.2 || 2.6.2`；`anolisa` 与 `lifecycle.py` 的版本告警仍以 `1.2.5` 和
+`1.3.2` 为准。Linux VM 执行仍不受支持，Hook 在非 macOS 环境直接透传。
 
 适配器仅对独立的 `tokenless retrieve <hash>` 命令使用 `PreToolUse`。普通 Shell 命令按原始参数执行。
 `PostToolUse` 将符合条件的完整 Bash 及非 Bash 结果交给公共策略。`mcp_list`、`mcp_get`、`mcp_call`
 仅包含遥测信息的回调保持透传，避免用遥测替换真实内容；完整的 `mcp_call` 响应仍可正常压缩。
 被接受的结果通过 `updatedToolOutput` 替换原文：符合条件的原生 Shell 信封与纯文本槽返回字符串
-（在文本中保留同级输出流与非零退出码，文本槽可使用 TOON 且不把 Shell 包装序列化进输出；被中断、信号终止、图片、报错标记或多模态 Shell 结果保持透传），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型。
+（在文本中保留同级输出流与非零退出码，文本槽可使用 TOON 且不把 Shell 包装序列化进输出；被中断、信号终止、图片、报错标记或多模态 Shell 结果保持透传），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型（对于纯文本内容块数组及结果对象内的 `content` 数组，裸字符串省略提示会包装为 `{"type": "text", "text": "..."}`，前一块末尾无换行时补一个前导换行，且发生包装时还要求可见文本净减少）。千问办公 2.6.2 中观察到的两项宿主限制仅作文档说明：`flash-cli` 会在 `JSON.parse` 前于 64 KiB 处截断 Hook `stdout`（并静默回退为 `{}`），非插件模式的 `UserSettings` / `Profile` Hook 要求 `updatedToolOutput` 为字符串；由于 Hook 输入无法可靠区分这些模式与插件模式下的 `qoderclicn` / `qwencode`，Tokenless 不做全局 64 KiB 截断或无条件转字符串。
 文件内容受保护，不支持的内容原样返回。统计使用独立 Agent ID `qwenwork`。
 
 在 macOS 上，当原生 `Bash` 输出达到 16 KiB（UTF-8）或 2,000 行时，适配器会原样透传且不写入
@@ -614,6 +626,8 @@ Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或
 ### Qoder
 
 Qoder IDE 和 qodercli 可能缓存 Plugin 配置。启用或升级后应完全重启 IDE。若出现旧 Hook 路径错误，参阅[Qoder Plugin 缓存问题](troubleshooting.md#qoder-plugin-缓存问题)。
+
+对于懒加载 MCP 调用（`tool_name: "mcp_call"`），Qoder 适配器优先从 `mcp_context`（`server_name` 与 `tool_name`）解析真实工具名，缺失时回退到 `tool_input.toolName`（及可选 `serverName`/`server_name`），且对无 `server_name` 的裸工具名统一保留 `mcp__` 命名空间前缀以避免与内建文件/Shell 工具分类冲突、始终留在 `api_response` 路由；仅含遥测字段（`mcp_operation` 与 `mcp_invocation_path`）的 `mcp_list`、`mcp_get`、`mcp_call` 回调直接跳过。含多模态块的 MCP 结果原样透传；纯文本 MCP 内容块数组会将裸字符串省略提示包装为 `{"type": "text", "text": "..."}`（前一块末尾无换行时补一个前导换行），并在满足净收益时直接返回原始 JSON 数组而非转义字符串，其余通用结构化对象仍序列化为 JSON 字符串。
 
 ### Claude Code
 
