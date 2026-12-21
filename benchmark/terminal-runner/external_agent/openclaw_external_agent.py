@@ -493,6 +493,8 @@ def _session_usage(line: bytes) -> tuple[int, int] | None:
     if not isinstance(event, dict) or event.get("type") != "message":
         return None
     message = _dict_or_empty(event.get("message"))
+    if message.get("role", "assistant") != "assistant":
+        return None
     usage = _dict_or_empty(message.get("usage"))
     if not _token_count(usage.get("totalTokens")):
         return None
