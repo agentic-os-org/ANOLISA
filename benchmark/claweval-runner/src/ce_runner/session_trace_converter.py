@@ -682,9 +682,9 @@ def convert_session_to_trace(
     ]
     output_events.extend(body_events)
 
-    # Extract final_text from the last assistant message with text content
+    # A session can arrive out of order. Use the same chronology as the trace.
     final_text = ""
-    for event in reversed(session_events):
+    for event in reversed(body_events):
         if event.get("type") != "message":
             continue
         msg = event.get("message", {})
