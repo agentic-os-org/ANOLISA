@@ -30,9 +30,9 @@ def _load_installer():
     return module
 
 
-def _make_args():
+def _make_args(config: str = "~/.openclaw/openclaw.json"):
     return argparse.Namespace(
-        config="",
+        config=config,
         gateway_port=18789,
     )
 
@@ -61,6 +61,26 @@ class OpenClawWriteSmokeOSErrorTest(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn("permission denied", result.stderr)
         self.assertFalse(self.mod.gateway_smoke_succeeded(result))
+
+    def test_invalid_config_path_fails_before_running_gateway_write_smoke(self) -> None:
+        cases = (
+            ("", "empty or whitespace-only"),
+            ("\t\n ", "empty or whitespace-only"),
+            ("/tmp/openclaw-smoke-dir/", "not a directory"),
+            ("/tmp/openclaw-smoke-\x00/openclaw.json", "NUL bytes"),
+            (".", "not a directory"),
+        )
+        for bad_config, expected_fragment in cases:
+            with self.subTest(bad_config=bad_config):
+                with mock.patch.object(
+                    self.mod,
+                    "run_command",
+                    side_effect=AssertionError("run_command must not run for invalid --config"),
+                ):
+                    with self.assertRaises(SystemExit) as raised:
+                        self.mod.run_gateway_write_smoke(_make_args(config=bad_config), timeout=5)
+                self.assertIn("Invalid --config path", str(raised.exception))
+                self.assertIn(expected_fragment, str(raised.exception))
 
 
 if __name__ == "__main__":

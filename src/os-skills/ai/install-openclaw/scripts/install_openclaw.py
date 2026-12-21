@@ -1039,6 +1039,7 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
 
 
 def apply_config(config, config_path, *, dry_run=False):
+    config_path = Path(validate_config_path(config_path))
     print("\n--- Writing OpenClaw config ---\n")
     if dry_run:
         print(f"  # dry-run: would write OpenClaw config to {config_path}")
@@ -1068,13 +1069,48 @@ def apply_config(config, config_path, *, dry_run=False):
     print(f"\nConfig written: {config_path}")
 
 
+def validate_config_path(value):
+    """Reject empty, NUL-containing, or directory-style --config paths."""
+    if value is None:
+        raise SystemExit("Invalid --config path: path must not be empty.")
+    try:
+        text = os.fspath(value)
+    except TypeError as exc:
+        raise SystemExit(f"Invalid --config path: expected a path string, got {type(value).__name__}.") from exc
+    if not isinstance(text, str):
+        raise SystemExit(f"Invalid --config path: expected a text path, got {type(text).__name__}.")
+    if not text or not text.strip():
+        raise SystemExit("Invalid --config path: path must not be empty or whitespace-only.")
+    if "\x00" in text:
+        raise SystemExit("Invalid --config path: path must not contain NUL bytes.")
+
+    separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    if text.endswith(separators):
+        raise SystemExit(f"Invalid --config path {text!r}: path must be a file path, not a directory.")
+
+    if _is_current_user_tilde(text):
+        relative = text[2:].replace("\\", "/")
+        if not relative or relative.endswith("/") or relative.rsplit("/", 1)[-1] in ("", ".", ".."):
+            raise SystemExit(f"Invalid --config path {text!r}: path must be a file path, not a directory.")
+
+    normalized = text.replace(os.altsep, os.sep) if os.altsep else text
+    _, tail = os.path.splitdrive(normalized)
+    last_segment = tail.rsplit(os.sep, 1)[-1]
+    if not tail or last_segment in (".", ".."):
+        raise SystemExit(f"Invalid --config path {text!r}: path must be a file path, not a directory.")
+    return text
+
+
 def resolved_config_path(args):
-    """Return the config path selected by --config.
+    """Return the validated config path selected by --config.
 
     ``~`` is expanded but the spelling is otherwise kept as given, so a symlinked
     config path stays the path the user selected and matches what apply_config writes.
     """
-    return expand_config_path(args.config)
+    expanded = expand_config_path(validate_config_path(args.config))
+    if "\x00" in os.fspath(expanded):
+        raise SystemExit("Invalid --config path: expanded path must not contain NUL bytes.")
+    return expanded
 
 
 def expand_config_path(value):
@@ -2256,6 +2292,7 @@ def parse_args():
 
 def main():
     args = parse_args()
+    config_path = resolved_config_path(args)
 
     dependency_precheck(args)
     if args.precheck_only:
@@ -2269,7 +2306,6 @@ def main():
         install_openclaw(args)
         install_tokenless_plugin(args)
 
-    config_path = resolved_config_path(args)
     try:
         apply_config(config, config_path, dry_run=args.dry_run)
     except OSError as exc:
