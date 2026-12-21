@@ -1102,7 +1102,8 @@ impl BM25Store {
                 (path, final_score)
             })
             .collect();
-        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // A tied score at the cutoff must not let HashMap iteration pick the winner.
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         merged.truncate(top_k);
 
         Ok(merged
@@ -1850,6 +1851,24 @@ mod tests {
         assert!(!is_row_decode_error(&MemoryError::Sqlite(
             rusqlite::Error::QueryReturnedNoRows
         )));
+    }
+
+    #[test]
+    fn hybrid_breaks_equal_scores_by_path_before_the_cutoff() {
+        // Both files rank first in exactly one list, so their RRF scores tie.
+        for (keyword, vector) in [("z.md", "a.md"), ("a.md", "z.md")] {
+            let mut store = BM25Store::open_in_memory_with(0.0, 0.0, false).unwrap();
+            store.upsert(keyword, 100, 6, "marker", None).unwrap();
+            store.upsert_vec(vector, &[1.0, 0.0]).unwrap();
+
+            let hits = store.search_hybrid("marker", &[1.0, 0.0], 2).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].score, hits[1].score);
+            assert_eq!(hits[0].path, "a.md");
+            assert_eq!(hits[1].path, "z.md");
+            let first = store.search_hybrid("marker", &[1.0, 0.0], 1).unwrap();
+            assert_eq!(first[0].path, hits[0].path);
+        }
     }
 
     #[test]
