@@ -81,6 +81,7 @@ class PackagingLayout(unittest.TestCase):
             {
                 "usr/bin/agent-memory",
                 "usr/lib/systemd/user/anolisa-memory@.service",
+                "usr/lib/tmpfiles.d/anolisa-memory.conf",
                 "usr/share/anolisa/agent-memory/default.toml",
                 "usr/share/anolisa/agent-memory/mcp-servers/agent-memory.json",
                 "usr/share/doc/agent-memory/LICENSE",
@@ -207,11 +208,23 @@ class PackagingLayout(unittest.TestCase):
         self.assertTrue(os.access(adapter / "openclaw/scripts/install.sh", os.X_OK))
         self.assertFalse((adapter / "openclaw/node_modules").exists())
         self.assertFalse((adapter / "openclaw/src").exists())
-        self.assertTrue((self.destination / "usr/share/doc/agent-memory/LICENSE").is_file())
+        license_path = self.destination / "usr/share/doc/agent-memory/LICENSE"
+        license_text = license_path.read_bytes()
+        self.assertEqual(license_text, (COMPONENT / "LICENSE").read_bytes())
+        self.assertIn(b"Version 2.0, January 2004", license_text)
+        self.assertIn(b"END OF TERMS AND CONDITIONS", license_text)
+        self.assertEqual(license_path.stat().st_mode & 0o777, 0o644)
 
     def test_install_renders_the_unit_from_the_template(self) -> None:
         template = (COMPONENT / "packaging/systemd/anolisa-memory@.service.in").read_text()
         self.assertIn("ExecStart={bindir}/agent-memory serve", template)
+        paths = next(
+            line.split("=", 1)[1].split()
+            for line in template.splitlines()
+            if line.startswith("ReadWritePaths=")
+        )
+        self.assertIn("-/run/anolisa", paths)
+        self.assertNotIn("/run/anolisa", paths)
         result = self.make("install")
         self.assertEqual(result.returncode, 0, result.stderr)
         installed = self.destination / "usr/lib/systemd/user/anolisa-memory@.service"
@@ -223,6 +236,35 @@ class PackagingLayout(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("anolisa-memory@.service.in", result.stderr)
         self.assertFalse(self.destination.exists())
+
+    def test_only_system_install_requires_and_manages_tmpfiles(self) -> None:
+        (self.source / "packaging/systemd/anolisa-memory-tmpfiles.conf").unlink()
+        result = self.make("install")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("anolisa-memory-tmpfiles.conf", result.stderr)
+        self.assertFalse(self.destination.exists())
+
+        rule = self.destination / "usr/lib/tmpfiles.d/anolisa-memory.conf"
+        rule.parent.mkdir(parents=True)
+        rule.write_text("system rule")
+        for target in ("install", "uninstall"):
+            result = self.make(target, INSTALL_PROFILE="user")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(rule.read_text(), "system rule")
+
+    def test_tmpfiles_destination_is_checked_before_any_writes(self) -> None:
+        rule = self.destination / "etc/tmpfiles.d/anolisa-memory.conf"
+        rule.parent.mkdir(parents=True)
+        rule.symlink_to(self.binary)
+        binary = self.destination / "usr/bin/agent-memory"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("keep")
+        for target in ("install", "uninstall"):
+            result = self.make(target, TMPFILESDIR="/etc/tmpfiles.d")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symlink", result.stderr)
+            self.assertEqual(binary.read_text(), "keep")
+            self.assertTrue(rule.is_symlink())
 
     def test_explicit_legacy_layout_retains_resource_paths(self) -> None:
         result = self.make("install", PROFILE="legacy-anolisa")
@@ -552,6 +594,7 @@ class PackagingLayout(unittest.TestCase):
                 "CONFIGDIR": "/opt/overrides/config",
                 "MCPDIR": "/opt/overrides/mcp",
                 "UNITDIR": "/opt/overrides/unit",
+                "TMPFILESDIR": "/opt/overrides/tmpfiles",
                 "DOCDIR": "/opt/overrides/doc",
                 "ADAPTERDIR": "/opt/overrides/adapters",
             },
@@ -561,9 +604,27 @@ class PackagingLayout(unittest.TestCase):
                 result = self.make("install", **settings)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 installed = {p for p in self.destination.rglob("*") if p.is_file()}
-                self.assertEqual(len(installed), 12)
                 layout = self.make("layout", **settings)
                 self.assertEqual(layout.returncode, 0, layout.stderr)
+                if settings["INSTALL_PROFILE"] == "system":
+                    directory = settings.get(
+                        "TMPFILESDIR", settings["PREFIX"] + "/lib/tmpfiles.d"
+                    )
+                    self.assertIn(
+                        f"TMPFILESDIR={directory}", layout.stdout.splitlines()
+                    )
+                    rule = (
+                        self.destination / directory.lstrip("/") / "anolisa-memory.conf"
+                    )
+                    source = (
+                        self.source / "packaging/systemd/anolisa-memory-tmpfiles.conf"
+                    )
+                    self.assertEqual(rule.read_bytes(), source.read_bytes())
+                    self.assertEqual(rule.stat().st_mode & 0o777, 0o644)
+                    self.assertEqual(len(installed), 13)
+                else:
+                    self.assertNotIn("TMPFILESDIR=", layout.stdout)
+                    self.assertEqual(len(installed), 12)
                 adapter = next(
                     line.removeprefix("ADAPTERDIR=")
                     for line in layout.stdout.splitlines()

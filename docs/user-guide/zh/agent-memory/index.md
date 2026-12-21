@@ -74,6 +74,11 @@ make install       # install to ~/.local
 
 以普通用户运行上述命令，可执行文件安装到 `~/.local/bin/agent-memory`。
 
+仅 `INSTALL_PROFILE=system` 会安装 tmpfiles 规则，默认路径为
+`$PREFIX/lib/tmpfiles.d/anolisa-memory.conf`。如需更改目录，请在安装和卸载时将
+`TMPFILESDIR` 设为相同的绝对路径。用户服务将会话保存在
+`%t/anolisa/sessions/%i`，启动时允许旧目录 `/run/anolisa` 缺失。
+
 源码安装默认使用 `anolisa` 命名空间。旧源码安装的文件仍保留在原布局中；
 使用 `make install AWPRJ=` 继续管理原布局，或先带上原安装的路径覆盖参数运行
 `make uninstall AWPRJ=`，再安装到新的默认布局。

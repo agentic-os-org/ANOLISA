@@ -76,6 +76,12 @@ make install       # install to ~/.local
 Run these commands as your normal user; the executable is installed to
 `~/.local/bin/agent-memory`.
 
+Only `INSTALL_PROFILE=system` installs the tmpfiles rule at
+`$PREFIX/lib/tmpfiles.d/anolisa-memory.conf`. To change the directory, set
+`TMPFILESDIR` to the same absolute path for installation and removal.
+The user unit stores sessions in `%t/anolisa/sessions/%i` and can start
+without the legacy `/run/anolisa` directory.
+
 Source installs default to the `anolisa` namespace. Existing files from an
 earlier source installation stay in the previous layout; use `make install AWPRJ=`
 to keep managing that layout, or run `make uninstall AWPRJ=` with the original
