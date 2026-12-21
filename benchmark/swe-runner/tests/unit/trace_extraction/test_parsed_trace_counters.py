@@ -77,6 +77,17 @@ def test_instances_and_counter_fields_remain_independent(tmp_path: Path):
     ] == [("i1", {"read": 2}, {"read": 1}), ("i2", {"read": 7}, {"read": 3})]
 
 
+def test_trimmed_average_removes_exact_decimal_tail_count(tmp_path: Path):
+    directory = tmp_path / "case"
+    directory.mkdir()
+    for index, tokens in enumerate([10] * 71 + [54] * 29):
+        payload = json.dumps({"total_input_tokens": tokens})
+        (directory / f"trace{index}.json").write_text(payload, encoding="utf-8")
+
+    _, summaries = analysis.analyze_trace_files(tmp_path, trim_ratio=0.29)
+    assert summaries[0]["trimmed_avg_input_tokens"] == "10.00"
+
+
 def test_metrics_disabled_keep_legacy_summary_shape(tmp_path: Path):
     directory = tmp_path / "i1"
     directory.mkdir()
