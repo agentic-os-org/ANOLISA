@@ -792,6 +792,11 @@ to persist assignments and remount to apply changed view configuration.
 | Create a hardlink | Restricted to ordinary files within the same skill |
 | `user.*` xattr | Conservative passthrough on ordinary paths |
 
+In the flat layout, use a skill directory name that does not start with a dot.
+SkillFS rejects a leading dot on creation or rename because discovery skips
+these directories. Configured installer staging roots are an exception.
+Ordinary file and directory names inside a skill can still start with a dot.
+
 Installer staging and pending-install roots must be directories. When reading mounted files or listing a staging directory, the daemon follows no directory links beneath the configured source. Discovery also requires `_category.yaml` to be a regular file and uses the directory name if the metadata is unavailable.
 
 In-place authoring supports newly created skill directories. A fresh directory
