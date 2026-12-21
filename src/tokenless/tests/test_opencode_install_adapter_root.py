@@ -130,11 +130,29 @@ class OpenCodeAdapterRootTests(unittest.TestCase):
 
             install = self._run("install.sh", root, env)
             self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
-            self.assertIn("already installed", install.stdout)
+            self.assertEqual(link.resolve(), plugin.resolve(), "dangling legacy link must be repaired")
 
             uninstall = self._run("uninstall.sh", root, env)
             self.assertEqual(uninstall.returncode, 0, uninstall.stdout + uninstall.stderr)
             self.assertFalse(link.exists() or link.is_symlink(), "legacy link must be removed")
+
+    def test_uninstall_removes_managed_link_after_adapter_root_moves(self) -> None:
+        # A relative adapter root that moves away after install leaves
+        # uninstall unable to resolve it to the absolute path recorded in the
+        # link; uninstall must still recognize and remove the link it wrote.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin, cli, config = self._fixture(root, "adapter root")
+            env = self._env(root, "./adapter root", cli, config)
+            self.assertEqual(self._run("install.sh", root, env).returncode, 0)
+            link = config / "plugins" / "tokenless.js"
+            self.assertEqual(link.resolve(), plugin.resolve())
+
+            (root / "adapter root").rename(root / "adapter root moved")
+
+            result = self._run("uninstall.sh", root, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(link.exists() or link.is_symlink(), "managed link must be removed")
 
     def test_relative_root_through_symlinked_directory_and_dotdot(self) -> None:
         # A relative root that walks into a directory symlink and back out with
