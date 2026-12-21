@@ -112,6 +112,7 @@ class RawPackaging(unittest.TestCase):
                     (self.source / "packaging/systemd/anolisa-memory@.service.in").read_text(),
                 )
                 self.assertIn("ExecStart={bindir}/agent-memory serve", unit)
+                self.assertIn("-/run/anolisa", unit.split())
                 self.assertNotIn("ExecStart=/usr/bin/agent-memory", unit)
                 unit_mapping = next(
                     item
