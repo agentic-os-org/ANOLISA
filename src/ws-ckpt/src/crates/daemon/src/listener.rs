@@ -124,7 +124,7 @@ async fn run_listener_with_config(
         error!("Timed out waiting for in-flight connections; aborting remaining tasks");
     }
 
-    let _ = std::fs::remove_file(&state.socket_path);
+    remove_socket_if_socket(&state.socket_path);
     info!("Listener shut down");
     Ok(())
 }
@@ -151,9 +151,44 @@ async fn wait_before_retry(delay: Duration, cancel: &CancellationToken) -> bool 
     }
 }
 
+fn remove_stale_socket(socket_path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                anyhow::bail!(
+                    "Failed to bind Unix socket {:?}: path exists and is not a Unix socket",
+                    socket_path
+                );
+            }
+            std::fs::remove_file(socket_path)
+                .with_context(|| format!("Failed to remove stale Unix socket {:?}", socket_path))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "Failed to bind Unix socket {:?}: failed to inspect existing path",
+                socket_path
+            )
+        }),
+    }
+}
+
+fn remove_socket_if_socket(socket_path: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(socket_path);
+        }
+    }
+}
+
 async fn bind_socket(socket_path: &Path) -> anyhow::Result<UnixListener> {
-    // 1. Clean up residual socket file
-    let _ = std::fs::remove_file(socket_path);
+    // 1. Clean up residual Unix socket file without unlinking non-socket paths
+    remove_stale_socket(socket_path)?;
 
     // 2. Ensure socket parent directory exists
     if let Some(parent) = socket_path.parent() {
@@ -172,7 +207,7 @@ async fn bind_socket(socket_path: &Path) -> anyhow::Result<UnixListener> {
     // 4. Set socket permissions to 0o666
     use std::os::unix::fs::PermissionsExt;
     if let Err(e) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666)) {
-        let _ = std::fs::remove_file(socket_path);
+        remove_socket_if_socket(socket_path);
         return Err(e)
             .with_context(|| format!("Failed to set socket permissions for {:?}", socket_path));
     }
@@ -299,6 +334,56 @@ mod listener_startup_tests {
             "aborted handler must be dropped"
         );
         assert!(join_set.is_empty(), "aborted handler must be joined");
+    }
+
+    #[tokio::test]
+    async fn bind_socket_refuses_to_remove_existing_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("important.sock");
+        std::fs::write(&regular, b"do-not-delete").unwrap();
+
+        let err = bind_socket(&regular)
+            .await
+            .expect_err("regular file at socket path must not be unlinked");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not a Unix socket"), "{msg}");
+        assert_eq!(std::fs::read(&regular).unwrap(), b"do-not-delete");
+    }
+
+    #[tokio::test]
+    async fn bind_socket_refuses_to_remove_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = dir.path().join("ws.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = bind_socket(&link)
+            .await
+            .expect_err("symlink at socket path must not be unlinked");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not a Unix socket"), "{msg}");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn bind_socket_replaces_stale_unix_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("stale.sock");
+        let stale = UnixListener::bind(&sock).unwrap();
+        drop(stale);
+        assert!(sock.exists());
+
+        let listener = bind_socket(&sock)
+            .await
+            .expect("stale Unix socket should be replaced");
+        drop(listener);
+        remove_socket_if_socket(&sock);
+        assert!(!sock.exists());
     }
 }
 
