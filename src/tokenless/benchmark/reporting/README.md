@@ -86,7 +86,9 @@ still visible even when no measurement row can be associated with them.
 When both `started_at` and `ended_at` are present in L4 run metadata, the
 report checks both UTC offsets before calculating elapsed time. An offset
 with minutes or seconds above 59 (such as `+00:60`) stops generation with
-exit code 2. A missing endpoint leaves the duration unmeasured.
+exit code 2. A missing endpoint or an end time before the start leaves the
+duration unmeasured. Equal instants give zero seconds. The order of the
+timestamps does not affect the task score.
 
 L4 input/output/cache-read/request fields must be non-negative integers; null,
 strings, booleans and known aggregate mismatches are not valid billing observations.

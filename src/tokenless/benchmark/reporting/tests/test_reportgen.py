@@ -696,6 +696,29 @@ def test_l4_duration_respects_valid_offsets(tmp_path, start, end):
     assert "| 900.000 s |" in generate(args)["tokenless-report_zh.md"]
 
 
+@pytest.mark.parametrize(
+    ("start", "end", "elapsed"),
+    [
+        ("01:45:00Z", "01:00:00Z", "未测/不适用"),
+        ("01:00:00Z", "02:15:00+02:00", "未测/不适用"),
+        ("01:00:00.000001Z", "01:00:00Z", "未测/不适用"),
+        ("02:00:00+01:00", "01:00:00Z", "0.000 s"),
+        ("02:15:00+02:00", "01:00:00Z", "2700.000 s"),
+    ],
+)
+def test_l4_duration_order_preserves_verified_score(tmp_path, start, end, elapsed):
+    root = l4_snapshot(tmp_path)
+    score_l4_snapshot(root, ["fixture"])
+    save(
+        root / "out/repeat-1/arm-b/run/run_metadata.json",
+        {"started_at": f"2026-12-01T{start}", "ended_at": f"2026-12-01T{end}"},
+    )
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "reports")])
+    for text in generate(args).values():
+        assert "| 1 | 1 | 1 | 100.0% |" in text
+        assert f"| {elapsed} | 官方已评分 |" in text
+
+
 def test_l4_metadata_identity_survives_relocation(tmp_path):
     import shutil
 
