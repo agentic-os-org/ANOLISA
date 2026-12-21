@@ -257,17 +257,19 @@ WAL/SHM sidecar 受私有目录保护。绑定 UDS 前必须实际打开 JSONL�
 `asc-sqlite-kernel` 的 `a_corrupt_database_is_rebuilt_on_open` 和
 `asc-event-sink` 的 `cache_budget_follows_the_writer_across_reopens_and_leaves_other_connections_alone`。
 
-Policy 存储独立执行 DPROC-023 路径选择：显式非空 `AGENT_SEC_DATA_DIR` 为固定路径，
-否则候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
-`/var/lib/agent-sec/policy/policy-state.db`。先检查两处已有状态，再按目录安全性优先选择 A，
-A 的祖先不安全时选择安全的 B。祖先安全且已有叶目录归 daemon 所有时，先将叶目录修复为 `0700`；
-叶目录属主错误或修复失败直接报错。两处都有库，或选址会绕过另一处已有库时拒绝启动并列出路径与原因。
+DPROC-023 将新 Policy 库放在 `/var/lib/agent-sec/policy/policy-state.db`。
+systemd 通过 `StateDirectory=agent-sec/skillsec agent-sec/policy` 创建两个 `0700` 目录。
+显式非空 `AGENT_SEC_DATA_DIR` 只选用该目录下的 `policy-state.db`。
+使用默认配置时，daemon 先检查新路径与旧路径 `/var/log/agent-sec/policy-state.db`。
+只有旧库时继续使用旧库。旧库路径不安全时拒绝启动，诊断给出停机迁移步骤。
+两处都有库时拒绝启动，要求管理员确认权威副本。只有新库或两处都没有库时选用新路径。
+对选定路径逐级验证祖先后，将 daemon 自有的叶目录修复为 `0700`。属主错误或修复失败直接报错。
 默认候选与显式路径都在创建主库前检查孤儿 sidecar（`-wal`、`-shm`、`-journal`）：主库不存在而
 对应 sidecar 存在时，在修复叶目录权限、取得 Policy 锁和初始化数据库之前拒绝启动并保留 sidecar；
 主库存在时的 `-journal` 由 SQLite 回滚恢复处理。显式路径没有第二候选，但同样适用。不能把读取
 错误视为不存在，也不因数据库损坏、schema、锁或 I/O 错误换库。
 预检查不创建文件、不改变祖先权限、不迁移数据；无冲突时才打开或初始化所选库，最终打开再次验证目录。
-`0700` 私有目录及 `0600` 文件要求保持不变，安全事件和可观测路径不随 Policy fallback 改变。
+`0700` 私有目录及 `0600` 文件要求保持不变，安全事件和可观测路径不随 Policy 默认路径改变。
 
 scan composition root 还注入共享 telemetry sink。`AGENT_SEC_TELEMETRY_LOG_PATH` 沿用 V1，
 默认 uploader-owned JSONL。路径中的 `~` 优先使用 `HOME`，未设置时查询当前 UID 的系统
@@ -606,7 +608,7 @@ daemon 的 `root_exit_cleans_up_mixed_lua_deployment` 和
 | DPROC-018 | CLI/TUI 不直读 SQLite；query 必须经过 daemon authorization |
 | DPROC-019 | raw/RPM/container/systemd/Helm 生成 checksum、SBOM 和 build metadata |
 | DPROC-024 | V2 分包回滚到旧 V2 `agent-sec-cli` 服务包时，保留事务前的服务启用策略和运行状态；`tests/test-component-rpm-rollback.py` 验证真实 RPM 事务顺序，`tests/v2/packaging/test_rpm_service_migration.py` 验证状态恢复。前者使用隔离 rpmdb 和模拟 systemd，不替代真实 daemon 就绪验收 |
-| DPROC-023 | Policy 默认目录安全性选择与已有状态冲突拒绝；已有自有叶目录修复为 `0700`，仅祖先不安全触发回退；显式数据根不回退，不修改已有数据库；fixture 为 `v2/crates/asc-policy-repository-sqlite/src/path/tests.rs` 和 `v2/apps/asc-daemon/tests/bootstrap.rs` 的同名测试及叶目录修复回归 |
+| DPROC-023 | 新库使用 StateDirectory，保留安全旧库，拒绝不安全旧库和双库冲突。修复自有叶目录权限，显式数据根固定。fixture 为 `v2/crates/asc-policy-repository-sqlite/src/path/tests.rs` 和 `v2/apps/asc-daemon/tests/bootstrap.rs` 的同名测试及叶目录修复回归 |
 
 每个 DPROC ID 必须映射到机器可执行 fixture 或真实部署证据。Rust unit test 不能代替安装后
 service/package、server-side admission 或真实 Kubernetes rollout 验证。

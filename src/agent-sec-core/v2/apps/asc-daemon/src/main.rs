@@ -53,7 +53,7 @@ const FINAL_PASS_BUDGET: Duration = Duration::from_secs(5);
 /// The telemetry runtime's own shutdown grace, reserved at the end of the
 /// unit stop budget.
 const TELEMETRY_SHUTDOWN: Duration = Duration::from_secs(2);
-const FALLBACK_POLICY_DATABASE: &str = "/var/lib/agent-sec/policy/policy-state.db";
+const DEFAULT_POLICY_DATABASE: &str = "/var/lib/agent-sec/policy/policy-state.db";
 
 fn main() -> ExitCode {
     let startup_started = Instant::now();
@@ -101,12 +101,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let data_dir = paths.override_dir.as_ref().unwrap_or(&paths.system_dir);
-    let fallback = paths
-        .override_dir
-        .is_none()
-        .then(|| Path::new(FALLBACK_POLICY_DATABASE));
-    let repository = select_policy_database_path(&data_dir.join("policy-state.db"), fallback)
+    let selected = match paths.override_dir {
+        Some(dir) => select_policy_database_path(&dir.join("policy-state.db"), None),
+        None => select_policy_database_path(
+            &paths.system_dir.join("policy-state.db"),
+            Some(Path::new(DEFAULT_POLICY_DATABASE)),
+        ),
+    };
+    let repository = selected
         .map_err(std::io::Error::other)
         .and_then(|path| {
             tracing::info!(target: "asc_process_diagnostic", path = %path.display(), "Policy database selected");

@@ -98,9 +98,9 @@ Rust V2 客户端在发送请求前校验连接对端的内核 peer UID 为 0。
 
 源码构建的 Rust `agent-sec-cli` 经 `asc-daemon` 提供 9 条 Policy、Scope、Binding 管理命令。参阅[命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
 和 [V2 workspace](v2/README.md)。PAP 状态保存在 SQLite 中，Binding 受理不代表策略已生效。
-默认 Policy 数据目录 `/var/log/agent-sec` 的祖先不安全时，可回退到 `/var/lib/agent-sec/policy`；
-daemon 自己拥有的叶目录权限会先修复为 `0700`。
-两处都有数据库，或选址会绕过已有数据库时拒绝启动；显式 `AGENT_SEC_DATA_DIR` 仍为固定路径。
+新建 Policy 数据库默认使用 `/var/lib/agent-sec/policy`。daemon 继续使用
+`/var/log/agent-sec` 下安全的旧库。旧库路径不安全或两处都有库时，daemon 拒绝启动。
+显式设置的非空 `AGENT_SEC_DATA_DIR` 仍指定固定目录。
 详见 [Policy 存储](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#policy-数据库位置)。
 PolicyTemplate 是包含通用规则的可复用策略；PEP Translator 对原生 JSON 支持文件删除 block 规则。
 Policy create/update 命令缺省直接读取 Cedar 原文，并携带精确 schema 引用完成准入校验和源码保存；
