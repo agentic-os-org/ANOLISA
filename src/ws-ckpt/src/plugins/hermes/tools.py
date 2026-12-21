@@ -157,8 +157,9 @@ def _parse_workspace_policy_json(stdout: str) -> Dict[str, Any]:
     if mode == "count":
         n = keep.get("count")
         # bool is a subclass of int in Python — exclude explicitly so {"count": true} doesn't slip through.
-        if isinstance(n, bool) or not isinstance(n, int) or n < 0:
-            return {"kind": "parse-error", "reason": f"`count` must be a non-negative int, got {n!r}"}
+        # Match daemon's u32 contract and OpenClaw's parseWorkspaceCleanupJson bound.
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0 or n > 0xFFFFFFFF:
+            return {"kind": "parse-error", "reason": f"`count` field must be an integer in 0..=4294967295 (u32), got {n!r}"}
         return {"kind": "count", "num": n}
     if mode == "age":
         raw = keep.get("raw")
@@ -583,6 +584,8 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
                     raise ValueError
             except ValueError:
                 return _err("maxSnapshotsNum must be a positive integer")
+            if num > 0xFFFFFFFF:
+                return _err("maxSnapshotsNum must be an integer in 1..=4294967295 (u32)")
             keep = str(num)
         else:
             # The CLI interprets a unitless integer as a snapshot count.

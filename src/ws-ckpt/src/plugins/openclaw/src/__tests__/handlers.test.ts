@@ -844,6 +844,25 @@ describe("handleConfig", () => {
     expect(r.text).toContain("positive integer");
   });
 
+  it.each(["4294967296", "9007199254740993", "999999999999999999999"])(
+    "update maxSnapshotsNum rejects value above u32: %s",
+    async (value) => {
+      const r = await handleConfig("update", "maxSnapshotsNum", value);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("1..=4294967295 (u32)");
+      expect(promisifiedMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("update maxSnapshotsNum accepts u32 max", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsNum", "4294967295");
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", "4294967295",
+    ]);
+  });
+
   it("update maxSnapshotsNum success", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
     const r = await handleConfig("update", "maxSnapshotsNum", "7");

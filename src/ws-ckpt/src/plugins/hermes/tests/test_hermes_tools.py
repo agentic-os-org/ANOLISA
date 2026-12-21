@@ -719,6 +719,46 @@ class TestHandleWsCkptConfig:
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsNum", "value": "10"}))
         assert result["success"] is False
 
+    @pytest.mark.parametrize("value", ["4294967296", "9007199254740993", "999999999999999999999"])
+    @patch("hermes.tools._run_ws_ckpt_cmd")
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_maxSnapshotsNum_rejects_above_u32(self, _ws, mock_cmd, value: str) -> None:
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsNum", "value": value}))
+        assert result["success"] is False
+        assert "1..=4294967295 (u32)" in result["error"]
+        mock_cmd.assert_not_called()
+
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_maxSnapshotsNum_accepts_u32_max(self, _ws, mock_cmd) -> None:
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsNum", "value": "4294967295"}))
+        assert result["success"] is True
+        mock_cmd.assert_called_once_with(
+            ["ws-ckpt", "config", "-w", "/ws", "--enable-auto-cleanup", "--auto-cleanup-keep", "4294967295"]
+        )
+
+    @pytest.mark.parametrize("count", [4294967296, 9007199254740993])
+    def test_parse_workspace_policy_json_rejects_count_above_u32(self, count: int) -> None:
+        from hermes.tools import _parse_workspace_policy_json
+
+        payload = json.dumps({
+            "schema": "ws-ckpt-policy/v1",
+            "effective": {"auto_cleanup_keep": {"mode": "count", "count": count}},
+        })
+        parsed = _parse_workspace_policy_json(payload)
+        assert parsed["kind"] == "parse-error"
+        assert "0..=4294967295 (u32)" in parsed["reason"]
+
+    def test_parse_workspace_policy_json_accepts_u32_bounds(self) -> None:
+        from hermes.tools import _parse_workspace_policy_json
+
+        for count in (0, 4294967295):
+            payload = json.dumps({
+                "schema": "ws-ckpt-policy/v1",
+                "effective": {"auto_cleanup_keep": {"mode": "count", "count": count}},
+            })
+            assert _parse_workspace_policy_json(payload) == {"kind": "count", "num": count}
+
     # --- maxSnapshotsDuration ---
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
     def test_maxSnapshotsDuration_no_value(self, _):

@@ -492,6 +492,9 @@ export async function handleConfig(
         return { text: "maxSnapshotsNum must be a positive integer", isError: true };
       }
       const num = Number(trimmed);
+      if (!Number.isSafeInteger(num) || num < 1 || num > 0xffffffff) {
+        return { text: "maxSnapshotsNum must be an integer in 1..=4294967295 (u32)", isError: true };
+      }
       const cmd = new CommandExecutor();
       const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: String(num) });
       if (result.exitCode !== 0) {
