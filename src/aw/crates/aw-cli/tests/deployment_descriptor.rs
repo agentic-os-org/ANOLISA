@@ -31,6 +31,51 @@ fn invoke(root: &std::path::Path, document: &Value, profile: &str) -> std::proce
 }
 
 #[test]
+fn approval_profiles_reject_boolean_replacement_before_skipping_tool_after() {
+    use aw_core::{admission, resolver::resolve_shadow_preflight};
+
+    let directory = tempfile::tempdir().unwrap();
+    let validator = aw_config::Validator::new().unwrap();
+    for name in ["openclaw-exec-approvals", "agentscope-factory-approvals"] {
+        let caps = aw_adapter::deployment::profile(name, false)
+            .unwrap()
+            .capabilities;
+        assert!(!caps.events.contains_key("tool.after"));
+        let mut doc = configuration(directory.path(), &caps.adapter);
+        doc["spec"]["providers"]["hook"] = json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/absent/hook"]},
+            "timeout_ms":1000,"max_output_bytes":4096
+        });
+        doc["spec"]["events"]["tool.after"] = json!({
+            "enabled":true, "required":false, "steps":[{
+                "id":"replace","provider":"hook","effects":["replace_result"],
+                "assurance":"best_effort","on_error":"report"
+            }]
+        });
+        let invalid = "policy admission rejected: boolean Hooks cannot replace input or results";
+        for (effect, expected) in [("replace_result", Err(invalid)), ("observe", Ok(0))] {
+            doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] = json!([effect]);
+            let config = validator.parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+            let expected = expected.map_err(str::to_owned);
+            let active = admission::preflight(&config, "business", &caps);
+            let shadow = resolve_shadow_preflight(&config, "business", &caps);
+            assert_eq!(
+                active.map(|steps| steps.len()).map_err(|e| e.to_string()),
+                expected,
+                "{name}"
+            );
+            assert_eq!(
+                shadow
+                    .map(|(_, steps)| steps.len())
+                    .map_err(|e| e.to_string()),
+                expected,
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn one_policy_builds_six_offline_descriptors() {
     use sha2::{Digest, Sha256};
 

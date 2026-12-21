@@ -109,6 +109,101 @@ fn hook(native: bool) -> Value {
     }
 }
 
+fn check_replacement(event: &str, policy: Value, steps: Value, rejection: Option<&str>) {
+    let fixture = Fixture::new();
+    let mut document: Value =
+        serde_yaml_ng::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
+    document["spec"]["agents"]["worker"] = json!({"adapter":"sdk","argv":["/unexecuted/agent"]});
+    document["spec"]["providers"]["policy"] = policy;
+    document["spec"]["events"][event] = json!({"enabled":true, "steps":steps});
+    fixture.definition("aw.yaml", &document);
+    let descriptor = ["--agent", "worker", "--profile", "application-hooks"];
+    if let Some(reason) = rejection {
+        let expected = fixture.failure("descriptor", &descriptor);
+        assert_eq!(
+            expected.trim(),
+            format!("aw: policy admission rejected: {reason}")
+        );
+        assert_eq!(fixture.failure("validate", &[]), expected);
+        assert_eq!(fs::read_dir(fixture.directory.path()).unwrap().count(), 1);
+        let bytes = fs::read(&fixture.config).unwrap();
+        let inode = fs::metadata(&fixture.config).unwrap().ino();
+        let output = fixture.run("validate", &["--json"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["error"]["code"], "invalid_configuration");
+        assert_eq!(fs::read(&fixture.config).unwrap(), bytes);
+        assert_eq!(fs::metadata(&fixture.config).unwrap().ino(), inode);
+    } else {
+        fixture.success("descriptor", &descriptor);
+        assert!(fixture
+            .success("validate", &[])
+            .starts_with("configuration valid"));
+        let report: Value =
+            serde_json::from_str(&fixture.success("validate", &["--json"])).unwrap();
+        assert_eq!(report["status"], "succeeded");
+    }
+    assert_eq!(fs::read_dir(fixture.directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn validate_rejects_boolean_hook_replacements_with_default_or_explicit_protocol() {
+    for explicit in [false, true] {
+        let mut boolean = provider(true);
+        if explicit {
+            boolean["protocol"] = json!("aw-hook/v1alpha1");
+        } else {
+            boolean.as_object_mut().unwrap().remove("protocol");
+        }
+        for (event, effect, on_error, replaces) in [
+            ("tool.before", "replace_input", "block", true),
+            ("tool.after", "replace_result", "report", true),
+            ("tool.before", "block", "block", false),
+            ("tool.after", "observe", "report", false),
+        ] {
+            check_replacement(
+                event,
+                boolean.clone(),
+                json!([{"id":"check","provider":"policy","effects":[effect],"on_error":on_error}]),
+                replaces.then_some("boolean Hooks cannot replace input or results"),
+            );
+        }
+    }
+}
+
+#[test]
+fn validate_checks_result_replacement_order_per_target() {
+    let mut replace = hook(false);
+    replace["effects"] = json!(["replace_result"]);
+    replace["match"] = json!({"agents":["worker"]});
+    let mut later = hook(false);
+    later["id"] = json!("later");
+    let mut duplicate = replace.clone();
+    duplicate["id"] = json!("second");
+    for steps in [json!([replace, later]), json!([replace, duplicate])] {
+        check_replacement(
+            "tool.after",
+            provider(false),
+            steps,
+            Some("result replacement must be the last applicable enabled event step"),
+        );
+    }
+    let mut shadow = later.clone();
+    shadow["mode"] = json!("shadow");
+    let mut foreign = later.clone();
+    foreign["match"] = json!({"agents":["qoder"]});
+    for steps in [
+        json!([replace]),
+        json!([later, replace]),
+        json!([replace, shadow]),
+        json!([replace, foreign]),
+    ] {
+        check_replacement("tool.after", provider(false), steps, None);
+    }
+}
+
 #[test]
 fn configure_empty_events_support_explicit_structured_and_native_hook_lifecycles() {
     let fixture = Fixture::new();
