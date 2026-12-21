@@ -15,6 +15,8 @@ import time
 import uuid
 from pathlib import Path
 
+import cgroup_native_fixture as native
+
 spec = importlib.util.spec_from_file_location('fixture', Path(__file__).with_name('cgroup_file_guard_live.py'))
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
@@ -72,28 +74,7 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         print(json.dumps(report['rows'][-1], ensure_ascii=False), flush=True)
 
     def call(operation, lost=False, invalid_frame=False, extra_params=None):
-        payload = {'protocol_version': 5, 'request_id': str(uuid.uuid4()), 'command': {
-            'command': 'cgroup', 'params': {'operation': operation}}}
-        if extra_params:
-            payload['command']['params'].update(extra_params)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
-            stream.settimeout(5)
-            stream.connect(str(path))
-            stream.sendall(json.dumps(payload).encode() + b'\n')
-            if lost:
-                return None
-            data = b''
-            while b'\n' not in data:
-                part = stream.recv(8192)
-                if not part or len(data) + len(part) > 1024 * 1024:
-                    raise RuntimeError('invalid native response')
-                data += part
-        reply = json.loads(data.split(b'\n', 1)[0])
-        if reply['request_id'] != payload['request_id']:
-            if not (invalid_frame and reply['request_id'] == str(uuid.UUID(int=0))
-                    and reply.get('result', {}).get('Err', {}).get('code') == 'invalid_frame'):
-                raise RuntimeError('response correlation mismatch')
-        return reply['result']
+        return native.call(path, operation, lost=lost, invalid_frame=invalid_frame, extra_params=extra_params)
 
     def body(value):
         return value['Ok']['data']['data']
@@ -420,13 +401,7 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         report['state'] = 'blocked_or_failed'
         report['error'] = str(error)
     finally:
-        if holder and holder.poll() is None:
-            holder.send_signal(signal.SIGINT)
-            try:
-                holder.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                holder.kill()
-                holder.wait()
+        native.stop_holder(holder, signal.SIGINT)
         for actor in reversed(actors):
             actor.close()
         report['cleanup'] = 'Owned holder/actors exited; non-pinned hooks unloaded; synthetic evidence and empty cgroups retained'
