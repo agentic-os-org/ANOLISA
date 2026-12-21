@@ -1834,7 +1834,10 @@ mod tests {
         assert_eq!(json!(r.choices[0].message.content), "ok");
         assert_eq!(r.choices[0].finish_reason.as_deref(), Some("stop"));
         let u = r.usage.expect("explicit usage in the final chunk");
-        assert_eq!((u.prompt_tokens, u.completion_tokens, u.total_tokens), (7, 3, 10));
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.total_tokens),
+            (7, 3, 10)
+        );
     }
 
     #[test]
