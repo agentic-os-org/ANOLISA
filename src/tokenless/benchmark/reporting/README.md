@@ -59,9 +59,14 @@ aggregate input. Missing row-level information stays unmeasured. L3 rates above
 100% are refused; negative savings represent legitimate output expansion.
 
 Statistical summaries count identical input bytes once per product, mode and
-processing condition even when multiple sample aliases refer to them. Aliases
-remain visible for provenance; different outputs are excluded from stable
-summaries. PureStage facts and latency remain unmeasured when only Router
+processing condition even when multiple sample aliases refer to them. For L2
+measurements with matching input fingerprints, summaries and paired comparisons
+group spellings that share a label in `reportgen.terms.CATEGORIES`. The groups are
+`search` / `search-results` / `search_results`, `paths` / `path-list`,
+`buildlog` / `build-log` / `build_log`, and `text` / `plain_text`.
+Unknown names remain distinct. Detail rows stay separate and carry a note when
+several spellings describe the same observation. Conflicting outputs are excluded from
+stable summaries. PureStage facts and latency remain unmeasured when only Router
 measurements exist. Timing descriptions retain their actual measurement bases.
 
 Optional model-result directories contain `plan.json` and `stats.json` generated
