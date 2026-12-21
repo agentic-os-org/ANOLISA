@@ -2447,6 +2447,16 @@ fn svc_list_with_systemctl_fixture(
     exit_code: u8,
     state: Option<&str>,
 ) -> (Output, Option<String>) {
+    svc_list_with_systemctl_fixture_and_unit_files(stdout, "", stderr, exit_code, state)
+}
+
+fn svc_list_with_systemctl_fixture_and_unit_files(
+    units_stdout: &str,
+    unit_files_stdout: &str,
+    stderr: &str,
+    exit_code: u8,
+    state: Option<&str>,
+) -> (Output, Option<String>) {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
@@ -2455,6 +2465,10 @@ fn svc_list_with_systemctl_fixture(
     std::fs::write(
         &systemctl,
         "#!/bin/sh\n\
+         if [ \"$1\" = \"list-unit-files\" ]; then\n\
+           printf '%s' \"$COSH_TEST_SYSTEMCTL_UNIT_FILES_STDOUT\"\n\
+           exit 0\n\
+         fi\n\
          printf '%s\\n' \"$@\" > \"$COSH_TEST_SYSTEMCTL_ARGS\"\n\
          printf '%s' \"$COSH_TEST_SYSTEMCTL_STDOUT\"\n\
          printf '%s' \"$COSH_TEST_SYSTEMCTL_STDERR\" >&2\n\
@@ -2469,7 +2483,8 @@ fn svc_list_with_systemctl_fixture(
         .env("HOME", directory.path())
         .env("PATH", directory.path())
         .env("COSH_TEST_SYSTEMCTL_ARGS", &arguments)
-        .env("COSH_TEST_SYSTEMCTL_STDOUT", stdout)
+        .env("COSH_TEST_SYSTEMCTL_STDOUT", units_stdout)
+        .env("COSH_TEST_SYSTEMCTL_UNIT_FILES_STDOUT", unit_files_stdout)
         .env("COSH_TEST_SYSTEMCTL_STDERR", stderr)
         .env("COSH_TEST_SYSTEMCTL_EXIT", exit_code.to_string());
     if let Some(state) = state {
@@ -2566,6 +2581,47 @@ fn test_svc_list_fixture_preserves_success_and_state_filter() {
         arguments.is_none(),
         "invalid filters must not run systemctl"
     );
+}
+
+#[test]
+fn test_svc_list_fixture_enriches_enabled_and_filters_enabled_state() {
+    let units = "\
+sshd.service loaded active running OpenSSH server daemon\n\
+nginx.service loaded active running The nginx HTTP server\n";
+    let unit_files = "\
+sshd.service enabled enabled\n\
+nginx.service disabled disabled\n\
+chronyd.service enabled enabled\n\
+getty@.service enabled enabled\n";
+
+    let (all_out, _) =
+        svc_list_with_systemctl_fixture_and_unit_files(units, unit_files, "", 0, None);
+    assert_eq!(all_out.status.code(), Some(0));
+    let all_json: serde_json::Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    let all_svcs = all_json["data"]["services"].as_array().unwrap();
+    assert_eq!(all_svcs.len(), 2);
+    assert_eq!(all_svcs[0]["name"], "sshd");
+    assert_eq!(all_svcs[0]["enabled"], true);
+    assert_eq!(all_svcs[1]["name"], "nginx");
+    assert_eq!(all_svcs[1]["enabled"], false);
+
+    let (enabled_out, args) =
+        svc_list_with_systemctl_fixture_and_unit_files(units, unit_files, "", 0, Some("enabled"));
+    assert_eq!(enabled_out.status.code(), Some(0));
+    assert_eq!(
+        args.as_deref(),
+        Some("list-units\n--type=service\n--no-pager\n--no-legend\n--all\n")
+    );
+    let enabled_json: serde_json::Value = serde_json::from_slice(&enabled_out.stdout).unwrap();
+    assert_eq!(enabled_json["ok"], true);
+    assert_eq!(enabled_json["data"]["total"], 2);
+    let enabled_svcs = enabled_json["data"]["services"].as_array().unwrap();
+    assert_eq!(enabled_svcs[0]["name"], "sshd");
+    assert_eq!(enabled_svcs[0]["enabled"], true);
+    assert_eq!(enabled_svcs[0]["active"], true);
+    assert_eq!(enabled_svcs[1]["name"], "chronyd");
+    assert_eq!(enabled_svcs[1]["enabled"], true);
+    assert_eq!(enabled_svcs[1]["active"], false);
 }
 
 #[test]

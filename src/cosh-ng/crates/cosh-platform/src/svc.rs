@@ -1,5 +1,6 @@
 //! Service management backend — routes operations via systemctl.
 
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
 use cosh_types::error::{CoshError, ErrorCode};
@@ -109,9 +110,16 @@ pub fn svc_action(name: &str, action: &str, dry_run: bool) -> Result<SvcActionRe
 
 /// List services matching an optional state filter.
 pub fn svc_list(state_filter: Option<&str>) -> Result<SvcListResult, CoshError> {
-    let mut args = vec!["list-units", "--type=service", "--no-pager", "--no-legend"];
     if let Some(state) = state_filter {
         validate_state_filter(state)?;
+    }
+
+    let unit_file_filter = state_filter.filter(|state| is_unit_file_state_filter(state));
+
+    let mut args = vec!["list-units", "--type=service", "--no-pager", "--no-legend"];
+    if unit_file_filter.is_some() {
+        args.push("--all");
+    } else if let Some(state) = state_filter {
         args.push("--state");
         args.push(state);
     }
@@ -130,17 +138,140 @@ pub fn svc_list(state_filter: Option<&str>) -> Result<SvcListResult, CoshError> 
             .with_hint("Check the systemd service manager and D-Bus connection."));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut services = Vec::new();
+    let unit_file_states = match load_service_unit_file_states() {
+        Ok(states) => states,
+        Err(err) if unit_file_filter.is_some() => return Err(err),
+        Err(_) => HashMap::new(),
+    };
 
-    for line in stdout.lines() {
-        if let Some(svc) = parse_svc_list_line(line) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let services = build_svc_list(&stdout, &unit_file_states, unit_file_filter);
+    let total = services.len();
+    Ok(SvcListResult { services, total })
+}
+
+/// Whether `--state` names a systemd unit-file enablement state rather than a
+/// runtime load/active/sub state accepted by `systemctl list-units --state`.
+fn is_unit_file_state_filter(state: &str) -> bool {
+    matches!(
+        state,
+        "enabled" | "disabled" | "static" | "generated" | "indirect"
+    )
+}
+
+fn load_service_unit_file_states() -> Result<HashMap<String, String>, CoshError> {
+    let output = run_command(
+        Command::new("systemctl").args([
+            "list-unit-files",
+            "--type=service",
+            "--no-pager",
+            "--no-legend",
+        ]),
+        SVC_TIMEOUT,
+        "svc",
+    )?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = if stderr.trim().is_empty() {
+            format!("systemctl list-unit-files failed with {}", output.status)
+        } else {
+            format!("systemctl list-unit-files failed: {}", stderr.trim())
+        };
+        return Err(CoshError::new(ErrorCode::Unknown, message, "svc")
+            .recoverable(true)
+            .with_hint("Check the systemd service manager and D-Bus connection."));
+    }
+
+    Ok(parse_unit_file_states(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Parse `systemctl list-unit-files --type=service --no-legend` output into a
+/// map from service name (without `.service`) to its unit-file state.
+fn parse_unit_file_states(output: &str) -> HashMap<String, String> {
+    let mut states = HashMap::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(unit) = parts.next() else {
+            continue;
+        };
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        if let Some(name) = unit.strip_suffix(".service") {
+            if !name.is_empty() {
+                states.insert(name.to_string(), state.to_string());
+            }
+        }
+    }
+    states
+}
+
+fn lookup_unit_file_state<'a>(
+    name: &str,
+    unit_file_states: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(state) = unit_file_states.get(name) {
+        return Some(state.as_str());
+    }
+    if let Some((prefix, _)) = name.split_once('@') {
+        let template = format!("{prefix}@");
+        if let Some(state) = unit_file_states.get(&template) {
+            return Some(state.as_str());
+        }
+    }
+    None
+}
+
+fn build_svc_list(
+    list_units_output: &str,
+    unit_file_states: &HashMap<String, String>,
+    unit_file_filter: Option<&str>,
+) -> Vec<SvcStatus> {
+    let mut services = Vec::new();
+    let mut seen = HashSet::new();
+
+    for line in list_units_output.lines() {
+        if let Some(mut svc) = parse_svc_list_line(line) {
+            let file_state = lookup_unit_file_state(&svc.name, unit_file_states);
+            svc.enabled = file_state == Some("enabled");
+            seen.insert(svc.name.clone());
+            if let Some(expected) = unit_file_filter {
+                if file_state != Some(expected) {
+                    continue;
+                }
+            }
             services.push(svc);
         }
     }
 
-    let total = services.len();
-    Ok(SvcListResult { services, total })
+    if let Some(expected) = unit_file_filter {
+        let mut extra: Vec<&str> = unit_file_states
+            .iter()
+            .filter(|(name, state)| {
+                state.as_str() == expected && !name.ends_with('@') && !seen.contains(name.as_str())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        extra.sort_unstable();
+        for name in extra {
+            services.push(SvcStatus {
+                name: name.to_string(),
+                active: false,
+                enabled: expected == "enabled",
+                state: SvcState::Stopped,
+                pid: None,
+                uptime_secs: None,
+                memory_bytes: None,
+                description: None,
+                recent_logs: vec![],
+            });
+        }
+    }
+
+    services
 }
 
 /// Parse a single line from `systemctl list-units --no-legend` output.
@@ -652,5 +783,60 @@ mod tests {
     fn test_validate_state_filter_shell_metachar() {
         assert!(validate_state_filter("running;evil").is_err());
         assert!(validate_state_filter("").is_err());
+    }
+
+    #[test]
+    fn test_parse_unit_file_states_and_build_svc_list_enriches_enabled() {
+        let list_units = "\
+sshd.service loaded active running OpenSSH server daemon
+crond.service loaded active running Command Scheduler
+nginx.service loaded inactive dead The nginx HTTP server
+getty@tty1.service loaded active running Getty on tty1
+";
+        let unit_files = "\
+sshd.service enabled enabled
+crond.service enabled enabled
+nginx.service disabled disabled
+chronyd.service enabled enabled
+getty@.service enabled enabled
+dbus.service static -
+";
+        let states = parse_unit_file_states(unit_files);
+        assert_eq!(states.get("sshd").map(String::as_str), Some("enabled"));
+        assert_eq!(states.get("nginx").map(String::as_str), Some("disabled"));
+        assert_eq!(states.get("dbus").map(String::as_str), Some("static"));
+
+        // Unfiltered list enriches enabled accurately from unit-file states (including template instances).
+        let all = build_svc_list(list_units, &states, None);
+        let by_name: HashMap<&str, bool> =
+            all.iter().map(|s| (s.name.as_str(), s.enabled)).collect();
+        assert_eq!(by_name.get("sshd"), Some(&true));
+        assert_eq!(by_name.get("crond"), Some(&true));
+        assert_eq!(by_name.get("nginx"), Some(&false));
+        assert_eq!(by_name.get("getty@tty1"), Some(&true));
+
+        // --state enabled returns loaded enabled units + unloaded concrete enabled units, excluding templates & disabled.
+        let enabled = build_svc_list(list_units, &states, Some("enabled"));
+        let enabled_names: Vec<&str> = enabled.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            enabled_names,
+            vec!["sshd", "crond", "getty@tty1", "chronyd"]
+        );
+        assert!(enabled.iter().all(|s| s.enabled));
+        let chronyd = enabled.iter().find(|s| s.name == "chronyd").unwrap();
+        assert!(!chronyd.active);
+        assert_eq!(chronyd.state, SvcState::Stopped);
+
+        // --state disabled filters to disabled units only.
+        let disabled = build_svc_list(list_units, &states, Some("disabled"));
+        let disabled_names: Vec<&str> = disabled.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(disabled_names, vec!["nginx"]);
+        assert!(!disabled[0].enabled);
+
+        // --state static returns unloaded static concrete units too.
+        let static_units = build_svc_list(list_units, &states, Some("static"));
+        let static_names: Vec<&str> = static_units.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(static_names, vec!["dbus"]);
+        assert!(!static_units[0].enabled);
     }
 }
