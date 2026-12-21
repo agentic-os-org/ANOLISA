@@ -280,19 +280,23 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
         if !self.provider.observed_mode() {
             return Err(crate::backend::observed_target_unavailable());
         }
+        // 只复用同一个内核根的登记。实例换代时，旧绑定的清理不能阻塞新根。
         let id = self
             .targets
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or_else(Uuid::new_v4);
+            .values()
+            .find(|target| {
+                target.kernel_boot_id == request.kernel_boot_id
+                    && target.hierarchy == request.hierarchy
+                    && target.cgroup_id == request.cgroup_id
+            })
+            .map_or_else(Uuid::new_v4, |target| target.registration_id);
         let registration = self.provider.register_observed(&request, id)?;
         let target = registration.target().clone();
         if let Some(previous) = self.targets.get(&id) {
             if previous != &target {
                 return Err(failure(
                     "registration_conflict",
-                    "release the previous business root first",
+                    "registered root belongs to a different instance or view",
                 ));
             }
             self.guard.verify_registration(id).map_err(guard_error)?;
