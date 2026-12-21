@@ -53,7 +53,7 @@ class OpenClawPrecheckTests(unittest.TestCase):
             *options,
         ]
 
-        def command_output(command: list[str]) -> str:
+        def command_output(command: list[str], *, require_success: bool = False) -> str:
             return "22" if command[0] == "node" and "-p" in command else "test-version"
 
         output = io.StringIO()
