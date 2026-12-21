@@ -603,6 +603,7 @@ async fn run_binary_scenario(configure_admin: bool) {
         return;
     }
     wait_for_socket(&mut running).await;
+    assert!(data_dir.join("policy-state.db").is_file());
     // DPROC-UDS-001: local users can reach the service; PAP still requires an administrator.
     assert_eq!(
         std::fs::metadata(&running.socket_path).unwrap().mode() & 0o7777,

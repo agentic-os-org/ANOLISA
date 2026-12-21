@@ -113,10 +113,10 @@ Rust V2 clients verify the connected daemon's kernel peer UID is 0 before sendin
 The source-built Rust `agent-sec-cli` provides nine Policy, Scope and Binding administration
 commands through `asc-daemon`. See the [command reference](../../docs/user-guide/en/agent-sec-core/policy-cli.md)
 and [V2 workspace](v2/README.md). PAP state persists in SQLite; Binding acceptance does not imply enforcement.
-The default Policy database can fall back to `/var/lib/agent-sec/policy` when its
-`/var/log/agent-sec` ancestors are unsafe; owned leaf permissions are repaired to 0700.
-Conflicting or bypassed existing databases
-refuse startup; explicit `AGENT_SEC_DATA_DIR` remains a fixed path. See
+New Policy databases use `/var/lib/agent-sec/policy`. The daemon keeps a safe
+existing database under `/var/log/agent-sec`. An unsafe legacy database or
+databases in both locations prevent startup. A nonempty `AGENT_SEC_DATA_DIR`
+selects a fixed directory. See
 [Policy storage](../../docs/user-guide/en/agent-sec-core/policy-cli.md#policy-database-location).
 PolicyTemplates are reusable policies with general rules; the PEP Translator
 supports native JSON file-deletion block rules. Policy create/update reads raw Cedar files by

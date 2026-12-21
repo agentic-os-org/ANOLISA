@@ -58,7 +58,9 @@ def test_dproc_013_systemd_lifecycle(request):
         audit = Path("/var/log") / name
         config = staging / "skillsec.json"
         config.write_text(
-            json.dumps({"stateDir": str(state), "enableDefaultSkillDirs": False})
+            json.dumps(
+                {"stateDir": str(state / "skillsec"), "enableDefaultSkillDirs": False}
+            )
         )
         config.chmod(0o600)
         unit_path = Path("/run/systemd/system") / unit
@@ -67,14 +69,13 @@ def test_dproc_013_systemd_lifecycle(request):
         rendered = rendered.replace(
             "RuntimeDirectory=agent-sec-core", f"RuntimeDirectory={runtime.name}"
         )
-        rendered = rendered.replace(
-            "StateDirectory=agent-sec/skillsec", f"StateDirectory={name}"
-        )
+        rendered = rendered.replace("agent-sec/skillsec", f"{name}/skillsec")
+        rendered = rendered.replace("agent-sec/policy", f"{name}/policy")
         rendered = rendered.replace("LogsDirectory=agent-sec", f"LogsDirectory={name}")
         rendered = rendered.replace(
             " serve\n",
             f" serve --socket {endpoint} --skillsec-config {config}\n"
-            f"Environment=AGENT_SEC_DATA_DIR={audit}\n",
+            f"Environment=AGENT_SEC_DATA_DIR={state}/policy\n",
         )
 
         def ctl(*args, check=True):
@@ -122,7 +123,9 @@ def test_dproc_013_systemd_lifecycle(request):
             assert runtime.stat().st_mode & 0o777 == 0o755
             assert endpoint.stat().st_mode & 0o777 == 0o666
             lock_inode = (runtime / "daemon.lock").stat().st_ino
-            with (audit / "policy-state.db").open("rb") as database:
+            for leaf in (state / "skillsec", state / "policy"):
+                assert leaf.stat().st_mode & 0o777 == 0o700
+            with (state / "policy/policy-state.db").open("rb") as database:
                 assert database.read(16) == b"SQLite format 3\x00"
             print(
                 "PASS foreground PID, runtime identity/modes, RPC and SQLite database",
