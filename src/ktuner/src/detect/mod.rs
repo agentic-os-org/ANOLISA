@@ -1491,7 +1491,7 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
     // bridge whose only port is one — shows the same fixed rate, so the skip
     // below is transitive (see the propagation after the loop).
     let mut plumbing: Vec<String> = Vec::new();
-    let mut kept: Vec<(String, u64, Vec<String>)> = Vec::new();
+    let mut kept = Vec::new();
 
     if let Ok(entries) = fs::read_dir(net_dir) {
         let entries: Vec<fs::DirEntry> = entries.filter_map(|e| e.ok()).collect();
@@ -1560,7 +1560,8 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
                 continue;
             }
 
-            kept.push((name, speed_mbps, lower_link_names(&entry.path())));
+            let lowers = lower_link_names(&entry.path());
+            kept.push((NetInfo { name, speed_mbps }, lowers, entry.path()));
         }
 
         // The skip is transitive because the rate is. A VLAN and a bridge do
@@ -1584,29 +1585,78 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
         // in the list with its own rate. A genuinely faster bridge (25/40 G)
         // does not equal the veth default and keeps its reading.
         loop {
-            let mut survivors: Vec<(String, u64, Vec<String>)> = Vec::new();
-            let mut dropped = false;
-            for (name, speed_mbps, lowers) in kept {
-                let plumbing_reading = lowers.iter().any(|lower| plumbing.contains(lower));
-                if !lowers.is_empty()
-                    && (lowers.iter().all(|lower| plumbing.contains(lower))
-                        || (speed_mbps == VETH_SPEED_MBPS && plumbing_reading))
+            let mut dropped = Vec::new();
+            for (net, lowers, dir) in &kept {
+                if !lowers.iter().any(|lower| plumbing.contains(lower)) {
+                    continue;
+                }
+                let is_bond = dir.join("bonding").is_dir();
+                // bond_ethtool_get_link_ksettings can SUM transmitting ports
+                // (Linux v6.6 drivers/net/bonding/bond_main.c:5337-5357).
+                // A 1 GbE port plus a veth can therefore report 11000. A
+                // standby veth need not contribute at all. Check whether the
+                // remaining ports could supply the reported aggregate. A
+                // bridge over that bond can inherit the same inflated speed
+                // even with another real port, but takes a maximum, not a sum.
+                let exceeds_ports = || {
+                    let limit = lowers
+                        .iter()
+                        .filter(|lower| !plumbing.contains(lower))
+                        .try_fold(0_u64, |sum, lower| {
+                            // A down member can stay attached with unreadable
+                            // speed. It cannot transmit, so it adds zero.
+                            if is_bond && bond_member_inactive(&net_dir.join(lower)) {
+                                return Some(sum);
+                            }
+                            let (port, ..) = kept.iter().find(|(p, ..)| p.name == *lower)?;
+                            // An unknown rate on a possible contributor still
+                            // prevents us from bounding the aggregate.
+                            (port.speed_mbps > 0).then(|| {
+                                if is_bond {
+                                    sum.saturating_add(port.speed_mbps)
+                                } else {
+                                    sum.max(port.speed_mbps)
+                                }
+                            })
+                        });
+                    limit.is_some_and(|max| net.speed_mbps > max)
+                };
+                // Two 5 GbE ports can also supply exactly 10000. When the
+                // virtual members are all down or on standby, none supplied
+                // that reading. Unknown state keeps the existing filter.
+                let fixed_virtual_rate = net.speed_mbps == VETH_SPEED_MBPS
+                    && (!is_bond
+                        || lowers.iter().any(|lower| {
+                            plumbing.contains(lower) && !bond_member_inactive(&net_dir.join(lower))
+                        }));
+                if lowers.iter().all(|lower| plumbing.contains(lower))
+                    || fixed_virtual_rate
+                    || (net.speed_mbps >= VETH_SPEED_MBPS
+                        && (is_bond || dir.join("bridge").is_dir())
+                        && exceeds_ports())
                 {
-                    plumbing.push(name);
-                    dropped = true;
-                } else {
-                    survivors.push((name, speed_mbps, lowers));
+                    // Hide the raw rate from upper links, but keep the part
+                    // verified on the bond itself for multi-port tuning.
+                    if is_bond && net.speed_mbps > VETH_SPEED_MBPS {
+                        if let Some(speed_mbps) =
+                            physical_bond_sum(dir, lowers, &plumbing, net.speed_mbps)
+                        {
+                            nets.push(NetInfo {
+                                name: net.name.clone(),
+                                speed_mbps,
+                            });
+                        }
+                    }
+                    dropped.push(net.name.clone());
                 }
             }
-            kept = survivors;
-            if !dropped {
+            if dropped.is_empty() {
                 break;
             }
+            kept.retain(|(net, ..)| !dropped.contains(&net.name));
+            plumbing.extend(dropped);
         }
-        nets.extend(
-            kept.into_iter()
-                .map(|(name, speed_mbps, _)| NetInfo { name, speed_mbps }),
-        );
+        nets.extend(kept.into_iter().map(|(net, ..)| net));
     }
 
     Ok(nets)
@@ -1738,6 +1788,50 @@ fn has_lower_link(dir: &Path) -> bool {
             .filter_map(|e| e.ok())
             .any(|entry| entry.file_name().to_string_lossy().starts_with("lower_"))
     })
+}
+
+/// Recover a real aggregate only if the active members reproduce the kernel
+/// reading exactly. A single port already has its own inventory entry.
+fn physical_bond_sum(
+    bond: &Path,
+    lowers: &[String],
+    excluded: &[String],
+    reported: u64,
+) -> Option<u64> {
+    let mut physical = 0_u64;
+    let mut fastest = 0;
+    let mut total = 0_u64;
+    for name in lowers {
+        let port = bond.join(format!("lower_{name}"));
+        let status = port.join("bonding_slave");
+        let state = fs::read_to_string(status.join("state")).ok()?;
+        let link = fs::read_to_string(status.join("mii_status")).ok()?;
+        match (state.trim(), link.trim()) {
+            ("backup", _) | (_, "down") => continue,
+            ("active", "up") => {}
+            _ => return None,
+        }
+        let speed = read_speed_mbps(&port);
+        if speed == 0 {
+            return None;
+        }
+        total = total.checked_add(speed)?;
+        if !excluded.contains(name) {
+            if !port.join("device").exists() {
+                return None;
+            }
+            physical += speed;
+            fastest = fastest.max(speed);
+        }
+    }
+    (reported == total && physical > fastest).then_some(physical)
+}
+
+/// Linux excludes backup and down members from the sum (`bond_slave_can_tx`).
+fn bond_member_inactive(dir: &Path) -> bool {
+    let status = dir.join("bonding_slave");
+    fs::read_to_string(status.join("mii_status")).is_ok_and(|s| s.trim() == "down")
+        || fs::read_to_string(status.join("state")).is_ok_and(|s| s.trim() == "backup")
 }
 
 /// The names of the devices `dir`'s interface reports the link state of: its
@@ -4438,6 +4532,175 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mixed_bond_rejects_a_virtual_rate_but_keeps_a_real_aggregate() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_mixed_bond_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let link = |name: &str, speed: u64| {
+            let path = dir.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("speed"), speed.to_string()).unwrap();
+            path
+        };
+        let eth0 = link("eth0", 1000);
+        let veth = link("veth0", 10000);
+        let bond = link("uplink", 11000);
+        fs::create_dir(bond.join("bonding")).unwrap();
+        symlink(&eth0, bond.join("lower_eth0")).unwrap();
+        symlink(&veth, bond.join("lower_veth0")).unwrap();
+        let vlan = link("uplink.42", 11000);
+        symlink(&bond, vlan.join("lower_uplink")).unwrap();
+
+        let mut info = info_with_processes(&[]);
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 1000);
+        assert_eq!(info.network.len(), 1);
+        assert_eq!(info.network[0].name, "eth0");
+
+        // A standby virtual port need not contribute to the reading. Keep
+        // the sum of both real members, even when it exceeds either one.
+        let eth1 = link("eth1", 25000);
+        symlink(&eth1, bond.join("lower_eth1")).unwrap();
+        for path in [&bond, &vlan] {
+            fs::write(path.join("speed"), "26000").unwrap();
+        }
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 26000);
+        assert_eq!(info.network.len(), 4);
+
+        // An unreadable member speed leaves the upper bound unknown.
+        fs::remove_file(eth1.join("speed")).unwrap();
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 26000);
+        assert_eq!(info.network.len(), 4);
+
+        // A port that stays enslaved after "ip link set eth1 down" no
+        // longer contributes, even though sysfs cannot report its speed.
+        for path in [&bond, &vlan] {
+            fs::write(path.join("speed"), "11000").unwrap();
+        }
+        let status = eth1.join("bonding_slave");
+        fs::create_dir(&status).unwrap();
+        for (link, state, expected) in [
+            ("down", "active", 1000),
+            ("up", "backup", 1000),
+            ("up", "active", 11000),
+        ] {
+            fs::write(status.join("mii_status"), link).unwrap();
+            fs::write(status.join("state"), state).unwrap();
+            info.network = read_network_info_from(&dir).unwrap();
+            assert_eq!(info.max_net_speed(), expected, "{link} {state}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_bond_keeps_ten_gigabits_when_the_virtual_member_is_down() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_bond_state_{}", std::process::id()));
+        let bond = dir.join("agg");
+        fs::create_dir_all(bond.join("bonding")).unwrap();
+        fs::write(bond.join("speed"), "10000").unwrap();
+        for (name, speed) in [("eth0", "5000"), ("eth1", "5000"), ("veth0", "10000")] {
+            let port = dir.join(name);
+            fs::create_dir_all(port.join("bonding_slave")).unwrap();
+            fs::write(port.join("speed"), speed).unwrap();
+            symlink(&port, bond.join(format!("lower_{name}"))).unwrap();
+        }
+
+        let status = dir.join("veth0/bonding_slave");
+        let mut info = info_with_processes(&[]);
+        for (link, state, expected) in [
+            ("down", "active", 10000),
+            ("up", "backup", 10000),
+            ("up", "active", 5000),
+            ("unknown", "unknown", 5000),
+        ] {
+            fs::write(status.join("mii_status"), link).unwrap();
+            fs::write(status.join("state"), state).unwrap();
+            info.network = read_network_info_from(&dir).unwrap();
+            assert_eq!(info.max_net_speed(), expected, "{link} {state}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_bond_rejects_an_inherited_rate_on_a_second_bridge_port() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_bond_bridge_{}", std::process::id()));
+        let link = |name: &str, rate: &str, lowers: &[&str]| {
+            let path = dir.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("speed"), rate).unwrap();
+            for lower in lowers {
+                symlink(dir.join(lower), path.join(format!("lower_{lower}"))).unwrap();
+            }
+            path
+        };
+        link("eth0", "1000", &[]);
+        let other = link("eth1", "1000", &[]);
+        link("veth0", "10000", &[]);
+        let bond = link("agg", "11000", &["eth0", "veth0"]);
+        fs::create_dir(bond.join("bonding")).unwrap();
+        link("agg.7", "11000", &["agg"]);
+        let bridge = link("uplinks", "11000", &["agg.7", "eth1"]);
+        fs::create_dir(bridge.join("bridge")).unwrap();
+        let upper = link("uplinks.9", "11000", &["uplinks"]);
+
+        let mut info = info_with_processes(&[]);
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 1000);
+        assert_eq!(info.network.len(), 2);
+
+        // A faster port can supply the bridge's actual maximum.
+        for path in [other, bridge, upper] {
+            fs::write(path.join("speed"), "25000").unwrap();
+        }
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 25000);
+        assert_eq!(info.network.len(), 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_bond_preserves_the_verified_active_sum() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_bond_sum_{}", std::process::id()));
+        let bond = dir.join("agg");
+        fs::create_dir_all(bond.join("bonding")).unwrap();
+        fs::write(bond.join("speed"), "20000").unwrap();
+        for (name, speed) in [("eth0", "5000"), ("eth1", "5000"), ("veth0", "10000")] {
+            let port = dir.join(name);
+            let state = port.join("bonding_slave");
+            fs::create_dir_all(&state).unwrap();
+            if name != "veth0" {
+                fs::create_dir(port.join("device")).unwrap();
+            }
+            fs::write(port.join("speed"), speed).unwrap();
+            fs::write(state.join("state"), "active").unwrap();
+            fs::write(state.join("mii_status"), "up").unwrap();
+            symlink(&port, bond.join(format!("lower_{name}"))).unwrap();
+        }
+        let mut info = info_with_processes(&[]);
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 10000);
+
+        // A stale rate or uncertain member state cannot certify the sum.
+        fs::write(bond.join("speed"), "19000").unwrap();
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 5000);
+        fs::write(bond.join("speed"), "20000").unwrap();
+        fs::write(dir.join("eth1/bonding_slave/state"), "backup").unwrap();
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 5000);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
