@@ -449,6 +449,14 @@ async fn run(
                     mount_file::validate_options(args)?;
                 }
                 let inputs = if let Some(file) = mount_file {
+                    // Config validation walks every mountpoint component.
+                    // A dead endpoint would fail that walk with ENOTCONN.
+                    if !options.managed
+                        && managed::worker_fsname().is_none()
+                        && file.mountpoint.is_absolute()
+                    {
+                        skillfs_fuse::cleanup_stale_mount(&file.mountpoint)?;
+                    }
                     let file = file.validate()?;
                     options.config = None;
                     // Package-only mounts use the first package for managed
@@ -1225,6 +1233,12 @@ async fn cmd_mount(
         }
     }
 
+    let managed_worker = managed::worker_fsname().is_some();
+    // A disconnected in-place mount also hides its source directory.
+    if source == mountpoint && !managed_worker {
+        skillfs_fuse::cleanup_stale_mount(&mountpoint)?;
+    }
+
     // Validate source directory
     if !source.exists() {
         return Err(format!("Source directory does not exist: {}", source.display()).into());
@@ -1457,6 +1471,9 @@ async fn cmd_mount(
     // already equal the source (which was checked above), so this branch
     // only ever runs in compat mode where a fresh dedicated mountpoint is
     // the expected ergonomic.
+    if mount_file.is_none() && source != mountpoint && !managed_worker {
+        skillfs_fuse::cleanup_stale_mount(&mountpoint)?;
+    }
     if !mountpoint.exists() {
         info!("creating mount point directory");
         std::fs::create_dir_all(&mountpoint)?;
@@ -2139,6 +2156,9 @@ async fn cmd_mount(
         eprintln!();
     }
 
+    // Resolve aliases before the FUSE overlay hides the original directory.
+    let mountpoint_for_signal = mountpoint.canonicalize()?;
+
     // Write PID file so the process can be managed without shell job control.
     // e.g. `kill -TERM $(cat /tmp/skillfs.pid)` to unmount cleanly.
     if let Some(ref pid_path) = pid_file {
@@ -2147,9 +2167,6 @@ async fn cmd_mount(
             .map_err(|e| format!("failed to write pid file '{}': {}", pid_path.display(), e))?;
         info!(path = %pid_path.display(), pid, "wrote PID file");
     }
-
-    // Capture the mountpoint for signal-triggered cleanup.
-    let mountpoint_for_signal = mountpoint.clone();
 
     // Package W1 source drift observer wiring. Best-effort and visibility-only.
     //
@@ -2600,26 +2617,16 @@ async fn cmd_mount(
         }
     }
 
-    /// Trigger a clean FUSE unmount by calling fusermount3 -u.
-    /// This causes fuser::mount2 event loop to exit, which unblocks the
-    /// spawn_blocking thread and allows the process to exit cleanly.
-    ///
-    /// The mountpoint is passed as the raw OS string, like every other
-    /// unmount call site in this change: a lossy UTF-8 view of an
-    /// invalid-byte mountpoint names a different (U+FFFD-mangled,
-    /// nonexistent) path, so fusermount3 would unmount nothing, the
-    /// mount would stay live, and the blocking FUSE task would keep the
-    /// process from exiting after the handler returns.
-    fn trigger_unmount(mountpoint: &std::path::Path) {
+    fn trigger_unmount(mountpoint: &Path, managed_worker: bool) {
         if !managed::worker_may_unmount(mountpoint) {
             return;
         }
-        let output = std::process::Command::new("fusermount3")
-            .arg("-u")
-            .arg(mountpoint.as_os_str())
-            .output();
-        if !output.as_ref().is_ok_and(|output| output.status.success()) {
-            warn!(mountpoint = %mountpoint.display(), ?output, "signal-triggered FUSE unmount failed");
+        // Managed stop owns retries. A busy worker must keep serving
+        // its backing root and control socket until stop succeeds.
+        if let Err(error) =
+            skillfs_fuse::MountHandle::unmount_foreground(mountpoint, managed_worker)
+        {
+            warn!(mountpoint = %mountpoint.display(), %error, "signal-triggered FUSE unmount failed");
         }
     }
 
@@ -2633,15 +2640,29 @@ async fn cmd_mount(
                 _ = term.recv() => info!("received SIGTERM, unmounting"),
             }
         } => {
-            trigger_unmount(&mountpoint_for_signal);
-            // A busy mount still serves requests and needs its control plane.
-            mount_task.await
+            let shutdown = async {
+                tokio::task::spawn_blocking(move || trigger_unmount(&mountpoint_for_signal, managed_worker)).await?;
+                mount_task.await
+            };
+            if managed_worker {
+                shutdown.await
+            } else {
+                // Include helper execution and allow open handles to drain
+                // after lazy detach. A running spawn_blocking task cannot be
+                // aborted. Returning an error after cleanup makes main exit
+                // without waiting on it again during Tokio runtime drop.
+                tokio::time::timeout(std::time::Duration::from_secs(5), shutdown)
+                    .await
+                    .unwrap_or_else(|_| Ok(Err(FuseErr::UnmountFailed(
+                        "FUSE session did not exit within 5 seconds of the signal".into(),
+                    ))))
+            }
         }
     };
     let result = joined.unwrap_or_else(|error| Err(FuseErr::MountFailed(error.to_string())));
 
-    // Mount exited on its own (FUSE event loop returned). Stop heartbeats.
     heartbeat_handle.abort();
+    let _ = heartbeat_handle.await;
 
     // Make sure the drift watcher does not outlive the mount it was paired
     // with: shut it down explicitly so the underlying notify watcher and the
