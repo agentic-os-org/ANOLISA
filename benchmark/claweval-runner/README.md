@@ -393,7 +393,7 @@ and preserves its metadata/grouping/order.
 | `scripts/configure_model.py` | Configure model API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
 | `scripts/run_integration_test.py` | End-to-end integration test with timestamp & score checks |
-| `scripts/run_task_compare.py` | Run a task in native + ce-runner modes for comparison |
+| `scripts/run_task_compare.py` | Compare native and ce-runner traces. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |
 | `scripts/analyze.py` | Analyze batch trace artifacts. With no raw JSONL traces, rebuild summaries from `batch_results.json` and any saved per-trial reports without judge credentials. |
