@@ -1015,6 +1015,53 @@ mod tests {
     }
 
     #[test]
+    fn local_preflight_reports_persisted_disabled_intent_after_reinstall() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.ops");
+        let state_dir = temporary.path().join("states");
+        let installer =
+            ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
+        let first = installer.preflight_path_copy(&source).unwrap();
+        assert_eq!(first.expected_desired_state, "enabled");
+        installer
+            .commit(&first.operation_id, &first.capability_fingerprint)
+            .unwrap();
+        state::set_enabled(
+            "example.ops",
+            false,
+            Some(&state_dir),
+            &installer.store.lock(STORE_LOCK_TIMEOUT).unwrap(),
+        )
+        .unwrap();
+        installer.uninstall("example.ops").unwrap();
+
+        let system_dir = temporary.path().join("system");
+        fs::create_dir_all(&system_dir).unwrap();
+        for (label, reinstall) in [
+            ("install", installer.preflight_path_copy(&source).unwrap()),
+            ("link", installer.preflight_link(&source).unwrap()),
+        ] {
+            assert_eq!(reinstall.expected_desired_state, "disabled", "{label}");
+            installer
+                .commit(&reinstall.operation_id, &reinstall.capability_fingerprint)
+                .unwrap();
+            let mut manager = super::super::manager::ExtensionManager::new_isolated_with_state(
+                PathBuf::from("/workspace"),
+                Some(temporary.path().join("extensions")),
+                Some(system_dir.clone()),
+                state_dir.clone(),
+            );
+            manager.refresh();
+            assert_eq!(
+                manager.list()[0].desired_state,
+                super::super::DesiredState::Disabled,
+                "{label}"
+            );
+            installer.uninstall("example.ops").unwrap();
+        }
+    }
+
+    #[test]
     fn failed_commit_discards_journal_before_later_operations() {
         let temporary = tempfile::tempdir().unwrap();
         let source = source_package(temporary.path(), "example.failed");
