@@ -693,6 +693,82 @@ fn registry_extensions_path_copy_requires_preflight_commit() {
 }
 
 #[test]
+fn registry_path_copy_reinstall_preflight_reports_persisted_disabled_intent() {
+    let home = tempfile::tempdir().expect("temp home");
+    let source_root = tempfile::tempdir().expect("temp source");
+    std::fs::write(
+        source_root.path().join("cosh-extension.json"),
+        r#"{
+            "schemaVersion":1,
+            "name":"example.ops",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"}
+        }"#,
+    )
+    .unwrap();
+    let preflight = |home: &Path| {
+        run_registry_request_with_context(
+            "extensions",
+            "install-preflight",
+            serde_json::json!({"source": source_root.path()}),
+            home,
+            None,
+        )
+    };
+    let commit = |preflight: &Value, home: &Path| {
+        run_registry_request_with_context(
+            "extensions",
+            "commit",
+            serde_json::json!({
+                "operation_id": preflight["data"]["operation_id"],
+                "fingerprint": preflight["data"]["capability_fingerprint"],
+            }),
+            home,
+            None,
+        )
+    };
+
+    let first = preflight(home.path());
+    assert_eq!(
+        first["data"]["expected_desired_state"], "enabled",
+        "{first}"
+    );
+    assert_eq!(commit(&first, home.path())["success"], true);
+
+    let disabled = run_registry_request_with_context(
+        "extensions",
+        "disable",
+        serde_json::json!({"name":"example.ops"}),
+        home.path(),
+        None,
+    );
+    assert_eq!(disabled["success"], true, "{disabled}");
+    let removed = run_registry_request_with_context(
+        "extensions",
+        "uninstall",
+        serde_json::json!({"name":"example.ops"}),
+        home.path(),
+        None,
+    );
+    assert_eq!(removed["success"], true, "{removed}");
+
+    let reinstall = preflight(home.path());
+    assert_eq!(reinstall["success"], true, "{reinstall}");
+    let committed = commit(&reinstall, home.path());
+    assert_eq!(committed["success"], true, "{committed}");
+    let relisted =
+        run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
+    assert_eq!(
+        reinstall["data"]["expected_desired_state"], "disabled",
+        "{reinstall}"
+    );
+    assert_eq!(
+        relisted["data"][0]["desired_state"], "disabled",
+        "{relisted}"
+    );
+}
+
+#[test]
 fn registry_commit_rolls_back_when_required_runtime_health_fails() {
     let home = tempfile::tempdir().expect("temp home");
     let source_root = tempfile::tempdir().expect("temp source");
