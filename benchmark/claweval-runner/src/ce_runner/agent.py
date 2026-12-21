@@ -26,6 +26,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -473,7 +474,7 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
         message = (
             f"{message}\n\n--- attachment: {att_path.name} ---\n{body}"
         )
-    result_json = f"/tmp/openclaw_agent_result_{session_id}.json"
+    result_path = f"/tmp/openclaw_agent_result_{session_id}.json"
     err_log = f"/tmp/openclaw_agent_{session_id}.err"
 
     # Process timeout = agent timeout + 60s grace for gateway response + cleanup
@@ -491,7 +492,7 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
         cmd.extend(["--agent", agent_id])
 
     timed_out = False
-    with open(result_json, "w") as out, open(err_log, "w") as err:
+    with open(result_path, "w") as out, open(err_log, "w") as err:
         proc = subprocess.Popen(cmd, stdout=out, stderr=err,
                                 start_new_session=True)
         try:
@@ -520,6 +521,10 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
         return ""
 
+    result_json = _completed_cli_result(result_path)
+    if result_json is None:
+        return ""
+
     # Extract actual session ID and find the session file
     actual_session_id = _extract_session_id_from_result(result_json)
     session_file = _find_session_file(actual_session_id or session_id,
@@ -529,19 +534,37 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     return session_file
 
 
-def _extract_session_id_from_result(result_json: str) -> str:
-    """Extract actual session ID from openclaw agent result JSON."""
+def _completed_cli_result(result_path: str) -> dict[str, Any] | None:
+    """Return None for an explicit turn failure, even when the CLI exited zero."""
     try:
-        with open(result_json) as f:
+        with open(result_path, encoding="utf-8") as f:
             data = json.load(f)
-        return (
-            data.get("result", {})
-                .get("meta", {})
-                .get("agentMeta", {})
-                .get("sessionId", "")
-        )
-    except Exception:
-        return ""
+    except (OSError, ValueError):
+        # Keep transcript lookup for CLI versions without usable JSON.
+        return {}
+
+    # Gateway replies wrap the result. Embedded fallback writes it directly.
+    reply = data.get("result", data) if isinstance(data, dict) else None
+    meta = reply.get("meta") if isinstance(reply, dict) else None
+    if not isinstance(meta, dict):
+        return {}
+
+    reason = meta.get("stopReason")
+    if meta.get("aborted") is True or reason == "aborted":
+        _set_agent_error("cli_turn_aborted")
+        return None
+    error = meta.get("error")
+    kind = error.get("kind") if isinstance(error, dict) else None
+    if reason == "error" or (isinstance(kind, str) and kind.strip()):
+        _set_agent_error("cli_turn_error")
+        return None
+    return reply
+
+
+def _extract_session_id_from_result(result_json: dict[str, Any]) -> str:
+    agent_meta = result_json.get("meta", {}).get("agentMeta")
+    sid = agent_meta.get("sessionId") if isinstance(agent_meta, dict) else None
+    return sid if isinstance(sid, str) else ""
 
 
 def _session_jsonl_files(sdir: Path) -> list[Path]:
@@ -747,7 +770,7 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
 
     Returns session file path or empty string on failure.
     """
-    result_json = f"/tmp/openclaw_agent_result_{session_id}_cont.json"
+    result_path = f"/tmp/openclaw_agent_result_{session_id}_cont.json"
     err_log = f"/tmp/openclaw_agent_{session_id}_cont.err"
 
     # The gateway may choose its own session ID. Keep the trial ID for log cleanup.
@@ -767,7 +790,7 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
 
     _clear_agent_error()
     timed_out = False
-    with open(result_json, "w") as out, open(err_log, "w") as err:
+    with open(result_path, "w") as out, open(err_log, "w") as err:
         proc = subprocess.Popen(cmd, stdout=out, stderr=err,
                                 start_new_session=True)
         try:
@@ -794,6 +817,10 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
         return ""
     elif rc is not None and rc != 0:
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
+        return ""
+
+    result_json = _completed_cli_result(result_path)
+    if result_json is None:
         return ""
 
     actual_id = _extract_session_id_from_result(result_json)
