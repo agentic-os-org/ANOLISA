@@ -18,7 +18,7 @@ INSTALL_DEPS_SH = (
 )
 
 KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
-REAL_TOOLS = ("grep",)
+REAL_TOOLS = ("grep", "dirname")
 
 
 def run_install_deps(root: Path, bash: str, *, build_dir_mode: str) -> subprocess.CompletedProcess[str]:
@@ -73,6 +73,7 @@ def run_install_deps(root: Path, bash: str, *, build_dir_mode: str) -> subproces
     else:
         raise ValueError(f"unsupported build_dir_mode: {build_dir_mode}")
 
+    shutil.copy(INSTALL_DEPS_SH.with_name("packages.sh"), root)
     source = INSTALL_DEPS_SH.read_text(encoding="utf-8")
     source = source.replace('[ "$EUID" -ne 0 ]', "false")
     source = source.replace("/etc/os-release", str(root / "etc" / "os-release"))

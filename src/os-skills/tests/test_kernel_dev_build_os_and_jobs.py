@@ -3,6 +3,7 @@
 """Regression tests for build-kernel.sh OS release fallback and PARALLEL_JOBS validation."""
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -40,7 +41,10 @@ def _build_stub_environment(
         _write_executable(fake_bin / tool, f'#!/bin/sh\necho "{tool} $*" >> "{call_log}"\nexit 1\n')
 
     env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+    for tool in ("bash", "dirname", "grep", "cut", "tr", "cat", "ps", "head", "tail"):
+        if not (fake_bin / tool).exists():
+            (fake_bin / tool).symlink_to(shutil.which(tool))
+    env["PATH"] = str(fake_bin)
     env["LC_ALL"] = "C"
     if os_release_file is not None:
         env["OS_RELEASE_FILE"] = str(os_release_file)

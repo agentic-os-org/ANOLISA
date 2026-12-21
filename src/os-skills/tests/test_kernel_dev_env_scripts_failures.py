@@ -22,7 +22,7 @@ VERIFY_ENV_SH = SCRIPTS_DIR / "verify-env.sh"
 INSTALL_DEPS_SH = SCRIPTS_DIR / "install-deps.sh"
 KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
 VERIFY_REAL_TOOLS = ("grep", "cut", "head", "readlink", "ls", "wc", "mktemp", "cat", "rm")
-INSTALL_REAL_TOOLS = ("grep",)
+INSTALL_REAL_TOOLS = ("grep", "dirname")
 
 DEFAULT_UNAME = (
     "#!/bin/sh\ncase \"$1\" in\n"
@@ -179,6 +179,7 @@ def run_install(
         DEFAULT_OS_RELEASE if os_release is None else os_release, encoding="utf-8", newline="\n",
     )
     _populate_build_dir(root, build_dir_mode)
+    shutil.copy(SCRIPTS_DIR / "packages.sh", root)
     src = INSTALL_DEPS_SH.read_text(encoding="utf-8")
     if bypass_root:
         src = src.replace('[ "$EUID" -ne 0 ]', "false")
@@ -438,7 +439,7 @@ class TestInstallDepsFailures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proc = run_install(Path(tmp).resolve(), self.bash, omit_stubs=("yum",))
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            self.assertIn("neither yum nor dnf", proc.stderr)
+            self.assertIn("no supported package manager found", proc.stderr)
             self.assertNotIn("Installing common dependencies", proc.stdout)
         with tempfile.TemporaryDirectory() as tmp:
             proc = run_install(Path(tmp).resolve(), self.bash, stub_overrides={"yum": "#!/bin/sh\nexit 42\n"})

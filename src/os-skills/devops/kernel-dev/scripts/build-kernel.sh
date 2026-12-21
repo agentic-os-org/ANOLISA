@@ -94,18 +94,23 @@ validate_parallel_jobs() {
 install_deps() {
     step "Installing Build Dependencies"
     
-    local deps=(
-        gcc gcc-c++ make binutils
-        flex bison
-        libelf-devel openssl-devel ncurses-devel
-        pahole perl python3 python3-devel
-        git ccache dwarves wget curl kmod
-        rpm-build rpmdevtools yum-utils
-    )
-    
-    info "Installing packages: ${deps[*]}"
-    if ! $SUDO_CMD yum install -y "${deps[@]}" > /dev/null 2>&1; then
-        error "Failed to install required build dependencies"
+    # shellcheck source-path=SCRIPTDIR source=packages.sh
+    source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+    local PKG_MGR
+    PKG_MGR=$(detect_package_manager) || exit 1
+    if [ "$PKG_MGR" = apt-get ] && [ "$BUILD_METHOD" = srpm ]; then
+        error "Alinux4 SRPM builds require dnf or yum. Use upstream with apt-get."
+        exit 1
+    fi
+    set_package_lists
+    if [ "$PKG_MGR" != apt-get ]; then
+        COMMON_PACKAGES+=(rpm-build rpmdevtools yum-utils)
+    fi
+
+    info "Installing packages: ${COMMON_PACKAGES[*]}"
+    update_package_index || exit $?
+    if ! install_packages "${COMMON_PACKAGES[@]}"; then
+        error "Failed to install required build dependencies via $PKG_MGR"
         exit 1
     fi
 
