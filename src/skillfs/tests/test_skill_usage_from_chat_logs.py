@@ -9,11 +9,14 @@ Empty functionCall records must remain skipped rather than counted as
 unnamed tools.
 """
 
+import io
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -56,6 +59,60 @@ class ChatLogsTestCase(unittest.TestCase):
             text=True,
             timeout=60,
         )
+
+
+class TestUnreadableLogs(ChatLogsTestCase):
+    def test_failed_files_do_not_skew_the_remaining_totals(self) -> None:
+        self.write_log([event([skill_call("triage")])])
+        missing = self.log.with_name("removed.jsonl")
+        broken = self.log.with_name("broken.jsonl")
+        main = runpy.run_path(str(SCRIPT))["main"]
+        parse = main.__globals__["parse_function_calls"]
+
+        def read_calls(path: Path) -> Iterator[tuple]:
+            if path == broken:
+                yield "skill", "partial", TS
+                raise OSError("read interrupted")
+            yield from parse(path)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(
+                main.__globals__,
+                iter_chat_files=lambda root: [missing, broken, self.log],
+                parse_function_calls=read_calls,
+            ),
+            mock.patch.object(sys, "argv", [str(SCRIPT), "--all-tools"]),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(sys, "stderr", stderr),
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            main()
+        self.assertEqual(exit_code.exception.code, 1)
+        self.assertIn(missing.name, stderr.getvalue())
+        self.assertIn(broken.name, stderr.getvalue())
+        self.assertIn("read interrupted", stderr.getvalue())
+        self.assertIn("Analyzed 1 chat sessions", stdout.getvalue())
+        self.assertIn("1 tool calls total", stdout.getvalue())
+        self.assertIn("skill: 1", stdout.getvalue())
+        self.assertIn("triage: 1", stdout.getvalue())
+        self.assertIn("Total skill invocations: 1", stdout.getvalue())
+        self.assertNotIn("partial", stdout.getvalue())
+
+    def test_all_files_missing_does_not_report_zero_usage(self) -> None:
+        main = runpy.run_path(str(SCRIPT))["main"]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(main.__globals__, iter_chat_files=lambda root: [self.log]),
+            mock.patch.object(sys, "argv", [str(SCRIPT)]),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(sys, "stderr", stderr),
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            main()
+        self.assertEqual(exit_code.exception.code, 1)
+        self.assertIn(self.log.name, stderr.getvalue())
+        self.assertNotIn("Total skill invocations", stdout.getvalue())
 
 
 class TestSkillArguments(ChatLogsTestCase):

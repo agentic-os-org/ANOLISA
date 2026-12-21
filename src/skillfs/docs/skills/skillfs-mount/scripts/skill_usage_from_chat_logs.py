@@ -115,17 +115,29 @@ def main():
 
     skill_counter = Counter()
     tool_counter = Counter()
-    total_calls = 0
     file_count = 0
 
     for fp in files:
+        # A chat may disappear after discovery or fail partway through a read.
+        # Publish its counts only when the entire file has been read.
+        tools = Counter()
+        skills = Counter()
+        try:
+            for tool_name, skill_name, _ in parse_function_calls(fp):
+                tools[tool_name] += 1
+                if tool_name == "skill" and skill_name:
+                    skills[skill_name] += 1
+        except OSError as exc:
+            print(f"Skipping chat log {fp}: {exc}", file=sys.stderr)
+            continue
+        tool_counter.update(tools)
+        skill_counter.update(skills)
         file_count += 1
-        for tool_name, skill_name, _ in parse_function_calls(fp):
-            total_calls += 1
-            tool_counter[tool_name] += 1
-            if tool_name == "skill" and skill_name:
-                skill_counter[skill_name] += 1
 
+    if not file_count:
+        sys.exit(1)
+
+    total_calls = sum(tool_counter.values())
     print(f"Analyzed {file_count} chat sessions under {args.logs_dir}, "
           f"{total_calls} tool calls total\n")
 
@@ -143,6 +155,8 @@ def main():
             print(f"  {name}: {count}")
 
     print(f"\nTotal skill invocations: {sum(skill_counter.values())}")
+    if file_count < len(files):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

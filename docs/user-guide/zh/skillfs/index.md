@@ -647,6 +647,8 @@ skillfs classify /path/to/skills --dry-run
 对于 copilot-shell 聊天日志，`skill_usage_from_chat_logs.py` 按技能调用次数从高到低排列，
 次数相同时按名称升序排列，再截取 `--top N`（默认 50）项。
 `--all-tools` 增加的工具列表也单独按此规则展示。
+如果已发现的聊天日志无法打开或未能完整读取，脚本会向标准错误输出该文件的路径，
+仅汇总完整读取的会话并以状态码 1 退出。没有完整读取的会话时，不输出统计结果。
 
 ## Views 与 Discovery
 
