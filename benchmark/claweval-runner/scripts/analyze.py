@@ -49,6 +49,7 @@ from pathlib import Path
 from report_formatting import (
     build_table as build_summary_table,
     classification_error,
+    count_passed_tasks,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
@@ -376,7 +377,7 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
     total_tasks = len(data)
-    passed_tasks = sum(1 for t in data if t.get("avg_passed"))
+    passed_tasks = count_passed_tasks(data)
     total_trials = sum(len(t.get("trials", [])) for t in data)
     passed_trials = sum(
         sum(1 for tr in t.get("trials", []) if tr.get("passed"))
@@ -400,7 +401,7 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
             "avg_score": task.get("avg_score"),
             "pass_at_1": task.get("pass_at_1"),
             "pass_hat_k": task.get("pass_hat_k"),
-            "overall_passed": task.get("avg_passed"),
+            "overall_passed": None if task.get("error") else task.get("avg_passed"),
             "trials": [],
         }
 
@@ -595,7 +596,7 @@ Examples:
     # Render output — always generate both txt and csv
     table_txt = render_table(rows)
     total_tasks = len(data)
-    passed_tasks = sum(1 for t in data if t.get("avg_passed"))
+    passed_tasks = count_passed_tasks(data)
     total_trials = sum(len(t.get("trials", [])) for t in data)
     passed_trials = sum(
         sum(1 for tr in t.get("trials", []) if tr.get("passed"))

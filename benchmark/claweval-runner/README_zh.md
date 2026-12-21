@@ -455,6 +455,11 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 任务数不一致，命令会指出冲突字段并以状态码 1 退出。请等批次完成，或恢复同一次运行中
 相互匹配的文件后重试。历史批次仍可缺少汇总文件或部分计数。
 
+如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
+`scripts/analyze.py` 也会在 Overall 列显示 `ERROR`，该任务不计入通过数。
+在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
+分数和各次试验结果保持不变。
+
 使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
 用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
 

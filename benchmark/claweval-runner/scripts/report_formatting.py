@@ -104,6 +104,11 @@ def fmt(val: Any) -> str:
     return str(val)
 
 
+def count_passed_tasks(data: list[dict[str, Any]]) -> int:
+    """Count recorded passes unless a task-level error takes precedence."""
+    return sum(1 for t in data if t.get("avg_passed") and not t.get("error"))
+
+
 def build_table(
     data: list[dict[str, Any]], reports: dict[str, dict[str, Any]] | None = None
 ) -> list[list[str]]:
@@ -111,8 +116,7 @@ def build_table(
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
     show_failure_reason = bool(reports) or any(
-        (task.get("error") and not task.get("trials"))
-        or any(trial.get("error") for trial in task.get("trials", []))
+        task.get("error") or any(trial.get("error") for trial in task.get("trials", []))
         for task in data
     )
 
@@ -150,16 +154,17 @@ def build_table(
         avg_score = task.get("avg_score")
         pass_at_1 = task.get("pass_at_1")
         pass_hat_k = task.get("pass_hat_k")
-        avg_passed = task.get("avg_passed")
+        task_error = task.get("error")
+        overall = "ERROR" if task_error else fmt(task.get("avg_passed"))
 
         trials = task.get("trials", [])
-        if not trials and task.get("error"):
+        if not trials and task_error:
             # Native worker failures have no trial record. Retain the task
             # and diagnostic without inventing a trial ID, score or usage.
             row = [""] * len(header)
             row[:3] = [task_id, task_name, difficulty]
-            row[header.index("Overall")] = "ERROR"
-            row[header.index("Failure Reason")] = str(task["error"])
+            row[header.index("Overall")] = overall
+            row[header.index("Failure Reason")] = str(task_error)
             rows.append(row)
         for i, trial in enumerate(trials, 1):
             trace_field = trial.get("trace", "")
@@ -189,15 +194,22 @@ def build_table(
                 fmt(avg_score) if i == 1 else "",
                 fmt(pass_at_1) if i == 1 else "",
                 fmt(pass_hat_k) if i == 1 else "",
-                fmt(avg_passed) if i == 1 else "",
+                overall if i == 1 else "",
             ]
             if show_failure_reason:
                 execution_error = trial.get("error")
-                row.append(
+                reason = (
                     str(execution_error)
                     if execution_error
                     else extract_failure_info(report)
                 )
+                if i == 1 and task_error and reason != str(task_error):
+                    # Keep both diagnostics without appending report placeholders.
+                    if execution_error or (report and report.get("status") != "succ"):
+                        reason = f"{task_error} | {reason}"
+                    else:
+                        reason = str(task_error)
+                row.append(reason)
             rows.append(row)
 
     return rows

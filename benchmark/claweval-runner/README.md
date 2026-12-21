@@ -511,6 +511,11 @@ status 1 and names the conflicting field. Let the batch finish or restore
 matching files from the same run before trying again. Archived batches can
 still omit the summary or individual counters.
 
+If a task has an error, `scripts/summarize_results.py` and `scripts/analyze.py`
+show `ERROR` in the Overall column and exclude the task from the pass count,
+even if it retains successful trials. In `report.json`, `overall_passed` is
+`null` for that task. Scores and individual trial results stay unchanged.
+
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
 links to those inputs too. You can still replace an existing summary.
