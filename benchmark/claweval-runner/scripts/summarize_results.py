@@ -45,6 +45,7 @@ from pathlib import Path
 from report_formatting import (
     build_table as build_table,
     col_widths as col_widths,
+    count_passed_tasks,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
@@ -171,7 +172,7 @@ def main():
         output = render_table(rows)
         # Summary stats for table mode
         total_tasks = len(data)
-        passed_tasks = sum(1 for t in data if t.get("avg_passed"))
+        passed_tasks = count_passed_tasks(data)
         total_trials = sum(len(t.get("trials", [])) for t in data)
         passed_trials = sum(
             sum(1 for tr in t.get("trials", []) if tr.get("passed"))

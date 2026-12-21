@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -151,6 +152,130 @@ def test_overall_errors_and_trial_error_counts_are_distinguished(tmp_path: Path)
     assert row["baseline_trials"] == "2"
     assert row["baseline_error_trials"] == "1"
     assert row["candidate_trials"] == row["candidate_error_trials"] == "1"
+
+
+@pytest.mark.parametrize("trial_error", [None, "new failure"])
+def test_summary_matches_comparison_on_task_errors_with_trials(
+    tmp_path: Path, trial_error: str | None
+) -> None:
+    trials = [{"passed": False, "error": trial_error}, {"passed": True}]
+    batch = [
+        task("a", True, 0.7, trials=trials),
+        task("b", True, 0.7, error="worker failed", trials=trials),
+    ]
+    result, _, candidate = invoke(tmp_path, [], batch)
+    assert result.returncode == 0, result.stderr
+    outcomes = list(csv.DictReader(io.StringIO(result.stdout)))
+    assert [row["candidate_status"] for row in outcomes] == ["pass", "error"]
+
+    def summarize(output_format: str) -> str:
+        summary = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT.with_name("summarize_results.py")),
+                "--input",
+                str(candidate),
+                "--format",
+                output_format,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert summary.returncode == 0, summary.stderr
+        return summary.stdout
+
+    rows = list(csv.DictReader(io.StringIO(summarize("csv"))))
+    assert [row["Task ID"] for row in rows] == ["a", "", "b", ""]
+    assert [row["Overall"] for row in rows] == ["Y", "", "ERROR", ""]
+    assert [row["Passed"] for row in rows] == ["N", "Y", "N", "Y"]
+    assert rows[2]["Avg Score"] == "0.70"
+    assert rows[0]["Failure Reason"] == (trial_error or "N/A")
+    assert rows[2]["Failure Reason"] == (
+        "worker failed | new failure" if trial_error else "worker failed"
+    )
+    assert rows[3]["Failure Reason"] == "N/A"
+
+    table = summarize("table")
+    assert "Summary: 2 tasks, 1 passed (50.0%)" in table
+    assert "Trials: 4 total, 2 passed (50.0%)" in table
+    assert json.loads(candidate.read_text(encoding="utf-8")) == batch
+
+
+@pytest.fixture
+def analyze_module(monkeypatch):
+    # Import the reporting code without constructing a real judge client.
+    openai = Mock()
+    monkeypatch.setitem(sys.modules, "openai", openai)
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    spec = importlib.util.spec_from_file_location(
+        "batch_analysis_test", SCRIPT.with_name("analyze.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    yield module
+    openai.OpenAI.assert_not_called()
+
+
+def test_analyze_archived_batch_summaries(
+    tmp_path: Path, monkeypatch, analyze_module
+) -> None:
+    trace_dir = tmp_path / "archived"
+    trace_dir.mkdir()
+    output_dir = tmp_path / "results"
+    batch = [
+        task("a", True, 0.7, trials=[{"passed": True}]),
+        task("b", True, 0.8, error="worker failed", trials=[{"passed": True}]),
+    ]
+    source = trace_dir / "batch_results.json"
+    source.write_text(json.dumps(batch), encoding="utf-8")
+
+    # Only raw .jsonl traces enable report generation and judge checks.
+    generate_reports = Mock()
+    monkeypatch.setattr(analyze_module, "generate_reports", generate_reports)
+    monkeypatch.setattr(
+        analyze_module,
+        "load_config",
+        Mock(return_value={"trace_dir": str(trace_dir)}),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze.py",
+            "--trace-dir",
+            str(trace_dir),
+            "--output-dir",
+            str(output_dir),
+        ],
+    )
+    analyze_module.main()
+    generate_reports.assert_not_called()
+
+    results = output_dir / trace_dir.name
+    table = (results / "summary.txt").read_text(encoding="utf-8")
+    assert "Summary: 2 tasks, 1 passed (50.0%)" in table
+    assert "Trials: 2 total, 2 passed (100.0%)" in table
+    assert "ERROR" in table
+    assert "worker failed" in table
+
+    with (results / "summary.csv").open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [row["Overall"] for row in rows] == ["Y", "ERROR"]
+    assert [row["Passed"] for row in rows] == ["Y", "Y"]
+    assert rows[1]["Failure Reason"] == "worker failed"
+    assert rows[1]["Avg Score"] == "0.80"
+
+    report = json.loads((results / "report.json").read_text(encoding="utf-8"))
+    assert report["summary"]["passed_tasks"] == 1
+    assert report["summary"]["pass_rate"] == 50.0
+    assert report["summary"]["passed_trials"] == 2
+    assert report["tasks"][1]["overall_passed"] is None
+    assert report["tasks"][1]["error"] == "worker failed"
+    assert report["tasks"][1]["trials"][0]["passed"] is True
+    assert json.loads(source.read_text(encoding="utf-8")) == batch
 
 
 def test_recorded_pass_status_is_not_recomputed_from_score(tmp_path: Path):
