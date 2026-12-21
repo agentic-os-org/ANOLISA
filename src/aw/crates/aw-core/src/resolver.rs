@@ -9,7 +9,7 @@ mod ordering_tests;
 pub use configuration::resolve_configuration;
 use configuration::{
     gap_reason_to_preflight, provider_protocol, to_selected, valid_identifier, valid_selectors,
-    validate_boolean_effects, validate_candidates,
+    validate_candidates,
 };
 
 use crate::admission::{AdapterCapabilities, AdmissionError, AdmittedStep, StepExecution};
@@ -418,10 +418,9 @@ pub fn resolve_shadow_preflight(
         None => source_from_adapter(caps).map_err(|_| Reject(ERR_SURF))?,
     };
     let requirements = aw_config::requirements::project(config, target)?;
+    let mut checked = Vec::with_capacity(requirements.len());
     for req in &requirements {
-        if EventGate::for_event(req.event).is_none() {
-            return Err(Reject("enabled event is not supported"));
-        }
+        checked.push(crate::admission::validate_requirement(spec, req)?);
         if source.hook(req.event).is_none() && !req.best_effort_only() {
             return Err(Reject(ERR_EVT));
         }
@@ -434,7 +433,7 @@ pub fn resolve_shadow_preflight(
     }
 
     let mut steps = Vec::new();
-    for req in &requirements {
+    for (req, (gate, handoff)) in requirements.iter().zip(checked) {
         if req.best_effort_only()
             && resolved.as_ref().is_ok_and(|plan| {
                 plan.coverage()
@@ -445,7 +444,7 @@ pub fn resolve_shadow_preflight(
         {
             continue;
         }
-        let handoff = crate::admission::admitted_handoff(req, caps)?;
+        let handoff = crate::admission::admitted_handoff(handoff, req.event, caps)?;
         for s in &req.steps {
             if s.configuration()["assurance"] == "best_effort"
                 && resolved.as_ref().is_ok_and(|plan| {
@@ -459,7 +458,7 @@ pub fn resolve_shadow_preflight(
             {
                 continue;
             }
-            let mut step = compile_shadow_step(spec, req, s, &source)?;
+            let mut step = compile_shadow_step(spec, req, s, &source, gate)?;
             step.post_permission = handoff == Some(s.step_id);
             steps.push(step);
         }
@@ -617,9 +616,9 @@ fn compile_shadow_step(
     req: &HookRequirement<'_>,
     step_req: &StepRequirement<'_>,
     source: &SourceCapability,
+    gate: EventGate,
 ) -> Result<AdmittedStep, AdmissionError> {
     let event = req.event;
-    let gate = EventGate::for_event(event).ok_or(Reject("enabled event is not supported"))?;
     let cap = source.hook(event).ok_or(Reject(ERR_EVT))?;
     let provider = spec["providers"]
         .get(step_req.provider)
@@ -657,7 +656,6 @@ fn compile_shadow_step(
             return Err(Reject(ERR_EFF));
         }
         if protocol == aw_config::HOOK_PROTOCOL {
-            validate_boolean_effects(step_req).map_err(Reject)?;
             let reason_code = step_req.configuration()["reason_code"]
                 .as_str()
                 .map(str::to_owned);

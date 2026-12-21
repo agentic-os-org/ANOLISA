@@ -1,13 +1,154 @@
 //! Configuration-level regressions for selectors and command Hook protocols.
 
-use super::{base_document, catalog_capabilities, enable_event, parse_config, CONFIGURATION};
+use super::{
+    base_document, catalog_capabilities, enable_event, parse_config, reason, step, CONFIGURATION,
+};
 use aw_core::{
-    admission::preflight,
+    admission::{preflight, validate_target, AdapterCapabilities},
     resolver::{
         resolve_configuration, resolve_shadow_preflight, source_from_adapter, ResolveError,
     },
 };
-use serde_json::json;
+use serde_json::{json, Value};
+
+const BOOLEAN_REPLACEMENT: &str = "boolean Hooks cannot replace input or results";
+const RESULT_ORDER: &str = "result replacement must be the last applicable enabled event step";
+
+fn optional_boolean_replacement() -> Value {
+    json!({"id":"hook","provider":"boolean","effects":["replace_result"],
+        "assurance":"best_effort","on_error":"report"})
+}
+
+fn check_optional_results(caps: &AdapterCapabilities) {
+    let mut doc = base_document();
+    doc["spec"]["events"]["tool.before"] = json!({"enabled":false,"steps":[]});
+    let mut observe = optional_boolean_replacement();
+    observe["effects"] = json!(["observe"]);
+    let mut replace = step("replace", "policy", &["replace_result"], "report");
+    replace["assurance"] = json!("best_effort");
+    let mut second = replace.clone();
+    second["id"] = json!("second");
+
+    for (steps, expected) in [
+        (json!([observe]), Ok(0)),
+        (json!([replace]), Ok(0)),
+        (json!([replace, second]), Err(RESULT_ORDER)),
+        (json!([replace, observe]), Err(RESULT_ORDER)),
+    ] {
+        enable_event(&mut doc, "tool.after", false, steps);
+        check_preflight(&doc, caps, expected);
+    }
+    enable_event(
+        &mut doc,
+        "tool.after",
+        false,
+        json!([optional_boolean_replacement()]),
+    );
+    doc["spec"]["providers"]["boolean"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protocol");
+    check_preflight(&doc, caps, Err(BOOLEAN_REPLACEMENT));
+    doc["spec"]["providers"]["boolean"]["protocol"] = json!("aw-hook/v1alpha1");
+    check_preflight(&doc, caps, Err(BOOLEAN_REPLACEMENT));
+}
+
+fn check_preflight(doc: &Value, caps: &AdapterCapabilities, expected: Result<usize, &str>) {
+    let config = parse_config(doc);
+    let target = &caps.adapter;
+    assert_eq!(
+        validate_target(&config, target).map_err(reason),
+        expected.map(|_| ())
+    );
+    let active = preflight(&config, target, caps).map_err(reason);
+    let shadow = resolve_shadow_preflight(&config, target, caps).map_err(reason);
+    assert_eq!(active.map(|steps| steps.len()), expected);
+    assert_eq!(shadow.map(|(_, steps)| steps.len()), expected);
+}
+
+#[test]
+fn agentscope_factory_approvals_check_replacements_before_skipping_gaps() {
+    let mut caps = catalog_capabilities("agentscope");
+    caps.version = "factory-approvals/2.0.6".into();
+    caps.entrypoint = "factory".into();
+    caps.events = ["permission.request", "tool.before"]
+        .map(|event| {
+            (
+                event.into(),
+                vec!["observe".into(), "block".into(), "ask".into()],
+            )
+        })
+        .into();
+    check_optional_results(&caps);
+}
+
+#[test]
+fn openclaw_approvals_with_input_replacement_check_results_before_skipping_gaps() {
+    let mut caps = catalog_capabilities("openclaw");
+    caps.version = "2026.9.6".into();
+    caps.entrypoint = "gateway-exec-approvals".into();
+    caps.events = [(
+        "tool.before".into(),
+        vec![
+            "observe".into(),
+            "block".into(),
+            "replace_input".into(),
+            "ask".into(),
+        ],
+    )]
+    .into();
+    check_optional_results(&caps);
+}
+
+#[test]
+fn optional_boolean_replacement_cannot_hide_behind_an_admitted_observer() {
+    let mut caps = catalog_capabilities("qoder");
+    caps.events
+        .insert("tool.after".into(), vec!["observe".into()]);
+    let mut doc = base_document();
+    let mut observer = step("inspect", "policy", &["observe"], "report");
+    observer["assurance"] = json!("enforce");
+    enable_event(
+        &mut doc,
+        "tool.after",
+        true,
+        json!([observer, optional_boolean_replacement()]),
+    );
+    check_preflight(&doc, &caps, Err(BOOLEAN_REPLACEMENT));
+}
+
+#[test]
+fn projected_requirements_precede_step_capability_checks_across_events() {
+    let mut caps = catalog_capabilities("qoder");
+    caps.events
+        .insert("input.submit".into(), vec!["observe".into()]);
+    let mut doc = base_document();
+    enable_event(
+        &mut doc,
+        "input.submit",
+        true,
+        json!([step("deny", "policy", &["block"], "block")]),
+    );
+    enable_event(
+        &mut doc,
+        "tool.after",
+        false,
+        json!([optional_boolean_replacement()]),
+    );
+    check_preflight(&doc, &caps, Err(BOOLEAN_REPLACEMENT));
+
+    caps.events.remove("input.submit");
+    let config = parse_config(&doc);
+    let missing = "Adapter evidence lacks an enabled event";
+    assert_eq!(
+        reason(preflight(&config, "qoder", &caps).unwrap_err()),
+        missing
+    );
+    assert_eq!(
+        reason(resolve_shadow_preflight(&config, "qoder", &caps).unwrap_err()),
+        missing
+    );
+}
 
 #[test]
 fn qoder_selectors_at_the_unicode_character_limit_preserve_admission() {
