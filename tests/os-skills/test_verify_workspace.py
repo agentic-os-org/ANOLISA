@@ -23,9 +23,12 @@ class VerifyWorkspaceTests(unittest.TestCase):
             for name in ("Makefile", "test_module.c"):
                 (caller / name).write_text(f"personal {name}\n", encoding="utf-8")
             source = SCRIPT.read_text(encoding="utf-8")
+            # Include the helpers Step 8 calls, without installing exit traps.
+            start = source.index("print_log_excerpt() {")
+            helpers = source[start : source.index("trap cleanup_test_dir EXIT")]
             fragment = source[source.index("# Step 8:") : source.index("# Summary")]
             harness = r"""
-PASS=0; FAIL=0
+PASS=0; FAIL=0; KERNEL_VER_VALID=1
 check_pass() { echo "PASS $1"; PASS=$((PASS+1)); }
 check_fail() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 mktemp() {
@@ -37,23 +40,24 @@ mktemp() {
     esac
 }
 cd() {
-    if [ "$MODE" = "cd-fails" ] && [ "${1:-}" = "$PRIVATE_DIR" ]; then return 1; fi
+    if [ "$MODE" = "cd-fails" ] && [ "${@: -1}" = "$PRIVATE_DIR" ]; then return 1; fi
     builtin cd "$@"
 }
 make() {
     printf '%s\n' "$PWD" >> "$CALLS"
     case "$MODE" in
-        compile-fails) return 2 ;;
+        compile-fails) echo "fixture build error" >&2; return 2 ;;
         no-output) return 0 ;;
         *) touch test_module.ko ;;
     esac
 }
 """
+            counts = '\nprintf "counts %s %s\\n" "$PASS" "$FAIL"'
             result = subprocess.run(
-                ["bash", "-c", harness + fragment + '\nprintf "counts %s %s\\n" "$PASS" "$FAIL"'],
+                ["bash", "-c", harness + helpers + fragment + counts],
                 cwd=caller,
                 env={
-                    **os.environ,
+                    "PATH": os.defpath,
                     "MODE": mode,
                     "PRIVATE_DIR": str(workspace),
                     "CALLS": str(root / "calls"),
@@ -62,6 +66,10 @@ make() {
                 text=True,
                 timeout=10,
             )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "")
+            if mode == "compile-fails":
+                self.assertIn("fixture build error", result.stdout)
             for name in ("Makefile", "test_module.c"):
                 self.assertEqual(
                     (caller / name).read_text(encoding="utf-8"),
@@ -70,6 +78,10 @@ make() {
                 )
             calls = (root / "calls").read_text().splitlines() if (root / "calls").exists() else []
             if mode in ("empty", "failed-output", "missing", "cd-fails"):
+                if mode == "cd-fails":
+                    self.assertFalse(workspace.exists())
+                else:
+                    self.assertTrue(workspace.is_dir())
                 self.assertEqual(calls, [], result.stdout + result.stderr)
                 self.assertIn("counts 0 1", result.stdout)
             elif mode in ("compile-fails", "no-output"):

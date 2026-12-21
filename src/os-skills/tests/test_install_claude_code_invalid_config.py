@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -136,16 +137,14 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
 
     def _without_python3(self):
         curated = self.root / "no-python3"
-        curated.mkdir(exist_ok=True)
-        for directory in (Path("/bin"), Path("/usr/bin")):
-            if not directory.is_dir():
-                continue
-            for entry in directory.iterdir():
-                if entry.name.startswith("python"):
-                    continue
-                target = curated / entry.name
-                if not target.exists():
-                    target.symlink_to(entry)
+        curated.mkdir()
+        # Keep unrelated commands and dangling links out of the test PATH.
+        for name in ("bash", "cat", "mkdir", "mktemp", "mv", "rm", "sed"):
+            binary = shutil.which(name)
+            self.assertIsNotNone(binary, f"Missing test utility: {name}")
+            (curated / name).symlink_to(os.path.abspath(binary))
+        for name in ("git", "tar", "gzip"):
+            self._stub(name, "exit 0")
         return str(curated)
 
     def test_lossy_numbers_leave_settings_and_backups_untouched(self):
