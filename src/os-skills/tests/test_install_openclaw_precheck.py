@@ -38,9 +38,14 @@ class OpenClawPrecheckTests(unittest.TestCase):
             spec.loader.exec_module(self.installer)
 
     def invoke(
-        self, config: Path, *options: str, cli_available: bool = False
+        self,
+        config: Path,
+        *options: str,
+        cli_available: bool = False,
+        available: set[str] | None = None,
     ) -> tuple[SystemExit | None, str, dict[str, MagicMock]]:
-        available = {"node", "npm", "sudo", "ps", "lsof"}
+        if available is None:
+            available = {"node", "npm", "sudo", "ps", "lsof"}
         if cli_available:
             available.add("openclaw")
         argv = [
@@ -239,8 +244,89 @@ class OpenClawPrecheckTests(unittest.TestCase):
                 self.assertTrue(actions[expected_action].call_args.args[0].dry_run)
                 actions["install_openclaw"].assert_not_called()
 
+    def test_precheck_plans_missing_npm_on_ubuntu(self) -> None:
+        config = self.root / "openclaw.json"
+        error, output, actions = self.invoke(
+            config, "--precheck-only", available={"node", "sudo", "apt-get", "ps"}
+        )
+        self.assertIsNone(error, output)
+        self.assertIn("package_manager=apt-get", output)
+        self.assertIn("Install npm with apt-get.", output)
+        self.assertIn("Install openclaw@latest with npm.", output)
+        for action in actions.values():
+            action.assert_not_called()
+        self.assertFalse(config.exists())
+
+    def test_missing_package_manager_lists_supported_options(self) -> None:
+        error, output, _ = self.invoke(
+            self.root / "openclaw.json", "--precheck-only", available={"node", "ps"}
+        )
+        self.assertIsNotNone(error)
+        self.assertIn("package_manager=missing", output)
+        self.assertIn("dnf/yum/apt-get", output)
+
+    def test_apt_installs_missing_npm_and_checks_result(self) -> None:
+        available = {"node", "sudo", "env", "apt-get"}
+        commands = []
+
+        def run(cmd: list[str], *, dry_run: bool) -> None:
+            self.assertFalse(dry_run)
+            commands.append(cmd)
+            if "install" in cmd:
+                available.add("npm")
+
+        with (
+            patch.dict(os.environ, {"NO_PROXY": "localhost"}, clear=True),
+            patch.object(self.installer, "_is_root", return_value=False),
+            patch.object(
+                self.installer,
+                "find_command",
+                side_effect=lambda name, **_: (
+                    f"/bin/{name}" if name in available else ""
+                ),
+            ),
+            patch.object(self.installer, "command_output", return_value="22"),
+            patch.object(self.installer, "run_command", side_effect=run),
+        ):
+            self.assertTrue(self.installer.has_package_manager())
+            args = MagicMock(dry_run=False, no_install_node=False)
+            self.installer.ensure_node_and_npm(args)
+            self.installer.ensure_node_and_npm(args)
+        prefix = [
+            "/bin/sudo",
+            "--preserve-env=NO_PROXY",
+            "/bin/env",
+            "DEBIAN_FRONTEND=noninteractive",
+            "/bin/apt-get",
+        ]
+        self.assertEqual(
+            commands, [[*prefix, "update"], [*prefix, "install", "-y", "npm"]]
+        )
+
+    def test_apt_rechecks_old_node_after_install_as_root(self) -> None:
+        available = {"node", "npm", "env", "apt-get"}
+        with (
+            patch.object(self.installer, "_is_root", return_value=True),
+            patch.object(
+                self.installer,
+                "find_command",
+                side_effect=lambda name, **_: name if name in available else "",
+            ),
+            patch.object(self.installer, "command_output", return_value="18"),
+            patch.object(self.installer, "run_command") as run,
+            self.assertRaisesRegex(SystemExit, "Node.js v22"),
+        ):
+            self.installer.ensure_node_and_npm(
+                MagicMock(dry_run=False, no_install_node=False)
+            )
+        prefix = ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [[*prefix, "update"], [*prefix, "install", "-y", "nodejs", "npm"]],
+        )
+
     def test_dry_run_can_use_planned_npm(self) -> None:
-        for manager in ("dnf", "yum"):
+        for manager in ("dnf", "yum", "apt-get"):
             with self.subTest(manager=manager):
                 available = {manager, "sudo", "env"}
                 argv = [
@@ -274,7 +360,11 @@ class OpenClawPrecheckTests(unittest.TestCase):
                     self.installer.main()
 
                 plan = output.getvalue()
-                self.assertIn(f"{manager} install -y nodejs nodejs-npm", plan)
+                if manager == "apt-get":
+                    self.assertIn("apt-get update", plan)
+                    self.assertIn("apt-get install -y nodejs npm", plan)
+                else:
+                    self.assertIn(f"{manager} install -y nodejs nodejs-npm", plan)
                 self.assertIn("npm install -g openclaw@latest", plan)
                 self.assertIn("would write OpenClaw config", plan)
                 self.assertEqual(self.snapshot(self.root), before)

@@ -170,7 +170,7 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         self.assertEqual(len(recorded), 1)
         cmd = recorded[0]
         self.assertEqual(cmd[0], str(sudo_bin))
-        self.assertEqual(cmd[1], str(env_bin))
+        self.assertEqual(cmd[1:3], ["--preserve-env=NPM_CONFIG_REGISTRY", str(env_bin)])
         self.assertIn(str(npm_bin), cmd)
         self.assertNotIn("npm", cmd)
         path_args = [arg for arg in cmd if arg.startswith("PATH=")]
@@ -266,7 +266,9 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         sudo_bin = self._write_exe(
             self.fallback_bin,
             "sudo",
-            f"#!/bin/sh\nexport PATH=\"{self.empty_path}\"\nexec \"$@\"\n",
+            "#!/bin/sh\n"
+            '[ "$1" = --preserve-env=NPM_CONFIG_REGISTRY ] || exit 1\n'
+            f'shift\nexport PATH="{self.empty_path}"\nexec "$@"\n',
         )
         mapping = {
             "sudo": str(sudo_bin),
@@ -285,7 +287,7 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         )
 
         with (
-            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}),
+            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}, clear=True),
             mock.patch.object(self.installer, "find_command", side_effect=fake_find),
             mock.patch.object(self.installer.os, "geteuid", return_value=1000),
             redirect_stdout(io.StringIO()),
