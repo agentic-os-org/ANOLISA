@@ -1092,6 +1092,10 @@ Agent or installer writes through SkillFS
   -> the skill becomes live, fallback, or hidden
 ```
 
+In `.skill-meta/activation.json`, set a snapshot `target` to
+`.skill-meta/versions/<version>.snapshot`. SkillFS hides the skill if the
+path contains a `.` or `..` component, a repeated slash, or a trailing slash.
+
 `--activation-reload-mode poll` requires `--notify-socket` or
 `--activation-events-log`, because SkillFS needs a trigger source for polling.
 

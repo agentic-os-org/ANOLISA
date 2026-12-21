@@ -39,8 +39,7 @@ pub const ACTIVATION_FILE: &str = ".skill-meta/activation.json";
 pub const ACTIVATION_XATTR: &str = "user.agent_sec.skill_ledger.activation";
 
 /// Required prefix for a non-null activation target.
-const SNAPSHOT_PREFIX_FIRST: &str = ".skill-meta";
-const SNAPSHOT_PREFIX_SECOND: &str = "versions";
+const SNAPSHOT_PREFIX: &str = ".skill-meta/versions/";
 
 /// Required suffix for the snapshot directory component.
 const SNAPSHOT_SUFFIX: &str = ".snapshot";
@@ -293,67 +292,13 @@ fn validate_activation_target(raw: &str) -> Result<PathBuf, ActivationError> {
         });
     }
 
-    for c in path.components() {
-        match c {
-            Component::Normal(_) => {}
-            Component::CurDir | Component::ParentDir => {
-                return Err(ActivationError::InvalidTarget {
-                    reason: format!("must not contain '.' or '..' components: '{raw}'"),
-                });
-            }
-            Component::Prefix(_) | Component::RootDir => {
-                return Err(ActivationError::InvalidTarget {
-                    reason: format!("must be relative, got rooted '{raw}'"),
-                });
-            }
-        }
-    }
-
-    let mut comps = path.components();
-    let first = comps.next().and_then(|c| match c {
-        Component::Normal(s) => s.to_str(),
-        _ => None,
-    });
-    let second = comps.next().and_then(|c| match c {
-        Component::Normal(s) => s.to_str(),
-        _ => None,
-    });
-    let third = comps.next().and_then(|c| match c {
-        Component::Normal(s) => s.to_str(),
-        _ => None,
-    });
-    let has_more = comps.next().is_some();
-
-    let prefix_ok = matches!(
-        (first, second),
-        (Some(SNAPSHOT_PREFIX_FIRST), Some(SNAPSHOT_PREFIX_SECOND))
-    );
-    if !prefix_ok {
-        return Err(ActivationError::InvalidTarget {
-            reason: format!(
-                "must be under '{SNAPSHOT_PREFIX_FIRST}/{SNAPSHOT_PREFIX_SECOND}/<version>.snapshot', got '{raw}'"
-            ),
-        });
-    }
-
-    let snapshot_name = match third {
-        Some(name) => name,
-        None => {
-            return Err(ActivationError::InvalidTarget {
-                reason: format!(
-                    "must include a snapshot component after '{SNAPSHOT_PREFIX_FIRST}/{SNAPSHOT_PREFIX_SECOND}/', got '{raw}'"
-                ),
-            });
-        }
-    };
-
-    if has_more {
-        return Err(ActivationError::InvalidTarget {
-            reason: format!(
-                "must be exactly '{SNAPSHOT_PREFIX_FIRST}/{SNAPSHOT_PREFIX_SECOND}/<version>.snapshot', got '{raw}' with extra components"
-            ),
-        });
-    }
+    // Path::components() would discard internal dots and repeated separators.
+    let snapshot_name = raw
+        .strip_prefix(SNAPSHOT_PREFIX)
+        .filter(|name| !name.contains('/'))
+        .ok_or_else(|| ActivationError::InvalidTarget {
+            reason: format!("expected '{SNAPSHOT_PREFIX}<version>.snapshot', got '{raw}'"),
+        })?;
 
     if !snapshot_name.ends_with(SNAPSHOT_SUFFIX) {
         return Err(ActivationError::InvalidTarget {
@@ -1064,6 +1009,25 @@ mod tests {
         let json = r#"{"schemaVersion": 1, "target": ".skill-meta/versions/../../etc/passwd"}"#;
         let err = ActivationRecord::from_json_str(json).unwrap_err();
         assert!(matches!(err, ActivationError::InvalidTarget { .. }));
+    }
+
+    #[test]
+    fn rejects_noncanonical_snapshot_paths() {
+        for target in [
+            ".skill-meta/versions/./v1.snapshot",
+            ".skill-meta/./versions/v1.snapshot",
+            ".skill-meta//versions/v1.snapshot",
+            ".skill-meta/versions/v1.snapshot/",
+            ".skill-meta/versions/v1.snapshot/.",
+        ] {
+            assert!(
+                matches!(
+                    validate_activation_target(target),
+                    Err(ActivationError::InvalidTarget { .. })
+                ),
+                "{target}"
+            );
+        }
     }
 
     #[test]
