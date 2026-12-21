@@ -552,4 +552,10 @@ pub struct TaskScheduler<F> {
     expire_lease_after_input_dispatch_write: bool,
     #[cfg(test)]
     fail_input_post_write_clock: bool,
+    #[cfg(test)]
+    expire_lease_before_brokered_dispatch_start: bool,
+    #[cfg(test)]
+    expire_lease_after_brokered_dispatch_write: bool,
+    #[cfg(test)]
+    fail_brokered_post_write_clock: bool,
 }
