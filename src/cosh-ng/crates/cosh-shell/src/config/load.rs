@@ -4,7 +4,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::language::apply_language_value;
-use super::parse::{parse_bool_value, parse_simple_config, parse_toml_config};
+use super::parse::{parse_ai_env_value, parse_bool_value, parse_simple_config, parse_toml_config};
 use super::trust::{load_project_trust_store, project_trust_store_path};
 use super::CoshConfig;
 use crate::types::CoshApprovalMode;
@@ -168,7 +168,7 @@ fn apply_env_overrides(config: &mut CoshConfig) {
         config.adapter_default = v;
     }
     if let Ok(v) = std::env::var("COSH_SHELL_AI") {
-        config.ai_enabled = v != "off";
+        config.ai_enabled = parse_ai_env_value(&v);
     }
     if let Ok(v) = std::env::var("COSH_SHELL_DEBUG") {
         config.debug = parse_bool_value(&v);
