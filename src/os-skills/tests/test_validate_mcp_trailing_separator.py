@@ -142,7 +142,7 @@ class TestValidateMcpTrailingSeparator(unittest.TestCase):
 
     def test_rejects_altsep_and_stops_before_realpath_or_lock(self) -> None:
         module = _load_module()
-        with mock.patch.object(module.os, "altsep", "\\"), \
+        with mock.patch.object(module.os, "altsep", os.altsep or "\\"), \
                 mock.patch.object(module.os.path, "realpath") as realpath_mock, \
                 mock.patch.object(module, "_try_merge_lock") as lock_mock, \
                 mock.patch.object(module.os, "makedirs") as makedirs_mock:
