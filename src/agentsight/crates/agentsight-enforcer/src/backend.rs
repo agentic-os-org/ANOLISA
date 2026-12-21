@@ -3,9 +3,9 @@
 use std::sync::mpsc::Receiver;
 
 use agentsight_enforcement_protocol::{
-    ApplyCredentialPolicy, ApplyPolicy, Binding, CGROUP_CONTROL_VERSION, CgroupCapabilities,
-    CgroupOperation, CgroupRequest, CgroupResponse, HealthStatus, RemoteError, ReplaceFailureCode,
-    ReplaceOutcome, ReplacePolicy, SecurityEvent, ViolationEvent,
+    ApplyCredentialPolicy, ApplyPolicy, Binding, CgroupCapabilities, CgroupOperation,
+    CgroupRequest, CgroupResponse, HealthStatus, RemoteError, ReplaceFailureCode, ReplaceOutcome,
+    ReplacePolicy, SecurityEvent, ViolationEvent,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -109,7 +109,6 @@ pub trait EnforcementBackend: Send + Sync + 'static {
     fn cgroup(&self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError> {
         match request.operation {
             CgroupOperation::GetCapabilities => Ok(CgroupResponse::Capabilities(CgroupCapabilities {
-                version: CGROUP_CONTROL_VERSION,
                 gaps: vec!["trusted_target_transport_unavailable".into(), "file_resolution_unavailable".into(),
                     "cgroup_backend_not_integrated".into(), "restart_recovery_unavailable".into()],
                 ..CgroupCapabilities::default()

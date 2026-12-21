@@ -40,16 +40,19 @@ pub enum HolderError {
 /// 私有锁、配置、内核或工作进程启动失败时返回；既有pins不会被清理。
 pub fn serve(config: &Path, socket: &Path, stop: &AtomicBool) -> Result<(), HolderError> {
     let _lock = acquire_lock(socket)?;
-    let deployment = CgroupDeployment::read(config)
+    let mut deployment = CgroupDeployment::read(config)
         .map_err(|error| HolderError::Configuration(error.to_string()))?;
     let uid = deployment.trusted_uid;
+    deployment
+        .provider
+        .enable_reload(config, uid, deployment.pin_directory.clone());
     let mut runtime = match deployment.pin_directory {
         Some(path) => CgroupRuntime::load_pinned(deployment.provider, &path)?,
         None => CgroupRuntime::load(deployment.provider)?,
     };
     runtime.worker_restart_recovery = true;
     log::warn!(
-        "Sight cgroup holder active; worker restart preserves runtime; exact-file deletion enabled, read/write admission and full sidecar recovery unavailable"
+        "Sight cgroup holder active; worker restart preserves runtime; deletion and explicit file_syscalls protection enabled; full mapping admission and sidecar recovery unavailable"
     );
     let executable = std::env::current_exe()?;
     let mut window = Instant::now();
@@ -176,6 +179,7 @@ fn serve_worker(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     while !stop.load(Ordering::Acquire) {
+        runtime.tick();
         let mut poll = libc::pollfd {
             fd: stream.as_raw_fd(),
             events: libc::POLLIN,

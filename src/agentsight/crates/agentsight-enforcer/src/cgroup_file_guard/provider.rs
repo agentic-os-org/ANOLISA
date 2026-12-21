@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
 
 use agentsight_enforcement_protocol::{
-    CgroupPolicyRequest, FileProtectionExclusionKind, FileProtectionTargetKind,
+    CgroupCoverageMode, CgroupPolicyRequest, FileProtectionExclusionKind, FileProtectionTargetKind,
 };
 
 use super::{ExactFileProtection, GuardError};
@@ -92,7 +92,14 @@ impl RegisteredFileView {
                 exclusion: false,
             });
             // 扫描只用于已有映射身份/硬链接风险预检；运行时树规则能覆盖以后新建文件。
-            self.scan(&target.path, target, dev, &mut resolved, &mut 0)?;
+            self.scan(
+                &target.path,
+                target,
+                dev,
+                &mut resolved,
+                &mut 0,
+                request.coverage_mode == CgroupCoverageMode::Full,
+            )?;
             for exclusion in &target.exclusions {
                 validate_path(&exclusion.path)?;
                 if !is_under(&exclusion.path, &target.path) || exclusion.path == target.path {
@@ -151,6 +158,7 @@ impl RegisteredFileView {
         dev: u64,
         resolved: &mut ResolvedFilePolicy,
         count: &mut usize,
+        exact_entries: bool,
     ) -> Result<(), GuardError> {
         if target.exclusions.iter().any(|item| {
             item.kind == FileProtectionExclusionKind::DirectorySubtree && is_under(path, &item.path)
@@ -184,7 +192,7 @@ impl RegisteredFileView {
                 return Err(GuardError::InvalidFile("cross-mount tree unsupported"));
             }
             if metadata.is_dir() {
-                self.scan(&child, target, dev, resolved, count)?;
+                self.scan(&child, target, dev, resolved, count, exact_entries)?;
             } else if metadata.is_file() {
                 *count += 1;
                 if *count > 4096 {
@@ -205,9 +213,12 @@ impl RegisteredFileView {
                         "preexisting tree hard-link alias unsupported",
                     ));
                 }
-                resolved
-                    .entries
-                    .push(ExactFileProtection::new(file, target.protections)?);
+                // 普通调用按目录项实时匹配，静态inode规则不能抵消精确名称排除。
+                if exact_entries {
+                    resolved
+                        .entries
+                        .push(ExactFileProtection::new(file, target.protections)?);
+                }
             } else {
                 return Err(GuardError::InvalidFile("special file in tree unsupported"));
             }
@@ -342,6 +353,7 @@ mod tests {
             policy_revision: "1".into(),
             expected_generation: 0,
             policy_mode: PolicyMode::Enforce,
+            coverage_mode: Default::default(),
             file_protection_policy: serde_json::from_value::<FileProtectionPolicy>(policy).unwrap(),
         }
     }

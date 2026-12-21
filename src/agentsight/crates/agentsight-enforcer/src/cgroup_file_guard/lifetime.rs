@@ -52,7 +52,16 @@ impl CgroupFileGuard {
                 "private empty bpffs directory required",
             ));
         }
-        for name in ["roots", "cg_active", "rules", "trees", "names", "errors"] {
+        for name in [
+            "roots",
+            "cg_active",
+            "rules",
+            "trees",
+            "names",
+            "errors",
+            "audit_events",
+            "audit_dropped",
+        ] {
             let map = self
                 .maps
                 .get_mut(name)
@@ -100,6 +109,10 @@ impl CgroupFileGuard {
             links.push(link);
         }
         drop(expected);
+        let audit = super::AuditCollector::new(
+            maps.get("audit_events")
+                .ok_or(GuardError::Identity("audit ring missing"))?,
+        )?;
         let mut guard = Self {
             maps,
             _links: links,
@@ -107,6 +120,7 @@ impl CgroupFileGuard {
             used_roots: 0,
             used_rules: 0,
             kernel_pinned: Some(dir),
+            audit,
         };
         for state in guard.kernel_states()? {
             guard.used_roots = guard.used_roots.max(state.domain as usize);

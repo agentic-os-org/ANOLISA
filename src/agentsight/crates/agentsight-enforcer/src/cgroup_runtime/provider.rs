@@ -2,11 +2,15 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
-use agentsight_enforcement_protocol::{CgroupPolicyRequest, CgroupTarget, RemoteError};
+use agentsight_enforcement_protocol::{
+    CgroupCoverageMode, CgroupPolicyRequest, CgroupTarget, RemoteError,
+};
 use uuid::Uuid;
 
-use super::{CgroupProvider, failure};
+use super::{CgroupDeployment, CgroupProvider, failure};
 use crate::cgroup_file_guard::{RegisteredCgroup, RegisteredFileView};
 
 struct Objects {
@@ -15,14 +19,87 @@ struct Objects {
     view: File,
 }
 
-/// 部署侧可信提供者登记的对象库。真实完整预检和持续持有条件缺少时保持失败。
+/// 可信对象库；完整模式缺少映射保证时拒绝，普通调用必须显式选择范围。
 #[derive(Default)]
 pub struct CgroupObjectProvider {
     objects: HashMap<Uuid, Objects>,
     preconfigured: Vec<Objects>,
+    reload: Option<ReloadSource>,
+}
+
+struct ReloadSource {
+    path: PathBuf,
+    trusted_uid: u32,
+    pin_directory: Option<PathBuf>,
 }
 
 impl CgroupObjectProvider {
+    /// 固定持有者使用的私有配置来源；只在未知根登记时刷新，不轮询或改变授权。
+    pub(super) fn enable_reload(&mut self, path: &Path, uid: u32, pins: Option<PathBuf>) {
+        self.reload = Some(ReloadSource {
+            path: path.to_path_buf(),
+            trusted_uid: uid,
+            pin_directory: pins,
+        });
+    }
+
+    fn refresh(&mut self) -> Result<(), RemoteError> {
+        let Some(source) = &self.reload else {
+            return Ok(());
+        };
+        let deployment = CgroupDeployment::read(&source.path).map_err(|error| {
+            failure(
+                "target_identity_unavailable",
+                format!("trusted configuration refresh: {error}"),
+            )
+        })?;
+        if deployment.trusted_uid != source.trusted_uid
+            || deployment.pin_directory != source.pin_directory
+        {
+            return Err(failure(
+                "registration_conflict",
+                "configuration refresh cannot change trusted_uid or pin_directory",
+            ));
+        }
+        self.merge(deployment.provider.preconfigured)
+    }
+
+    fn merge(&mut self, candidates: Vec<Objects>) -> Result<(), RemoteError> {
+        let mut additions = Vec::new();
+        for candidate in candidates {
+            if let Some(previous) = self
+                .preconfigured
+                .iter()
+                .find(|item| same_root(&item.target, &candidate.target))
+            {
+                let mut identity = candidate.target.clone();
+                // 配置中的临时登记ID不是Sight签发的ID；其余实例与视图字段必须保持不变。
+                identity.registration_id = previous.target.registration_id;
+                if identity != previous.target
+                    || object_identity(&candidate.directory)?
+                        != object_identity(&previous.directory)?
+                    || object_identity(&candidate.view)? != object_identity(&previous.view)?
+                {
+                    return Err(failure(
+                        "registration_conflict",
+                        "configured root identity or file view changed; retained objects untouched",
+                    ));
+                }
+            } else {
+                additions.push(candidate);
+            }
+        }
+        if self.preconfigured.len() + additions.len() > 8 {
+            return Err(failure(
+                "capacity_exceeded",
+                "retained configured root limit; no roots replaced",
+            ));
+        }
+        // 整份核验后才增加候选对象；配置删除条目不解绑、不释放、不复用旧根槽。
+        self.preconfigured.extend(additions);
+        Ok(())
+    }
+
     /// 可信部署方登记容器对象及正确业务视图，普通控制JSON不能提交宿主路径。
     pub fn configure(
         &mut self,
@@ -113,14 +190,18 @@ impl CgroupProvider for CgroupObjectProvider {
         &mut self,
         request: &agentsight_enforcement_protocol::CgroupRegistrationRequest,
     ) -> Result<RegisteredCgroup, RemoteError> {
+        let matches = |item: &Objects| {
+            item.target.kernel_boot_id == request.kernel_boot_id
+                && item.target.cgroup_id == request.cgroup_id
+                && item.target.hierarchy == request.hierarchy
+        };
+        if !self.preconfigured.iter().any(matches) {
+            self.refresh()?;
+        }
         let source = self
             .preconfigured
             .iter()
-            .find(|item| {
-                item.target.kernel_boot_id == request.kernel_boot_id
-                    && item.target.cgroup_id == request.cgroup_id
-                    && item.target.hierarchy == request.hierarchy
-            })
+            .find(|item| matches(item))
             .ok_or_else(|| {
                 failure(
                     "target_identity_unavailable",
@@ -178,11 +259,12 @@ fn deletion_admission(policy: &CgroupPolicyRequest) -> Result<(), RemoteError> {
     policy
         .validate()
         .map_err(|error| failure("invalid_request", error.to_string()))?;
-    if policy
-        .file_protection_policy
-        .targets
-        .iter()
-        .any(|target| target.protections.read || target.protections.ordinary_write)
+    if policy.coverage_mode == CgroupCoverageMode::Full
+        && policy
+            .file_protection_policy
+            .targets
+            .iter()
+            .any(|target| target.protections.read || target.protections.ordinary_write)
     {
         return Err(failure(
             "unsupported_environment",
@@ -190,17 +272,28 @@ fn deletion_admission(policy: &CgroupPolicyRequest) -> Result<(), RemoteError> {
         ));
     }
     if policy.file_protection_policy.targets.iter().any(|target| {
-        !target.protections.delete
+        (policy.coverage_mode == CgroupCoverageMode::Full && !target.protections.delete)
             || (target.kind == FileProtectionTargetKind::ExactFile && !target.exclusions.is_empty())
     }) {
         return Err(failure(
             "unsupported_policy",
-            "deletion requires exact files without exclusions or same-mount directory rules; no policy changed",
+            "exact files require no exclusions; directory rules need a verified same-mount view; no policy changed",
         ));
     }
-    // 已存在的内存映射不会执行目录项删除；真实inode/分配代际和删除hooks仍由执行面核验。
-    // 不把这个准入条件推广为读写或任意目录树的无冻结映射预检。
+    // 完整模式只准入删除；普通调用模式由调用方显式选择，不把无锁扫描当完整映射证明。
+    // 所有操作位仍进入真实对象解析和LSM提交，未覆盖的映射/异步入口在回执中单列。
     Ok(())
+}
+
+fn same_root(left: &CgroupTarget, right: &CgroupTarget) -> bool {
+    left.kernel_boot_id == right.kernel_boot_id
+        && left.hierarchy == right.hierarchy
+        && left.cgroup_id == right.cgroup_id
+}
+
+fn object_identity(file: &File) -> Result<(u64, u64), RemoteError> {
+    let metadata = file.metadata().map_err(io_error)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 fn io_error(error: std::io::Error) -> RemoteError {
@@ -212,11 +305,82 @@ mod tests {
     use super::*;
     use agentsight_enforcement_protocol::PolicyMode;
     fn policy() -> CgroupPolicyRequest {
-        CgroupPolicyRequest { registration_id: Uuid::new_v4(), binding_id: Uuid::new_v4(),
+        CgroupPolicyRequest { coverage_mode: Default::default(), registration_id: Uuid::new_v4(), binding_id: Uuid::new_v4(),
             policy_id: "delete".into(), policy_revision: "1".into(), expected_generation: 0,
             policy_mode: PolicyMode::Enforce, file_view_generation: None,
             file_protection_policy: serde_json::from_value(serde_json::json!({"version":1,"topology_mode":"static_at_apply",
                 "targets":[{"path":"/secret","kind":"exact_file","protections":{"read":false,"ordinary_write":false,"delete":true},"exclusions":[]}]})).unwrap() }
+    }
+    fn object(root: &Path, id: u64) -> Objects {
+        use agentsight_enforcement_protocol::{CgroupHierarchy, CgroupId};
+        Objects {
+            target: CgroupTarget {
+                registration_id: Uuid::new_v4(),
+                kernel_boot_id: Uuid::from_u128(1),
+                pod_uid: Uuid::from_u128(2),
+                container_id: "fixture".into(),
+                hierarchy: CgroupHierarchy::V1Memory,
+                cgroup_id: CgroupId::new(id).unwrap(),
+                root_level: 2,
+                include_descendants: true,
+                file_view_generation: 1,
+            },
+            directory: File::open(root).unwrap(),
+            view: File::open(root).unwrap(),
+        }
+    }
+    #[test]
+    fn refresh_merge_retains_missing_roots_and_original_descriptors() {
+        let root = Path::new("/");
+        let mut provider = CgroupObjectProvider::default();
+        let original = object(root, 1);
+        let id = original.target.registration_id;
+        provider.preconfigured.push(original);
+        provider
+            .merge(vec![object(root, 1), object(root, 2)])
+            .unwrap();
+        assert_eq!(provider.preconfigured.len(), 2);
+        assert_eq!(provider.preconfigured[0].target.registration_id, id);
+        provider.merge(vec![object(root, 3)]).unwrap();
+        assert_eq!(provider.preconfigured.len(), 3);
+    }
+    #[test]
+    fn refresh_changed_view_or_instance_rejects_entire_candidate_batch() {
+        let root = Path::new("/");
+        let other = Path::new("/proc");
+        let mut provider = CgroupObjectProvider::default();
+        provider.preconfigured.push(object(root, 1));
+        let id = provider.preconfigured[0].target.registration_id;
+        for change in 0..3 {
+            let mut candidate = object(root, 1);
+            match change {
+                0 => candidate.view = File::open(other).unwrap(),
+                1 => candidate.target.container_id = "other-instance".into(),
+                _ => candidate.target.file_view_generation = 2,
+            }
+            assert_eq!(
+                provider
+                    .merge(vec![object(root, 2), candidate])
+                    .unwrap_err()
+                    .code,
+                "registration_conflict"
+            );
+            assert_eq!(provider.preconfigured.len(), 1);
+            assert_eq!(provider.preconfigured[0].target.registration_id, id);
+        }
+    }
+    #[test]
+    fn refresh_capacity_failure_does_not_evict_retained_roots() {
+        let root = Path::new("/");
+        let mut provider = CgroupObjectProvider {
+            preconfigured: (1..=8).map(|id| object(root, id)).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider.merge(vec![object(root, 9)]).unwrap_err().code,
+            "capacity_exceeded"
+        );
+        assert_eq!(provider.preconfigured.len(), 8);
     }
     #[test]
     fn exact_deletion_does_not_require_memory_mapping_admission() {
@@ -234,6 +398,32 @@ mod tests {
                 deletion_admission(&policy).unwrap_err().code,
                 "unsupported_environment"
             );
+        }
+    }
+    #[test]
+    fn file_syscall_mode_is_explicit_and_never_discards_operations() {
+        for kind in [
+            agentsight_enforcement_protocol::FileProtectionTargetKind::ExactFile,
+            agentsight_enforcement_protocol::FileProtectionTargetKind::DirectoryTree,
+        ] {
+            for read in [true, false] {
+                let mut request = policy();
+                request.coverage_mode = CgroupCoverageMode::FileSyscalls;
+                request.file_protection_policy.targets[0].kind = kind;
+                request.file_protection_policy.targets[0].protections.read = read;
+                request.file_protection_policy.targets[0]
+                    .protections
+                    .ordinary_write = !read;
+                request.file_protection_policy.targets[0].protections.delete = false;
+                let original = request.clone();
+                assert!(deletion_admission(&request).is_ok());
+                assert_eq!(request, original);
+                request.coverage_mode = CgroupCoverageMode::Full;
+                assert_eq!(
+                    deletion_admission(&request).unwrap_err().code,
+                    "unsupported_environment"
+                );
+            }
         }
     }
     #[test]

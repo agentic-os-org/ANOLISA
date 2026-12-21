@@ -76,6 +76,19 @@ def verify(binary):
             record('rejected_open_preserves_kernel_state', value, value == before)
         finally:
             pins.chmod(0o700)
+        # 仅隐藏本夹具新钩子的pin路径，原writer引用和另名pin继续保活，不删除任何对象。
+        newest_link, retained_link = pins / 'link-11', pins / 'retained-new-hook'
+        newest_link.rename(retained_link)
+        try:
+            rejected = subprocess.run([str(binary)], input=b'', stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      env=dict(os.environ, SIGHT_FIXTURE_REOPEN_PINS=str(pins)), timeout=15)
+            record('missing_truncation_hook_rejects_adoption', {'returncode': rejected.returncode}, rejected.returncode != 0)
+            value = writer.command({'action': 'kernel_state'})
+            record('missing_hook_failure_preserves_kernel_state', value, value == before)
+            value = actor.command({'action': 'held_write'})
+            record('missing_hook_failure_preserves_real_denial', value, value.get('errno') == 1)
+        finally:
+            retained_link.rename(newest_link)
         reader = fixture.Process(['env', 'SIGHT_FIXTURE_REOPEN_PINS=' + str(pins), str(binary)],
                                  run / 'reader.log')
         processes.append(reader)

@@ -4,7 +4,7 @@ use agentsight_enforcement_protocol::{
     CgroupDetachRequest, CgroupId, FileProtectionPolicy, PolicyMode,
 };
 
-fn record() -> Record {
+pub(super) fn record() -> Record {
     let target = CgroupTarget {
         registration_id: Uuid::new_v4(),
         kernel_boot_id: Uuid::new_v4(),
@@ -16,7 +16,7 @@ fn record() -> Record {
         include_descendants: true,
         file_view_generation: 1,
     };
-    let request = CgroupPolicyRequest { registration_id: target.registration_id, binding_id: Uuid::new_v4(),
+    let request = CgroupPolicyRequest { coverage_mode: Default::default(), registration_id: target.registration_id, binding_id: Uuid::new_v4(),
         policy_id: "policy-A".into(), policy_revision: "revision-1".into(), expected_generation: 0,
         policy_mode: PolicyMode::Enforce, file_view_generation: None,
         file_protection_policy: serde_json::from_value::<FileProtectionPolicy>(serde_json::json!({
@@ -28,6 +28,7 @@ fn record() -> Record {
             binding_id: request.binding_id,
             policy_id: request.policy_id.clone(),
             policy_revision: request.policy_revision.clone(),
+            coverage_mode: request.coverage_mode,
             generation: 1,
             state: CgroupBindingState::Enforced,
             superseded_by_binding_id: None,
@@ -37,6 +38,7 @@ fn record() -> Record {
             gaps: vec!["audit_unavailable".into()],
         },
         last_request: request,
+        transaction_id: Uuid::nil(),
     }
 }
 
@@ -50,6 +52,27 @@ fn successful_retry_keeps_original_expected_generation_and_returns_live_state() 
         Update::Retry
     );
     assert_eq!(records[&request.binding_id].status.generation, 1);
+}
+
+#[test]
+fn coverage_mode_change_requires_a_new_binding_version() {
+    let old = record();
+    let mut request = old.last_request.clone();
+    let id = request.binding_id;
+    let records = HashMap::from([(id, old)]);
+    request.coverage_mode = CgroupCoverageMode::FileSyscalls;
+    assert_eq!(
+        check_update(&records, Some(1), &request).unwrap_err().code,
+        "binding_conflict"
+    );
+    assert_eq!(records[&id].status.coverage_mode, CgroupCoverageMode::Full);
+    request.binding_id = Uuid::new_v4();
+    request.policy_revision = "scoped-new".into();
+    request.expected_generation = 1;
+    assert_eq!(
+        check_update(&records, Some(1), &request).unwrap(),
+        Update::Install(Some(id))
+    );
 }
 
 #[test]

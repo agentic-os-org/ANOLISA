@@ -62,7 +62,15 @@ fn refuses_directory_or_empty_exact_policy() {
 #[test]
 fn full_device_identity_and_generation_have_exact_abi() {
     let dev = libc::makedev(259, 20000);
-    let bytes = file_key(u64::MAX, dev, 7, 42).unwrap();
+    let bytes = file_key(
+        FileObjectIdentity {
+            inode: u64::MAX,
+            device: file_identity::encode_device(dev).unwrap(),
+            allocation_generation: 0,
+        },
+        7,
+        42,
+    );
     assert_eq!(bytes.len(), 24);
     assert_eq!(&bytes[..8], &u64::MAX.to_ne_bytes());
     assert_eq!(&bytes[8..12], &((259_u32 << 20) | 20000).to_ne_bytes());
@@ -74,7 +82,7 @@ fn full_device_identity_and_generation_have_exact_abi() {
 #[test]
 fn refuses_device_truncation() {
     assert!(matches!(
-        file_key(1, libc::makedev(5000, 1), 1, 1),
+        file_identity::encode_device(libc::makedev(5000, 1)),
         Err(GuardError::InvalidFile(_))
     ));
 }

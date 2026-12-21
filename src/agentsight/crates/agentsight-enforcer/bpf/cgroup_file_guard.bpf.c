@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// cgroup v1 精确文件执行组件；独立于旧 PID/污点链路，未承诺目录树或异步覆盖。
+// cgroup文件执行组件；只保证声明范围，独立于旧PID/污点链路。
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
@@ -54,6 +54,45 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } errors SEC(".maps");
+struct audit_event {
+    __u64 timestamp_ns, cgroup_id, inode, pid_tgid, transaction[2];
+    __u32 domain, generation, device, object_generation, operation, error, parent_identity, version;
+};
+struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 16384); } audit_events SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } audit_dropped SEC(".maps");
+static __always_inline void audit_loss(void)
+{
+    __u32 zero = 0;
+    __u64 *value = bpf_map_lookup_elem(&audit_dropped, &zero);
+    if (value) __sync_fetch_and_add(value, 1);
+}
+static __always_inline int audit_denial(struct dentry *entry, __u32 operation, struct subject policy, int result)
+{
+    if (!result || !policy.domain) return result;
+    struct audit_event *event = bpf_ringbuf_reserve(&audit_events, sizeof(*event), 0);
+    if (!event) { audit_loss(); return result; }
+    __builtin_memset(event, 0, sizeof(*event));
+    __u32 slot = policy.domain - 1;
+    struct root_slot *root = bpf_map_lookup_elem(&roots, &slot);
+    struct inode *inode = NULL;
+    if (entry) inode = BPF_CORE_READ(entry, d_inode);
+    if (!inode && entry) {
+        struct dentry *parent = BPF_CORE_READ(entry, d_parent);
+        if (parent) inode = BPF_CORE_READ(parent, d_inode);
+        event->parent_identity = 1;
+    }
+    if (!root || !inode || BPF_CORE_READ_INTO(&event->inode, inode, i_ino)
+        || BPF_CORE_READ_INTO(&event->device, inode, i_sb, s_dev)
+        || BPF_CORE_READ_INTO(&event->object_generation, inode, i_generation)) {
+        bpf_ringbuf_discard(event, 0); audit_loss(); return result;
+    }
+    event->timestamp_ns = bpf_ktime_get_ns(); event->pid_tgid = bpf_get_current_pid_tgid();
+    event->cgroup_id = root->id; event->domain = policy.domain; event->generation = policy.generation;
+    event->transaction[0] = policy.transaction[0]; event->transaction[1] = policy.transaction[1];
+    event->operation = operation; event->error = -result; event->version = 1;
+    bpf_ringbuf_submit(event, 0);
+    return result;
+}
 static __always_inline void identity_error(void)
 {
     __u32 key = 0;
@@ -173,9 +212,21 @@ static __always_inline int check_entry(struct dentry *dentry, __u32 operation, s
     int denied = check(BPF_CORE_READ(dentry, d_inode), operation, policy);
     return denied ? denied : check_tree(dentry, operation, policy);
 }
+static __always_inline int audited_entry(struct dentry *entry, __u32 operation, struct subject policy)
+{
+    return audit_denial(entry, operation, policy, check_entry(entry, operation, policy));
+}
 static __always_inline int check_file(struct file *file, __u32 operation)
 {
-    return check_entry(BPF_CORE_READ(file, f_path.dentry), operation, current_subject());
+    struct subject policy = current_subject();
+    if (!policy.domain || !operation) return 0;
+    struct dentry *entry = BPF_CORE_READ(file, f_path.dentry);
+    struct inode *inode = BPF_CORE_READ(entry, d_inode);
+    __u16 mode = 0;
+    if (!inode || BPF_CORE_READ_INTO(&mode, inode, i_mode)) return -EPERM;
+    // 内容读写只针对普通文件，不能把目录枚举、管道或控制伪文件当成文件内容。
+    if ((mode & 0170000) != 0100000) return 0;
+    return audited_entry(entry, operation, policy);
 }
 SEC("lsm/file_open")
 int BPF_PROG(cg_open, struct file *file, int ret)
@@ -198,14 +249,21 @@ int BPF_PROG(cg_ioctl, struct file *file, unsigned int cmd, unsigned long arg, i
 {
     if (ret) return ret;
     // FS_IOC_SETVERSION及compat变体可改变inode代际，不能允许目标借此绕过身份键。
-    if (cmd == 0x40087602U || cmd == 0x40047602U) return check_file(file, READ | WRITE | DELETE);
+    if (cmd == 0x40087602U || cmd == 0x40047602U) {
+        struct subject policy = current_subject();
+        struct dentry *entry = BPF_CORE_READ(file, f_path.dentry);
+        // 目录边界及祖先也使用分配代际，不能通过只检查普通文件放过目录SETVERSION。
+        int denied = check_anchor(entry, policy);
+        return denied ? audit_denial(entry, READ | WRITE | DELETE, policy, denied)
+                              : audited_entry(entry, READ | WRITE | DELETE, policy);
+    }
     return 0;
 }
 SEC("lsm/path_unlink")
 int BPF_PROG(cg_unlink, const struct path *dir, struct dentry *dentry, int ret)
 {
     if (ret) return ret;
-    return check_entry(dentry, DELETE, current_subject());
+    return audited_entry(dentry, DELETE, current_subject());
 }
 SEC("lsm/path_rmdir")
 int BPF_PROG(cg_rmdir, const struct path *dir, struct dentry *dentry, int ret)
@@ -213,13 +271,30 @@ int BPF_PROG(cg_rmdir, const struct path *dir, struct dentry *dentry, int ret)
     if (ret) return ret;
     struct subject policy = current_subject();
     int denied = check_anchor(dentry, policy);
-    return denied ? denied : check_entry(dentry, READ | WRITE | DELETE, policy);
+    return denied ? audit_denial(dentry, READ | WRITE | DELETE, policy, denied)
+                      : audited_entry(dentry, READ | WRITE | DELETE, policy);
 }
 SEC("lsm/path_truncate")
 int BPF_PROG(cg_truncate, const struct path *path, int ret)
 {
     if (ret) return ret;
-    return check_entry(BPF_CORE_READ(path, dentry), WRITE, current_subject());
+    return audited_entry(BPF_CORE_READ(path, dentry), WRITE, current_subject());
+}
+SEC("lsm/inode_setattr")
+int BPF_PROG(cg_setattr, struct dentry *entry, struct iattr *attr, int ret)
+{
+    if (ret) return ret;
+    // 只保护内容截断，不把chmod/chown等无关属性变更一并拒绝。
+    unsigned int valid = 0;
+    if (BPF_CORE_READ_INTO(&valid, attr, ia_valid)) return current_subject().domain ? -EPERM : 0;
+    if (!(valid & 8)) return 0; // ATTR_SIZE。
+    struct subject policy = current_subject();
+    if (!policy.domain) return 0;
+    struct inode *inode = BPF_CORE_READ(entry, d_inode);
+    __u16 mode = 0;
+    if (!inode || BPF_CORE_READ_INTO(&mode, inode, i_mode)) return -EPERM;
+    if ((mode & 0170000) != 0100000) return 0;
+    return audited_entry(entry, WRITE, policy);
 }
 SEC("lsm/path_rename")
 int BPF_PROG(cg_rename, const struct path *old_dir, struct dentry *old_dentry,
@@ -232,28 +307,32 @@ int BPF_PROG(cg_rename, const struct path *old_dir, struct dentry *old_dentry,
     if (ret) return ret;
     struct subject policy = current_subject();
     int denied = check_anchor(old_dentry, policy);
-    if (denied) return denied;
+    if (denied) return audit_denial(old_dentry, READ | WRITE | DELETE, policy, denied);
     denied = check_anchor(new_dentry, policy);
+    if (denied) return audit_denial(new_dentry, READ | WRITE | DELETE, policy, denied);
+    denied = audited_entry(old_dentry, READ | WRITE | DELETE, policy);
     if (denied) return denied;
-    denied = check_entry(old_dentry, READ | WRITE | DELETE, policy);
-    if (denied) return denied;
-    if (BPF_CORE_READ(new_dentry, d_inode)) return check_entry(new_dentry, READ | WRITE | DELETE, policy);
-    return check_tree(BPF_CORE_READ(new_dentry, d_parent), DELETE | WRITE, policy);
+    if (BPF_CORE_READ(new_dentry, d_inode)) return audited_entry(new_dentry, READ | WRITE | DELETE, policy);
+    return audit_denial(new_dentry, DELETE | WRITE, policy,
+                        check_tree(BPF_CORE_READ(new_dentry, d_parent), DELETE | WRITE, policy));
 }
 SEC("lsm/path_link")
 int BPF_PROG(cg_link, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry, int ret)
 {
     if (ret) return ret;
     struct subject policy = current_subject();
-    int denied = check_entry(old_dentry, READ | WRITE | DELETE, policy);
-    return denied ? denied : check_tree(BPF_CORE_READ(new_dir, dentry), READ | WRITE | DELETE, policy);
+    int denied = audited_entry(old_dentry, READ | WRITE | DELETE, policy);
+    return denied ? denied : audit_denial(new_dentry, READ | WRITE | DELETE, policy,
+                                         check_tree(BPF_CORE_READ(new_dir, dentry), READ | WRITE | DELETE, policy));
 }
 SEC("lsm/path_symlink")
 int BPF_PROG(cg_symlink, const struct path *dir, struct dentry *dentry, const char *old_name, int ret)
 {
     if (ret) return ret;
     // 不允许在受保护树中创建绕过对象树匹配的外部符号链接。
-    return check_tree(BPF_CORE_READ(dir, dentry), READ | WRITE | DELETE, current_subject());
+    struct subject policy = current_subject();
+    return audit_denial(dentry, READ | WRITE | DELETE, policy,
+                        check_tree(BPF_CORE_READ(dir, dentry), READ | WRITE | DELETE, policy));
 }
 SEC("lsm/mmap_file")
 int BPF_PROG(cg_mmap, struct file *file, unsigned long reqprot, unsigned long prot, unsigned long flags, int ret)

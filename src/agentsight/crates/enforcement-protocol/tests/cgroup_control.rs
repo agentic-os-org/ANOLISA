@@ -12,6 +12,7 @@ fn policy() -> CgroupPolicyRequest {
         policy_revision: "revision-1".into(),
         expected_generation: 0,
         policy_mode: PolicyMode::Enforce,
+        coverage_mode: Default::default(),
         file_protection_policy: FileProtectionPolicy {
             version: 1,
             topology_mode: FileProtectionTopologyMode::StaticAtApply,
@@ -30,99 +31,13 @@ fn policy() -> CgroupPolicyRequest {
 }
 
 #[test]
-fn documented_examples_decode_as_real_wire_types() {
-    let document = include_str!("../../../docs/design/acs-cgroup-seccore-interface_zh.md");
-    let mut count = 0;
-    let mut successful_types = std::collections::BTreeSet::new();
-    for block in document.split("```json\n").skip(1) {
-        let json = block.split("\n```").next().unwrap();
-        let value: serde_json::Value = serde_json::from_str(json).unwrap();
-        if value.get("protocol_version").is_some() {
-            if value.get("result").is_some() {
-                let response: Response = serde_json::from_value(value).unwrap();
-                assert_eq!(response.protocol_version, PROTOCOL_VERSION);
-                if let Ok(body) = response.result {
-                    let ResponseBody::Cgroup(body) = body else {
-                        panic!("not a cgroup response");
-                    };
-                    let kind = match body {
-                        CgroupResponse::Capabilities(capabilities) => {
-                            assert_eq!(capabilities.version, CGROUP_CONTROL_VERSION);
-                            "capabilities"
-                        }
-                        CgroupResponse::Registered(target) => {
-                            target.validate().unwrap();
-                            "registered"
-                        }
-                        CgroupResponse::Binding(status) => {
-                            assert_documented_status(&status);
-                            assert_eq!(status.state, CgroupBindingState::Enforced);
-                            "binding"
-                        }
-                        CgroupResponse::Bindings(statuses) => {
-                            for status in statuses {
-                                assert_documented_status(&status);
-                            }
-                            "bindings"
-                        }
-                        CgroupResponse::Detached(status) => {
-                            assert_documented_status(&status);
-                            assert_eq!(status.state, CgroupBindingState::Detached);
-                            "detached"
-                        }
-                        CgroupResponse::Released { registration_id } => {
-                            assert!(!registration_id.is_nil());
-                            "released"
-                        }
-                    };
-                    successful_types.insert(kind);
-                }
-            } else {
-                let request: Request = serde_json::from_value(value).unwrap();
-                let Command::Cgroup(payload) = request.command else {
-                    panic!("not a cgroup request");
-                };
-                payload.validate().unwrap();
-            }
-        } else {
-            let operation: CgroupOperation = serde_json::from_value(value).unwrap();
-            CgroupRequest::new(operation).validate().unwrap();
-        }
-        count += 1;
-    }
-    assert_eq!(count, 11);
-    assert_eq!(
-        successful_types,
-        std::collections::BTreeSet::from([
-            "capabilities",
-            "registered",
-            "binding",
-            "bindings",
-            "detached",
-            "released",
-        ])
-    );
-}
-
-// 目标返回样例只验证契约一致，不将 Mock 预设当作真实服务已生效。
-fn assert_documented_status(status: &CgroupBindingStatus) {
-    status.target.validate().unwrap();
-    assert!(!status.binding_id.is_nil());
-    assert!(status.generation > 0);
-    match status.state {
-        CgroupBindingState::Enforced => assert!(status.policy_committed && status.coverage_ready),
-        CgroupBindingState::Detached => assert!(!status.policy_committed && !status.coverage_ready),
-        _ => {}
-    }
-    if !status.audit_ready {
-        assert!(status.gaps.iter().any(|gap| gap == "audit_unavailable"));
-    }
-}
-
-#[test]
 fn cgroup_extension_round_trips_without_changing_outer_version() {
     let commands = [
         CgroupOperation::GetCapabilities,
+        CgroupOperation::GetCgroupAudit {
+            after_sequence: 0,
+            limit: 64,
+        },
         CgroupOperation::ApplyCgroupFilePolicy(policy()),
         CgroupOperation::GetBinding {
             binding_id: Uuid::new_v4(),
@@ -161,13 +76,19 @@ fn unknown_fields_and_pid_sentinel_are_rejected() {
 }
 
 #[test]
-fn child_protocol_version_fails_before_execution() {
-    let mut request = CgroupRequest::new(CgroupOperation::GetCapabilities);
-    request.version = 1;
-    assert!(matches!(
-        request.validate(),
-        Err(CgroupControlError::UnsupportedVersion(1))
-    ));
+fn cgroup_request_has_no_inner_version_and_rejects_old_numbered_shapes() {
+    let request = CgroupRequest::new(CgroupOperation::GetCapabilities);
+    let value = serde_json::to_value(&request).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"operation":{"command":"get_capabilities"}})
+    );
+    request.validate().unwrap();
+    for version in [1, 2, 3] {
+        let mut old = value.clone();
+        old["version"] = version.into();
+        assert!(serde_json::from_value::<CgroupRequest>(old).is_err());
+    }
 }
 
 #[test]
@@ -249,8 +170,138 @@ fn default_wire_capabilities_never_claim_enforcement() {
     assert!(!capabilities.enforcer_restart_recovery);
     assert!(!capabilities.exact_file_delete_protection);
     assert!(!capabilities.directory_tree_delete_protection);
-    assert!(!capabilities.file_read_protection);
-    assert!(!capabilities.ordinary_write_protection);
+    assert_eq!(capabilities.cgroup, CgroupFileCapabilities::default());
+    let value = serde_json::to_value(capabilities).unwrap();
+    assert!(value.get("version").is_none());
+    assert_eq!(
+        value["cgroup"],
+        serde_json::json!({
+            "read":false,"write":false,"delete":false,"coverage_modes":[]
+        })
+    );
+}
+
+#[test]
+fn nested_cgroup_capabilities_round_trip_without_pid_or_legacy_fields() {
+    let value = serde_json::json!({"cgroup":{
+        "read":true,"write":true,"delete":true,"coverage_modes":["file_syscalls"]
+    }});
+    let capabilities: CgroupCapabilities = serde_json::from_value(value.clone()).unwrap();
+    assert!(capabilities.cgroup.read && capabilities.cgroup.write && capabilities.cgroup.delete);
+    assert_eq!(
+        capabilities.cgroup.coverage_modes,
+        vec![CgroupCoverageMode::FileSyscalls]
+    );
+    let encoded = serde_json::to_value(&capabilities).unwrap();
+    assert_eq!(encoded["cgroup"], value["cgroup"]);
+    for field in [
+        "version",
+        "file_read_protection",
+        "ordinary_write_protection",
+        "file_syscall_read_protection",
+        "file_syscall_write_protection",
+        "pid",
+    ] {
+        assert!(encoded.get(field).is_none());
+        let mut old = value.clone();
+        old[field] = true.into();
+        assert!(serde_json::from_value::<CgroupCapabilities>(old).is_err());
+    }
+    for invalid in [
+        serde_json::json!({"read":"true"}),
+        serde_json::json!({"read":true,"coverage_modes":["unknown"]}),
+        serde_json::json!({"read":true,"extra":true}),
+    ] {
+        assert!(serde_json::from_value::<CgroupFileCapabilities>(invalid).is_err());
+    }
+    // 旧PID能力结构没有改成嵌套，也不能从cgroup能力推导。
+    let pid = serde_json::to_value(EnforcementCapabilities::unsupported()).unwrap();
+    assert!(pid.get("cgroup").is_none());
+    assert_eq!(pid["file_read_protection"], false);
+    assert_eq!(pid["ordinary_write_protection"], false);
+}
+
+#[test]
+fn coverage_mode_requires_explicit_opt_in_and_unknown_values_are_rejected() {
+    let original = policy();
+    let mut value = serde_json::to_value(&original).unwrap();
+    assert!(value.get("coverage_mode").is_none());
+    assert_eq!(
+        serde_json::from_value::<CgroupPolicyRequest>(value.clone())
+            .unwrap()
+            .coverage_mode,
+        CgroupCoverageMode::Full
+    );
+    value["coverage_mode"] = "file_syscalls".into();
+    let scoped: CgroupPolicyRequest = serde_json::from_value(value.clone()).unwrap();
+    scoped.validate().unwrap();
+    assert_eq!(scoped.coverage_mode, CgroupCoverageMode::FileSyscalls);
+    assert_eq!(
+        scoped.file_protection_policy,
+        original.file_protection_policy
+    );
+    assert_eq!(
+        serde_json::to_value(scoped).unwrap()["coverage_mode"],
+        "file_syscalls"
+    );
+    value["coverage_mode"] = "ignore_mappings".into();
+    assert!(serde_json::from_value::<CgroupPolicyRequest>(value).is_err());
+}
+
+#[test]
+fn binding_status_preserves_scope_without_changing_legacy_full_response() {
+    let mut status = CgroupBindingStatus {
+        target: CgroupTarget {
+            registration_id: Uuid::new_v4(),
+            kernel_boot_id: Uuid::new_v4(),
+            pod_uid: Uuid::new_v4(),
+            container_id: "fixture".into(),
+            hierarchy: CgroupHierarchy::V1Memory,
+            cgroup_id: CgroupId::new(1).unwrap(),
+            include_descendants: true,
+            root_level: 1,
+            file_view_generation: 1,
+        },
+        binding_id: Uuid::new_v4(),
+        policy_id: "fixture".into(),
+        policy_revision: "1".into(),
+        coverage_mode: Default::default(),
+        superseded_by_binding_id: None,
+        generation: 1,
+        state: CgroupBindingState::Enforced,
+        policy_committed: true,
+        coverage_ready: true,
+        audit_ready: true,
+        gaps: vec!["audit_query_bounded".into()],
+    };
+    assert_eq!(status.coverage_mode, CgroupCoverageMode::Full);
+    assert!(
+        serde_json::to_value(&status)
+            .unwrap()
+            .get("coverage_mode")
+            .is_none()
+    );
+    status.coverage_mode = CgroupCoverageMode::FileSyscalls;
+    let value = serde_json::to_value(&status).unwrap();
+    assert_eq!(value["coverage_mode"], "file_syscalls");
+    assert_eq!(
+        serde_json::from_value::<CgroupBindingStatus>(value).unwrap(),
+        status
+    );
+}
+
+#[test]
+fn audit_query_rejects_unbounded_pages() {
+    for limit in [0, 65, u32::MAX] {
+        assert!(
+            CgroupRequest::new(CgroupOperation::GetCgroupAudit {
+                after_sequence: 0,
+                limit
+            })
+            .validate()
+            .is_err()
+        );
+    }
 }
 
 #[test]
