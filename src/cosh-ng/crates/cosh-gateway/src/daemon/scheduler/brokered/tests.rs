@@ -933,6 +933,88 @@ fn conclusive_scheduler(
 }
 
 #[test]
+fn post_acknowledgement_task_reload_failure_keeps_pending_brokered_approval() {
+    let root = TempDir::new().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let database_path = root.path().join("gateway.db");
+    let installation = InstallationId::new();
+    let mut coordinator =
+        TaskCoordinator::open(&database_path, Some(installation.clone())).unwrap();
+    let actor_id = actor_id_for_uid(&installation, 1000).unwrap();
+    coordinator
+        .submit(&actor_id, submission("post-ack-reload-fault"))
+        .unwrap();
+    let writes = Arc::new(Mutex::new(RuntimeWrites::default()));
+    let target_calls = Arc::new(Mutex::new(0));
+    let resolve_calls = Arc::new(Mutex::new(0));
+    let started_at = now_ms().unwrap().saturating_add(1);
+    let mut scheduler = TaskScheduler::open(
+        &database_path,
+        Some(installation),
+        BoundedOpaque::new("worker-post-ack-reload-fault").unwrap(),
+        BrokeredFactory {
+            writes: Arc::clone(&writes),
+            expires_at_ms: started_at + 10_000,
+            fail_acknowledgement: false,
+            fail_result: false,
+        },
+    )
+    .unwrap()
+    .with_brokered_execution_driver(Box::new(ConclusiveDriver {
+        target_calls: Arc::clone(&target_calls),
+        resolve_calls: Arc::clone(&resolve_calls),
+        mode: ConclusiveDriverMode::CompletionUnknownAfterCommit,
+    }));
+    assert!(matches!(
+        scheduler.tick(started_at).unwrap(),
+        SchedulerTick::Started(_)
+    ));
+
+    scheduler.fail_next_brokered_post_ack_task_load = true;
+    let err = scheduler.tick(started_at + 1).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected post-acknowledgement load_task failure"),
+        "unexpected error: {err}"
+    );
+    assert!(!scheduler.fail_next_brokered_post_ack_task_load);
+    assert_eq!(writes.lock().unwrap().acknowledgements.len(), 1);
+    let approval_id = scheduler
+        .active
+        .as_ref()
+        .unwrap()
+        .pending_brokered
+        .as_ref()
+        .expect("pending_brokered must remain installed after post-ack load_task failure")
+        .approval
+        .approval_id
+        .clone();
+
+    let resolved = scheduler
+        .resolve_approval(
+            &actor_id,
+            IdempotencyKey::new("approve-after-reload-fault").unwrap(),
+            &approval_id,
+            ApprovalDecision::Approve,
+            started_at + 750,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            resolved,
+            SchedulerTick::Progressed(TaskView {
+                state: TaskState::Running,
+                ..
+            })
+        ),
+        "unexpected approval resolution tick: {resolved:?}"
+    );
+    assert_eq!(*target_calls.lock().unwrap(), 1);
+    assert_eq!(*resolve_calls.lock().unwrap(), 1);
+    assert_eq!(writes.lock().unwrap().results.len(), 1);
+}
+
+#[test]
 fn completion_unknown_after_commit_recovers_durable_success_without_retry() {
     let ConclusiveSchedulerFixture {
         _root,

@@ -106,6 +106,8 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             active: None,
             shutting_down: false,
             #[cfg(test)]
+            fail_next_brokered_post_ack_task_load: false,
+            #[cfg(test)]
             fail_next_brokered_result_completion: false,
             #[cfg(test)]
             fail_next_terminal_lease_release: false,

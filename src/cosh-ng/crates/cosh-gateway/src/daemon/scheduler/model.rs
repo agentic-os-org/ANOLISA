@@ -525,6 +525,8 @@ pub struct TaskScheduler<F> {
     active: Option<ActiveRun>,
     shutting_down: bool,
     #[cfg(test)]
+    fail_next_brokered_post_ack_task_load: bool,
+    #[cfg(test)]
     fail_next_brokered_result_completion: bool,
     #[cfg(test)]
     fail_next_terminal_lease_release: bool,
