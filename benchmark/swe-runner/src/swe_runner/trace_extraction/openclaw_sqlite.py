@@ -56,7 +56,7 @@ class SqliteUsageError(Exception):
 
 
 def _as_int(value: object) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
 def _billing_int(usage: dict[str, object], key: str) -> int:
@@ -171,11 +171,13 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
         except (TypeError, ValueError):
             continue
         message = event.get("message") if isinstance(event, dict) else None
-        if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+        if not isinstance(message, dict) or message.get("role") != "assistant":
             continue
         usage = message.get("usage")
         if not isinstance(usage, dict):
             continue
+        if not isinstance(raw_session_id, str) or not raw_session_id:
+            raise SqliteUsageError(f"missing or invalid session_id in OpenClaw agent store {store_path}")
         if not turns:
             session_id = raw_session_id
         elif session_id != raw_session_id:
@@ -273,12 +275,19 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
         SqliteUsageError: The root is missing or contains no profiles, or a
             profile does not contain exactly one agent store.
     """
-    if not profiles_root.is_dir():
-        raise SqliteUsageError(f"profiles root not found: {profiles_root}")
+    try:
+        if not profiles_root.is_dir():
+            raise SqliteUsageError(f"profiles root not found: {profiles_root}")
+        entries = sorted(path for path in profiles_root.iterdir() if path.is_dir())
+    except OSError as exc:
+        raise SqliteUsageError(f"cannot access profiles root {profiles_root}: {exc}") from exc
 
     usages: dict[str, SessionUsage] = {}
-    for profile_dir in sorted(path for path in profiles_root.iterdir() if path.is_dir()):
-        stores = find_agent_stores(profile_dir)
+    for profile_dir in entries:
+        try:
+            stores = find_agent_stores(profile_dir)
+        except OSError as exc:
+            raise SqliteUsageError(f"cannot scan profile {profile_dir}: {exc}") from exc
         if not stores:
             raise SqliteUsageError(f"no agent SQLite store under profile {profile_dir}")
         if len(stores) > 1:
