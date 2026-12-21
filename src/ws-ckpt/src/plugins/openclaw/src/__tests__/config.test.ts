@@ -195,6 +195,47 @@ describe("PluginConfigManager", () => {
     expect(cfg.cronSchedules).toEqual(["0 * * * *", "5 4 * * *"]);
   });
 
+  it("normalizes and deduplicates schedules while rejecting newline padding", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const mgr = new PluginConfigManager({
+        cronSchedules: [
+          "0 * * * *",
+          "  0 * * * *  ",
+          "\t5 4 * * *\t",
+          "0 * * * *\n",
+          123,
+          null,
+          { circular: true },
+        ] as unknown as string[],
+      });
+      expect(mgr.getConfig().cronSchedules).toEqual(["0 * * * *", "5 4 * * *"]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const warning = warnSpy.mock.calls[0][0];
+      expect(warning).toContain("0 * * * *\\n");
+      expect(warning).toContain("<number>");
+      expect(warning).toContain("<null>");
+      expect(warning).toContain("<object>");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("warns without throwing for circular non-string schedule entries", () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const mgr = new PluginConfigManager({
+        cronSchedules: [circular, "0 * * * *"] as unknown as string[],
+      });
+      expect(mgr.getConfig().cronSchedules).toEqual(["0 * * * *"]);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("<object>"));
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it("keeps all valid cron expressions", () => {
     const mgr = new PluginConfigManager({
       cronSchedules: ["0 * * * *", "5 4 * * *"],

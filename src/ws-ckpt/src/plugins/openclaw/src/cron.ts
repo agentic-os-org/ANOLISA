@@ -19,7 +19,7 @@ export const LOCK_DIR = join(
 );
 const SYNC_RETRIES = 3;
 
-function trimCronPadding(expr: string): string {
+export function trimCronPadding(expr: string): string {
   return expr.replace(/^[ \t]+|[ \t]+$/g, "");
 }
 

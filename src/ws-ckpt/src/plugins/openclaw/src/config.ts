@@ -6,7 +6,7 @@
  */
 
 import type { PluginConfig } from "./types.js";
-import { validateCronExpr } from "./cron.js";
+import { trimCronPadding, validateCronExpr } from "./cron.js";
 
 /**
  * Outcome of extracting per-ws effective auto-cleanup state from a
@@ -131,8 +131,21 @@ export class PluginConfigManager {
   constructor(persistedConfig: Partial<PluginConfig> = {}) {
     this.config = { ...DEFAULT_CONFIG, ...persistedConfig };
     if (Array.isArray(this.config.cronSchedules)) {
-      const valid = this.config.cronSchedules.filter((e) => typeof e === "string" && validateCronExpr(e));
-      const skipped = this.config.cronSchedules.filter((e) => typeof e === "string" && !validateCronExpr(e));
+      const valid: string[] = [];
+      const skipped: string[] = [];
+      for (const entry of this.config.cronSchedules) {
+        if (typeof entry !== "string") {
+          const kind = entry === null ? "null" : Array.isArray(entry) ? "array" : typeof entry;
+          skipped.push(`<${kind}>`);
+          continue;
+        }
+        if (!validateCronExpr(entry)) {
+          skipped.push(entry);
+          continue;
+        }
+        const normalized = trimCronPadding(entry);
+        if (!valid.includes(normalized)) valid.push(normalized);
+      }
       if (skipped.length > 0) {
         console.warn(`[ws-ckpt] Ignoring invalid cron expression(s): ${JSON.stringify(skipped)}`);
       }

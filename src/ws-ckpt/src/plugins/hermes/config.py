@@ -117,19 +117,24 @@ def load_config() -> HermesPluginConfig:
         valid: List[str] = []
         skipped: List[Any] = []
         for entry in raw_cron:
-            if isinstance(entry, str):
-                entry = entry.strip()
-                if not entry:
-                    continue
-                if validate_cron_expr(entry):
-                    valid.append(entry)
-                else:
-                    skipped.append(entry)
-            elif entry is not None:
+            if not isinstance(entry, str):
                 skipped.append(entry)
+                continue
+            normalized = entry.strip(" \t")
+            if not normalized:
+                continue
+            if not validate_cron_expr(entry):
+                skipped.append(entry)
+            elif normalized not in valid:
+                valid.append(normalized)
         if skipped:
             emit_diagnostic(f"[ws-ckpt] Ignoring invalid cron expression(s): {skipped}")
         cron_schedules = valid
+    elif "cronSchedules" in yaml_cfg:
+        actual_type = "null" if raw_cron is None else type(raw_cron).__name__
+        emit_diagnostic(
+            f"[ws-ckpt] Ignoring non-list cronSchedules (got {actual_type})"
+        )
 
     return HermesPluginConfig(
         workspace=workspace,

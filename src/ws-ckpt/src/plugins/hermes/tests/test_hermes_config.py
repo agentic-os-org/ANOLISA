@@ -181,6 +181,37 @@ class TestLoadConfig:
             cfg = load_config()
         assert cfg.cron_schedules == []
 
+    @patch("builtins.print")
+    def test_cron_schedules_normalize_deduplicate_and_reject_newlines(self, mock_print):
+        entries = [
+            "0 * * * *",
+            "  0 * * * *  ",
+            "\t5 4 * * *\t",
+            "0 * * * *\n",
+            123,
+            None,
+        ]
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"cronSchedules": entries},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == ["0 * * * *", "5 4 * * *"]
+        mock_print.assert_called_once()
+        warning = mock_print.call_args[0][0]
+        assert "0 * * * *\\n" in warning
+        assert "123" in warning and "None" in warning
+
+    @patch("builtins.print")
+    def test_cron_schedules_non_list_warns(self, mock_print):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"cronSchedules": "not a list"},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == []
+        assert any("non-list cronSchedules" in call.args[0] for call in mock_print.call_args_list)
+
     @patch("hermes.config._read_yaml_config", return_value={"cronSchedules": []})
     def test_cron_schedules_empty(self, _mock_yaml):
         with patch.dict(os.environ, {}, clear=True):
