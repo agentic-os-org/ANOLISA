@@ -657,7 +657,9 @@ Grep 可能在 Tokenless 收到结果前已经应用宿主限额，路径共享�
 
 本地可以通过受信 `tokenless retrieve` 命令取回。受支持的 CLI Adapter 会把这条精确命令
 写入 Marker，让模型通过已有 Shell Tool 执行；只有裸 `tokenless` 能从 Shell 的 `PATH`
-解析时，Adapter 才启用可恢复压缩；DSH 还要求它解析到 Core 调用选中的同一个可执行文件。
+解析时，Adapter 才启用可恢复压缩。使用共享 Python Hook 时，请把 `tokenless` 所在目录的
+绝对路径放在 `PATH` 中所有相对路径和空项之前。否则，切换工作目录可能改变命令的解析结果，
+Hook 会禁用 Shell 恢复。DSH 还要求它解析到 Core 调用选中的同一个可执行文件。
 AgentScope 则使用静态恢复 Tool，并对照模型当前的
 `visible_markers` 集合授权。旧的无状态 MCP Server 无法获得可信模型可见性上下文，因此已经
 删除。以下情况会失去可恢复性：

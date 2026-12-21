@@ -355,7 +355,9 @@ Shell `PATH` 中）时，即使已开启环境变量也原文透传。
 该规则只控制 PreTool，适用的 PostTool 压缩和文件读取策略不变。
 其余 ContentType（如 `stack_trace`、`plain_text`）透传。
 Claude Code 2.1.121 及以上版本、Qoder CLI、OpenCode 和 Cosh-NG 能替换实时结果；同时裸
-`tokenless` 可从 Shell `PATH` 解析时，其 PostTool 请求才声明恢复可用。缩减或截断结果中的
+`tokenless` 可从 Shell `PATH` 解析时，其 PostTool 请求才声明恢复可用。共享 Python Hook
+只在首个相对路径或空项之前的绝对目录中查找恢复命令，避免切换工作目录后找不到命令或执行
+另一个程序。缩减或截断结果中的
 Marker 会提示模型通过已有 Shell Tool 执行
 `tokenless retrieve`。Common Hook 只把成功执行、参数为有效 Hash 或规范 Marker 的单条命令
 识别为 Retrieve，其输出由 Core 原样旁路。旧 copilot-shell 及不能替换结果的宿主继续只接受

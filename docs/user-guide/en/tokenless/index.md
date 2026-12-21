@@ -716,7 +716,10 @@ Active response and schema truncation stash the removed payload in
 The payload can be recovered locally through the trusted `tokenless retrieve` command. Supported
 CLI adapters put that exact command in the Marker and let the model run it through an existing
 shell tool; they enable recoverable compression only when bare `tokenless` is resolvable on the
-shell `PATH`. DSH also requires that command to resolve to the same executable selected for its Core
+shell `PATH`. For the shared Python hooks, put the absolute directory containing
+`tokenless` before any relative or empty `PATH` entry. Otherwise a change of
+working directory could change which program runs, so the hooks disable shell
+recovery. DSH also requires that command to resolve to the same executable selected for its Core
 call. AgentScope instead authorizes its static retrieval Tool against the model's current
 `visible_markers` set. The old stateless MCP server was removed because it had no trustworthy
 model-visibility context. Recovery is unavailable when:

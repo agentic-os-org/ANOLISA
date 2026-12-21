@@ -252,8 +252,18 @@ _TOKENLESS_RETRIEVE_COMMAND_RE = re.compile(
 
 
 def tokenless_retrieve_command_available() -> bool:
-    """Return whether a Marker command can invoke bare ``tokenless``."""
-    return shutil.which("tokenless") is not None
+    """Require a stable PATH lookup for the later Marker command."""
+    # The recovery shell may run in a different directory. A relative or
+    # empty entry could then shadow even an absolute match later in PATH.
+    directories = []
+    for entry in os.get_exec_path():
+        if not Path(entry).is_absolute():
+            break
+        directories.append(entry)
+    if not directories:
+        return False
+    binary = shutil.which("tokenless", path=os.pathsep.join(directories))
+    return binary is not None and Path(binary).is_absolute()
 
 
 def _bare_retrieve_hash(command: str) -> str | None:

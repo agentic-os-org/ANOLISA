@@ -584,14 +584,35 @@ class TestRetrieveCommandClassifier(unittest.TestCase):
             with self.subTest(tool_name=tool_name, command=command):
                 self.assertFalse(self._classify(tool_name, command))
 
-    def test_recovery_requires_bare_tokenless_on_path(self):
+    @mock.patch.dict(os.environ, {"PATH": os.path.abspath(os.curdir)})
+    def test_recovery_requires_bare_tokenless_on_path(self) -> None:
         hook_utils = TestBinaryFallbackPaths._hook_utils()
         with mock.patch.object(hook_utils.shutil, "which", return_value=None):
             self.assertFalse(hook_utils.tokenless_retrieve_command_available())
         with mock.patch.object(
-            hook_utils.shutil, "which", return_value="/usr/bin/tokenless"
+            hook_utils.shutil, "which", return_value=os.path.abspath("tokenless")
         ):
             self.assertTrue(hook_utils.tokenless_retrieve_command_available())
+
+    @unittest.skipIf(os.name == "nt", "uses a POSIX executable fixture")
+    def test_recovery_requires_a_cwd_independent_path(self) -> None:
+        hook_utils = TestBinaryFallbackPaths._hook_utils()
+        with tempfile.TemporaryDirectory() as directory:
+            _create_mock_tokenless(directory)
+            relative = os.path.relpath(directory)
+            for entries, available in (
+                ([relative], False),
+                ([".", directory], False),
+                (["", directory], False),
+                ([directory, "."], True),
+                ([os.path.join(directory, "missing"), directory], True),
+            ):
+                with self.subTest(entries=entries), mock.patch.dict(
+                    os.environ, {"PATH": os.pathsep.join(entries)}
+                ):
+                    self.assertEqual(
+                        hook_utils.tokenless_retrieve_command_available(), available
+                    )
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
@@ -607,6 +628,19 @@ class TestReplacementProtocol(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
         shutil.rmtree(self.isolated_home, ignore_errors=True)
+
+    @unittest.skipIf(os.name == "nt", "uses a POSIX executable fixture")
+    def test_relative_cli_can_compress_without_advertising_recovery(self) -> None:
+        _run_hook(
+            {"tool_name": "api_call", "tool_response": "response details " * 30},
+            agent_id="opencode",
+            mock_tokenless_path=os.path.relpath(self.mock_bin),
+            isolated_home=self.isolated_home,
+        )
+        with open(os.path.join(self.tmpdir, "request.json")) as captured:
+            capabilities = json.load(captured)["capabilities"]
+        self.assertTrue(capabilities["replace_output"])
+        self.assertEqual(capabilities["recovery"], {"kind": "none"})
 
     def test_non_cosh_results_keep_wrapper_named_business_fields(self):
         """Replacement hosts keep fields that only resemble Cosh wrappers."""
