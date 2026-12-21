@@ -10,6 +10,14 @@ inputs:
   version:
     description: 'Version string without v prefix (e.g. 2.1.0)'
     required: true
+  sec-core-source-root:
+    description: 'Repository root containing the sec-core checkout'
+    required: false
+    default: '.'
+  sec-core-spec:
+    description: 'Template selected for the sec-core nightly RPM'
+    required: false
+    default: ''
   tokenless-source-root:
     description: 'Repository root containing the Tokenless source tree'
     required: false
@@ -49,6 +57,7 @@ runs:
     - name: Resolve source directory
       shell: bash
       env:
+        SEC_CORE_SOURCE_ROOT: ${{ inputs.sec-core-source-root }}
         TOKENLESS_SOURCE_ROOT: ${{ inputs.tokenless-source-root }}
       run: |
         COMPONENT="${{ inputs.component }}"
@@ -58,7 +67,7 @@ runs:
         case "$COMPONENT" in
           copilot-shell)  SRC_DIR="deprecated/copilot-shell" ;;
           cosh-ng)        SRC_DIR="src/cosh-ng" ;;
-          agent-sec-core) SRC_DIR="src/agent-sec-core" ;;
+          agent-sec-core) SRC_DIR="${SEC_CORE_SOURCE_ROOT}/src/agent-sec-core" ;;
           agentsight)     SRC_DIR="src/agentsight" ;;
           tokenless)     SRC_DIR="${TOKENLESS_SOURCE_ROOT}/src/tokenless" ;;
           os-skills)      SRC_DIR="src/os-skills" ;;
@@ -125,6 +134,8 @@ runs:
     - name: Create source archive
       shell: bash
       env:
+        SEC_CORE_SOURCE_ROOT: ${{ inputs.sec-core-source-root }}
+        SEC_CORE_SPEC: ${{ inputs.sec-core-spec }}
         GPG_PUBLIC_KEY: ${{ inputs.skill-sign-public-key }}
       run: |
         mkdir -p "/tmp/build/${ARCHIVE_NAME}" || exit 1
@@ -176,20 +187,33 @@ runs:
           git show HEAD:docs/user-guide/en/omarchy/index.md | sed 's|../../zh/omarchy/index.md|USER_GUIDE_zh.md|g' > "$archive_root/USER_GUIDE.md" || exit 1
           git show HEAD:docs/user-guide/zh/omarchy/index.md | sed 's|../../en/omarchy/index.md|USER_GUIDE.md|g' > "$archive_root/USER_GUIDE_zh.md" || exit 1
         elif [ "${{ inputs.component }}" = "agent-sec-core" ]; then
-          cp -r ${SRC_DIR}/. /tmp/build/${ARCHIVE_NAME}/
+          archive_root="/tmp/build/${ARCHIVE_NAME}"
+          existing="$(find "$archive_root" -mindepth 1 -print -quit)" || exit 1
+          if [ -L "$archive_root" ] || [ -n "$existing" ]; then
+            echo "ERROR: sec-core staging directory must be empty: $archive_root" >&2
+            exit 1
+          fi
+          cp -r "$SRC_DIR/." "$archive_root/"
+          # Some V1 releases include a second template that requires an offline vendor archive.
+          if [[ "$SEC_CORE_SPEC" == agent-sec-core.spec.in ]]; then
+            rm -f "$archive_root/agent-sec-core.spec.v2.in" "$archive_root/packaging/rpm/agent-sec-core.spec.v2.in"
+          fi
           # Source0 must contain source and lockfiles only. Source1 supplies
           # every generated Cargo/npm dependency needed by the offline V2 RPM.
-          find "/tmp/build/${ARCHIVE_NAME}" -type d \( \
+          find "$archive_root" -type d \( \
             -name '.venv' -o -name 'node_modules' -o -name 'target' -o \
             -name 'dist' -o -name '__pycache__' -o -name '.pytest_cache' -o \
             -name '.ruff_cache' \
           \) -prune -exec rm -rf {} +
-          git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD \
-            > "/tmp/build/${ARCHIVE_NAME}/packaging/skill-score/rpm-source-commit"
+          if [[ -d "$archive_root/packaging/skill-score" ]]; then
+            source_root=$(realpath "$SEC_CORE_SOURCE_ROOT")
+            git -c safe.directory="$source_root" -C "$source_root" rev-parse HEAD \
+              > "$archive_root/packaging/skill-score/rpm-source-commit"
+          fi
           # Replace example keys in trusted-keys with the real GPG public key
           # so the packaged archive ships the production key.
           if [ -n "$GPG_PUBLIC_KEY" ]; then
-            TRUSTED_KEYS_DIR="/tmp/build/${ARCHIVE_NAME}/agent-sec-cli/src/agent_sec_cli/asset_verify/trusted-keys"
+            TRUSTED_KEYS_DIR="$archive_root/agent-sec-cli/src/agent_sec_cli/asset_verify/trusted-keys"
             rm -f "${TRUSTED_KEYS_DIR}"/*.asc
             echo "$GPG_PUBLIC_KEY" > "${TRUSTED_KEYS_DIR}/agent-sec.asc"
           fi
@@ -382,7 +406,7 @@ runs:
       env:
         GPG_PRIVATE_KEY: ${{ inputs.skill-sign-private-key }}
       run: |
-        bash src/agent-sec-core/tools/sign-skill.sh --batch /tmp/build/${ARCHIVE_NAME}/skills
+        bash "$SRC_DIR/tools/sign-skill.sh" --batch "/tmp/build/${ARCHIVE_NAME}/skills"
 
         tar -czf "/tmp/archives/${ARCHIVE_FILE}" \
           -C /tmp/build "${ARCHIVE_NAME}"
