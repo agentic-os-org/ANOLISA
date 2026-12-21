@@ -627,6 +627,15 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 )
                 ok = False
 
+        for field in ("env", "headers"):
+            if field in cfg and not isinstance(cfg[field], dict):
+                print(
+                    f"ERROR: [{name}] {field} must be a JSON object "
+                    f"(got {type(cfg[field]).__name__})",
+                    file=sys.stderr,
+                )
+                ok = False
+
         if warn_unsupported:
             bad = FORBIDDEN_FIELDS & cfg.keys()
             if bad:
