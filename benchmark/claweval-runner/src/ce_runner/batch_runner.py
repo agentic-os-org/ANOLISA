@@ -439,7 +439,6 @@ def _run_batch(
     # Default to min(parallel, 2); override with --grade-parallel.
     grade_parallel = getattr(args, "grade_parallel", 0) or min(parallel, 2)
     log(f"Grade pool workers: {grade_parallel} (judge API rate-limit guard)")
-    grade_pool = ThreadPoolExecutor(max_workers=grade_parallel)
     grade_futures: dict = {}
 
     # atexit hook — keeps a reference to the *current* chunk's setup_info
@@ -722,9 +721,9 @@ def _run_batch(
 
     _sweep_thread = threading.Thread(
         target=_orphan_sweep_loop, name="orphan-sweep", daemon=True)
-    _sweep_thread.start()
 
-    for chunk_idx in range(n_chunks):
+    def _run_chunk(chunk_idx: int, exec_pool: ThreadPoolExecutor) -> None:
+        nonlocal finished_count
         chunk_start = chunk_idx * chunk_size
         chunk_end = min(chunk_start + chunk_size, len(pending_task_yamls))
         chunk_tasks = pending_task_yamls[chunk_start:chunk_end]
@@ -738,8 +737,6 @@ def _run_batch(
         )
         task_slots = setup_info["task_slots"]
         _current_setup_info["ref"] = setup_info
-        # Reset the cleanup-done flag so atexit can fire for this chunk
-        _cleanup_done["done"] = False
 
         # Start mock services for this chunk's tasks (with port offsets)
         for tyaml, slot in task_slots.items():
@@ -774,7 +771,6 @@ def _run_batch(
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Gateway ready. Starting execution.\n")
 
         # ── Phase 2: Parallel execution ───────────────────────────────────
-        exec_pool = ThreadPoolExecutor(max_workers=parallel)
         exec_futures = {}
 
         for tyaml in chunk_tasks:
@@ -854,8 +850,6 @@ def _run_batch(
             # ports for audit-data, but does not need the stdio bridge.
             kill_mcp_bridges(task_yaml)
 
-        exec_pool.shutdown(wait=True)
-
         # Wait for this chunk's grading to complete before cleanup
         # (grading may need mock services for audit-data fetching)
         while grade_futures:
@@ -892,8 +886,21 @@ def _run_batch(
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Chunk complete.\n")
         time.sleep(3)
 
-    # Mark cleanup done so atexit doesn't repeat
+    # Drain workers and stop the sweep before the batch lifetime runs
+    # emergency cleanup and releases the directory lock on failure.
+    try:
+        _sweep_thread.start()
+        with ThreadPoolExecutor(max_workers=grade_parallel) as grade_pool:
+            for chunk_idx in range(n_chunks):
+                with ThreadPoolExecutor(max_workers=parallel) as exec_pool:
+                    _run_chunk(chunk_idx, exec_pool)
+    finally:
+        _sweep_stop.set()
+        if _sweep_thread.ident is not None:
+            _sweep_thread.join(timeout=5)
+
     _cleanup_done["done"] = True
+    atexit.unregister(_emergency_cleanup)
 
     # Final gateway restart to restore clean state
     if gateway_port:
@@ -901,13 +908,6 @@ def _run_batch(
             restart_gateway(OPENCLAW_CONFIG, gateway_port)
         except RuntimeError as e:
             log(f"[WARN] Final gateway restart skipped: {e}")
-    atexit.unregister(_emergency_cleanup)
-
-    # Stop the background orphan sweep thread
-    _sweep_stop.set()
-    _sweep_thread.join(timeout=5)
-
-    grade_pool.shutdown(wait=True)
 
     # Aggregate results per task.
     task_results = {}
