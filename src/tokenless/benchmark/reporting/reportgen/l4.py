@@ -190,6 +190,8 @@ def load(path, input_index=1):
                         ).total_seconds()
                     except (ValueError, TypeError) as error:
                         raise ReportError("L4 时间记录不可解析") from error
+                    if duration < 0:
+                        raise ReportError("L4 时间记录不可解析：ended_at 早于 started_at")
                 capture_path = arm / "tool-results.json"
                 capture = read_json(capture_path) if capture_path.is_file() else {}
                 run_id = meta.get("run_id")

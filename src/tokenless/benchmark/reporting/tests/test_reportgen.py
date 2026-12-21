@@ -675,6 +675,31 @@ def test_l4_invalid_offset_does_not_publish_duration(tmp_path, capsys, field, of
 @pytest.mark.parametrize(
     ("start", "end"),
     [
+        ("2026-12-01T00:00:00Z", "2026-11-30T00:00:00Z"),
+        ("2026-12-01T00:00:10Z", "2026-12-01T00:00:00Z"),
+        ("2026-12-01T02:00:00+02:00", "2026-11-30T23:59:59Z"),
+    ],
+)
+def test_l4_rejects_negative_duration(tmp_path, capsys, start, end):
+    root = tmp_path / "input"
+    save(
+        root / "out/repeat-1/arm-a/run/run_metadata.json",
+        {
+            "instance_ids": ["case-one"],
+            "started_at": start,
+            "ended_at": end,
+        },
+    )
+    out = tmp_path / "reports"
+
+    assert main(["--l4", str(root), "--out", str(out)]) == 2
+    assert "ended_at 早于 started_at" in capsys.readouterr().err
+    assert not list(out.glob("*.md"))
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
         ("01:45:00+00:00", "02:00:00Z"),
         ("07:15:00.125+05:30", "02:00:00.125Z"),
         ("01:45:00-0330", "05:30:00+00:00"),
