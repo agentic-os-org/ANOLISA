@@ -617,7 +617,12 @@ Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或
 时开启。当裸 `tokenless` 能从 Shell 的 `PATH` 解析时，Marker
 可以提示 Hermes 执行 `tokenless retrieve`；成功的恢复结果不会再次进入压缩。对于不带独立 `error`
 信封字段的失败 Shell 命令，Hermes 会转发 `exit_code`，由 Core 执行大体积
-错误日志压缩并保留关键诊断事实。
+错误日志压缩并保留关键诊断事实。`terminal` 命令退出码非零或超时时，即使 Hermes 标记为 `ok`，
+也按失败处理。
+
+其他 Hermes 工具返回的 JSON 会保持合法，并保留顶层字段，因为 Hermes 需要从中读取
+`bytes_written`、`success` 等值。这类结果不会转换成 TOON 或其他文本形式。Hermes 会用 `todo` 的结果
+恢复待办列表，因此其中的条目不会被省略。失败结果为 JSON 对象时，诊断信息会写入 `additional_context` 字段。
 
 卸载会禁用插件并移除安装时创建的 `plugin.yaml` 和 `__init__.py` 链接。插件目录里的其他文件会保留。
 如果其中一项已被替换，或失效链接指向另一个安装前缀，卸载会在禁用插件前停止。请检查提示中的路径，
