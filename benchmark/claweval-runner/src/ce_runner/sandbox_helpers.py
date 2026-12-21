@@ -129,7 +129,22 @@ def _wait_healthy(url: str, timeout: float = 30.0):
     raise TimeoutError(f"Sandbox not healthy at {url} within {timeout}s")
 
 
-def _probe_exec(sandbox_url: str, max_attempts: int = 5):
+def _exec_probe_succeeded(body: object) -> bool:
+    if not isinstance(body, dict):
+        return False
+    stdout = body.get("stdout")
+    # Preserve stdout-only replies, but honor an explicit command failure.
+    code = body.get("exit_code", 0)
+    return (
+        isinstance(stdout, str)
+        and stdout.strip() == "ok"
+        and isinstance(code, int)
+        and not isinstance(code, bool)
+        and code == 0
+    )
+
+
+def _probe_exec(sandbox_url: str, max_attempts: int = 5) -> None:
     """Verify the container can actually execute commands (not just serve HTTP).
 
     After /health returns 2xx/3xx the HTTP listener is up, but internal processes
@@ -145,13 +160,9 @@ def _probe_exec(sandbox_url: str, max_attempts: int = 5):
     for attempt in range(max_attempts):
         try:
             r = httpx.post(endpoint, json=payload, timeout=10)
-            if r.status_code == 200:
-                body = r.json()
-                if isinstance(body, dict):
-                    stdout = body.get("stdout")
-                    if isinstance(stdout, str) and "ok" in stdout:
-                        return
-        except Exception:
+            if r.status_code == 200 and _exec_probe_succeeded(r.json()):
+                return
+        except (httpx.HTTPError, ValueError):
             pass
         if attempt < max_attempts - 1:
             wait = backoff[min(attempt, len(backoff) - 1)]
