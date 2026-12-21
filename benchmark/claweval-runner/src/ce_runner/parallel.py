@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -76,6 +77,51 @@ def setup_parallel_workers(
     )
 
 
+def _validate_service_name(svc: dict) -> str:
+    name = svc.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"mock service requires a non-empty string 'name', got {name!r}")
+    return name
+
+
+def _validate_shifted_port(svc: dict, name: str, port_offset: int) -> int:
+    raw_port = svc.get("port")
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+        raise ValueError(f"mock service '{name}' requires an integer 'port', got {raw_port!r}")
+    port = raw_port + port_offset
+    if not 1 <= port <= 65535:
+        raise ValueError(f"mock service '{name}' shifted port {port} is outside 1..65535")
+    return port
+
+
+def _validate_ready_timeout(svc: dict, name: str) -> int | float:
+    timeout_s = svc.get("ready_timeout")
+    if timeout_s is None:
+        return 15
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s < 0
+    ):
+        raise ValueError(
+            f"mock service '{name}' ready_timeout must be a non-negative finite number, got {timeout_s!r}"
+        )
+    return timeout_s
+
+
+def _resolve_task_env_path(project_root: str, raw_value: str, name: str, key: str) -> str:
+    tasks_root = os.path.realpath(os.path.join(project_root, "tasks"))
+    candidate = os.path.realpath(os.path.join(project_root, raw_value))
+    try:
+        inside = os.path.commonpath([tasks_root, candidate]) == tasks_root
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError(f"mock service '{name}' env '{key}' escapes tasks directory: {raw_value!r}")
+    return candidate
+
+
 def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int):
     """Start mock services for a task with the given port offset."""
     task = load_task_yaml(task_yaml) or {}
@@ -87,8 +133,8 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
         for svc in services:
             if not isinstance(svc, dict):
                 continue
-            name = svc["name"]
-            port = svc["port"] + port_offset
+            name = _validate_service_name(svc)
+            port = _validate_shifted_port(svc, name, port_offset)
             health_check = _shift_url(svc.get("health_check") or "", port_offset)
             health_method = str(svc.get("health_check_method") or "POST").upper()
 
@@ -102,19 +148,27 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                     pass
 
             # Start service
-            cmd = _parse_command(svc["command"])
+            raw_command = svc.get("command")
+            if not isinstance(raw_command, (str, list)) or not raw_command:
+                raise ValueError(f"mock service '{name}' requires a non-empty 'command'")
+            cmd = _parse_command(raw_command)
             if not cmd:
                 raise ValueError(f"mock service '{name}' has an empty command")
+            raw_env = svc.get("env")
+            if raw_env is None:
+                raw_env = {}
+            if not isinstance(raw_env, dict):
+                raise ValueError(f"mock service '{name}' env must be a mapping, got {type(raw_env).__name__}")
             env = os.environ.copy()
             env["no_proxy"] = "localhost,127.0.0.1"
             env["NO_PROXY"] = "localhost,127.0.0.1"
             env["PORT"] = str(port)
-            for k, v in (svc.get("env") or {}).items():
+            for k, v in raw_env.items():
                 if v is None:
                     continue
                 v_str = str(v)
                 if v_str.startswith("tasks/"):
-                    v_str = os.path.join(project_root, v_str)
+                    v_str = _resolve_task_env_path(project_root, v_str, name, str(k))
                 env[str(k)] = v_str
 
             # Apply limits in a fresh interpreter. A preexec_fn can deadlock
@@ -136,9 +190,7 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                 continue
 
             # Wait for health
-            timeout_s = svc.get("ready_timeout")
-            if timeout_s is None:
-                timeout_s = 15
+            timeout_s = _validate_ready_timeout(svc, name)
             deadline = time.monotonic() + timeout_s
             ready = False
             last_error: Exception | None = None
@@ -183,14 +235,14 @@ def reset_services_with_offset(
     for svc in task.get("services") or []:
         if not isinstance(svc, dict):
             continue
-        name = svc["name"]
+        name = _validate_service_name(svc)
         reset_ep = _shift_url(svc.get("reset_endpoint") or "", port_offset)
         if not reset_ep:
             continue
         # A service without a health URL may still be starting.
         required = require_success or (after_start and bool(svc.get("health_check")))
         try:
-            response = httpx.post(reset_ep, json={}, timeout=5)
+            response = httpx.post(reset_ep, json={}, timeout=5, trust_env=False)
         except Exception as exc:
             if required:
                 raise RuntimeError(
