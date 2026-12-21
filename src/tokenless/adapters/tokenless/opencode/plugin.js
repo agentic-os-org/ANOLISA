@@ -219,8 +219,20 @@ export const TokenlessPlugin = async () => {
       const key = `${input.sessionID}:${input.callID}`;
       const readyContext = readinessContext.get(key);
       readinessContext.delete(key);
+      // A failed subtask can reach this hook without a result.
+      if (!output) return;
 
-      const payload = toolPayload(input, input.args, output.output);
+      // OpenCode reads raw MCP content after this hook. Only a single text
+      // block has an unambiguous replacement with no structured counterpart.
+      const mcp = output.output === undefined;
+      if (mcp && (
+        output.isError || output.structuredContent !== undefined ||
+        !Array.isArray(output.content) || output.content.length !== 1 ||
+        output.content[0]?.type !== "text"
+      )) return;
+      const original = mcp ? output.content[0].text : output.output;
+      if (typeof original !== "string") return;
+      const payload = toolPayload(input, input.args, original);
       // OpenCode keeps Bash's exit code outside the model-visible text.
       // Forward exit status so Core routes error compression and diagnostics.
       if (input.tool === "bash" && Number.isInteger(output.metadata?.exit)) {
@@ -232,13 +244,14 @@ export const TokenlessPlugin = async () => {
       const result = await runHook(runner, "compress_response_hook.py", payload);
       const hookOutput = hookSpecificOutput(result);
       const compressedOutput = hookOutput?.updatedToolOutput;
-      if (typeof compressedOutput === "string") {
-        output.output = compressedOutput;
-      }
       const context = [readyContext, hookOutput?.additionalContext]
         .filter((value) => typeof value === "string" && value)
         .join("\n");
-      output.output = prependContext(context, output.output);
+      const text = typeof compressedOutput === "string" && compressedOutput ? compressedOutput : original;
+      const updated = prependContext(context, text);
+      if (updated === original) return;
+      if (mcp) output.content = [{ ...output.content[0], text: updated }];
+      else output.output = updated;
     },
 
     "tool.definition": async (input, output) => {

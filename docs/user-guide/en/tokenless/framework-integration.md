@@ -749,6 +749,11 @@ records the profile names, so disable does not accept another `--profile`.
 
 ### OpenCode
 
+The V1 plugin can compress a successful MCP result with a single text block.
+It preserves the block's annotations and leaves errors, structured results,
+media and multi-block responses unchanged. A failed subtask without a result
+skips compression.
+
 Schema compression uses the host's model-facing JSON Schema while preserving its runtime
 parameter validator. Hosts that expose only a runtime validator skip schema compression;
 response compression and command rewriting remain available.

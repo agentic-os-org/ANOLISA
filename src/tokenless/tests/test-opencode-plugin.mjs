@@ -175,6 +175,42 @@ try {
     assert.equal(result.title, "command");
   }
 
+  // OpenCode can finish a failed subtask without a result. Consume any
+  // readiness context even when there is no output to attach it to.
+  const subtask = { tool: "task", sessionID: "session-1", callID: "subtask" };
+  await hooks["tool.execute.before"](subtask, { args: {} });
+  const beforeFailure = readFileSync(log, "utf8");
+  await hooks["tool.execute.after"](subtask, undefined);
+  assert.equal(readFileSync(log, "utf8"), beforeFailure);
+  const retry = { output: "retry" };
+  await hooks["tool.execute.after"](subtask, retry);
+  assert.equal(retry.output, "[tokenless:env] warning\ncompressed-response");
+
+  // The host reads the MCP content blocks after the hook returns.
+  const mcp = { tool: "server_search", sessionID: "session-1", callID: "mcp" };
+  const block = { type: "text", text: "original text", annotations: { priority: 0.5 } };
+  const result = { content: [{ ...block }], isError: false, _meta: { id: 7 } };
+  await hooks["tool.execute.after"](mcp, result);
+  assert.deepEqual(result, {
+    content: [{ ...block, text: "[tokenless:env] warning\ncompressed-response" }],
+    isError: false,
+    _meta: { id: 7 },
+  });
+  const beforeUnsupported = readFileSync(log, "utf8");
+  for (const unsupported of [
+    { content: [block], isError: true },
+    { content: [block], structuredContent: { value: 1 } },
+    { content: [block, { type: "image", data: "AA==", mimeType: "image/png" }] },
+    { content: [block, block] },
+    { content: [{ type: "resource", resource: { text: "keep" } }] },
+    { content: [] },
+  ]) {
+    const original = structuredClone(unsupported);
+    await hooks["tool.execute.after"](mcp, unsupported);
+    assert.deepEqual(unsupported, original);
+  }
+  assert.equal(readFileSync(log, "utf8"), beforeUnsupported);
+
   process.env.TOKENLESS_TEST_READY = "block";
   await assert.rejects(
     hooks["tool.execute.before"](
@@ -242,6 +278,8 @@ try {
       };
     });
   const rewrite = records.find((record) => record.hook === "rewrite_hook.py");
+  const mcpRecord = records.find((record) => record.payload.tool_call_id === "mcp");
+  assert.equal(mcpRecord.payload.tool_response, block.text);
   assert.equal(rewrite.payload.session_id, "session-1");
   assert.equal(rewrite.payload.tool_call_id, "call-1");
   assert.equal(rewrite.payload.tool_name, "bash");
