@@ -903,6 +903,11 @@ Python can create several environments in one invocation. SkillFS keeps
 `python3 -m venv build test` unchanged because `uv venv` accepts one target
 directory. Each invocation is checked separately. For example,
 `python -m venv --prompt 'CI job' .venv` has one directory and can still use uv.
+Rewritten `python -m venv` and `virtualenv` calls use `uv venv --allow-existing`,
+so running a setup step again keeps the existing environment as Python does;
+plain `uv venv` replaces it or fails, depending on the uv version. Calls that
+carry `--clear` keep plain `uv venv --clear`, because uv before 0.8.0 ignores
+`--clear` when `--allow-existing` is present.
 
 When heuristic normalization selects Yarn, only a bare `npm install` is rewritten
 to `yarn install`. Install commands with package names, flags, or redirections

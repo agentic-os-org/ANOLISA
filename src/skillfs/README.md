@@ -309,8 +309,11 @@ heuristic command normalizations, for example:
   arguments, including line continuations and command substitutions, stay unchanged.
   Descriptor redirections do not end the argument scan. Inline code spans in lists
   or prose are independent; trailing parenthetical notes do not prevent rewriting.
-- `python -m venv .venv` -> `uv venv .venv`. Commands that create multiple
-  environments, such as `python3 -m venv build test`, keep Python.
+- `python -m venv .venv` -> `uv venv --allow-existing .venv`, which reuses an
+  existing environment as Python does. Commands that create multiple
+  environments, such as `python3 -m venv build test`, keep Python. Calls with
+  `--clear` keep plain `uv venv --clear` (uv before 0.8.0 ignores `--clear`
+  when `--allow-existing` is present).
 - `npm install` -> `pnpm install` / `yarn install`
 - `npm run` and `npm test` keep npm when they use `--` to forward arguments.
   For example, `npm run build -- --mode local` still passes `--mode local`

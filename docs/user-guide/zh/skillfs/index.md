@@ -790,6 +790,10 @@ uv 可用时，启发式归一化保留 `pip install --user` 和 `pip3 install -
 Python 可以一次创建多个环境。由于 `uv venv` 只接受一个目标目录，SkillFS 会保留
 `python3 -m venv build test`。每条命令单独判断。例如
 `python -m venv --prompt 'CI job' .venv` 只有一个目录，仍可使用 uv。
+改写后的 `python -m venv` 和 `virtualenv` 使用 `uv venv --allow-existing`，重复执行
+安装步骤时与 Python 一样保留已有环境；直接用 `uv venv` 会按 uv 版本替换环境或报错。
+带 `--clear` 的调用保留 `uv venv --clear`，因为 0.8.0 之前的 uv 在带
+`--allow-existing` 时会忽略 `--clear`。
 
 启发式归一化选择 Yarn 时，仅把不带参数的 `npm install` 改写成 `yarn install`。
 带包名、选项或重定向的安装命令保持原样：Yarn 使用 `add` 添加依赖，并不支持所有 npm
