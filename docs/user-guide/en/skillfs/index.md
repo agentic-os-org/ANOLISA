@@ -1397,7 +1397,7 @@ shares the same file for compatibility.
 | `--notify-auth-key-file <PATH>` | Mutually authenticate notify connections with an owner-only shared key file |
 | `--activation-events-log <PATH>` | Write activation protocol events as JSONL |
 | `--audit-log <PATH>` | Write filesystem audit events as JSONL |
-| `--audit-queue-capacity <N>` | Queue size for the audit writer thread; `0` uses the built-in default, and it only applies with `--audit-log` |
+| `--audit-queue-capacity <N>` | Set the audit queue size to 1–65536 events. Use `0` for the default of 1024. Only `--audit-log` uses this queue. |
 | `--events-log <PATH>` | Write legacy security decision events as JSONL; only applies with `--security --decision-command` |
 | `--control-socket <PATH>` | Override the control socket endpoint (default for executable mode: `/run/user/<uid>/skillfs/control.sock`) |
 | `--trusted-peer-exe <PATH>` | Pin the trusted control socket peer (enables the control plane on the default endpoint if no path is given) |

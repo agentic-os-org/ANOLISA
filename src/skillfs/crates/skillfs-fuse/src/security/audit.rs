@@ -40,6 +40,10 @@ use super::event::{SkillEvent, SkillEventAction, SkillEventKind, SkillEventSink}
 /// to drop events while still keeping memory usage modest.
 pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 1024;
 
+/// The channel allocates all event slots at startup. Limit its initial
+/// allocation to 64 default queues, even when the input fits in a usize.
+pub const MAX_AUDIT_QUEUE_CAPACITY: usize = 65_536;
+
 /// Configuration for [`JsonlFileAuditSink`].
 #[derive(Debug, Clone)]
 pub struct AuditConfig {
@@ -382,6 +386,13 @@ impl JsonlFileAuditSink {
         } else {
             config.queue_capacity
         };
+
+        if capacity > MAX_AUDIT_QUEUE_CAPACITY {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("audit queue capacity must not exceed {MAX_AUDIT_QUEUE_CAPACITY}"),
+            ));
+        }
 
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -818,6 +829,22 @@ mod tests {
             err.is_err(),
             "explicit but unwritable audit path must return Err, got Ok"
         );
+    }
+
+    #[test]
+    fn audit_capacity_is_checked_before_creating_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        for capacity in [MAX_AUDIT_QUEUE_CAPACITY + 1, usize::MAX] {
+            let config = AuditConfig::new(&path).with_queue_capacity(capacity);
+            let error = JsonlFileAuditSink::new(config)
+                .err()
+                .expect("oversized queue");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!path.exists());
+        }
+        let config = AuditConfig::new(&path).with_queue_capacity(MAX_AUDIT_QUEUE_CAPACITY);
+        JsonlFileAuditSink::new(config).expect("upper bound is inclusive");
     }
 
     #[test]
