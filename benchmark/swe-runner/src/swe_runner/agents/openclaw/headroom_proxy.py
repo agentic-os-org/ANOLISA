@@ -66,10 +66,14 @@ def _validate_http_proxy_url(raw_url: object) -> tuple[str | None, str | None]:
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         return None, "proxy_url contains whitespace or control characters"
 
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        hostname = parsed.hostname
+    except ValueError:
+        return None, "proxy_url is not a valid URL"
     if parsed.scheme.lower() not in {"http", "https"}:
         return None, f"unsupported proxy_url scheme: {parsed.scheme or '<missing>'}"
-    if not parsed.hostname:
+    if not hostname:
         return None, "proxy_url must include a host"
     if parsed.username is not None or parsed.password is not None:
         return None, "proxy_url must not include embedded credentials"

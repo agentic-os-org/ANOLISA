@@ -210,6 +210,9 @@ def test_resolve_proxy_url_handles_read_permission_error_and_symlink_loop(
         "http://127.0.0.1:notaport",
         "http://127.0.0.1:8801\r\nX-Injected: 1",
         "127.0.0.1:8801",
+        "http://[bad",
+        "http://[::1",
+        "http://[::1]x/",
     ],
 )
 def test_resolve_proxy_url_rejects_unsafe_or_malformed_urls(tmp_path: Path, bad_url: str) -> None:
@@ -219,6 +222,16 @@ def test_resolve_proxy_url_rejects_unsafe_or_malformed_urls(tmp_path: Path, bad_
         encoding="utf-8",
     )
     assert resolve_proxy_url(cfg) is None
+
+
+@pytest.mark.parametrize("malformed_url", ["http://[bad", "http://[::1", "http://[::1]x/"])
+def test_fetch_proxy_counters_reports_malformed_bracketed_url(malformed_url: str) -> None:
+    with patch.object(urllib.request, "urlopen") as mock_open:
+        snapshot = fetch_proxy_counters(malformed_url)
+
+    mock_open.assert_not_called()
+    assert snapshot["reachable"] is False
+    assert snapshot["error"] == "ValueError: proxy_url is not a valid URL"
 
 
 def test_fetch_proxy_counters_blocks_file_scheme_without_reading_local_file(tmp_path: Path) -> None:
