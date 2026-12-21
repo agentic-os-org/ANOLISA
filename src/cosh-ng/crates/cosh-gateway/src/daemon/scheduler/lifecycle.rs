@@ -127,6 +127,12 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             expire_lease_after_provider_permission_write: false,
             #[cfg(test)]
             fail_provider_post_write_clock: false,
+            #[cfg(test)]
+            expire_lease_before_input_dispatch_start: false,
+            #[cfg(test)]
+            expire_lease_after_input_dispatch_write: false,
+            #[cfg(test)]
+            fail_input_post_write_clock: false,
         })
     }
 
