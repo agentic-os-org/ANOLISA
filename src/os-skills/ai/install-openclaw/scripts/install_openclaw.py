@@ -203,6 +203,39 @@ def extra_skill_dirs(config: dict) -> list:
     return []
 
 
+def validate_existing_extra_dirs(config: dict, source: str) -> None:
+    """Refuse an existing ``extraDirs`` that new directories cannot join.
+
+    ``extra_skill_dirs`` reads a malformed value as no directories, so a merge
+    would drop the valid paths next to the bad entry. A null value holds no
+    paths. Parent sections of the wrong type are not checked here.
+    """
+    skills = config.get("skills")
+    load = skills.get("load") if isinstance(skills, dict) else None
+    directories = load.get("extraDirs") if isinstance(load, dict) else None
+    if directories is None:
+        return
+    if not isinstance(directories, list):
+        problem = (
+            '"skills.load.extraDirs" must be a JSON array of paths, found '
+            f"{describe_json_shape(directories)}"
+        )
+    else:
+        for index, directory in enumerate(directories):
+            if not isinstance(directory, str):
+                problem = (
+                    f'"skills.load.extraDirs[{index}]" must be a path string, '
+                    f"found {describe_json_shape(directory)}"
+                )
+                break
+        else:
+            return
+    raise SystemExit(
+        f"Invalid OpenClaw config in {source}: {problem}. Fix the value, "
+        "keeping the paths you need, then rerun the installer."
+    )
+
+
 def find_dropped_provider_model_refs(existing, config, merged):
     """Return agent model refs whose provider definition this run dropped.
 
@@ -1022,6 +1055,12 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
         # could not merge.
         validate_plugin_allow(existing, str(config_path))
 
+    config_skills = config.get("skills")
+    config_load = config_skills.get("load") if isinstance(config_skills, dict) else None
+    sets_extra_dirs = isinstance(config_load, dict) and "extraDirs" in config_load
+    if sets_extra_dirs:
+        validate_existing_extra_dirs(existing, str(config_path))
+
     try:
         merged = deep_merge(existing, config)
     except RecursionError:
@@ -1033,9 +1072,6 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
 
     previous_dirs = extra_skill_dirs(existing)
     added_dirs = extra_skill_dirs(config)
-    config_skills = config.get("skills")
-    config_load = config_skills.get("load") if isinstance(config_skills, dict) else None
-    sets_extra_dirs = isinstance(config_load, dict) and "extraDirs" in config_load
     if previous_dirs and (added_dirs or sets_extra_dirs):
         directories = list(previous_dirs)
         for directory in added_dirs:
