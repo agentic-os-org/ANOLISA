@@ -229,6 +229,36 @@ class TestCheckpointManager:
         assert args[-3:] == [f"--message={message}", "--metadata", '{"turn": 1}']
 
     @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_init_and_checkpoint_attach_leading_dash_option_values(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        mgr = self._make("-dir")
+        mgr.init_workspace()
+        assert mock_run.call_args[0][0] == ["ws-ckpt", "init", "--workspace=-dir"]
+
+        mgr.create_checkpoint(snapshot_id="-snap1", message="-bullet")
+        assert mock_run.call_args[0][0] == [
+            "ws-ckpt",
+            "checkpoint",
+            "--workspace=-dir",
+            "--snapshot=-snap1",
+            "--message=-bullet",
+        ]
+
+    @patch("hermes.checkpoint_manager.get_manager")
+    def test_resolve_workspace_path_attaches_leading_dash_workspace(self, mock_get_manager):
+        mgr = MagicMock()
+        mgr._run.return_value = MagicMock(
+            exit_code=0,
+            stdout='{"workspaces": [{"path": "/resolved/-ws"}]}',
+            stderr="",
+        )
+        mock_get_manager.return_value = mgr
+        assert resolve_workspace_path("-ws") == "/resolved/-ws"
+        mgr._run.assert_called_once_with(
+            ["status", "--workspace=-ws", "--format", "json"]
+        )
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_failure(self, mock_run):
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="snapshot already exists")
         mgr = self._make("/ws")
