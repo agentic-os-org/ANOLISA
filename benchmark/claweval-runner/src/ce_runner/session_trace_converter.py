@@ -258,7 +258,8 @@ def derive_response_status(response_body: Any, is_error: bool) -> int:
     """
     try:
         parsed = response_body
-        if isinstance(parsed, str):
+        # Only a top-level object can contain FastAPI's validation detail.
+        if isinstance(parsed, str) and parsed.lstrip().startswith("{"):
             parsed = json.loads(parsed)
         if isinstance(parsed, dict):
             detail = parsed.get("detail")
@@ -441,13 +442,14 @@ def convert_session_to_trace(
         endpoint_url = endpoint_urls.get(tool_name, "")
 
         result_body = tc_info.get("result", "")
-        is_error = tc_info.get("is_error", False)
+        status = tc_info["response_status"]
         # mcporter emits diagnostics on their own lines. JSON result fields
         # can contain the same text without indicating a failed call.
         # splitlines() also splits Unicode separators inside valid JSON strings.
-        lines = result_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        if any(line.lstrip().startswith("Error:") for line in lines):
-            is_error = True
+        if status == 200:
+            lines = result_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if any(line.lstrip().startswith("Error:") for line in lines):
+                status = 500
 
         return {
             "type": "tool_dispatch",
@@ -456,10 +458,7 @@ def convert_session_to_trace(
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
             "request_body": input_params,
-            "response_status": (
-                422 if tc_info.get("response_status") == 422
-                else derive_response_status(result_body, is_error)
-            ),
+            "response_status": status,
             "response_body": result_body,
             "latency_ms": 0.0,
             "timestamp": tc_info.get("timestamp", now_iso()),
@@ -482,9 +481,7 @@ def convert_session_to_trace(
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
             "request_body": tc_info.get("input", {}),
-            "response_status": tc_info.get("response_status", derive_response_status(
-                tc_info.get("result", ""), tc_info.get("is_error", False)
-            )),
+            "response_status": tc_info["response_status"],
             "response_body": tc_info.get("result", ""),
             "latency_ms": 0.0,
             "timestamp": tc_info.get("timestamp", now_iso()),
@@ -585,7 +582,7 @@ def convert_session_to_trace(
                         "name": tool_name,
                         "input": tool_input,
                         "timestamp": timestamp,
-                        "is_error": True,  # default to error until result proves otherwise
+                        "response_status": 500,  # Unanswered calls count as failures.
                     }
 
                 elif btype == "thinking":
@@ -615,7 +612,6 @@ def convert_session_to_trace(
 
         elif role == "toolResult":
             # Convert tool result to tool_result block in a user message
-            tool_name = msg.get("toolName", "")
             tool_call_id = msg.get("toolCallId", "")
             is_error = msg.get("isError", False)
 
@@ -624,10 +620,6 @@ def convert_session_to_trace(
                 for block in content if block.get("type") == "text"
             ] or [{"type": "text", "text": ""}]
             result_text = "\n".join(block["text"] for block in result_content)
-            response_status = (
-                422 if any(derive_response_status(block["text"], is_error) == 422 for block in result_content)
-                else derive_response_status(result_text, is_error)
-            )
 
             ce_content = [{
                 "type": "tool_result",
@@ -635,13 +627,6 @@ def convert_session_to_trace(
                 "content": result_content,
                 "is_error": is_error,
             }]
-
-            # Update tool_call_map with result
-            if tool_call_id in tool_call_map:
-                tc = tool_call_map[tool_call_id]
-                tc["result"] = result_text
-                tc["is_error"] = is_error
-                tc["response_status"] = response_status
 
             body_events.append({
                 "type": "message",
@@ -657,10 +642,21 @@ def convert_session_to_trace(
 
             # Collect tool_dispatch with assistant timestamp (from tool_use),
             # not tool_result timestamp. Will be sorted into correct position.
-            if tool_call_id in tool_call_map:
-                tc_info = dict(tool_call_map[tool_call_id])
+            tc_info = tool_call_map.pop(tool_call_id, None)
+            if tc_info is not None:
+                tc_info["result"] = result_text
+                # A single block is the joined body. For multiple blocks a
+                # validation error can be in one block or span several.
+                if len(result_content) > 1 and any(
+                    derive_response_status(block["text"], is_error) == 422
+                    for block in result_content
+                ):
+                    tc_info["response_status"] = 422
+                else:
+                    tc_info["response_status"] = derive_response_status(
+                        result_text, is_error
+                    )
                 _append_tool_dispatch(tool_call_id, tc_info)
-                del tool_call_map[tool_call_id]
 
     for tool_call_id, tc_info in tool_call_map.items():
         _append_tool_dispatch(tool_call_id, tc_info)
