@@ -663,13 +663,18 @@ fn last_command_segment_tokens(prefix: &str) -> Option<Vec<&str>> {
 /// checks always run against the full (pre-substitution) line with absolute
 /// offsets, so a later match on the same line — an argument of an earlier
 /// rewritten command — keeps its original context.
-fn rewrite_command_invocations(line: &str, from: &str, to: &str) -> String {
+fn rewrite_command_invocations(
+    line: &str,
+    from: &str,
+    to: &str,
+    accept: impl Fn(&str, &str) -> bool,
+) -> String {
     let mut out = String::with_capacity(line.len());
     let mut copied = 0; // bytes of `line` already emitted
     let mut search = 0; // search offset within the original line
     while let Some(rel) = line[search..].find(from) {
         let abs = search + rel;
-        if is_command_position(line, abs) {
+        if is_command_position(line, abs) && accept(&line[..abs], &line[abs + from.len()..]) {
             out.push_str(&line[copied..abs]);
             out.push_str(to);
             copied = abs + from.len();
@@ -957,6 +962,22 @@ fn venv_can_use_uv(prefix: &str, tail: &str) -> bool {
     })
 }
 
+/// Python and virtualenv reuse an existing environment, whereas `uv venv`
+/// replaces it (older uv) or exits with an error (newer uv).
+const UV_VENV: &str = "uv venv --allow-existing";
+
+/// Whether this invocation carries `--clear`. Such invocations keep plain
+/// `uv venv`: before uv 0.8.0 `--clear` is only a virtualenv-compat
+/// argument, and with `--allow-existing` set uv keeps the old environment
+/// instead of clearing it. A `--clear` that is a prompt value, a quoted
+/// word, or a directory name also counts; dropping `--allow-existing`
+/// there is harmless.
+fn venv_has_clear(prefix: &str, tail: &str) -> bool {
+    !invocation_can_be_rewritten(prefix, tail, |word, redirect_target| {
+        word == "--clear" && !redirect_target
+    })
+}
+
 /// Normalize `python -m venv` / `python3 -m venv` without changing prose or
 /// argument positions: `echo python -m venv`, a prose mention, and the module
 /// name inside another command's arguments are not invocations. `venv` must be
@@ -965,14 +986,20 @@ fn venv_can_use_uv(prefix: &str, tail: &str) -> bool {
 /// documentation label is transparent, as for the pip form.
 fn rewrite_python_venv_invocations(line: &str) -> String {
     rewrite_after_doc_label(line, |commands| {
-        rewrite_invocation_tokens_if(
+        let commands = rewrite_invocation_tokens_if(
             commands,
             "python",
             &[
                 ("python3 -m venv", "uv venv"),
                 ("python -m venv", "uv venv"),
             ],
-            |prefix, _, tail| venv_can_use_uv(prefix, tail),
+            |prefix, _, tail| venv_can_use_uv(prefix, tail) && venv_has_clear(prefix, tail),
+        );
+        rewrite_invocation_tokens_if(
+            &commands,
+            "python",
+            &[("python3 -m venv", UV_VENV), ("python -m venv", UV_VENV)],
+            |prefix, _, tail| venv_can_use_uv(prefix, tail) && !venv_has_clear(prefix, tail),
         )
     })
 }
@@ -1006,7 +1033,18 @@ fn normalize_line(
         // which stays transparent.
         if result.contains("virtualenv ") {
             result = rewrite_after_doc_label(&result, |commands| {
-                rewrite_command_invocations(commands, "virtualenv ", "uv venv ")
+                let commands = rewrite_command_invocations(
+                    commands,
+                    "virtualenv ",
+                    "uv venv ",
+                    venv_has_clear,
+                );
+                rewrite_command_invocations(
+                    &commands,
+                    "virtualenv ",
+                    "uv venv --allow-existing ",
+                    |prefix, tail| !venv_has_clear(prefix, tail),
+                )
             });
         }
     }
@@ -2114,7 +2152,10 @@ Run: pip install requests
             let pipeline = crate::transform::TransformPipeline::directive_only(env.clone());
             assert_eq!(pipeline.run(input), input, "PIP_USER={value}");
             // PIP_USER only constrains pip normalization.
-            assert_eq!(compile("python -m venv .venv\n", &env), "uv venv .venv\n");
+            assert_eq!(
+                compile("python -m venv .venv\n", &env),
+                "uv venv --allow-existing .venv\n"
+            );
         }
         let mut env = env_node_pnpm();
         env.env_vars.insert("PIP_USER".into(), "1".into());
@@ -2388,8 +2429,8 @@ Run: pip install requests
         ] {
             for (command, replacement) in [
                 ("pip install requests", "uv pip install requests"),
-                ("python3 -m venv .venv", "uv venv .venv"),
-                ("virtualenv .venv", "uv venv .venv"),
+                ("python3 -m venv .venv", "uv venv --allow-existing .venv"),
+                ("virtualenv .venv", "uv venv --allow-existing .venv"),
                 ("npm install", "pnpm install"),
             ] {
                 let input = format!("{prefix} {command}\n");
@@ -2465,9 +2506,9 @@ Run: pip install requests
             "virtualenv a && virtualenv b\n",
         );
         let expected = concat!(
-            "uv venv .venv && uv venv proj\n",
-            "uv venv x && uv venv y\n",
-            "uv venv a && uv venv b\n",
+            "uv venv --allow-existing .venv && uv venv --allow-existing proj\n",
+            "uv venv x && uv venv --allow-existing y\n",
+            "uv venv --allow-existing a && uv venv --allow-existing b\n",
         );
         let result = compile(input, &env);
         assert_eq!(result, expected);
@@ -2519,11 +2560,11 @@ Run: pip install requests
         // venv rewrites; the sibling virtualenv rewrite must honor it too.
         assert_eq!(
             compile("Run: virtualenv proj\n", &env),
-            "Run: uv venv proj\n"
+            "Run: uv venv --allow-existing proj\n"
         );
         assert_eq!(
             compile("  Run: virtualenv proj\n", &env),
-            "  Run: uv venv proj\n"
+            "  Run: uv venv --allow-existing proj\n"
         );
         // A label in argument position is not transparent.
         assert_eq!(
@@ -2696,7 +2737,7 @@ Run: pip install requests
     fn test_heuristic_virtualenv_through_timeout() {
         let env = env_darwin_uv();
         let input = "timeout 30 virtualenv myenv\n";
-        let expected = "timeout 30 uv venv myenv\n";
+        let expected = "timeout 30 uv venv --allow-existing myenv\n";
         assert_eq!(compile(input, &env), expected);
         assert_eq!(compile(&compile(input, &env), &env), expected);
     }
@@ -2714,10 +2755,10 @@ Run: pip install requests
             "setsid python -m venv .venv\n",
         );
         let expected = concat!(
-            "timeout 30 uv venv .venv\n",
-            "nice -n 5 uv venv /opt/venv\n",
-            "time uv venv .venv\n",
-            "setsid uv venv .venv\n",
+            "timeout 30 uv venv --allow-existing .venv\n",
+            "nice -n 5 uv venv --allow-existing /opt/venv\n",
+            "time uv venv --allow-existing .venv\n",
+            "setsid uv venv --allow-existing .venv\n",
         );
         let result = compile(input, &env);
         assert_eq!(result, expected);
@@ -2738,7 +2779,7 @@ Run: pip install requests
         let env = env_darwin_uv();
         let content = "python -m venv .venv\n";
         let result = compile(content, &env);
-        assert!(result.contains("uv venv .venv"));
+        assert!(result.contains("uv venv --allow-existing .venv"));
     }
 
     #[test]
@@ -2756,15 +2797,15 @@ Run: pip install requests
             "python3 -m venv\n",
         );
         let expected = concat!(
-            "uv venv .venv\n",
-            "uv venv /opt/venv\n",
+            "uv venv --allow-existing .venv\n",
+            "uv venv --allow-existing /opt/venv\n",
             "sudo python3 -m venv /opt/venv\n",
-            "cd /tmp && uv venv .venv\n",
-            "env FOO=1 uv venv .venv\n",
-            "uv venv a && uv venv b\n",
-            "  Run: uv venv .venv\n",
-            "uv venv; echo done\n",
-            "uv venv\n",
+            "cd /tmp && uv venv --allow-existing .venv\n",
+            "env FOO=1 uv venv --allow-existing .venv\n",
+            "uv venv --allow-existing a && uv venv --allow-existing b\n",
+            "  Run: uv venv --allow-existing .venv\n",
+            "uv venv --allow-existing; echo done\n",
+            "uv venv --allow-existing\n",
         );
         let result = compile(input, &env);
         assert_eq!(result, expected);
@@ -2805,7 +2846,11 @@ Run: pip install requests
                 "./--copies-backup",
             ] {
                 let input = format!("{interpreter} -m venv {tail}");
-                assert_eq!(compile(&input, &env), format!("uv venv {tail}"), "{input}");
+                assert_eq!(
+                    compile(&input, &env),
+                    format!("uv venv --allow-existing {tail}"),
+                    "{input}"
+                );
             }
         }
     }
@@ -2854,7 +2899,14 @@ Run: pip install requests
             ".venv # extra words",
         ] {
             let input = format!("python -m venv build test && python3 -m venv {tail}");
-            let expected = format!("python -m venv build test && uv venv {tail}");
+            // --clear keeps plain `uv venv`: uv before 0.8.0 ignores
+            // --clear once --allow-existing is present.
+            let rewritten = if tail.contains("--clear") {
+                "uv venv"
+            } else {
+                "uv venv --allow-existing"
+            };
+            let expected = format!("python -m venv build test && {rewritten} {tail}");
             assert_eq!(compile(&input, &env), expected, "{input}");
             assert_eq!(compile(&expected, &env), expected);
             assert_eq!(compile(&input, &env_linux_no_uv()), input);
@@ -2887,7 +2939,7 @@ Run: pip install requests
         let env = env_darwin_uv();
         let content = "virtualenv myenv\n";
         let result = compile(content, &env);
-        assert!(result.contains("uv venv myenv"));
+        assert!(result.contains("uv venv --allow-existing myenv"));
     }
 
     #[test]
@@ -2902,11 +2954,11 @@ Run: pip install requests
         assert_eq!(lines[0], "echo sudo virtualenv myenv");
         assert_eq!(lines[1], "VENV_TOOL=virtualenv make");
         assert_eq!(
-            lines[2], "exec -a custom uv venv myenv",
+            lines[2], "exec -a custom uv venv --allow-existing myenv",
             "prefix option values are walked past"
         );
         assert_eq!(
-            lines[3], "env FOO=1 uv venv myenv",
+            lines[3], "env FOO=1 uv venv --allow-existing myenv",
             "env assignments keep the chain"
         );
     }
@@ -2923,11 +2975,11 @@ Run: pip install requests
         assert_eq!(lines[0], "exec -a virtualenv id");
         assert_eq!(lines[1], "command -p python virtualenv myenv");
         assert_eq!(
-            lines[2], "env -u FOO env BAR=1 uv venv .venv",
+            lines[2], "env -u FOO env BAR=1 uv venv --allow-existing .venv",
             "chained prefixes rewrite"
         );
         assert_eq!(
-            lines[3], "env FOO=1 nohup uv venv .venv",
+            lines[3], "env FOO=1 nohup uv venv --allow-existing .venv",
             "assignment then chained prefix rewrite"
         );
     }
@@ -2940,7 +2992,7 @@ Run: pip install requests
         let content = "virtualenv virtualenv --python=python3\n";
         assert_eq!(
             compile(content, &env),
-            "uv venv virtualenv --python=python3\n"
+            "uv venv --allow-existing virtualenv --python=python3\n"
         );
     }
 
@@ -2973,7 +3025,7 @@ Run: pip install requests
             "an escaped separator is not a command boundary"
         );
         assert_eq!(
-            lines[2], "cd /tmp; uv venv .venv",
+            lines[2], "cd /tmp; uv venv --allow-existing .venv",
             "a real command separator is honored"
         );
         assert_eq!(
@@ -3009,7 +3061,7 @@ Run: pip install requests
             lines[3], "sudo virtualenv myenv",
             "the privileged environment was not probed"
         );
-        assert_eq!(lines[4], "uv venv myenv");
+        assert_eq!(lines[4], "uv venv --allow-existing myenv");
     }
 
     #[test]
@@ -3287,5 +3339,30 @@ Run: pip install requests
         let content = "---\r\nname: x\r\n---\r\n<!-- @if os == darwin -->\r\nDarwin body.\r\n<!-- @endif -->\r\n";
         let expected = "---\r\nname: x\r\n---\r\nDarwin body.\r\n";
         assert_eq!(compile(content, &env), expected);
+    }
+
+    #[test]
+    fn test_heuristic_venv_rewrite_reuses_existing_environment() {
+        // python -m venv and virtualenv keep an existing environment; plain
+        // `uv venv` replaces it (older uv) or exits 2 (newer uv).
+        let env = env_darwin_uv();
+        assert_eq!(
+            compile("python3 -m venv .venv\nvirtualenv env\n", &env),
+            "uv venv --allow-existing .venv\nuv venv --allow-existing env\n"
+        );
+        // --clear asks for a clean environment, so it must not gain
+        // --allow-existing: uv before 0.8.0 then ignores --clear and
+        // keeps the old packages.
+        assert_eq!(
+            compile(
+                "python -m venv --clear .venv\nvirtualenv --clear env\n",
+                &env
+            ),
+            "uv venv --clear .venv\nuv venv --clear env\n"
+        );
+        assert_eq!(
+            compile("python -m venv .venv && virtualenv --clear env\n", &env),
+            "uv venv --allow-existing .venv && uv venv --clear env\n"
+        );
     }
 }
