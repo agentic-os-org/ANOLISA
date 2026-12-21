@@ -473,8 +473,17 @@ def _token_count(value: object) -> int | None:
     return value
 
 
-def _session_usage(line: bytes) -> tuple[int, int] | None:
-    """Validate a whole round before either running total can change."""
+def _usage_counts(usage: dict[str, Any]) -> tuple[int, int, int] | None:
+    inp = _token_count(usage.get("input", 0))
+    out = _token_count(usage.get("output", 0))
+    cache = _token_count(usage.get("cacheRead", 0))
+    if inp is None or out is None or cache is None:
+        return None
+    return inp, out, cache
+
+
+def _session_usage(line: bytes) -> tuple[int, int, int] | None:
+    """Validate a whole round before updating the running totals."""
     try:
         event = json.loads(line.decode("utf-8-sig"))
     except (ValueError, RecursionError):
@@ -486,11 +495,7 @@ def _session_usage(line: bytes) -> tuple[int, int] | None:
     usage = _dict_or_empty(message.get("usage"))
     if not _token_count(usage.get("totalTokens")):
         return None
-    inp = _token_count(usage.get("input", 0))
-    out = _token_count(usage.get("output", 0))
-    if inp is None or out is None:
-        return None
-    return inp, out
+    return _usage_counts(usage)
 
 
 class OpenClawExternalAgent(BaseAgent):
@@ -807,6 +812,7 @@ class OpenClawExternalAgent(BaseAgent):
         current_instruction = self._build_initial_instruction(instruction, container_id)
         iteration = 0
         oc_session_id: str | None = None
+        reply_usage: list[tuple[int, int, int]] = []
 
         while not max_iterations or iteration < max_iterations:
             iteration += 1
@@ -883,10 +889,15 @@ class OpenClawExternalAgent(BaseAgent):
                     returncode = -1
 
             # Even an unsuccessful response can identify the trial transcript.
-            if not oc_session_id and isinstance(parsed, dict):
-                meta = parsed.get("meta")
-                agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
-                session_id = agent_meta.get("sessionId") if isinstance(agent_meta, dict) else None
+            meta = _dict_or_empty((parsed or {}).get("meta"))
+            agent_meta = _dict_or_empty(meta.get("agentMeta"))
+            usage = _dict_or_empty(agent_meta.get("usage"))
+            if any(key in usage for key in ("input", "output", "cacheRead")):
+                counts = _usage_counts(usage)
+                if counts is not None:
+                    reply_usage.append(counts)
+            if not oc_session_id:
+                session_id = agent_meta.get("sessionId")
                 if isinstance(session_id, str) and session_id:
                     oc_session_id = session_id
                     self.logger.info(
@@ -1017,6 +1028,17 @@ class OpenClawExternalAgent(BaseAgent):
         )
         if session_token_report:
             final_result["session_tokens"] = session_token_report
+        # A measured reply for every iteration is more complete than a
+        # transcript with fewer usable rounds. The sources can overlap.
+        if reply_usage and (
+            not session_token_report
+            or (len(reply_usage) == iteration and len(reply_usage) > session_token_report["num_rounds"])
+        ):
+            final_result["reply_token_totals"] = {
+                "total_input": sum(inp for inp, _, _ in reply_usage),
+                "total_output": sum(out for _, out, _ in reply_usage),
+                "total_cache_read": sum(cache for _, _, cache in reply_usage),
+            }
 
         # Record profile directory for traceability.
         final_result["openclaw_profile_dir"] = profile_config_dir
@@ -1052,6 +1074,7 @@ class OpenClawExternalAgent(BaseAgent):
         rounds: list[dict[str, Any]] = []
         total_input = 0
         total_output = 0
+        total_cache_read = 0
         prev_input = 0
 
         try:
@@ -1060,10 +1083,11 @@ class OpenClawExternalAgent(BaseAgent):
                     counts = _session_usage(line)
                     if counts is None:
                         continue
-                    inp, out = counts
+                    inp, out, cache = counts
                     delta = inp - prev_input
                     total_input += inp
                     total_output += out
+                    total_cache_read += cache
                     prev_input = inp
                     rounds.append(
                         {
@@ -1090,6 +1114,7 @@ class OpenClawExternalAgent(BaseAgent):
             "num_rounds": len(rounds),
             "total_input": total_input,
             "total_output": total_output,
+            "total_cache_read": total_cache_read,
             "total_tokens": total_input + total_output,
             "final_input": rounds[-1]["input"],
             "avg_input_delta": (
@@ -1922,6 +1947,13 @@ class OpenClawExternalAgent(BaseAgent):
         session_tokens = execution.get("session_tokens")
         if session_tokens:
             metadata["session_tokens"] = session_tokens
+
+        token_totals = execution.get("reply_token_totals") or session_tokens
+        if token_totals:
+            cache = token_totals["total_cache_read"]
+            self._safe_setattr(context, "n_input_tokens", token_totals["total_input"] + cache)
+            self._safe_setattr(context, "n_cache_tokens", cache)
+            self._safe_setattr(context, "n_output_tokens", token_totals["total_output"])
 
         parsed = execution.get("parsed_json")
         if isinstance(parsed, dict):
