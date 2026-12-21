@@ -75,17 +75,61 @@ ensure_path() {
 # =============================================================================
 # Alinux 4 System Check & Prerequisites
 # =============================================================================
+_unquote_os_release_value() {
+  local raw="$1"
+  if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then
+    raw="${raw:1:${#raw}-2}"
+    local out="" i=0 len=${#raw} ch next
+    while (( i < len )); do
+      ch="${raw:i:1}"
+      if [[ "$ch" == "\\" && $((i + 1)) -lt len ]]; then
+        next="${raw:i+1:1}"
+        case "$next" in
+          \"|\\|\$|\`) out+="$next"; i=$((i + 2)); continue ;;
+        esac
+      fi
+      out+="$ch"
+      i=$((i + 1))
+    done
+    printf '%s' "$out"
+  elif [[ "$raw" == \'*\' && ${#raw} -ge 2 ]]; then
+    printf '%s' "${raw:1:${#raw}-2}"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
 check_alinux() {
   info "Checking system environment..."
 
-  if [[ ! -f /etc/os-release ]]; then
-    warn "/etc/os-release not found — cannot verify OS."
+  local os_release_file="/etc/os-release"
+  if [[ ! -f "$os_release_file" || ! -r "$os_release_file" ]]; then
+    warn "$os_release_file not found or unreadable — cannot verify OS."
     return 0
   fi
 
-  local os_id os_version
-  os_id=$(. /etc/os-release && echo "${ID:-unknown}")
-  os_version=$(. /etc/os-release && echo "${VERSION_ID:-0}" | cut -d. -f1)
+  local os_id="unknown" os_version="0"
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in
+      ID)
+        val="$(_unquote_os_release_value "$val")"
+        os_id="${val:-unknown}"
+        ;;
+      VERSION_ID)
+        val="$(_unquote_os_release_value "$val")"
+        os_version="${val:-0}"
+        ;;
+    esac
+  done < "$os_release_file"
+
+  os_version="${os_version%%.*}"
 
   # Alinux 4 reports ID as "alinux" with VERSION_ID starting with "4"
   # Also accept "anolis" (AnolisOS) and generic "rhel"/"centos" 9 as compatible
