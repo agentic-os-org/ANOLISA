@@ -1650,14 +1650,17 @@ install_node_deps() {
         export PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
         log_info "Using Playwright mirror: $PLAYWRIGHT_DOWNLOAD_HOST"
         log_info "Installing browser engine (Playwright Chromium)..."
+        local playwright_ok=false
         case "$DISTRO" in
             ubuntu|debian|raspbian|pop|linuxmint|elementary|zorin|kali|parrot)
                 log_info "Playwright may request sudo to install browser system dependencies (shared libraries)."
                 log_info "This is standard Playwright setup — Hermes itself does not require root access."
-                cd "$INSTALL_DIR" && npx --yes playwright install --with-deps chromium 2>/dev/null || {
+                if cd "$INSTALL_DIR" && npx --yes playwright install --with-deps chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
                     log_warn "Playwright browser installation failed — browser tools will not work."
                     log_warn "Try running manually: cd $INSTALL_DIR && npx --yes playwright install --with-deps chromium"
-                }
+                fi
                 ;;
             arch|manjaro)
                 if command -v pacman &> /dev/null; then
@@ -1673,36 +1676,48 @@ install_node_deps() {
                         log_warn "  sudo pacman -S nss atk at-spi2-core cups libdrm libxkbcommon mesa pango cairo alsa-lib"
                     fi
                 fi
-                cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null || {
+                if cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
                     log_warn "Playwright browser installation failed — browser tools will not work."
-                }
+                fi
                 ;;
             fedora|rhel|centos|rocky|alma|alinux)
                 log_warn "Playwright does not support automatic dependency installation on RPM-based systems."
                 log_info "Install Chromium system dependencies manually before using browser tools:"
                 log_info "  sudo dnf install nss atk at-spi2-core cups-libs libdrm libxkbcommon mesa-libgbm pango cairo alsa-lib"
-                cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null || {
+                if cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
                     log_warn "Playwright browser installation failed — install dependencies above and retry."
                     log_info "Retry: export PLAYWRIGHT_DOWNLOAD_HOST=$PLAYWRIGHT_DOWNLOAD_HOST && cd $INSTALL_DIR && npx --yes playwright install chromium"
-                }
+                fi
                 ;;
             opensuse*|sles)
                 log_warn "Playwright does not support automatic dependency installation on zypper-based systems."
                 log_info "Install Chromium system dependencies manually before using browser tools:"
                 log_info "  sudo zypper install mozilla-nss libatk-1_0-0 at-spi2-core cups-libs libdrm2 libxkbcommon0 Mesa-libgbm1 pango cairo libasound2"
-                cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null || {
+                if cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
                     log_warn "Playwright browser installation failed — install dependencies above and retry."
-                }
+                fi
                 ;;
             *)
                 log_warn "Playwright does not support automatic dependency installation on $DISTRO."
                 log_info "Install Chromium/browser system dependencies for your distribution, then run:"
                 log_info "  cd $INSTALL_DIR && npx --yes playwright install chromium"
                 log_info "Browser tools will not work until dependencies are installed."
-                cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null || true
+                if cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
+                    log_warn "Playwright browser installation failed (run 'npx playwright install chromium' manually later)"
+                fi
                 ;;
         esac
-        log_success "Browser engine setup complete"
+        if [ "$playwright_ok" = true ]; then
+            log_success "Browser engine setup complete"
+        fi
     fi
 
     # Install TUI dependencies

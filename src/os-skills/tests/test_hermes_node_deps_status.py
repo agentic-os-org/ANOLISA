@@ -95,9 +95,36 @@ npx() { return 0; }
                     self.assertIn("SUCCESS: Node.js v22.14.0 found (Hermes-managed)", result.stdout)
                     self.assertIn("MANAGED_NPM_OK", result.stdout)
                     self.assertIn("SUCCESS: Node.js dependencies installed", result.stdout)
+                    self.assertNotIn("SUCCESS: Browser engine setup complete", result.stdout)
                 else:
                     self.assertNotIn("MANAGED_NPM_OK", result.stdout)
                     self.assertNotIn("SUCCESS: Node.js dependencies installed", result.stdout)
+
+    def test_playwright_status_is_tracked_independently_of_npm_install_outcome(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("install_node_deps() {")
+        function = source[start : source.index("\n}", start) + 2]
+        for distro, npm_exit, npx_exit in (("ubuntu", "0", "1"), ("macos", "0", "1"), ("macos", "1", "0")):
+            with self.subTest(distro=distro, npm_exit=npm_exit, npx_exit=npx_exit), tempfile.TemporaryDirectory() as directory:
+                root, bindir, project = Path(directory), Path(directory) / "bin", Path(directory) / "app"
+                for folder in (bindir, project / "ui-tui"):
+                    folder.mkdir(parents=True, exist_ok=True)
+                for pkg_json in (project / "package.json", project / "ui-tui" / "package.json"):
+                    pkg_json.write_text("{}", encoding="utf-8")
+                for cmd_name, code in (("npm", npm_exit), ("npx", npx_exit)):
+                    stub = bindir / cmd_name
+                    stub.write_text(f"#!/bin/sh\nexit {code}\n", encoding="utf-8")
+                    stub.chmod(0o755)
+                harness = (
+                    'set -e\nlog_info() { echo "INFO: $*"; }; log_warn() { echo "WARN: $*"; }; log_success() { echo "SUCCESS: $*"; }\n'
+                    f"{function}\ninstall_node_deps\n"
+                )
+                env = {"HOME": str(root), "PATH": str(bindir), "INSTALL_DIR": str(project), "INSTALL_MINIMAL": "false", "DISTRO": distro, "HAS_NODE": "true", "NPM_REGISTRY": "https://mirror.example.invalid/"}
+                result = subprocess.run(["/bin/bash", "-c", harness], cwd=root, env=env, text=True, capture_output=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual("SUCCESS: Browser engine setup complete" in result.stdout, npx_exit == "0")
+                self.assertEqual("WARN: Playwright browser installation failed" in result.stdout, npx_exit != "0")
+                self.assertEqual("SUCCESS: Node.js dependencies installed" in result.stdout, npm_exit == "0")
 
 
 if __name__ == "__main__":
