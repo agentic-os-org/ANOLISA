@@ -224,6 +224,18 @@ class GatewayPortListenersTest(unittest.TestCase):
         ):
             self.assertEqual(self.module.gateway_port_listeners(self.args), ["9191"])
 
+    def test_fuser_oserror_falls_back_to_lsof_and_both_oserror_return_empty(self) -> None:
+        fake_find = lambda name, **_: {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
+        lsof_ok = subprocess.CompletedProcess(["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"], 0, stdout="7373\n", stderr="")
+        with mock.patch.object(self.module, "find_command", side_effect=fake_find), \
+             mock.patch.object(self.module, "run_command", side_effect=[PermissionError(13, "Permission denied"), lsof_ok]), \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(self.module.gateway_port_listeners(self.args), ["7373"])
+        with mock.patch.object(self.module, "find_command", side_effect=fake_find), \
+             mock.patch.object(self.module, "run_command", side_effect=[OSError(8, "Exec format error"), PermissionError(13, "Permission denied")]), \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(self.module.gateway_port_listeners(self.args), [])
+
 
 class ClearOpenClawGatewayPortTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -365,6 +377,18 @@ class ClearOpenClawGatewayPortTest(unittest.TestCase):
 
         kill_mock.assert_called_once_with(4242, 15)
         sleep_mock.assert_not_called()
+
+    def test_process_command_oserror_degrades_to_clean_unknown_listener_exit(self) -> None:
+        buf = io.StringIO()
+        with mock.patch.object(self.module, "gateway_port_listeners", return_value=["4242"]), \
+             mock.patch.object(self.module, "resolve_command", return_value=["/bin/ps", "-p", "4242", "-o", "command="]), \
+             mock.patch.object(self.module.subprocess, "run", side_effect=PermissionError(13, "Permission denied")), \
+             mock.patch.object(self.module.os, "kill", return_value=None) as kill_mock, \
+             redirect_stdout(buf), self.assertRaises(SystemExit) as raised:
+            self.module.clear_openclaw_gateway_port(self.args)
+        kill_mock.assert_called_once_with(4242, 0)
+        self.assertIn("pid 4242: unknown", buf.getvalue())
+        self.assertIn("--gateway-port", str(raised.exception))
 
 
 if __name__ == "__main__":

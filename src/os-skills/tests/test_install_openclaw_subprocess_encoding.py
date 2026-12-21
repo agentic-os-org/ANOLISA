@@ -157,6 +157,28 @@ class OpenClawSubprocessEncodingTests(unittest.TestCase):
         self.assertEqual(smoke.stdout, "openclaw-out-\ufffd\ufffd\n")
         self.assertEqual(smoke.stderr, "openclaw-err-\ufffd\ufffd\n")
 
+    def test_gateway_helpers_degrade_cleanly_on_real_enoexec_and_unreadable_log_dir(self) -> None:
+        """Real ENOEXEC stubs for fuser/lsof/ps and a directory gateway log must not raise tracebacks."""
+        bad_exec = self.bin_dir / "helper-bad"
+        bad_exec.write_bytes(b"\x7fELF\x00\x00\x00\x00corrupt-exec\n")
+        bad_exec.chmod(0o755)
+        good_lsof = self._write_stub("lsof-ok", "printf '94444\\n'\n")
+        args = self._make_args()
+        with mock.patch.object(self.installer, "find_command", side_effect=lambda name, **_: {"fuser": str(bad_exec), "lsof": str(good_lsof)}.get(name, "")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.installer.gateway_port_listeners(args), ["94444"])
+        with mock.patch.object(self.installer, "find_command", side_effect=lambda name, **_: {"fuser": str(bad_exec), "lsof": str(bad_exec)}.get(name, "")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.installer.gateway_port_listeners(args), [])
+        with mock.patch.object(self.installer, "find_command", side_effect=lambda name, **_: str(bad_exec) if name == "ps" else ""):
+            self.assertEqual(self.installer.process_command(94444), "")
+        log_dir = Path(args.gateway_log)
+        log_dir.mkdir()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            self.assertEqual(self.installer.tail_file(log_dir), "")
+        self.assertIn("Cannot read gateway log", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
