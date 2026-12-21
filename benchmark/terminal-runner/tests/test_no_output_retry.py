@@ -114,6 +114,34 @@ def test_missing_or_unusable_call_ids_do_not_suppress_exec(runner: Any) -> None:
     assert extract({"meta": {"toolCalls": calls}}) == ["date"] * 4
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires inherited POSIX pipes")
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_capped_reply_cannot_finish_trial_after_wrapper_exit(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, stream: str,
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_STDOUT_BYTES", "1024")
+    monkeypatch.setenv("OPENCLAW_MAX_STDERR_BYTES", "1024")
+    # The wrapper reports success, but its child still owns both pipes.
+    code = f"""
+import os, time
+os.write(1, {_reply("TASK_COMPLETE")[1].encode()!r})
+if os.fork() == 0:
+    time.sleep(0.2)
+    os.write({1 if stream == "stdout" else 2}, b"x" * 2048)
+    os._exit(0)
+os._exit(0)
+"""
+    capped = runner.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    result, commands = _run_loop(
+        runner, [_reply("```bash\nprintf done\n```"), capped],
+    )
+    assert result["returncode"] != 0
+    assert len(commands) == 2
+    assert len(result["harbor_executions"]) == 1
+    assert f"{stream} exceeded 1024" in result["stderr"]
+    assert "TASK_COMPLETE" in result["stdout"]
+
+
 def test_successful_retry_establishes_the_session_for_the_next_turn(runner: Any) -> None:
     failure = (-9, "", "no stdout for 1s (likely API hang)")
     result, commands = _run_loop(

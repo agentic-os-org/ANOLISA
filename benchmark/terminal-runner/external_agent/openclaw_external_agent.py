@@ -1418,6 +1418,7 @@ class OpenClawExternalAgent(BaseAgent):
         stderr_chunks: list[bytes] = []
         last_log_time = time.monotonic()
         last_output_time = time.monotonic()
+        limit_error = ""
         total_stdout_bytes = 0
         total_stderr_bytes = 0
         open_streams = [stream for stream in (proc.stdout, proc.stderr) if stream is not None]
@@ -1438,6 +1439,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 2: stdout cap (infinite generation).
                 if total_stdout_bytes > max_stdout_bytes:
+                    limit_error = f"{_LOG_PREFIX}: stdout exceeded {max_stdout_bytes}B"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: stdout exceeded %dB after %ds, "
@@ -1448,6 +1450,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 2b: stderr cap (runaway error/debug loop).
                 if total_stderr_bytes > max_stderr_bytes:
+                    limit_error = f"{_LOG_PREFIX}: stderr exceeded {max_stderr_bytes}B"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: stderr exceeded %dB after %ds, "
@@ -1528,6 +1531,12 @@ class OpenClawExternalAgent(BaseAgent):
         returncode = proc.returncode if proc.returncode is not None else -1
         stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        if limit_error:
+            # A wrapper can exit successfully before a descendant trips
+            # the guard. Never route a partial reply as a successful turn.
+            if returncode == 0:
+                returncode = -1
+            stderr_text += f"\n{limit_error}\n"
         return returncode, stdout_text, stderr_text
 
     # ==================================================================
