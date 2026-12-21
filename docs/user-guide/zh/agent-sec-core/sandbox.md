@@ -15,6 +15,18 @@ bubblewrap；支持发行版回移这些功能的版本。静态链接 `linux-sa
 安装在同一目录。noexec 规则还要求递归 `mount_setattr` 可用。
 缺少前置条件时停止执行，不会退回宿主直接运行。
 
+如果 AppArmor 限制用户命名空间，系统的 bubblewrap 配置须允许创建命名空间。
+当 AppArmor 拒绝从能力边界集移除某项能力时，只有已启用 `no_new_privs`，
+helper 才能继续。启动目标程序前，helper 仍会清空 ambient、effective、permitted
+和 inheritable 能力集。如果 AppArmor 拒绝 UID 映射或必要的 noexec 挂载，启动失败。
+
+Debian 打包者可为 `/usr/bin/linux-sandbox` 添加可选的 AppArmor 4 用户命名空间例外。
+此配置使用 `flags=(unconfined)`，仅显式指定 `userns,` 规则。
+将 `pkgdir` 设为软件包暂存根目录。在 `src/agent-sec-core` 目录运行
+`make stage-sandbox-apparmor PREFIX=/usr DESTDIR="$pkgdir"`。
+确认暂存根目录中已有 `etc/apparmor.d/anolisa-linux-sandbox`。
+使用发行版的 AppArmor 工具加载此配置。保留系统单独提供的 bubblewrap 配置。
+
 ## 执行命令
 
 使用支持 Landlock 的源码构建时，可以在 Linux 后端的 `--` 前加

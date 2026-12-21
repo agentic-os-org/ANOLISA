@@ -78,6 +78,14 @@ install-sandbox: ## Install linux-sandbox binary only
 	install -d -m 0755 $(DESTDIR)$(BINDIR)
 	install -p -m 0755 $(BUILD_DIR)/linux-sandbox $(DESTDIR)$(BINDIR)/
 
+# Debian packages can stage this AppArmor 4 profile without loading host policy.
+.PHONY: stage-sandbox-apparmor
+stage-sandbox-apparmor: ## Stage the AppArmor profile for /usr/bin/linux-sandbox
+	@test -n $(call sandbox_shell_quote,$(DESTDIR)) && test $(call sandbox_shell_quote,$(BINDIR)) = /usr/bin || \
+		{ echo 'Set DESTDIR to the package root and PREFIX to /usr' >&2; exit 1; }
+	install -Dm 0644 packaging/apparmor/anolisa-linux-sandbox \
+		$(call sandbox_shell_quote,$(DESTDIR)/etc/apparmor.d/anolisa-linux-sandbox)
+
 .PHONY: install-tool
 install-tool: ## Install sign-skill.sh to LIBEXECDIR
 	install -d -m 0755 $(DESTDIR)$(LIBEXECDIR)
