@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "aw-provider-ws-ckpt"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "aw-provider",
  "libc",

@@ -53,7 +53,7 @@ print(f'directory = "{dest}"')
 """
 
 
-def spec_with_third_provider(
+def spec_with_extra_provider(
     base_text: str,
     *,
     include_macro: bool = True,
@@ -152,6 +152,7 @@ class RpmSourceFixture(unittest.TestCase):
         for directory, pkg_name in (
             ("agent-sec-core", "aw-provider-sec-core"),
             ("tokenless", "aw-provider-tokenless"),
+            ("ws-ckpt", "aw-provider-ws-ckpt"),
         ):
             self._write(f"providers/{directory}/rust-toolchain.toml", toolchain)
             self._write(
@@ -251,6 +252,7 @@ class RpmSourceStagingTests(RpmSourceFixture):
             self.assertIn("aw-0.2.4/LICENSE", names)
             self.assertIn("aw-0.2.4/NOTICE", names)
             self.assertIn("aw-0.2.4/source.json", names)
+            self.assertIn("aw-0.2.4/providers/ws-ckpt/Cargo.toml", names)
             self.assertIn("aw-0.2.4/sdk/sdk-candidate.json", names)
             self.assertFalse(any(name.startswith("aw-0.2.4/vendor") for name in names))
             self.assertFalse(any(name.startswith("aw-0.2.4/.cargo") for name in names))
@@ -277,7 +279,7 @@ class RpmSourceStagingTests(RpmSourceFixture):
         v024_sha = self._git("rev-parse", "HEAD")
         self._git("tag", "-a", "aw/v0.2.4", "-m", "AW 0.2.4")
 
-        # Advance HEAD to 0.3.0 and admit a third bundled Provider across all 3 points.
+        # Advance HEAD to 0.3.0 and admit an extra bundled Provider.
         self._populate_repo(version="0.3.0")
         self._write(
             "providers/next-guard/rust-toolchain.toml",
@@ -299,9 +301,9 @@ class RpmSourceStagingTests(RpmSourceFixture):
         base_spec = SPEC_TEMPLATE.read_text(encoding="utf-8")
         self._write(
             "src/aw/packaging/rpm/aw.spec.in",
-            spec_with_third_provider(base_spec),
+            spec_with_extra_provider(base_spec),
         )
-        v030_sha = self._commit_all("advance HEAD to 0.3.0 with third provider", "1765200000")
+        v030_sha = self._commit_all("advance HEAD to 0.3.0 with extra provider", "1765200000")
 
         # Both 0.2.4 (historical candidate) and 0.3.0 (HEAD) stage cleanly from their own specs.
         spec_024 = self.specs / "aw-024.spec"
@@ -317,7 +319,7 @@ class RpmSourceStagingTests(RpmSourceFixture):
         self.assertEqual(report_024["tag"], "aw/v0.2.4")
         self.assertEqual(
             report_024["components"],
-            ["src/aw", "providers/agent-sec-core", "providers/tokenless"],
+            ["src/aw", "providers/agent-sec-core", "providers/tokenless", "providers/ws-ckpt"],
         )
         self.assertNotIn("provider-next-guard", spec_024.read_text(encoding="utf-8"))
 
@@ -333,28 +335,28 @@ class RpmSourceStagingTests(RpmSourceFixture):
 
         self.assertEqual(
             sdk_candidate.expected_rpm_packages(self.repo, v024_sha, Cancellation()),
-            {"aw", "aw-provider-sec-core", "aw-provider-tokenless"},
+            {"aw", "aw-provider-sec-core", "aw-provider-tokenless", "aw-provider-ws-ckpt"},
         )
         self.assertEqual(
             sdk_candidate.expected_rpm_packages(self.repo, v030_sha, Cancellation()),
-            {"aw", "aw-provider-next-guard", "aw-provider-sec-core", "aw-provider-tokenless"},
+            {"aw", "aw-provider-next-guard", "aw-provider-sec-core", "aw-provider-tokenless", "aw-provider-ws-ckpt"},
         )
 
         # Drift between BUNDLED_PROVIDER_DIRS, aw_bundled_providers, %package, and %files must fail.
         for bad_name, bad_spec, err_pattern in (
             (
                 "missing-macro",
-                spec_with_third_provider(base_spec, include_macro=False),
+                spec_with_extra_provider(base_spec, include_macro=False),
                 "aw_bundled_providers .* does not match staged Provider workspaces",
             ),
             (
                 "wrong-role",
-                spec_with_third_provider(base_spec, macro_role="wrong-role"),
+                spec_with_extra_provider(base_spec, macro_role="wrong-role"),
                 "aw_bundled_providers .* does not match staged Provider workspaces",
             ),
             (
                 "missing-files",
-                spec_with_third_provider(base_spec, include_files=False),
+                spec_with_extra_provider(base_spec, include_files=False),
                 r"%files sections .* do not match %package declarations",
             ),
         ):
@@ -381,10 +383,10 @@ class RpmSourceStagingTests(RpmSourceFixture):
         (self.repo / "src/aw/packaging/rpm/aw.spec.in").unlink()
         cand_without_spec = self._commit_all("remove spec in candidate", "1765160000")
 
-        # Restore a 4-package spec in HEAD so silent fallback would contaminate cand_without_spec.
+        # Restore a different spec in HEAD so silent fallback would contaminate cand_without_spec.
         self._write(
             "src/aw/packaging/rpm/aw.spec.in",
-            spec_with_third_provider(SPEC_TEMPLATE.read_text(encoding="utf-8")),
+            spec_with_extra_provider(SPEC_TEMPLATE.read_text(encoding="utf-8")),
         )
         self._commit_all("restore different spec in HEAD", "1765170000")
 
@@ -458,7 +460,7 @@ class RpmSourceStagingTests(RpmSourceFixture):
             )
         self.assertEqual(
             report["components"],
-            ["src/aw", "providers/agent-sec-core", "providers/tokenless"],
+            ["src/aw", "providers/agent-sec-core", "providers/tokenless", "providers/ws-ckpt"],
         )
         cargo_calls = self.cargo_log.read_text(encoding="utf-8")
         self.assertNotIn("independent", cargo_calls)
@@ -473,6 +475,7 @@ class RpmSourceStagingTests(RpmSourceFixture):
                     "src/aw",
                     "providers/agent-sec-core",
                     "providers/tokenless",
+                    "providers/ws-ckpt",
                     "providers/independent",
                 ),
                 spec_template=SPEC_TEMPLATE,

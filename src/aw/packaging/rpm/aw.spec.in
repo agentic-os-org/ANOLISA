@@ -9,11 +9,13 @@
 %{!?aw_cargo:%global aw_cargo cargo}
 %{!?aw_cargo_jobs:%global aw_cargo_jobs %{?_smp_build_ncpus}%{!?_smp_build_ncpus:2}}
 %{!?aw_min_rust:%global aw_min_rust 1.97.1}
-%{!?aw_bundled_providers:%global aw_bundled_providers agent-sec-core:sec-core tokenless:tokenless}
+%{!?aw_bundled_providers:%global aw_bundled_providers agent-sec-core:sec-core tokenless:tokenless ws-ckpt:ws-ckpt}
 %{!?aw_sec_core_pkg:%global aw_sec_core_pkg agent-sec-core}
 %{!?aw_min_sec_core:%global aw_min_sec_core 1.2.0}
 %{!?aw_tokenless_core_pkg:%global aw_tokenless_core_pkg tokenless-core}
 %{!?aw_min_tokenless_core:%global aw_min_tokenless_core 0.9.4}
+%{!?aw_ws_ckpt_core_pkg:%global aw_ws_ckpt_core_pkg ws-ckpt-core}
+%{!?aw_min_ws_ckpt_core:%global aw_min_ws_ckpt_core 0.8.0}
 %global aw_ns_path %{lua:local ns = rpm.expand("%{?aw_namespace}"); if ns ~= "" then print(ns .. "/") end}
 %global aw_bindir %{aw_prefix}/bin
 %global aw_libexecdir %{aw_prefix}/libexec/%{aw_ns_path}aw
@@ -60,6 +62,16 @@ Requires:       %{aw_tokenless_core_pkg} >= %{aw_min_tokenless_core}
 Bridge tool command suggestions and result compression to the independently
 installed Tokenless Protocol v2 CLI. The backend RPM owns Tokenless and RTK.
 Enable optimization through the AW configuration.
+
+%package -n %{name}-provider-ws-ckpt
+Summary:        Workspace checkpoint bridge for AW
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+# ws-ckpt-core 0.8.0 provides guarded checkpoints and receipt queries.
+Requires:       %{aw_ws_ckpt_core_pkg} >= %{aw_min_ws_ckpt_core}
+
+%description -n %{name}-provider-ws-ckpt
+Create workspace checkpoints on input.submit through the ws-ckpt CLI and
+daemon. Automatic checkpoints are disabled until enabled for a bound workspace.
 
 %prep
 %setup -q -n %{name}-%{version} -a 1
@@ -262,6 +274,18 @@ test "$config_count" -ge 1
 %license %{aw_docroot}/%{name}-provider-tokenless/NOTICE
 %{aw_docroot}/%{name}-provider-tokenless/*.md
 %{aw_docroot}/%{name}-provider-tokenless/source.json
+
+%files -n %{name}-provider-ws-ckpt
+%dir %{aw_libexecdir}
+%dir %{aw_libexecdir}/providers
+%{aw_libexecdir}/providers/ws-ckpt/
+%dir %{aw_datadir}/providers
+%{aw_datadir}/providers/ws-ckpt/
+%dir %{aw_docroot}/%{name}-provider-ws-ckpt
+%license %{aw_docroot}/%{name}-provider-ws-ckpt/LICENSE
+%license %{aw_docroot}/%{name}-provider-ws-ckpt/NOTICE
+%{aw_docroot}/%{name}-provider-ws-ckpt/*.md
+%{aw_docroot}/%{name}-provider-ws-ckpt/source.json
 
 %changelog
 * Tue Dec 08 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.2.4-1

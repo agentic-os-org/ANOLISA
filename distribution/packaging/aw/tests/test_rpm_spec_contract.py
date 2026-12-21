@@ -152,13 +152,15 @@ class SpecContractAndVerifierTests(RpmSourceFixture):
         buildroot = self.root / "buildroot"
         workdir = self.root / "buildwork"
         (workdir / "sdk").mkdir(parents=True)
+        providers = sdk_candidate.parse_spec_bundled_providers(spec_text)
+        self.assertIn(("ws-ckpt", "ws-ckpt"), providers)
         script = (
             check_body.replace("%{buildroot}", str(buildroot))
             .replace("%{aw_bindir}", "/usr/bin")
             .replace("%{aw_libexecdir}", "/usr/libexec/aw")
             .replace("%{aw_datadir}", "/usr/share/aw")
             .replace("%{aw_docroot}", "/usr/share/doc")
-            .replace("%{aw_bundled_providers}", "agent-sec-core:sec-core tokenless:tokenless")
+            .replace("%{aw_bundled_providers}", " ".join(f"{d}:{r}" for d, r in providers))
             .replace("%{name}", "aw")
         )
         aw_bin = buildroot / "usr/bin/aw"
@@ -170,7 +172,7 @@ class SpecContractAndVerifierTests(RpmSourceFixture):
             encoding="utf-8",
         )
         aw_bin.chmod(0o755)
-        for role in ("sec-core", "tokenless"):
+        for _, role in providers:
             pbin = buildroot / f"usr/libexec/aw/providers/{role}/aw-provider-{role}"
             pbin.parent.mkdir(parents=True)
             pbin.write_text('#!/bin/sh\n[ "$1" = "--help" ]\n', encoding="utf-8")
@@ -178,7 +180,7 @@ class SpecContractAndVerifierTests(RpmSourceFixture):
             cfg = buildroot / f"usr/share/aw/providers/{role}/examples/aw.yaml"
             cfg.parent.mkdir(parents=True)
             cfg.write_text("version: 1\n", encoding="utf-8")
-        for pkg in ("aw", "aw-provider-sec-core", "aw-provider-tokenless"):
+        for pkg in sdk_candidate.parse_spec_packages(spec_text):
             ddir = buildroot / "usr/share/doc" / pkg
             ddir.mkdir(parents=True)
             for meta in ("source.json", "LICENSE", "NOTICE"):
@@ -190,6 +192,14 @@ class SpecContractAndVerifierTests(RpmSourceFixture):
         installed_sdk = buildroot / "usr/share/aw/sdk"
         shutil.copytree(workdir / "sdk", installed_sdk)
         subprocess.run(["/bin/sh", "-c", script], cwd=workdir, check=True, timeout=15)
+
+        bridge = buildroot / "usr/libexec/aw/providers/ws-ckpt/aw-provider-ws-ckpt"
+        bridge.chmod(0o644)
+        self.assertNotEqual(
+            subprocess.run(["/bin/sh", "-c", script], cwd=workdir, capture_output=True).returncode,
+            0,
+        )
+        bridge.chmod(0o755)
 
         extra = installed_sdk / "unrecorded.tgz"
         extra.write_bytes(b"stray")

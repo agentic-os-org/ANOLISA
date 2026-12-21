@@ -9,6 +9,7 @@ from sdk_candidate import SDK_PACKAGES
 BUNDLED_PROVIDER_DIRS = (
     "providers/agent-sec-core",
     "providers/tokenless",
+    "providers/ws-ckpt",
 )
 
 
