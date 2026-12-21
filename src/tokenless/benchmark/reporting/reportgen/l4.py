@@ -95,7 +95,10 @@ def usage(arm, selected=None):
         instance = instances[iid]
         if not isinstance(instance, dict):
             return None, None, "计量字段缺失或非法，不作为零费用"
-        if instance.get("aggregate_agrees") is False:
+        aggregate_agrees = instance.get("aggregate_agrees")
+        if aggregate_agrees is not None and not isinstance(aggregate_agrees, bool):
+            return None, None, "aggregate_agrees 字段非法，计量不可用"
+        if aggregate_agrees is False:
             return None, None, "逐回合计量与总量不一致"
         for field in totals:
             value = count(instance.get(field))
