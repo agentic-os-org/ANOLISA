@@ -318,6 +318,8 @@ heuristic command normalizations, for example:
 - `npm run` and `npm test` keep npm when they use `--` to forward arguments.
   For example, `npm run build -- --mode local` still passes `--mode local`
   to the build script.
+- They also keep npm when an option follows the script name, such as
+  `npm run lint --if-present`, because pnpm and Yarn pass it to the script.
 
 ## Read-Time Transform Pipeline
 

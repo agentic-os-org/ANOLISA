@@ -802,6 +802,8 @@ Python 可以一次创建多个环境。由于 `uv venv` 只接受一个目标�
 `npm run` 和 `npm test` 使用 `--` 转发参数时，SkillFS 会保留 npm。例如，
 `npm run build -- --mode local` 会把 `--mode local` 传给构建脚本。
 换成 pnpm 或新版 Yarn 后，脚本可能多收到一个 `--`，导致选项解析器忽略指定的模式。
+脚本名后带选项时（如 `npm run lint --if-present`）也保留 npm：npm 把它当作自身设置，
+pnpm 和 Yarn 会把它传给脚本。
 同一行的其他命令仍会单独判断。
 
 两个 stage 都是可选的：可以两者都开、仅 directive（默认）、仅适配器（关闭

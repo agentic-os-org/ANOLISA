@@ -1079,11 +1079,12 @@ fn normalize_line(
                     // Preserve argument-bearing npm installs instead of guessing
                     // their translation. Only an unambiguous end of command is safe.
                     "npm install" if node_pm == "yarn" => bare_install_ends_here(prefix, tail),
-                    // npm consumes the first -- before forwarding arguments.
-                    // pnpm and modern Yarn pass it to the script, where it
-                    // can turn every following option into a positional.
+                    // npm consumes the first -- and reads other options as
+                    // its own config. pnpm and Yarn pass both to the script.
                     "npm run" | "npm test" => {
-                        invocation_can_be_rewritten(prefix, tail, |word, _| word == "--")
+                        invocation_can_be_rewritten(prefix, tail, |word, redirect_target| {
+                            !redirect_target && word.starts_with('-')
+                        })
                     }
                     _ => true,
                 },
@@ -3137,6 +3138,22 @@ Run: pip install requests
                 "npm test -- 2>log\n",
                 "npm run check 2>&1 -- --mode ci\n",
                 "npm run build -- --mode staging && npm test -- --mode ci\n",
+            ] {
+                assert_eq!(compile(source, &env), source, "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_npm_script_options_are_not_forwarded_by_another_runner() {
+        // npm reads options after the script name as its own config, while
+        // pnpm and Yarn pass them to the script.
+        for env in [env_node_pnpm(), env_node_yarn()] {
+            for source in [
+                "npm run lint --if-present\n",
+                "npm test --silent\n",
+                "npm run build -s 2>&1\n",
+                "npm run build --workspace=web && echo done\n",
             ] {
                 assert_eq!(compile(source, &env), source, "{source:?}");
             }
