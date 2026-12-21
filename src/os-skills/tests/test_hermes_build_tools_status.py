@@ -147,6 +147,42 @@ uv_stub() { return 0; }
                     self.assertIn("ERROR: Git on PATH is not usable", result.stdout)
                     self.assertNotIn("SUCCESS: Git", result.stdout)
 
+    def test_install_system_packages_function_rejects_broken_and_accepts_healthy_probes(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("install_system_packages() {")
+        function = source[start : source.index("\n}", start) + 2]
+        cases = (
+            ("echo 'rg dead' >&2; return 127", "printf '  \\r\\n'; return 0", "false", "false", "WARN: ripgrep on PATH is not usable"),
+            ("echo 'ripgrep 14.1.0'; return 0", "echo 'ffmpeg version 6.1.1 Copyright'; return 0", "true", "true", "SUCCESS: ffmpeg 6.1.1 found"),
+        )
+        for rg_body, ff_body, exp_rg, exp_ff, expected_token in cases:
+            with self.subTest(exp_rg=exp_rg, exp_ff=exp_ff), tempfile.TemporaryDirectory() as directory:
+                home, bindir = Path(directory) / "home", Path(directory) / "bin"
+                home.mkdir()
+                bindir.mkdir()
+                script = (
+                    'set -e\nOS="linux"\nDISTRO="alpine"\nIS_INTERACTIVE=false\nid() { echo 1000; }\nlog_info() { echo "INFO: $*"; }\n'
+                    'log_warn() { echo "WARN: $*"; }\nlog_success() { echo "SUCCESS: $*"; }\nshow_manual_install_hint() { echo "HINT: $1"; }\n'
+                    'cargo() { return 1; }\n'
+                    f'rg() {{ {rg_body}; }}\nffmpeg() {{ {ff_body}; }}\n{function}\ninstall_system_packages\nprintf "STATE:%s|%s\\n" "$HAS_RIPGREP" "$HAS_FFMPEG"\n'
+                )
+                result = subprocess.run(
+                    ["/bin/bash", "-c", script],
+                    env={"HOME": str(home), "PATH": str(bindir), "LC_ALL": "C"},
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected_token, result.stdout)
+                self.assertIn(f"STATE:{exp_rg}|{exp_ff}", result.stdout)
+                self.assertNotIn("rg dead", result.stderr)
+                if exp_rg == "false":
+                    self.assertIn("WARN: ffmpeg on PATH is not usable", result.stdout)
+                    self.assertIn("HINT: ripgrep", result.stdout)
+                    self.assertIn("HINT: ffmpeg", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -729,19 +729,51 @@ install_system_packages() {
     local need_ripgrep=false
     local need_ffmpeg=false
 
+    local rg_out rg_ver
     log_info "Checking ripgrep (fast file search)..."
     if command -v rg &> /dev/null; then
-        log_success "$(rg --version | head -1) found"
-        HAS_RIPGREP=true
+        if rg_out="$(rg --version 2>/dev/null)"; then
+            rg_ver="${rg_out%%$'\n'*}"
+            rg_ver="${rg_ver//$'\r'/}"
+            rg_ver="${rg_ver#"${rg_ver%%[![:space:]]*}"}"
+            rg_ver="${rg_ver%"${rg_ver##*[![:space:]]}"}"
+            if [ -n "$rg_ver" ]; then
+                log_success "$rg_ver found"
+                HAS_RIPGREP=true
+            else
+                log_warn "ripgrep on PATH is not usable — will attempt installation"
+                need_ripgrep=true
+            fi
+        else
+            log_warn "ripgrep on PATH is not usable — will attempt installation"
+            need_ripgrep=true
+        fi
     else
         need_ripgrep=true
     fi
 
+    local ffmpeg_out ffmpeg_line ffmpeg_ver
     log_info "Checking ffmpeg (TTS voice messages)..."
     if command -v ffmpeg &> /dev/null; then
-        local ffmpeg_ver=$(ffmpeg -version 2>/dev/null | head -1 | awk '{print $3}')
-        log_success "ffmpeg $ffmpeg_ver found"
-        HAS_FFMPEG=true
+        if ffmpeg_out="$(ffmpeg -version 2>/dev/null)"; then
+            ffmpeg_line="${ffmpeg_out%%$'\n'*}"
+            ffmpeg_line="${ffmpeg_line//$'\r'/}"
+            ffmpeg_line="${ffmpeg_line#"${ffmpeg_line%%[![:space:]]*}"}"
+            ffmpeg_line="${ffmpeg_line%"${ffmpeg_line##*[![:space:]]}"}"
+            if [ -n "$ffmpeg_line" ]; then
+                ffmpeg_ver=""
+                IFS=$' \t' read -r _ _ ffmpeg_ver _ <<< "$ffmpeg_line" || true
+                ffmpeg_ver="${ffmpeg_ver:-$ffmpeg_line}"
+                log_success "ffmpeg $ffmpeg_ver found"
+                HAS_FFMPEG=true
+            else
+                log_warn "ffmpeg on PATH is not usable — will attempt installation"
+                need_ffmpeg=true
+            fi
+        else
+            log_warn "ffmpeg on PATH is not usable — will attempt installation"
+            need_ffmpeg=true
+        fi
     else
         need_ffmpeg=true
     fi
