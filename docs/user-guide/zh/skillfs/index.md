@@ -1204,7 +1204,7 @@ mount-session summary 仍共享同一个文件。
 | `--notify-auth-key-file <PATH>` | 使用 owner-only 共享 key file 双向认证 notify 连接 |
 | `--activation-events-log <PATH>` | 写 activation protocol events JSONL |
 | `--audit-log <PATH>` | 写 filesystem audit events JSONL |
-| `--audit-queue-capacity <N>` | audit writer 线程队列长度；`0` 用内置默认值，仅配合 `--audit-log` 生效 |
+| `--audit-queue-capacity <N>` | 将审计队列长度设为 1–65536 条事件。设为 `0` 时使用默认值 1024。仅 `--audit-log` 使用此队列。 |
 | `--events-log <PATH>` | 写旧 decision 流程的 security decision events JSONL，仅配合 `--security --decision-command` 生效 |
 | `--control-socket <PATH>` | 覆盖 control socket endpoint（executable mode 默认 `/run/user/<uid>/skillfs/control.sock`） |
 | `--trusted-peer-exe <PATH>` | 固定可信 control socket peer（未给 path 时在默认 endpoint 启用 control plane） |

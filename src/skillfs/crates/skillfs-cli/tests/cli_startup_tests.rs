@@ -105,6 +105,26 @@ fn positional_mount_rejects_a_source_hidden_by_the_mountpoint() {
 }
 
 #[test]
+fn oversized_audit_queue_fails_before_startup() {
+    let source = empty_source();
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin_path())
+        .current_dir(dir.path())
+        .arg("mount")
+        .arg(source.path())
+        .args(["mnt", "--foreground", "--audit-log", "audit.jsonl"])
+        .args(["--log-file", "process.log", "--audit-queue-capacity"])
+        .arg(usize::MAX.to_string())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--audit-queue-capacity"), "{stderr}");
+    assert!(stderr.contains("65536"), "{stderr}");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn relative_skill_discover_root_fails_before_mount() {
     let source = empty_source();
     let mount = tempfile::tempdir().expect("mount tempdir");
