@@ -20,6 +20,7 @@
 - **pip 回退容错**：`uv pip install` 失败回退至 `pip` 时，可选的 `pip`/`setuptools`/`wheel` 自升级统一使用阿里云 PyPI 镜像；自升级失败（含 Termux 分支）仅打印告警并继续使用现有版本执行依赖安装，避免 `set -e` 在回退安装或错误提示前提前中止。
 - **Node.js 可用性探测**：`check_node()` 会先校验 `PATH` 上的 `node --version` 正常退出且输出非空版本后再标记 `HAS_NODE=true`；遇到损坏的 `node` shim 或不可用的 `$HERMES_HOME/node/bin/node` 时不会污染 `PATH`，而是依次回退至健康的托管运行时或 `install_node()`（Termux 走 `pkg` 分支）。
 - **Python 可用性探测**：`check_python()` 会先校验 `uv python find` 返回的候选路径为可执行普通文件且 `--version` 正常退出并输出非空版本后再直接复用；遇到损坏、空输出或非可执行路径时仅告警并回退至 `uv python install`，安装后再次探测（Termux 分支同样校验 `pkg install` 后的 `python` 版本 `>= 3.11` 与 `--version` 非空输出），失败时输出明确错误与手动安装提示并退出 `1`。
+- **系统可选工具可用性探测**：`install_system_packages()` 会校验 `PATH` 上的 `rg --version` 与 `ffmpeg -version` 均正常退出且输出非空版本后再标记 `HAS_RIPGREP=true`/`HAS_FFMPEG=true`；遇到损坏或空输出 shim 时仅告警并继续触发包管理器安装（含 `cargo` 回退或手动安装提示），避免误报已安装或泄露错误输出。
 
 ## config.yaml 配置结构
 
