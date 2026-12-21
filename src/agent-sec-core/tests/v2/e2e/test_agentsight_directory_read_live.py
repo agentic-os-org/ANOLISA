@@ -185,10 +185,12 @@ def test_failed_file_policy_does_not_block_sibling_withdrawal(
             b = remaining.enter_context(
                 _automatic_file_policy(daemon, tmp_path / "b.cedar", bad_rule)
             )
-            (failure,) = _wait_for(lambda: failed_diagnostic(b), bool)
-            assert (
+            failures = _wait_for(lambda: failed_diagnostic(b), bool)
+            assert all(
                 failure["policyId"] == b and "CEDAR_RULE_0" in failure["reason"]
-            ), failure
+                for failure in failures
+            ), failures
+            assert len({failure["scopeId"] for failure in failures}) == len(failures)
             assert read() == errno.EPERM
 
         _wait_for(lambda: _sight("bindings")["bindings"], lambda items: not items)
@@ -201,7 +203,7 @@ def test_failed_file_policy_does_not_block_sibling_withdrawal(
         assert read() == 0
         with _matching_reader(file) as (new_pid, new_read):
             assert new_pid != pid and new_read() == 0
-            assert failed_diagnostic(b) == [failure]
+            assert failed_diagnostic(b) == failures
             assert daemon.request("binding", "list")["total"] == 0
             assert _sight("bindings")["bindings"] == []
 

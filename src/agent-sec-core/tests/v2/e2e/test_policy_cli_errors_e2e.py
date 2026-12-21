@@ -73,7 +73,7 @@ def test_explicit_nonroot_administrator_can_manage_assignments_and_is_revoked_on
             "--file",
             str(template),
         )
-        scope = wait_scope(daemon.request, policy)
+        scope = wait_scope(daemon.request, policy, process_name="cosh")
         updated = daemon.request(
             "policy",
             "update",
@@ -85,7 +85,7 @@ def test_explicit_nonroot_administrator_can_manage_assignments_and_is_revoked_on
             str(template),
         )
         assert updated["revision"] == 2
-        current = wait_scope(daemon.request, updated)
+        current = wait_scope(daemon.request, updated, process_name="cosh")
         assert current["scopeId"] == scope["scopeId"]
         assert (
             daemon.request("scope", "get", "--scope-id", current["scopeId"]) == current

@@ -27,7 +27,8 @@ def _write_template(tmp_path: Path, name: str, files: list[str]) -> str:
 def test_policy_assignment_snapshot_and_cleanup(daemon, tmp_path):
     source = _write_template(tmp_path, "policy.cedar", ["/workspace/important"])
     policy = daemon.request("policy", "create", "--name", "initial", "--file", source)
-    scope = wait_scope(daemon.request, policy)
+    scope = wait_scope(daemon.request, policy, process_name="cosh")
+    shell = wait_scope(daemon.request, policy, process_name="cosh-shell")
     scope_id = scope["scopeId"]
     assert "revision" not in scope
     assert scope["policySnapshots"][0]["template"] == policy["template"]
@@ -43,7 +44,9 @@ def test_policy_assignment_snapshot_and_cleanup(daemon, tmp_path):
         source,
     )
     assert updated["revision"] == 2
-    current = wait_scope(daemon.request, updated)
+    current = wait_scope(daemon.request, updated, process_name="cosh")
+    updated_shell = wait_scope(daemon.request, updated, process_name="cosh-shell")
+    assert updated_shell["scopeId"] == shell["scopeId"]
     assert (
         current["scopeId"] == scope_id
         and current["policySnapshots"][0]["template"] == updated["template"]
@@ -56,7 +59,7 @@ def test_policy_assignment_snapshot_and_cleanup(daemon, tmp_path):
         stale.returncode == 1
         and json.loads(stale.stderr)["error"]["code"] == "not_found"
     )
-    for resource, count in (("policy", 1), ("scope", 1), ("binding", 0)):
+    for resource, count in (("policy", 1), ("scope", 2), ("binding", 0)):
         page = daemon.request(resource, "list", "--limit", "10", "--offset", "0")
         assert page["total"] == len(page["items"]) == count
     missing = daemon.cli("binding", "get", "--binding-id", "missing")
@@ -66,6 +69,7 @@ def test_policy_assignment_snapshot_and_cleanup(daemon, tmp_path):
     )
     withdraw(daemon.request, updated)
     wait_withdrawn(daemon.request, scope_id)
+    wait_withdrawn(daemon.request, shell["scopeId"])
     for resource, operations in (
         ("scope", ("create", "update", "delete", "retry")),
         ("binding", ("create", "update", "delete")),

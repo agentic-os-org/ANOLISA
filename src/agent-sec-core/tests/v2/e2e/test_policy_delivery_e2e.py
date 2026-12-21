@@ -127,7 +127,9 @@ def _wait_for(
     pytest.fail(f"Policy lifecycle did not converge within 30s: last_state={actual}")
 
 
+@pytest.mark.parametrize("process_name", ["cosh", "cosh-shell"])
 def test_discovered_binding_delivers_saved_revision_and_cleans_up(
+    process_name: str,
     tmp_path: Path,
     agentsight_mock: Queue,
     start_daemon: Callable,
@@ -142,7 +144,7 @@ def test_discovered_binding_delivers_saved_revision_and_cleans_up(
         "policy", "create", "--name", "delivery", "--file", str(template_file)
     )
     policy_id = original["policyId"]
-    scope = wait_scope(daemon.request, original)
+    scope = wait_scope(daemon.request, original, process_name=process_name)
     assert daemon.request("binding", "list")["total"] == 0
     template_file.write_text(file_rule("/new-policy"))
     updated = daemon.request(
@@ -156,11 +158,14 @@ def test_discovered_binding_delivers_saved_revision_and_cleans_up(
         str(template_file),
     )
     assert updated["revision"] == 2
-    assert wait_scope(daemon.request, updated)["scopeId"] == scope["scopeId"]
-    executable = tmp_path / "cosh"
+    current = wait_scope(daemon.request, updated, process_name=process_name)
+    assert current["scopeId"] == scope["scopeId"]
+    executable = tmp_path / process_name
     shutil.copy2("/bin/sleep", executable)
-    process = subprocess.Popen([str(executable), "60"])
+    # The raw launcher keeps the cosh invocation name in argv[0].
+    process = subprocess.Popen(["cosh", "60"], executable=str(executable))
     try:
+        assert Path(f"/proc/{process.pid}/comm").read_text().strip() == process_name
         stat = Path(f"/proc/{process.pid}/stat").read_text()
         identity = {
             "bootId": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),

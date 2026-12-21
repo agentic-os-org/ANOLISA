@@ -37,9 +37,9 @@ fn wildcard_gateway_diagnostics_reuse_membership_and_return_each_scopes_outcome(
     ];
     let mappings = BTreeMap::from([(
         "qoder".into(),
-        ProcessMatcher::Name {
-            process_name: "qoder".into(),
-        },
+        BTreeSet::from(["qoder", "qoder-alt"].map(|name| ProcessMatcher::Name {
+            process_name: name.into(),
+        })),
     )]);
     let (policies, views) = crate::selection::SelectionCache::isolated_deployment(
         policies.to_vec(),
@@ -75,8 +75,9 @@ fn wildcard_gateway_diagnostics_reuse_membership_and_return_each_scopes_outcome(
         outcomes.push((id.clone(), outcome));
     }
     let cache = plan.into_diagnostics(outcomes);
-    assert_eq!(cache.scopes.len(), 4);
-    assert_eq!(cache.includes.len(), 3);
+    assert_eq!(cache.scopes.len(), 8);
+    // Two wildcard restrictions plus one UID-specific restriction per matcher.
+    assert_eq!(cache.includes.len(), 4);
     assert_eq!(
         cache
             .scopes
@@ -84,11 +85,11 @@ fn wildcard_gateway_diagnostics_reuse_membership_and_return_each_scopes_outcome(
             .flat_map(|s| s.bound.values())
             .map(BTreeSet::len)
             .sum::<usize>(),
-        4
+        8
     );
     let p = &policies[1];
     let rows = cache.for_policy(&p.policy_id, p.revision);
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 8);
     for row in rows {
         let (ids, state, reason) = expected.remove(row.scope_id.as_ref().unwrap()).unwrap();
         assert_eq!(

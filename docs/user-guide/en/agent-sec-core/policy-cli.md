@@ -983,12 +983,12 @@ Policies or they exceed 16 MiB in total, startup fails and the upgrade rolls bac
 Open the database with the previous version. Delete Policies to reduce the count,
 or delete or shorten them to reduce the size, then retry the upgrade.
 
-**Cosh-NG upgrade.** The built-in `cosh` mapping now matches the process name
-`cosh`, the interactive entry in RPM installations. Automatic file policies and
-eligible existing Gateway credential grants apply to that process tree,
-including its interactive shell. Linux raw installations launch their
-interactive frontend as `cosh-shell`, and `cosh --headless` runs as `cosh-core`.
-Both require an explicit selector for automatic deployment.
+**Cosh-NG upgrade.** The built-in `cosh` mapping matches both interactive
+process names, `cosh` and `cosh-shell`. Linux raw installations use `cosh-shell`.
+Automatic file policies and eligible Gateway credential grants apply to
+both process trees. Each name has a separate Scope for each applicable
+backend and owner UID. Standalone `cosh --headless` runs as `cosh-core`
+and requires an explicit selector.
 
 To retain the previous backend-only scope for both backends, merge this entry
 into the root-owned `/etc/agent-sec/agent-types.json` before upgrading the daemon.
@@ -997,8 +997,8 @@ into the root-owned `/etc/agent-sec/agent-types.json` before upgrading the daemo
 {"cosh": {"processName": "cosh-core"}}
 ```
 
-For session-wide coverage on Linux raw, use `cosh-shell` as the `processName`.
-The `cosh` entry selects one target for both ActPlane and Gateway. After
+An explicit `cosh` entry replaces both defaults for ActPlane and Gateway.
+To restore both defaults, remove only the `cosh` entry from the file. After
 restarting the daemon, use `binding list` and `binding get` to confirm the
 expected root PID and `READY` status. For file policies, check the expected
 behavior on a test file. If you use Gateway grants, confirm the serving Scope

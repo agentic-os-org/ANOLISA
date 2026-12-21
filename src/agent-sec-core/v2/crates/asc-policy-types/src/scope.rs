@@ -223,6 +223,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn process_name_selectors_keep_one_exact_kernel_name_of_at_most_15_bytes() {
+        for (name, valid) in [
+            ("cosh", true),
+            ("cosh-shell", true),
+            ("abcdefghijklmno", true),
+            ("abcdefghijklmnö", false),
+        ] {
+            let wire = serde_json::json!({"kind":"process", "match":{"processName":name}});
+            let selector: ScopeSelector = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(selector.validate().is_ok(), valid);
+            assert_eq!(serde_json::to_value(selector).unwrap(), wire);
+        }
+    }
+
+    #[test]
     fn process_matchers_reject_combinations_and_noncanonical_paths() {
         for input in [
             "{}",

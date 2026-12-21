@@ -787,10 +787,10 @@ Sandbox 请求通过 `context.agent.agentType` 提供已知的 Agent 类别，�
 超过 4096 条或合计超过 16 MiB 时，daemon 启动失败，升级事务回滚。
 用旧版本打开原数据库。条数超限时删除策略，大小超限时删除策略或缩短策略内容，再重试升级。
 
-**Cosh-NG 升级。** 内置的 `cosh` 映射现在匹配 RPM 安装的交互入口进程 `cosh`。
-自动文件策略和符合条件的已有 Gateway 凭据授权都覆盖该进程树，包括交互 Shell。
-Linux raw 安装的交互前端进程名为 `cosh-shell`，`cosh --headless` 运行时的进程名为 `cosh-core`。
-这两种入口都需要显式配置选择器才能自动下发。
+**Cosh-NG 升级。** 内置的 `cosh` 映射同时匹配交互入口进程 `cosh` 和 `cosh-shell`。
+Linux raw 安装使用 `cosh-shell`。自动文件策略和符合条件的 Gateway 凭据授权覆盖这两种进程树。
+对于每种适用的后端和所有者 UID 组合，两个进程名各有一个 Scope。
+单独运行 `cosh --headless` 时，进程名为 `cosh-core`，需要显式配置选择器。
 
 如果要为两个后端保留原先仅覆盖 Agent 后端的范围，请在升级 daemon 前，将以下条目合并到
 root 拥有的 `/etc/agent-sec/agent-types.json` 中。
@@ -799,8 +799,8 @@ root 拥有的 `/etc/agent-sec/agent-types.json` 中。
 {"cosh": {"processName": "cosh-core"}}
 ```
 
-如果要覆盖整个 Linux raw 交互会话，将 `processName` 设为 `cosh-shell`。
-`cosh` 条目中的一个选择器同时用于 ActPlane 和 Gateway。重启 daemon 后，用 `binding list`
+显式配置的 `cosh` 条目会同时替换 ActPlane 和 Gateway 的两个默认匹配条件。
+要恢复两个默认匹配条件，只需删除文件中的 `cosh` 条目。重启 daemon 后，用 `binding list`
 和 `binding get` 核对实际根 PID 和 `READY` 状态。对于文件策略，在测试文件上验证预期行为。
 如果使用 Gateway 凭据授权，用 `gateway status` 确认正在服务的 Scope。
 
