@@ -5,10 +5,12 @@ set -euo pipefail
 
 AGENT="${ANOLISA_TARGET:-openclaw}"
 COMPONENT="${ANOLISA_COMPONENT:-agent-memory}"
+# Read-only readiness probe: when HOME and state-dir overrides are unset,
+# degrade to a binary-only check rather than failing before probing OPENCLAW_BIN
+# (unlike install.sh/uninstall.sh, which mutate state and require a state dir).
 OPENCLAW_HOME="${OPENCLAW_HOME:-${HOME:+$HOME/.openclaw}}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-$OPENCLAW_HOME}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
-OPENCLAW_HOME="${OPENCLAW_HOME%/}"
 OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
 
 if [ -n "$OPENCLAW_STATE_DIR" ] && [ -d "$OPENCLAW_STATE_DIR" ]; then

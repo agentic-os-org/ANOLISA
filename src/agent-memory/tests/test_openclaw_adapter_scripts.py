@@ -42,8 +42,10 @@ class OpenClawAdapterScriptsTests(unittest.TestCase):
 
     def test_detect_respects_openclaw_bin_override(self) -> None:
         missing_state = self.root / "no-such-state"
+        empty_path = self.root / "empty-bin"
+        empty_path.mkdir()
         env = {
-            **self._base_env(),
+            "PATH": str(empty_path),
             "HOME": str(self.root / "empty-home"),
             "OPENCLAW_STATE_DIR": str(missing_state),
             "OPENCLAW_BIN": str(self.custom_cli),
@@ -56,7 +58,7 @@ class OpenClawAdapterScriptsTests(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("detected", proc.stdout)
+        self.assertIn(f"detected openclaw binary ({self.custom_cli})", proc.stdout)
 
     def test_detect_handles_unset_home_without_unbound_variable(self) -> None:
         env = {
@@ -111,6 +113,22 @@ class OpenClawAdapterScriptsTests(unittest.TestCase):
                 self.assertNotIn("unbound variable", proc.stderr)
                 self.assertIn("DRY-RUN:", proc.stdout)
 
+    def test_install_validates_consent_before_unset_home_guard(self) -> None:
+        env = {
+            **self._base_env(),
+            "ANOLISA_ADAPTER_DIR": str(self.adapter_dir),
+            "AGENT_MEMORY_ACCEPT_CAPABILITIES": "maybe",
+        }
+        proc = subprocess.run(
+            ["/bin/bash", str(INSTALL_SH)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("AGENT_MEMORY_ACCEPT_CAPABILITIES", proc.stderr)
+
     def test_install_reports_tee_capture_failure_when_consent_withheld(self) -> None:
         state_dir = self.root / "state"
         state_dir.mkdir()
@@ -126,9 +144,11 @@ class OpenClawAdapterScriptsTests(unittest.TestCase):
         failing_tee.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         failing_tee.chmod(0o755)
 
+        argv_log = self.root / "openclaw-argv.log"
         openclaw = stub_bin / "openclaw"
         openclaw.write_text(
             "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "$TEST_ARGV_LOG"\n'
             'if [ "$1" = plugins ] && [ "$2" = install ] && [ "$3" = --help ]; then\n'
             '  echo "  --accept-capabilities  Accept capabilities"\n'
             "  exit 0\n"
@@ -152,9 +172,11 @@ class OpenClawAdapterScriptsTests(unittest.TestCase):
             "OPENCLAW_BIN": str(openclaw),
             "ANOLISA_ADAPTER_DIR": str(self.adapter_dir),
             "AGENT_MEMORY_ACCEPT_CAPABILITIES": "0",
+            "TEST_ARGV_LOG": str(argv_log),
         }
 
-        # Case A: openclaw install exits 0, tee exits 1 -> must not silently report success.
+        # Case A: openclaw install exits 0, tee exits 1 -> must still complete
+        # allowConversationAccess post-install config, then report capture failure.
         proc_ok = subprocess.run(
             ["/bin/bash", str(INSTALL_SH)],
             env={**base_env, "TEST_INSTALL_RC": "0"},
@@ -164,6 +186,11 @@ class OpenClawAdapterScriptsTests(unittest.TestCase):
         )
         self.assertNotEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
         self.assertIn("capture", proc_ok.stderr.lower())
+        recorded_calls = argv_log.read_text(encoding="utf-8")
+        self.assertIn(
+            "config set plugins.entries.memory-anolisa.hooks.allowConversationAccess true",
+            recorded_calls,
+        )
 
         # Case B: openclaw install fails with consent rejection, tee exits 1 ->
         # must report log-capture failure rather than claiming it wasn't consent rejection.
