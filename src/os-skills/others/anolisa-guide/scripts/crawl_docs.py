@@ -196,6 +196,9 @@ def extract_markdown(html, url, final_url=None):
         print("  ❌ 页面内容为空")
         return None
 
+    # html.parser preserves source CRLF in preformatted text. Normalize before
+    # parsing so Windows text output cannot turn one break into CR CR LF.
+    html = html.replace("\r\n", "\n").replace("\r", "\n")
     soup = BeautifulSoup(html, 'html.parser')
 
     # 提取标题
