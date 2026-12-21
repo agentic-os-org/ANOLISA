@@ -104,6 +104,7 @@ environment; environment names and values must be valid UTF-8.
 The same `--permissions` option also accepts raw Cedar using `seccore.system`
 schema revision 3, or the existing `{"language":"cedar","content":{"schema":
 {"schemaId":"seccore.system","revision":3},"text":"..."}}` source envelope.
+Sandbox permissions do not accept the deployment-only `SecCore::Cgroup` principal.
 Format detection uses the contents, not the filename. OS permission JSON retains
 its existing behavior. Cedar input does not enable PDP calls or start a daemon.
 

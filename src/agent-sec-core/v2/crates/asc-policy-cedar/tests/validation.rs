@@ -210,7 +210,12 @@ fn accepts_principal_logic_in_headers_and_nested_conditions() {
         "permit(principal, action, resource)
            when { { subject: principal } has subject };",
     ] {
-        validate(&source(text)).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        let input = source(text);
+        let expected = text.parse::<PolicySet>().unwrap().to_pst().unwrap();
+        assert_eq!(
+            pst(&input).unwrap_or_else(|error| panic!("{text}: {error:?}")),
+            expected
+        );
     }
 }
 
@@ -1002,7 +1007,7 @@ fn canonical_schema_includes_http_and_rejects_retired_revisions() {
     );
     let mut input = http_source(CREDENTIAL_ANNOTATIONS, HTTP_CONDITION);
     assert!(credential_rules(&input).is_ok());
-    for revision in [1, 2] {
+    for revision in [1, 2, 4, 5] {
         input.schema.revision = Revision::new(revision).unwrap();
         assert!(matches!(
             credential_rules(&input),
@@ -1160,7 +1165,105 @@ fn migration_preserves_request_effects_and_process_selectors() {
     assert!(old.text.contains("/agent_type"));
     let rules = statements(&old).unwrap();
     let target = rules[0].subject.as_ref().unwrap().as_ref().unwrap();
-    assert_eq!(target.agent_type, "qoder");
-    assert_eq!(target.owner_uid, None);
+    assert_eq!(
+        target,
+        &asc_policy_cedar::deployment::SubjectSelector::Process {
+            agent_type: "qoder".into(),
+            owner_uid: None
+        }
+    );
     assert!(!request_authorization_eligible(&old).unwrap());
+}
+
+#[test]
+fn cgroup_guards_require_an_explicit_cgroup_header_even_when_negated() {
+    for field in ["kubernetes", "cgroupId"] {
+        let input = source(&format!(
+            r#"forbid(principal, action == SecCore::Action::"file.read", resource)
+               when {{ !(principal has {field}) }};"#
+        ));
+        assert!(matches!(
+            validate(&input),
+            Err(CedarError::Unsupported { .. })
+        ));
+    }
+}
+
+#[test]
+fn cgroup_file_actions_use_the_shared_revision_three_schema() {
+    let input = source(
+        r#"forbid(principal is SecCore::Cgroup,
+        action == SecCore::Action::"file.write", resource is SecCore::File)
+        when { principal has cgroupId && principal.cgroupId == "123" && resource.path == "/secret" };"#,
+    );
+    let policies: PolicySet = input.text.parse().unwrap();
+    assert_eq!(input.schema.revision.get(), 3);
+    let schema = asc_policy_cedar::schema::load_schema(&input.schema).unwrap();
+    let sdk = Validator::new(schema).validate(&policies, ValidationMode::Strict);
+    assert!(sdk.validation_passed());
+    validate(&input).unwrap();
+    assert_eq!(pst(&input).unwrap(), policies.to_pst().unwrap());
+    for header in [
+        "principal",
+        r#"principal == SecCore::Cgroup::"123""#,
+        r#"principal in SecCore::Cgroup::"123""#,
+    ] {
+        assert!(
+            validate(&source(
+                &input.text.replace("principal is SecCore::Cgroup", header)
+            ))
+            .is_err(),
+            "{header}"
+        );
+    }
+    assert!(validate(&source(&input.text.replace("file.write", "file.exec"))).is_err());
+}
+
+#[test]
+fn cgroup_subjects_require_one_verifiable_target_and_are_not_sandbox_requests() {
+    use asc_policy_cedar::deployment::{SubjectSelector, statements};
+    let policy = |condition: &str| {
+        source(&format!(
+            r#"forbid(principal is SecCore::Cgroup,
+        action == SecCore::Action::"file.read", resource is SecCore::File)
+        when {{ {condition} && resource.path == "/secret" }};"#
+        ))
+    };
+    let host = r#"principal has cgroupId && principal.cgroupId == "18446744073709551615""#;
+    let pod = r#"principal has kubernetes && principal.kubernetes.containerName == "agent""#;
+    for (condition, target) in [
+        (host, SubjectSelector::CgroupId(u64::MAX)),
+        (
+            pod,
+            SubjectSelector::Kubernetes {
+                pod_uid: None,
+                container_name: "agent".into(),
+            },
+        ),
+    ] {
+        let input = policy(condition);
+        let rules = statements(&input).unwrap();
+        assert_eq!(rules[0].subject.as_ref().unwrap(), &Some(target));
+        assert!(!rules[0].request_eligible());
+        let residual = rules[0].deployment_rule(None).unwrap();
+        let clauses = residual.body().clauses();
+        assert_eq!(clauses.len(), 1);
+        assert!(clauses[0].to_string().contains("/secret"));
+    }
+    for invalid in [
+        "true",
+        "principal has kubernetes",
+        "principal has cgroupId",
+        &format!("{host} && {pod}"),
+        &format!("{host} || {pod}"),
+        &host.replace("18446744073709551615", "02"),
+        &host.replace("18446744073709551615", "1"),
+        &host.replace("18446744073709551615", "18446744073709551616"),
+        &pod.replace("agent", "not valid"),
+        &format!(
+            r#"{pod} && principal.kubernetes has podUid && principal.kubernetes.podUid == "wrong""#
+        ),
+    ] {
+        assert!(statements(&policy(invalid)).is_err(), "{invalid}");
+    }
 }

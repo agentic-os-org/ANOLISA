@@ -1,9 +1,9 @@
 //! Independent `AgentSight` deployment Client for `AgentSecCore` V2.
 //!
 //! The Client consumes the versioned target plan emitted by the `AgentSight`
-//! Adapter, resolves the live Linux process start time, and calls the minimal
-//! health/apply/delete surface documented by `AgentSight`. It does not read
-//! Binding repository state, own reconciliation, or translate `PolicyTemplate` snapshots.
+//! Adapter. Process trees use the server HTTP API. Verified Kubernetes containers
+//! use the enforcer's private cgroup control socket. Neither route reads
+//! Binding repository state, owns reconciliation, or translates policy snapshots.
 //! Its `TargetDeploymentClient` implementation prepares stable requests and
 //! wraps AgentSight-specific replacement/partial-result semantics.
 
@@ -15,7 +15,8 @@ mod transport;
 
 pub use client::{
     AGENTSIGHT_PREPARED_APPLY_FORMAT, AgentSightClient, AgentSightClientError,
-    AgentSightClientErrorKind, AgentSightClientFactory, DEFAULT_AGENTSIGHT_ROUTE,
+    AgentSightClientErrorKind, AgentSightClientFactory, CGROUP_ROUTE, CgroupClient,
+    CgroupRegistration, DEFAULT_AGENTSIGHT_ROUTE, DEFAULT_ENFORCER_SOCKET,
 };
 pub use process::{ProcProcessIdentityResolver, ProcessIdentityError, ProcessIdentityResolver};
 pub use transport::{

@@ -102,6 +102,18 @@ impl Failure {
         )
     }
 
+    /// A competing installation may be gone at the next verified observation.
+    /// Unlike a general retry, this never authorizes withdrawal of an older revision.
+    #[must_use]
+    pub fn is_target_conflict(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "AGENTSIGHT_BINDING_CONFLICT"
+                | "AGENTSIGHT_CGROUP_BINDING_CONFLICT"
+                | "AGENTSIGHT_REGISTRATION_CONFLICT"
+        )
+    }
+
     /// Whether a new reconciliation budget can succeed without changing the Policy.
     #[must_use]
     pub fn is_recoverable(&self) -> bool {

@@ -36,6 +36,16 @@ pub struct PolicySnapshot {
 /// `Page::total` is the matching count before `offset` and `limit` are applied.
 /// These values are per-query inputs and must not be persisted.
 pub trait PapRepository: Send + Sync {
+    /// Recheck installations after daemon startup or a Pod watch interruption.
+    /// # Errors
+    /// Returns persistence failures before exposing recovered readiness.
+    fn recheck_cgroup_bindings(
+        &self,
+        _id: &ResourceId,
+    ) -> Result<Vec<asc_policy_repository::BindingIntentReceipt>, PapError> {
+        Ok(Vec::new())
+    }
+
     /// Creates or replaces the current Policy record.
     ///
     /// Validate the complete snapshot before writing. Cedar language admission
@@ -243,6 +253,18 @@ pub trait PapRepository: Send + Sync {
     /// Returns storage errors or an absent Scope.
     fn automatic_scope_generation(&self, _id: &ResourceId) -> Result<Option<u64>, PapError> {
         Ok(None)
+    }
+
+    /// Admits a verified Kubernetes instance, or a confirmed absence.
+    /// # Errors
+    /// Returns a conflict for a stale generation or incompatible scope.
+    fn sync_cgroup_instance(
+        &self,
+        _id: &asc_foundation_types::ResourceId,
+        _instance: Option<&asc_policy_types::binding::CgroupIdentity>,
+        _generation: Option<u64>,
+    ) -> Result<Vec<asc_policy_repository::BindingIntentReceipt>, PapError> {
+        Err(PapError::Unavailable)
     }
 
     /// Admits new explicitly UID-scoped assignments only on a matching observation in this scan.

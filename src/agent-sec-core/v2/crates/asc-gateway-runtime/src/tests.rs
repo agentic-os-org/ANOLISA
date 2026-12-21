@@ -591,7 +591,7 @@ impl Fixture {
             )
             .unwrap()
             .into_iter()
-            .filter(|receipt| receipt.spec.scope.process.pid == pid)
+            .filter(|receipt| receipt.spec.scope.instance.process().unwrap().pid == pid)
             .map(|receipt| {
                 self.transition(&receipt.spec, BindingStatus::Applying);
                 receipt.spec.clone()
@@ -879,7 +879,7 @@ fn version_two_root_only_attachments_load_and_all_shared_paths_are_validated() {
     assert_eq!(
         serde_json::to_value(&state.scopes[&id].bindings[&binding.binding_id]).unwrap(),
         serde_json::json!({
-            "process": binding.scope.process,
+            "process": binding.scope.instance.process().unwrap(),
             "cgroup": primary,
             "sharedCgroups": []
         })
@@ -895,7 +895,7 @@ fn version_two_root_only_attachments_load_and_all_shared_paths_are_validated() {
             assert_eq!(
                 serde_json::to_value(&state.scopes[&id].bindings[&binding.binding_id]).unwrap(),
                 serde_json::json!({
-                    "process": binding.scope.process,
+                    "process": binding.scope.instance.process().unwrap(),
                     "cgroup": primary,
                     "sharedCgroups": [shared]
                 })
@@ -1224,7 +1224,15 @@ fn translated_network_content_and_source_identity_are_fenced_before_attachment()
             "host" => input.network.rules[0].matcher.host = "other.example.com".into(),
             "header" => input.network.rules[0].header = "X-Api-Key".into(),
             "revision" => input.source.binding_revision = Revision::new(2).unwrap(),
-            "process" => input.source.scope.process.start_time += 1,
+            "process" => {
+                input
+                    .source
+                    .scope
+                    .instance
+                    .process_mut()
+                    .unwrap()
+                    .start_time += 1;
+            }
             _ => unreachable!(),
         }
         let mut tampered = plan.clone();

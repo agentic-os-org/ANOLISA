@@ -4,7 +4,7 @@
 
 ## Single-revision contract
 
-New deployments use automatic Scopes. PAP selects each Cedar statement by backend. File protection requires a configured Agent type. A Gateway credential grant also requires a non-root owner UID. Sandbox evaluates the subject on each request. Manual assignment examples below document the earlier implementation. For the current commands and upgrade procedure, see the [Policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md#manage-scopes).
+New deployments use automatic Scopes. PAP selects each Cedar statement by backend. Process-based file protection requires a configured Agent type. A Gateway credential grant also requires a non-root owner UID. File rules in the same `seccore.system` revision 3 schema can also use `SecCore::Cgroup` to [select a host cgroup or Kubernetes container](../../v2/README.md#cgroup-file-policies). Sandbox evaluates the subject on each request. Manual assignment examples below document the earlier implementation. For the current commands and upgrade procedure, see the [Policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md#manage-scopes).
 
 The proposal below records the original rollout with three schema revisions. Its CLI defaults, revision-based placement and compatibility rules describe that rollout.
 

@@ -8,6 +8,101 @@ use crate::policy::PreparedPolicy;
 use crate::process_discovery::ProcessIdentity;
 use crate::scope::ScopeSelector;
 
+/// A cgroup number has meaning only within its kernel boot and hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CgroupHierarchy {
+    UnifiedV2,
+    MemoryV1,
+}
+
+/// Extra identity evidence for the source that resolved a cgroup.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CgroupAttributes {
+    Kubernetes {
+        #[serde(rename = "podUid")]
+        pod_uid: String,
+        #[serde(rename = "containerName")]
+        container_name: String,
+        #[serde(rename = "containerId")]
+        container_id: String,
+    },
+    Host {},
+}
+
+/// A single kernel object. Retain the flat Kubernetes fields in persisted receipts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CgroupIdentity {
+    #[serde(flatten)]
+    pub attributes: CgroupAttributes,
+    pub boot_id: String,
+    pub hierarchy: CgroupHierarchy,
+    pub cgroup_id: u64,
+}
+
+impl Validate for CgroupIdentity {
+    fn validate(&self) -> Result<(), ValidationError> {
+        use crate::scope::{valid_container_name, valid_uuid};
+        if !valid_uuid(&self.boot_id) || self.cgroup_id <= 1 {
+            return Err(ValidationError::new(
+                "cgroup",
+                "requires a verified boot and non-root cgroup",
+            ));
+        }
+        if let CgroupAttributes::Kubernetes {
+            pod_uid,
+            container_name,
+            container_id,
+        } = &self.attributes
+        {
+            let valid_id = container_id
+                .strip_prefix("containerd://")
+                .is_some_and(|id| {
+                    id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+            if !valid_uuid(pod_uid) || !valid_container_name(container_name) || !valid_id {
+                return Err(ValidationError::new(
+                    "container",
+                    "requires a verified Kubernetes instance",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exactly one discovered subject. The process variant retains the original wire field.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BindingInstance {
+    Process(ProcessIdentity),
+    #[serde(alias = "kubernetesContainerCgroup")]
+    Cgroup(CgroupIdentity),
+}
+
+impl BindingInstance {
+    /// Mutable access to a process subject, when present.
+    pub fn process_mut(&mut self) -> Option<&mut ProcessIdentity> {
+        match self {
+            Self::Process(p) => Some(p),
+            Self::Cgroup(_) => None,
+        }
+    }
+    /// Returns the PID identity for process-specific backends.
+    pub fn process(&self) -> Option<&ProcessIdentity> {
+        if let Self::Process(p) = self {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
 /// Assignment provenance and the concrete instance selected for this Binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -16,8 +111,9 @@ pub struct BindingScope {
     pub scope_id: ResourceId,
     /// Original selection criteria, retained for diagnostics.
     pub selector: ScopeSelector,
-    /// Process instance pinned at discovery, including its namespace.
-    pub process: ProcessIdentity,
+    /// Concrete subject pinned at discovery.
+    #[serde(flatten)]
+    pub instance: BindingInstance,
 }
 
 impl Validate for BindingScope {
@@ -25,10 +121,40 @@ impl Validate for BindingScope {
         self.selector.validate().map_err(|error| {
             ValidationError::new(format!("selector.{}", error.path), error.message)
         })?;
-        if self.process.pid == 0
-            || self.process.start_time == 0
-            || self.process.boot_id.is_empty()
-            || self.process.pid_namespace.is_empty()
+        let mismatch = || ValidationError::new("instance", "selector and instance disagree");
+        let process = match (&self.selector, &self.instance) {
+            (selector, BindingInstance::Cgroup(instance)) => {
+                let matched = match (selector, &instance.attributes) {
+                    (
+                        ScopeSelector::KubernetesContainerCgroup {
+                            pod_uid,
+                            container_name,
+                        },
+                        CgroupAttributes::Kubernetes {
+                            pod_uid: uid,
+                            container_name: name,
+                            ..
+                        },
+                    ) => pod_uid == uid && container_name == name,
+                    (ScopeSelector::CgroupId { cgroup_id }, CgroupAttributes::Host {}) => {
+                        *cgroup_id == instance.cgroup_id
+                    }
+                    _ => false,
+                };
+                if !matched {
+                    return Err(mismatch());
+                }
+                return instance.validate();
+            }
+            (selector, BindingInstance::Process(_)) if selector.is_cgroup() => {
+                return Err(mismatch());
+            }
+            (_, BindingInstance::Process(process)) => process,
+        };
+        if process.pid == 0
+            || process.start_time == 0
+            || process.boot_id.is_empty()
+            || process.pid_namespace.is_empty()
         {
             return Err(ValidationError::new(
                 "process",
@@ -36,7 +162,7 @@ impl Validate for BindingScope {
             ));
         }
         if let ScopeSelector::Pid { pid } = self.selector
-            && pid != self.process.pid
+            && pid != process.pid
         {
             return Err(ValidationError::new(
                 "process.pid",

@@ -2,25 +2,34 @@
 
 [中文版](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)
 
-This document defines the AgentSight Adapter contract, including its Translator,
-Deployment Client and backend enforcement limits.
+The HTTP deployment flow and capability names below apply to process trees.
+For [cgroup scopes](../../v2/README.md#cgroup-file-policies),
+the daemon uses plan schema 3 and the enforcer's private Unix socket. Both
+routes use the same structured Cedar file payload. The cgroup client checks
+the requested `cgroup.read`, `cgroup.write` and `cgroup.delete` capabilities.
+Read and ordinary write require `file_syscalls` in `cgroup.coverage_modes` and
+an explicit `coverage_mode=file_syscalls` on the whole revision. Existing
+memory mappings, asynchronous I/O and previously authorized in-flight
+operations fall outside this mode. Delete-only policies use the default
+`full` mode. Each delete target requires its file or tree deletion capability.
 
 AgentSecCore translates Cedar file-deletion, ordinary-write and file read restrictions into
 AgentSight's structured file-protection payload. This extends the Cedar admission
-and persistence implementation at `af1bc18a9`; native JSON policies retain their
-existing DSL path. The production daemon already registers `AgentSightTranslator`
+and persistence implementation at `af1bc18a9`. Native JSON policies use DSL
+for process trees and structured deletion targets for containers.
+The production daemon already registers `AgentSightTranslator`
 and `AgentSightClientFactory`, so both sources use the same deployment lifecycle.
 
 ## 1. Contracts and versions
 
 | Boundary | Contract |
 |---|---|
-| Cedar source | `seccore.system`, revision `1`; original source stays in Policy and Scope/Binding snapshots |
+| Cedar source | `seccore.system` revision 3 for both process and cgroup rules. Policy and Scope/Binding snapshots retain the source and its revision. |
 | Translator input | `PreparedBinding`; Cedar source is checked and converted with `asc_policy_cedar::pst` |
-| Target plan | `agentsight.actplane.binding.v2`, `schemaVersion: 2` |
+| Target plan | `agentsight.actplane.binding.v2`, `schemaVersion: 2` for a process tree or `3` for a verified cgroup |
 | Structured artifact | `application/vnd.agentsight.file-protection.v1+json`; `content` is serialized JSON text |
 | Sight HTTP request | `POST /api/enforcement/bindings`, `policy_mode: "enforce"`, `file_protection_policy.version: 1` |
-| Prepared request | Existing `agentsight.enforcement.apply.v2`; exact request bytes and process identity |
+| Prepared request | `agentsight.enforcement.apply.v2` for HTTP. `agentsight.cgroup.apply.v2` keeps the file payload and binds the selected mode to the container reference for replay. |
 
 The v2 deployment plan and the version-1 file-protection payload are different
 contracts. This change does not introduce native authoring `specVersion: "0.2"`
@@ -32,7 +41,7 @@ Adding a payload version requires an explicit Translator/Client change and
 compatibility validation against the target release. A structured request omits
 `policy_dsl`; legacy requests retain their existing serialization and replay bytes.
 The optional `protections.read` defaults to false and is omitted when false,
-preserving existing version-1 payloads. The Client requires `file_read_protection`
+preserving existing version-1 payloads. The PID client requires `file_read_protection`
 for exact files and `directory_tree_read_protection` for directory trees. It
 rejects missing capabilities before update cleanup.
 
@@ -51,7 +60,8 @@ or general Cedar authorization service in this path.
 
 | Input | Translation |
 |---|---|
-| Unconstrained `principal` or `principal is SecCore::Subject` | Scope/Binding selects the process instance and process tree. File actions in the embedded schema apply to `Subject`. |
+| Unconstrained `principal` or `principal is SecCore::Subject` | Scope/Binding selects the process instance and process tree. |
+| `principal is SecCore::Cgroup` | Scope/Binding selects a host cgroup or Kubernetes container for `file.read` or `file.write`. |
 | Nonempty `@id("label")` and validated `@message` on `forbid` | Source metadata retained in the policy snapshot. Neither changes file protection. |
 | `action == SecCore::Action::"file.write"` | Accepted; `action in [...]` must be a nonempty list containing only that action |
 | `action == SecCore::Action::"file.read"` | `read: true` on exact files or directory trees. `action in [...]` may contain only this action. Combine read and write restrictions in separate statements. |
@@ -80,8 +90,10 @@ Paths must be absolute literal paths without NUL, `* ? [ ] { } \\`, duplicate
 separators, `.` or `..` components, or a trailing slash except `/`. No working
 directory, shell expansion, case folding or PAP-host filesystem resolution is
 used. A path equality does not denote a directory tree or Cedar entity UID.
-Deployment uses the existing process-tree Scope; the Translator rejects a
-`CgroupId` selector.
+Deployment requires a process tree or a verified cgroup. A Cedar
+`SecCore::Cgroup` statement selects a Host ID or the configured Kubernetes
+container. Only the latter sends Kubernetes attributes. A number alone cannot
+create a Binding. Host enforcement requires a compatible Sight provider.
 
 Exclusions belong to their target, not to the entire policy. Any other matching
 target can still protect an excluded entry. Identical targets with identical
@@ -116,10 +128,10 @@ Only these fixed target semantics are accepted:
 | Mapping | Backend boundary |
 |---|---|
 | delete → deletion protection | Also protects stable entries/ancestors against relevant renames, moves into unprotected ranges, replacement and exchanges. It is not an unlink-only filter or a blanket rename ban. |
-| write → ordinary-write protection | Uses Sight's structured `file_permission` / `MAY_WRITE` check. It is not complete content integrity protection; truncate and mmap modification paths are not fully covered by this check. |
+| write → ordinary-write protection | Blocks `write` and `pwrite` via `file_permission` / `MAY_WRITE`. [Truncation and shared mapping coverage](../../../../docs/user-guide/en/agentsight/integrations.md#structured-file-protection-phase-one-boundaries) depends on the target, kernel hooks and active mode. |
 | read → exact-file read denial | Protects the regular-file identity held at Apply, including aliases, existing read-only descriptors and new mappings. Existing mappings reject Apply. External replacement or secret rotation requires reapplication. |
 | read → directory-tree read denial | Protects file content reached under the tree, including new, replaced or moved-in files. Directory listings and metadata remain accessible. See [AgentSight's directory-tree read boundaries](../../../../docs/user-guide/en/agentsight/integrations.md#deny-reads-below-a-directory-tree). |
-| Path ranges → filesystem targets | Sight resolves entries, directory identities and relevant aliases in the selected process's filesystem view. Deletion/ordinary-write path scopes do not promise protection of every hardlink to the inode. |
+| Path ranges → filesystem targets | Sight resolves targets in the selected process's filesystem view. Exact-file write protection covers hard links to the same inode. Directory-tree write protection and deletion protection follow directory entries. |
 | `static_at_apply` | Mount topology is resolved at apply time. Directory trees cover subsequently created files, but arbitrary later mount changes are outside the guarantee. |
 
 For classification UNKNOWN, the current backend denies deletion/related rename
@@ -283,7 +295,9 @@ deployments. Cedar source and snapshot compatibility are described in
 ## 6. Native JSON translation boundary
 
 `AgentSightTranslator::translate` reads the complete Binding snapshot. It validates
-the whole input, lowers its rules to ActPlane DSL and packages a target plan.
+the whole input and packages a target plan. The DSL limits below apply to the
+process-tree route. The Kubernetes route translates supported deletion rules
+to structured targets.
 It does not query the latest template, evaluate a request or perform target I/O.
 
 | AST property | Translator accepts | Otherwise |
@@ -295,7 +309,7 @@ It does not query the latest template, evaluate a request or perform target I/O.
 | Pattern | Literal or literal prefix followed by `/**` | Unsupported-glob rejection |
 | Size | At most 128 rules; lowered pattern at most 63 bytes | Explicit limit rejection |
 | DSL literals | No quotes, backslashes or control characters in path/reason | Explicit pattern/reason rejection |
-| Attachment | Process tree rooted at the Binding's pinned instance | cgroup selector rejected |
+| Attachment | Process tree or verified cgroup | Selector and observed instance must agree |
 
 A valid but unsupported rule rejects the entire Binding translation; no supported
 subset is silently sent. Rule order determines stable generated names, not a

@@ -47,10 +47,12 @@ See the [Lua-LSM implementation and validation boundaries](crates/asc-lua-lsm/RE
 Its production crates separate `asc-policy-translator-lua-lsm`,
 `asc-lua-lsm-protocol` and `asc-lua-lsm-client`; the original `asc-lua-lsm` entry
 retains compatibility exports and integration tests.
-The AgentSight Client owns endpoint/token-file
-defaults; daemon and CLI expose no AgentSight configuration options. Missing or
+The process-tree AgentSight Client owns its HTTP endpoint and token-file
+defaults. Missing or
 invalid credentials are retryable Binding failures; each retry reads the token
 file again. Network failures also follow the Binding retry contract.
+The [Kubernetes container route](#kubernetes-whole-container-file-policies)
+connects directly to the enforcer over a private Unix socket.
 Individual reconcile panics are caught per attempt; core bookkeeping preserves
 completed results and cleanup responsibility, and the worker continues other Bindings.
 Storage failures pause target I/O and retry the retained write without consuming the
@@ -134,12 +136,13 @@ The current crates are:
   [frontend contract and tests](../docs/design/POLICY_FRONTEND_AST_AND_TRANSLATION.md#86-cedar-frontend-library).
 - `asc-policy-translator-agentsight`: translates immutable Binding snapshots into
   target plans. Native JSON supports block + file/write + operation=delete without
-  history and produces DSL; Cedar supports a bounded `forbid` subset for deletion
+  history and produces DSL for processes or structured JSON for Kubernetes
+  containers. Cedar supports a bounded `forbid` subset for deletion
   and ordinary writes plus exact-file and directory-tree read denial, producing structured file-protection JSON. Unsupported
   rules reject the entire translation. Backend validation occurs at deployment.
-- `asc-agentsight-client`: health-gated AgentSight apply/delete transport for
-  one configured endpoint, with process identity resolution and complete HTTP
-  fixtures. It does not depend on a reconciliation framework.
+- `asc-agentsight-client`: deploys process trees through the server HTTP API
+  and verified Kubernetes containers through the enforcer cgroup API. Each
+  route checks the applicable capabilities and owns its cleanup references.
 - `asc-policy-target-contracts`: shared, PEP-neutral `TargetBindingAdapter` and
   `TargetDeploymentClientFactory` and `TargetDeploymentClient` ports; data lives in `asc-policy-types::target`.
 - `asc-policy-repository`: shared Binding aggregate data, consistent reads and
@@ -511,16 +514,176 @@ with SQLite storage. Policies retain a stable ID and only their current
 complete record. Changed content advances a never-reused revision; identical content
 is idempotent. Deletion retains the allocation head. Old revisions are not queryable.
 
-The daemon derives Scopes from deployable Cedar statements and configured Agent
-types. Each Scope stores the admitted Policy snapshots. Source Policy updates
+The daemon derives Scopes from deployable Cedar statements using process or cgroup selectors. Each Scope stores the admitted Policy snapshots. Source Policy updates
 and withdrawals drive reconciliation.
 
 Discovery submits complete
 known instance sets to PAP, which deduplicates and writes real Binding intents.
 Unreadable processes remain selected; only confirmed exit or mismatch retires them.
-Each Binding contains one Policy snapshot plus Scope provenance and a process
-identity, not a copy of all the Scope's policies. Boot ID, PID namespace, PID and
-start time remain fixed through retries; the Client rechecks them before target I/O.
+Each Binding contains one Policy snapshot, its Scope and its concrete subject.
+Process Bindings pin the boot ID, PID namespace, PID and start time through retries.
+
+### Cgroup file policies
+
+Use the ordinary Policy API or CLI with `seccore.system` revision 3.
+Only `file.read` and `file.write` accept an explicit `principal is SecCore::Cgroup` header. Each statement selects one target through positive
+equalities in `when`. The selector leaves the file policy body unchanged.
+The daemon derives a Scope and discovers instances asynchronously. Check the
+Binding for the intended revision and instance. Saving a Policy alone does
+not establish enforcement. See the [CLI examples](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#cedar-policy-source).
+
+On a standalone host, use `principal has cgroupId && principal.cgroupId == "5690"`.
+Use the live non-root cgroup's canonical decimal ID as a string. Discovery
+requires the full memory v1 hierarchy at `/sys/fs/cgroup/memory` or a unified
+v2 hierarchy at `/sys/fs/cgroup`. The worker walks directories from the
+hierarchy root, verifies the kernel ID and depth and pins the boot and
+hierarchy. A complete scan finding no such object or a changed identity retires
+the selector. Remove the stale assignment before targeting a new object.
+The Host registration sends only boot ID, hierarchy, cgroup ID and root level.
+Sight b3175f5 accepts this wire shape but lacks a standalone Host provider.
+Host discovery and registration tests do not demonstrate Host enforcement.
+
+### Kubernetes whole-container file policies
+
+```cedar
+forbid(principal is SecCore::Cgroup,
+       action == SecCore::Action::"file.read", resource is SecCore::File)
+when { principal has kubernetes && principal.kubernetes.containerName == "agent"
+       && resource.path == "/workspace/secret" };
+```
+
+Inject `POD_UID`, `POD_NAME` and `POD_NAMESPACE` from the Downward API in
+osharness. Set `AGENT_CONTAINER_NAME` to the regular business container.
+`OSHARNESS_CONTAINER_NAME` defaults to `osharness`. A selector may also require
+`principal.kubernetes has podUid && principal.kubernetes.podUid == "<pod-uuid>"`.
+Both the name and any supplied UID must agree with deployment configuration.
+Keep the service account token and CA in the standard projection in osharness.
+Its Role needs `get` and `watch` on `pods` with `resourceNames` limited to
+the actual Pod name. The containers can use separate PID namespaces.
+
+Submit built-in and dynamic policies through `policy.templates.create` and
+use normal updates and deletions. The daemon no longer imports an image policy
+at startup. Reissue old bootstrap policies with an explicit principal before
+switching deployments. Keep the database private to this deployment.
+Without an explicit Pod UID predicate, a new configured Pod UID selects a new
+Scope. Multiple Policies for one container share discovery and keep independent
+Bindings. Sight b3175f5 admits one active Binding per registration. A second
+Binding reports `AGENTSIGHT_CGROUP_BINDING_CONFLICT` and can retry after
+the active one is removed.
+
+For x86-64 discovery without an extra cgroupfs mount, build the snapshot helper with
+`make -C apps/asc-daemon/cgroup` and stage it with
+`make -C apps/asc-daemon/cgroup install DESTDIR=/path/to/image-root`. The build
+uses clang with the BPF target, libbpf headers and pkg-config. The image needs
+the matching executable, BPF object and runtime libbpf. Discovery requires
+kernel BTF, raw tracepoints and mmap-able BPF array maps. A separate legacy
+memory controller selects `v1_memory`. Otherwise the probe uses the task's
+unified cgroup (`v2_unified`), even when the memory controller points to an
+ancestor. The observer and target must be direct containerd children of the
+same Pod. The probe matches full container IDs or `cri-containerd-<id>.scope`
+under a corresponding Kubernetes Pod slice. Ambiguous, incomplete and
+over-capacity snapshots (more than 64 direct children) cannot admit a target.
+Load with `BPF` and `PERFMON`. On Lifsea with a low locked-memory limit, also
+grant `SYS_RESOURCE` to raise it. The helper drops its capabilities after attach.
+
+A running target can be discovered before Pod readiness. GET and watch wake the
+worker, and periodic reads retry incomplete kernel observations. In `policy get`,
+`automaticDiagnostics` reports `waitingForCgroup` while the target starts and
+`failed` with a reason on discovery errors. An inconclusive observation preserves
+the existing assignment and deployment for an unchanged policy. Query the Binding
+for the current container ID and policy revision. Only `READY` records an
+acknowledged deployment. AgentSight must interpret the cgroup ID in the same
+kernel hierarchy and enforce file rules in the workload's mount view. Verify
+BPF-LSM hook execution on the running kernel separately from discovery.
+
+The `agentsight-cgroup` route uses `AGENTSIGHT_ENFORCER_SOCKET` (default
+`/run/agentsight/enforcer.sock`). Keep the socket private to SecCore and the
+enforcer. Use a matching trusted client UID and an enforcer running as root
+or the daemon UID. This route needs no dashboard token or HTTP server.
+Choose one registration path for the deployment.
+
+- Leave `AGENT_SEC_POD_CGROUP_DIR` unset for the probe. Use a matching enforcer
+  such as [Sight preview b3175f5, §4.1](https://github.com/Daydreamer-Li/ANOLISA/blob/b3175f5bde477bd23c977c2bef7a613d49a6c0fc/src/agentsight/docs/design/acs-cgroup-seccore-interface_zh.md#L239-L291)
+  built with `cgroup-file-guard`. The older enforcer in this checkout lacks
+  `register_observed_cgroup_target`. SecCore sends the boot ID, hierarchy,
+  cgroup ID and absolute root level, plus `pod_uid` and the full `container_id`
+  under `additional_attributes.kubernetes`. The probe reads ID and depth together.
+  Registration and Binding receipts must echo the nested instance identity.
+  The generic `target_registration` flag alone cannot establish support.
+  A rejected command never selects another route.
+
+  **Sight b3175f5 only supports observed registration on `v1_memory`** with
+  `pod<UUID>/<64-hex-container-ID>` siblings. It checks the target with its
+  own BPF probe and requires readable `/sys/kernel/security/lsm` and an actual
+  BPF-LSM `file_open` callback. Configure an owner-only `AGENTSIGHT_CGROUP_CONFIG`
+  file with `version: 1`, `trusted_uid` and `observed_kubernetes` containing
+  `pod_uid`, `view` (absolute workload root in the enforcer) and a positive
+  `file_view_generation`. Omit `targets` and `pin_directory`. Container turnover
+  within the same Pod and file view needs no edit to that file.
+  SecCore rejects a v2 snapshot when Sight advertises only v1.
+- Set `AGENT_SEC_POD_CGROUP_DIR` to a read-only cgroup v2 Pod or QoS directory
+  with its original basename to use `register_cgroup_target`. The
+  [directory-based enforcer](https://github.com/Daydreamer-Li/ANOLISA/blob/206e96a78029faf64c9bed7f11954b2223005430/src/agentsight/docs/design/acs-cgroup-seccore-interface_zh.md#L192)
+  requires the trusted provider to publish current container directories and
+  file views through `AGENTSIGHT_CGROUP_CONFIG`. A v1 probe paired with an old
+  directory-based enforcer requires the earlier matching SecCore build.
+
+Both paths require a trusted workload file view at the enforcer. On container
+replacement, the Scope admits the verified new instance in the same transaction
+that schedules the old Binding for cleanup. Each Binding reconciles independently.
+If a backend reports a registration or Binding conflict, the next verified
+observation retries the affected Binding. Protection on the new instance remains
+unconfirmed until `READY`. After a missed watch or daemon restart the worker
+rechecks existing deployments only after verifying the current instance.
+
+Every deployment attempt, including replay, sends a complete registration.
+SecCore verifies the returned identity and uses that response's registration ID
+and file view generation for Apply. It never stores or reuses registration
+responses. A rejected first Apply can leave a registration without a Binding.
+After turnover, v5 Binding queries cannot recover that ID. SecCore reports
+`AGENTSIGHT_REGISTRATION_CONFLICT` if Sight still reserves the old root.
+Sight b3175f5 counts retired roots toward its eight-root lifetime limit.
+
+During a same-instance update, SecCore confirms the replacement before retiring
+earlier deployments by saved Binding UUID. Independently, recovery can retire
+a Binding after a recoverable Apply failure if all its deployments are older
+than the desired revision. Protection may lapse until the new installation is
+ready. Withdrawal checks every remaining deployment, including
+failed attempts and `UNKNOWN` entries that may never have reached Apply.
+On the v5 socket, a matching `get_binding` or `detach_cgroup_file_policy`
+returning `not_found` confirms absence for that UUID. Otherwise SecCore checks
+the target and policy and requires a matching detach receipt for the original
+registration, UUID and generation. Unconfirmed entries remain for retry.
+
+Registration release is separate. A `not_found` reply to `release_cgroup_target`
+confirms that the specified registration no longer exists. If the instance
+check or release fails, confirmed withdrawals stand. SecCore checks that the
+old instance has retired and no committed policy remains before releasing a
+registration found through the old Binding. A conflict alone cannot authorize release.
+Without a successor generation, v5 cannot rule out a delayed Apply arriving
+after an absence confirmation while the registration is still valid.
+
+SecCore preserves the version-1 file policy, registers the verified kernel
+identity, then uses the returned registration and current generation for a
+complete replacement. Sight b3175f5 supports one active Binding per registration. Put
+multiple targets in that policy. Protocol v5 carries `command.params.operation`
+without an inner version. Check `get_capabilities` on this socket for the
+target hierarchy, registration, file resolution, enforcement, descendant
+coverage and worker recovery. PID health has a separate capability set.
+
+| Requested protection | Required cgroup capabilities | Apply mode |
+|---|---|---|
+| Cedar read or ordinary write, exact file or same-mount tree | Corresponding `cgroup.read` or `cgroup.write`, plus `file_syscalls` in `cgroup.coverage_modes` | Explicit `coverage_mode=file_syscalls` for the whole revision |
+| Delete, including native JSON | `cgroup.delete` plus `exact_file_delete_protection` or `directory_tree_delete_protection` as applicable | Default `full` for deletion alone. Mixed policies also require the read/write checks above. |
+
+Missing capabilities reject the revision before registration. A matching
+`enforced` receipt must confirm the selected mode, `policy_committed` and
+`coverage_ready`. Check the current Binding after every change. In
+`file_syscalls` mode, `READY` covers ordinary file calls. Existing mappings,
+asynchronous I/O and previously authorized in-flight requests remain outside
+that guarantee. Audit and continuity across a full sidecar exit are separate.
+Before downgrading, withdraw these policies and confirm detachment while
+the client and enforcer still understand the stored coverage mode.
 
 ## Scope deletion and Binding lifecycle
 

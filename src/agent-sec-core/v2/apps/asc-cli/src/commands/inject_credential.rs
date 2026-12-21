@@ -345,7 +345,7 @@ impl InjectCredentialCommand {
     /// A committed Policy reserves the target even before discovery publishes its first Scope.
     fn reject_duplicate(&self, socket: &Path, timeout: Duration, owner_uid: u32) -> io::Result<()> {
         let target = self.policy_prefix(owner_uid);
-        let subject = asc_policy_cedar::deployment::SubjectSelector {
+        let subject = asc_policy_cedar::deployment::SubjectSelector::Process {
             agent_type: self.agent_type.clone(),
             owner_uid: Some(owner_uid),
         };

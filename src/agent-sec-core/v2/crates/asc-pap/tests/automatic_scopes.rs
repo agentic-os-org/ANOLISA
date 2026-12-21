@@ -495,7 +495,7 @@ fn superseded_file_policy_withdraws_while_its_scope_remains_over_capacity() {
     );
     let new_ids: std::collections::BTreeSet<_> = changes
         .iter()
-        .filter(|r| r.binding.spec.scope.process == new)
+        .filter(|r| r.binding.spec.scope.instance.process().unwrap() == &new)
         .map(|r| &r.binding.spec.policy.policy_id)
         .collect();
     assert_eq!(
@@ -1558,5 +1558,51 @@ fn selection_is_shared_per_consumer_and_bindings_pin_the_selected_fragment() {
     assert_eq!(
         PASSES.each_ref().map(|n| n.load(Ordering::SeqCst)),
         [2, 2, 2]
+    );
+}
+
+#[test]
+fn a_mixed_policy_keeps_process_and_cgroup_rules_on_separate_targets() {
+    use asc_policy_types::scope::ScopeSelector;
+    let (pap, repo) = automatic_file_service();
+    let PolicySource::Cedar(mut source) = file("/process-only") else {
+        unreachable!()
+    };
+    source.schema = asc_policy_cedar::schema::embedded_reference();
+    source.text.push_str(r#"
+        forbid(principal is SecCore::Cgroup, action == SecCore::Action::"file.read", resource is SecCore::File)
+        when {principal has cgroupId && principal.cgroupId == "42" && resource.path == "/host-only"};
+        forbid(principal is SecCore::Cgroup, action == SecCore::Action::"file.write", resource is SecCore::File)
+        when {principal has kubernetes && principal.kubernetes.containerName == "agent"
+            && context.input.operation == SecCore::WriteOperation::"delete" && resource.path == "/pod-only"};"#);
+    let policy = pap
+        .create_policy("mixed", &PolicySource::Cedar(source.clone()))
+        .unwrap();
+    pap.recover_scopes().unwrap();
+    let scopes = repo.list_scopes(10, 0).unwrap();
+    assert_eq!(scopes.total, 2);
+    for scope in scopes.items {
+        let (expected, owner) = match scope.selector {
+            ScopeSelector::Process { .. } => ("policy0", Some(1000)),
+            ScopeSelector::CgroupId { cgroup_id: 42 } => ("policy1", None),
+            _ => panic!("unexpected automatic target"),
+        };
+        assert_eq!(scope.owner_uid, owner);
+        let selection = scope.policy_snapshots[0].deployment.as_ref().unwrap();
+        assert_eq!(selection.statement_ids, [expected.to_owned()].into());
+        let residual = asc_policy_cedar::deployment::selected_pst(&source, selection).unwrap();
+        assert_eq!(residual.policies.len(), 1);
+    }
+    let diagnostics = pap
+        .policy_details(&policy.policy_id, policy.revision)
+        .unwrap()
+        .automatic_diagnostics;
+    assert!(diagnostics.iter().any(|row| row.state == "unassigned"
+        && row.statement_ids.contains("policy2")
+        && row.scope_id.is_none()));
+    assert!(
+        diagnostics
+            .iter()
+            .any(|row| row.state == "waitingForCgroup")
     );
 }
