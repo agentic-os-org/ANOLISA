@@ -1718,7 +1718,7 @@ def wait_gateway_ready(args):
         try:
             with socket.create_connection(
                 ("127.0.0.1", args.gateway_port),
-                timeout=min(2, args.gateway_status_timeout),
+                timeout=min(2, max(1, args.gateway_status_timeout)),
             ):
                 print("Gateway port is listening.")
                 return True
@@ -2251,7 +2251,27 @@ def parse_args():
     parser.add_argument("--dingtalk-group-policy", default="open")
     parser.add_argument("--dingtalk-message-type", default="markdown")
 
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    if not 1 <= args.gateway_port <= 65535:
+        parser.error(
+            f"--gateway-port must be between 1 and 65535, got {args.gateway_port}"
+        )
+    if args.gateway_ready_timeout < 0:
+        parser.error(
+            "--gateway-ready-timeout must be 0 or greater, "
+            f"got {args.gateway_ready_timeout}"
+        )
+    for flag, value in (
+        ("--gateway-command-timeout", args.gateway_command_timeout),
+        ("--gateway-status-timeout", args.gateway_status_timeout),
+        ("--gateway-write-check-timeout", args.gateway_write_check_timeout),
+        ("--preflight-timeout", args.preflight_timeout),
+    ):
+        if value <= 0:
+            parser.error(f"{flag} must be a positive integer, got {value}")
+
+    return args
 
 
 def main():
