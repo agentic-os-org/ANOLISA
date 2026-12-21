@@ -173,25 +173,40 @@ async fn orphan_storage_paths(
 
 // ── init ──
 
-pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<Response> {
+pub(crate) fn validate_init_workspace(workspace: &str) -> Option<Response> {
     if workspace.trim().is_empty() {
-        return Ok(error_resp(
+        return Some(error_resp(
             ErrorCode::InvalidPath,
             "workspace path is empty",
         ));
+    }
+    if !std::path::Path::new(workspace).is_absolute() {
+        return Some(error_resp(
+            ErrorCode::InvalidPath,
+            "init requires an absolute workspace path",
+        ));
+    }
+    None
+}
+
+pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<Response> {
+    if let Some(error) = validate_init_workspace(workspace) {
+        return Ok(error);
     }
     let workspace = strip_trailing_slashes(workspace);
     // Lock before resolving aliases or observing the rename-to-symlink gap.
     // Init is globally serialized; use stable path identities if
     // concurrent initialization of unrelated workspaces becomes necessary.
     let init_guard = state.init_lock.lock().await;
+
     if let Some(existing) = state.resolve_workspace(workspace).await {
         if let Some(error) = state.detached_registration_error(&existing).await {
             return Ok(error);
         }
-        return Ok(Response::InitOk {
-            ws_id: existing.read().await.ws_id.clone(),
-        });
+        return Ok(error_resp(
+            ErrorCode::AlreadyInitialized,
+            format!("workspace is already registered: {workspace}"),
+        ));
     }
     if let Some(original) = orphan_workspace_path(workspace).await? {
         if state.registration_path_is_internal(&original)? || original == std::path::Path::new("/")
@@ -300,16 +315,11 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
             _ => None,
         };
         if let Some(ws_id) = single {
-            if let Some(existing) = state.get_by_wsid(&ws_id) {
-                let ws = existing.read().await;
-                warn!(
-                    "init target {} resolves to managed subvolume {:?}; \
-                     treating as already initialized",
-                    workspace, abs_path
-                );
-                return Ok(Response::InitOk {
-                    ws_id: ws.ws_id.clone(),
-                });
+            if state.get_by_wsid(&ws_id).is_some() {
+                return Ok(error_resp(
+                    ErrorCode::AlreadyInitialized,
+                    format!("workspace is already registered: {workspace}"),
+                ));
             }
             // Orphan subvol — re-adopt if its snapshot bucket exists
             // (created at init, proving it was a real workspace).
@@ -1100,6 +1110,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_init_rejects_relative_path_before_bootstrap() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let state_dir = tmpdir.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_base::BtrfsBaseBackend::new(
+            tmpdir.path().join("btrfs-mount"),
+            crate::backends::btrfs_base::BtrfsBaseScenario::InPlace,
+        ));
+        let data_root = backend.data_root().to_path_buf();
+        let state = Arc::new(DaemonState::new(test_config(), backend, state_dir.clone()));
+
+        for relative in ["ws-123abc", "../sibling", "./sibling"] {
+            let resp = crate::dispatcher::dispatch(
+                &state,
+                ws_ckpt_common::Request::Init {
+                    workspace: relative.to_string(),
+                },
+            )
+            .await;
+            match resp {
+                Response::Error { code, message } => {
+                    assert_eq!(code, ErrorCode::InvalidPath, "input {relative:?}");
+                    assert!(
+                        message.contains("absolute"),
+                        "input {relative:?}: {message}"
+                    );
+                }
+                other => panic!("expected InvalidPath error for {relative:?}, got {other:?}"),
+            }
+        }
+        assert!(
+            !state_dir.exists(),
+            "relative init must not bootstrap daemon state"
+        );
+        assert!(
+            !data_root.exists(),
+            "relative init must not initialize backend storage"
+        );
+    }
+
+    #[tokio::test]
     async fn init_symlink_loop_reports_resolution_error_not_shared_volume_hint() {
         let state = Arc::new(DaemonState::new(
             test_config(),
@@ -1198,7 +1248,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_already_initialized_returns_ok() {
+    async fn init_already_initialized_returns_already_initialized() {
         let state = Arc::new(DaemonState::new(
             test_config(),
             test_backend(),
@@ -1218,11 +1268,21 @@ mod tests {
             )
             .unwrap();
         let resp = init(&state, &ws_link.to_string_lossy()).await.unwrap();
+        assert!(tokio::fs::symlink_metadata(&ws_link)
+            .await
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(tokio::fs::metadata(&subvol).await.unwrap().is_dir());
         let _ = tokio::fs::remove_dir_all(&subvol).await;
         match resp {
-            Response::InitOk { ws_id } => assert_eq!(ws_id, "ws-exist"),
-            _ => panic!("expected InitOk for already-initialized workspace"),
+            Response::Error {
+                code: ErrorCode::AlreadyInitialized,
+                message,
+            } => assert!(message.contains("already registered"), "{message}"),
+            other => panic!("expected AlreadyInitialized for registered workspace, got {other:?}"),
         }
+        assert!(state.get_by_wsid("ws-exist").is_some());
     }
 
     #[tokio::test]
@@ -1508,7 +1568,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_registered_but_regular_dir_returns_error_with_hint() {
+    async fn init_registered_but_regular_dir_returns_detached_registration_error() {
         let state = Arc::new(DaemonState::new(
             test_config(),
             test_backend(),
@@ -1529,11 +1589,17 @@ mod tests {
             Response::Error { code, message } => {
                 assert_eq!(code, ErrorCode::InternalError);
                 assert!(
-                    message.contains("regular directory"),
-                    "hint missing: {message}"
+                    message.contains("no longer a workspace symlink"),
+                    "detach cause missing: {message}"
+                );
+                assert!(
+                    message.contains("ws-ckpt recover"),
+                    "recovery hint missing: {message}"
                 );
             }
-            _ => panic!("expected error for registered workspace whose symlink was replaced"),
+            other => panic!(
+                "expected detached registration error for registered workspace whose symlink was replaced, got {other:?}"
+            ),
         }
     }
 
@@ -1600,10 +1666,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_canonical_into_managed_subvol_is_idempotent() {
+    async fn init_canonical_into_registered_managed_subvol_is_rejected() {
         // User-facing path resolves (via bind mount / symlink chain) into
         // `mount_path/<ws_id>` for a workspace that's already registered.
-        // Expectation: warn + InitOk, not InvalidPath.
+        // Re-init must not migrate or replace the managed subvolume.
         let mount_dir = tempfile::tempdir().unwrap();
         let mount_path = tokio::fs::canonicalize(mount_dir.path()).await.unwrap();
         let ws_id = "ws-abc123";
@@ -1630,8 +1696,11 @@ mod tests {
 
         let resp = init(&state, &subvol_path.to_string_lossy()).await.unwrap();
         match resp {
-            Response::InitOk { ws_id: returned } => assert_eq!(returned, ws_id),
-            other => panic!("expected idempotent InitOk, got {:?}", other),
+            Response::Error {
+                code: ErrorCode::AlreadyInitialized,
+                message,
+            } => assert!(message.contains("already registered"), "{message}"),
+            other => panic!("expected AlreadyInitialized for managed subvolume, got {other:?}"),
         }
     }
 
@@ -1668,7 +1737,13 @@ mod tests {
             .unwrap();
         for path in [&subvol, &alias] {
             let response = init(&state, path.to_str().unwrap()).await.unwrap();
-            assert!(matches!(response, Response::InitOk { ws_id } if ws_id == "ws-existing"));
+            assert!(matches!(
+                response,
+                Response::Error {
+                    code: ErrorCode::AlreadyInitialized,
+                    ..
+                }
+            ));
             let resolved = state
                 .resolve_workspace(path.to_str().unwrap())
                 .await

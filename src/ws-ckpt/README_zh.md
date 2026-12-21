@@ -101,6 +101,9 @@ ws-ckpt rollback --workspace ~/my-workspace -s initial
 ws-ckpt delete --workspace ~/my-workspace -s feature
 ```
 
+`init` 只接受目录路径；相对路径以调用者当前工作目录为基准。`ws-*` 裸名称是
+路径，不是注册表 ID。已注册路径会返回 `AlreadyInitialized`，不会再次迁移。
+
 ### 快照管理
 
 Hermes 的 `ws-ckpt-list` 工具也支持用 `{"limit":20}` 获取一页，再用
