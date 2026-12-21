@@ -364,6 +364,18 @@ class TestSetupEnvFailureDiagnostics(unittest.TestCase):
         self.assertIn("[失败] 无法清理旧虚拟环境: resource busy", stderr_text)
         self.assertNotIn("[失败]", stdout_text)
 
+    def test_main_and_force_cleanup_report_stat_permission_errors_to_stderr(self):
+        real_symlink, real_exists = Path.is_symlink, Path.exists
+        deny_parent = lambda p: (_ for _ in ()).throw(PermissionError(13, "Permission denied", str(p))) if p == self.venv_dir.parent else real_symlink(p)
+        deny_venv = lambda p: (_ for _ in ()).throw(PermissionError(13, "Permission denied", str(p))) if p == self.venv_dir else real_exists(p)
+        code, stdout_text, stderr_text = self._run_main_expect_exit(["setup_env.py"], [mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(Path, "is_symlink", deny_parent)])
+        self.assertEqual((code, "[失败]" in stdout_text), (1, False))
+        self.assertIn(f"[失败] 无法访问虚拟环境父目录: {self.venv_dir.parent}", stderr_text)
+        self.venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        code, stdout_text, stderr_text = self._run_main_expect_exit(["setup_env.py", "--force"], [mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)), mock.patch.object(Path, "exists", deny_venv)])
+        self.assertEqual((code, "[失败]" in stdout_text), (1, False))
+        self.assertIn("[失败] 无法清理旧虚拟环境:", stderr_text)
+
 
 if __name__ == "__main__":
     unittest.main()
