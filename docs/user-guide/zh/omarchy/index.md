@@ -62,6 +62,7 @@ anolisa-omarchy qoder-install --channel latest
 
 面板页脚的 **Help / 帮助** 提供上述命令及组件简介。
 `status --json` 和 `doctor --json` 是可选的机器可读输出。
+`tokens` 和 `security` 命令返回底层报告工具的退出状态，方便脚本判断报告是否生成成功。
 
 ## 本地看板与边界
 

@@ -1119,9 +1119,10 @@ def main() -> int:
             if action == "security"
             else [str(paths["prefix"] / "bin/tokenless"), "stats", "summary", "--limit", "200"]
         )
-        subprocess.run(command, env=environment(paths), check=False)
+        result = subprocess.run(command, env=environment(paths), check=False)
         if sys.stdin.isatty():
             input(tr("Press Enter to close."))
+        return result.returncode
     return 0
 
 
