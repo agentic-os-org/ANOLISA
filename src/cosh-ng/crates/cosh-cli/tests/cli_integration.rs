@@ -980,6 +980,62 @@ fn test_audit_operational_commands_use_bounded_json_envelopes() {
     assert_eq!(prune_json["meta"]["dry_run"], true);
 }
 
+#[cfg(unix)]
+#[test]
+fn test_audit_status_reports_degraded_for_unsafe_and_symlink_roots() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 0755 world-readable audit root
+    let unsafe_755 = base.join("unsafe755");
+    std::fs::create_dir(&unsafe_755).unwrap();
+    std::fs::set_permissions(&unsafe_755, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status_755 = cosh_bin()
+        .env("HOME", &home)
+        .env("COSH_AUDIT_DIR", &unsafe_755)
+        .env_remove("COSH_AUDIT_POLICY")
+        .args(["audit", "status"])
+        .output()
+        .unwrap();
+    let json_755 = assert_audit_success(&status_755);
+    assert_eq!(json_755["data"]["state_health"], "degraded");
+    let diags_755 = json_755["data"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags_755
+            .iter()
+            .any(|d| d["kind"] == "storage_unavailable" && d["source"] == "unsafe755"),
+        "expected storage_unavailable diagnostic for 0755 root: {json_755}"
+    );
+
+    // Symlink audit root
+    let real_root = base.join("realroot");
+    std::fs::create_dir(&real_root).unwrap();
+    std::fs::set_permissions(&real_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link_root = base.join("linkroot");
+    symlink(&real_root, &link_root).unwrap();
+    let status_link = cosh_bin()
+        .env("HOME", &home)
+        .env("COSH_AUDIT_DIR", &link_root)
+        .env_remove("COSH_AUDIT_POLICY")
+        .args(["audit", "status"])
+        .output()
+        .unwrap();
+    let json_link = assert_audit_success(&status_link);
+    assert_eq!(json_link["data"]["state_health"], "degraded");
+    let diags_link = json_link["data"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags_link
+            .iter()
+            .any(|d| d["kind"] == "storage_unavailable" && d["source"] == "linkroot"),
+        "expected storage_unavailable diagnostic for symlink root: {json_link}"
+    );
+}
+
 #[test]
 fn test_audit_export_publishes_only_the_stable_four_files() {
     let directory = tempfile::tempdir().unwrap();

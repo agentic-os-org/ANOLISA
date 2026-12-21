@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::config::AuditRootSource;
-use super::reader::{read_all, AuditReadDiagnostic, AuditSchemaGeneration, AuditStoredEvent};
+use super::reader::{
+    read_all, AuditDiagnosticKind, AuditReadDiagnostic, AuditSchemaGeneration, AuditStoredEvent,
+};
 use super::state::{read_state, AuditOperationalState};
+use super::store::{probe_storage_root, safe_basename};
 
 /// Maximum accepted page size.
 pub const MAX_PAGE_SIZE: usize = 1000;
@@ -409,14 +412,22 @@ pub fn audit_status(
     root_source: AuditRootSource,
     settings: AuditSettings,
 ) -> Result<AuditStatus, CoshError> {
-    let read = read_all(root, true)?;
+    let mut read = read_all(root, true)?;
     let earliest_event = read.events.first().map(|event| event.event.occurred_at);
     let latest_event = read.events.last().map(|event| event.event.occurred_at);
-    let (state, state_health) = match read_state(root) {
+    let (state, mut state_health) = match read_state(root) {
         Ok(Some(state)) => (Some(state), "healthy".to_string()),
         Ok(None) => (None, "missing".to_string()),
         Err(_) => (None, "corrupt".to_string()),
     };
+    if probe_storage_root(root).is_err() {
+        state_health = "degraded".to_string();
+        read.diagnostics.push(AuditReadDiagnostic {
+            kind: AuditDiagnosticKind::StorageUnavailable,
+            source: safe_basename(root),
+            line: None,
+        });
+    }
     Ok(AuditStatus {
         root_source,
         root_label: "audit/v1".to_string(),
@@ -823,5 +834,84 @@ mod tests {
 
         assert!(gaps.is_empty());
         assert_eq!(durations.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_status_surfaces_unsafe_and_unwritable_storage_roots() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = tempfile::tempdir().unwrap();
+        let base_path = base.path().canonicalize().unwrap();
+        std::fs::set_permissions(&base_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Healthy 0700 root reports no storage diagnostics.
+        let private = base_path.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let healthy =
+            audit_status(&private, AuditRootSource::Environment, AuditSettings::default()).unwrap();
+        assert_eq!(healthy.state_health, "missing");
+        assert!(healthy.diagnostics.is_empty());
+
+        // Non-existent root under writable parent stays missing and is not created.
+        let uninitialized = base_path.join("new_root");
+        let missing = audit_status(
+            &uninitialized,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(missing.state_health, "missing");
+        assert!(missing.diagnostics.is_empty());
+        assert!(!uninitialized.exists());
+
+        // World-readable 0755 root surfaces degraded state_health and StorageUnavailable.
+        let unsafe_755 = base_path.join("unsafe755");
+        std::fs::create_dir(&unsafe_755).unwrap();
+        std::fs::set_permissions(&unsafe_755, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loose = audit_status(
+            &unsafe_755,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(loose.state_health, "degraded");
+        assert!(loose.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "unsafe755"
+        }));
+
+        // Symlink root surfaces degraded state_health and StorageUnavailable.
+        let real_root = base_path.join("realroot");
+        std::fs::create_dir(&real_root).unwrap();
+        std::fs::set_permissions(&real_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link_root = base_path.join("linkroot");
+        symlink(&real_root, &link_root).unwrap();
+        let linked = audit_status(
+            &link_root,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(linked.state_health, "degraded");
+        assert!(linked.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "linkroot"
+        }));
+
+        // Read-only 0500 root surfaces degraded state_health and StorageUnavailable.
+        let readonly_root = base_path.join("readonly500");
+        std::fs::create_dir(&readonly_root).unwrap();
+        std::fs::set_permissions(&readonly_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro = audit_status(
+            &readonly_root,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(ro.state_health, "degraded");
+        assert!(ro.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "readonly500"
+        }));
+        std::fs::set_permissions(&readonly_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
