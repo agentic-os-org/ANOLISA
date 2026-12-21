@@ -2476,10 +2476,12 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
     let mut rename_map: HashMap<String, String> = HashMap::new();
     let mut link_pairs: Vec<(String, String)> = Vec::new();
     let mut unlinked: HashSet<String> = HashSet::new();
-    // Btrfs can move a non-empty directory to a temporary name before rmdir.
+    // Btrfs can move an existing file or non-empty directory to a temporary
+    // o<ino>-<gen>-0 name before unlink/rmdir (e.g. overwrite rename `mv A B`
+    // or deleting a non-empty directory) or before moving it to its final path.
     // Match the specific rename, since users can also name a path o<ino>-<gen>-0.
-    let mut pending_dirs = HashMap::new();
-    let mut removal_renames = HashSet::new();
+    let mut pending_temp_targets: HashMap<String, usize> = HashMap::new();
+    let mut staged_renames: HashSet<usize> = HashSet::new();
 
     for (line_no, line) in output.lines().enumerate() {
         let line = line.trim_start();
@@ -2493,26 +2495,36 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             }
         } else if let Some(rest) = line.strip_prefix("rename") {
             if let Some((src, dst)) = parse_dest_pair(rest, &snapshot_prefix, "rename")? {
-                pending_dirs.remove(&src);
-                if !dst.contains('/') && is_btrfs_temp_ref(&dst) {
-                    pending_dirs.insert(dst.clone(), line_no);
+                let was_staged = if let Some(rename_line) = pending_temp_targets.remove(&src) {
+                    staged_renames.insert(rename_line);
+                    true
+                } else {
+                    false
+                };
+                if is_btrfs_temp_ref(&dst) {
+                    pending_temp_targets.insert(dst.clone(), line_no);
+                } else if !was_staged
+                    && is_btrfs_temp_ref(&src)
+                    && !has_pending_temp_prefix(&src, &pending_temp_targets)
+                {
+                    rename_map.insert(src, dst);
                 }
-                rename_map.insert(src, dst);
             }
         } else if let Some(rest) = line.strip_prefix("rmdir") {
             let path = strip_snap_prefix(&first_token(rest, "rmdir", "path")?, &snapshot_prefix);
-            if let Some(rename) = pending_dirs.remove(&path) {
-                removal_renames.insert(rename);
+            if let Some(rename) = pending_temp_targets.remove(&path) {
+                staged_renames.insert(rename);
             }
         } else if let Some(rest) = line.strip_prefix("link") {
             if let Some((new_real, dest_path)) = parse_dest_pair(rest, &snapshot_prefix, "link")? {
                 link_pairs.push((new_real, dest_path));
             }
         } else if let Some(rest) = line.strip_prefix("unlink") {
-            unlinked.insert(strip_snap_prefix(
-                &first_token(rest, "unlink", "path")?,
-                &snapshot_prefix,
-            ));
+            let path = strip_snap_prefix(&first_token(rest, "unlink", "path")?, &snapshot_prefix);
+            if let Some(rename) = pending_temp_targets.remove(&path) {
+                staged_renames.insert(rename);
+            }
+            unlinked.insert(path);
         }
     }
 
@@ -2566,20 +2578,25 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             );
         } else if let Some(rest) = line.strip_prefix("link") {
             if let Some((new_real, _)) = parse_dest_pair(rest, &snapshot_prefix, "link")? {
+                let resolved_new = resolve_renamed_path(&new_real, &rename_map);
                 if let Some(old) = mv_renames.get(&new_real).cloned() {
-                    let old = original_removal_path(&old, &original_dirs).unwrap_or(old);
+                    let old = original_dirs
+                        .get(&old)
+                        .cloned()
+                        .or_else(|| original_removal_path(&old, &original_dirs))
+                        .unwrap_or_else(|| resolve_renamed_path(&old, &rename_map));
                     insert_dedup(
                         &mut seen,
                         &mut entries,
-                        new_real.clone(),
+                        resolved_new.clone(),
                         ChangeType::Renamed,
-                        Some(format!("{} → {}", old, new_real)),
+                        Some(format!("{} → {}", old, resolved_new)),
                     );
                 } else {
                     insert_dedup(
                         &mut seen,
                         &mut entries,
-                        new_real,
+                        resolved_new,
                         ChangeType::Added,
                         Some("hardlink".to_string()),
                     );
@@ -2587,8 +2604,13 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             }
         } else if let Some(rest) = line.strip_prefix("unlink") {
             let path = strip_snap_prefix(&first_token(rest, "unlink", "path")?, &snapshot_prefix);
-            if !suppressed_unlinks.contains(&path) {
-                let path = original_removal_path(&path, &original_dirs).unwrap_or(path);
+            if suppressed_unlinks.contains(&path) {
+                original_dirs.remove(&path);
+            } else {
+                let path = original_dirs
+                    .remove(&path)
+                    .or_else(|| original_removal_path(&path, &original_dirs))
+                    .unwrap_or(path);
                 insert_dedup(&mut seen, &mut entries, path, ChangeType::Deleted, None);
             }
         } else if let Some(rest) = line.strip_prefix("rmdir") {
@@ -2607,8 +2629,10 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
         } else if let Some(rest) = line.strip_prefix("rename") {
             // temp→real renames are folded via rename_map; only emit the rest.
             if let Some((src, dst)) = parse_dest_pair(rest, &snapshot_prefix, "rename")? {
-                let original = original_removal_path(&src, &original_dirs);
-                if removal_renames.contains(&line_no) {
+                let original = original_dirs
+                    .remove(&src)
+                    .or_else(|| original_removal_path(&src, &original_dirs));
+                if staged_renames.contains(&line_no) {
                     // Save the full source now, before a parent rmdir drops its mapping.
                     original_dirs.insert(dst, original.unwrap_or(src));
                     continue;
@@ -2616,6 +2640,7 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
                 // A child moved out of a staged tree can itself be named o<ino>-<gen>-0.
                 if original.is_some() || !is_btrfs_temp_ref(&src) {
                     let src = original.unwrap_or(src);
+                    let dst = resolve_renamed_path(&dst, &rename_map);
                     insert_dedup(
                         &mut seen,
                         &mut entries,
@@ -2630,10 +2655,10 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             let path = resolve_path(rest, &snapshot_prefix, &rename_map, "update_extent")?;
             insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("write") {
-            let path = strip_snap_prefix(&first_token(rest, "write", "path")?, &snapshot_prefix);
+            let path = resolve_path(rest, &snapshot_prefix, &rename_map, "write")?;
             insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("truncate") {
-            let path = strip_snap_prefix(&first_token(rest, "truncate", "path")?, &snapshot_prefix);
+            let path = resolve_path(rest, &snapshot_prefix, &rename_map, "truncate")?;
             insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("clone") {
             // A reflink (FICLONE, `cp --reflink`) rewrites the destination's data
@@ -2707,10 +2732,54 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
     })
 }
 
+fn has_pending_temp_prefix(path: &str, pending_temp_targets: &HashMap<String, usize>) -> bool {
+    let mut split_idx = path.len();
+    while let Some(slash) = path[..split_idx].rfind('/') {
+        if pending_temp_targets.contains_key(&path[..slash]) {
+            return true;
+        }
+        split_idx = slash;
+    }
+    false
+}
+
 fn original_removal_path(path: &str, original_dirs: &HashMap<String, String>) -> Option<String> {
-    let (root, child) = path.split_once('/')?;
-    let original = original_dirs.get(root)?;
-    Some(format!("{original}/{child}"))
+    let mut split_idx = path.len();
+    while let Some(slash) = path[..split_idx].rfind('/') {
+        if let Some(original) = original_dirs.get(&path[..slash]) {
+            return Some(format!("{original}{}", &path[slash..]));
+        }
+        split_idx = slash;
+    }
+    None
+}
+
+fn resolve_renamed_path(path: &str, rename_map: &HashMap<String, String>) -> String {
+    let mut current = path.to_string();
+    for _ in 0..64 {
+        if let Some(mapped) = rename_map.get(&current) {
+            if mapped == &current {
+                break;
+            }
+            current = mapped.clone();
+            continue;
+        }
+        let mut replaced = None;
+        let mut split_idx = current.len();
+        while let Some(slash) = current[..split_idx].rfind('/') {
+            let prefix = &current[..slash];
+            if let Some(mapped_prefix) = rename_map.get(prefix) {
+                replaced = Some(format!("{mapped_prefix}{}", &current[slash..]));
+                break;
+            }
+            split_idx = slash;
+        }
+        match replaced {
+            Some(next) if next != current => current = next,
+            _ => break,
+        }
+    }
+    current
 }
 
 /// Record a content change. btrfs send emits xattr items before extent
@@ -2740,7 +2809,7 @@ fn resolve_path(
     operation: &'static str,
 ) -> Result<String> {
     let path = strip_snap_prefix(&first_token(rest, operation, "path")?, snapshot_prefix);
-    Ok(rename_map.get(&path).cloned().unwrap_or(path))
+    Ok(resolve_renamed_path(&path, rename_map))
 }
 
 /// Parse a `<src>  dest=<dst>` line tail into `(src, dst)`, both with the
@@ -3973,6 +4042,91 @@ mod tests {
         );
         assert_eq!(entries[1].change_type, ChangeType::Deleted);
         assert_eq!(entries[1].path, "old");
+    }
+
+    #[test]
+    fn parse_btrfs_diff_move_into_new_directory_resolves_temp_dir_prefix() {
+        // Moving an existing file into a directory created after the snapshot:
+        // btrfs send links into o265-133-0/moveme before renaming o265-133-0 to newdir.
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      mkdir ./s2/o265-133-0\n\
+                      link ./s2/o265-133-0/moveme dest=moveme\n\
+                      unlink ./s2/moveme\n\
+                      chmod ./s2/o265-133-0/moveme mode=644\n\
+                      rename ./s2/o265-133-0 dest=./s2/newdir\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].change_type, ChangeType::Added);
+        assert_eq!(entries[0].path, "newdir");
+        assert_eq!(entries[0].detail.as_deref(), Some("directory"));
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].path, "newdir/moveme");
+        assert_eq!(entries[1].detail.as_deref(), Some("moveme → newdir/moveme"));
+    }
+
+    #[test]
+    fn parse_btrfs_diff_nested_new_dirs_and_hardlink_resolve_temp_prefixes() {
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      mkdir ./s2/o265-133-0\n\
+                      mkdir ./s2/o265-133-0/o266-133-0\n\
+                      link ./s2/o265-133-0/o266-133-0/moveme dest=moveme\n\
+                      unlink ./s2/moveme\n\
+                      link ./s2/o265-133-0/o266-133-0/hl dest=seed\n\
+                      rename ./s2/o265-133-0/o266-133-0 dest=./s2/o265-133-0/sub\n\
+                      rename ./s2/o265-133-0 dest=./s2/newdir\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert_eq!(entries[0].path, "newdir");
+        assert_eq!(entries[1].path, "newdir/sub");
+        assert_eq!(entries[2].change_type, ChangeType::Renamed);
+        assert_eq!(entries[2].path, "newdir/sub/moveme");
+        assert_eq!(
+            entries[2].detail.as_deref(),
+            Some("moveme → newdir/sub/moveme")
+        );
+        assert_eq!(entries[3].change_type, ChangeType::Added);
+        assert_eq!(entries[3].path, "newdir/sub/hl");
+        assert_eq!(entries[3].detail.as_deref(), Some("hardlink"));
+    }
+
+    #[test]
+    fn parse_btrfs_diff_overwrite_rename_suppresses_displaced_temp_inode() {
+        // `mv A B` where B existed in the parent snapshot: btrfs send orphanizes
+        // B to a temporary inode name, moves A into B, then unlinks the temp ref.
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      rename ./s2/B dest=./s2/o261-131-0\n\
+                      link ./s2/B dest=A\n\
+                      unlink ./s2/A\n\
+                      chmod ./s2/B mode=644\n\
+                      unlink ./s2/o261-131-0\n\
+                      rename ./s2/sub/D dest=./s2/sub/o262-131-0\n\
+                      rename ./s2/sub/C dest=./s2/sub/D\n\
+                      unlink ./s2/sub/o262-131-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].detail.as_deref(), Some("A → B"));
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].path, "sub/D");
+        assert_eq!(entries[1].detail.as_deref(), Some("sub/C → sub/D"));
+    }
+
+    #[test]
+    fn parse_btrfs_diff_staged_chain_rename_resolves_original_source() {
+        // `mv B C && mv A B`: btrfs send stages B at a temp ref before renaming it to C.
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      rename ./s2/B dest=./s2/o261-131-0\n\
+                      rename ./s2/A dest=./s2/B\n\
+                      rename ./s2/o261-131-0 dest=./s2/C\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].detail.as_deref(), Some("A → B"));
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].path, "C");
+        assert_eq!(entries[1].detail.as_deref(), Some("B → C"));
     }
 
     #[test]
