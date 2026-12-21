@@ -8,6 +8,7 @@ use cosh_types::pkg::*;
 use regex::Regex;
 
 use crate::detect::{Distro, PkgManager};
+use crate::validate::validate_pkg_name;
 use crate::{run_command, PKG_TIMEOUT};
 
 /// Execute a package install operation on the detected distro.
@@ -30,6 +31,7 @@ pub fn pkg_install(
     package: &str,
     dry_run: bool,
 ) -> Result<PkgInstallResult, CoshError> {
+    validate_pkg_name(package)?;
     let mgr = distro.pkg_manager();
 
     // Brew has no native dry-run flag; validate existence via `brew info`.
@@ -318,6 +320,7 @@ pub fn pkg_remove(
     package: &str,
     dry_run: bool,
 ) -> Result<PkgRemoveResult, CoshError> {
+    validate_pkg_name(package)?;
     let mgr = distro.pkg_manager();
 
     // Brew has no native dry-run flag; check if the package is installed.
@@ -542,26 +545,27 @@ fn build_dnf_install_args(package: &str, dry_run: bool) -> Vec<&str> {
             "--assumeno",
             DNF_PIN_DEBUGLEVEL,
             DNF_PIN_ERRORLEVEL,
+            "--",
             package,
         ]
     } else {
-        vec!["install", "-y", package]
+        vec!["install", "-y", "--", package]
     }
 }
 
 fn build_apt_install_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["install", "--dry-run", package]
+        vec!["install", "--dry-run", "--", package]
     } else {
-        vec!["install", "-y", package]
+        vec!["install", "-y", "--", package]
     }
 }
 
 fn build_zypper_install_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["install", "--dry-run", package]
+        vec!["install", "--dry-run", "--", package]
     } else {
-        vec!["install", "-y", package]
+        vec!["install", "-y", "--", package]
     }
 }
 
@@ -572,26 +576,27 @@ fn build_dnf_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
             "--assumeno",
             DNF_PIN_DEBUGLEVEL,
             DNF_PIN_ERRORLEVEL,
+            "--",
             package,
         ]
     } else {
-        vec!["remove", "-y", package]
+        vec!["remove", "-y", "--", package]
     }
 }
 
 fn build_apt_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["remove", "--dry-run", package]
+        vec!["remove", "--dry-run", "--", package]
     } else {
-        vec!["remove", "-y", package]
+        vec!["remove", "-y", "--", package]
     }
 }
 
 fn build_zypper_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["remove", "--dry-run", package]
+        vec!["remove", "--dry-run", "--", package]
     } else {
-        vec!["remove", "-y", package]
+        vec!["remove", "-y", "--", package]
     }
 }
 
@@ -1242,7 +1247,7 @@ mod tests {
     #[test]
     fn test_build_dnf_install_args() {
         let args = build_dnf_install_args("nginx", false);
-        assert_eq!(args, vec!["install", "-y", "nginx"]);
+        assert_eq!(args, vec!["install", "-y", "--", "nginx"]);
     }
 
     #[test]
@@ -1250,6 +1255,7 @@ mod tests {
         let args = build_dnf_install_args("nginx", true);
         assert_eq!(args[0], "install");
         assert_eq!(args[1], "--assumeno");
+        assert_eq!(args[args.len() - 2], "--");
         assert_eq!(args.last(), Some(&"nginx"));
         assert!(!args.contains(&"-y"), "dry-run must not confirm");
     }
@@ -1257,31 +1263,31 @@ mod tests {
     #[test]
     fn test_build_apt_install_args() {
         let args = build_apt_install_args("nginx", false);
-        assert_eq!(args, vec!["install", "-y", "nginx"]);
+        assert_eq!(args, vec!["install", "-y", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_apt_install_args_dry_run() {
         let args = build_apt_install_args("nginx", true);
-        assert_eq!(args, vec!["install", "--dry-run", "nginx"]);
+        assert_eq!(args, vec!["install", "--dry-run", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_zypper_install_args() {
         let args = build_zypper_install_args("nginx", false);
-        assert_eq!(args, vec!["install", "-y", "nginx"]);
+        assert_eq!(args, vec!["install", "-y", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_zypper_install_args_dry_run() {
         let args = build_zypper_install_args("nginx", true);
-        assert_eq!(args, vec!["install", "--dry-run", "nginx"]);
+        assert_eq!(args, vec!["install", "--dry-run", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_dnf_remove_args() {
         let args = build_dnf_remove_args("nginx", false);
-        assert_eq!(args, vec!["remove", "-y", "nginx"]);
+        assert_eq!(args, vec!["remove", "-y", "--", "nginx"]);
     }
 
     #[test]
@@ -1289,6 +1295,7 @@ mod tests {
         let args = build_dnf_remove_args("nginx", true);
         assert_eq!(args[0], "remove");
         assert_eq!(args[1], "--assumeno");
+        assert_eq!(args[args.len() - 2], "--");
         assert_eq!(args.last(), Some(&"nginx"));
     }
 
@@ -1324,13 +1331,26 @@ mod tests {
     #[test]
     fn test_build_apt_remove_args() {
         let args = build_apt_remove_args("nginx", false);
-        assert_eq!(args, vec!["remove", "-y", "nginx"]);
+        assert_eq!(args, vec!["remove", "-y", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_zypper_remove_args() {
         let args = build_zypper_remove_args("nginx", false);
-        assert_eq!(args, vec!["remove", "-y", "nginx"]);
+        assert_eq!(args, vec!["remove", "-y", "--", "nginx"]);
+    }
+
+    #[test]
+    fn test_pkg_install_and_remove_reject_leading_dash_before_backend() {
+        let distro = Distro::Alinux {
+            version: "4".into(),
+        };
+        for bad in ["--help", "--assumeyes", "-badname"] {
+            let err = pkg_install(&distro, bad, true).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "install {bad:?}");
+            let err = pkg_remove(&distro, bad, true).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "remove {bad:?}");
+        }
     }
 
     // --- brew search output parsing ---

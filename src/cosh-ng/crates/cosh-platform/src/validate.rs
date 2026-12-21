@@ -18,6 +18,14 @@ pub fn validate_pkg_name(name: &str) -> Result<(), CoshError> {
             "pkg",
         ));
     }
+    if name.starts_with('-') {
+        return Err(CoshError::new(
+            ErrorCode::InvalidInput,
+            "Package name cannot start with '-'",
+            "pkg",
+        )
+        .with_hint("Start the package name with a package-name character other than '-'"));
+    }
     if let Some(c) = name.chars().find(|c| !is_valid_pkg_char(*c)) {
         return Err(CoshError::new(
             ErrorCode::InvalidInput,
@@ -140,6 +148,19 @@ mod tests {
         let long_name = "a".repeat(257);
         let err = validate_pkg_name(&long_name).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn test_pkg_name_rejects_leading_option() {
+        for bad in ["-", "-badname", "--help", "--assumeyes", "--setopt=foo=bar"] {
+            let err = validate_pkg_name(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "input: {bad:?}");
+            assert!(
+                err.message.contains("Package name cannot start with '-'"),
+                "unexpected message for {bad:?}: {}",
+                err.message
+            );
+        }
     }
 
     #[test]
