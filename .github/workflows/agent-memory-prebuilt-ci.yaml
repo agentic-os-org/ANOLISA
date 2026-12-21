@@ -59,6 +59,7 @@ jobs:
       - name: Run component packaging regression tests
         run: |
           python3 src/agent-memory/tests/test_raw_packaging.py
+          python3 src/agent-memory/tests/test_verify_release.py
 
       - name: Run prebuilt matrix planner tests
         run: python3 .github/actions/prebuilt-rust-common/test_plan_matrix.py
