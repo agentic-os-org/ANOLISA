@@ -135,6 +135,11 @@ Follow-up turns use the OpenClaw session returned by the preceding turn. This
 also applies when an image prompt opens an HTTP session with a gateway-generated
 ID. If the continuation transcript is missing, the runner reports that failure.
 
+On initial and follow-up CLI turns, an explicit abort or error in OpenClaw's
+JSON result fails the trial even if the process exits with code zero. The
+runner skips grading the partial transcript and reports `cli_turn_aborted`
+or `cli_turn_error`.
+
 For C tasks, `trace_end.user_agent_rounds` counts replies sent to OpenClaw.
 `user_agent_max_rounds` records the configured limit (default 8), and
 `user_agent_done` is true only when the simulated user explicitly ends the

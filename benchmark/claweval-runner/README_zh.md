@@ -125,6 +125,10 @@ ce-runner 支持三种任务前缀,对应不同执行模式:
 后续轮次沿用上一轮实际返回的 OpenClaw 会话。图片提示通过 HTTP 打开由网关分配
 ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，运行器会报告失败。
 
+命令行首轮或后续轮次的 JSON 结果明确报告中止或错误时，即使进程退出码
+为零，本次试验也会失败。运行器会跳过不完整会话的评分，并报告
+`cli_turn_aborted` 或 `cli_turn_error`。
+
 C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回复数。
 `user_agent_max_rounds` 记录配置的轮次上限（默认 8 轮）。仅当模拟用户明确结束对话时，
 `user_agent_done` 才为真。达到轮次上限时该字段为假。离线转换会统计会话中带有
