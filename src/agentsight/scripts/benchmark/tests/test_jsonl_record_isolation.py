@@ -45,11 +45,38 @@ def test_decoder_digit_limit_preserves_neighboring_requests(
     if not 0 < limit <= 100_000:
         pytest.skip("requires a bounded integer digit limit")
     damage = b'{"value":' + b"1" * (limit + 1) + b"}\n"
-    path = artifact(tmp_path / "k6.jsonl", compressed, point(0) + damage + point(2))
+    measurement = tmp_path / "measurement"
+    measurement.mkdir()
+    path = artifact(measurement / "k6.jsonl", compressed, point(0) + damage + point(2))
     ids = {"bench-0", "bench-2"}
     assert validate_results.load_expected(path) == (ids, ids)
     assert "Skipped 1 malformed JSONL records" in caplog.text
     assert render_report.summarize_load(path)["requests"] == 2
+    load = campaign_evidence.load_samples(tmp_path / "run-result.json")
+    assert load["effective_qps"] == [(0, 1), (1, 0), (2, 1)]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_decoder_recursion_limit_preserves_neighboring_requests(
+    tmp_path: Path, compressed: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Python 3.12 also limits decoder recursion independently of sys.getrecursionlimit().
+    depth = 10_000
+    if sys.getrecursionlimit() >= depth:
+        pytest.skip("requires a bounded recursion limit")
+    damage = b'{"value":' + b"[" * depth + b"0" + b"]" * depth + b"}\n"
+    with pytest.raises(RecursionError):
+        json.loads(damage)
+
+    measurement = tmp_path / "measurement"
+    measurement.mkdir()
+    path = artifact(measurement / "k6.jsonl", compressed, point(0) + damage + point(2))
+    ids = {"bench-0", "bench-2"}
+    assert validate_results.load_expected(path) == (ids, ids)
+    assert "Skipped 1 malformed JSONL records" in caplog.text
+    assert render_report.summarize_load(path)["requests"] == 2
+    load = campaign_evidence.load_samples(tmp_path / "run-result.json")
+    assert load["effective_qps"] == [(0, 1), (1, 0), (2, 1)]
 
 
 @pytest.mark.parametrize("compressed", [False, True])
