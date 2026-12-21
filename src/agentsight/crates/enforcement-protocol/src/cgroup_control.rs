@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     CgroupRegistrationRequest, CgroupTarget, FILE_PROTECTION_POLICY_VERSION, FileProtectionPolicy,
-    PolicyMode,
+    ObservedCgroupRegistrationRequest, ObservedCgroupTarget, PolicyMode,
 };
 
 /// 调用方明确选择的覆盖范围，不通过丢弃操作位降低完整策略的语义。
@@ -47,6 +47,8 @@ pub enum CgroupOperation {
     GetCapabilities,
     /// 目标描述须经受信对象核验才能成为有效登记。
     RegisterCgroupTarget(CgroupRegistrationRequest),
+    /// 无挂载声明须经部署侧内核核验；不回退到目录登记。
+    RegisterObservedCgroupTarget(ObservedCgroupRegistrationRequest),
     /// 首次提交和完整替换使用相同命令，代际用于并发控制。
     ApplyCgroupFilePolicy(CgroupPolicyRequest),
     /// 返回指定绑定的实际状态。
@@ -177,9 +179,9 @@ pub enum CgroupBindingState {
 /// 控制面状态；不复用旧 PID Binding 类型。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CgroupBindingStatus {
-    /// 容器实例及根范围。
-    pub target: CgroupTarget,
+pub struct CgroupBindingStatus<T = CgroupTarget> {
+    /// 已核验的目标及根范围。
+    pub target: T,
     /// 稳定绑定 ID。
     pub binding_id: Uuid,
     /// 产品策略 ID。
@@ -283,6 +285,23 @@ pub enum CgroupResponse {
         /// 已释放的 ID。
         registration_id: Uuid,
     },
+    /// 同一响应封装下的无挂载目标；先尝试解码原响应。
+    #[serde(untagged)]
+    Observed(ObservedCgroupResponse),
+}
+
+/// 无挂载部署的登记与状态，沿用响应标签但使用独立目标结构。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "response", content = "data", rename_all = "snake_case")]
+pub enum ObservedCgroupResponse {
+    /// 目标登记已核验，不代表策略激活。
+    Registered(ObservedCgroupTarget),
+    /// 策略提交或查询结果。
+    Binding(CgroupBindingStatus<ObservedCgroupTarget>),
+    /// 同一无挂载部署的绑定；空列表使用原响应。
+    Bindings(Vec<CgroupBindingStatus<ObservedCgroupTarget>>),
+    /// 已撤销绑定的终态。
+    Detached(CgroupBindingStatus<ObservedCgroupTarget>),
 }
 
 /// 子协议校验失败；不让错误载荷触发后端副作用。
@@ -306,6 +325,9 @@ impl CgroupRequest {
     pub fn validate(&self) -> Result<(), CgroupControlError> {
         match &self.operation {
             CgroupOperation::RegisterCgroupTarget(target) => target
+                .validate()
+                .map_err(|error| CgroupControlError::InvalidRequest(error.to_string())),
+            CgroupOperation::RegisterObservedCgroupTarget(target) => target
                 .validate()
                 .map_err(|error| CgroupControlError::InvalidRequest(error.to_string())),
             CgroupOperation::ApplyCgroupFilePolicy(request) => request.validate(),

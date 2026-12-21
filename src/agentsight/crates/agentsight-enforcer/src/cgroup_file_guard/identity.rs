@@ -13,8 +13,16 @@ use super::GuardError;
 /// 经本地对象核验的登记；调用方仍须认证提供者并核实 Pod/容器归属。
 pub struct RegisteredCgroup {
     pub(super) target: CgroupTarget,
-    pub(super) directory: File,
+    source: IdentitySource,
     pub(super) ancestors: Vec<u64>,
+}
+
+enum IdentitySource {
+    Directory(File),
+    Observed {
+        serial: Option<u64>,
+        observer: std::sync::Arc<super::SiblingObserver>,
+    },
 }
 
 impl RegisteredCgroup {
@@ -46,7 +54,7 @@ impl RegisteredCgroup {
         }
         Ok(Self {
             target,
-            directory,
+            source: IdentitySource::Directory(directory),
             ancestors,
         })
     }
@@ -65,7 +73,7 @@ impl RegisteredCgroup {
         ancestors.reverse();
         Ok(Self {
             target,
-            directory,
+            source: IdentitySource::Directory(directory),
             ancestors,
         })
     }
@@ -109,7 +117,7 @@ impl RegisteredCgroup {
         ancestors.reverse();
         Ok(Self {
             target,
-            directory,
+            source: IdentitySource::Directory(directory),
             ancestors,
         })
     }
@@ -119,14 +127,113 @@ impl RegisteredCgroup {
         &self.target
     }
 
-    pub(super) fn check_live(&self) -> Result<(), GuardError> {
-        if self.directory.metadata()?.nlink() == 0
-            || self.target.kernel_boot_id != current_boot_id()?
+    pub(crate) fn observed(
+        target: CgroupTarget,
+        observer: std::sync::Arc<super::SiblingObserver>,
+    ) -> Result<Self, GuardError> {
+        target.validate()?;
+        if target.hierarchy != agentsight_enforcement_protocol::CgroupHierarchy::V1Memory {
+            return Err(GuardError::ObservationUnavailable(
+                "mountless v1 memory required",
+            ));
+        }
+        Ok(Self {
+            target,
+            source: IdentitySource::Observed {
+                serial: None,
+                observer,
+            },
+            ancestors: Vec::new(),
+        })
+    }
+
+    pub(super) fn establish_live(&mut self) -> Result<(), GuardError> {
+        if let IdentitySource::Observed { serial, observer } = &mut self.source {
+            let observation = Self::snapshot(&self.target, observer)?;
+            if serial.is_some_and(|expected| expected != observation.serial) {
+                return Err(GuardError::Identity(
+                    "registered cgroup incarnation changed",
+                ));
+            }
+            *serial = Some(observation.serial);
+            self.ancestors = observation.ancestors.into_iter().rev().collect();
+            return Ok(());
+        }
+        self.check_live()
+    }
+
+    fn snapshot(
+        target: &CgroupTarget,
+        observer: &super::SiblingObserver,
+    ) -> Result<super::observed_identity::Observation, GuardError> {
+        if target.kernel_boot_id
+            != current_boot_id().map_err(|_| {
+                GuardError::ObservationUnavailable("cannot read current kernel boot ID")
+            })?
         {
+            return Err(GuardError::Identity("kernel boot ID mismatch"));
+        }
+        let observation = super::observed_identity::observe(
+            observer,
+            &agentsight_enforcement_protocol::KubernetesCgroupIdentity {
+                pod_uid: target.pod_uid,
+                container_id: target.container_id.clone(),
+            },
+        )
+        .map_err(|error| match error {
+            GuardError::Bpf(_) => {
+                log::warn!("mountless cgroup observation failed: {error}");
+                GuardError::ObservationUnavailable("kernel sibling observer failed")
+            }
+            _ => error,
+        })?;
+        if observation.id != target.cgroup_id.get()
+            || observation.ancestors.len() != target.root_level as usize + 1
+        {
+            return Err(GuardError::Identity(
+                "observed cgroup ID or root level changed",
+            ));
+        }
+        Ok(observation)
+    }
+
+    pub(super) fn directory(&self) -> Option<&File> {
+        match &self.source {
+            IdentitySource::Directory(directory) => Some(directory),
+            IdentitySource::Observed { .. } => None,
+        }
+    }
+
+    pub(super) fn check_observed_live(&self) -> Result<(), GuardError> {
+        if let IdentitySource::Observed { serial, observer } = &self.source {
+            let expected = serial.ok_or(GuardError::ObservationUnavailable(
+                "target has not been registered",
+            ))?;
+            let found = Self::snapshot(&self.target, observer)?;
+            if found.serial != expected
+                || !found
+                    .ancestors
+                    .into_iter()
+                    .rev()
+                    .eq(self.ancestors.iter().copied())
+            {
+                return Err(GuardError::Identity(
+                    "registered cgroup incarnation changed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_live(&self) -> Result<(), GuardError> {
+        let Some(directory) = self.directory() else {
+            return self.check_observed_live();
+        };
+        if directory.metadata()?.nlink() == 0 || self.target.kernel_boot_id != current_boot_id()? {
             return Err(GuardError::Identity("registered cgroup is no longer live"));
         }
         // O_PATH目录引用可在rmdir后继续存在，nlink不足以证明对应控制文件仍有效。
-        let _membership = open_at(&self.directory, c"cgroup.procs", libc::O_RDONLY)?;
+        let _membership = open_at(directory, c"cgroup.procs", libc::O_RDONLY)?;
         Ok(())
     }
 }

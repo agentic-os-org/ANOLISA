@@ -25,6 +25,31 @@ pub struct CgroupObjectProvider {
     objects: HashMap<Uuid, Objects>,
     preconfigured: Vec<Objects>,
     reload: Option<ReloadSource>,
+    observed: Option<ObservedView>,
+}
+
+struct ObservedView {
+    pod_uid: Uuid,
+    view: File,
+    generation: u64,
+    observer: std::sync::Arc<crate::cgroup_file_guard::SiblingObserver>,
+}
+
+impl CgroupObjectProvider {
+    pub(super) fn set_observed_view(
+        &mut self,
+        pod_uid: Uuid,
+        view: File,
+        generation: u64,
+    ) -> Result<(), crate::cgroup_file_guard::GuardError> {
+        self.observed = Some(ObservedView {
+            pod_uid,
+            view,
+            generation,
+            observer: std::sync::Arc::new(crate::cgroup_file_guard::SiblingObserver::load()?),
+        });
+        Ok(())
+    }
 }
 
 struct ReloadSource {
@@ -186,6 +211,45 @@ impl CgroupObjectProvider {
 }
 
 impl CgroupProvider for CgroupObjectProvider {
+    fn observed_mode(&self) -> bool {
+        self.observed.is_some()
+    }
+
+    fn register_observed(
+        &self,
+        request: &agentsight_enforcement_protocol::ObservedCgroupRegistrationRequest,
+        registration_id: Uuid,
+    ) -> Result<RegisteredCgroup, RemoteError> {
+        let view = self
+            .observed
+            .as_ref()
+            .ok_or_else(crate::backend::observed_target_unavailable)?;
+        let identity = request
+            .kubernetes_identity()
+            .map_err(|error| failure("invalid_request", error.to_string()))?;
+        if identity.pod_uid != view.pod_uid {
+            return Err(failure(
+                "target_stale",
+                "target does not belong to the configured Pod",
+            ));
+        }
+        RegisteredCgroup::observed(
+            CgroupTarget {
+                registration_id,
+                kernel_boot_id: request.kernel_boot_id,
+                hierarchy: request.hierarchy,
+                cgroup_id: request.cgroup_id,
+                root_level: request.root_level,
+                pod_uid: identity.pod_uid,
+                container_id: identity.container_id.clone(),
+                include_descendants: true,
+                file_view_generation: view.generation,
+            },
+            std::sync::Arc::clone(&view.observer),
+        )
+        .map_err(super::guard_error)
+    }
+
     fn register(
         &mut self,
         request: &agentsight_enforcement_protocol::CgroupRegistrationRequest,
@@ -234,6 +298,19 @@ impl CgroupProvider for CgroupObjectProvider {
         Ok(registered)
     }
     fn view(&mut self, target: &CgroupTarget) -> Result<RegisteredFileView, RemoteError> {
+        if let Some(view) = &self.observed {
+            if target.pod_uid != view.pod_uid || target.file_view_generation != view.generation {
+                return Err(failure(
+                    "file_view_unavailable",
+                    "configured business view changed",
+                ));
+            }
+            return RegisteredFileView::new(
+                view.view.try_clone().map_err(io_error)?,
+                view.generation,
+            )
+            .map_err(|error| failure("file_view_unavailable", error.to_string()));
+        }
         RegisteredFileView::new(
             self.objects(target)?.view.try_clone().map_err(io_error)?,
             target.file_view_generation,
@@ -245,7 +322,9 @@ impl CgroupProvider for CgroupObjectProvider {
         target: &CgroupTarget,
         policy: &CgroupPolicyRequest,
     ) -> Result<(), RemoteError> {
-        self.objects(target)?;
+        if self.observed.is_none() {
+            self.objects(target)?;
+        }
         deletion_admission(policy)
     }
     // 单进程自身持有对象不等于跨sidecar重启保证，能力保持关闭。

@@ -318,7 +318,14 @@ impl CgroupFileGuard {
     pub fn retained_objects(&self) -> Result<Vec<File>, GuardError> {
         let mut objects = Vec::new();
         for binding in self.bindings.values() {
-            objects.push(binding.registration.directory.try_clone()?);
+            let directory =
+                binding
+                    .registration
+                    .directory()
+                    .ok_or(GuardError::ObservationUnavailable(
+                        "mountless registrations cannot be exported as retained directory objects",
+                    ))?;
+            objects.push(directory.try_clone()?);
             for file in &binding.held_files {
                 objects.push(file.try_clone()?);
             }

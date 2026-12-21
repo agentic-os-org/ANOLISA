@@ -55,6 +55,136 @@ impl From<&CgroupTarget> for CgroupRegistrationRequest {
     }
 }
 
+/// 不依赖目录句柄的登记声明；格式校验不是内核对象证明。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedCgroupRegistrationRequest {
+    /// 业务所在内核的启动标识。
+    pub kernel_boot_id: Uuid,
+    /// 观测目标时实际使用的控制器层级。
+    pub hierarchy: CgroupHierarchy,
+    /// 业务根对象的完整内核标识。
+    pub cgroup_id: CgroupId,
+    /// 与 ID 在同一次内核观测中取得的实际深度。
+    pub root_level: u32,
+    /// 仅用于部署相关的归属校验，不参与内核匹配。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_attributes: Option<CgroupAdditionalAttributes>,
+}
+
+impl ObservedCgroupRegistrationRequest {
+    /// 核验通用格式；由部署模式决定是否必须提供 Kubernetes 属性。
+    pub fn validate(&self) -> Result<(), CgroupValidationError> {
+        CgroupRegistrationRequest {
+            kernel_boot_id: self.kernel_boot_id,
+            hierarchy: self.hierarchy,
+            cgroup_id: self.cgroup_id,
+            root_level: Some(self.root_level),
+        }
+        .validate()?;
+        if let Some(attributes) = &self.additional_attributes {
+            attributes.kubernetes.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Kubernetes 部署不能将缺少归属信息的请求降级为通用登记。
+    pub fn kubernetes_identity(&self) -> Result<&KubernetesCgroupIdentity, CgroupValidationError> {
+        self.validate()?;
+        self.additional_attributes
+            .as_ref()
+            .map(|attributes| &attributes.kubernetes)
+            .ok_or(CgroupValidationError::MissingKubernetesIdentity)
+    }
+}
+
+/// 特定部署为核验目标提供的扩展属性。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CgroupAdditionalAttributes {
+    /// Kubernetes 实例归属；非 Kubernetes 调用省略整个扩展对象。
+    pub kubernetes: KubernetesCgroupIdentity,
+}
+
+/// Kubernetes 实例身份不会代替对 cgroup 本身的存活核验。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesCgroupIdentity {
+    /// Pod 实例标识，不能用同名 Pod 替代。
+    pub pod_uid: Uuid,
+    /// 包含运行时前缀的完整容器实例标识。
+    pub container_id: String,
+}
+
+impl KubernetesCgroupIdentity {
+    fn validate(&self) -> Result<(), CgroupValidationError> {
+        if self.pod_uid.is_nil() {
+            return Err(CgroupValidationError::MissingIdentity);
+        }
+        let (runtime, instance) = self
+            .container_id
+            .split_once("://")
+            .ok_or(CgroupValidationError::InvalidContainer)?;
+        if runtime.is_empty()
+            || instance.is_empty()
+            || self.container_id.len() > 256
+            || self
+                .container_id
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(CgroupValidationError::InvalidContainer);
+        }
+        Ok(())
+    }
+}
+
+/// 无挂载路径的登记结果，也用于后续策略状态的目标字段。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedCgroupTarget {
+    /// 由 Sight 签发的登记标识。
+    pub registration_id: Uuid,
+    /// 已核验的内核启动标识。
+    pub kernel_boot_id: Uuid,
+    /// 已核验的控制器层级。
+    pub hierarchy: CgroupHierarchy,
+    /// 已核验的根对象标识。
+    pub cgroup_id: CgroupId,
+    /// 已核验的根深度。
+    pub root_level: u32,
+    /// 根下已有和未来的后代都纳入范围。
+    pub include_descendants: bool,
+    /// 已绑定的可信文件视图代际。
+    pub file_view_generation: u64,
+    /// 经过归属校验的部署属性。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_attributes: Option<CgroupAdditionalAttributes>,
+}
+
+impl ObservedCgroupTarget {
+    /// 核验返回字段的约束，不替代接收端对请求和回包的比对。
+    pub fn validate(&self) -> Result<(), CgroupValidationError> {
+        if self.registration_id.is_nil() {
+            return Err(CgroupValidationError::MissingIdentity);
+        }
+        if !self.include_descendants {
+            return Err(CgroupValidationError::SubtreeRequired);
+        }
+        if self.file_view_generation == 0 {
+            return Err(CgroupValidationError::MissingFileView);
+        }
+        ObservedCgroupRegistrationRequest {
+            kernel_boot_id: self.kernel_boot_id,
+            hierarchy: self.hierarchy,
+            cgroup_id: self.cgroup_id,
+            root_level: self.root_level,
+            additional_attributes: self.additional_attributes.clone(),
+        }
+        .validate()
+    }
+}
+
 /// 完整内核 cgroup ID；JSON 使用十进制字符串避免客户端数值精度丢失。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct CgroupId(u64);
@@ -157,6 +287,9 @@ pub enum CgroupValidationError {
     /// 身份必须完整。
     #[error("cgroup target identity is incomplete")]
     MissingIdentity,
+    /// Kubernetes 部署要求显式提交容器归属。
+    #[error("Kubernetes target attributes required")]
+    MissingKubernetesIdentity,
     /// 容器实例必须可验证。
     #[error("container instance ID is invalid")]
     InvalidContainer,

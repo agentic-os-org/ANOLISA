@@ -150,6 +150,23 @@ fn new_commands_are_reachable_but_never_create_fake_pid_bindings() {
             matches!(client.cgroup(CgroupRequest::new(operation)), Err(EnforcementError::Remote { code, .. }) if code == "unsupported_environment")
         );
     }
+    let observed = CgroupRequest::new(CgroupOperation::RegisterObservedCgroupTarget(
+        ObservedCgroupRegistrationRequest {
+            kernel_boot_id: target.kernel_boot_id,
+            hierarchy: target.hierarchy,
+            cgroup_id: target.cgroup_id,
+            root_level: target.root_level,
+            additional_attributes: Some(CgroupAdditionalAttributes {
+                kubernetes: KubernetesCgroupIdentity {
+                    pod_uid: target.pod_uid,
+                    container_id: format!("containerd://{}", "ab".repeat(32)),
+                },
+            }),
+        },
+    ));
+    assert!(
+        matches!(client.cgroup(observed), Err(EnforcementError::Remote { code, .. }) if code == "target_identity_unavailable")
+    );
     let mut request = serde_json::to_value(Request::new(Command::Cgroup(CgroupRequest::new(
         CgroupOperation::GetCapabilities,
     ))))

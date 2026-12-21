@@ -43,9 +43,11 @@ pub fn serve(config: &Path, socket: &Path, stop: &AtomicBool) -> Result<(), Hold
     let mut deployment = CgroupDeployment::read(config)
         .map_err(|error| HolderError::Configuration(error.to_string()))?;
     let uid = deployment.trusted_uid;
-    deployment
-        .provider
-        .enable_reload(config, uid, deployment.pin_directory.clone());
+    if !super::CgroupProvider::observed_mode(&deployment.provider) {
+        deployment
+            .provider
+            .enable_reload(config, uid, deployment.pin_directory.clone());
+    }
     let mut runtime = match deployment.pin_directory {
         Some(path) => CgroupRuntime::load_pinned(deployment.provider, &path)?,
         None => CgroupRuntime::load(deployment.provider)?,

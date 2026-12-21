@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 
 use agentsight_enforcement_protocol::{
-    CgroupBindingState, CgroupBindingStatus, CgroupCapabilities, CgroupCoverageMode,
-    CgroupFileCapabilities, CgroupHierarchy, CgroupOperation, CgroupPolicyRequest, CgroupRequest,
-    CgroupResponse, CgroupTarget, RemoteError,
+    CgroupAdditionalAttributes, CgroupBindingState, CgroupBindingStatus, CgroupCapabilities,
+    CgroupCoverageMode, CgroupFileCapabilities, CgroupHierarchy, CgroupOperation,
+    CgroupPolicyRequest, CgroupRequest, CgroupResponse, CgroupTarget, KubernetesCgroupIdentity,
+    ObservedCgroupRegistrationRequest, ObservedCgroupResponse, ObservedCgroupTarget, RemoteError,
 };
 use uuid::Uuid;
 
@@ -34,6 +35,18 @@ pub trait CgroupProvider: Send {
         &mut self,
         request: &agentsight_enforcement_protocol::CgroupRegistrationRequest,
     ) -> Result<RegisteredCgroup, RemoteError>;
+    /// 是否选择了无挂载部署，而不是目录登记。
+    fn observed_mode(&self) -> bool {
+        false
+    }
+    /// 仅在可信内核证据可用时构造无挂载目标。
+    fn register_observed(
+        &self,
+        _request: &ObservedCgroupRegistrationRequest,
+        _registration_id: Uuid,
+    ) -> Result<RegisteredCgroup, RemoteError> {
+        Err(crate::backend::observed_target_unavailable())
+    }
     /// 该登记的正确业务文件根视图。
     fn view(&mut self, target: &CgroupTarget) -> Result<RegisteredFileView, RemoteError>;
     /// 按声明的模式核验准入；full读写须证明完整映射范围，不能用局部PID扫描替代。
@@ -74,6 +87,9 @@ pub struct CgroupRuntime<P> {
 impl<P: CgroupProvider> CgroupRuntime<P> {
     /// 所有必要 hooks 加载成功后才创建执行核心，失败不返回假ready。
     pub fn load(provider: P) -> Result<Self, GuardError> {
+        if provider.observed_mode() {
+            crate::cgroup_file_guard::verify_observed_lsm()?;
+        }
         Ok(Self {
             guard: CgroupFileGuard::load()?,
             provider,
@@ -108,7 +124,7 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
             )
         })?;
         self.refresh_audit();
-        match request.operation {
+        let result = match request.operation {
             CgroupOperation::GetCapabilities => {
                 Ok(CgroupResponse::Capabilities(CgroupCapabilities {
                     cgroup: CgroupFileCapabilities {
@@ -121,7 +137,11 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                             Vec::new()
                         },
                     },
-                    hierarchies: vec![CgroupHierarchy::V1Memory, CgroupHierarchy::V2Unified],
+                    hierarchies: if self.provider.observed_mode() {
+                        vec![CgroupHierarchy::V1Memory]
+                    } else {
+                        vec![CgroupHierarchy::V1Memory, CgroupHierarchy::V2Unified]
+                    },
                     target_registration: true,
                     file_resolution: true,
                     kernel_enforcement: true,
@@ -141,7 +161,16 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                     ],
                 }))
             }
+            CgroupOperation::RegisterObservedCgroupTarget(request) => {
+                self.register_observed(request)
+            }
             CgroupOperation::RegisterCgroupTarget(request) => {
+                if self.provider.observed_mode() {
+                    return Err(failure(
+                        "unsupported_environment",
+                        "holder uses observed registration",
+                    ));
+                }
                 // 即使是幂等重试也先复核真实对象存活，不能按数字ID返回旧登记。
                 let registered = self.provider.register(&request)?;
                 let target = registered.target().clone();
@@ -236,7 +265,43 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                 self.targets.remove(&registration_id);
                 Ok(CgroupResponse::Released { registration_id })
             }
+        };
+        if self.provider.observed_mode() {
+            result.map(observed_response)
+        } else {
+            result
         }
+    }
+
+    fn register_observed(
+        &mut self,
+        request: ObservedCgroupRegistrationRequest,
+    ) -> Result<CgroupResponse, RemoteError> {
+        if !self.provider.observed_mode() {
+            return Err(crate::backend::observed_target_unavailable());
+        }
+        let id = self
+            .targets
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or_else(Uuid::new_v4);
+        let registration = self.provider.register_observed(&request, id)?;
+        let target = registration.target().clone();
+        if let Some(previous) = self.targets.get(&id) {
+            if previous != &target {
+                return Err(failure(
+                    "registration_conflict",
+                    "release the previous business root first",
+                ));
+            }
+            self.guard.verify_registration(id).map_err(guard_error)?;
+        } else {
+            self.guard.register(registration).map_err(guard_error)?;
+            self.generations.insert(id, 0);
+            self.targets.insert(id, target.clone());
+        }
+        Ok(CgroupResponse::Registered(target))
     }
 
     fn apply(&mut self, policy: CgroupPolicyRequest) -> Result<CgroupBindingStatus, RemoteError> {
@@ -329,7 +394,7 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
             previous.status.coverage_ready = false;
             previous.status.superseded_by_binding_id = Some(binding_id);
         }
-        self.status(binding_id).map_err(|error| {
+        let status = self.status(binding_id).map_err(|error| {
             failure(
                 "commit_indeterminate",
                 format!(
@@ -337,7 +402,14 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                     commit.generation, error.message
                 ),
             )
-        })
+        })?;
+        if self.provider.observed_mode() && !status.coverage_ready {
+            return Err(failure(
+                "commit_indeterminate",
+                "observed target could not be verified after activation; query binding",
+            ));
+        }
+        Ok(status)
     }
 
     fn status(&mut self, id: Uuid) -> Result<CgroupBindingStatus, RemoteError> {
@@ -373,6 +445,59 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
         self.audit.annotate(&mut status);
         Ok(status)
     }
+}
+
+fn observed_target(target: CgroupTarget) -> ObservedCgroupTarget {
+    ObservedCgroupTarget {
+        registration_id: target.registration_id,
+        kernel_boot_id: target.kernel_boot_id,
+        hierarchy: target.hierarchy,
+        cgroup_id: target.cgroup_id,
+        root_level: target.root_level,
+        include_descendants: target.include_descendants,
+        file_view_generation: target.file_view_generation,
+        additional_attributes: Some(CgroupAdditionalAttributes {
+            kubernetes: KubernetesCgroupIdentity {
+                pod_uid: target.pod_uid,
+                container_id: target.container_id,
+            },
+        }),
+    }
+}
+
+fn observed_binding(status: CgroupBindingStatus) -> CgroupBindingStatus<ObservedCgroupTarget> {
+    CgroupBindingStatus {
+        target: observed_target(status.target),
+        binding_id: status.binding_id,
+        policy_id: status.policy_id,
+        policy_revision: status.policy_revision,
+        coverage_mode: status.coverage_mode,
+        superseded_by_binding_id: status.superseded_by_binding_id,
+        generation: status.generation,
+        state: status.state,
+        policy_committed: status.policy_committed,
+        coverage_ready: status.coverage_ready,
+        audit_ready: status.audit_ready,
+        gaps: status.gaps,
+    }
+}
+
+fn observed_response(response: CgroupResponse) -> CgroupResponse {
+    CgroupResponse::Observed(match response {
+        CgroupResponse::Registered(target) => {
+            ObservedCgroupResponse::Registered(observed_target(target))
+        }
+        CgroupResponse::Binding(status) => {
+            ObservedCgroupResponse::Binding(observed_binding(status))
+        }
+        CgroupResponse::Bindings(statuses) if !statuses.is_empty() => {
+            ObservedCgroupResponse::Bindings(statuses.into_iter().map(observed_binding).collect())
+        }
+        CgroupResponse::Detached(status) => {
+            ObservedCgroupResponse::Detached(observed_binding(status))
+        }
+        other => return other,
+    })
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -475,6 +600,7 @@ fn guard_error(error: GuardError) -> RemoteError {
         GuardError::StaleGeneration => "generation_conflict",
         GuardError::NotFound => "not_found",
         GuardError::Identity(_) => "target_stale",
+        GuardError::ObservationUnavailable(_) => "target_identity_unavailable",
         GuardError::InvalidFile(_) => "unsupported_policy",
         GuardError::Validation(_) => "invalid_request",
         GuardError::Io(_) => "file_view_unavailable",

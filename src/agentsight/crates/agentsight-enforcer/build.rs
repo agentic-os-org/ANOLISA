@@ -5,6 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=CLANG");
     println!("cargo:rerun-if-changed=bpf/cgroup_file_guard.bpf.c");
     println!("cargo:rerun-if-changed=bpf/cgroup_identity.bpf.c");
+    println!("cargo:rerun-if-changed=bpf/cgroup_observed.bpf.c");
     println!("cargo:rerun-if-changed=bpf/file_identity.bpf.c");
     if env::var_os("CARGO_FEATURE_CGROUP_FILE_GUARD").is_none() {
         return Ok(());
@@ -48,7 +49,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("unsupported cgroup-file-guard architecture".into()),
     };
     let clang = env::var_os("CLANG").unwrap_or_else(|| "clang".into());
-    for source in ["cgroup_file_guard", "cgroup_identity", "file_identity"] {
+    for source in [
+        "cgroup_file_guard",
+        "cgroup_identity",
+        "file_identity",
+        "cgroup_observed",
+    ] {
         let mut compiler = Command::new(&clang);
         if source == "cgroup_file_guard" && rename_has_flags {
             compiler.arg("-DRENAME_HAS_FLAGS");
