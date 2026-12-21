@@ -84,7 +84,7 @@ def _successful_stdout(
         return None
     if result.returncode != 0:
         return None
-    stdout = result.stdout.strip()
+    stdout = result.stdout.rstrip("\r\n")
     if empty_as_none and not stdout:
         return None
     return stdout
