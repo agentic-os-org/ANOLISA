@@ -40,6 +40,8 @@ class PreLineBreakInputTests(unittest.TestCase):
             ("<code><span>a<br></span><span>  b</span></code>", "a\n  b"),
             ("<code>a<br><br>b\n\n  c  \nd</code>", "a\n\nb\n\n  c  \nd"),
             ("<code>a\n  b</code>", "a\n  b"),
+            ("<code>a\r\n  b\r\n\r\nc</code>", "a\n  b\n\nc"),
+            ("<code>a\r  b<br>c</code>", "a\n  b\nc"),
         ):
             with self.subTest(source=source):
                 pre = self._converter_input(f"<pre>{source}</pre>").find("pre")
@@ -72,6 +74,14 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             path = Path(folder) / "page.md"
             self.crawl_docs.save_markdown_file(page, path)
             return path.read_text(encoding="utf-8")
+
+    def test_cached_command_has_one_break_per_source_newline(self) -> None:
+        for newline in ("\r\n", "\r", "\n"):
+            with self.subTest(newline=newline):
+                content = self._saved(
+                    f"<pre><code>run \\{newline}  --flag{newline}</code></pre>"
+                )
+                self.assertEqual(content.split("```")[1], "\nrun \\\n  --flag\n")
 
     def test_saved_shell_continuation_still_runs(self) -> None:
         for line_break in ("<br>", "<br/>", "\n"):
