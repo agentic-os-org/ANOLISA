@@ -106,6 +106,7 @@ fn main() -> anyhow::Result<()> {
                             policy_revision: "fixture".into(),
                             expected_generation: expected,
                             policy_mode: agentsight_enforcement_protocol::PolicyMode::Enforce,
+                            coverage_mode: Default::default(),
                             file_protection_policy: serde_json::from_value(
                                 request["policy"].clone(),
                             )?,

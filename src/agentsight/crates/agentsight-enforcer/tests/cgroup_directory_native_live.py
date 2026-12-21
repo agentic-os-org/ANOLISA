@@ -55,7 +55,7 @@ def verify(binary, hierarchy='v1_memory', mount=Path('/sys/fs/cgroup/memory')):
 
     def call(operation):
         payload = {'protocol_version': 5, 'request_id': str(uuid.uuid4()), 'command': {
-            'command': 'cgroup', 'params': {'version': 2, 'operation': operation}}}
+            'command': 'cgroup', 'params': {'operation': operation}}}
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
             stream.settimeout(5)
             stream.connect(str(path))
@@ -116,7 +116,8 @@ def verify(binary, hierarchy='v1_memory', mount=Path('/sys/fs/cgroup/memory')):
         wait_worker()
         caps = body(call({'command': 'get_capabilities'}))
         record('operation_specific_directory_delete_capability', caps, caps['directory_tree_delete_protection']
-               and not caps['file_read_protection'] and not caps['ordinary_write_protection'])
+               and caps['cgroup']['delete'] and caps['cgroup']['coverage_modes'] == ['file_syscalls']
+               and 'version' not in caps and 'file_read_protection' not in caps)
         register = {'command': 'register_cgroup_target', 'params': {key: target[key] for key in ['kernel_boot_id', 'hierarchy', 'cgroup_id']}}
         registered = body(call(register))
         policy = {'registration_id': registered['registration_id'], 'binding_id': str(uuid.uuid4()),

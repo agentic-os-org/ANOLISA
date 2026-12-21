@@ -5,10 +5,15 @@ use super::{CgroupProvider, CgroupRuntime, failure};
 pub trait CgroupExecution: Send {
     /// 失败或响应未知时不得生成新绑定、回退PID或撤销原策略。
     fn execute(&mut self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError>;
+    /// 持有者空闲时有界处理审计；默认不触碰未接入的执行者。
+    fn tick(&mut self) {}
 }
 impl<P: CgroupProvider> CgroupExecution for CgroupRuntime<P> {
     fn execute(&mut self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError> {
         self.dispatch(request)
+    }
+    fn tick(&mut self) {
+        self.refresh_audit();
     }
 }
 use crate::{BackendError, EnforcementBackend, SubscriberClass};

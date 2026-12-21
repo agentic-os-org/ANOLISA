@@ -40,9 +40,11 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         (run / 'result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
         print(json.dumps(report['checks'][-1], ensure_ascii=False), flush=True)
 
-    def call(operation, version=2, outer=5):
+    def call(operation, extra_params=None, outer=5):
         request = {'protocol_version': outer, 'request_id': str(uuid.uuid4()), 'command': {
-            'command': 'cgroup', 'params': {'version': version, 'operation': operation}}}
+            'command': 'cgroup', 'params': {'operation': operation}}}
+        if extra_params:
+            request['command']['params'].update(extra_params)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
             stream.settimeout(5)
             stream.connect(str(path))
@@ -56,7 +58,7 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         response = json.loads(data.split(b'\n', 1)[0])
         if response['request_id'] != request['request_id']:
             # 旧外层版本在既有read_frame边界拒绝，契约允许invalid_frame使用全零ID。
-            if not (outer != 5 and response['request_id'] == str(uuid.UUID(int=0))
+            if not ((outer != 5 or extra_params) and response['request_id'] == str(uuid.UUID(int=0))
                     and response.get('result', {}).get('Err', {}).get('code') == 'invalid_frame'):
                 raise RuntimeError('response correlation mismatch')
         return response['result']
@@ -74,7 +76,7 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
             time.sleep(0.05)
         value = call({'command': 'get_capabilities'})
         caps = value['Ok']['data']['data']
-        record('native_capabilities_and_recovery_gap', value, caps['version'] == 2 and caps['kernel_enforcement']
+        record('native_capabilities_and_recovery_gap', value, 'version' not in caps and caps['cgroup']['read'] and caps['kernel_enforcement']
                and not caps['pinned_restart_recovery'] and 'restart_recovery_unavailable' in caps['gaps'])
         register = {'command': 'register_cgroup_target', 'params': {
             'kernel_boot_id': target['kernel_boot_id'], 'hierarchy': hierarchy, 'cgroup_id': target['cgroup_id']}}
@@ -92,8 +94,8 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         value = call(register)
         record('correct_optional_level_is_idempotent', value,
                value['Ok']['data']['data']['registration_id'] == registered['registration_id'])
-        value = call({'command': 'get_capabilities'}, version=1)
-        record('old_cgroup_subprotocol_rejected', value, value.get('Err', {}).get('code') == 'unsupported_protocol')
+        value = call({'command': 'get_capabilities'}, extra_params={'version': 2})
+        record('old_cgroup_numbered_request_rejected', value, value.get('Err', {}).get('code') == 'invalid_frame')
         value = call({'command': 'get_capabilities'}, outer=4)
         record('old_outer_version_rejected', value, value.get('Err', {}).get('code') == 'invalid_frame')
         policy = {'registration_id': registered['registration_id'], 'binding_id': str(uuid.uuid4()), 'policy_id': 'fixture',

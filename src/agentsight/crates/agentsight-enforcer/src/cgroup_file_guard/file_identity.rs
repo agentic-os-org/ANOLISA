@@ -81,7 +81,7 @@ pub fn inspect_file_objects(files: &[&File]) -> Result<Vec<FileObjectIdentity>, 
                 allocation_generation: number(&value[4..8]),
             };
             let metadata = file.metadata()?;
-            let device = (libc::major(metadata.dev()) << 20) | libc::minor(metadata.dev());
+            let device = encode_device(metadata.dev())?;
             if identity.inode != metadata.ino() || identity.device != device {
                 return Err(GuardError::Identity("FD and kernel file identity mismatch"));
             }
@@ -91,6 +91,17 @@ pub fn inspect_file_objects(files: &[&File]) -> Result<Vec<FileObjectIdentity>, 
     drop(link);
     Ok(result)
 }
+pub(super) fn encode_device(dev: u64) -> Result<u32, GuardError> {
+    let major = libc::major(dev);
+    let minor = libc::minor(dev);
+    if major >= 4096 || minor >= 1 << 20 {
+        return Err(GuardError::InvalidFile(
+            "device exceeds kernel identity encoding",
+        ));
+    }
+    Ok((major << 20) | minor)
+}
+
 pub(super) fn number(value: &[u8]) -> u32 {
     let mut bytes = [0; 4];
     bytes.copy_from_slice(value);

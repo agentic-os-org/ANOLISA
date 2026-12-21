@@ -30,6 +30,7 @@ def worker(base, group):
         raise OSError(ctypes.get_errno(), 'preexisting mapping fixture')
 
     extra_mappings = []
+    held_handles = {}
 
     def act(req):
         action = req['action']
@@ -68,6 +69,60 @@ def worker(base, group):
                 os.write(write_fd, b'x')
             elif action == 'held_truncate':
                 os.ftruncate(write_fd, 1)
+            elif action == 'prepare_held':
+                key = str(path)
+                if key in held_handles:
+                    raise ValueError('duplicate held fixture object')
+                held_handles[key] = os.open(key, os.O_RDWR if req.get('write') else os.O_RDONLY)
+            elif action == 'held_custom_read':
+                os.pread(held_handles[str(path)], 1, 0)
+            elif action == 'held_custom_write':
+                os.pwrite(held_handles[str(path)], b'x', 0)
+            elif action == 'held_custom_truncate':
+                os.ftruncate(held_handles[str(path)], 1)
+            elif action == 'burst_held_read':
+                count = int(req.get('count', 512))
+                if not 1 <= count <= 512:
+                    raise ValueError('bounded audit loss fixture')
+                denied = 0
+                for _ in range(count):
+                    try:
+                        os.pread(read_fd, 1, 0)
+                    except OSError as error:
+                        if error.errno != errno.EPERM:
+                            raise
+                        denied += 1
+                return {'ok': True, 'pid': os.getpid(), 'count': count, 'denied': denied}
+            elif action == 'held_pread':
+                os.pread(read_fd, 1, 0)
+            elif action == 'held_readv':
+                os.readv(read_fd, [bytearray(1)])
+            elif action == 'held_pwrite':
+                os.pwrite(write_fd, b'x', 0)
+            elif action == 'held_writev':
+                os.writev(write_fd, [b'x'])
+            elif action == 'open_truncate':
+                fd = os.open(str(path), os.O_WRONLY | os.O_TRUNC)
+                os.close(fd)
+            elif action == 'list':
+                os.listdir(str(path))
+            elif action == 'metadata':
+                os.stat(str(path))
+                os.chmod(str(path), 0o600)
+                os.chown(str(path), os.geteuid(), os.getegid())
+            elif action == 'bench_io':
+                count = int(req.get('count', 200))
+                if count < 1 or count > 1000:
+                    raise ValueError('small I/O observation limit')
+                fd = os.open(str(path), os.O_RDONLY)
+                try:
+                    started = time.perf_counter()
+                    for _ in range(count):
+                        os.pread(fd, 1, 0)
+                    elapsed = (time.perf_counter() - started) * 1_000_000_000
+                finally:
+                    os.close(fd)
+                return {'ok': True, 'pid': os.getpid(), 'ns_per_call': elapsed / count}
             elif action == 'mmap':
                 fd = write_fd if req.get('write') else read_fd
                 prot = 2 if req.get('write') else 1
@@ -93,6 +148,9 @@ def worker(base, group):
             elif action == 'mprotect':
                 if libc.mprotect(dormant, 4096, 1):
                     raise OSError(ctypes.get_errno(), 'mprotect')
+            elif action == 'legacy_mmap_read':
+                # 新原生读写夹具在apply前先调用mprotect，把自有dormant映射设为可读。
+                ctypes.string_at(dormant, 1)
             elif action == 'legacy_mmap_write':
                 ctypes.memmove(legacy_writable, b'Z', 1)
             elif action == 'migrate':
@@ -139,6 +197,8 @@ def worker(base, group):
     libc.munmap(legacy_writable, 4096)
     os.close(read_fd)
     os.close(write_fd)
+    for fd in held_handles.values():
+        os.close(fd)
 
 
 class Process:

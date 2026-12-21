@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 
 use agentsight_enforcement_protocol::{
-    CGROUP_CONTROL_VERSION, CgroupBindingState, CgroupBindingStatus, CgroupCapabilities,
-    CgroupHierarchy, CgroupOperation, CgroupPolicyRequest, CgroupRequest, CgroupResponse,
-    CgroupTarget, RemoteError,
+    CgroupBindingState, CgroupBindingStatus, CgroupCapabilities, CgroupCoverageMode,
+    CgroupFileCapabilities, CgroupHierarchy, CgroupOperation, CgroupPolicyRequest, CgroupRequest,
+    CgroupResponse, CgroupTarget, RemoteError,
 };
 use uuid::Uuid;
 
+mod audit;
+use audit::AuditState;
 mod backend;
 mod config;
 pub mod holder;
@@ -34,7 +36,7 @@ pub trait CgroupProvider: Send {
     ) -> Result<RegisteredCgroup, RemoteError>;
     /// 该登记的正确业务文件根视图。
     fn view(&mut self, target: &CgroupTarget) -> Result<RegisteredFileView, RemoteError>;
-    /// 受信完整任务集合的已有映射及异步操作准入校验；不能仅扫一个 PID。
+    /// 按声明的模式核验准入；full读写须证明完整映射范围，不能用局部PID扫描替代。
     fn preflight(
         &mut self,
         target: &CgroupTarget,
@@ -53,6 +55,7 @@ pub trait CgroupProvider: Send {
 struct Record {
     status: CgroupBindingStatus,
     last_request: CgroupPolicyRequest,
+    transaction_id: Uuid,
 }
 
 /// 带生命周期记录和幂等处理的实际控制核心；由同内核受信常驻持有者管理。
@@ -65,6 +68,7 @@ pub struct CgroupRuntime<P> {
     released: Vec<Uuid>,
     metadata_bytes: usize,
     worker_restart_recovery: bool,
+    audit: AuditState,
 }
 
 impl<P: CgroupProvider> CgroupRuntime<P> {
@@ -79,6 +83,7 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
             released: Vec::new(),
             metadata_bytes: 0,
             worker_restart_recovery: false,
+            audit: AuditState::default(),
         })
     }
 
@@ -102,29 +107,37 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                 error.to_string(),
             )
         })?;
+        self.refresh_audit();
         match request.operation {
             CgroupOperation::GetCapabilities => {
                 Ok(CgroupResponse::Capabilities(CgroupCapabilities {
-                    version: CGROUP_CONTROL_VERSION,
+                    cgroup: CgroupFileCapabilities {
+                        read: self.worker_restart_recovery,
+                        write: self.worker_restart_recovery,
+                        delete: self.worker_restart_recovery,
+                        coverage_modes: if self.worker_restart_recovery {
+                            vec![CgroupCoverageMode::FileSyscalls]
+                        } else {
+                            Vec::new()
+                        },
+                    },
                     hierarchies: vec![CgroupHierarchy::V1Memory, CgroupHierarchy::V2Unified],
                     target_registration: true,
                     file_resolution: true,
                     kernel_enforcement: true,
                     exact_file_delete_protection: self.worker_restart_recovery,
                     directory_tree_delete_protection: self.worker_restart_recovery,
-                    file_read_protection: false,
-                    ordinary_write_protection: false,
                     include_descendants: true,
                     directory_tree: false,
                     pinned_restart_recovery: false,
                     enforcer_restart_recovery: self.worker_restart_recovery,
-                    audit_ready: false,
+                    audit_ready: self.audit.ready(),
                     gaps: vec![
                         "directory_tree_partially_supported".into(),
                         "restart_recovery_unavailable".into(),
                         "mapping_preflight_unavailable".into(),
                         "nonfreezing_admission_unavailable".into(),
-                        "audit_unavailable".into(),
+                        self.audit.gap().into(),
                     ],
                 }))
             }
@@ -176,6 +189,12 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                 }
                 Ok(CgroupResponse::Bindings(statuses))
             }
+            CgroupOperation::GetCgroupAudit {
+                after_sequence,
+                limit,
+            } => self
+                .audit_page(after_sequence, limit)
+                .map(CgroupResponse::Audit),
             CgroupOperation::DetachCgroupFilePolicy(request) => {
                 let record = self
                     .records
@@ -245,16 +264,9 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
         let policy_bytes = serde_json::to_vec(&policy)
             .map_err(|error| failure("invalid_request", error.to_string()))?
             .len();
-        let replaced_bytes = self.records.get(&policy.binding_id).map_or(0, |record| {
-            serde_json::to_vec(&record.last_request).map_or(0, |data| data.len())
-        });
-        let next_bytes = self
-            .metadata_bytes
-            .saturating_sub(replaced_bytes)
-            .saturating_add(policy_bytes);
-        if next_bytes > 512 * 1024
-            || (!self.records.contains_key(&policy.binding_id) && self.records.len() >= 256)
-        {
+        // Retry已提前返回；新版本使用新ID，不会覆盖现有Record或再次序列化旧策略。
+        let next_bytes = self.metadata_bytes.saturating_add(policy_bytes);
+        if next_bytes > 512 * 1024 || self.records.len() >= 256 {
             return Err(failure(
                 "capacity_exceeded",
                 "binding metadata budget exhausted; no policy changed",
@@ -282,22 +294,32 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
             binding_id: policy.binding_id,
             policy_id: policy.policy_id.clone(),
             policy_revision: policy.policy_revision.clone(),
+            coverage_mode: policy.coverage_mode,
             superseded_by_binding_id: None,
             generation: commit.generation,
             state: CgroupBindingState::Enforced,
             policy_committed: true,
             coverage_ready: true,
             audit_ready: false,
-            gaps: vec!["audit_unavailable".into()],
+            gaps: match policy.coverage_mode {
+                CgroupCoverageMode::Full => Vec::new(),
+                CgroupCoverageMode::FileSyscalls => vec![
+                    "existing_memory_mappings_outside_scope".into(),
+                    "asynchronous_io_outside_scope".into(),
+                    "preauthorized_inflight_operations_outside_scope".into(),
+                ],
+            },
         };
         self.generations
             .insert(policy.registration_id, commit.generation);
         self.metadata_bytes = next_bytes;
+        let binding_id = status.binding_id;
         self.records.insert(
-            policy.binding_id,
+            binding_id,
             Record {
-                status: status.clone(),
+                status,
                 last_request: policy,
+                transaction_id: commit.transaction_id,
             },
         );
         // 只有内核切换成功后才将旧版本记为终态；准备或安装失败不会改旧状态。
@@ -305,9 +327,9 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
             previous.status.state = CgroupBindingState::Superseded;
             previous.status.policy_committed = false;
             previous.status.coverage_ready = false;
-            previous.status.superseded_by_binding_id = Some(status.binding_id);
+            previous.status.superseded_by_binding_id = Some(binding_id);
         }
-        self.status(status.binding_id).map_err(|error| {
+        self.status(binding_id).map_err(|error| {
             failure(
                 "commit_indeterminate",
                 format!(
@@ -347,7 +369,9 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                 record.status.gaps.push("runtime_coverage_degraded".into());
             }
         }
-        Ok(record.status.clone())
+        let mut status = record.status.clone();
+        self.audit.annotate(&mut status);
+        Ok(status)
     }
 }
 

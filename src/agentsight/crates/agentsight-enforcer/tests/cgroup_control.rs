@@ -83,7 +83,7 @@ fn new_commands_are_reachable_but_never_create_fake_pid_bindings() {
     let worker = thread::spawn(move || service.serve_until(&worker_stop).unwrap());
     let client = EnforcementClient::new(&path).with_timeout(Duration::from_secs(2));
     let capabilities = client.cgroup_capabilities().unwrap();
-    assert_eq!(capabilities.version, CGROUP_CONTROL_VERSION);
+    assert_eq!(capabilities.cgroup, CgroupFileCapabilities::default());
     assert!(
         !capabilities.target_registration
             && !capabilities.file_resolution
@@ -121,6 +121,7 @@ fn new_commands_are_reachable_but_never_create_fake_pid_bindings() {
             policy_revision: "revision-1".into(),
             expected_generation: 0,
             policy_mode: PolicyMode::Enforce,
+            coverage_mode: Default::default(),
             file_protection_policy: FileProtectionPolicy {
                 version: 1,
                 topology_mode: FileProtectionTopologyMode::StaticAtApply,
@@ -149,15 +150,16 @@ fn new_commands_are_reachable_but_never_create_fake_pid_bindings() {
             matches!(client.cgroup(CgroupRequest::new(operation)), Err(EnforcementError::Remote { code, .. }) if code == "unsupported_environment")
         );
     }
-    let request = Request::new(Command::Cgroup(CgroupRequest {
-        version: 1,
-        operation: CgroupOperation::GetCapabilities,
-    }));
+    let mut request = serde_json::to_value(Request::new(Command::Cgroup(CgroupRequest::new(
+        CgroupOperation::GetCapabilities,
+    ))))
+    .unwrap();
+    request["command"]["params"]["version"] = 2.into();
     let mut stream = UnixStream::connect(&path).unwrap();
     write_frame(&mut stream, &request).unwrap();
     let response: Response = read_frame(&mut BufReader::new(stream)).unwrap().unwrap();
-    assert_eq!(response.request_id, request.request_id);
-    assert_eq!(response.result.unwrap_err().code, "unsupported_protocol");
+    assert_eq!(response.request_id, Uuid::nil());
+    assert_eq!(response.result.unwrap_err().code, "invalid_frame");
     let request = Request::new(Command::Cgroup(CgroupRequest::new(
         CgroupOperation::GetBinding {
             binding_id: Uuid::nil(),
