@@ -118,8 +118,11 @@ else
   fi
   export PATH="$HOME/.qwenpaw/bin:$PATH"
   # 写入 bashrc（如果还没有的话）
-  if ! grep -q '.qwenpaw/bin' "$HOME/.bashrc" 2>/dev/null; then
-    echo 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"
+  if ! grep -qF -- '.qwenpaw/bin' "$HOME/.bashrc" 2>/dev/null; then
+    if [ -s "$HOME/.bashrc" ] && [ -n "$(tail -c 1 "$HOME/.bashrc")" ]; then
+      printf '\n' >> "$HOME/.bashrc"
+    fi
+    printf '%s\n' 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"
   fi
   echo "  安装完成: $(qwenpaw --version 2>/dev/null || echo '请重新打开终端')"
 fi
