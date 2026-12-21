@@ -238,7 +238,7 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 
 ### 4.1 Kubernetes 无额外 cgroupfs 挂载的目标登记
 
-当 sidecar 无法打开业务 cgroup 目录时，可使用 `register_observed_cgroup_target`。此模式只支持一个 `v1_memory` 业务容器根，要求 Sight 与目标处在同一内核、同一 Pod 的直接子 cgroup 中，支持 `pod<UUID>` 父目录和 containerd 的完整实例 ID 命名。不要求新增 cgroupfs 挂载、共享 PID namespace 或传递 cgroup 目录 FD。非 Kubernetes 部署及 `v2_unified` 仍使用目录对象登记；原有登记和 PID 接口不变。
+当 sidecar 无法打开业务 cgroup 目录时，可使用 `register_observed_cgroup_target`。此模式支持同一可信 Pod 和文件视图内互不重叠的 `v1_memory` 业务容器根，每个根独立登记且最多有一份活动策略。Sight 与目标须处在同一内核、同一 Pod 的直接子 cgroup 中，支持 `pod<UUID>` 父目录和 containerd 的完整实例 ID 命名。不要求新增 cgroupfs 挂载、共享 PID namespace 或传递 cgroup 目录 FD。非 Kubernetes 部署及 `v2_unified` 仍使用目录对象登记；原有登记和 PID 接口不变。
 
 **调用位置：**沿用 §2 的私有 enforcer Unix Socket（默认 `/run/agentsight/enforcer.sock`，由 `AGENTSIGHT_ENFORCER_SOCKET` 配置），外层 `protocol_version` 为 `5`，`command.command` 为 `cgroup`，不传 `command.params.version`。新操作名放在 `command.params.operation.command`，参数放在 `command.params.operation.params`。不新增 HTTP 路由；实际发送为一行 JSON 加换行。
 
@@ -284,7 +284,7 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 
 **回包及策略：**可信核验成功后，沿用 §4 的成功封装：`result.Ok.response` 为 `cgroup`，`result.Ok.data.response` 为 `registered`。载荷 `result.Ok.data.data` 返回核验后的通用字段及部署属性，以及 Sight 分配的 `registration_id`、`include_descendants: true` 和非零 `file_view_generation`。绑定状态的 `target` 使用同一目标结构；旧目录登记和旧绑定回包不变。同一仍有效实例重试返回原登记 ID，容器换代必须重新登记。调用方核对回包后，用 `registration_id` 调 §5 的 `apply_cgroup_file_policy`，不重复传目标字段；普通读写显式传 `coverage_mode: "file_syscalls"`。只有查询或提交回包确认实例、策略、模式和代际匹配，且 `state: "enforced"`、`coverage_ready: true`，才标记防护生效。
 
-**身份与换代：**调用方在探针观测前后复核具名 Pod 的 UID 和容器实例；观测不完整或发现换代时不发送。Sight 必须可信核验同内核、同层级的实际业务根及其存活状态，并在激活策略时保证不会绑定到已换代对象；不能仅凭这些字段或 Kubernetes 状态激活。无法可信确认返回 `target_identity_unavailable`，确认目标已换代返回 `target_stale`，不提交新策略。容器重建时，按 §7 用旧 `registration_id`、`binding_id`、`expected_generation` 精确解绑并释放旧登记，再重新观测、登记和下发。watch 断线或 调用方重启先重新查询具名 Pod 并核对已有绑定；提交超时先对账，不视为未提交。
+**身份与换代：**调用方在探针观测前后复核具名 Pod 的 UID 和容器实例；观测不完整或发现换代时不发送。Sight 必须可信核验同内核、同层级的实际业务根及其存活状态，并在激活策略时保证不会绑定到已换代对象；不能仅凭这些字段或 Kubernetes 状态激活。无法可信确认返回 `target_identity_unavailable`，确认目标已换代返回 `target_stale`，不提交新策略。容器重建且新实例具有不同的、经核验且不重叠的根时，可先登记新根并确认新策略生效，再按 §7 用旧 `registration_id`、`binding_id`、`expected_generation` 精确解绑并释放旧登记。旧解绑或释放失败不阻塞新根登记和策略下发，也不会撤销新策略；调用方需继续对账和重试旧清理。最多保留八个根槽位（含历史根），释放登记不立即回收槽位；容量不足仍返回 `capacity_exceeded`。watch 断线或调用方重启时，先重新查询具名 Pod 并核对已有绑定。提交超时先对账，不视为未提交。
 
 **部署侧配置：**在 `AGENTSIGHT_CGROUP_CONFIG` 指定的私有文件中保留 `version: 1` 和 `trusted_uid`，用 `observed_kubernetes` 对象替代 `targets`，两者不得混用。`observed_kubernetes` 包含 `pod_uid`（部署侧可信 Pod UID）、`view`（共享业务文件视图在 Sight 中的绝对路径）、`file_view_generation`（非零整数）。不接受请求指定文件视图，不支持该模式的 `pin_directory` 或整个 sidecar 重启恢复。检查、提交前复核和查询都在 Sight 内完成；探针最多检查 64 个直接子 cgroup，遍历不完整、目标归属无法核验或对象已换代时拒绝。已有规则不按 Kubernetes 字符串拦截。
 

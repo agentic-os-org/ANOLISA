@@ -131,21 +131,34 @@ def verify(pod, directory, binary):
             file.write_text('replacement fixture')
             nested.rmdir()
             target.rmdir()
-            state = success(call(sock, 'get_binding', {'binding_id': active['binding_id']}), 'binding')
+            old_query = {'binding_id': active['binding_id']}
+            old_release = {'registration_id': registered['registration_id']}
+            state = success(call(sock, 'get_binding', old_query), 'binding')
             assert state['state'] == 'degraded' and not state['coverage_ready'], state
             assert call(sock, 'register_observed_cgroup_target', sample)['Err']['code'] == 'target_stale'
+            wrong_generation = active | {'expected_generation': active['expected_generation'] + 1}
+            assert call(sock, 'detach_cgroup_file_policy', wrong_generation)['Err']['code'] == 'generation_conflict'
+            assert call(sock, 'release_cgroup_target', old_release)['Err']['code'] == 'binding_conflict'
+
             replacement.mkdir()
             assert actor(replacement, 'read') == 0
-            success(call(sock, 'detach_cgroup_file_policy', active), 'detached')
-            success(call(sock, 'release_cgroup_target', {'registration_id': registered['registration_id']}), 'released')
-            new = success(call(sock, 'register_observed_cgroup_target', request(replacement)), 'registered')
+            replacement_request = request(replacement)
+            new = success(call(sock, 'register_observed_cgroup_target', replacement_request), 'registered')
             assert new['registration_id'] != registered['registration_id']
+            assert new == success(call(sock, 'register_observed_cgroup_target', replacement_request), 'registered')
             current = install(new['registration_id'])
+            old = success(call(sock, 'get_binding', old_query), 'binding')
+            assert old['state'] == 'degraded' and old['policy_committed'], old
+            for operation in ('read', 'write', 'delete'):
+                assert actor(replacement, operation) == errno.EPERM, operation
+
+            success(call(sock, 'detach_cgroup_file_policy', active), 'detached')
+            success(call(sock, 'release_cgroup_target', old_release), 'released')
             success(call(sock, 'detach_cgroup_file_policy', active), 'detached')
             assert actor(replacement, 'read') == errno.EPERM
             success(call(sock, 'detach_cgroup_file_policy', current), 'detached')
             assert actor(replacement, 'read') == 0
-            print('PASS: hidden cgroupfs, isolated business PID namespace, real v1 read/write/delete denial, descendants, non-targets, stale target and replacement')
+            print('PASS: hidden cgroupfs, real v1 read/write/delete denial, descendants, non-target access, replacement enforcement despite failed old cleanup, and isolated late detach')
         except BaseException:
             log.seek(0)
             sys.stderr.write(log.read())
