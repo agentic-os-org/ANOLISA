@@ -1541,6 +1541,9 @@ def tail_file(path, max_bytes=4000):
     except FileNotFoundError:
         # The gateway may rotate its fallback log while we report diagnostics.
         return ""
+    except OSError as exc:
+        print(f"Cannot read gateway log: {exc}", file=sys.stderr)
+        return ""
 
 
 def gateway_port_listeners(args):
@@ -1572,7 +1575,7 @@ def gateway_port_listeners(args):
             if fuser_cmd
             else None
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         result = None
 
     if result is not None:
@@ -1594,7 +1597,7 @@ def gateway_port_listeners(args):
             timeout=args.gateway_status_timeout,
             capture_output=True,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         return []
     return _parse_pids(result.stdout)
 
@@ -1610,7 +1613,7 @@ def process_command(pid):
             errors="replace",
             timeout=5,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         return ""
     return (result.stdout or "").strip()
 
