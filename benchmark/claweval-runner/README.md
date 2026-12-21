@@ -321,6 +321,11 @@ On POSIX systems, both launchers parse quoted arguments and escaped spaces in a 
 | `claw-eval-mock-<task_id>` | Mock services (email, calendar, etc.) running on host | `gmail_list_messages`, `calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | Sandbox bridge routing to Docker container | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` |
 
+For native mock calls, the converted trace records HTTP 4xx and 5xx failures
+in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
+A connection failure counts as 500. The tool still returns the original text.
+An HTTP 200 response with an `error` field alone remains a successful dispatch.
+
 Declared task services start even when `health_check` is omitted or empty.
 Without a health URL, readiness is not probed; include one when the evaluation
 must wait for service readiness. Services with a health URL retain health-based reuse.
