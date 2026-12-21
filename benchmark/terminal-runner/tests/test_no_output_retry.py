@@ -90,6 +90,46 @@ def _run_loop(
     return result, commands
 
 
+@pytest.mark.parametrize(("text", "batch_size"), [("x", 64), ("页", 22)])
+def test_large_command_batches_keep_the_next_turn_within_the_argument_limit(
+    runner: Any, text: str, batch_size: int,
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "fixture"
+    commands = [f"printf item-{index:02d}" for index in range(batch_size)]
+    reply = "\n".join(f"```bash\n{command}\n```" for command in commands)
+    agent._sync_run_openclaw = Mock(side_effect=[_reply(reply), _reply("TASK_COMPLETE")])
+    stdout = text * 2000
+    diagnostic = "last command diagnostic"
+    agent._env_exec = AsyncMock(side_effect=[
+        types.SimpleNamespace(exit_code=0, stdout=stdout, stderr="")
+        for _ in commands[:-1]
+    ] + [types.SimpleNamespace(exit_code=7, stdout=stdout, stderr=diagnostic)])
+
+    result = asyncio.run(agent._run_agent_loop("fixture task", object()))
+
+    assert result["returncode"] == 0
+    assert len(result["harbor_executions"]) == batch_size
+    assert result["harbor_executions"][-1]["stdout"] == stdout
+    cmd = agent._sync_run_openclaw.call_args.args[0]
+    message = cmd[cmd.index("--message") + 1]
+    assert len(message.encode("utf-8")) < 128 * 1024
+    assert "... (truncated)" in message
+    assert all(f"Command: {command}\nExit code:" in message for command in commands)
+    assert "Exit code: 7" in message and diagnostic in message
+    assert message.endswith("or say TASK_COMPLETE if done.")
+
+
+def test_short_followup_keeps_its_full_text(runner: Any) -> None:
+    agent = runner.OpenClawExternalAgent()
+    row = "Command: printf ok\nExit code: 0\nOutput:\nok\nErrors:\n"
+    assert agent._build_followup_instruction([row], "fixture task") == (
+        f"Results of your commands:\n\n{row}\n\n"
+        "Continue with more bash commands in ```bash``` code blocks, "
+        "or say TASK_COMPLETE if done."
+    )
+
+
 def test_mirrored_exec_is_relayed_once_per_call_id(runner: Any) -> None:
     command = "printf x >> result"
     call = {"name": "exec", "arguments": {"command": command}}

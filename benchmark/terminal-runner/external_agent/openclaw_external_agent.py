@@ -520,6 +520,8 @@ class OpenClawExternalAgent(BaseAgent):
     _MAX_EXEC_STDERR_CHARS: int = 1000
     _MAX_CMD_OUTPUT_CHARS: int = 2000
     _MAX_ERROR_OUTPUT_CHARS: int = 500
+    # Keep the single --message argument below Linux's 128 KiB limit.
+    _MAX_FOLLOWUP_BYTES: int = 96 * 1024
     _DEBUG_OUTPUT_CHARS: int = 500
     _DEBUG_TEXT_CHARS: int = 300
 
@@ -1129,11 +1131,39 @@ class OpenClawExternalAgent(BaseAgent):
     def _build_followup_instruction(
         self, cmd_outputs: list[str], original_task: str,
     ) -> str:
-        return (
-            f"Results of your commands:\n\n{chr(10).join(cmd_outputs)}\n\n"
-            "Continue with more bash commands in ```bash``` code blocks, "
+        prefix = "Results of your commands:\n\n"
+        suffix = (
+            "\n\nContinue with more bash commands in ```bash``` code blocks, "
             "or say TASK_COMPLETE if done."
         )
+        rows = [row.encode("utf-8") for row in cmd_outputs]
+        budget = self._MAX_FOLLOWUP_BYTES - len(prefix) - len(suffix)
+        if sum(map(len, rows)) + max(len(rows) - 1, 0) <= budget:
+            return prefix + "\n".join(cmd_outputs) + suffix
+
+        omitted = "\n... (additional command results omitted)"
+        marker = "\n... (truncated)\n"
+        # Reserve space for useful headers and diagnostics rather than letting
+        # the first large result consume all of the feedback budget.
+        visible = min(len(rows), (budget - len(omitted)) // 256)
+        remaining = budget - max(visible - 1, 0)
+        if visible < len(rows):
+            remaining -= len(omitted)
+        excerpts = []
+        for index, row in enumerate(rows[:visible]):
+            share = remaining // (visible - index)
+            if len(row) <= share:
+                excerpt = row.decode("utf-8")
+            else:
+                head = (share - len(marker)) // 2
+                tail = share - len(marker) - head
+                excerpt = (
+                    row[:head].decode("utf-8", errors="ignore") + marker
+                    + row[-tail:].decode("utf-8", errors="ignore")
+                )
+            excerpts.append(excerpt)
+            remaining -= len(excerpt.encode("utf-8"))
+        return prefix + "\n".join(excerpts) + (omitted if visible < len(rows) else "") + suffix
 
     # ==================================================================
     # Skill hint loading (per-task hints for the agent)
