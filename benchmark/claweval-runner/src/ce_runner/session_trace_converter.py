@@ -312,6 +312,24 @@ def parse_openclaw_arguments(args_value: Any) -> dict:
     return {}
 
 
+def _mock_error_status(details: Any, call_name: str) -> int | None:
+    """OpenClaw records MCP errors in details even when isError is false."""
+    if not isinstance(details, dict) or details.get("status") != "error":
+        return None
+    server = details.get("mcpServer")
+    tool = details.get("mcpTool")
+    if (
+        not isinstance(server, str)
+        or not server.startswith("ce-mock-")
+        or not isinstance(tool, str)
+        or call_name != f"{server}__{tool}"
+    ):
+        return None
+    data = details.get("structuredContent")
+    status = data.get("clawEvalStatus") if isinstance(data, dict) else None
+    return status if isinstance(status, int) and 400 <= status < 600 else 500
+
+
 def derive_response_status(response_body: Any, is_error: bool) -> int:
     """Derive the HTTP response status for a tool_dispatch event.
 
@@ -684,7 +702,9 @@ def convert_session_to_trace(
         elif role == "toolResult":
             # Convert tool result to tool_result block in a user message
             tool_call_id = msg.get("toolCallId", "")
-            is_error = msg.get("isError", False)
+            call_name = tool_call_map.get(tool_call_id, {}).get("name", "")
+            mock_error = _mock_error_status(msg.get("details"), call_name)
+            is_error = msg.get("isError", False) or mock_error is not None
 
             result_content = [
                 {"type": "text", "text": block.get("text", "")}
@@ -718,7 +738,9 @@ def convert_session_to_trace(
                 tc_info["result"] = result_text
                 # A single block is the joined body. For multiple blocks a
                 # validation error can be in one block or span several.
-                if len(result_content) > 1 and any(
+                if mock_error is not None:
+                    tc_info["response_status"] = mock_error
+                elif len(result_content) > 1 and any(
                     derive_response_status(block["text"], is_error) == 422
                     for block in result_content
                 ):

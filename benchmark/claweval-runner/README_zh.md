@@ -301,6 +301,11 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `claw-eval-mock-<task_id>` | 运行在宿主机上的 Mock 服务(邮件、日历等) | `gmail_list_messages`、`calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | 路由到 Docker 容器的 sandbox 桥接 | `Bash`、`Read`、`Write`、`Edit`、`Glob`、`Grep` |
 
+使用原生模拟工具时，如果 OpenClaw 保留了 MCP 错误详情，转换器会把
+HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
+500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段
+就被判定为调用失败。
+
 任务声明的服务即使省略或留空 `health_check` 也会启动。没有健康检查 URL
 时不探测就绪状态；评测需要等待服务就绪时应提供该 URL。有健康检查 URL
 的服务仍按健康状态复用。
