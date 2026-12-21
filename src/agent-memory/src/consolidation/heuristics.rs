@@ -4,7 +4,7 @@
 //! returns zero or more `ConsolidatedFact`s. The rules are designed to be
 //! fast, deterministic, and require zero LLM calls.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::audit::AuditEntry;
@@ -113,7 +113,8 @@ pub fn run_consolidation_owned(
             && !crate::safety::looks_like_prompt_injection(&f.content)
     });
 
-    // Sort by confidence descending, truncate to max_facts.
+    // Stable sorting preserves rule and log order on ties. Grouped rules
+    // emit in path order so the max_facts cutoff is repeatable.
     facts.sort_by(|a, b| {
         b.confidence
             .partial_cmp(&a.confidence)
@@ -136,7 +137,7 @@ pub fn run_consolidation_owned(
 // Extracts: "Agent worked on N files under <dir>"
 
 fn rule_working_context(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<ConsolidatedFact> {
-    let mut dir_writes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut dir_writes: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for e in entries {
         if (e.tool == "mem_write" || e.tool == "mem_append" || e.tool == "mem_edit")
@@ -253,8 +254,8 @@ fn extract_search_query(path: &str) -> Option<String> {
 // Extracts: "Agent made N edits to <file>"
 
 fn rule_change(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<ConsolidatedFact> {
-    let mut edit_counts: HashMap<String, usize> = HashMap::new();
-    let mut verified_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut edit_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut verified_paths = std::collections::BTreeSet::new();
 
     for e in entries {
         if e.tool == "mem_edit" && e.ok && !e.path.is_empty() {
@@ -807,6 +808,50 @@ mod tests {
         ];
         let facts = run_consolidation_owned(&entries, "short-sid", &config);
         assert!(facts.is_empty());
+    }
+
+    #[test]
+    fn consolidation_orders_grouped_ties_before_applying_the_limit() {
+        let mut config = default_config();
+        config.max_facts = 3;
+        for (first, second, suffix) in [
+            ("mem_write", "mem_append", "/note.md"),
+            ("mem_edit", "mem_read", ".md"),
+            ("mem_edit", "mem_edit", ".md"),
+        ] {
+            let mut entries = Vec::new();
+            for name in ["z", "y", "x", "c", "b", "a"] {
+                let path = format!("{name}{suffix}");
+                entries.push(make_entry(first, &path, true, None));
+                entries.push(make_entry(second, &path, true, None));
+                entries.push(make_entry("mem_list", "", true, None));
+            }
+            // Higher confidence still wins, even when the promotion comes last.
+            let promoted = "scratch/note -> shared.md";
+            entries.push(make_entry("mem_promote", promoted, true, None));
+
+            let facts = run_consolidation_owned(&entries, "sid", &config);
+            let selected: Vec<_> = facts.iter().map(|f| f.related_paths[0].as_str()).collect();
+            assert_eq!(
+                selected,
+                [
+                    promoted.to_owned(),
+                    format!("a{suffix}"),
+                    format!("b{suffix}")
+                ],
+                "{first} followed by {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn consolidation_keeps_log_order_for_tied_promotions() {
+        let entries = ["z", "b", "a"].map(|path| make_entry("mem_promote", path, true, None));
+        let mut config = default_config();
+        config.max_facts = 2;
+        let facts = run_consolidation_owned(&entries, "sid", &config);
+        let selected: Vec<_> = facts.iter().map(|f| f.related_paths[0].as_str()).collect();
+        assert_eq!(selected, ["z", "b"]);
     }
 
     #[test]
