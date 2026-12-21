@@ -442,8 +442,8 @@ fn inline_regex(input_len: usize) -> Regex {
         r"(?s)",
         r"(?:^|[\s;&|(`])",
         r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
-        r"(?:[\w./+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
-        r"(?:--?[a-zA-Z0-9-]+\s+){0,8}-[a-zA-Z]*c\s+",
+        r"(?:[~.\w/+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
+        r#"(?:(?:(?:-[WXOo]|\+[Oo]|--[a-zA-Z0-9-]+)\s+(?!-)[^\s;&|()"']+|(?:--?|\+)[a-zA-Z0-9-]+(?:=[^\s;&|()"']+)?)\s+){0,8}-[a-zA-Z]*c\s+"#,
         r#"(["'])((?:\\.|(?!\2).)*)\2"#,
     ));
     builder.backtrack_limit(crate::engine::backtrack_limit(input_len));
@@ -995,6 +995,63 @@ mod tests {
     }
 
     #[test]
+    fn tilde_paths_and_value_taking_flags_are_extracted() {
+        for (command, expected_code, expected_lang) in [
+            (
+                r#"~/.local/bin/python3 -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"~user/venv/bin/python3.12 -u -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 -W ignore -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 -X faulthandler -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 -W ignore -X utf8 -u -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 --check-hash-based-pycs=always -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"bash -o pipefail -c "rm -rf /""#,
+                "rm -rf /",
+                Language::Bash,
+            ),
+            (
+                r#"bash +o errexit -c "rm -rf /""#,
+                "rm -rf /",
+                Language::Bash,
+            ),
+            (
+                r#"bash --rcfile /dev/null -c "rm -rf /""#,
+                "rm -rf /",
+                Language::Bash,
+            ),
+        ] {
+            assert_eq!(
+                first_inline(command),
+                Some((expected_code.to_owned(), expected_lang)),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn exhausted_budget_is_reported_instead_of_returning_partial_results() {
         // A caller that receives a partial list would scan the payloads it did
         // get and never learn about the rest, so exhaustion must surface.
@@ -1002,8 +1059,8 @@ mod tests {
             r"(?s)",
             r"(?:^|[\s;&|(`])",
             r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
-            r"(?:[\w./+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
-            r"(?:--?[a-zA-Z0-9-]+\s+){0,8}-[a-zA-Z]*c\s+",
+            r"(?:[~.\w/+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
+            r#"(?:(?:(?:-[WXOo]|\+[Oo]|--[a-zA-Z0-9-]+)\s+(?!-)[^\s;&|()"']+|(?:--?|\+)[a-zA-Z0-9-]+(?:=[^\s;&|()"']+)?)\s+){0,8}-[a-zA-Z]*c\s+"#,
             r#"(["'])((?:\\.|(?!\2).)*)\2"#,
         ))
         .backtrack_limit(1)
@@ -1018,6 +1075,16 @@ mod tests {
             matches!(partial, Err(CodeScanError::EngineResource)),
             "expected EngineResource, got {partial:?}"
         );
+    }
+
+    #[test]
+    fn script_path_with_dash_c_flag_is_not_treated_as_inline() {
+        for command in [
+            r#"python3 script.py -c "config.yaml""#,
+            r#"python3 -u script.py -c "config.yaml""#,
+        ] {
+            assert_eq!(first_inline(command), None, "{command}");
+        }
     }
 
     #[test]
