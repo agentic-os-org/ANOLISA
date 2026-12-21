@@ -795,7 +795,10 @@ OUTPUT_LOCK_TIMEOUT = 420.0
 
 def _load_dir_lock_helpers():
     import importlib.util
-    spec = importlib.util.spec_from_file_location("setup_env", Path(__file__).resolve().parent / "setup_env.py")
+    setup_path = Path(__file__).resolve().parent / "setup_env.py"
+    spec = importlib.util.spec_from_file_location("setup_env", setup_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载目录锁辅助模块: {setup_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.acquire_dir_lock, mod.release_dir_lock, mod.inherited_dir_lock_matches
@@ -819,8 +822,13 @@ def main(argv=None):
     else:
         reference_dir = _resolve_default_output_dir()
     
-    # 确保 reference 目录存在
-    acquire_dir_lock, release_dir_lock, inherited_matches = _load_dir_lock_helpers()
+    # 加载目录锁辅助函数，避免 setup_env.py 缺失、不可读或损坏时抛出未捕获回溯
+    try:
+        acquire_dir_lock, release_dir_lock, inherited_matches = _load_dir_lock_helpers()
+    except (OSError, ImportError, AttributeError, SyntaxError, RuntimeError) as e:
+        print(f"错误: 无法加载目录锁辅助模块: {e}", file=sys.stderr)
+        return 1
+    # 确保 reference 目录存在并获取目录锁
     lock_fd = None
     owns_lock = False
     try:

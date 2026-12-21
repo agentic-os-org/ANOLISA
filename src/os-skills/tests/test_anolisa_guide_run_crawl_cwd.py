@@ -183,6 +183,25 @@ class AnolisaGuideRunCrawlCwdTests(unittest.TestCase):
         finally:
             setup_env.release_dir_lock(fd)
 
+    def test_crawl_docs_missing_or_corrupt_setup_env_exits_one_without_creating_output_dir(self) -> None:
+        for label, mutate_setup in (
+            ("missing_setup_env", lambda p: p.unlink()),
+            ("syntax_error_setup_env", lambda p: p.write_text("def broken(:\n    pass\n", encoding="utf-8")),
+            ("missing_helper_attr", lambda p: p.write_text("def release_dir_lock(_fd): pass\n", encoding="utf-8")),
+        ):
+            with self.subTest(case=label):
+                case_scripts, out_dir = self.root / f"scripts-{label}", self.caller_dir / f"never-created-{label}"
+                shutil.copytree(SCRIPTS_DIR, case_scripts)
+                mutate_setup(case_scripts / "setup_env.py")
+                crawl_docs = _load_script("crawl_docs", case_scripts)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(crawl_docs, "crawl_all_docs") as crawl_mock, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    rc = crawl_docs.main(["--output-dir", str(out_dir)])
+                self.assertEqual((rc, stdout.getvalue()), (1, ""), f"{label}: crawl_docs.main() must exit 1 with empty stdout")
+                self.assertTrue("错误: 无法加载目录锁辅助模块:" in stderr.getvalue() and "Traceback" not in stderr.getvalue())
+                crawl_mock.assert_not_called()
+                self.assertFalse(out_dir.exists(), f"{label}: must not create output directory before lock helpers load")
+
 
 if __name__ == "__main__":
     unittest.main()
