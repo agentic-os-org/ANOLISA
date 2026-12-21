@@ -133,3 +133,21 @@ run_setup_wizard
         self.assertIn("SUCCESS: uv installed (uv 0.9.1)", result.stdout)
         self.assertIn("BEFORE_CHECK_PYTHON", result.stdout)
         self.assertIn("SUCCESS: Python found: Python 3.11.9", result.stdout)
+
+    def test_broken_found_python_recovers_via_uv_install_before_setup_wizard(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        script = source[: source.index("# Helper functions")] + "".join(source[s : source.index("\n}", s) + 2] + "\n" for n in ("can_use_tty", "check_python", "run_setup_wizard") for s in (source.index(f"{n}() {{"),))
+        script += 'log_info() { :; }; log_warn() { printf "WARN: %s\\n" "$*"; }; log_success() { :; }; log_error() { printf "ERROR: %s\\n" "$*"; }\nuv() { if [ "$1" = "python" ] && [ "$2" = "find" ]; then [ -f "$HOME/.inst" ] && printf "%s\\r\\n" "$HOME/recovered runtime/python3" || printf "%s\\n" "$HOME/broken-py"; return 0; fi; [ "$1" = "python" ] && [ "$2" = "install" ] && : > "$HOME/.inst" && return 0; return 12; }\nUV_CMD=uv; check_python; run_setup_wizard\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root, broken, recovered = Path(directory), Path(directory) / "broken-py", Path(directory) / "recovered runtime" / "python3"
+            broken.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8"); broken.chmod(0o755)
+            recovered.parent.mkdir(parents=True, exist_ok=True)
+            recovered.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.11.12"; exit 0; fi\n[ -t 0 ] || exit 11\necho "WIZARD:$*"\n', encoding="utf-8"); recovered.chmod(0o755)
+            master, slave = pty.openpty()
+            try:
+                res = subprocess.run(["/bin/bash", "-c", script, "install.sh", "--no-venv", "--with-setup"], cwd=root, env={"HOME": directory, "HERMES_INSTALL_DIR": directory, "PATH": directory, "DISTRO": "test"}, stdin=slave, preexec_fn=attach_terminal, capture_output=True, text=True, timeout=5)
+            finally:
+                os.close(slave); os.close(master)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("WARN: Python candidate at", res.stdout)
+            self.assertIn("WIZARD:-m hermes_cli.main setup", res.stdout)

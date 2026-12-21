@@ -172,3 +172,20 @@ clone_repo
             self.assertIn("Git on PATH is not usable", stdout)
             self.assertIn("xcode-select --install", stdout)
             self.assertFalse(custom_dir.exists())
+
+    def test_check_python_rejects_broken_post_install_interpreter_before_clone_with_custom_dirs(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8").rstrip()
+        self.assertTrue(source.endswith("\nmain"))
+        for label, body in (("version_exit_127", "#!/bin/sh\nexit 127\n"), ("empty_version_stdout", '#!/bin/sh\nprintf "  \\r\\n"\nexit 0\n')):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                custom_home, custom_dir, broken_py = root / "custom home", root / "custom checkout", root / "broken-python3.11"
+                broken_py.write_text(body, encoding="utf-8"); broken_py.chmod(0o755)
+                harness = source.removesuffix("main") + f'\nOS="linux"; DISTRO="ubuntu"; UV_CMD=uv\nuv() {{ if [ "$1" = "python" ] && [ "$2" = "find" ]; then echo "{broken_py}"; return 0; fi; [ "$1" = "python" ] && [ "$2" = "install" ] && return 0; return 1; }}\ncheck_python\necho "REACHED_AFTER_CHECK_PYTHON"\n'
+                result = subprocess.run([BASH, "-s", "--", "--hermes-home", str(custom_home), "--dir", str(custom_dir)], cwd=root, input=harness.encode("utf-8"), capture_output=True, env={"HOME": str(root), "PATH": os.environ["PATH"]}, timeout=15, check=False)
+                stdout = result.stdout.decode("utf-8")
+                self.assertEqual(result.returncode, 1, stdout + result.stderr.decode("utf-8"))
+                self.assertNotIn("REACHED_AFTER_CHECK_PYTHON", stdout)
+                self.assertIn("no usable interpreter could be executed", stdout)
+                self.assertIn("uv python install 3.11", stdout)
+                self.assertFalse(custom_dir.exists())

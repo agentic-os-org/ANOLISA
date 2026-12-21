@@ -19,6 +19,7 @@
 - **uv 下载管道校验**：`install_uv()` 在独立子 shell 中启用 `set -o pipefail` 执行 `curl -LsSf https://astral.sh/uv/install.sh | sh`，确保网络、TLS 或 HTTP 错误直接触发“Failed to install uv”及手动安装提示，避免空输出被 `sh` 吞掉后误报未找到 `uv`，且不改变后续步骤的 shell 选项。
 - **pip 回退容错**：`uv pip install` 失败回退至 `pip` 时，可选的 `pip`/`setuptools`/`wheel` 自升级统一使用阿里云 PyPI 镜像；自升级失败（含 Termux 分支）仅打印告警并继续使用现有版本执行依赖安装，避免 `set -e` 在回退安装或错误提示前提前中止。
 - **Node.js 可用性探测**：`check_node()` 会先校验 `PATH` 上的 `node --version` 正常退出且输出非空版本后再标记 `HAS_NODE=true`；遇到损坏的 `node` shim 或不可用的 `$HERMES_HOME/node/bin/node` 时不会污染 `PATH`，而是依次回退至健康的托管运行时或 `install_node()`（Termux 走 `pkg` 分支）。
+- **Python 可用性探测**：`check_python()` 会先校验 `uv python find` 返回的候选路径为可执行普通文件且 `--version` 正常退出并输出非空版本后再直接复用；遇到损坏、空输出或非可执行路径时仅告警并回退至 `uv python install`，安装后再次探测（Termux 分支同样校验 `pkg install` 后的 `python` 版本 `>= 3.11` 与 `--version` 非空输出），失败时输出明确错误与手动安装提示并退出 `1`。
 
 ## config.yaml 配置结构
 
