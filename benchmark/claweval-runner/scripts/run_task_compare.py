@@ -36,6 +36,7 @@ Usage:
 
 import argparse
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -94,7 +95,7 @@ def run_native(task_dir: Path, config: str | None = None,
     print(f"  [native] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
-    before = _snapshot_trace_files(CLAW_EVAL_DIR / "traces")
+    before = _trace_snapshot([task_dir.name])
     result = subprocess.run(cmd, cwd=str(CLAW_EVAL_DIR))
 
     if result.returncode != 0:
@@ -129,7 +130,7 @@ def run_ce_runner(task_dir: Path, config: str | None = None,
     print(f"  [ce-runner] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
-    before = _snapshot_trace_files(CLAW_EVAL_DIR / "traces")
+    before = _trace_snapshot([task_dir.name])
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
 
     if result.returncode != 0:
@@ -139,45 +140,19 @@ def run_ce_runner(task_dir: Path, config: str | None = None,
     return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
 
 
-def _snapshot_trace_files(traces_dir: Path, dir_pattern: str | None = None) -> dict[Path, tuple[int, int]]:
-    """Snapshot existing trace jsonl files as path -> (mtime_ns, size)."""
-    if not traces_dir.exists():
-        return {}
-    snap: dict[Path, tuple[int, int]] = {}
-    for d in traces_dir.iterdir():
-        if not d.is_dir():
-            continue
-        if dir_pattern and not d.name.startswith(dir_pattern):
-            continue
-        for f in d.glob("*.jsonl"):
-            try:
-                st = f.stat()
-            except OSError:
-                continue
-            if f.is_file():
-                snap[f] = (st.st_mtime_ns, st.st_size)
-    return snap
+_TraceSnapshot = dict[Path, tuple[int, int, int]]
 
 
-def _find_latest_trace(
-    task_id: str,
-    dir_pattern: str | None,
-    before: dict[Path, tuple[int, int]] | None = None,
-) -> Path | None:
-    """Find the latest trace file matching task_id in traces directory.
-
-    Args:
-        task_id: Task ID to match in filename
-        dir_pattern: If set, only search directories starting with this prefix.
-            None means search all directories.
-        before: Optional pre-run snapshot; when provided, only newly created or
-            modified trace files are considered so stale runs are never reused.
-    """
+def _trace_snapshot(
+    task_ids: list[str], dir_pattern: str | None = None
+) -> _TraceSnapshot:
+    """Record matching files in one scan, without loading transcript contents."""
     traces_dir = CLAW_EVAL_DIR / "traces"
-    if not traces_dir.exists():
-        return None
+    if not task_ids or not traces_dir.is_dir():
+        return {}
 
-    candidates = []
+    wanted = set(task_ids)
+    snapshot = {}
     for d in traces_dir.iterdir():
         if not d.is_dir():
             continue
@@ -186,21 +161,37 @@ def _find_latest_trace(
 
         for f in d.glob("*.jsonl"):
             trace_task_id, _, run_id = f.stem.rpartition("_")
-            if trace_task_id == task_id and run_id and f.is_file():
-                try:
-                    st = f.stat()
-                except OSError:
-                    continue
-                sig = (st.st_mtime_ns, st.st_size)
-                if before is not None and before.get(f) == sig:
-                    continue
-                candidates.append((st.st_mtime_ns, str(f), f))
+            if trace_task_id not in wanted or not run_id:
+                continue
+            try:
+                info = f.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                snapshot[f] = (info.st_mtime_ns, info.st_size, info.st_ino)
+    return snapshot
 
-    if not candidates:
-        return None
 
-    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return candidates[0][2]
+def _changed_traces(
+    task_ids: list[str], before: _TraceSnapshot, dir_pattern: str | None = None
+) -> dict[str, Path | None]:
+    """Select the latest changed trace per task, even with newer archived files."""
+    after = _trace_snapshot(task_ids, dir_pattern)
+    latest: dict[str, Path | None] = dict.fromkeys(task_ids)
+    for path, stamp in after.items():
+        if before.get(path) == stamp:
+            continue
+        task_id = path.stem.rpartition("_")[0]
+        prior = latest[task_id]
+        if prior is None or (stamp[0], str(path)) > (after[prior][0], str(prior)):
+            latest[task_id] = path
+    return latest
+
+
+def _find_latest_trace(
+    task_id: str, dir_pattern: str | None, before: _TraceSnapshot | None = None
+) -> Path | None:
+    return _changed_traces([task_id], before or {}, dir_pattern)[task_id]
 
 
 def _discover_task_dirs(task_ids: list[str]) -> list[Path]:
@@ -269,16 +260,13 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     print(f"  [native-batch] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
+    before = _trace_snapshot(task_ids)
     result = subprocess.run(cmd, cwd=str(CLAW_EVAL_DIR))
     if result.returncode != 0:
         print(f"\n[native-batch] ❌ Failed with exit code {result.returncode}")
         return {tid: None for tid in task_ids}
 
-    # Find traces for each task
-    results = {}
-    for tid in task_ids:
-        results[tid] = _find_latest_trace(tid, dir_pattern=None)
-    return results
+    return _changed_traces(task_ids, before)
 
 
 def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
@@ -338,16 +326,13 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
     print(f"  [ce-runner-batch] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
+    before = _trace_snapshot(task_ids)
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
     if result.returncode != 0:
         print(f"\n[ce-runner-batch] ❌ Failed with exit code {result.returncode}")
         return {tid: None for tid in task_ids}
 
-    # Find traces for each task
-    results = {}
-    for tid in task_ids:
-        results[tid] = _find_latest_trace(tid, dir_pattern=None)
-    return results
+    return _changed_traces(task_ids, before)
 
 
 def main():
@@ -491,7 +476,6 @@ def _run_batch_mode(args) -> None:
     results: dict[str, dict[str, Path | None]] = {}
 
     if args.mode in ("native", "both"):
-        before_native = _snapshot_trace_files(CLAW_EVAL_DIR / "traces")
         native_results = run_native_batch(
             task_ids=task_ids, config=args.config, sandbox=args.sandbox,
             sandbox_image=args.sandbox_image, timeout=args.timeout,
@@ -500,14 +484,11 @@ def _run_batch_mode(args) -> None:
             tasks_file=args.tasks_file,
         )
         for tid, path in native_results.items():
-            if path is not None and before_native.get(path) == (path.stat().st_mtime_ns, path.stat().st_size):
-                path = None
             results.setdefault(tid, {})["native"] = path
         print(f"\n  [native-batch] {sum(1 for v in results.values() if v.get('native') is not None)}/{len(native_results)} succeeded")
 
     # Run ce-runner batch
     if args.mode in ("ce-runner", "both"):
-        before_ce = _snapshot_trace_files(CLAW_EVAL_DIR / "traces")
         ce_results = run_ce_runner_batch(
             task_ids=task_ids, config=args.config, sandbox=args.sandbox,
             sandbox_image=args.sandbox_image, timeout=args.timeout,
@@ -516,8 +497,6 @@ def _run_batch_mode(args) -> None:
             tasks_file=args.tasks_file,
         )
         for tid, path in ce_results.items():
-            if path is not None and before_ce.get(path) == (path.stat().st_mtime_ns, path.stat().st_size):
-                path = None
             results.setdefault(tid, {})["ce-runner"] = path
         print(f"\n  [ce-runner-batch] {sum(1 for v in results.values() if v.get('ce-runner') is not None)}/{len(ce_results)} succeeded")
 

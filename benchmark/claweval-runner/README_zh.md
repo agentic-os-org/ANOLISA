@@ -356,7 +356,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/configure_model.py` | 配置模型 API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
 | `scripts/run_integration_test.py` | 端到端集成测试,含时间戳与分数校验 |
-| `scripts/run_task_compare.py` | 以原生 + ce-runner 两种模式运行任务做对比 |
+| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
 | `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
