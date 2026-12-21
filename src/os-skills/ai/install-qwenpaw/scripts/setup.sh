@@ -155,6 +155,7 @@ QP_DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
 QP_MODEL_NAME="$MODEL_NAME" \
 python3 - "$SKILL_DIR/reference" "$QWENPAW_DIR" "$SECRET_DIR/providers" <<'PY'
 import json
+import math
 import os
 import sys
 import tempfile
@@ -188,13 +189,24 @@ def _validate_utf8_strings(data, template: Path) -> None:
                 stack.append((f"{location}[{idx}]", value[idx]))
 
 
+def _finite_number(token: str) -> float:
+    # json accepts NaN and Infinity, and reads 1e400 as inf. Neither can be
+    # written back as valid JSON.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
 def render_template(template: Path, assignments: dict) -> str:
     try:
         if not template.is_file():
             raise SystemExit(f"错误: 找不到模板文件 {template}")
         with template.open(encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            data = json.load(
+                fh, parse_constant=_finite_number, parse_float=_finite_number
+            )
+    except (ValueError, OSError) as exc:
         raise SystemExit(f"{template}: {exc}") from exc
 
     for dotted_key, env_var in assignments.items():
@@ -208,7 +220,7 @@ def render_template(template: Path, assignments: dict) -> str:
             raise SystemExit(f"{template}: missing key path: {dotted_key}")
         cursor[parts[-1]] = os.environ[env_var]
     _validate_utf8_strings(data, template)
-    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 reference, workspace, providers = map(Path, sys.argv[1:])
@@ -323,9 +335,14 @@ done
 
 # 验证 JSON 合法性
 for jf in "$QWENPAW_DIR/config.json" "$SECRET_DIR/providers/builtin/dashscope.json" "$SECRET_DIR/providers/active_model.json"; do
-  if python3 -c 'import json, sys
+  if python3 -c 'import json, math, sys
+def finite_number(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
 with open(sys.argv[1], encoding="utf-8-sig") as fh:
-    json.load(fh)' "$jf" 2>/dev/null; then
+    json.load(fh, parse_constant=finite_number, parse_float=finite_number)' "$jf" 2>/dev/null; then
     echo "  JSON OK: $jf"
   else
     echo "  JSON ERROR: $jf"
