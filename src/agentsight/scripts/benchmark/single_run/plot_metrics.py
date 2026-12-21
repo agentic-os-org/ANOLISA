@@ -421,16 +421,30 @@ def nice_ticks(maximum: float, count: int = 4) -> list[float]:
     return ticks
 
 
-def svg_path(times: Sequence[float], values: Sequence[float | None], x_of, y_of) -> str:
+def svg_path(
+    times: Sequence[float | None],
+    values: Sequence[float | None],
+    x_of,
+    y_of,
+    indices: Sequence[int] | None = None,
+) -> str:
+    """Draw selected points without connecting across omitted gaps."""
+    if indices is None:
+        indices = range(min(len(times), len(values)))
     commands: list[str] = []
-    pen_down = False
-    for time, value in zip(times, values):
+    previous: int | None = None
+    for index in indices:
+        time, value = times[index], values[index]
         if time is None or value is None:
-            pen_down = False
+            previous = None
             continue
-        command = "L" if pen_down else "M"
+        # The selected indices are ordered, so skipped ranges never overlap.
+        gap = previous is None or any(
+            times[i] is None or values[i] is None for i in range(previous + 1, index)
+        )
+        command = "M" if gap else "L"
         commands.append(f"{command}{x_of(time):.1f},{y_of(value):.1f}")
-        pen_down = True
+        previous = index
     return " ".join(commands)
 
 
@@ -553,8 +567,8 @@ def build_chart(
             f'style="fill: var(--series-2)">warmup {html.escape(fmt_time(warmup))}</text>'
         )
 
-    for plot in reduced:
-        path = svg_path(chart_times, plot.values, x_of, y_of)
+    for plot in plots:
+        path = svg_path(times, plot.values, x_of, y_of, indices)
         if path:
             parts.append(
                 f'<path class="series-line" style="stroke: var({plot.color_name})" d="{path}"/>'
