@@ -2464,7 +2464,10 @@ fn parse_btrfs_diff_bytes_detailed(output: &[u8]) -> Result<ParsedDiff> {
 ///
 /// Phase 1 collects: snapshot prefix, temp→real rename map, link pairs,
 /// unlinks. A `link new dest=old` paired with `unlink old` encodes an `mv`
-/// (btrfs send emits no `rename` line for cross-snapshot mv).
+/// (btrfs send emits no `rename` line for cross-snapshot mv). Renames that
+/// stage a real path under a kernel temp name (`o<ino>-<gen>-0`) are tracked
+/// until the temp target is consumed by `unlink`, `rmdir`, or a follow-up
+/// `rename`, so eviction bookkeeping never surfaces as a user-visible change.
 /// Phase 2 emits entries with precedence dedup (Renamed > Added > Deleted > Modified).
 #[cfg(test)]
 fn parse_btrfs_diff_output(output: &str) -> Result<Vec<DiffEntry>> {
@@ -2476,10 +2479,22 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
     let mut rename_map: HashMap<String, String> = HashMap::new();
     let mut link_pairs: Vec<(String, String)> = Vec::new();
     let mut unlinked: HashSet<String> = HashSet::new();
-    // Btrfs can move a non-empty directory to a temporary name before rmdir.
-    // Match the specific rename, since users can also name a path o<ino>-<gen>-0.
-    let mut pending_dirs = HashMap::new();
+    // Btrfs stages a displaced path under a top-level temp name before removing
+    // it (unlink/rmdir) or renaming it to its final name. Track the specific
+    // eviction rename, since users can also name a path o<ino>-<gen>-0: only
+    // consumption of the temp target proves the rename was kernel bookkeeping.
+    // Maps temp target → (eviction line, original real source).
+    let mut staged_renames: HashMap<String, (usize, String)> = HashMap::new();
+    // Evictions consumed by unlink/rmdir: Phase 2 maps the temp target back to
+    // the original path for the removal entry and its children.
     let mut removal_renames = HashSet::new();
+    // Evictions consumed by a follow-up rename: the ghost `real → temp` entry
+    // must not be emitted; the consuming rename carries the original source.
+    let mut retired_evictions = HashSet::new();
+    // Rename line → original real source: staged chains (`B → o… → A` emits a
+    // single `Renamed A (B → A)`), removals of staged paths, and unconsumed
+    // literal temp-name renames all report the original name, not a temp one.
+    let mut staged_originals: HashMap<usize, String> = HashMap::new();
 
     for (line_no, line) in output.lines().enumerate() {
         let line = line.trim_start();
@@ -2493,38 +2508,65 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             }
         } else if let Some(rest) = line.strip_prefix("rename") {
             if let Some((src, dst)) = parse_dest_pair(rest, &snapshot_prefix, "rename")? {
-                pending_dirs.remove(&src);
-                if !dst.contains('/') && is_btrfs_temp_ref(&dst) {
-                    pending_dirs.insert(dst.clone(), line_no);
+                if let Some((eviction_line, original_src)) = staged_renames.remove(&src) {
+                    // This rename consumes a staged temp target. Retire the
+                    // eviction and either re-stage (temp → temp) or record the
+                    // original source for the final `original → dst` entry.
+                    retired_evictions.insert(eviction_line);
+                    if !dst.contains('/') && is_btrfs_temp_ref(&dst) {
+                        staged_renames.insert(dst.clone(), (line_no, original_src));
+                    } else {
+                        staged_originals.insert(line_no, original_src);
+                    }
+                    rename_map.insert(src, dst);
+                } else if !is_btrfs_temp_ref(&src) && !dst.contains('/') && is_btrfs_temp_ref(&dst)
+                {
+                    // Eviction of a real path to a kernel temp name. Keep it out
+                    // of rename_map: later operations on the real source path
+                    // must not resolve to the temp target.
+                    staged_renames.insert(dst.clone(), (line_no, src));
+                } else {
+                    rename_map.insert(src, dst);
                 }
-                rename_map.insert(src, dst);
             }
         } else if let Some(rest) = line.strip_prefix("rmdir") {
             let path = strip_snap_prefix(&first_token(rest, "rmdir", "path")?, &snapshot_prefix);
-            if let Some(rename) = pending_dirs.remove(&path) {
-                removal_renames.insert(rename);
+            if let Some((eviction_line, original_src)) = staged_renames.remove(&path) {
+                removal_renames.insert(eviction_line);
+                staged_originals.insert(eviction_line, original_src);
             }
         } else if let Some(rest) = line.strip_prefix("link") {
             if let Some((new_real, dest_path)) = parse_dest_pair(rest, &snapshot_prefix, "link")? {
                 link_pairs.push((new_real, dest_path));
             }
         } else if let Some(rest) = line.strip_prefix("unlink") {
-            unlinked.insert(strip_snap_prefix(
-                &first_token(rest, "unlink", "path")?,
-                &snapshot_prefix,
-            ));
+            let path = strip_snap_prefix(&first_token(rest, "unlink", "path")?, &snapshot_prefix);
+            if let Some((eviction_line, original_src)) = staged_renames.remove(&path) {
+                removal_renames.insert(eviction_line);
+                staged_originals.insert(eviction_line, original_src);
+            }
+            unlinked.insert(path);
         }
+    }
+
+    // Unconsumed stagings end at a literal temp-shaped name the user chose
+    // (possibly through a chain); emit them as `original → temp` renames.
+    for (eviction_line, original_src) in staged_renames.values() {
+        staged_originals.insert(*eviction_line, original_src.clone());
     }
 
     // mv detection: a `link new dest=old` paired with `unlink old` folds into
     // a single Renamed and the matching Deleted is suppressed. Each old path
     // can pair with at most one link — additional links to the same old path
-    // fall through to real-hardlink (Added) handling in Phase 2.
+    // fall through to real-hardlink (Added) handling in Phase 2. The new path
+    // is resolved first: a file moved into a directory created after the
+    // parent snapshot is linked under that directory's temp name.
     let mut mv_renames: HashMap<String, String> = HashMap::new();
     let mut suppressed_unlinks: HashSet<String> = HashSet::new();
     for (new_real, dest_path) in &link_pairs {
+        let new_real = resolve_renamed_path(new_real, &rename_map);
         if unlinked.contains(dest_path) && !suppressed_unlinks.contains(dest_path) {
-            mv_renames.insert(new_real.clone(), dest_path.clone());
+            mv_renames.insert(new_real, dest_path.clone());
             suppressed_unlinks.insert(dest_path.clone());
         }
     }
@@ -2566,6 +2608,7 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             );
         } else if let Some(rest) = line.strip_prefix("link") {
             if let Some((new_real, _)) = parse_dest_pair(rest, &snapshot_prefix, "link")? {
+                let new_real = resolve_renamed_path(&new_real, &rename_map);
                 if let Some(old) = mv_renames.get(&new_real).cloned() {
                     let old = original_removal_path(&old, &original_dirs).unwrap_or(old);
                     insert_dedup(
@@ -2588,7 +2631,12 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
         } else if let Some(rest) = line.strip_prefix("unlink") {
             let path = strip_snap_prefix(&first_token(rest, "unlink", "path")?, &snapshot_prefix);
             if !suppressed_unlinks.contains(&path) {
-                let path = original_removal_path(&path, &original_dirs).unwrap_or(path);
+                // A staged file removed by unlink reports its original name,
+                // mirroring the rmdir handling below.
+                let path = original_dirs
+                    .remove(&path)
+                    .or_else(|| original_removal_path(&path, &original_dirs))
+                    .unwrap_or(path);
                 insert_dedup(&mut seen, &mut entries, path, ChangeType::Deleted, None);
             }
         } else if let Some(rest) = line.strip_prefix("rmdir") {
@@ -2610,7 +2658,32 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
                 let original = original_removal_path(&src, &original_dirs);
                 if removal_renames.contains(&line_no) {
                     // Save the full source now, before a parent rmdir drops its mapping.
-                    original_dirs.insert(dst, original.unwrap_or(src));
+                    let original = staged_originals
+                        .get(&line_no)
+                        .cloned()
+                        .unwrap_or_else(|| original.unwrap_or(src));
+                    let original =
+                        original_removal_path(&original, &original_dirs).unwrap_or(original);
+                    original_dirs.insert(dst, original);
+                    continue;
+                }
+                if retired_evictions.contains(&line_no) {
+                    // Kernel bookkeeping (`real → temp`) retired by a follow-up
+                    // rename; the consuming line emits the folded change.
+                    continue;
+                }
+                if let Some(original_src) = staged_originals.get(&line_no) {
+                    // Staged chain final hop or literal temp-name rename: report
+                    // the original real source, never an intermediate temp name.
+                    let original_src = original_removal_path(original_src, &original_dirs)
+                        .unwrap_or_else(|| original_src.clone());
+                    insert_dedup(
+                        &mut seen,
+                        &mut entries,
+                        dst.clone(),
+                        ChangeType::Renamed,
+                        Some(format!("{} → {}", original_src, dst)),
+                    );
                     continue;
                 }
                 // A child moved out of a staged tree can itself be named o<ino>-<gen>-0.
@@ -2740,7 +2813,39 @@ fn resolve_path(
     operation: &'static str,
 ) -> Result<String> {
     let path = strip_snap_prefix(&first_token(rest, operation, "path")?, snapshot_prefix);
-    Ok(rename_map.get(&path).cloned().unwrap_or(path))
+    Ok(resolve_renamed_path(&path, rename_map))
+}
+
+/// Resolve a stream path to its final name through `rename_map`: follow
+/// exact rename chains, then rewrite ancestor directory prefixes. A file
+/// moved into a directory created after the parent snapshot is linked under
+/// the directory's temp name (`o<ino>-<gen>-0/moveme`), so full-path lookup
+/// alone leaves the temp prefix in the output. The visited set bounds both
+/// rename chains and prefix rewrites against cyclic maps.
+fn resolve_renamed_path(path: &str, rename_map: &HashMap<String, String>) -> String {
+    let mut current = path.to_string();
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(current.clone()) {
+            return current;
+        }
+        if let Some(dst) = rename_map.get(&current) {
+            current = dst.clone();
+            continue;
+        }
+        // Longest ancestor prefix first, so nested renames win over their parents.
+        let mut next = None;
+        for (idx, _) in current.match_indices('/').rev() {
+            if let Some(dst) = rename_map.get(&current[..idx]) {
+                next = Some(format!("{dst}{}", &current[idx..]));
+                break;
+            }
+        }
+        match next {
+            Some(resolved) => current = resolved,
+            None => return current,
+        }
+    }
 }
 
 /// Parse a `<src>  dest=<dst>` line tail into `(src, dst)`, both with the
@@ -3973,6 +4078,213 @@ mod tests {
         );
         assert_eq!(entries[1].change_type, ChangeType::Deleted);
         assert_eq!(entries[1].path, "old");
+    }
+
+    // Captured on kernel 6.6.102 / btrfs-progs 6.1.2: `mkdir newdir` after the
+    // parent snapshot plus `mv moveme newdir/moveme`. The kernel creates the
+    // directory under a temp name and links the moved file under that temp
+    // prefix before renaming the directory into place (#14494 shape 1).
+    #[test]
+    fn parse_btrfs_diff_move_into_new_dir_resolves_temp_prefix() {
+        let output = "snapshot ./cur uuid=abc transid=52\n\
+                      mkdir ./cur/o262-52-0\n\
+                      link ./cur/o262-52-0/moveme dest=moveme\n\
+                      unlink ./cur/moveme\n\
+                      rename ./cur/o262-52-0 dest=./cur/newdir\n\
+                      chown ./cur/newdir gid=0 uid=0\n\
+                      chmod ./cur/newdir mode=755\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].path, "newdir");
+        assert_eq!(entries[0].change_type, ChangeType::Added);
+        assert_eq!(entries[0].detail.as_deref(), Some("directory"));
+        assert_eq!(entries[1].path, "newdir/moveme");
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].detail.as_deref(), Some("moveme → newdir/moveme"));
+    }
+
+    // Captured: `mkdir -p n1/n2 && mv moveme n1/n2/moveme`. The inner directory
+    // is created at the snapshot root under its own temp name; its rename destination
+    // already uses the outer directory's real name.
+    #[test]
+    fn parse_btrfs_diff_move_into_nested_new_dirs_resolves_temp_prefix() {
+        let output = "snapshot ./cur uuid=abc transid=64\n\
+                      mkdir ./cur/o263-64-0\n\
+                      link ./cur/o263-64-0/moveme dest=moveme\n\
+                      unlink ./cur/moveme\n\
+                      mkdir ./cur/o262-64-0\n\
+                      rename ./cur/o262-64-0 dest=./cur/n1\n\
+                      rename ./cur/o263-64-0 dest=./cur/n1/n2\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        for (entry, expected_path, expected_type) in [
+            (&entries[0], "n1/n2", ChangeType::Added),
+            (&entries[1], "n1/n2/moveme", ChangeType::Renamed),
+            (&entries[2], "n1", ChangeType::Added),
+        ] {
+            assert_eq!(entry.path, expected_path);
+            assert_eq!(entry.change_type, expected_type);
+        }
+        assert_eq!(entries[1].detail.as_deref(), Some("moveme → n1/n2/moveme"));
+    }
+
+    // A hardlink into a newly created directory resolves the same temp prefix
+    // but stays an Added hardlink (the link target is not unlinked).
+    #[test]
+    fn parse_btrfs_diff_hardlink_into_new_dir_resolves_temp_prefix() {
+        let output = "snapshot ./cur uuid=abc transid=52\n\
+                      mkdir ./cur/o262-52-0\n\
+                      link ./cur/o262-52-0/hard dest=seed\n\
+                      rename ./cur/o262-52-0 dest=./cur/newdir\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[1].path, "newdir/hard");
+        assert_eq!(entries[1].change_type, ChangeType::Added);
+        assert_eq!(entries[1].detail.as_deref(), Some("hardlink"));
+    }
+
+    // Reported on kernel 6.6.102-8.0.2 (#14494 shape 2): overwriting an existing
+    // file stages the displaced inode under a temp name that is then unlinked.
+    // The eviction must not emit a ghost Renamed, and later operations on the
+    // real destination must not resolve to the temp target through rename_map.
+    #[test]
+    fn parse_btrfs_diff_overwrite_rename_eviction_consumed_by_unlink() {
+        let output = "snapshot ./cur uuid=abc transid=131\n\
+                      rename ./cur/B dest=./cur/o261-131-0\n\
+                      rename ./cur/A dest=./cur/B\n\
+                      unlink ./cur/o261-131-0\n\
+                      chmod ./cur/B mode=700\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].detail.as_deref(), Some("A → B"));
+    }
+
+    // A staged file removed without a replacement reports its original name.
+    #[test]
+    fn parse_btrfs_diff_staged_unlink_reports_original_name() {
+        let output = "snapshot ./cur uuid=abc transid=131\n\
+                      rename ./cur/B dest=./cur/o261-131-0\n\
+                      unlink ./cur/o261-131-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].change_type, ChangeType::Deleted);
+    }
+
+    // Captured: `mv A tmp; mv B A; mv tmp B`. The displaced inode survives at
+    // another name, so the kernel consumes the staged temp target with a
+    // follow-up rename; the chain folds into a single real `B → A` rename.
+    #[test]
+    fn parse_btrfs_diff_swap_folds_staged_rename_chain() {
+        let output = "snapshot ./cur uuid=abc transid=75\n\
+                      rename ./cur/B dest=./cur/o258-74-0\n\
+                      link ./cur/B dest=A\n\
+                      unlink ./cur/A\n\
+                      rename ./cur/o258-74-0 dest=./cur/A\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].detail.as_deref(), Some("A → B"));
+        assert_eq!(entries[1].path, "A");
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].detail.as_deref(), Some("B → A"));
+    }
+
+    // Captured: `mv B C; mv A B` with C absent from the parent snapshot. The
+    // staged chain ends at a brand-new name instead of a pre-existing one.
+    #[test]
+    fn parse_btrfs_diff_chain_move_folds_staged_rename() {
+        let output = "snapshot ./cur uuid=abc transid=81\n\
+                      rename ./cur/B dest=./cur/o258-80-0\n\
+                      link ./cur/B dest=A\n\
+                      unlink ./cur/A\n\
+                      rename ./cur/o258-80-0 dest=./cur/C\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].detail.as_deref(), Some("A → B"));
+        assert_eq!(entries[1].path, "C");
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].detail.as_deref(), Some("B → C"));
+    }
+
+    // Captured: `mv -T dirA dirB` overwriting an empty directory. The eviction
+    // is consumed by rmdir; the displaced directory must not surface as a
+    // separate Deleted entry next to the Renamed replacement.
+    #[test]
+    fn parse_btrfs_diff_dir_overwrite_eviction_consumed_by_rmdir() {
+        let output = "snapshot ./cur uuid=abc transid=77\n\
+                      rename ./cur/dirB dest=./cur/o261-76-0\n\
+                      rename ./cur/dirA dest=./cur/dirB\n\
+                      rmdir ./cur/o261-76-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "dirB");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].detail.as_deref(), Some("dirA → dirB"));
+    }
+
+    // Captured: `mv -T sub/dirC sub/dirD`. Even a nested displaced directory is
+    // staged under a top-level temp name; the original nested path is restored.
+    #[test]
+    fn parse_btrfs_diff_nested_dir_overwrite_restores_original_path() {
+        let output = "snapshot ./cur uuid=abc transid=79\n\
+                      rename ./cur/sub/dirD dest=./cur/o264-78-0\n\
+                      rename ./cur/sub/dirC dest=./cur/sub/dirD\n\
+                      rmdir ./cur/o264-78-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "sub/dirD");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].detail.as_deref(), Some("sub/dirC → sub/dirD"));
+    }
+
+    // User-chosen literal temp-shaped names chained by two renames and kept:
+    // the net rename reports the original source and the final literal name.
+    #[test]
+    fn parse_btrfs_diff_literal_temp_name_chain_keeps_net_rename() {
+        let output = "snapshot ./cur uuid=abc transid=9\n\
+                      rename ./cur/B dest=./cur/o1-1-0\n\
+                      rename ./cur/o1-1-0 dest=./cur/o2-2-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "o2-2-0");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].detail.as_deref(), Some("B → o2-2-0"));
+    }
+
+    // The same literal chain removed at the end reports a single Deleted of
+    // the original name, with no intermediate temp entries.
+    #[test]
+    fn parse_btrfs_diff_literal_temp_name_chain_removed_reports_original() {
+        let output = "snapshot ./cur uuid=abc transid=9\n\
+                      rename ./cur/B dest=./cur/o1-1-0\n\
+                      rename ./cur/o1-1-0 dest=./cur/o2-2-0\n\
+                      unlink ./cur/o2-2-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].change_type, ChangeType::Deleted);
+    }
+
+    #[test]
+    fn resolve_renamed_path_follows_chains_prefixes_and_guards_cycles() {
+        let mut map = HashMap::new();
+        map.insert("o1-1-0".to_string(), "o2-2-0".to_string());
+        map.insert("o2-2-0".to_string(), "newdir".to_string());
+        assert_eq!(resolve_renamed_path("o1-1-0/moveme", &map), "newdir/moveme");
+        assert_eq!(resolve_renamed_path("o2-2-0", &map), "newdir");
+        assert_eq!(
+            resolve_renamed_path("untouched/file", &map),
+            "untouched/file"
+        );
+        map.insert("a".to_string(), "b".to_string());
+        map.insert("b".to_string(), "a".to_string());
+        // Cyclic maps terminate instead of looping forever.
+        assert_eq!(resolve_renamed_path("a", &map), "a");
     }
 
     #[test]
