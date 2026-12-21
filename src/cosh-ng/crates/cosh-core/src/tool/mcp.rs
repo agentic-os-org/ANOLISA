@@ -433,7 +433,16 @@ pub async fn register_configured_tools(
     servers: &HashMap<String, StartupMcpServer>,
     workspace_root: &std::path::Path,
 ) {
-    let disabled = state::load_disabled(MCP_SERVERS_STATE);
+    let disabled = match state::load_disabled_checked(MCP_SERVERS_STATE) {
+        Ok(disabled) => disabled,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "cannot load MCP disconnect state; skipping all configured MCP servers"
+            );
+            return;
+        }
+    };
     let mut names: Vec<_> = servers.keys().collect();
     names.sort();
 
@@ -2287,6 +2296,48 @@ done
 
         register_configured_tools(&mut registry, &servers, &workspace).await;
         assert!(registry.get("mcp__fake__echo").is_none());
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the process-wide test environment must remain isolated while startup is exercised"
+    )]
+    async fn corrupt_mcp_state_does_not_start_servers_at_startup() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _guard = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        std::fs::write(
+            states.path().join(MCP_SERVERS_STATE),
+            r#"{"disabled":["fake""#,
+        )
+        .unwrap();
+
+        let (_dir, config) = fake_server(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        let launch = Some(StdioLaunch::resolve(&config, &workspace).unwrap());
+        let servers = HashMap::from([("fake".to_string(), StartupMcpServer { config, launch })]);
+        let mut registry = ToolRegistry::new();
+
+        register_configured_tools(&mut registry, &servers, &workspace).await;
+
+        assert!(
+            registry.get("mcp__fake__echo").is_none(),
+            "corrupt disconnect state must prevent all MCP startup"
+        );
     }
 
     #[test]
