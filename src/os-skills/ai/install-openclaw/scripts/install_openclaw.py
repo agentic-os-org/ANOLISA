@@ -976,6 +976,11 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
                 f"Cannot safely update OpenClaw config {config_path}: {exc}. "
                 "Fix the file, then rerun the installer."
             ) from exc
+        except RecursionError:
+            raise SystemExit(
+                f"Cannot safely update OpenClaw config {config_path}: "
+                "JSON nesting is too deep. Fix the file, then rerun the installer."
+            ) from None
         if not isinstance(existing, dict):
             raise SystemExit(
                 f"Invalid OpenClaw config in {config_path}: top-level JSON "
@@ -987,7 +992,13 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
         # could not merge.
         validate_plugin_allow(existing, str(config_path))
 
-    merged = deep_merge(existing, config)
+    try:
+        merged = deep_merge(existing, config)
+    except RecursionError:
+        raise SystemExit(
+            f"Cannot safely update OpenClaw config {config_path}: "
+            "config nesting is too deep. Fix the file, then rerun the installer."
+        ) from None
     merged = merge_plugin_allow(existing, merged)
 
     previous_dirs = extra_skill_dirs(existing)
@@ -1019,6 +1030,10 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
     except ValueError:
         raise SystemExit(
             f"Cannot write OpenClaw config {config_path}: number is not finite"
+        ) from None
+    except RecursionError:
+        raise SystemExit(
+            f"Cannot write OpenClaw config {config_path}: config nesting is too deep"
         ) from None
     return existing, merged
 
