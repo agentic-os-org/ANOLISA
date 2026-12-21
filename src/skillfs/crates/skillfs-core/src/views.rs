@@ -109,7 +109,7 @@ impl ViewsConfig {
     /// Returns `None` if the file does not exist or fails to parse.
     pub fn load(source_dir: &Path) -> Option<Self> {
         let path = source_dir.join("skillfs-views.toml");
-        let content = std::fs::read_to_string(&path).ok()?;
+        let content = crate::startup_io::read_config(&path).ok()?;
         match toml::from_str::<ViewsConfig>(&content) {
             Ok(cfg) => {
                 let default_views = cfg.views.iter().filter(|view| view.default).count();

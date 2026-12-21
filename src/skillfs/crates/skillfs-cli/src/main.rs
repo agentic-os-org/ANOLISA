@@ -1,7 +1,7 @@
 //! SkillFS CLI — AI agent skill management via virtual filesystem.
 
 use std::ffi::OsString;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -369,12 +369,7 @@ async fn main() {
             .replace("{pid}", &pid.to_string());
         let log_path = PathBuf::from(&log_path_str);
 
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&log_path)
-        {
+        match skillfs_core::startup_io::open_log(&log_path) {
             Ok(file) => {
                 let subscriber = tracing_subscriber::fmt()
                     .with_env_filter(log_filter(verbose))
@@ -385,6 +380,20 @@ async fn main() {
                 let _ = tracing::subscriber::set_global_default(subscriber);
                 // Can't use info!() yet — subscriber just set
                 eprintln!("skillfs: logging to {}", log_path.display());
+            }
+            Err(_)
+                if matches!(cli.command, Commands::Mount(_))
+                    && log_path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_fifo()) =>
+            {
+                let message = format!(
+                    "--log-file '{}' is a FIFO, expected a regular file",
+                    log_path.display()
+                );
+                eprintln!("skillfs: {message}");
+                finish_sls(sls_guard, Some(message));
+                std::process::exit(1);
             }
             Err(e) => {
                 // Fall back to stderr and warn.
@@ -2134,7 +2143,7 @@ async fn cmd_mount(
     // e.g. `kill -TERM $(cat /tmp/skillfs.pid)` to unmount cleanly.
     if let Some(ref pid_path) = pid_file {
         let pid = std::process::id();
-        std::fs::write(pid_path, format!("{}\n", pid))
+        skillfs_core::startup_io::write_pid(pid_path, pid)
             .map_err(|e| format!("failed to write pid file '{}': {}", pid_path.display(), e))?;
         info!(path = %pid_path.display(), pid, "wrote PID file");
     }

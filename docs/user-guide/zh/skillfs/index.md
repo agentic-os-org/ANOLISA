@@ -209,6 +209,11 @@ skillfs mount --config /path/to/skillfs-mount.toml
 视图位于 `/mnt/skillfs/skills`，discovery 输出挂载后的路径。
 继续使用目录名作为 skill 标识，不实现 OpenClaw 的 frontmatter 名称优先级规则。
 
+请为 `--config` 和 `skillfs-views.toml` 使用普通文件或指向普通文件的符号链接。
+如果路径指向命名管道，SkillFS 会立即报错，无需等待写入端。
+如果原来通过管道向 `--config /dev/stdin` 传入配置，或使用 shell 进程替换
+（`<(…)`），请先将配置保存到普通文件。
+
 配置 `mountpoint` 并至少指定一个源或插件包。所有路径必须为绝对路径，
 不展开 `~` 或环境变量。源必须存在且可读；规范化后相同的源去重，保留原顺序。
 源与挂载点不能相互包含。无法解析的 skill 或合并后超过现有数量上限会导致启动失败。
@@ -1172,9 +1177,16 @@ SkillFS 支持面向 installer 的生命周期路径：
 `--activation-events-log <PATH>` 写 daemon-driven activation 流程中的 activation
 protocol events JSONL。这两个选项填写实际日志文件的路径。若最后一级文件名是
 符号链接，日志写入器会拒绝打开，挂载启动失败。全局选项 `--log-file` 指定的
-进程日志也要求直接填写文件名。文件打开失败时，CLI 报告错误并继续将日志写入 stderr。
+进程日志也要求直接填写文件名。
 
-这三类写入器都会保持文件打开。通过重命名轮转日志后，重启相应进程或重新挂载，
+请为 `--audit-log`、`--activation-events-log`、`--events-log`、`--log-file` 和
+`--pid-file` 使用普通文件。如果指定命名管道，即使已有读端连接，`skillfs mount`
+也会以状态码 1 退出。如果打开进程日志时发生其他错误，CLI 会报告错误并继续将日志写入 stderr。
+SkillFS 会拒绝 `--audit-log /dev/null`。如需停用审计日志，请省略 `--audit-log`，
+并移除安全配置中的 `audit.log_path`。
+
+日志写入器会保持文件打开。
+通过重命名轮转日志后，重启相应进程或重新挂载，
 使其打开新的日志文件。收集进程日志也可以省略 `--log-file`，直接采集 stderr。
 
 启用 OS adapter 后，成功以只读方式打开 flat 或 Hermes 虚拟 `SKILL.md` 时，Open audit

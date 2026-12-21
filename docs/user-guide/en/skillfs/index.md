@@ -227,6 +227,11 @@ The view is exposed at `/mnt/skillfs/skills`, and discovery advertises mounted
 paths. The existing directory-name identity is retained; this does not implement
 OpenClaw's frontmatter-name precedence rules.
 
+Use regular files for `--config` and `skillfs-views.toml`. A symbolic link to
+a regular file also works. SkillFS rejects a named pipe without waiting for a writer.
+If you pipe configuration to `--config /dev/stdin` or use shell process
+substitution (`<(…)`), save the configuration to a regular file first.
+
 Supply `mountpoint` and at least one source or package. Use absolute paths
 (no `~` or environment expansion). Sources must exist and be
 readable; canonical duplicate roots are removed, preserving order. Sources and
@@ -1350,10 +1355,16 @@ notify source such as `--notify-socket` or `--activation-events-log`.
 daemon-driven activation flows. Give these options the path to the actual log
 file. If the final name is a symbolic link, the writer refuses to open it and
 mount startup fails. The global `--log-file` option applies the same filename
-rule to process logs. If opening that file fails, the CLI reports the error
-and continues logging to stderr.
+rule to process logs.
 
-These three writers keep their files open. After rename-based rotation, restart
+Use regular files for `--audit-log`, `--activation-events-log`, `--events-log`,
+`--log-file`, and `--pid-file`. A named pipe causes `skillfs mount` to exit
+with status 1, even when a reader is connected. For other errors opening
+the process log, the CLI reports the error and continues logging to stderr.
+SkillFS rejects `--audit-log /dev/null`. To disable audit logging, omit
+`--audit-log` and remove `audit.log_path` from the security configuration.
+
+The log writers keep their files open. After rename-based rotation, restart
 the logging process or remount so it opens the replacement file. For process
 logs, you can also omit `--log-file` and collect stderr.
 
