@@ -289,47 +289,77 @@ install_uv() {
 
     log_info "Checking for uv package manager..."
 
-    # Check common locations for uv
-    if command -v uv &> /dev/null; then
-        UV_CMD="uv"
-        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
-        log_success "uv found ($UV_VERSION)"
-        return 0
-    fi
+    local uv_cand="" uv_ver="" cand="" label=""
 
-    # Check ~/.local/bin (default uv install location) even if not on PATH yet
-    if [ -x "$HOME/.local/bin/uv" ]; then
-        UV_CMD="$HOME/.local/bin/uv"
-        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
-        log_success "uv found at ~/.local/bin ($UV_VERSION)"
-        return 0
-    fi
-
-    # Check ~/.cargo/bin (alternative uv install location)
-    if [ -x "$HOME/.cargo/bin/uv" ]; then
-        UV_CMD="$HOME/.cargo/bin/uv"
-        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
-        log_success "uv found at ~/.cargo/bin ($UV_VERSION)"
-        return 0
-    fi
+    # Check common locations for a usable uv binary (PATH, ~/.local/bin, ~/.cargo/bin)
+    uv_cand="$(command -v uv 2>/dev/null || true)"
+    for label in "PATH" "~/.local/bin" "~/.cargo/bin"; do
+        case "$label" in
+            PATH) cand="$uv_cand" ;;
+            "~/.local/bin") cand="$HOME/.local/bin/uv" ;;
+            "~/.cargo/bin") cand="$HOME/.cargo/bin/uv" ;;
+        esac
+        [ -n "$cand" ] || continue
+        [ "$label" != "PATH" ] && [ "$cand" = "$uv_cand" ] && continue
+        if [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; then
+            if uv_ver="$("$cand" --version 2>/dev/null)"; then
+                uv_ver="${uv_ver%%$'\n'*}"
+                uv_ver="${uv_ver//$'\r'/}"
+                uv_ver="${uv_ver#"${uv_ver%%[![:space:]]*}"}"
+                uv_ver="${uv_ver%"${uv_ver##*[![:space:]]}"}"
+                if [ -n "$uv_ver" ]; then
+                    UV_CMD="$cand"
+                    UV_VERSION="$uv_ver"
+                    [ "$label" = "PATH" ] && log_success "uv found ($UV_VERSION)" || log_success "uv found at $label ($UV_VERSION)"
+                    return 0
+                fi
+            fi
+            log_warn "uv at $label is unusable; continuing..."
+        elif [ -e "$cand" ] || [ -L "$cand" ]; then
+            log_warn "Skipping non-executable uv path at $cand"
+        fi
+    done
 
     # Install uv (scope pipefail to a subshell so curl failures are not masked by sh exiting 0 on EOF)
     log_info "Installing uv (fast Python package manager)..."
     if (set -o pipefail; curl -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null); then
-        # uv installs to ~/.local/bin by default
-        if [ -x "$HOME/.local/bin/uv" ]; then
-            UV_CMD="$HOME/.local/bin/uv"
-        elif [ -x "$HOME/.cargo/bin/uv" ]; then
-            UV_CMD="$HOME/.cargo/bin/uv"
-        elif command -v uv &> /dev/null; then
-            UV_CMD="uv"
+        hash -r 2>/dev/null || true
+        local post_path_uv="" saw_candidate=false
+        post_path_uv="$(command -v uv 2>/dev/null || true)"
+        if [ "$post_path_uv" = "$HOME/.local/bin/uv" ] || [ "$post_path_uv" = "$HOME/.cargo/bin/uv" ]; then
+            post_path_uv=""
+        fi
+        # uv installs to ~/.local/bin by default; verify candidate can actually execute
+        for cand in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" "$post_path_uv"; do
+            [ -n "$cand" ] || continue
+            if [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; then
+                saw_candidate=true
+                if uv_ver="$("$cand" --version 2>/dev/null)"; then
+                    uv_ver="${uv_ver%%$'\n'*}"
+                    uv_ver="${uv_ver//$'\r'/}"
+                    uv_ver="${uv_ver#"${uv_ver%%[![:space:]]*}"}"
+                    uv_ver="${uv_ver%"${uv_ver##*[![:space:]]}"}"
+                    if [ -n "$uv_ver" ]; then
+                        UV_CMD="$cand"
+                        UV_VERSION="$uv_ver"
+                        log_success "uv installed ($UV_VERSION)"
+                        return 0
+                    fi
+                fi
+                log_warn "Installed uv candidate at $cand is unusable; checking remaining locations..."
+            elif [ -e "$cand" ] || [ -L "$cand" ]; then
+                saw_candidate=true
+                log_warn "Skipping non-executable uv path at $cand"
+            fi
+        done
+        if [ "$saw_candidate" = "true" ]; then
+            log_error "uv was installed but no usable uv binary could be executed"
+            log_info "Install manually: https://docs.astral.sh/uv/getting-started/installation/"
         else
             log_error "uv installed but not found on PATH"
             log_info "Try adding ~/.local/bin to your PATH and re-running"
-            exit 1
         fi
-        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
-        log_success "uv installed ($UV_VERSION)"
+        exit 1
     else
         log_error "Failed to install uv"
         log_info "Install manually: https://docs.astral.sh/uv/getting-started/installation/"

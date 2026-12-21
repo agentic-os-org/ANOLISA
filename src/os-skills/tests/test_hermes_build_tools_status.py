@@ -116,6 +116,14 @@ uv_stub() { return 0; }
         self.assertIn("ERROR: Failed to install uv", result.stdout)
         self.assertNotIn("uv installed", result.stdout)
 
+    def test_unusable_downloaded_uv_never_reports_uv_installed_status(self) -> None:
+        curl_body = 'cat <<"EOF"\nmkdir -p "$HOME/.local/bin"\nprintf \'#!/bin/sh\\nprintf "   \\r\\n"\\n\' > "$HOME/.local/bin/uv"\nchmod +x "$HOME/.local/bin/uv"\nEOF\n'
+        result = self._run_install_uv_stage(curl_body)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("ERROR: uv was installed but no usable uv binary could be executed", result.stdout)
+        self.assertIn("https://docs.astral.sh/uv/getting-started/installation/", result.stdout)
+        self.assertNotIn("SUCCESS: uv installed", result.stdout)
+
     def test_check_git_function_rejects_failing_git_probe_and_accepts_valid_version(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")
         start = source.index("check_git() {")
