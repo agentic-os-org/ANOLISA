@@ -1256,6 +1256,94 @@ fn fabricated_success_for_failed_execution_is_rejected_before_runtime_write() {
 }
 
 #[test]
+fn transient_result_prepare_failure_resumes_cached_resolution_without_re_resolve() {
+    let ConclusiveSchedulerFixture {
+        _root,
+        mut scheduler,
+        actor_id,
+        approval_id,
+        started_at,
+        writes,
+        target_calls,
+        resolve_calls,
+    } = conclusive_scheduler(
+        ConclusiveDriverMode::CompletionUnknownAfterCommit,
+        "cached-resolution-prepare-retry",
+    );
+    let request_id = scheduler
+        .active
+        .as_ref()
+        .unwrap()
+        .pending_brokered
+        .as_ref()
+        .unwrap()
+        .brokered
+        .request_id
+        .clone();
+    let key = IdempotencyKey::new("approve-cached-resolution-retry").unwrap();
+    scheduler.fail_next_brokered_result_prepare = true;
+
+    let first = scheduler.resolve_approval(
+        &actor_id,
+        key.clone(),
+        &approval_id,
+        ApprovalDecision::Approve,
+        started_at + 750,
+    );
+    assert!(
+        matches!(
+            &first,
+            Err(GatewayDaemonError::Protocol(message))
+                if message == "injected transient brokered result prepare failure"
+        ),
+        "unexpected first prepare failure: {first:?}"
+    );
+    assert!(!scheduler.fail_next_brokered_result_prepare);
+    assert_eq!(*target_calls.lock().unwrap(), 1);
+    assert_eq!(*resolve_calls.lock().unwrap(), 1);
+    assert!(writes.lock().unwrap().results.is_empty());
+    assert!(scheduler
+        .active
+        .as_ref()
+        .unwrap()
+        .pending_brokered
+        .as_ref()
+        .unwrap()
+        .resolution
+        .is_some());
+    assert!(matches!(
+        scheduler
+            .coordinator
+            .store
+            .load_brokered_runtime_dispatch_record(
+                &request_id,
+                BrokeredRuntimeDispatchKind::Result,
+            ),
+        Err(StoreError::LedgerNotFound { .. })
+    ));
+
+    let tick = scheduler
+        .resolve_approval(
+            &actor_id,
+            key,
+            &approval_id,
+            ApprovalDecision::Approve,
+            started_at + 751,
+        )
+        .unwrap();
+    assert!(matches!(
+        tick,
+        SchedulerTick::Progressed(TaskView {
+            state: TaskState::Running,
+            ..
+        })
+    ));
+    assert_eq!(*target_calls.lock().unwrap(), 1);
+    assert_eq!(*resolve_calls.lock().unwrap(), 1);
+    assert_eq!(writes.lock().unwrap().results.len(), 1);
+}
+
+#[test]
 fn durable_denial_is_acknowledged_and_delivered_once_across_lease_renewal() {
     let root = TempDir::new().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();

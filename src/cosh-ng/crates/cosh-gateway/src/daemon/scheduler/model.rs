@@ -527,6 +527,8 @@ pub struct TaskScheduler<F> {
     #[cfg(test)]
     fail_next_brokered_post_ack_task_load: bool,
     #[cfg(test)]
+    fail_next_brokered_result_prepare: bool,
+    #[cfg(test)]
     fail_next_brokered_result_completion: bool,
     #[cfg(test)]
     fail_next_terminal_lease_release: bool,
