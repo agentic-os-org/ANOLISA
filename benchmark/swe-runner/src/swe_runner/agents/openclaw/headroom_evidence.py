@@ -58,7 +58,7 @@ from swe_runner.trace_extraction.helpers import ExtractionError, parse_time_valu
 logger = logging.getLogger(__name__)
 
 _UNOBSERVABLE = "unobservable"
-_DECIMAL_EPOCH_RE = re.compile(r"^-?\d+\.\d+$")
+_DECIMAL_EPOCH_RE = re.compile(r"^-?(?:\d+\.\d+|\d+(?:\.\d+)?[eE][+-]?\d+)$")
 
 _HEADROOM_PLUGIN_ID = "headroom"
 _CONTEXT_ENGINE_SLOT_VALUE = "headroom"
@@ -93,9 +93,11 @@ def _count_session_items(items: Iterable[dict[str, Any]]) -> tuple[int, int, int
 def _decimal_to_ns(dec: Decimal, *, assume_ns: bool) -> int | None:
     if not dec.is_finite():
         return None
+    if dec.adjusted() > 25:
+        return None
     if assume_ns:
         return int(dec)
-    integer_digits = len(str(abs(int(dec))))
+    integer_digits = 1 if (dec == 0 or abs(dec) < 1) else dec.adjusted() + 1
     if integer_digits <= 10:
         return int(dec * Decimal(1_000_000_000))
     if integer_digits <= 13:
@@ -103,6 +105,12 @@ def _decimal_to_ns(dec: Decimal, *, assume_ns: bool) -> int | None:
     if integer_digits <= 16:
         return int(dec * Decimal(1_000))
     return int(dec)
+
+
+def _first_present_id(item: dict[str, Any], primary: str, alias: str) -> object:
+    if primary in item and item[primary] is not None:
+        return item[primary]
+    return item.get(alias)
 
 
 def _parse_time_ns(value: object, *, assume_ns: bool = False) -> int | None:
@@ -222,23 +230,26 @@ def _read_sqlite_session_events(
             partial = True
             continue
 
-        ev_session = item.get("session_id") or item.get("sessionId")
+        ev_session = _first_present_id(item, "session_id", "sessionId")
         if not _matches_optional_id(ev_session, session_id):
             continue
-        ev_agent = item.get("agent_id") or item.get("agentId")
-        ev_instance = item.get("instance_id") or item.get("instanceId")
+        ev_agent = _first_present_id(item, "agent_id", "agentId")
+        ev_instance = _first_present_id(item, "instance_id", "instanceId")
         if not _matches_optional_id(ev_agent, agent_id) or not _matches_optional_id(ev_instance, instance_id):
             continue
 
         if has_window:
-            row_ts = None
-            row_is_ns = False
-            for ts_col in ("created_at_ns", "timestamp_ns", "created_at", "timestamp"):
-                if ts_col in col_index and record[col_index[ts_col]] is not None:
-                    row_ts = record[col_index[ts_col]]
-                    row_is_ns = ts_col.endswith("_ns")
-                    break
-            event_ts = _extract_event_timestamp_ns(item, row_ts, row_is_ns=row_is_ns)
+            event_ts = _extract_event_timestamp_ns(item, None)
+            if event_ts is None:
+                for ts_col in ("created_at_ns", "timestamp_ns", "created_at", "timestamp"):
+                    if ts_col in col_index and record[col_index[ts_col]] is not None:
+                        candidate = _parse_time_ns(
+                            record[col_index[ts_col]],
+                            assume_ns=ts_col.endswith("_ns"),
+                        )
+                        if candidate is not None:
+                            event_ts = candidate
+                            break
             if event_ts is None:
                 continue
             if window_start_ns is not None and event_ts < window_start_ns:

@@ -95,8 +95,15 @@ class JsonlReadResult:
 
 def _json_line_records(path: Path) -> Iterator[dict[str, Any] | None]:
     """Stream nonblank records, using None for each malformed record."""
+    first_line = True
     with path.open("rb") as handle:
         while raw_line := handle.readline():
+            if first_line:
+                first_line = False
+                if isinstance(raw_line, bytes) and raw_line.startswith(b"\xef\xbb\xbf"):
+                    raw_line = raw_line[3:]
+                elif isinstance(raw_line, str) and raw_line.startswith("\ufeff"):
+                    raw_line = raw_line[1:]
             if not raw_line.strip():
                 continue
             try:
@@ -197,7 +204,7 @@ def read_json_file(path: Path | None) -> dict[str, object]:
     if path is None or not exists:
         return summary
     try:
-        content = json.loads(path.read_text(encoding="utf-8"))
+        content = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return summary
     if isinstance(content, dict):
@@ -223,7 +230,7 @@ def plugin_config_probe(config_path: Path | None, plugin_id: str) -> dict[str, o
     if config_path is None or not exists:
         return summary
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return summary
     if not isinstance(config, dict):
