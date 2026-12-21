@@ -503,7 +503,8 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
                 file=sys.stderr,
             )
             ok = False
-        if not isinstance(value, str):
+        # The shared env/headers check reports these by position.
+        if not isinstance(value, str) or "\x00" in value:
             continue
         # A variable's name is not sent. Leave a stand-in, so that a line
         # break next to the variable still counts as inside the value.
@@ -511,7 +512,6 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
             r"\$(?:[0-9A-Za-z_]+|\{[^}\x00-\x1f\x7f]+\})", "x", value
         )
         # fetch() trims these at both ends. It accepts tabs and Latin-1 inside.
-        # NUL is left out: #13688 covers it for env and headers together.
         if re.search(
             r"[\x01-\x08\x0a-\x1f\x7f]|[^\x00-\xff]", literal.strip("\t\n\r ")
         ):
@@ -628,13 +628,25 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 ok = False
 
         for field in ("env", "headers"):
-            if field in cfg and not isinstance(cfg[field], dict):
+            if field not in cfg:
+                continue
+            entries = cfg[field]
+            if not isinstance(entries, dict):
                 print(
                     f"ERROR: [{name}] {field} must be a JSON object "
-                    f"(got {type(cfg[field]).__name__})",
+                    f"(got {type(entries).__name__})",
                     file=sys.stderr,
                 )
                 ok = False
+                continue
+            for index, value in enumerate(entries.values(), 1):
+                if not isinstance(value, str) or "\x00" in value:
+                    print(
+                        f"ERROR: [{name}] {field} entry {index} "
+                        "must be a string without NUL",
+                        file=sys.stderr,
+                    )
+                    ok = False
 
         if warn_unsupported:
             bad = FORBIDDEN_FIELDS & cfg.keys()

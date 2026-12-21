@@ -54,6 +54,8 @@ cosh 不用 `type` 或 `transport` 字段——它看配置里有哪些字段来
 }
 ```
 
+`env` 和 `headers` 中的值必须是字符串，不能含有空字符（`\u0000`）。例如，端口号写成 `"3000"`。如果报错中出现 `entry N`，请按配置中的顺序从 1 开始查找第 N 项。
+
 `headers` 的键只写请求头名称（如 `Authorization`），不带冒号和空格；值写成一行，可用 `$VAR`、`${VAR}` 占位。变量只在值里展开，不能用在键名里。
 
 其他可选字段（三种传输通用）：`timeout`、`trust`、`includeTools`、`excludeTools`。stdio 还可以用 `cwd` 指定服务器的启动目录：值必须是字符串，可写相对路径或 `$VAR`、`${VAR}` 占位（Copilot Shell 读取配置时展开），脚本不检查目录是否存在；省略、`null` 或空字符串都表示在 Copilot Shell 的当前目录启动。
