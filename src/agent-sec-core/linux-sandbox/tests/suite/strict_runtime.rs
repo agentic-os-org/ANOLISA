@@ -812,7 +812,10 @@ fn strict_runtime_drops_caps_and_applies_baseline_in_full_network() {
     let work = tempfile::tempdir().unwrap();
     let mut spec = spec(
         work.path(),
-        "grep -q '^CapEff:[[:space:]]*0000000000000000$' /proc/self/status && grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status && ! unshare -Ur true",
+        r#"for field in CapEff CapPrm CapInh CapAmb; do
+               grep -q "^${field}:[[:space:]]*0000000000000000$" /proc/$$/status || exit 1
+           done
+           grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/$$/status && ! unshare -Ur true"#,
     );
     spec.permissions.network.mode = asc_sandbox_types::NetworkMode::Full;
     let (output, statuses) = run(&spec);

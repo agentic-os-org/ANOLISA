@@ -1301,6 +1301,24 @@ struct CapData {
     inheritable: u32,
 }
 
+fn drop_bounding_capability(cap: libc::c_int) -> Result<()> {
+    if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // AppArmor's unpriv_bwrap can deny use of CAP_SETPCAP even when capget
+    // reports it as effective. A bounding bit is only a ceiling. With inherited,
+    // irreversible no_new_privs, exec cannot add to the empty permitted set.
+    // We must still clear ambient, effective, permitted and inheritable caps
+    // below and block new user namespaces with seccomp before running the target.
+    if error.raw_os_error() == Some(libc::EPERM)
+        && unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1
+    {
+        return Ok(());
+    }
+    Err(error.into())
+}
+
 fn drop_capabilities() -> Result<()> {
     for cap in 0..64 {
         let supported = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap, 0, 0, 0) };
@@ -1310,8 +1328,8 @@ fn drop_capabilities() -> Result<()> {
             }
             return Err(std::io::Error::last_os_error().into());
         }
-        if supported != 0 && unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+        if supported != 0 {
+            drop_bounding_capability(cap)?;
         }
     }
     if unsafe {
@@ -1432,6 +1450,9 @@ fn emit(status: &mut impl Write, event: &BackendStatus) -> Result<()> {
     status.flush()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod capability_tests;
 
 #[cfg(test)]
 mod tests {

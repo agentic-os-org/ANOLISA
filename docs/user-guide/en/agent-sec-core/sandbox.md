@@ -19,6 +19,21 @@ Distribution backports of these options are supported. The statically linked
 requires working recursive `mount_setattr` support. Missing prerequisites stop
 execution; there is no host-execution fallback.
 
+On hosts with AppArmor user namespace restrictions, the system bubblewrap
+profile must allow namespace setup. If AppArmor denies a bounding set drop,
+the helper can continue only with `no_new_privs` enabled. It still clears
+all ambient, effective, permitted and inheritable capabilities before launch.
+If AppArmor blocks UID mapping or a required noexec mount, setup fails.
+
+Debian packagers can stage the optional AppArmor 4 user namespace exception
+for `/usr/bin/linux-sandbox`. This profile uses `flags=(unconfined)` with
+one explicit rule, `userns,`. Set `pkgdir` to the package root.
+From `src/agent-sec-core`, run
+`make stage-sandbox-apparmor PREFIX=/usr DESTDIR="$pkgdir"`.
+The target writes `etc/apparmor.d/anolisa-linux-sandbox`
+under that root. Use the distribution's AppArmor tools to load the profile.
+Keep the separate bubblewrap policy in place.
+
 ## Run a command
 
 On source builds with Landlock support, add `--landlock auto` or
