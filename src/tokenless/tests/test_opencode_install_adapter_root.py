@@ -154,6 +154,53 @@ class OpenCodeAdapterRootTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertFalse(link.exists() or link.is_symlink(), "managed link must be removed")
 
+    def test_uninstall_keeps_foreign_link_when_root_is_missing(self) -> None:
+        # A missing relative root must not make a link to some other
+        # installation's identically named directory look like ours.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, cli, config = self._fixture(root, "adapter")
+            foreign = root / "foreign" / "adapter root" / "opencode" / "plugin.js"
+            foreign.parent.mkdir(parents=True)
+            foreign.write_text("// plugin\n", encoding="utf-8")
+            link = config / "plugins" / "tokenless.js"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(foreign)
+            env = self._env(root, "./adapter root", cli, config)
+            result = self._run("uninstall.sh", root, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(link.is_symlink(), "foreign link must be kept")
+
+    def test_uninstall_after_move_with_dotdot_relative_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin, cli, config = self._fixture(root, "adapter")
+            work = root / "work"
+            work.mkdir()
+            env = self._env(root, "../adapter", cli, config)
+            self.assertEqual(self._run("install.sh", work, env).returncode, 0)
+            link = config / "plugins" / "tokenless.js"
+            self.assertEqual(link.resolve(), plugin.resolve())
+            (root / "adapter").rename(root / "adapter moved")
+            result = self._run("uninstall.sh", work, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(link.exists() or link.is_symlink(), "managed link must be removed")
+
+    def test_dry_run_install_does_not_remove_dangling_managed_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin, cli, config = self._fixture(root, "adapter root")
+            env = self._env(root, "./adapter root", cli, config)
+            link = config / "plugins" / "tokenless.js"
+            link.parent.mkdir(parents=True)
+            link.symlink_to("./adapter root/opencode/plugin.js")
+            env["ANOLISA_DRY_RUN"] = "1"
+            result = self._run("install.sh", root, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("DRY-RUN: rm", result.stdout)
+            self.assertIn("DRY-RUN: ln -s", result.stdout)
+            self.assertEqual(os.readlink(link), "./adapter root/opencode/plugin.js")
+
     def test_relative_root_through_symlinked_directory_and_dotdot(self) -> None:
         # A relative root that walks into a directory symlink and back out with
         # ".." must resolve the way the kernel would resolve the same path if it

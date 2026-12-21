@@ -16,7 +16,7 @@ LEGACY_PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 # including a directory symlink followed by "..". If it cannot be resolved —
 # for example, the root moved after install — keep the original relative
 # value so the later source check reports it, and remember that it is
-# unresolved so is_managed_link can fall back to a suffix match below.
+# unresolved so is_managed_link can fall back to an exact lexical match below.
 adapter_dir_resolved=1
 if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
     resolved_adapter_dir="$(CDPATH='' cd -P -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || resolved_adapter_dir=""
@@ -31,17 +31,26 @@ CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${XDG_CONFI
 PLUGIN_LINK="$CONFIG_HOME/plugins/tokenless.js"
 
 # When the relative root cannot be resolved today (it moved or was removed),
-# the install-time absolute target can no longer be reconstructed. Fall back
-# to recognizing a link whose recorded target ends in exactly the unresolved
-# root plus "/opencode/plugin.js" — the same relative value this uninstall
-# was given, so a link some other install wrote from a different root cannot
-# match it by coincidence.
-is_unresolved_root_suffix_match() {
-    local suffix="${ADAPTER_DIR#./}/opencode/plugin.js"
-    case "$(readlink "$PLUGIN_LINK")" in
-        */"$suffix") return 0 ;;
-        *) return 1 ;;
-    esac
+# the install-time absolute target can no longer be read off the filesystem.
+# Reconstruct it lexically instead: install recorded the physical caller
+# directory joined with this same relative root, so a link is ours only if
+# its target equals exactly that path. A link another install wrote from a
+# different root differs somewhere in the path and is left alone.
+lexical_unresolved_source() {
+    local part out="" parts
+    IFS=/ read -ra parts <<<"$(pwd -P)/$ADAPTER_DIR"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ""|.) ;;
+            ..) out="${out%/*}" ;;
+            *) out="$out/$part" ;;
+        esac
+    done
+    printf '%s/opencode/plugin.js' "$out"
+}
+
+is_unresolved_root_match() {
+    [ "$(readlink "$PLUGIN_LINK")" = "$(lexical_unresolved_source)" ]
 }
 
 is_managed_link() {
@@ -49,7 +58,7 @@ is_managed_link() {
         [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ] ||
             [ "$(readlink "$PLUGIN_LINK")" = "$PLUGIN_SOURCE" ] ||
             [ "$(readlink "$PLUGIN_LINK")" = "$LEGACY_PLUGIN_SOURCE" ] ||
-            { [ "$adapter_dir_resolved" = 0 ] && is_unresolved_root_suffix_match; }
+            { [ "$adapter_dir_resolved" = 0 ] && is_unresolved_root_match; }
     }
 }
 
