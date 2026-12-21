@@ -156,6 +156,28 @@ class CrawlDocsEscapedLinksTests(unittest.TestCase):
         self.assertIsNotNone(extracted)
         self.assertEqual(extracted["content"], expected)
 
+    def test_escaped_backtick_before_inline_code_interacts_with_escaped_links(self) -> None:
+        self._assert_post_process_pairs([
+            (
+                r"\``[inside ](https://example.com/in)` \[lit ](https://example.com/lit) "
+                r"[odd\ ](https://example.com/odd) [even\\ ](https://example.com/even)",
+                r"\``[inside ](https://example.com/in)` \[lit ](https://example.com/lit) "
+                r"[odd\ ](https://example.com/odd) [even\\](https://example.com/even)",
+            ),
+            (
+                r"\\\```[inside `tick` ](https://example.com/in)`` \\[ok ](https://example.com/ok)",
+                r"\\\```[inside `tick` ](https://example.com/in)`` \\[ok](https://example.com/ok)",
+            ),
+            (
+                r"\\``[even bs code ](https://example.com/code)`` and [trim ](https://example.com/trim)",
+                r"\\``[even bs code ](https://example.com/code)`` and [trim](https://example.com/trim)",
+            ),
+            (
+                r"``[literal closer ](https://example.com/close)\`` and [trim ](https://example.com/trim)",
+                r"``[literal closer ](https://example.com/close)\`` and [trim](https://example.com/trim)",
+            ),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
