@@ -338,6 +338,31 @@ def test_explicit_error_takes_precedence_over_hang_diagnostic(runner: Any) -> No
     assert result["parsed_json"] == reply
 
 
+@pytest.mark.parametrize("reply_on_stderr", [False, True])
+def test_quoted_hang_reason_does_not_discard_valid_turn(
+    runner: Any, reply_on_stderr: bool
+) -> None:
+    reason = "OpenClaw: no stdout for 1s (likely API hang)"
+    _, reply, _ = _reply(f"Previous diagnostic: {reason}\n```bash\nprintf ok\n```")
+    turn = (0, "", reply) if reply_on_stderr else (0, reply, reason)
+    result, commands = _run_loop(runner, [turn, _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert [item["command"] for item in result["harbor_executions"]] == ["printf ok"]
+    assert len(commands) == 2
+    assert "--session-id" in commands[1]
+
+
+def test_quoted_hang_reason_on_retry_keeps_stderr_reply(runner: Any) -> None:
+    reason = "OpenClaw: no stdout for 1s (likely API hang)"
+    _, reply, _ = _reply(f"Previous diagnostic: {reason}\n```bash\nprintf ok\n```")
+    result, commands = _run_loop(
+        runner, [(-9, "", reason), (0, "", reply), _reply("TASK_COMPLETE")],
+    )
+    assert result["returncode"] == 0
+    assert len(commands) == 3
+    assert len(result["harbor_executions"]) == 1
+
+
 def test_commandless_warning_can_still_reprompt(runner: Any) -> None:
     warning = {
         "meta": {"aborted": False, "stopReason": "stop", "error": None},

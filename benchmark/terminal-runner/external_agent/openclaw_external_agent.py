@@ -453,6 +453,17 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _no_output_timeout(stdout: str, stderr: str) -> bool:
+    """Only the guard's final diagnostic line signals a no-output retry."""
+    if stdout:
+        return False
+    last_line = stderr.rstrip().rpartition("\n")[2]
+    return re.fullmatch(
+        rf"(?:{re.escape(_LOG_PREFIX)}: )?no stdout for [0-9]+s \(likely API hang\)",
+        last_line,
+    ) is not None
+
+
 def _turn_failed(reply: dict[str, Any] | None) -> bool:
     """The local CLI can exit zero even when the agent reports a failed turn."""
     meta = _dict_or_empty((reply or {}).get("meta"))
@@ -862,11 +873,7 @@ class OpenClawExternalAgent(BaseAgent):
 
             # API hang guard: retry once with the same session even when the
             # wrapper exited 0 after spawning a hung background child.
-            is_api_hang = (
-                "no stdout for" in stderr_text
-                and "likely API hang" in stderr_text
-            )
-            if is_api_hang and not _turn_failed(parsed):
+            if _no_output_timeout(stdout_text, stderr_text) and not _turn_failed(parsed):
                 self.logger.warning(
                     "%s: iteration %d | API hang detected, retrying",
                     _LOG_PREFIX, iteration,
@@ -875,11 +882,7 @@ class OpenClawExternalAgent(BaseAgent):
                     None, partial(self._sync_run_openclaw, cmd, self._extra_env)
                 )
                 parsed = self._parse_openclaw_response(stdout_text, stderr_text)
-                is_api_hang = (
-                    "no stdout for" in stderr_text
-                    and "likely API hang" in stderr_text
-                )
-                if is_api_hang and returncode == 0 and not stdout_text.strip():
+                if returncode == 0 and _no_output_timeout(stdout_text, stderr_text):
                     returncode = -1
 
             # Even an unsuccessful response can identify the trial transcript.
