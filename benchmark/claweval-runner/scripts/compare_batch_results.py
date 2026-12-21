@@ -23,7 +23,7 @@ import os
 import sys
 import tempfile
 from dataclasses import dataclass
-from decimal import Context, Decimal, localcontext
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -57,15 +57,15 @@ class Outcome:
 def _score(value: Any) -> Decimal | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
         raise ValueError("avg_score must be a number or null")
-    try:
-        number = float(value)
-    except OverflowError:
-        raise ValueError("avg_score must be finite and nonnegative") from None
-    if not math.isfinite(number) or number < 0:
-        raise ValueError("avg_score must be finite and nonnegative")
-    return Decimal(str(value))
+    score = Decimal(value)
+    # Use float only for the range check. Rounding before subtraction can
+    # erase a recorded difference or turn a negative score into signed zero.
+    number = float(score)
+    if not math.isfinite(number) or score < 0 or (number == 0 and score != 0):
+        raise ValueError("avg_score must be finite, nonnegative and in float range")
+    return score
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -80,7 +80,10 @@ def load_batch(path: Path) -> dict[str, Outcome]:
     """Validate and project recorded aggregates without recomputing grades."""
     try:
         data = json.loads(
-            path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_fields
+            path.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=_unique_fields,
+            parse_float=Decimal,
+            parse_constant=Decimal,
         )
         if not isinstance(data, list):
             raise ValueError("batch root must be a JSON array")
@@ -124,6 +127,10 @@ def load_batch(path: Path) -> dict[str, Outcome]:
                 status, _score(item.get("avg_score")), trials, error_trials
             )
         return outcomes
+    except InvalidOperation as error:
+        raise BatchComparisonError(
+            f"Invalid batch input {path}: number outside decimal range"
+        ) from error
     except (OSError, ValueError) as error:
         raise BatchComparisonError(f"Invalid batch input {path}: {error}") from error
 
@@ -173,7 +180,7 @@ def comparison_rows(
             and before.score is not None
             and after.score is not None
         ):
-            # Float-range input exponents bound the exact difference precision.
+            # Keep bounded working precision across the full float range.
             with localcontext(Context(prec=700)):
                 delta = after.score - before.score
         rows.append(

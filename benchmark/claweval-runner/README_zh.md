@@ -217,8 +217,8 @@ python scripts/compare_batch_results.py \
 该命令不需要外部依赖，按完整 `task_id` 的并集排序对齐。CSV 列为 `task_id`、
 `outcome_change`、`baseline_status`、`candidate_status`、`baseline_score`、
 `candidate_score`、`score_delta`、`baseline_trials`、`candidate_trials`、
-`baseline_error_trials`、`candidate_error_trials`。评分按 12 位有效数字显示；
-整数差值保留其精度，缺失评分或试验数量时留空。
+`baseline_error_trials`、`candidate_error_trials`。命令先按十进制计算记录中
+的评分差值，再以最多 12 位有效数字显示评分和差值。缺失评分或试验数量时留空。
 
 记录中的 `avg_passed` 为判定依据，非空的任务 `error` 优先；不会用评分重新判断
 是否通过。状态为 `pass`、`fail`、`error`、`unknown`、`missing`。转入或转出 pass
@@ -227,7 +227,8 @@ python scripts/compare_batch_results.py \
 error 统计；单个试验错误不会覆盖已经完成的任务判定。
 
 两个输入会在输出前完整读取并验证：重复或空 ID、无效容器/类型以及非有限、负值
-或超范围评分会明确报错。不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
+或超范围评分会明确报错。非零评分必须在 Python 浮点数范围内，且转换后仍然非零。
+不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
 通过独占临时文件原子发布，发布失败保留旧输出，且不能通过路径或文件链接与任一
 输入指向同一文件；输入证据保持不变。空批次输出表头，Unicode/多行 ID 保留 CSV
 转义。不执行 agent、数据集下载或 judge 调用；对比不保证任务定义相同，也不重新

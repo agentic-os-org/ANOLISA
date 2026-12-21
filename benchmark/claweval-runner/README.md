@@ -247,8 +247,9 @@ The dependency-free command joins the union of exact `task_id` values in sorted
 order. CSV columns are `task_id`, `outcome_change`, `baseline_status`,
 `candidate_status`, `baseline_score`, `candidate_score`, `score_delta`,
 `baseline_trials`, `candidate_trials`, `baseline_error_trials` and
-`candidate_error_trials`. Scores use 12 significant digits; integer deltas retain
-their precision, and missing scores/trial counts are blank.
+`candidate_error_trials`. The command subtracts recorded scores as decimals
+before displaying scores and deltas with up to 12 significant digits. Missing
+scores and trial counts are blank.
 
 Recorded `avg_passed` is authoritative, with a nonempty task `error` taking
 precedence; scores do not recompute pass status. Outcomes are `pass`, `fail`,
@@ -259,6 +260,7 @@ individual errors do not override an otherwise completed task outcome.
 
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
+Nonzero scores must fit the range of a Python float without rounding to zero.
 Omit `--output` for UTF-8 CSV on stdout. Optional files are published atomically
 through an owned temporary file, preserve prior output on publication failure,
 and cannot alias either input by path or file link. Input evidence is unchanged.

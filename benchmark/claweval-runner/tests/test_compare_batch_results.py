@@ -378,6 +378,43 @@ def test_integer_score_difference_above_float_precision_is_retained(tmp_path: Pa
     assert next(csv.DictReader(io.StringIO(result.stdout)))["score_delta"] == "-1"
 
 
+def test_decimal_scores_are_subtracted_before_rounding(tmp_path: Path) -> None:
+    # Keep the original JSON tokens intact through the subprocess boundary.
+    before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    before.write_text(
+        '[{"task_id":"a","avg_score":9007199254740992.0},'
+        '{"task_id":"b","avg_score":0.30000000000000001}]',
+        encoding="utf-8",
+    )
+    after.write_text(
+        '[{"task_id":"a","avg_score":9007199254740993.0},'
+        '{"task_id":"b","avg_score":0.3}]',
+        encoding="utf-8",
+    )
+    result = run_comparison(before, after)
+    assert result.returncode == 0, result.stderr
+    rows = csv.DictReader(io.StringIO(result.stdout))
+    assert [row["score_delta"] for row in rows] == ["1", "-1e-17"]
+
+
+@pytest.mark.parametrize(
+    "score", ["-1e-400", "1e-400", "1e400", "1e9999999999999999999"]
+)
+def test_out_of_range_score_preserves_output(tmp_path: Path, score: str) -> None:
+    before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    before.write_text("[]", encoding="utf-8")
+    after.write_text(f'[{{"task_id":"t","avg_score":{score}}}]', encoding="utf-8")
+    output = tmp_path / "comparison.csv"
+    output.write_bytes(b"previous")
+
+    result = run_comparison(before, after, "--output", str(output))
+    assert result.returncode == 1, result.stderr
+    assert "candidate.json" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.stdout == ""
+    assert output.read_bytes() == b"previous"
+
+
 def test_equal_and_subnormal_score_deltas_are_canonical(tmp_path: Path):
     result, _, _ = invoke(
         tmp_path,
