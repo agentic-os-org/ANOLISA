@@ -1865,11 +1865,9 @@ fn read_processes() -> Result<Vec<ProcessInfo>> {
                     if is_monitoring_helper(&fname) {
                         continue;
                     }
-                    // A client tool names the service it talks to, not the
-                    // service: `clickhouse-client` and `kafka-topics.sh` are
-                    // not a database or a broker, and only the host that runs
-                    // the daemon should get the daemon's rules.
-                    if is_service_tool(&fname) {
+                    // Client tools and unreaped processes can both carry a
+                    // daemon name without running the corresponding workload.
+                    if is_service_tool_or_exited(&fname) {
                         continue;
                     }
                     // For a JVM the name is just "java" (likewise
@@ -2134,7 +2132,35 @@ fn program_names_service_tool(program: &str) -> bool {
     })
 }
 
-/// Whether `pid` runs a service tool instead of the workload.
+fn is_service_tool_or_exited(pid: &str) -> bool {
+    let cmdline = read_cmdline_from(&format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    if !cmdline.is_empty() {
+        return cmdline_names_service_tool(&cmdline);
+    }
+
+    // A zombie keeps its comm but loses its command line. A live process
+    // can also have empty or inaccessible argv, so require positive evidence.
+    read_text_lossy(Path::new(&format!("/proc/{pid}/status")))
+        .is_some_and(|status| process_has_exited(&status))
+}
+
+fn process_has_exited(status: &str) -> bool {
+    let state = status.lines().find_map(|line| line.strip_prefix("State:"));
+    if !matches!(
+        state.and_then(|s| s.split_ascii_whitespace().next()),
+        Some("Z" | "X" | "x")
+    ) {
+        return false;
+    }
+    // State describes the leader. It can be a zombie while a worker is
+    // still running, in which case Threads includes both of them.
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .is_some_and(|count| count.trim() == "1")
+}
+
+/// Whether a command line runs a service tool instead of the workload.
 ///
 /// Like [`is_monitoring_helper`], the program decides: argv[0] for a binary
 /// (a multi-call tool is started under its own name), and — because the kernel
@@ -2146,13 +2172,6 @@ fn program_names_service_tool(program: &str) -> bool {
 /// vendor documents the subcommand form as well as the symlinks, and `clickhouse
 /// client` carries the same argv[0] and the same comm as `clickhouse server`, so
 /// only the subcommand separates a client session from the daemon.
-fn is_service_tool(pid: &str) -> bool {
-    read_cmdline_from(&format!("/proc/{pid}/cmdline"))
-        .is_some_and(|cmdline| cmdline_names_service_tool(&cmdline))
-}
-
-/// Pure core of [`is_service_tool`], assertable against a synthetic command
-/// line the way [`runtime_service_from_cmdline`] is.
 fn cmdline_names_service_tool(cmdline: &str) -> bool {
     let args: Vec<&str> = cmdline.split('\0').filter(|arg| !arg.is_empty()).collect();
     let Some(&program) = args.first() else {
@@ -5849,3 +5868,6 @@ mod cpu_hierarchy_tests;
 #[cfg(test)]
 #[path = "memory_hierarchy_tests.rs"]
 mod memory_hierarchy_tests;
+
+#[cfg(test)]
+mod process_state_tests;

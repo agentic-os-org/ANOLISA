@@ -85,6 +85,10 @@ sudo ktuner rollback --category net   # 只恢复账本中该分类的条目
 sudo ktuner rollback --list --category net   # 预览同一集合
 ```
 
+`ktuner check` 根据运行中的进程识别服务（`services`）和工作负载（`workload`）。
+进程退出后，即使父进程尚未回收它，也不会再触发针对该服务的调优建议。
+如果只有主线程退出，仍有工作线程运行，ktuner 会继续识别该进程。
+
 `sudo ktuner fix <param> --dry-run` 以与 `tune --dry-run` 相同的形态预览这一次
 单参数写入（`dry_run`、`status`、`blocked`、`would_apply`、`would_skip`，
 写入会清零互斥孪生时两者都会多出 `would_clear`），不写入任何东西并以 `0` 退出，
