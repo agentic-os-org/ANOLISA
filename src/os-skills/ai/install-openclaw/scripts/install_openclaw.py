@@ -1270,7 +1270,7 @@ def command_exists(name):
     return bool(find_command(name))
 
 
-def command_output(cmd):
+def command_output(cmd, *, require_success=False):
     resolved_cmd = resolve_command(cmd)
     run_env = _command_env(cmd, resolved_cmd)
     try:
@@ -1288,11 +1288,16 @@ def command_output(cmd):
         return ""
     if result.returncode == 0:
         return (result.stdout or "").strip()
+    if require_success:
+        return ""
     return (result.stdout or result.stderr or "").strip()
 
 
 def node_major():
-    value = command_output(["node", "-p", "Number(process.versions.node.split('.')[0])"])
+    value = command_output(
+        ["node", "-p", "Number(process.versions.node.split('.')[0])"],
+        require_success=True,
+    )
     try:
         return int(value)
     except ValueError:
