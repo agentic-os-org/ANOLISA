@@ -104,6 +104,63 @@ def trace(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.mark.parametrize(
+    ("index", "event"),
+    [
+        (0, {"type": "message", "trace_id": "trace-1"}),
+        (1, {"type": "trace_start", "trace_id": "trace-1", "task_id": "T001"}),
+        (2, {"type": "tool_dispatch", "trace_id": "other"}),
+        (2, {"type": "audit_snapshot", "trace_id": "other"}),
+        (3, {"type": "trace_end", "trace_id": "trace-1"}),
+        (3, {"type": "message", "trace_id": "trace-1"}),
+        (4, {"type": "grading_result", "trace_id": "other"}),
+    ],
+)
+def test_mixed_trace_rejected_before_grading(
+    grader_module: ModuleType,
+    trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    index: int,
+    event: dict[str, Any],
+) -> None:
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    lines.insert(index, json.dumps(event))
+    trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    original = trace.read_bytes()
+
+    def unexpected_lookup(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Mixed evidence must be rejected before looking up a grader")
+
+    monkeypatch.setattr(grader_module, "get_grader", unexpected_lookup)
+    with pytest.raises(ValueError, match="Cannot grade trace"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+
+
+def test_concatenated_trials_preserve_both_grades(
+    grader_module: ModuleType, trace: Path
+) -> None:
+    original = trace.read_bytes() * 2
+    trace.write_bytes(original)
+    with pytest.raises(ValueError, match="Cannot grade trace"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+
+
+def test_regrade_single_trace_without_end(
+    grader_module: ModuleType, trace: Path
+) -> None:
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    trace.write_text("\n".join(lines[:2]) + "\n", encoding="utf-8")
+    for _ in range(2):
+        assert grader_module.grade_trace(str(trace), "task.yaml")["task_score"] == 0.75
+    events = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [e["type"] for e in events] == ["trace_start", "message", "grading_result"]
+    assert events[-1]["trace_id"] == "trace-1"
+
+
 def test_mismatched_task_preserves_trace_before_grader_lookup(
     grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

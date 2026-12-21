@@ -190,6 +190,10 @@ If a reset fails, the runner records a trial error in `batch_results.json`
 and skips the agent and grader for that trial. Later trials attempt their own
 resets. This prevents a previous trial's actions from earning credit again.
 
+Keep one trial per JSONL file when grading or regrading. The grader rejects
+multiple starts, conflicting trace IDs and evidence outside the trial before
+running the judge. It leaves the file and any existing scores unchanged.
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # Converted trace

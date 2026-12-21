@@ -65,6 +65,31 @@ def _trace_version(path: Path) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
+    """Check boundaries that load_trace loses when grouping events by type."""
+    started = ended = False
+    for index, event in enumerate(events, 1):
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if event.get("trace_id", trace_id) != trace_id:
+            raise ValueError(
+                f"Cannot grade trace: conflicting trace_id at event {index}"
+            )
+        if kind == "trace_start":
+            if started:
+                raise ValueError(
+                    f"Cannot grade trace: second trace_start at event {index}"
+                )
+            started = True
+        elif not started:
+            raise ValueError(f"Cannot grade trace: {kind} before trace_start")
+        elif ended and kind != "grading_result":
+            raise ValueError(f"Cannot grade trace: {kind} after trace_end")
+        elif kind == "trace_end":
+            ended = True
+
+
 def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
     """Normalize judge config, accepting ``model_id`` or ``model``."""
     if not isinstance(judge_config, dict):
@@ -168,6 +193,8 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
             raise
     if changed:
         raise RuntimeError("trace changed during grading; retry with the latest evidence")
+
+    _validate_single_trial(_existing, start.trace_id)
 
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)

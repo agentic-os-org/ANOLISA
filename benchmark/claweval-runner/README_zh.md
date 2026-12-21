@@ -174,6 +174,10 @@ gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials
 如果重置失败，运行器会在 `batch_results.json` 中记录该轮错误，跳过该轮的
 智能体执行和评分，避免把上一轮的操作重复计分。后续轮次仍会各自尝试重置。
 
+评分或重新评分时，每个 JSONL 文件只存放一轮试验。若有多个起始事件、
+trace ID 不一致，或试验起止范围外出现评测数据，评分器会在调用裁判模型前
+报错，并保留原文件及已有分数。
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # 转换后的 trace
