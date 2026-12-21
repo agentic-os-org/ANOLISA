@@ -639,8 +639,17 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 )
                 ok = False
                 continue
-            for index, value in enumerate(entries.values(), 1):
-                if not isinstance(value, str) or "\x00" in value:
+            stdio_env = field == "env" and has == ["command"]
+            for index, (key, value) in enumerate(entries.items(), 1):
+                # Child processes receive NUL-terminated NAME=VALUE strings.
+                if stdio_env and ("=" in key or "\x00" in key):
+                    print(
+                        f"ERROR: [{name}] env entry {index} has an invalid name. "
+                        "Variable names cannot contain '=' or NUL.",
+                        file=sys.stderr,
+                    )
+                    ok = False
+                elif not isinstance(value, str) or "\x00" in value:
                     print(
                         f"ERROR: [{name}] {field} entry {index} "
                         "must be a string without NUL",
