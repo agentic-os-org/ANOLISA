@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, escape_terminal_text, ErrorCode, GuardedRollbackEvidenceV2,
+    decode_payload, encode_frame, escape_terminal_text, CleanupRetention, ConfigReport,
+    EffectivePolicy, ErrorCode, GlobalPolicySnapshot, GuardedRollbackEvidenceV2,
     GuardedRollbackOutcomeV2, GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response,
-    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
+    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy,
     GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
@@ -39,6 +40,41 @@ fn run_cli(socket_dir: &SocketDir, args: &[&str], responses: Vec<Response>) -> O
     let output = run_cli_with_input(socket_dir, args, responses, None);
     assert!(output.status.success(), "{output:?}");
     output
+}
+
+fn reload_config_ok() -> Response {
+    Response::ReloadConfigOk {
+        config: ConfigReport {
+            mount_path: "/tmp/mount".into(),
+            socket_path: "/tmp/ckpt.sock".into(),
+            log_level: "info".into(),
+            auto_cleanup: true,
+            auto_cleanup_keep: CleanupRetention::Count(20),
+            auto_cleanup_interval_secs: 86_400,
+            health_check_interval_secs: 300,
+            img_size: 30,
+            img_max_percent: 40.0,
+        },
+        file: None,
+    }
+}
+
+fn workspace_policy_ok() -> Response {
+    Response::WorkspacePolicyOk {
+        ws_id: "ws-demo".into(),
+        effective: EffectivePolicy {
+            auto_cleanup: true,
+            auto_cleanup_keep: CleanupRetention::Count(7),
+        },
+        local: WorkspacePolicy {
+            auto_cleanup: Some(true),
+            auto_cleanup_keep: Some(CleanupRetention::Count(7)),
+        },
+        global: GlobalPolicySnapshot {
+            auto_cleanup: true,
+            auto_cleanup_keep: CleanupRetention::Count(20),
+        },
+    }
 }
 
 fn run_cli_with_input(
@@ -133,6 +169,63 @@ fn run_cli_with_stdin(
     drop(listener);
     std::fs::remove_file(socket).unwrap();
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn reload_failure_is_nonzero_and_escapes_diagnostics() {
+    let dir = SocketDir::new();
+    let output = run_cli_with_stdin(
+        &dir,
+        &["reload"],
+        vec![Response::Error {
+            code: ErrorCode::InternalError,
+            message: "ws-demo: bad\npolicy\tvalue\u{1b}[2J".into(),
+        }],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("Daemon reload failed"), "{stderr}");
+    assert!(
+        stderr.contains("bad\\npolicy\\tvalue\\u{1b}[2J"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("bad\npolicy"), "{stderr}");
+    assert!(!stderr.contains("\u{1b}[2J"), "{stderr}");
+}
+
+#[test]
+fn workspace_config_warns_before_showing_retained_json_policy() {
+    let dir = SocketDir::new();
+    let mut responses = Vec::new();
+    if std::fs::metadata("/proc/self").is_ok_and(|metadata| metadata.uid() == 0) {
+        responses.push(reload_config_ok());
+    }
+    responses.push(Response::Error {
+        code: ErrorCode::InternalError,
+        message: "Failed to reload policy for workspace ws-demo: bad\npolicy\u{1b}[2J; preserving live in-memory policy. The config view may not match policy.toml.".into(),
+    });
+    responses.push(workspace_policy_ok());
+
+    let output = run_cli(
+        &dir,
+        &["config", "-w", "ws-demo", "--format", "json"],
+        responses,
+    );
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["schema"], "ws-ckpt-policy/v1");
+    assert_eq!(body["local"]["auto_cleanup_keep"]["count"], 7);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("View may be stale"), "{stderr}");
+    assert!(
+        stderr.contains("preserving live in-memory policy"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("bad\\npolicy\\u{1b}[2J"), "{stderr}");
+    assert!(!stderr.contains("bad\npolicy"), "{stderr}");
+    assert!(!stderr.contains("\u{1b}[2J"), "{stderr}");
 }
 
 fn checkpoint_output(output: Output, exit: i32, status: &str, created: Value) -> Value {

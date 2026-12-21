@@ -1328,7 +1328,7 @@ async fn silent_reload(req: &Request) {
         Ok(Response::Error { message, .. }) => {
             eprintln!(
                 "\x1b[33m\u{26a0} View may be stale: daemon reload failed: {}\x1b[0m",
-                message
+                escape_terminal_text(&message)
             );
         }
         Ok(_) => {}
@@ -2665,7 +2665,11 @@ async fn handle_reload() -> Result<()> {
             Ok(())
         }
         Response::Error { code, message } => {
-            anyhow::bail!("Daemon reload failed [{:?}]: {}", code, message);
+            anyhow::bail!(
+                "Daemon reload failed [{:?}]: {}",
+                code,
+                escape_terminal_text(&message)
+            );
         }
         other => anyhow::bail!("Unexpected response from daemon: {:?}", other),
     }

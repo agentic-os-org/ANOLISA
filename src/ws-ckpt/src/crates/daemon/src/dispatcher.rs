@@ -966,7 +966,7 @@ async fn handle_reload_config(state: &Arc<DaemonState>) -> Response {
         Ok(file_config) => {
             // Phase 1: refresh per-ws policies (global cfg still OLD — safe,
             // per-ws layers on any global).
-            state.reload_all_workspace_policies().await;
+            let failures = state.reload_all_workspace_policies().await;
             // Phase 2: apply new global cfg.
             apply_global_config(state, &file_config);
             // Push notification to scheduler loops: break their current sleep
@@ -974,6 +974,20 @@ async fn handle_reload_config(state: &Arc<DaemonState>) -> Response {
             // effect immediately instead of on the next polling boundary.
             state.config_notify.notify_waiters();
             state.advisory_notify.notify_one();
+            if !failures.is_empty() {
+                let details = failures
+                    .iter()
+                    .map(|(ws_id, error)| format!("{ws_id}: {error}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Response::Error {
+                    code: ErrorCode::InternalError,
+                    message: format!(
+                        "Failed to reload {} workspace policy file(s): {details}. Valid global and other workspace policies were applied; failed workspaces retain their live in-memory policies.",
+                        failures.len()
+                    ),
+                };
+            }
             Response::ReloadConfigOk {
                 config: build_config_report(state),
                 file: Some(file_config),
@@ -992,12 +1006,29 @@ async fn handle_reload_workspace_policy(state: &Arc<DaemonState>, workspace: &st
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    state.reload_workspace_policy(&ctx.ws_id).await;
-    state.config_notify.notify_waiters();
-    Response::ReloadConfigOk {
-        config: build_config_report(state),
-        // Global file untouched by a per-workspace reload.
-        file: None,
+    match state.reload_workspace_policy(&ctx.ws_id).await {
+        Some(Ok(())) => {
+            state.config_notify.notify_waiters();
+            Response::ReloadConfigOk {
+                config: build_config_report(state),
+                // Global file untouched by a per-workspace reload.
+                file: None,
+            }
+        }
+        Some(Err(error)) => Response::Error {
+            code: ErrorCode::InternalError,
+            message: format!(
+                "Failed to reload policy for workspace {}: {error}; preserving live in-memory policy. The config view may not match policy.toml.",
+                ctx.ws_id
+            ),
+        },
+        None => Response::Error {
+            code: ErrorCode::WorkspaceNotFound,
+            message: format!(
+                "Workspace {} disappeared while reloading its policy",
+                ctx.ws_id
+            ),
+        },
     }
 }
 
@@ -2963,6 +2994,102 @@ mod tests {
         let req = Request::ReloadConfig;
         let resp = dispatch(&state, req).await;
         assert!(matches!(resp, Response::ReloadConfigOk { .. }));
+    }
+
+    #[tokio::test]
+    async fn dispatch_reload_config_reports_workspace_policy_failures() {
+        let (state, ws_id, _, _temp) = live_topology("ws-full-reload-error");
+        let retained = WorkspacePolicy {
+            auto_cleanup: Some(true),
+            auto_cleanup_keep: Some(CleanupRetention::Count(7)),
+        };
+        state.get_by_wsid(&ws_id).unwrap().write().await.policy = retained.clone();
+        std::fs::create_dir_all(state.index_dir(&ws_id)).unwrap();
+        std::fs::write(
+            state.index_dir(&ws_id).join("policy.toml"),
+            "auto_cleanup_keep = \"bogus\"\n",
+        )
+        .unwrap();
+
+        match dispatch(&state, Request::ReloadConfig).await {
+            Response::Error {
+                code: ErrorCode::InternalError,
+                message,
+            } => {
+                assert!(message.contains(&ws_id), "{message}");
+                assert!(message.contains("policy.toml"), "{message}");
+                assert!(
+                    message.contains("Valid global and other workspace policies were applied"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("retain their live in-memory policies"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected aggregate policy reload error, got {other:?}"),
+        }
+        assert_eq!(
+            state.get_by_wsid(&ws_id).unwrap().read().await.policy,
+            retained
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_reload_workspace_policy_reports_invalid_disk_policy() {
+        let (state, ws_id, _, _temp) = live_topology("ws-policy-reload-error");
+        let retained = WorkspacePolicy {
+            auto_cleanup: Some(true),
+            auto_cleanup_keep: Some(CleanupRetention::Count(7)),
+        };
+        save_workspace_policy(&state.index_dir(&ws_id), &retained).unwrap();
+        assert!(matches!(
+            dispatch(
+                &state,
+                Request::ReloadWorkspacePolicy {
+                    workspace: ws_id.clone(),
+                },
+            )
+            .await,
+            Response::ReloadConfigOk { .. }
+        ));
+        std::fs::write(
+            state.index_dir(&ws_id).join("policy.toml"),
+            "auto_cleanup_keep = \"bogus\"\n",
+        )
+        .unwrap();
+
+        match dispatch(
+            &state,
+            Request::ReloadWorkspacePolicy {
+                workspace: ws_id.clone(),
+            },
+        )
+        .await
+        {
+            Response::Error {
+                code: ErrorCode::InternalError,
+                message,
+            } => {
+                assert!(message.contains(&ws_id), "{message}");
+                assert!(message.contains("policy.toml"), "{message}");
+                assert!(
+                    message.contains("preserving live in-memory policy"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected policy reload error, got {other:?}"),
+        }
+        assert_eq!(
+            state.get_by_wsid(&ws_id).unwrap().read().await.policy,
+            retained
+        );
+
+        save_workspace_policy(&state.index_dir(&ws_id), &retained).unwrap();
+        assert!(matches!(
+            dispatch(&state, Request::ReloadWorkspacePolicy { workspace: ws_id },).await,
+            Response::ReloadConfigOk { .. }
+        ));
     }
 
     #[tokio::test]
