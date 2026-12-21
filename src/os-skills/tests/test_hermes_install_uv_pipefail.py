@@ -140,5 +140,29 @@ class HermesInstallUvPipefailTest(unittest.TestCase):
             self.assertNotIn("CHECK_PYTHON_REACHED", combined)
 
 
+    def test_unusable_downloaded_uv_binary_reports_manual_install_guidance(self) -> None:
+        curl_body = 'cat <<"EOF"\nmkdir -p "$HOME/.local/bin"\nprintf \'#!/bin/sh\\necho "bad arch" >&2\\nexit 126\\n\' > "$HOME/.local/bin/uv"\nchmod +x "$HOME/.local/bin/uv"\nEOF\n'
+        result, calls = self._run_install_uv(curl_body=curl_body)
+        self.assertEqual((result.returncode, calls), (1, [EXPECTED_CURL_ARGS]), result.stdout + result.stderr)
+        self.assertIn("ERROR: uv was installed but no usable uv binary could be executed", result.stdout)
+        self.assertIn(MANUAL_INSTALL_URL, result.stdout)
+        self.assertNotIn("SUCCESS: uv installed", result.stdout)
+
+    def test_broken_preinstalled_uv_falls_through_to_curl_pipeline_with_pipefail(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        function = source[source.index("install_uv() {") : source.index("\n}", source.index("install_uv() {")) + 2]
+        with tempfile.TemporaryDirectory() as directory:
+            root, home, bindir = Path(directory), Path(directory) / "home", Path(directory) / "bin"
+            home.mkdir()
+            _populate_minimal_bin(bindir)
+            _write_executable(bindir / "uv", "#!/bin/sh\nexit 127\n")
+            _write_executable(bindir / "curl", '#!/bin/sh\necho "curl: (22) HTTP 503" >&2\nexit 22\n')
+            script = f'set -e\nlog_info() {{ echo "INFO: $*"; }}\nlog_warn() {{ echo "WARN: $*"; }}\nlog_success() {{ echo "SUCCESS: $*"; }}\nlog_error() {{ echo "ERROR: $*"; }}\n{function}\ninstall_uv\n'
+            result = subprocess.run(["/bin/bash", "-c", script], cwd=root, env={"HOME": str(home), "PATH": str(bindir), "DISTRO": "ubuntu", "LC_ALL": "C"}, capture_output=True, text=True, timeout=10, check=False)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            for token in ("WARN: uv at PATH is unusable", "ERROR: Failed to install uv", MANUAL_INSTALL_URL):
+                self.assertIn(token, result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

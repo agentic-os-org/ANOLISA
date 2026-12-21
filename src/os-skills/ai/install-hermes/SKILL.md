@@ -304,6 +304,7 @@ hermes gateway status  # 6. 检查网关
 
 **内置脚本**：
 - 默认改用 `uv pip install`
+- `install_uv()` 会校验 `PATH`、`~/.local/bin/uv` 与 `~/.cargo/bin/uv` 的 `--version` 退出码及非空版本输出；遇到损坏、空输出或非可执行路径时自动回退到下一个候选位置或官方安装脚本，并在安装后再次校验可用性
 - 默认最小安装（不含重型 extras），需要完整功能时加 `--full`：
   ```bash
   bash install.sh --full
