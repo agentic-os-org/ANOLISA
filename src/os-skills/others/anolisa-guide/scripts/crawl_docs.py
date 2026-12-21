@@ -316,6 +316,17 @@ def _protected_inline_spans(text: str) -> Iterator[Tuple[int, int]]:
         length = run.end() - run.start()
         if length in next_run:
             code_ends[run.start()] = next_run[length]
+        # When an odd backslash run escapes the first backtick of a multi-tick
+        # run, the forward scanner skips `\` + `` ` `` and lands on
+        # `run.start() + 1` as a length-(N - 1) opener. Keep `next_run[length]`
+        # intact so backslashes remain literal inside already-open code spans
+        # (CommonMark §6.1).
+        if (
+            length > 1
+            and _trailing_backslashes(text, run.start()) % 2 == 1
+            and (length - 1) in next_run
+        ):
+            code_ends[run.start() + 1] = next_run[length - 1]
         next_run[length] = run.end()
 
     cursor = 0

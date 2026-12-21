@@ -149,6 +149,26 @@ class CrawlDocsMultilineInlineCodeTests(unittest.TestCase):
         self.assertIsNotNone(extracted)
         self.assertEqual(extracted["content"], expected)
 
+    def test_escaped_backtick_multiline_code_spans_respect_soft_breaks_and_boundaries(self) -> None:
+        self._assert_post_process_pairs([
+            (
+                r"Prefix \``wrapped" + "\n[keep in code ](https://example.com/keep)` and [fix ](https://example.com/fix)",
+                r"Prefix \``wrapped" + "\n[keep in code ](https://example.com/keep)` and [fix](https://example.com/fix)",
+            ),
+            (
+                r"- Item \```wrapped `inner`" + "\n  [keep list code ](https://example.com/list)`` and [fix ](https://example.com/fix)",
+                r"- Item \```wrapped `inner`" + "\n  [keep list code ](https://example.com/list)`` and [fix](https://example.com/fix)",
+            ),
+            (
+                r"Even \\``wrapped" + "\n[keep even ](https://example.com/even)`` and [fix ](https://example.com/fix)",
+                r"Even \\``wrapped" + "\n[keep even ](https://example.com/even)`` and [fix](https://example.com/fix)",
+            ),
+            (
+                r"Unmatched \``wrapped" + "\n\nNext para [fix after blank ](https://example.com/b) and `tail`",
+                r"Unmatched \``wrapped" + "\n\nNext para [fix after blank](https://example.com/b) and `tail`",
+            ),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
