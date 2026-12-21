@@ -24,6 +24,7 @@ from .config import load_config
 from .checkpoint_manager import (
     DEFAULT_TIMEOUT_S,
     checkpoint_message_args,
+    cli_option_args,
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
@@ -523,7 +524,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
         # while the JSON schema is versioned and lets us tell parse-error
         # from a real "disabled" (the openclaw bug we avoid here).
         success, output = _run_ws_ckpt_cmd(
-            ["ws-ckpt", "config", "-w", ws, "--format", "json"]
+            ["ws-ckpt", "config", *cli_option_args("-w", ws), "--format", "json"]
         )
         if not success:
             lines.append(f"(failed to query daemon: {output or 'no output'})")
@@ -559,7 +560,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
         if value == "unset":
             # unset = restore default (delete policy.toml) so admin's later global toggle wins.
             success, output = _run_ws_ckpt_cmd(
-                ["ws-ckpt", "config", "-w", ws, "--reset"]
+                ["ws-ckpt", "config", *cli_option_args("-w", ws), "--reset"]
             )
             if not success:
                 return _err(f"Failed to reset workspace policy for {ws}: {output}")
@@ -585,8 +586,13 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             keep = value
 
         success, output = _run_ws_ckpt_cmd(
-            ["ws-ckpt", "config", "-w", ws, "--enable-auto-cleanup",
-             "--auto-cleanup-keep", keep]
+            [
+                "ws-ckpt",
+                "config",
+                *cli_option_args("-w", ws),
+                "--enable-auto-cleanup",
+                *cli_option_args("--auto-cleanup-keep", keep),
+            ]
         )
         if not success:
             return _err(f"Failed to configure workspace {ws}: {output}")
@@ -771,8 +777,13 @@ def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
 
     message = (args.get("message") or "").strip() or "manual checkpoint"
 
-    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id]
-    cmd.extend(checkpoint_message_args(message))
+    cmd = [
+        "ws-ckpt",
+        "checkpoint",
+        *cli_option_args("-w", workspace),
+        *cli_option_args("-s", snapshot_id),
+        *checkpoint_message_args(message),
+    ]
     success, output = _run_ws_ckpt_cmd(cmd)
     return _ok(output) if success else _err(output)
 
@@ -826,9 +837,20 @@ def handle_ws_ckpt_rollback(
         registration = workspace_registration_path(registration_path)
 
     if num_ancestors is not None:
-        cmd = ["ws-ckpt", "rollback", "-w", workspace, "-n", str(num_ancestors)]
+        cmd = [
+            "ws-ckpt",
+            "rollback",
+            *cli_option_args("-w", workspace),
+            "-n",
+            str(num_ancestors),
+        ]
     else:
-        cmd = ["ws-ckpt", "rollback", "-w", workspace, "-s", target]
+        cmd = [
+            "ws-ckpt",
+            "rollback",
+            *cli_option_args("-w", workspace),
+            *cli_option_args("-s", target),
+        ]
     if preview:
         cmd.append("--preview")
     success, output = _run_ws_ckpt_cmd(cmd)
@@ -855,13 +877,19 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
     workspace, ws_err = _require_workspace()
     if ws_err:
         return ws_err
-    cmd = ["ws-ckpt", "list", "-w", workspace, "--format", "json" if paged else "table"]
+    cmd = [
+        "ws-ckpt",
+        "list",
+        *cli_option_args("-w", workspace),
+        "--format",
+        "json" if paged else "table",
+    ]
     if args.get("reverse") is True:
         cmd.append("--reverse")
     if "limit" in args:
         cmd.extend(["--limit", str(args["limit"])])
     if "cursor" in args:
-        cmd.extend(["--cursor", args["cursor"]])
+        cmd.extend(cli_option_args("--cursor", args["cursor"]))
     success, output = _run_ws_ckpt_cmd(cmd)
     if not success:
         return _err(output)
@@ -897,9 +925,14 @@ def handle_ws_ckpt_diff(args: Dict[str, Any], **_kwargs) -> str:
     workspace, ws_err = _require_workspace()
     if ws_err:
         return ws_err
-    cmd = ["ws-ckpt", "diff", "-w", workspace, "--from", from_id]
+    cmd = [
+        "ws-ckpt",
+        "diff",
+        *cli_option_args("-w", workspace),
+        *cli_option_args("--from", from_id),
+    ]
     if to_id:
-        cmd.extend(["--to", to_id])
+        cmd.extend(cli_option_args("--to", to_id))
     success, output = _run_ws_ckpt_cmd(cmd)
     return _ok(output) if success else _err(map_error_to_message(output))
 
@@ -913,7 +946,13 @@ def handle_ws_ckpt_delete(args: Dict[str, Any], **_kwargs) -> str:
     workspace, ws_err = _resolve_workspace(args)
     if ws_err:
         return ws_err
-    cmd = ["ws-ckpt", "delete", "-s", snapshot, "-w", workspace, "--force"]
+    cmd = [
+        "ws-ckpt",
+        "delete",
+        *cli_option_args("-s", snapshot),
+        *cli_option_args("-w", workspace),
+        "--force",
+    ]
     success, output = _run_ws_ckpt_cmd(cmd)
     return _ok(output) if success else _err(output)
 
@@ -923,7 +962,7 @@ def handle_ws_ckpt_status(args: Dict[str, Any], **_kwargs) -> str:
     workspace, ws_err = _require_workspace()
     if ws_err:
         return ws_err
-    cmd = ["ws-ckpt", "status", "-w", workspace, "--format", "table"]
+    cmd = ["ws-ckpt", "status", *cli_option_args("-w", workspace), "--format", "table"]
     success, output = _run_ws_ckpt_cmd(cmd)
     return _ok(output) if success else _err(output)
 

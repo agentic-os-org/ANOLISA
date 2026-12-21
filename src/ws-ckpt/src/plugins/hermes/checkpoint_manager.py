@@ -49,11 +49,16 @@ class CheckpointResult:
     reason: Optional[str] = None
 
 
+def cli_option_args(flag: str, value: str) -> List[str]:
+    """Attach a leading-dash value to ``flag`` with ``=`` so clap binds it as a value."""
+    if value.startswith("-"):
+        return [f"{flag}={value}"]
+    return [flag, value]
+
+
 def checkpoint_message_args(message: str) -> List[str]:
     """Keep a leading dash (e.g. a Markdown bullet) out of CLI option parsing."""
-    if message.startswith("-"):
-        return [f"--message={message}"]
-    return ["--message", message]
+    return cli_option_args("--message", message)
 
 
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
@@ -208,7 +213,7 @@ class CheckpointManager:
         Equivalent to: ws-ckpt init --workspace <ws>
         """
         target = workspace if workspace is not None else self._config.workspace
-        return self._run(["init", "--workspace", target])
+        return self._run(["init", *cli_option_args("--workspace", target)])
 
     def create_checkpoint(
         self,
@@ -229,8 +234,8 @@ class CheckpointManager:
         target = workspace if workspace is not None else self._config.workspace
         args = [
             "checkpoint",
-            "--workspace", target,
-            "--snapshot", snapshot_id,
+            *cli_option_args("--workspace", target),
+            *cli_option_args("--snapshot", snapshot_id),
         ]
 
         if message:
@@ -242,7 +247,7 @@ class CheckpointManager:
             args.extend(checkpoint_message_args(message))
 
         if metadata:
-            args.extend(["--metadata", json.dumps(metadata)])
+            args.extend(cli_option_args("--metadata", json.dumps(metadata)))
 
         output = self._run(args)
 
@@ -305,7 +310,9 @@ def resolve_workspace_path(workspace: str) -> str:
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
         return workspace
     try:
-        output = get_manager()._run(["status", "--workspace", workspace, "--format", "json"])
+        output = get_manager()._run(
+            ["status", *cli_option_args("--workspace", workspace), "--format", "json"]
+        )
         if output.exit_code:
             raise ValueError(output.stderr or output.stdout)
         report = json.loads(output.stdout)
