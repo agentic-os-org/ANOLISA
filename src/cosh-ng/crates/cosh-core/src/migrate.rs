@@ -682,7 +682,7 @@ api_key = "sk-current"
         let provider = config.ai.providers.get("aliyun").unwrap();
 
         assert_eq!(config.ai.active_provider.as_deref(), Some("aliyun"));
-        assert_eq!(provider.auth_source.as_deref(), None);
+        assert_eq!(provider.auth_source.as_deref(), Some("ecs_ram_role"));
         assert_eq!(provider.access_key_id.as_deref(), Some("legacy-ak"));
         assert_eq!(provider.access_key_secret.as_deref(), Some("legacy-sk"));
         assert_eq!(provider.security_token.as_deref(), Some("legacy-token"));
