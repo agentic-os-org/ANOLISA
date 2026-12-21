@@ -58,6 +58,31 @@ class ReleaseCatalogTopLevelAdaptersTests(unittest.TestCase):
                 "'adapters'.hermes = { skills = [] }\n"
                 '[component]\nname = "os-skills"\n',
             ),
+            (
+                "dotted-prefix-bare",
+                'x.adapters = [{ framework = "hermes" }]\n'
+                '[component]\nname = "os-skills"\n',
+            ),
+            (
+                "dotted-prefix-quoted-first",
+                '"x".adapters = [{ framework = "hermes" }]\n'
+                '[component]\nname = "os-skills"\n',
+            ),
+            (
+                "dotted-prefix-quoted-adapters",
+                'x."adapters" = [{ framework = "hermes" }]\n'
+                '[component]\nname = "os-skills"\n',
+            ),
+            (
+                "dotted-prefix-spaced",
+                'x . adapters = [{ framework = "hermes" }]\n'
+                '[component]\nname = "os-skills"\n',
+            ),
+            (
+                "dotted-prefix-hyphenated",
+                'x-y.adapters = [{ framework = "hermes" }]\n'
+                '[component]\nname = "os-skills"\n',
+            ),
         )
         for label, manifest in cases:
             with self.subTest(case=label):
@@ -66,7 +91,9 @@ class ReleaseCatalogTopLevelAdaptersTests(unittest.TestCase):
 
     def test_allows_unrelated_top_level_keys_with_adapters_prefix(self) -> None:
         manifest = (
+            '# adapters = []\n'
             'adapters_note = "ok"\n'
+            'adapters-x = "ok"\n'
             '[component]\nname = "os-skills"\n'
             '[[adapters]]\nframework = "hermes"\n'
             '[[adapters.hermes.skills]]\n'
@@ -75,6 +102,7 @@ class ReleaseCatalogTopLevelAdaptersTests(unittest.TestCase):
         )
         filtered = self.catalog.release_manifest(manifest, self.released)
         self.assertIn('adapters_note = "ok"', filtered)
+        self.assertIn('adapters-x = "ok"', filtered)
         self.assertIn('name = "released"', filtered)
 
 

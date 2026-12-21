@@ -22,7 +22,7 @@ SKILLS_KEY = re.compile(
     r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*["']?skills["']?[ \t]*="""
 )
 ADAPTERS_KEY = re.compile(
-    r"""(?m)^[ \t]*(?:["']adapters["']|adapters)[ \t]*(?:=|\.)"""
+    r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*(?:["']adapters["']|adapters)[ \t]*(?:=|\.)"""
 )
 ADAPTER_TABLE = re.compile(r"\[\[adapters\]\][ \t]*(?:#.*)?")
 ADAPTER_VALUE = re.compile(
