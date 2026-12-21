@@ -26,9 +26,14 @@ printf '%s\n' "$*" >> "$HOME/.claude-stub.log"
 case "$*" in
     "plugin marketplace list")
         if [ -f "$HOME/.registered" ]; then echo "anolisa-tokenless"; fi
-        # Trailing output makes a grep -q pipe close early and SIGPIPE us.
-        awk 'BEGIN { for (i = 1; i <= 200000; i++) print "other-marketplace-" i }'
-        exit 0 ;;
+        # Trailing output makes a grep -q pipe close early. The loop runs in
+        # this process so the SIGPIPE kills the stub itself and reaches the
+        # pipeline status, as a real CLI's would.
+        i=0
+        while [ "$i" -lt 200000 ]; do
+            echo "other-marketplace-$i"
+            i=$((i + 1))
+        done ;;
     *) exit 0 ;;
 esac
 STUBEOF
