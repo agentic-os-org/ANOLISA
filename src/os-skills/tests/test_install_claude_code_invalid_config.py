@@ -200,6 +200,99 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
             merged, json.loads(original, parse_float=Decimal, parse_int=Decimal)
         )
 
+    def test_non_object_env_leaves_settings_and_backups_untouched(self):
+        self.settings.parent.mkdir(parents=True)
+        old_backup = self.settings.with_name("settings.json.bak.1")
+        for env, kind in (
+            ('["KEEP=private-value"]', "list"),
+            ("[]", "list"),
+            ('"KEEP=private-value"', "str"),
+            ('""', "str"),
+            ("8675309", "int"),
+            ("0", "int"),
+            ("86753.5", "float"),
+            ("true", "bool"),
+            ("false", "bool"),
+        ):
+            with self.subTest(env=env):
+                self.settings.write_text(
+                    '{"env":%s, "theme":"private-theme"}\n' % env, encoding="utf-8"
+                )
+                self.settings.chmod(0o640)
+                old_backup.write_bytes(b"older backup")
+                before = self._snapshot()
+
+                res = self._run("--config", "--skip-tokenless")
+
+                output = res.stdout + res.stderr
+                self.assertEqual(res.returncode, 1, output)
+                self.assertEqual(self._snapshot(), before)
+                self.assertEqual(self.settings.stat().st_mode & 0o777, 0o640)
+                self.assertIn(
+                    f"env in {self.settings} is not a JSON object (got {kind})",
+                    res.stderr,
+                )
+                self.assertIn("untouched", output)
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertNotIn("private-", output)
+                self.assertNotIn("86753", output)
+                self.assertNotIn("dummy-api-key-fixture", output)
+                self.assertNotIn("Configuration written", output)
+                self.assertNotIn("Done! Run", res.stdout)
+
+    def test_non_object_env_behind_a_symlink_is_left_untouched(self):
+        self.settings.parent.mkdir(parents=True)
+        dotfile = self.root / "dotfiles-settings.json"
+        original = '{"env":["KEEP=private-value"]}\n'
+        dotfile.write_text(original, encoding="utf-8")
+        self.settings.symlink_to(dotfile)
+
+        res = self._run("--config", "--skip-tokenless")
+
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(os.readlink(self.settings), str(dotfile))
+        self.assertEqual(dotfile.read_text(encoding="utf-8"), original)
+        self.assertEqual(
+            [p.name for p in self.settings.parent.iterdir()], ["settings.json"]
+        )
+
+    def test_missing_null_and_object_env_are_merged(self):
+        for original, kept in (
+            ('{"theme":"dark"}', {}),
+            ('{"theme":"dark","env":null}', {}),
+            ('{"theme":"dark","env":{}}', {}),
+            (
+                '{"theme":"dark","env":{"KEEP":"yes","ANTHROPIC_MODEL":"old"}}',
+                {"KEEP": "yes"},
+            ),
+        ):
+            with self.subTest(original=original):
+                shutil.rmtree(self.settings.parent, ignore_errors=True)
+                self.settings.parent.mkdir(parents=True)
+                self.settings.write_text(original, encoding="utf-8")
+
+                res = self._run("--config", "--skip-tokenless")
+
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                merged = json.loads(self.settings.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    merged,
+                    {
+                        "theme": "dark",
+                        "env": {
+                            **kept,
+                            "ANTHROPIC_BASE_URL": "https://dashscope.aliyuncs.com/apps/anthropic",
+                            "ANTHROPIC_AUTH_TOKEN": "dummy-api-key-fixture",
+                            "ANTHROPIC_MODEL": "qwen3-coder-plus",
+                            "ANTHROPIC_SMALL_FAST_MODEL": "qwen3-coder-plus",
+                        },
+                    },
+                )
+                backups = list(self.settings.parent.glob("settings.json.bak.*"))
+                self.assertEqual(
+                    [b.read_text(encoding="utf-8") for b in backups], [original]
+                )
+
     def test_missing_python3_with_existing_settings_exits_nonzero(self):
         self.settings.parent.mkdir(parents=True, exist_ok=True)
         original = '{"existing": true}\n'
