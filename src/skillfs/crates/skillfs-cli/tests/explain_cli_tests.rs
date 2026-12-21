@@ -485,6 +485,45 @@ fn later_loading_blocker_survives_filter_and_leaves_membership_unknown() {
 }
 
 #[test]
+fn unknown_views_fields_block_explain_and_mount() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    skill(&source, "demo", VALID);
+    let config = config(root, std::slice::from_ref(&source));
+    let views = source.join("skillfs-views.toml");
+    for (field, text) in [
+        ("extra", "extra = 1\nview = []"),
+        (
+            "defualt",
+            "[[view]]\nname='major'\ndefualt=true\nskills=['demo']",
+        ),
+    ] {
+        fs::write(&views, text).unwrap();
+        let result = report(root, &config, &[], 1);
+        let diagnostic = format!("unknown field `{field}`");
+        assert_eq!(result["phase"], "views_loading");
+        assert_eq!(result["views"]["status"], "invalid_or_unreadable");
+        assert!(result["blocker"].as_str().unwrap().contains(&diagnostic));
+        unknown_membership(named(&result, "demo"));
+
+        // A directory as the PID file also stops startup before FUSE if
+        // the invalid configuration is ever accepted again.
+        let output = command(root)
+            .arg("mount")
+            .arg(&source)
+            .arg(root.join("new-mount"))
+            .args(["--foreground", "--pid-file"])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&diagnostic), "{stderr}");
+    }
+}
+
+#[test]
 fn malformed_unreadable_and_dangling_views_preserve_source_evidence() {
     for kind in ["malformed", "directory", "dangling"] {
         let temp = tempfile::tempdir_in("/tmp").unwrap();

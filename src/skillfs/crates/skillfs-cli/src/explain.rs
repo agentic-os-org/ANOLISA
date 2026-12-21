@@ -162,7 +162,7 @@ impl Diagnosis {
         match mount
             .sources
             .first()
-            .map_or(Ok(None), |root| load_views(root))
+            .map_or(Ok(None), |root| mount_file::load_views(root))
         {
             Ok(Some(views)) => {
                 self.report.views.status = "loaded";
@@ -340,30 +340,6 @@ impl CopyReport {
             enabled: Some(entry.metadata.enabled),
         }
     }
-}
-
-fn load_views(source: &Path) -> Result<Option<ViewsConfig>> {
-    let path = source.join("skillfs-views.toml");
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A vanished source is not evidence that its views are absent.
-            std::fs::read_dir(source).map_err(|error| {
-                format!("cannot inspect views in '{}': {error}", source.display())
-            })?;
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(format!("cannot inspect views '{}': {error}", path.display()).into());
-        }
-    }
-    // Do not follow `exists()`: it would classify dangling symlinks and some
-    // permission failures as absence. Once observed, read failures stay errors.
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| format!("cannot read views '{}': {error}", path.display()))?;
-    let views = toml::from_str(&text)
-        .map_err(|error| format!("invalid views '{}': {error}", path.display()))?;
-    Ok(Some(views))
 }
 
 fn render_copy(output: &mut impl Write, label: &str, copy: &CopyReport) -> io::Result<()> {
