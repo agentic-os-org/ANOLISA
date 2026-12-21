@@ -13,12 +13,14 @@ call, which is per-turn (one user message), not per-session.
 
 from __future__ import annotations
 
+import re
 import secrets
 import threading
 from datetime import datetime, timezone
 from typing import Any
 
 from .checkpoint_manager import (
+    CommandOutput,
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
@@ -36,6 +38,7 @@ from .tools import TOOLS, check_ws_ckpt_available
 
 _last_user_message: dict[str, str] = {}
 _msg_lock = threading.Lock()
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 # ---------------------------------------------------------------------------
@@ -54,6 +57,14 @@ def _warn_checkpoint_skipped(reason: str) -> None:
         f"[ws-ckpt] Automatic checkpoint skipped: {reason.rstrip('.')}. "
         "Run ws-ckpt-config view to check the configuration."
     )
+
+
+def _init_already_registered(output: CommandOutput) -> bool:
+    """Return True only when the CLI's first diagnostic confirms registration."""
+    if output.exit_code == 0:
+        return False
+    stderr = _ANSI_ESCAPE_RE.sub("", output.stderr)
+    return stderr.startswith("Error [AlreadyInitialized]:")
 
 
 def _resolve_workspace_or_skip(
@@ -126,10 +137,11 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
     if _refuse_if_cwd_inside_workspace(resolved_workspace):
         return
 
-    # Idempotent: ws-ckpt init is a no-op if the workspace is already registered,
-    # so eager-init here avoids the implicit init-on-first-checkpoint cost.
+    # Eager-init avoids the implicit init-on-first-checkpoint cost. A confirmed
+    # live registration is already sufficient for this and later sessions; other
+    # failures still stop the hook before a baseline can be created.
     init_output = manager.init_workspace(workspace=resolved_workspace)
-    if init_output.exit_code != 0:
+    if init_output.exit_code != 0 and not _init_already_registered(init_output):
         emit_diagnostic(
             f"[ws-ckpt] init failed ✗ {init_output.stderr.strip() or init_output.stdout.strip()}"
         )

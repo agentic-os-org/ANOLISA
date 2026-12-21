@@ -153,7 +153,7 @@ enum Commands {
 
     /// Initialize a workspace for btrfs snapshot management
     Init {
-        /// Workspace path or ID (absolute path, relative path, or workspace ID)
+        /// Workspace directory path (absolute or relative to the caller's directory)
         #[arg(long, short = 'w', value_parser = workspace_value_parser())]
         workspace: String,
     },
@@ -494,6 +494,13 @@ fn load_daemon_config(
     })
 }
 
+/// Whether `init` must still reach the daemon for a target this process
+/// cannot see. The daemon restores a directory whose interrupted initialization
+/// left only the `.pre-init-bak` sibling behind.
+fn daemon_resolves_missing_init_target(workspace: &str) -> bool {
+    std::fs::symlink_metadata(format!("{}.pre-init-bak", workspace.trim_end_matches('/'))).is_ok()
+}
+
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Daemon {
@@ -510,15 +517,19 @@ async fn run(cli: Cli) -> Result<()> {
             ws_ckpt_daemon::run_daemon(config).await?;
         }
         Commands::Init { workspace } => {
-            let workspace = resolve_workspace_arg(&workspace)?;
+            let workspace = resolve_init_workspace_arg(&workspace)?;
             // Catch a plain missing path here so the caller gets that answer
             // instead of the daemon's namespace-scoped one, which has to hedge
             // about shared volumes. symlink_metadata, not exists(): a dangling
             // workspace symlink is the daemon's re-init recovery path. Only
             // NotFound is conclusive — the daemon is privileged and may reach
             // paths this process cannot stat, so any other error goes to it.
+            // An interrupted initialization is not a plain missing path: the
+            // daemon owns the backup-only recovery decision.
             if let Err(e) = std::fs::symlink_metadata(&workspace) {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !daemon_resolves_missing_init_target(&workspace)
+                {
                     anyhow::bail!("path does not exist: {}", workspace);
                 }
             }
@@ -1106,13 +1117,34 @@ fn resolve_workspace_arg(workspace: &str) -> Result<String> {
 /// [`resolve_workspace_arg`] against an explicit working directory, so the
 /// conversion is testable without depending on the test process's directory.
 fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Result<String> {
-    let path = std::path::Path::new(workspace);
     // Generated workspace IDs are single `ws-...` components. Any other
     // separator-free argument is a bare relative path, such as `relws`.
     if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
         return Ok(workspace.to_string());
     }
-    // Convert to absolute path WITHOUT following symlinks
+    resolve_path_arg_from(cwd, workspace, true)
+}
+
+/// Resolve an init target as a filesystem path, including bare `ws-*` names.
+fn resolve_init_workspace_arg(workspace: &str) -> Result<String> {
+    resolve_init_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
+}
+
+/// [`resolve_init_workspace_arg`] against an explicit working directory.
+fn resolve_init_workspace_arg_from(
+    cwd: Option<&std::path::Path>,
+    workspace: &str,
+) -> Result<String> {
+    resolve_path_arg_from(cwd, workspace, false)
+}
+
+fn resolve_path_arg_from(
+    cwd: Option<&std::path::Path>,
+    workspace: &str,
+    allow_workspace_id: bool,
+) -> Result<String> {
+    let path = std::path::Path::new(workspace);
+    // Convert to absolute path WITHOUT following symlinks.
     if path.is_absolute() {
         return Ok(workspace.to_string());
     }
@@ -1127,8 +1159,13 @@ fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) ->
         .into_os_string()
         .into_string()
         .map_err(|_| {
+            let guidance = if allow_workspace_id {
+                "pass an absolute path or a workspace ID"
+            } else {
+                "pass an absolute path"
+            };
             anyhow::anyhow!(
-                "cannot resolve relative workspace {workspace:?}: the current directory is not valid UTF-8; pass an absolute path or a workspace ID"
+                "cannot resolve relative workspace {workspace:?}: the current directory is not valid UTF-8; {guidance}"
             )
         })
 }
@@ -3333,6 +3370,12 @@ mod tests {
         let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
         let error = resolve_workspace_arg_from(Some(&cwd), "relws").unwrap_err();
         assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("pass an absolute path or a workspace ID"),
+            "{error:#}"
+        );
         assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
         let dotted = resolve_workspace_arg_from(Some(&cwd), "./relws")
             .unwrap_err()
@@ -3365,6 +3408,49 @@ mod tests {
         assert_eq!(
             resolve_workspace_arg_from(None, "ws-abc123").unwrap(),
             "ws-abc123"
+        );
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_treats_ws_names_as_paths() {
+        let cwd = std::path::PathBuf::from("/tmp/caller");
+        assert_eq!(
+            resolve_init_workspace_arg_from(Some(&cwd), "ws-abc123").unwrap(),
+            "/tmp/caller/ws-abc123"
+        );
+        assert_eq!(
+            resolve_init_workspace_arg_from(Some(&cwd), "/abs/path").unwrap(),
+            "/abs/path"
+        );
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_rejects_unrepresentable_directory() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
+        let error = resolve_init_workspace_arg_from(Some(&cwd), "ws-abc123").unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(
+            error.to_string().contains("pass an absolute path"),
+            "{error:#}"
+        );
+        assert!(!error.to_string().contains("workspace ID"), "{error:#}");
+        assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_rejects_relative_selector_without_cwd() {
+        let error = resolve_init_workspace_arg_from(None, "ws-abc123").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the current directory is unavailable"),
+            "{error:#}"
+        );
+        assert_eq!(
+            resolve_init_workspace_arg_from(None, "/abs/path").unwrap(),
+            "/abs/path"
         );
     }
 
@@ -5402,5 +5488,26 @@ mod tests {
         let e = eff(false, CleanupRetention::Count(0));
         let l = ws_ckpt_common::WorkspacePolicy::default();
         assert!(disabled_warning_for(false, false, &e, &l).is_none());
+    }
+
+    #[test]
+    fn init_daemon_resolves_only_interrupted_initializations() {
+        // A bare `ws-*` name is still a caller-relative path, not a registry ID.
+        assert!(!daemon_resolves_missing_init_target("ws-abc123"));
+        // Any other name is a path, like anything that contains a separator.
+        assert!(!daemon_resolves_missing_init_target("myws"));
+        assert!(!daemon_resolves_missing_init_target("ws-abc123/sub"));
+        assert!(!daemon_resolves_missing_init_target("sub\\ws-abc123"));
+
+        let dir =
+            std::env::temp_dir().join(format!("ws-ckpt-init-precheck-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("ws").to_str().unwrap().to_owned();
+        assert!(!daemon_resolves_missing_init_target(&original));
+        // The daemon's `backup_path_for` ignores trailing slashes.
+        std::fs::create_dir(format!("{original}.pre-init-bak")).unwrap();
+        assert!(daemon_resolves_missing_init_target(&original));
+        assert!(daemon_resolves_missing_init_target(&format!("{original}/")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

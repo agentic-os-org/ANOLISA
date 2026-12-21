@@ -106,6 +106,11 @@ ws-ckpt rollback --workspace ~/my-workspace -s initial
 ws-ckpt delete --workspace ~/my-workspace -s feature
 ```
 
+`init` accepts directory paths only; relative paths are resolved from the
+caller's working directory. A bare `ws-*` name is a path, not a registry ID.
+An already registered path returns `AlreadyInitialized` without being migrated
+again.
+
 ### Snapshot Management
 
 The Hermes `ws-ckpt-list` tool also accepts `{"limit":20}` for one page and
