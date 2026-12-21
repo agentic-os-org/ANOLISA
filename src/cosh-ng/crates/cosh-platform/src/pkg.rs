@@ -1,7 +1,7 @@
 //! Package management backend — routes operations to dnf/apt/zypper.
 
 use std::collections::HashSet;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use cosh_types::error::{CoshError, ErrorCode};
 use cosh_types::pkg::*;
@@ -130,7 +130,11 @@ pub fn pkg_install(
     }
 }
 
-/// Execute a package search operation using portable glob pattern semantics.
+/// Search for packages using the detected backend.
+///
+/// apt matches the entire package name against the glob. For a plain term,
+/// dnf also matches substrings in package names and summaries. Use `bash*`
+/// for a prefix or `*bash*` for a substring on both backends.
 ///
 /// The query is passed as one argument without shell expansion. CLI callers use
 /// [`crate::validate::validate_pkg_search_query`] to enforce a portable pattern
@@ -360,10 +364,19 @@ pub fn pkg_remove(
     };
 
     let output = run_command(&mut pkg_command(cmd, &args, dry_run), PKG_TIMEOUT, "pkg")?;
+    classify_remove_output(package, dry_run, mgr, cmd, &output)
+}
 
+fn classify_remove_output(
+    package: &str,
+    dry_run: bool,
+    mgr: PkgManager,
+    cmd: &str,
+    output: &Output,
+) -> Result<PkgRemoveResult, CoshError> {
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        // dnf returns exit 0 even when no packages matched for removal
+        // apt and dnf can exit successfully when there is nothing to remove.
         if is_remove_not_found(&stdout) {
             if dry_run {
                 // Dry-run pre-check: package is not installed, report PkgNotFound
@@ -488,7 +501,9 @@ fn is_already_installed(stdout: &str) -> bool {
 
 /// Detect whether remove output indicates the package was not found.
 fn is_remove_not_found(stdout: &str) -> bool {
-    stdout.contains("No match for argument") || stdout.contains("No packages marked for removal")
+    stdout.contains("No match for argument")
+        || stdout.contains("No packages marked for removal")
+        || stdout.contains("is not installed, so not removed")
 }
 
 /// Detect dnf declining the resolved transaction at the confirmation prompt,
@@ -1546,6 +1561,36 @@ mod tests {
     fn test_detect_remove_not_found_dnf_no_packages_marked() {
         let stdout = "No packages marked for removal.\nDependencies resolved.\nNothing to do.";
         assert!(is_remove_not_found(stdout));
+    }
+
+    const APT_NOT_INSTALLED: &str = "Reading package lists...\n\
+        Building dependency tree...\n\
+        Reading state information...\n\
+        Package 'hello' is not installed, so not removed\n\
+        0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n";
+
+    #[test]
+    fn test_detect_remove_not_found_apt() {
+        assert!(is_remove_not_found(APT_NOT_INSTALLED));
+    }
+
+    #[test]
+    fn test_apt_remove_not_installed_with_success_status() {
+        let output = Output {
+            status: std::process::ExitStatus::default(),
+            stdout: APT_NOT_INSTALLED.as_bytes().to_vec(),
+            stderr: vec![],
+        };
+        let classify = |dry_run| {
+            classify_remove_output("hello", dry_run, PkgManager::Apt, "apt-get", &output)
+                .unwrap_err()
+        };
+        let preview = classify(true);
+        assert_eq!(preview.code, ErrorCode::PkgNotFound);
+        assert_eq!(preview.hint.as_deref(), Some(PKG_LIST_INSTALLED_HINT));
+        let remove = classify(false);
+        assert_eq!(remove.code, ErrorCode::PkgBackendError);
+        assert!(remove.recoverable);
     }
 
     // --- pkg_command locale scoping ---
