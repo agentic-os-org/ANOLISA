@@ -1034,6 +1034,37 @@ fn test_audit_status_reports_degraded_for_unsafe_and_symlink_roots() {
             .any(|d| d["kind"] == "storage_unavailable" && d["source"] == "linkroot"),
         "expected storage_unavailable diagnostic for symlink root: {json_link}"
     );
+
+    // Private 0700 root/v1/segments with a symlinked current UTC segment-date dir
+    let dated_root = base.join("datedroot");
+    let dated_v1 = dated_root.join("v1");
+    let dated_segments = dated_v1.join("segments");
+    std::fs::create_dir_all(&dated_segments).unwrap();
+    for dir in [&dated_root, &dated_v1, &dated_segments] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let date_target = base.join("date_target");
+    std::fs::create_dir(&date_target).unwrap();
+    std::fs::set_permissions(&date_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    symlink(&date_target, dated_segments.join(&today)).unwrap();
+
+    let status_dated = cosh_bin()
+        .env("HOME", &home)
+        .env("COSH_AUDIT_DIR", &dated_root)
+        .env_remove("COSH_AUDIT_POLICY")
+        .args(["audit", "status"])
+        .output()
+        .unwrap();
+    let json_dated = assert_audit_success(&status_dated);
+    assert_eq!(json_dated["data"]["state_health"], "degraded");
+    let diags_dated = json_dated["data"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags_dated
+            .iter()
+            .any(|d| d["kind"] == "storage_unavailable" && d["source"] == "datedroot"),
+        "expected storage_unavailable diagnostic for symlinked segment-date dir: {json_dated}"
+    );
 }
 
 #[test]
