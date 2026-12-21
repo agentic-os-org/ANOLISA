@@ -13,7 +13,14 @@ COMPONENT="${ANOLISA_COMPONENT:-agent-memory}"
 # Fall back to the directory containing manifest.json.
 PLUGIN_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}/openclaw"
 
-OPENCLAW_HOME="${OPENCLAW_HOME:-$HOME/.openclaw}"
+if [ -z "${OPENCLAW_STATE_DIR:-}" ] && [ -z "${OPENCLAW_HOME:-}" ]; then
+    if [ -z "${HOME:-}" ]; then
+        echo "[${COMPONENT}] ERROR: HOME is unset and neither OPENCLAW_STATE_DIR nor OPENCLAW_HOME was provided." >&2
+        exit 1
+    fi
+    OPENCLAW_HOME="$HOME/.openclaw"
+fi
+OPENCLAW_HOME="${OPENCLAW_HOME:-${OPENCLAW_STATE_DIR:-}}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-$OPENCLAW_HOME}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
 OPENCLAW_HOME="${OPENCLAW_HOME%/}"
@@ -231,15 +238,25 @@ if [ "${ANOLISA_DRY_RUN:-0}" = "1" ]; then
     exit 0
 fi
 INSTALL_RC=0
+TEE_RC=0
 if [ "$CONSENT_WITHHELD" = "1" ]; then
     INSTALL_LOG="$(mktemp -t agent-memory-openclaw-install.XXXXXX)"
     trap 'rm -f "$INSTALL_LOG"' EXIT
-    "${INSTALL_CMD[@]}" 2>&1 | tee "$INSTALL_LOG" || INSTALL_RC=${PIPESTATUS[0]}
+    set +e
+    "${INSTALL_CMD[@]}" 2>&1 | tee "$INSTALL_LOG"
+    INSTALL_STATUS=("${PIPESTATUS[@]}")
+    set -e
+    INSTALL_RC="${INSTALL_STATUS[0]}"
+    TEE_RC="${INSTALL_STATUS[1]:-0}"
 else
     INSTALL_LOG=""
     "${INSTALL_CMD[@]}" || INSTALL_RC=$?
 fi
 if [ "$INSTALL_RC" -ne 0 ]; then
+    if [ "$CONSENT_WITHHELD" = "1" ] && [ "$TEE_RC" -ne 0 ]; then
+        echo "[${COMPONENT}] ERROR: openclaw CLI install failed (rc=${INSTALL_RC}) and could not capture the complete installer output (tee rc=${TEE_RC})." >&2
+        exit 1
+    fi
     # Attribute the failure to the withheld consent only when OpenClaw's
     # output carries the documented consent-rejection phrase ("Plugin "…"
     # requires capability consent. …"); permissions, a broken manifest, or
@@ -284,6 +301,9 @@ if [ "$INSTALL_RC" -ne 0 ]; then
         echo "[${COMPONENT}]       CLI output above blames the install-time safety scan, unset the variable to" >&2
         echo "[${COMPONENT}]       let the script pass the bypass this host still honors." >&2
     fi
+    exit 1
+elif [ "$TEE_RC" -ne 0 ]; then
+    echo "[${COMPONENT}] ERROR: could not capture the complete OpenClaw install output (tee rc=${TEE_RC})." >&2
     exit 1
 fi
 

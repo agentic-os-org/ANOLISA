@@ -5,7 +5,14 @@ set -euo pipefail
 AGENT="${ANOLISA_TARGET:-openclaw}"
 COMPONENT="${ANOLISA_COMPONENT:-agent-memory}"
 PLUGIN_ID="memory-anolisa"
-OPENCLAW_HOME="${OPENCLAW_HOME:-$HOME/.openclaw}"
+if [ -z "${OPENCLAW_STATE_DIR:-}" ] && [ -z "${OPENCLAW_HOME:-}" ]; then
+    if [ -z "${HOME:-}" ]; then
+        echo "[${COMPONENT}] ERROR: HOME is unset and neither OPENCLAW_STATE_DIR nor OPENCLAW_HOME was provided." >&2
+        exit 1
+    fi
+    OPENCLAW_HOME="$HOME/.openclaw"
+fi
+OPENCLAW_HOME="${OPENCLAW_HOME:-${OPENCLAW_STATE_DIR:-}}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-$OPENCLAW_HOME}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
 OPENCLAW_HOME="${OPENCLAW_HOME%/}"
