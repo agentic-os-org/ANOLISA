@@ -597,6 +597,8 @@ def build_config(args):
     extra_models = [validate_model_id(m, "--extra-model") for m in args.extra_model]
     validate_positive_int(args.context_window, "--context-window")
     validate_positive_int(args.max_tokens, "--max-tokens")
+    validate_positive_int(args.max_concurrent, "--max-concurrent")
+    validate_positive_int(args.subagent_max_concurrent, "--subagent-max-concurrent")
     base_url = resolve_base_url(args, plan, region)
     api_key = resolve_api_key(args, plan)
     validate_api_key_for_billing(billing, api_key, plan)
@@ -2347,6 +2349,8 @@ def parse_args():
             f"got {args.gateway_ready_timeout}"
         )
     for flag, value in (
+        ("--max-concurrent", args.max_concurrent),
+        ("--subagent-max-concurrent", args.subagent_max_concurrent),
         ("--gateway-command-timeout", args.gateway_command_timeout),
         ("--gateway-status-timeout", args.gateway_status_timeout),
         ("--gateway-write-check-timeout", args.gateway_write_check_timeout),
