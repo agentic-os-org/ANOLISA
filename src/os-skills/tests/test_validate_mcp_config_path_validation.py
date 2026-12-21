@@ -39,6 +39,9 @@ def _load_module():
 
 def _run_cli(cwd: Path, *args: str, home: str | None = None) -> subprocess.CompletedProcess:
     env = {"PATH": os.defpath, "HOME": str(cwd) if home is None else home, "XDG_CACHE_HOME": str(cwd / "cache")}
+    if os.name == "nt":
+        # Windows expanduser reads USERPROFILE even in an isolated child.
+        env["USERPROFILE"] = env["HOME"]
     return subprocess.run(
         [sys.executable, "-I", "-B", str(SCRIPT), *args],
         cwd=str(cwd), env=env, capture_output=True, check=False, encoding="utf-8", text=True, timeout=10,

@@ -94,7 +94,7 @@ SSE → `{"mcpServers": {"<名称>": {"url": "..."}}}`
 
 不要加 `type`、`transport`、`disabled`、`alwaysAllow`、`scope` 这些字段——cosh 不认，加了只会出问题。
 
-运行下面的合并和检查命令时，按 UTF-8 解码子进程 stdout；报告编码不受继承的区域设置影响。
+运行下面的合并和检查命令时，按 UTF-8 解码子进程的 stdout 和 stderr。配置报告、写入提示和错误信息都使用 UTF-8。
 
 ### 3. 写入配置文件
 
