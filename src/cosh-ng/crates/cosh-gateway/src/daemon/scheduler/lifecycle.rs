@@ -121,6 +121,12 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             fail_next_input_unknown_cleanup: false,
             #[cfg(test)]
             fail_next_tick_open_guard: None,
+            #[cfg(test)]
+            expire_lease_before_provider_dispatch_start: false,
+            #[cfg(test)]
+            expire_lease_after_provider_permission_write: false,
+            #[cfg(test)]
+            fail_provider_post_write_clock: false,
         })
     }
 
