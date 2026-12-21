@@ -284,6 +284,20 @@ fn test_pkg_help() {
 }
 
 #[test]
+fn test_pkg_search_help_explains_backend_matching() {
+    let output = cosh_bin()
+        .args(["pkg", "search", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("apt matches the whole package name"));
+    assert!(stdout.contains("dnf matches substrings"));
+    assert!(stdout.contains("'bash*'"));
+    assert!(stdout.contains("'*bash*'"));
+}
+
+#[test]
 fn test_pkg_list_help() {
     let output = cosh_bin().args(["pkg", "list", "--help"]).output().unwrap();
     assert!(output.status.success());

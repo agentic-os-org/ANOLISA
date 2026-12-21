@@ -27,8 +27,14 @@ pub enum PkgCommands {
         dry_run: bool,
     },
     /// Search for packages
+    ///
+    /// For a plain term or a glob, apt matches the whole package name.
+    /// For a plain term, dnf matches substrings in names and summaries.
+    ///
+    /// On both backends, use a quoted glob such as 'bash*' for a prefix
+    /// or '*bash*' for a substring.
     Search {
-        /// Search query
+        /// Search term or glob pattern
         query: String,
     },
     /// List packages

@@ -10,7 +10,7 @@
 |---|---|
 | `cosh-cli pkg install <package>` | Install a package |
 | `cosh-cli pkg remove <package>` | Remove a package |
-| `cosh-cli pkg search <query>` | Search package names |
+| `cosh-cli pkg search <query>` | Search for packages |
 | `cosh-cli pkg list --installed` | List installed packages |
 
 ## Install or remove
@@ -24,19 +24,29 @@ cosh-cli pkg remove nginx --dry-run
 
 Run without `--dry-run` to apply the change. Package operations normally need root privileges. An install that finds the package already present still returns success and marks `already_installed` in the response.
 
+On apt, if a package is in the cache but is not installed, `cosh-cli pkg remove --dry-run` returns `ok: false` with `PkgNotFound`.
+
 `--dry-run` previews the operation without installing or removing anything, downloading packages, or writing to the package database. What it verifies depends on the backend. On dnf, apt, and zypper it confirms that dependency resolution succeeds against the current metadata; it does not cover failures that only surface during the real transaction, such as download or signature errors, file conflicts, failing scriptlets, or state changed by a concurrent package operation. Those backends read repository metadata to resolve, and fetch it from the network when the local copy is missing or expired. Homebrew has no simulation mode, so its `--dry-run` only confirms that the formula exists (install) or is installed (remove) — it does not resolve dependencies or conflicts at all.
 
 ## Search
 
-The query is passed as one argument and uses a portable package-name pattern. The accepted pattern characters are package-name characters plus `*`, `?`, `[` and `]`:
+For a plain term such as `bash-compl`, apt requires an exact package name.
+It also matches glob patterns against the whole name.
+dnf searches for a plain term anywhere in package names and summaries.
+For example, `bash-compl` can find `bash-completion` on dnf.
+
+On both backends, use `'bash*'` for a prefix and `'*bash*'` for a substring.
+Quote the glob so the shell passes it as one argument without expanding it.
+The query accepts package-name characters and the glob characters `*`, `?`, `[` and `]`.
 
 ```bash
-cosh-cli pkg search 'libssl*'
+cosh-cli pkg search 'bash*'
+cosh-cli pkg search '*bash*'
 cosh-cli pkg search 'python3-?'
 cosh-cli pkg search 'lib[0-9]*'
 ```
 
-Backend-specific regular expressions, shell metacharacters, an empty query, and a query beginning with `-` are rejected. `cosh-cli` keeps whole-package-name matching consistent across supported backends.
+Backend-specific regular expressions, shell metacharacters, an empty query, and a query beginning with `-` are rejected.
 
 ## List and errors
 

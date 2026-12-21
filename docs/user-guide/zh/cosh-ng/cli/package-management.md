@@ -10,7 +10,7 @@
 |---|---|
 | `cosh-cli pkg install <package>` | 安装软件包 |
 | `cosh-cli pkg remove <package>` | 删除软件包 |
-| `cosh-cli pkg search <query>` | 搜索软件包名称 |
+| `cosh-cli pkg search <query>` | 搜索软件包 |
 | `cosh-cli pkg list --installed` | 列出已安装的软件包 |
 
 ## 安装或删除
@@ -24,19 +24,29 @@ cosh-cli pkg remove nginx --dry-run
 
 去掉 `--dry-run` 才会真正执行。软件包操作通常需要 root 权限；安装时如果软件包已经存在，命令仍会成功，并在响应中将 `already_installed` 标记为 `true`。
 
+使用 apt 时，如果缓存中有软件包但系统未安装该包，`cosh-cli pkg remove --dry-run` 会返回 `ok: false` 和 `PkgNotFound`。
+
 `--dry-run` 会预览该操作，不会安装或删除任何内容、不会下载软件包、也不会写入软件包数据库。它校验的内容取决于后端：在 dnf、apt 与 zypper 上，它确认的是依赖求解在**当前元数据下**能够成功；它不覆盖只在真实事务中才会暂现的失败，例如下载或签名错误、文件冲突、scriptlet 执行失败，以及并发的软件包操作改变了系统状态。这些后端为了求解会读取仓库元数据，本地元数据缺失或已过期时会联网获取。Homebrew 没有模拟模式，其 `--dry-run` 仅确认 formula 是否存在（安装）或是否已安装（删除）—— 它完全不做依赖与冲突求解。
 
 ## 搜索
 
-查询会作为一个参数传递，并使用可移植的软件包名称模式。允许的软件包名称字符之外，还可以使用 `*`、`?`、`[` 和 `]`：
+使用 `bash-compl` 这类不带通配符的查询词时，apt 要求软件包名称与查询词完全一致。
+使用 glob 模式时，apt 也会匹配完整包名。
+dnf 会在包名和摘要中按子串匹配查询词。
+例如，在 dnf 上搜索 `bash-compl` 可以找到 `bash-completion`。
+
+在这两个后端上，用 `'bash*'` 搜索前缀，用 `'*bash*'` 搜索子串。
+给 glob 模式加引号，让 Shell 将整个模式作为一个参数传递，避免提前展开。
+查询支持软件包名称字符和 glob 通配符 `*`、`?`、`[`、`]`。
 
 ```bash
-cosh-cli pkg search 'libssl*'
+cosh-cli pkg search 'bash*'
+cosh-cli pkg search '*bash*'
 cosh-cli pkg search 'python3-?'
 cosh-cli pkg search 'lib[0-9]*'
 ```
 
-特定后端的正则表达式、Shell 元字符、空查询以及以 `-` 开头的查询都会被拒绝。`cosh-cli` 会在支持的后端之间保持完整软件包名称的匹配语义一致。
+特定后端的正则表达式、Shell 元字符、空查询以及以 `-` 开头的查询都会被拒绝。
 
 ## 列表和错误
 
