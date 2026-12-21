@@ -524,6 +524,108 @@ fn unknown_views_fields_block_explain_and_mount() {
 }
 
 #[test]
+fn startup_files_reject_fifos_without_waiting_for_a_peer() {
+    // The daemon must be able to see the activation log outside PrivateTmp.
+    let temp = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")))
+        .unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    skill(&source, "demo", VALID);
+    let mount_config = config(root, std::slice::from_ref(&source));
+    symlink(&mount_config, root.join("config")).unwrap();
+    let fifo = root.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // A timeout must fail the test even if the command produced a partial diagnostic.
+    let reject = |args: &[&str], expected: &str| {
+        let output = Command::new("timeout")
+            .args(["-k", "2s", "5s", env!("CARGO_BIN_EXE_skillfs")])
+            .args(args)
+            .current_dir(root)
+            .env("SKILLFS_SLS_OPS_PATH", root.join("ops.jsonl"))
+            .output()
+            .unwrap();
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {message}");
+        assert!(message.contains(expected), "{args:?}: {message}");
+    };
+
+    reject(
+        &["explain", "--config", "fifo", "--format", "json"],
+        "cannot read config",
+    );
+    reject(&["mount", "--config", "fifo"], "cannot read config");
+
+    let views = source.join("skillfs-views.toml");
+    symlink(&fifo, &views).unwrap();
+    reject(
+        &["explain", "--config", "config", "--format", "json"],
+        "invalid_or_unreadable",
+    );
+    reject(&["classify", "source"], "could not be read or parsed");
+    reject(
+        &["mount", "source", "mnt", "--foreground"],
+        "cannot read views",
+    );
+    fs::remove_file(&views).unwrap();
+    fs::write(root.join("valid"), "view = []").unwrap();
+    symlink(root.join("valid"), &views).unwrap();
+    let valid = report(root, &root.join("config"), &[], 0);
+    assert_eq!(valid["views"]["status"], "loaded");
+
+    let reject_outputs = || {
+        for (flag, message) in [
+            ("--audit-log", "failed to open audit log"),
+            ("--log-file", "--log-file"),
+            ("--pid-file", "failed to write pid file"),
+        ] {
+            reject(
+                &["mount", "source", "mnt", "--foreground", flag, "fifo"],
+                message,
+            );
+        }
+        for (mode, value, flag) in [
+            ("--activation-mode", "file", "--activation-events-log"),
+            ("--decision-command", "/bin/true", "--events-log"),
+        ] {
+            reject(
+                &[
+                    "mount",
+                    "source",
+                    "mnt",
+                    "--foreground",
+                    "--security",
+                    mode,
+                    value,
+                    flag,
+                    "fifo",
+                ],
+                &format!("failed to open {flag}"),
+            );
+        }
+    };
+    reject_outputs();
+    // O_NONBLOCK alone allows writers through when a reader is present.
+    let _peer = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    reject_outputs();
+}
+
+#[test]
 fn malformed_unreadable_and_dangling_views_preserve_source_evidence() {
     for kind in ["malformed", "directory", "dangling"] {
         let temp = tempfile::tempdir_in("/tmp").unwrap();

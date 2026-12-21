@@ -85,7 +85,7 @@ impl Observer for IgnoreObservations {}
 
 /// Recognize mount keys while preserving legacy security configuration files.
 pub(super) fn load(path: &Path) -> Result<Option<MountFile>> {
-    let text = std::fs::read_to_string(path)
+    let text = skillfs_core::startup_io::read_config(path)
         .map_err(|e| format!("cannot read config '{}': {e}", path.display()))?;
     let value: toml::Value =
         toml::from_str(&text).map_err(|e| format!("invalid config '{}': {e}", path.display()))?;
@@ -124,7 +124,7 @@ pub(super) fn load_views(source: &Path) -> Result<Option<ViewsConfig>> {
     }
     // Do not follow `exists()`: it would classify dangling symlinks and some
     // permission failures as absence. Once observed, read failures stay errors.
-    let text = std::fs::read_to_string(&path)
+    let text = skillfs_core::startup_io::read_config(&path)
         .map_err(|error| format!("cannot read views '{}': {error}", path.display()))?;
     let views = toml::from_str(&text)
         .map_err(|error| format!("invalid views '{}': {error}", path.display()))?;

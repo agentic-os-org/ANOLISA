@@ -236,7 +236,7 @@ struct ParsedOsAdapterConfig<'a> {
 
 impl SecurityConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let content = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+        let content = skillfs_core::startup_io::read_config(path).map_err(ConfigError::Io)?;
         let cfg: Self = toml::from_str(&content).map_err(ConfigError::Parse)?;
         cfg.validate()?;
         Ok(cfg)

@@ -922,8 +922,7 @@ fn mount_inner_with_outcome(
     let lock = mount_lifecycle_lock(mountpoint);
     let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    // Startup I/O above can block past any readiness budget — reading a
-    // `skillfs-views.toml` that is a FIFO waits for a writer indefinitely.
+    // Startup I/O or contention on the lifecycle lock can exhaust the budget.
     // Once the caller gave up, creating a mount would leave it unmanaged.
     if outcome.is_cancelled() {
         return Err(FuseError::MountPending(format!(
@@ -1587,15 +1586,10 @@ mod tests {
         handle.unmount().expect("unmount the new session");
     }
 
-    /// Startup I/O can block past every budget: a `skillfs-views.toml` that
-    /// is a FIFO makes the mounting thread wait for a writer. Once the reaper
-    /// gave up it cancels the outcome, so a thread resuming afterwards must
-    /// stand down instead of creating a mount nobody would manage.
+    /// After the reaper gives up, a delayed thread must stand down
+    /// instead of creating a mount nobody would manage.
     #[test]
     fn a_thread_resuming_after_the_cleanup_deadline_creates_no_mount() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::OpenOptionsExt;
-
         if !fuse_available() {
             return;
         }
@@ -1603,12 +1597,9 @@ mod tests {
         let mountpoint = tempfile::tempdir().expect("mountpoint tempdir");
         let store = shared_store(source.path());
 
-        let fifo = source.path().join("skillfs-views.toml");
-        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
-        // SAFETY: c_path is a valid NUL-terminated path for mkfifo.
-        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
-
+        // Hold creation just before the cancellation check.
+        let lock = mount_lifecycle_lock(&mountpoint.path().canonicalize().unwrap());
+        let guard = lock.lock().unwrap();
         let (session, outcome) = spawn_background_mount(
             mountpoint.path(),
             source.path(),
@@ -1619,7 +1610,7 @@ mod tests {
         );
 
         // The caller gave up; the reaper's cleanup budget then expires while
-        // the mounting thread is still blocked in startup I/O.
+        // the mounting thread is still waiting to create its session.
         reap_late_background_mount(
             session,
             Arc::clone(&outcome),
@@ -1635,31 +1626,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Startup I/O completes only now, long after the reaper left. Opening
-        // for writing unblocks the reader; closing it delivers EOF. Open
-        // without blocking so a thread that died early cannot hang the test:
-        // ENXIO means no reader has reached the FIFO yet.
-        let open_deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo)
-            {
-                Ok(writer) => {
-                    drop(writer);
-                    break;
-                }
-                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
-                    assert!(
-                        std::time::Instant::now() < open_deadline,
-                        "the mounting thread never reached the views-config read"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => panic!("open the fifo for writing: {e}"),
-            }
-        }
+        drop(guard);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let failure = loop {
