@@ -1,20 +1,20 @@
-# SecCore ↔ AgentSight：cgroup 文件防护接口契约
+# AgentSight cgroup 文件防护接口
 
 > 适用于启用 `cgroup-file-guard` 的 AgentSight 构建。沿用 enforcer 外层 `protocol_version: 5`，cgroup 请求不含子协议 `version`；`hierarchy` 区分 Linux 层级，旧 PID 接口不变。
 >
-> ACS 无额外 cgroupfs 挂载的对接见 §4.1：无挂载路径需显式配置，已在本地 Linux 5.10 v1 完成真实文件防护闭环，尚未完成 ACS 集群验收。其余已有登记示例仍使用 `register_cgroup_target`。
+> 这是面向受信调用方的通用接口。默认通过可信目录对象登记目标，Kubernetes 部署可按 §4.1 使用无额外 cgroupfs 挂载的登记方式。
 
-## 1. 对接结论与职责
+## 1. 调用流程与职责
 
-SecCore 负责发现与生命周期，发送容器根 cgroup 和策略；Sight 负责策略有效期间持续执行，并自动覆盖根下已有及后续产生的子 cgroup，不依赖逐 PID 收养或逐子组补绑。容器重建属于新实例，必须使用新登记 ID。
+调用方负责发现目标根 cgroup、管理实例生命周期并提交策略；AgentSight 在策略有效期间持续执行，自动覆盖根下已有和新建的子 cgroup，无需逐 PID 或逐子组下发。目标重建后必须重新登记。
 
-调用顺序：能力检查 → 登记容器根 → 应用策略 → 查询/更新 → 解绑 → 释放登记。只有匹配实例、Binding、模式和代际的enforced/coverage_ready响应才表示请求范围内生效。
+调用顺序：能力检查 → 登记目标根 → 应用策略 → 查询或更新 → 解绑 → 释放登记。只有返回的实例、绑定、模式和代际均匹配，且状态为 `enforced`、`coverage_ready` 为 `true`，才表示请求范围内生效。
 
-| 组件 | 负责事项 |
+| 角色 | 负责事项 |
 | --- | --- |
-| SecCore | 发现目标容器；确认实例及根 cgroup；生成策略；驱动更新、重建后的重新登记、明确解绑和最终登记释放 |
-| Sight / enforcer | 核验对象与能力、提交规则、按根及后代拦截、查询/解绑/释放；持有者存活时保持防护并恢复worker，明确报告失败和覆盖缺口 |
-| ACS | 核实实际沙箱/内核、cgroup 信息可见性、文件解析通道、执行权限及 BPF-LSM；提供测试条件，不视为这些条件已经满足 |
+| 调用方 | 确认目标实例及根 cgroup，生成策略，驱动更新、重新登记、解绑和释放 |
+| Sight / enforcer | 核验对象与能力，按根及后代执行策略，报告状态与覆盖缺口；持有者存活时保持防护并恢复工作进程 |
+| 部署方 | 提供可信文件视图和所需权限，核实内核及 BPF LSM 的实际执行能力 |
 
 不要求主容器共享 PID namespace、增加权限或降低现有权限。若实际权限允许迁出受控根或修改防护资源，必须报告覆盖缺口，不能承诺任意配置下都安全。
 
@@ -70,7 +70,7 @@ capabilities是服务返回的实际能力，不是配置开关或Linux权限。
 
 移除了cgroup原先四个平铺读写能力字段和能力version字段；其他对象、目录、恢复及审计能力保留。旧PID的file_read_protection/ordinary_write_protection仍保持原名和原语义，不能由cgroup能力推断PID能力。未开启执行组件时cgroup操作缺省false、模式为空。
 
-SecCore对齐：删除command.params.version；读取result.Ok.data.data.cgroup的新字段；普通读写继续显式file_syscalls。不要同时读取已移除的旧字段。旧带version请求会被拒绝为invalid_frame，不自动解释或回退。
+调用方对齐：删除command.params.version；读取result.Ok.data.data.cgroup的新字段；普通读写继续显式file_syscalls。不要同时读取已移除的旧字段。旧带version请求会被拒绝为invalid_frame，不自动解释或回退。
 
 ### 1.4 部署配置与调用方参数
 
@@ -83,7 +83,7 @@ SecCore对齐：删除command.params.version；读取result.Ok.data.data.cgroup�
 | 普通读写范围 | `coverage_mode=file_syscalls` | 当前必须显式发送；省略为full，含读写的full请求拒绝，不自动降级 |
 | 文件类型及操作 | `kind`、`protections` | kind选择exact_file/directory_tree；read/ordinary_write/delete为true表示禁止对应操作 |
 
-SecCore可在自己的调用封装中默认填入file_syscalls，使业务调用者不必手动填写；这是调用方封装行为，不是当前服务端默认值。不能替已有full请求悄悄改成普通范围。
+调用方可在自己的调用封装中默认填入file_syscalls，使业务调用者不必手动填写；这是调用方封装行为，不是当前服务端默认值。不能替已有full请求悄悄改成普通范围。
 
 两种执行链路代码支持在同一服务组合，不必由capabilities二选一。实际交付取决于构建和启动：本联调构建默认PID后端为Mock，cgroup由持有者执行；开启ActPlane构建才使用真实PID后端。不能将本次cgroup验证当作PID与cgroup同时真实防护的验收，也不能靠改变规则或cap值把Mock变为真实后端。
 
@@ -91,7 +91,7 @@ SecCore可在自己的调用封装中默认填入file_syscalls，使业务调用
 
 复用现有 `AF_UNIX / SOCK_STREAM` 和 NDJSON。一条请求/响应各占一行 JSON，以换行结束；普通调用每次新建连接，响应后关闭。使用 `command: "cgroup"`和内部operation，参数不带version；操作与旧PID命令独立，外层protocol_version保持5。旧客户端可以继续调用原命令；旧服务端遇到新命令会拒绝，不静默降级。
 
-本版本不使用 `SOCK_SEQPACKET`，也不定义新 HTTP 路由。7396 现有服务保持不变，SecCore 的 cgroup 请求直接发给 enforcer 的 UDS，不发给 Dashboard/HTTP 服务。文件对象传递由受信执行适配提供，本控制协议不发送 FD 附件。
+本版本不使用 `SOCK_SEQPACKET`，也不定义新 HTTP 路由。7396 现有服务保持不变，调用方的 cgroup 请求直接发给 enforcer 的 UDS，不发给 Dashboard/HTTP 服务。文件对象传递由受信执行适配提供，本控制协议不发送 FD 附件。
 
 | 项目 | 当前约定 |
 | --- | --- |
@@ -103,7 +103,7 @@ SecCore可在自己的调用封装中默认填入file_syscalls，使业务调用
 | 授权 | 私有目录/Socket权限及SO_PEERCRED UID匹配显式trusted_uid；不默认放行UID0。该可信客户端管理本持有者配置的目标，业务容器不能取得控制通道 |
 | 对象传递 | 受信登记/文件视图或专用对象通道由 Sight 执行适配接入；控制协议不接受 `fd_count`、`fd_index`、自报 FD 数字 |
 
-Socket须对可信客户端可见且有连接权限，控制卷不向业务容器开放。UID不匹配返回unauthorized；本版不额外识别SecCore进程类别，也不提供同持有者内按租户划分的Binding授权。
+Socket须对可信客户端可见且有连接权限，控制卷不向业务容器开放。UID不匹配返回unauthorized；本版不额外识别调用方进程类别，也不提供同持有者内按租户划分的Binding授权。
 
 普通连接只处理一条请求。发送后等待一条响应，再关闭；不要在同一连接连续发送多条控制请求。建议使用可配置的 5 秒总截止时间，限制接收帧大小；连接失败、超时、EOF 与 `result.Err` 分开处理。请求缺少字段、JSON 无法解析或帧超限时可能返回 `request_id` 为全零 UUID 的 `invalid_frame`，不能当作正常业务响应。
 
@@ -188,7 +188,7 @@ Socket须对可信客户端可见且有连接权限，控制卷不向业务容�
 
 例如查询操作为 `{"command":"get_binding","params":{"binding_id":"00000000-0000-4000-8000-000000000040"}}`，列表操作为 `{"command":"list_bindings"}`，释放操作为 `{"command":"release_cgroup_target","params":{"registration_id":"00000000-0000-4000-8000-000000000010"}}`。均嵌入 §2 的 `operation` 字段。未知命令不受支持；没有`subscribe_cgroup_events`流式接口，拒绝审计使用get_cgroup_audit分页查询。
 
-一次请求只有一个 `Ok` 或 `Err`。列表不得静默截断或丢弃未就绪状态；当前没有分页协议，结果超出帧/容量限制返回 `capacity_exceeded`。一个登记只允许一个活动绑定，多份业务策略由 SecCore 合并为完整策略集；父子根重叠、Pod 父根误作容器根必须拒绝。
+一次请求只有一个 `Ok` 或 `Err`。列表不得静默截断或丢弃未就绪状态；当前没有分页协议，结果超出帧/容量限制返回 `capacity_exceeded`。一个登记只允许一个活动绑定，多份业务策略由 调用方合并为完整策略集；父子根重叠、Pod 父根误作容器根必须拒绝。
 
 ## 4. 注册容器根
 
@@ -236,13 +236,13 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 }
 ```
 
-### 4.1 ACS 无额外 cgroupfs 挂载的目标登记
+### 4.1 Kubernetes 无额外 cgroupfs 挂载的目标登记
 
-**本地验证通过，ACS 集群尚未验收。** 现有 `register_cgroup_target` 仍依赖可信提供者取得并核验真实 cgroup 目录；ACS 默认 sidecar 视图只能看到自身目录，不能用旧接口登记业务容器。新链路首版仅支持一个 `v1_memory` 业务容器根，要求 Sight 与目标处在同一内核、同一 Pod 的直接子 cgroup 中，支持 `pod<UUID>` 父目录和 containerd 的完整容器 ID 命名。不要求新增 cgroupfs 挂载、共享 PID namespace 或传递 cgroup 目录 FD；单机和 `v2_unified` 无挂载路径未实现。旧登记和 PID 接口不变。
+当 sidecar 无法打开业务 cgroup 目录时，可使用 `register_observed_cgroup_target`。此模式只支持一个 `v1_memory` 业务容器根，要求 Sight 与目标处在同一内核、同一 Pod 的直接子 cgroup 中，支持 `pod<UUID>` 父目录和 containerd 的完整实例 ID 命名。不要求新增 cgroupfs 挂载、共享 PID namespace 或传递 cgroup 目录 FD。非 Kubernetes 部署及 `v2_unified` 仍使用目录对象登记；原有登记和 PID 接口不变。
 
-**SecCore 调用位置：**沿用 §2 的私有 enforcer Unix Socket（默认 `/run/agentsight/enforcer.sock`，由 `AGENTSIGHT_ENFORCER_SOCKET` 配置），外层 `protocol_version` 为 `5`，`command.command` 为 `cgroup`，不传 `command.params.version`。新操作名放在 `command.params.operation.command`，参数放在 `command.params.operation.params`。不新增 HTTP 路由；实际发送为一行 JSON 加换行。
+**调用位置：**沿用 §2 的私有 enforcer Unix Socket（默认 `/run/agentsight/enforcer.sock`，由 `AGENTSIGHT_ENFORCER_SOCKET` 配置），外层 `protocol_version` 为 `5`，`command.command` 为 `cgroup`，不传 `command.params.version`。新操作名放在 `command.params.operation.command`，参数放在 `command.params.operation.params`。不新增 HTTP 路由；实际发送为一行 JSON 加换行。
 
-完整 ACS 请求如下；缺少可信核验时，格式合法的请求也只返回 `target_identity_unavailable`：
+此模式的完整请求如下；缺少可信核验时，格式合法的请求也只返回 `target_identity_unavailable`：
 
 ```text
 {
@@ -271,20 +271,20 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 }
 ```
 
-| 字段 | JSON 类型与取值 | SecCore 改动 |
-| --- | --- | --- |
-| `kernel_boot_id` | 非零 UUID 字符串，业务容器所在内核的启动 ID | 沿用 |
-| `hierarchy` | 字符串，`v1_memory` 或 `v2_unified`，与探针所用层级一致 | 沿用 |
-| `cgroup_id` | 业务容器根的非零 `u64`，用无前导零的十进制字符串；不传 JSON 数字或 Pod 父根 ID | 沿用 |
-| `root_level` | 整数 `1–4095`，业务容器根在该层级的实际深度；与 `cgroup_id` 由同一次探针观测取得，不用路径层数推算 | 探针补出，请求必填 |
-| `additional_attributes.kubernetes.pod_uid` | Kubernetes 登记必填，非零 UUID；不用 Pod 名称替代 | 已发现，补入扩展属性 |
-| `additional_attributes.kubernetes.container_id` | Kubernetes 登记必填，带运行时前缀（如 `containerd://`）的完整实例 ID；不传短 ID | 已发现，补入扩展属性 |
+| 字段 | JSON 类型与取值 |
+| --- | --- |
+| `kernel_boot_id` | 非零 UUID 字符串，目标所在内核的启动 ID |
+| `hierarchy` | 字符串；此模式支持 `v1_memory`，不支持 `v2_unified` |
+| `cgroup_id` | 目标根的非零 `u64`，用无前导零的十进制字符串；不传 JSON 数字或 Pod 父根 ID |
+| `root_level` | 整数 `1–4095`；与 `cgroup_id` 在同一次观测中取得，不用路径层数推算 |
+| `additional_attributes.kubernetes.pod_uid` | Kubernetes 无挂载登记必填，非零 UUID；不用 Pod 名称替代 |
+| `additional_attributes.kubernetes.container_id` | Kubernetes 无挂载登记必填，`containerd://` 加完整实例 ID；不传短 ID |
 
-前四个字段是通用必填字段；非 Kubernetes 请求可省略整个 `additional_attributes`，不需要伪造实例身份。这只表示报文格式合法，不代表单机后端已支持。ACS Kubernetes 链路不能因缺少扩展属性而降级，内核拦截本身也不读取这两个属性。
+前四个字段是通用必填字段。此登记模式缺少 Kubernetes 扩展属性时返回 `invalid_request`，不降级为目录登记。扩展属性仅用于登记和实例核验，内核执行不读取这些字段。
 
-**回包及策略：**可信核验成功后，沿用 §4 的成功封装：`result.Ok.response` 为 `cgroup`，`result.Ok.data.response` 为 `registered`。载荷 `result.Ok.data.data` 返回核验后的通用字段及部署属性，以及 Sight 分配的 `registration_id`、`include_descendants: true` 和非零 `file_view_generation`。绑定状态的 `target` 使用同一目标结构；旧目录登记和旧绑定回包不变。同一仍有效实例重试返回原登记 ID，容器换代必须重新登记。SecCore 核对回包后，用 `registration_id` 调 §5 的 `apply_cgroup_file_policy`，不重复传目标字段；普通读写显式传 `coverage_mode: "file_syscalls"`。只有查询或提交回包确认实例、策略、模式和代际匹配，且 `state: "enforced"`、`coverage_ready: true`，才标记防护生效。
+**回包及策略：**可信核验成功后，沿用 §4 的成功封装：`result.Ok.response` 为 `cgroup`，`result.Ok.data.response` 为 `registered`。载荷 `result.Ok.data.data` 返回核验后的通用字段及部署属性，以及 Sight 分配的 `registration_id`、`include_descendants: true` 和非零 `file_view_generation`。绑定状态的 `target` 使用同一目标结构；旧目录登记和旧绑定回包不变。同一仍有效实例重试返回原登记 ID，容器换代必须重新登记。调用方核对回包后，用 `registration_id` 调 §5 的 `apply_cgroup_file_policy`，不重复传目标字段；普通读写显式传 `coverage_mode: "file_syscalls"`。只有查询或提交回包确认实例、策略、模式和代际匹配，且 `state: "enforced"`、`coverage_ready: true`，才标记防护生效。
 
-**身份与换代：**SecCore 在探针观测前后复核具名 Pod 的 UID 和容器实例；观测不完整或发现换代时不发送。Sight 必须可信核验同内核、同层级的实际业务根及其存活状态，并在激活策略时保证不会绑定到已换代对象；不能仅凭这些字段或 Kubernetes 状态激活。无法可信确认返回 `target_identity_unavailable`，确认目标已换代返回 `target_stale`，不提交新策略。容器重建时，按 §7 用旧 `registration_id`、`binding_id`、`expected_generation` 精确解绑并释放旧登记，再重新观测、登记和下发。watch 断线或 SecCore 重启先重新查询具名 Pod 并核对已有绑定；提交超时先对账，不视为未提交。
+**身份与换代：**调用方在探针观测前后复核具名 Pod 的 UID 和容器实例；观测不完整或发现换代时不发送。Sight 必须可信核验同内核、同层级的实际业务根及其存活状态，并在激活策略时保证不会绑定到已换代对象；不能仅凭这些字段或 Kubernetes 状态激活。无法可信确认返回 `target_identity_unavailable`，确认目标已换代返回 `target_stale`，不提交新策略。容器重建时，按 §7 用旧 `registration_id`、`binding_id`、`expected_generation` 精确解绑并释放旧登记，再重新观测、登记和下发。watch 断线或 调用方重启先重新查询具名 Pod 并核对已有绑定；提交超时先对账，不视为未提交。
 
 **部署侧配置：**在 `AGENTSIGHT_CGROUP_CONFIG` 指定的私有文件中保留 `version: 1` 和 `trusted_uid`，用 `observed_kubernetes` 对象替代 `targets`，两者不得混用。`observed_kubernetes` 包含 `pod_uid`（部署侧可信 Pod UID）、`view`（共享业务文件视图在 Sight 中的绝对路径）、`file_view_generation`（非零整数）。不接受请求指定文件视图，不支持该模式的 `pin_directory` 或整个 sidecar 重启恢复。检查、提交前复核和查询都在 Sight 内完成；探针最多检查 64 个直接子 cgroup，遍历不完整、目标归属无法核验或对象已换代时拒绝。已有规则不按 Kubernetes 字符串拦截。
 
@@ -347,7 +347,7 @@ file_syscalls不承诺已有内存映射、全部异步入口、提交前已授�
 
 `protections` 中 true 表示禁止对应操作，不是授予权限。`ordinary_write` 不代表所有内容修改方式都能覆盖。未知字段（包括 `policy_dsl`、`root_pid`、`file_resolution`、`fd_index`）拒绝解析。
 
-文件解析由 Sight 对接可信视图/对象提供者完成，控制请求保持“根登记 ID + 业务策略”。拿不到对象返回 `file_view_unavailable`；只有 root FD 不能绕过私有目录权限。不要求 SecCore 在 JSON 中传 FD、也不要求客户因此增加挂载或 chmod。共享卷与可信 FD 通道是执行适配的候选输入，不是控制请求字段；底层输入不足必须返回缺口。
+文件解析由 Sight 对接可信视图/对象提供者完成，控制请求保持“根登记 ID + 业务策略”。拿不到对象返回 `file_view_unavailable`；只有 root FD 不能绕过私有目录权限。不要求 调用方在 JSON 中传 FD、也不要求客户因此增加挂载或 chmod。共享卷与可信 FD 通道是执行适配的候选输入，不是控制请求字段；底层输入不足必须返回缺口。
 
 仅删除目录按directory_tree_delete_protection判断，不因完整读写directory_tree=false一律拒绝。动态目录规则不退化为静态文件枚举。精确名称排除绑定父目录真实身份和名称，可覆盖该名称的新inode，但不豁免同inode别名或目录后代；directory_subtree要求已有同挂载目录FD，跨挂载、符号链接、未知父目录等明确拒绝。两种 kind 的业务语义须与已有结构化文件策略保持一致，范围/排除项/挂载无法确定时整份拒绝，不缩小策略。
 
@@ -394,7 +394,7 @@ file_syscalls不承诺已有内存映射、全部异步入口、提交前已授�
 | state | policy_committed | coverage_ready | 含义与客户端处理 |
 | --- | --- | --- | --- |
 | `registered` | false | false | 预留状态类型；仅注册返回 registered target，不创建可查询的假 binding |
-| `enforced` | true | true | 请求范围内的持续执行已确认，SecCore 可标记保护生效 |
+| `enforced` | true | true | 请求范围内的持续执行已确认，调用方可标记保护生效 |
 | `committed_partial` | true | false | 恢复/对账发现只有部分保证，不能作为普通 apply 成功验收 |
 | `degraded` | 以实际核验为准 | false | 已有保护保证下降；保留能维持的内核策略并告警，不自动撤销 |
 | `detached` | false | false | 已确认撤销根及全部后代上的该绑定 |
@@ -501,9 +501,9 @@ release_cgroup_target 只接收 registration_id，存在活动策略时返回 bi
 }
 ```
 
-响应丢失时，SecCore 使用稳定 registration_id/binding_id 查询或重试相同请求；request_id 只用于关联，不是唯一幂等键。超时不能视为未提交，不自动先解绑。commit_indeterminate 时先 get_binding/对账，确认实际代际后再处理；不能用新 ID 盲目重复提交。
+响应丢失时，调用方使用稳定 registration_id/binding_id 查询或重试相同请求；request_id 只用于关联，不是唯一幂等键。超时不能视为未提交，不自动先解绑。commit_indeterminate 时先 get_binding/对账，确认实际代际后再处理；不能用新 ID 盲目重复提交。
 
-容器重建：SecCore 注册新实例并应用策略，驱动旧实例明确解绑/释放。生命周期结束必须核实实际任务和沙箱，不只看 Kubernetes 对象消失。根内新增子 cgroup 不需请求；迁出根或其他服务代执行不在该根范围内，不能自动扩大绑定到整个 Pod。
+容器重建：调用方注册新实例并应用策略，驱动旧实例明确解绑/释放。生命周期结束必须核实实际任务和沙箱，不只看 Kubernetes 对象消失。根内新增子 cgroup 不需请求；迁出根或其他服务代执行不在该根范围内，不能自动扩大绑定到整个 Pod。
 
 ## 8. 错误约定
 
@@ -522,13 +522,13 @@ release_cgroup_target 只接收 registration_id，存在活动策略时返回 bi
 
 错误格式固定为 `result.Err = {"code": string, "message": string}`；没有 `retryable`、`active_generation`、HTTP 状态或 `ok` 字段。`message` 是诊断文字，不作为稳定分支判断。解析成功的请求错误回传相同 `request_id`。
 
-| 当前code | 触发条件与服务端效果 | SecCore处理 |
+| 当前code | 触发条件与服务端效果 | 调用方处理 |
 | --- | --- | --- |
 | `invalid_frame` / `invalid_request` | 编解码或格式校验失败，未执行 | 修正编码/参数；帧错误 request_id 可为全零 |
 | `unauthorized` | 对端或目标归属无权访问，未执行 | 核实部署身份，不能自动放宽权限 |
 | `unsupported_environment` | 所需内核/持续执行适配未就绪，未提交 | 展示阻塞，不自动无限重试 |
 | `unsupported_policy` | 策略 kind/操作/拓扑不支持，未提交 | 按能力调整请求，不能静默缩小范围 |
-| `target_identity_unavailable` / `target_stale` | 无可信对象、boot/ID/实例不匹配或对象销毁，未提交 | SecCore 核实身份或登记新实例 |
+| `target_identity_unavailable` / `target_stale` | 无可信对象、boot/ID/实例不匹配或对象销毁，未提交 | 调用方核实身份或登记新实例 |
 | `registration_conflict` / `scope_overlap` | 可信配置替换已保留的实例/视图/授权，或父子/重复根冲突，保留原状态 | 修正配置或范围，不先解绑 |
 | `file_view_unavailable` / `invalid_file_object` | 文件视图不可用、对象类型不符或读取失败，未提交 | 补齐可信输入，不用sidecar同名路径替代 |
 | `binding_conflict` / `generation_conflict` | 内容/归属冲突或陈旧更新/解绑，保留旧策略 | 查询当前绑定，不能覆盖新状态 |
@@ -573,7 +573,7 @@ events逐项回传sequence、registration_id、binding_id、policy_id、policy_r
 
 使用现有UDS及外层protocol_version=5，cgroup只传operation。AGENTSIGHT_CGROUP_CONFIG启用Sight持有者及enforcer worker，不启动serve，不冻结业务，不要求主容器增加权限。Sight需要BPF/PERFMON、可用BPF-LSM/BTF及经部署验证足够的memlock。以上功能已在本机Linux5.10 v1/v2验证，ACS部署需独立验收。旧pins缺当前map/钩子或ABI不符时拒绝接管，不自动清场。
 
-原生接线配置：version=1、trusted_uid、targets（每项target为可信发现链路的完整内部CgroupTarget，directory/view为部署侧可访问的绝对路径），可选pin_directory。配置必须是本进程拥有、无其他用户权限、单链接普通文件，最大32KiB；目标最多八项。pin_directory必须是部署侧准备的私有空bpffs目录，不自动挂载/清理；本期进程级持有不要求SecCore长期保留FD。默认仅删除及显式file_syscalls普通读写apply已接通；full读写所需的完整无冻结准入缺失时仍明确拒绝。新增inode_setattr只检查内容尺寸，不拒绝无关属性；旧pins缺少新钩子时拒绝接管，不清场。
+原生接线配置：version=1、trusted_uid、targets（每项target为可信发现链路的完整内部CgroupTarget，directory/view为部署侧可访问的绝对路径），可选pin_directory。配置必须是本进程拥有、无其他用户权限、单链接普通文件，最大32KiB；目标最多八项。pin_directory必须是部署侧准备的私有空bpffs目录，不自动挂载/清理；本期进程级持有不要求调用方长期保留FD。默认仅删除及显式file_syscalls普通读写apply已接通；full读写所需的完整无冻结准入缺失时仍明确拒绝。新增inode_setattr只检查内容尺寸，不拒绝无关属性；旧pins缺少新钩子时拒绝接管，不清场。
 
 从 `src/agentsight/` 执行接口测试，无需 BPF 加载权限：
 

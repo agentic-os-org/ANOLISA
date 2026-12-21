@@ -105,16 +105,16 @@ full v9、agent-file-guard v10），旧 pin 会被重新安装，而不是按新
 - 跨挂载、符号链接、特殊文件和目录既有硬链接拒绝。目录祖先最多64层，超深/未知身份保守拒绝；精确对象被替换或身份变化后须重新apply，不自动跟踪。
 - 根及历史代际占用有界容量：8根、256条Binding记录、4096规则/边界、4096持有引用、512KiB策略元数据；满容量拒绝，不自动驱逐或无限更新。
 - 只保护登记根及后代；迁出根、外部服务代执行和同进程多Session不自动覆盖。
-- 控制鉴权使用私有Socket权限和显式trusted_uid，不额外识别SecCore进程或提供按租户划分的Binding授权；业务不能取得控制资源。
+- 控制鉴权使用私有Socket权限和显式trusted_uid，不额外识别调用方进程或提供按租户划分的 Binding 授权；业务不能取得控制资源。
 - 不承诺零开销或未验证的生产性能。本机Linux5.10 v1/v2验证不能代替实际ACS部署验收。
 
 ### 接入与验证
 
-业务和Sight须同内核，BPF-LSM已启用、BTF可读，Sight具备BPF/PERFMON及经验证足够的memlock。可信接入方提供真实容器cgroup目录和业务文件视图，只有ID或sidecar同名文件不够。不要求共享PID、privileged、SYS_ADMIN/SYS_PTRACE或SecCore长期持有FD。
+业务和Sight须同内核，BPF-LSM已启用、BTF可读，Sight具备BPF/PERFMON及经验证足够的memlock。可信接入方提供真实容器cgroup目录和业务文件视图，只有ID或sidecar同名文件不够。不要求共享PID、privileged、SYS_ADMIN/SYS_PTRACE或调用方长期持有 FD。
 
 AGENTSIGHT_CGROUP_CONFIG通过现有UDS及外层protocol_version=5，cgroup仅传operation启动Sight持有者及worker，不使用HTTP/serve。只有实例、Binding、coverage_mode和generation匹配且enforced/coverage_ready时才标READY；结果未知先查询，不先解绑。
 
-配置、请求、字段和错误见[接口契约](acs-cgroup-seccore-interface_zh.md)。从`src/agentsight/`构建和测试：
+配置、请求、字段和错误见[接口契约](cgroup-file-protection-interface_zh.md)。从`src/agentsight/`构建和测试：
 
 ```bash
 cargo build -p agentsight-enforcer --bins --example cgroup_file_guard --features cgroup-file-guard --locked
