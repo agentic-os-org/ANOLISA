@@ -701,19 +701,32 @@ def anthropic_messages_url(base_url: str) -> str:
 def extract_error_message(body):
     if not body:
         return ""
+    fallback = body.strip()[:500]
     try:
         parsed = json.loads(body)
-    except json.JSONDecodeError:
-        return body.strip()[:500]
-    error = parsed.get("error") if isinstance(parsed, dict) else None
-    if isinstance(error, dict):
-        for key in ("message", "msg", "description"):
-            if error.get(key):
-                return str(error[key])
-    for key in ("message", "msg", "description", "request_id"):
-        if isinstance(parsed, dict) and parsed.get(key):
-            return str(parsed[key])
-    return json.dumps(parsed, ensure_ascii=False)[:500]
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return fallback
+    if isinstance(parsed, dict):
+        error = parsed.get("error")
+        if isinstance(error, dict):
+            for key in ("message", "msg", "description"):
+                value = error.get(key)
+                if value:
+                    try:
+                        return str(value)
+                    except (ValueError, RecursionError):
+                        return fallback
+        for key in ("message", "msg", "description", "request_id"):
+            value = parsed.get(key)
+            if value:
+                try:
+                    return str(value)
+                except (ValueError, RecursionError):
+                    return fallback
+    try:
+        return json.dumps(parsed, ensure_ascii=False)[:500]
+    except (TypeError, ValueError, RecursionError):
+        return fallback
 
 
 def preflight_hint(status, metadata):

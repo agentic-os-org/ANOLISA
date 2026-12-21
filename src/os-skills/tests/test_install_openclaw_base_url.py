@@ -9,7 +9,7 @@ and invalid-port overrides before preflight or writing `openclaw.json`.
 
 from __future__ import annotations
 
-import importlib.util, json, os, subprocess, sys, tempfile, unittest
+import contextlib, importlib.util, io, json, os, subprocess, sys, tempfile, unittest, urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -142,6 +142,40 @@ class TestOpenClawBaseUrlValidation(unittest.TestCase):
             self.assertEqual(good_run.returncode, 0, good_run.stdout + good_run.stderr)
             self.assertEqual(json.loads(config_path.read_text(encoding="utf-8"))["models"]["providers"]["bailian"]["baseUrl"], "https://custom.example.invalid/apps/anthropic")
             self.assertIn("baseUrl: https://custom.example.invalid/apps/anthropic", good_run.stdout)
+
+    def test_preflight_trimmed_base_url_falls_back_on_http_error_json_failures(self) -> None:
+        args = self._parse_args(
+            "--billing", "payg", "--base-url", "  https://custom.example.invalid/apps/anthropic \n",
+            "--api-key", "test-placeholder-key",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            _config, metadata = self.ioc.build_config(args)
+        endpoint = self.ioc.anthropic_messages_url(metadata["base_url"])
+        real_dumps = json.dumps
+        def _fail_error_dumps(obj, *dump_args, **dump_kwargs):
+            if dump_kwargs.get("ensure_ascii") is False:
+                raise TypeError("unserializable error payload")
+            return real_dumps(obj, *dump_args, **dump_kwargs)
+        oversized_body = '{"error": ' + ("9" * 5000) + "}"
+        fallback_cases = [
+            (400, oversized_body, None if hasattr(sys, "set_int_max_str_digits") else patch.object(self.ioc.json, "loads", side_effect=ValueError("digit limit"))),
+            (429, "[" * 600 + "]" * 600, patch.object(self.ioc.json, "loads", side_effect=RecursionError("depth"))),
+            (500, '{"detail": "' + ("x" * 600) + '"}', patch.object(self.ioc.json, "dumps", side_effect=_fail_error_dumps)),
+        ]
+        for status, body_text, extra_patch in fallback_cases:
+            with self.subTest(status=status):
+                http_err = urllib.error.HTTPError(endpoint, status, "Error", hdrs=None, fp=io.BytesIO(body_text.encode("utf-8")))
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    stack.enter_context(patch.object(self.ioc.urllib.request, "urlopen", side_effect=http_err))
+                    if extra_patch is not None:
+                        stack.enter_context(extra_patch)
+                    with self.assertRaises(SystemExit) as raised:
+                        self.ioc.preflight_model_call(args, metadata)
+                msg = str(raised.exception)
+                self.assertIn(f"HTTP {status} from {endpoint}", msg)
+                self.assertIn(f"provider message: {body_text.strip()[:500]}", msg)
+                self.assertIn(self.ioc.preflight_hint(status, metadata), msg)
 
 
 if __name__ == "__main__":

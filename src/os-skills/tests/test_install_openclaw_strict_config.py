@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -215,6 +216,21 @@ class StrictConfigTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), raw)
         self.assertTrue(self.backup.is_dir())
         self.assertEqual(set(self.root.iterdir()), {self.config, self.backup})
+
+    def test_extract_error_message_falls_back_on_oversized_int_and_json_errors(self) -> None:
+        extract_error_message = runpy.run_path(str(SCRIPT))["extract_error_message"]
+        oversized_body = "  " + '{"error": ' + ("9" * 5000) + "}  "
+        if hasattr(sys, "set_int_max_str_digits"):
+            self.assertEqual(extract_error_message(oversized_body), oversized_body.strip()[:500])
+        for exc in (ValueError("digit limit"), RecursionError("maximum recursion depth exceeded")):
+            with self.subTest(loads_exc=type(exc).__name__):
+                with mock.patch.object(json, "loads", side_effect=exc):
+                    self.assertEqual(extract_error_message(oversized_body), oversized_body.strip()[:500])
+        raw_body = "  " + '{"status": 502, "detail": "' + ("y" * 600) + '"}  '
+        for exc in (TypeError("bad type"), ValueError("bad value"), RecursionError("deep dumps")):
+            with self.subTest(dumps_exc=type(exc).__name__):
+                with mock.patch.object(json, "dumps", side_effect=exc):
+                    self.assertEqual(extract_error_message(raw_body), raw_body.strip()[:500])
 
 
 if __name__ == "__main__":
