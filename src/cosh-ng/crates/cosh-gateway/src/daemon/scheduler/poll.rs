@@ -573,7 +573,17 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         &mut self,
         now_ms: u64,
     ) -> Result<SchedulerTick, GatewayDaemonError> {
-        self.require_active_lease_time(now_ms)?;
+        self.finish_suspended_after_input_inner(now_ms, true)
+    }
+
+    fn finish_suspended_after_input_inner(
+        &mut self,
+        now_ms: u64,
+        require_active_lease: bool,
+    ) -> Result<SchedulerTick, GatewayDaemonError> {
+        if require_active_lease {
+            self.require_active_lease_time(now_ms)?;
+        }
         let stopped = self
             .active
             .as_mut()
@@ -586,8 +596,24 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 "Runtime shutdown after input convergence was not acknowledged".to_owned(),
             ));
         }
-        let stopped_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(stopped_at_ms)?;
+        let stopped_at_ms = if require_active_lease {
+            let ts = {
+                #[cfg(test)]
+                if self.fail_input_post_write_clock {
+                    Err(GatewayDaemonError::Protocol(
+                        "injected post-write clock failure".to_owned(),
+                    ))
+                } else {
+                    refreshed_now_ms(now_ms)
+                }
+                #[cfg(not(test))]
+                refreshed_now_ms(now_ms)
+            }?;
+            self.require_active_lease_time(ts)?;
+            ts
+        } else {
+            now_ms
+        };
         let (actor_id, task_id, lease, binding) = {
             let active = self.active.as_ref().ok_or_else(no_active_run)?;
             (
@@ -597,15 +623,28 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 active.binding.clone(),
             )
         };
-        self.coordinator
-            .close_runtime_binding(&actor_id, &lease, &binding, stopped_at_ms)?;
+        if let Err(err) =
+            self.coordinator
+                .close_runtime_binding(&actor_id, &lease, &binding, stopped_at_ms)
+        {
+            if require_active_lease || !self.is_same_expired_lease(&lease, stopped_at_ms) {
+                return Err(err);
+            }
+            self.coordinator
+                .store
+                .mark_runtime_bindings_lost_for_run(&lease.run_id, stopped_at_ms)?;
+        }
         let task = self.coordinator.store.load_task(&task_id)?;
         if task.state() != TaskState::Suspended {
             return Err(GatewayDaemonError::Protocol(
                 "Runtime input convergence did not suspend its Task".to_owned(),
             ));
         }
-        self.coordinator.release_lease(&lease, stopped_at_ms)?;
+        if let Err(err) = self.coordinator.release_lease(&lease, stopped_at_ms) {
+            if require_active_lease || !self.is_same_expired_lease(&lease, stopped_at_ms) {
+                return Err(err);
+            }
+        }
         self.active.take();
         Ok(SchedulerTick::Settled(TaskView::from(&task)))
     }

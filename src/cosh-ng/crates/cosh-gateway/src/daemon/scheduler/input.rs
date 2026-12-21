@@ -99,6 +99,13 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .lease
             .clone();
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_lease_before_input_dispatch_start) {
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .lease_expires_at_ms = now_ms;
+        }
         let dispatch_now_ms = refreshed_now_ms(now_ms)?;
         self.require_active_lease_time(dispatch_now_ms)?;
         let start_command = runtime_input_command(
@@ -142,14 +149,36 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .handle
             .resolve_input(&request.request, started.response.clone());
-        let dispatched_at_ms = match refreshed_now_ms(dispatch_now_ms)
-            .and_then(|ts| self.require_active_lease_time(ts).map(|()| ts))
-        {
-            Ok(ts) => ts,
-            Err(_) => {
-                return self.fail_unknown_input_dispatch(&started, dispatch_now_ms);
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_lease_after_input_dispatch_write) {
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .lease_expires_at_ms = dispatch_now_ms;
+        }
+        let post_write_now = {
+            #[cfg(test)]
+            if self.fail_input_post_write_clock {
+                Err(GatewayDaemonError::Protocol(
+                    "injected post-write clock failure".to_owned(),
+                ))
+            } else {
+                refreshed_now_ms(dispatch_now_ms)
             }
+            #[cfg(not(test))]
+            refreshed_now_ms(dispatch_now_ms)
         };
+        let dispatched_at_ms =
+            match post_write_now.and_then(|ts| self.require_active_lease_time(ts).map(|()| ts)) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    return self.fail_unknown_input_dispatch_with_time(
+                        &started,
+                        dispatch_now_ms,
+                        false,
+                    );
+                }
+            };
         if dispatch.is_err() {
             return self.fail_unknown_input_dispatch(&started, dispatched_at_ms);
         }
@@ -211,6 +240,15 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         started: &RuntimeInputDispatchRecord,
         now_ms: u64,
     ) -> Result<SchedulerTick, GatewayDaemonError> {
+        self.fail_unknown_input_dispatch_with_time(started, now_ms, true)
+    }
+
+    fn fail_unknown_input_dispatch_with_time(
+        &mut self,
+        started: &RuntimeInputDispatchRecord,
+        now_ms: u64,
+        refresh_clock: bool,
+    ) -> Result<SchedulerTick, GatewayDaemonError> {
         let lease = self
             .active
             .as_ref()
@@ -258,7 +296,7 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 "injected failure before uncertain input Runtime cleanup".to_owned(),
             ));
         }
-        self.finish_suspended_after_input(now_ms)
+        self.finish_suspended_after_input_inner(now_ms, refresh_clock)
     }
 
 }
