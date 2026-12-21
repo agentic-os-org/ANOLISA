@@ -73,7 +73,10 @@ def _load_yaml_simple(path: Path) -> dict:
                     value = value.strip()
                 # Remove only the matching outer quote delimiters.
                 if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
-                    value = value[1:-1]
+                    if value[0] == "'":
+                        value = value[1:-1].replace("''", "'")
+                    else:
+                        value = value[1:-1]
                 result[key] = value
             elif not line.startswith(" ") and not line.startswith("\t"):
                 # Top-level key with nested value (e.g. "prompt:")
