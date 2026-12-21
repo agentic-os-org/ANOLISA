@@ -60,6 +60,8 @@ If the installer reports `Invalid --config path`, pass a file path rather than a
 
 During the model endpoint pre-flight check, if an HTTP error response body cannot be decoded or re-serialized as JSON (for example, malformed JSON, deeply nested payloads, or integers exceeding Python's digit conversion limit), `extract_error_message()` falls back to the raw response text truncated to 500 characters so the installer still reports the HTTP status code and actionable hint instead of aborting with a traceback.
 
+Pre-flight also refuses to follow HTTP redirects (3xx) so `x-api-key` is never forwarded to another endpoint or host. If an endpoint responds with a redirect, pass the final endpoint URL via `--base-url`.
+
 If `openclaw agent --message ...` prints `EMBEDDED FALLBACK`, do not count the model smoke test as healthy. Rerun the installer first so it can reset stale read-only local operator device state, then check whether the gateway itself is healthy:
 
 ```bash

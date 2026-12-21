@@ -265,8 +265,8 @@ class OpenClawPrecheckTests(unittest.TestCase):
                         side_effect=AssertionError("unexpected host command"),
                     ),
                     patch.object(
-                        self.installer.urllib.request,
-                        "urlopen",
+                        self.installer.urllib.request.OpenerDirector,
+                        "open",
                         side_effect=AssertionError("unexpected network call"),
                     ),
                     redirect_stdout(output),
