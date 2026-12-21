@@ -486,6 +486,45 @@ def check(config_path):
     sys.exit(0 if ok else 1)
 
 
+def _check_header_syntax(name: str, headers: dict) -> bool:
+    """Check remote header names and values as Copilot Shell's fetch() does.
+
+    Report entries by position. A pasted "Authorization: Bearer ..." line can
+    put the secret in the name, so neither side of an entry is printed.
+    """
+    ok = True
+    for index, (key, value) in enumerate(headers.items(), 1):
+        # Names are sent as written: $VAR is expanded only in values.
+        if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key):
+            print(
+                f"ERROR: [{name}] headers entry {index} has an invalid name; "
+                "use only letters, digits and !#$%&'*+-.^_`|~ "
+                "(no spaces or colon)",
+                file=sys.stderr,
+            )
+            ok = False
+        if not isinstance(value, str):
+            continue
+        # A variable's name is not sent. Leave a stand-in, so that a line
+        # break next to the variable still counts as inside the value.
+        literal = re.sub(
+            r"\$(?:[0-9A-Za-z_]+|\{[^}\x00-\x1f\x7f]+\})", "x", value
+        )
+        # fetch() trims these at both ends. It accepts tabs and Latin-1 inside.
+        # NUL is left out: #13688 covers it for env and headers together.
+        if re.search(
+            r"[\x01-\x08\x0a-\x1f\x7f]|[^\x00-\xff]", literal.strip("\t\n\r ")
+        ):
+            print(
+                f"ERROR: [{name}] headers entry {index} has an invalid value; "
+                "remove line breaks, control characters and characters "
+                "outside Latin-1",
+                file=sys.stderr,
+            )
+            ok = False
+    return ok
+
+
 def _valid_remote_address(value: str) -> bool:
     """Check the literal HTTP(S) endpoint without resolving or contacting it."""
     if re.search(r"[\x00-\x1f\x7f]", value):
@@ -571,6 +610,11 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                     "with a host and a valid optional port",
                     file=sys.stderr,
                 )
+                ok = False
+
+        if has in (["httpUrl"], ["url"]):
+            headers = cfg.get("headers")
+            if isinstance(headers, dict) and not _check_header_syntax(name, headers):
                 ok = False
 
         if check_args and has == ["command"] and "args" in cfg:
