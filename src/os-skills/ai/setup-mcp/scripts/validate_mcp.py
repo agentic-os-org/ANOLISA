@@ -7,6 +7,7 @@ Usage:
   python3 validate_mcp.py --check PATH             # Check existing config
 """
 
+import errno
 import json
 import math
 import os
@@ -211,10 +212,14 @@ def _reject_unfollowable_dots(config_path: str) -> None:
     for index, part in enumerate(parts):
         if part not in (".", "..") or index == 0:
             continue
-        # Like open(), "." and ".." need the path before them to be a directory.
-        # os.path.isdir() follows links, so a linked directory is fine.
+        # Like open(), "." and ".." need the path before them to be a directory
+        # this process can actually search. os.path.isdir() is stat()-based and
+        # stays True for a mode-000 directory, where open() then fails with
+        # EACCES; probing the directory entry itself catches that case.
         prefix = os.sep.join(parts[:index]) or os.sep
-        if not os.path.isdir(prefix):
+        try:
+            os.stat(os.path.join(prefix, os.curdir))
+        except OSError:
             print(
                 "ERROR: Config path goes through a missing directory or a file: "
                 f"{config_path}",
@@ -302,7 +307,19 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     """Read the current settings only after the preceding writer has finished."""
     existing = {}
     backup_path = None
-    if os.path.exists(config_path):
+    try:
+        os.stat(config_path)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            config_exists = False
+        else:
+            # exists() reports False for EACCES as well, which would make the
+            # merge treat an unreadable config as empty and replace it.
+            print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        config_exists = True
+    if config_exists:
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
                 existing = json.load(f, **_JSON_DECODE_OPTIONS)

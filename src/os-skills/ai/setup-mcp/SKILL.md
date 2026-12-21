@@ -125,7 +125,7 @@ python3 __SKILL_DIR__/scripts/validate_mcp.py '<json>' --merge <config_path>
 - `duplicate JSON key` —— 同一个 JSON 对象里有重复的键，检查或合并会停止，原文件和备份都保持不变。先确认要保留哪些设置，合并重复的配置块或给不同的服务器取不同的名字，再重试。用新配置更新已有的同名服务器仍然可以正常执行。
 - `JSON number would lose precision` —— 数字写回时会被舍入或变成零，检查或合并会停止，原文件和备份保持不变。先让用户确认所需精度，不要自行截断数字。整数可以直接用不带小数点和指数的形式表示。
 - `JSON integer is out of range` —— JSON 整数位数超过 Python 允许的转换上限（默认 4300 位），检查或合并会停止，原文件和备份保持不变。请先确认是否应改为字符串保存超长编号或修正输入，勿直接覆盖原配置。
-- `ERROR: Config path goes through a missing directory or a file: ...` —— 路径中的 `.` 或 `..` 前面是不存在的目录或普通文件（如 `missing/../settings.json`、`file/../settings.json`），系统无法按这个路径打开文件。`--merge` 和 `--check` 会拒绝并返回 1，不写入也不备份。以 `.` 或 `..` 结尾的路径（如 `settings.json/.`）会报 `Config path must be a file path, not a directory`。改用直接指向配置文件的路径后重试。
+- `ERROR: Config path goes through a missing directory or a file: ...` —— 路径中的 `.` 或 `..` 前面是不存在的目录、普通文件或当前进程无法搜索的目录（如 `missing/../settings.json`、`file/../settings.json`、权限为 `000` 的目录），系统无法按这个路径打开文件。`--merge` 和 `--check` 会拒绝并返回 1，不写入也不备份。以 `.` 或 `..` 结尾的路径（如 `settings.json/.`）会报 `Config path must be a file path, not a directory`。改用直接指向配置文件的路径后重试。
 - `ERROR: Config path is required` / `ERROR: Config path must not contain NUL bytes` —— 传入的配置路径为空、仅含空白字符或包含 NUL 字节（`\x00`），`--merge` 和 `--check` 会在访问文件系统前直接拒绝并返回 1，不会创建空白文件名文件，也不会因 `ValueError` 崩溃。请传入有效的配置文件路径后重试。
 - `ERROR: Config in ... is not a JSON object; refusing to overwrite it` —— 已有配置虽是合法 JSON，但根是数组、字符串、数字、布尔值或 `null`，无法安全合并。脚本返回 1，原文件保持不变。停下来把路径和错误原文告诉用户，**不要自行清空、改写或重建这个文件**；由用户确认如何修复已有内容后再重试。
 - `ERROR: Cannot decode ... as UTF-8` —— 文件里有非 UTF-8 字节，不是 JSON 语法问题，**重复重试也一定同样失败**。停下来把这个路径和错误原文告诉用户，让他自己决定，**不要自行改写或重建这个文件**：脚本正是为了不误删里面的设置才拒绝写入的。
