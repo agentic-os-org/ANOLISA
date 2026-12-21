@@ -366,6 +366,7 @@ class MockServiceManager:
 
         Returns dict keyed by service name, each containing:
         - calls: list of tool calls with endpoint, request_body, response_body, timestamp
+          plus the native tool name and HTTP status when available.
         """
         # Group audit entries by service
         service_calls: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -390,12 +391,17 @@ class MockServiceManager:
                         svc_name = svc["name"]
                         bucket = service_calls.setdefault(svc_name, {"calls": []})
                         # Convert to claw-eval audit format
-                        bucket["calls"].append({
+                        call = {
                             "endpoint": endpoint,
+                            "tool": entry.get("tool", ""),
                             "request_body": entry.get("request", {}),
                             "response_body": entry.get("response"),
                             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(entry["timestamp"])),
-                        })
+                        }
+                        status = entry.get("status")
+                        if isinstance(status, int) and not isinstance(status, bool):
+                            call["status"] = status
+                        bucket["calls"].append(call)
                         break
 
         return service_calls
@@ -487,7 +493,13 @@ class MockServiceManager:
                 })
                 return json.dumps(result, ensure_ascii=False, indent=2)
         except Exception as e:
-            return json.dumps({"error": f"Call failed: {e}"})
+            result = {"error": f"Call failed: {e}"}
+            self._audit_log.append({
+                "tool": tool_name, "url": url, "method": method,
+                "request": kwargs, "response": result, "status": 500,
+                "timestamp": time.time(),
+            })
+            return json.dumps(result, ensure_ascii=False, indent=2)
 
     @property
     def audit_log(self) -> list[dict]:

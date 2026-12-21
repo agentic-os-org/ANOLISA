@@ -594,6 +594,81 @@ tool_endpoints:
     assert len(mgr.audit_log) == 4
 
 
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (429, {"error": "rate_limit_exceeded"}),
+        (500, {"error": "internal_server_error"}),
+        (200, {"error": "Message not found"}),
+    ],
+)
+def test_call_tool_preserves_body_and_records_http_status(
+    tmp_path: Path, monkeypatch, status: int, body: dict
+) -> None:
+    task_yaml = _write_yaml(
+        tmp_path,
+        """
+services:
+  - name: svc
+    port: 9100
+tools:
+  - name: read_it
+tool_endpoints:
+  - tool_name: read_it
+    url: http://localhost:9100/read
+    method: post
+""",
+    )
+    mgr = MockServiceManager(task_yaml)
+    transport = httpx.MockTransport(lambda request: httpx.Response(status, json=body))
+    client = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr(mcp_mock_services.httpx, "AsyncClient", lambda *a, **k: client)
+
+    text = asyncio.run(mgr.call_tool("read_it", message_id="m1"))
+
+    assert json.loads(text) == body
+    assert mgr.audit_log[-1]["status"] == status
+    call = mgr.get_audit_data()["svc"]["calls"][0]
+    assert call["tool"] == "read_it"
+    assert call["status"] == status
+    assert call["response_body"] == body
+
+
+def test_call_tool_records_transport_failure_as_failed_audit_call(
+    tmp_path: Path, monkeypatch
+) -> None:
+    task_yaml = _write_yaml(
+        tmp_path,
+        """
+services:
+  - name: svc
+    port: 9100
+tools:
+  - name: read_it
+tool_endpoints:
+  - tool_name: read_it
+    url: http://localhost:9100/read
+    method: post
+""",
+    )
+    mgr = MockServiceManager(task_yaml)
+
+    def fail(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fail))
+    monkeypatch.setattr(mcp_mock_services.httpx, "AsyncClient", lambda *a, **k: client)
+
+    text = asyncio.run(mgr.call_tool("read_it", message_id="m1"))
+
+    assert json.loads(text)["error"].startswith("Call failed:")
+    assert mgr.audit_log[-1]["status"] == 500
+    call = mgr.get_audit_data()["svc"]["calls"][0]
+    assert call["tool"] == "read_it"
+    assert call["status"] == 500
+    assert call["response_body"] == json.loads(text)
+
+
 # ── get_audit_data(), reset_service(), reset_all() ───────────────────────────
 
 
