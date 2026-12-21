@@ -139,6 +139,64 @@ def test_identical_rerun_reuses_the_snapshot_and_refreshes_latest(tmp_path: Path
     assert (tmp_path / "reports/evaluate/predictions.normalized.json").read_bytes() == snapshot.read_bytes()
 
 
+@pytest.mark.parametrize("input_kind", ["direct", "case-alias", "alias", "symlink-chain"])
+def test_evaluate_preserves_latest_when_it_is_the_input(tmp_path: Path, input_kind: str) -> None:
+    output = tmp_path / "reports"
+    latest = output / "evaluate" / "predictions.normalized.json"
+    latest.parent.mkdir(parents=True)
+    row = prediction("first")
+    target = latest
+    if input_kind == "symlink-chain":
+        target = tmp_path / "original.json"
+        latest.symlink_to("../../original.json")
+    target.write_text(json.dumps({"example-1": row, "pending": None}), encoding="utf-8")
+    before = target.read_bytes()
+    source = latest
+    if input_kind == "case-alias":
+        source = latest.with_name(latest.name.upper())
+        if not source.exists():
+            pytest.skip("requires a case-insensitive filesystem")
+    elif input_kind in {"alias", "symlink-chain"}:
+        source = tmp_path / "predictions.json"
+        source.symlink_to(latest)
+
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, ["evaluate", "-p", str(source), "-o", str(output)])
+
+    assert result.exit_code == 0, result.exception
+    backend.assert_called_once()
+    assert backend.call_args.kwargs["instance_ids"] == ["example-1"]
+    snapshot = Path(backend.call_args.kwargs["predictions_path"])
+    assert snapshot != latest and snapshot.parent.name == "prediction-inputs"
+    assert json.loads(snapshot.read_bytes()) == {"example-1": row}
+    assert latest.read_bytes() == before
+    assert source.read_bytes() == before
+    if input_kind in {"alias", "symlink-chain"}:
+        assert source.is_symlink()
+    if input_kind == "symlink-chain":
+        assert latest.is_symlink()
+
+
+def test_evaluate_republishes_latest_symlink_pointing_to_input(tmp_path: Path) -> None:
+    output = tmp_path / "reports"
+    latest = output / "evaluate" / "predictions.normalized.json"
+    latest.parent.mkdir(parents=True)
+    source = tmp_path / "original.json"
+    row = prediction("first")
+    source.write_text(json.dumps({"example-1": row, "pending": None}), encoding="utf-8")
+    before = source.read_bytes()
+    latest.symlink_to(source)
+
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, ["evaluate", "-p", str(source), "-o", str(output)])
+
+    assert result.exit_code == 0, result.exception
+    snapshot = Path(backend.call_args.kwargs["predictions_path"])
+    assert latest.read_bytes() == snapshot.read_bytes()
+    assert not latest.is_symlink()
+    assert source.read_bytes() == before
+
+
 @pytest.mark.parametrize("evidence", ["changed", "line-endings", "missing", "directory"])
 def test_resume_checks_completed_patch_before_publishing(tmp_path: Path, evidence: str) -> None:
     output = tmp_path / "out/evaluate"

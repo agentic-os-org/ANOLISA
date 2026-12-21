@@ -179,8 +179,30 @@ def _verified_snapshot_exists(snapshot: Path, digest: str) -> bool:
     return True
 
 
-def _save_normalized_predictions(output_dir: Path, predictions: dict[str, dict]) -> Path:
-    """Keep the harness input stable while other runs publish their predictions."""
+def _input_uses_latest(source: Path, latest: Path) -> bool:
+    """Check whether the input traverses the directory entry replaced by publication."""
+    seen: set[Path] = set()
+    while True:
+        entry = source.parent.resolve() / source.name
+        if entry == latest or entry in seen:
+            return True
+        if entry.name.casefold() == latest.name.casefold():
+            # A case alias can name the same entry without following its target.
+            try:
+                if os.path.samestat(entry.lstat(), latest.lstat()) and entry.parent.samefile(latest.parent):
+                    return True
+            except FileNotFoundError:
+                pass
+        if not entry.is_symlink():
+            return False
+        seen.add(entry)
+        source = entry.parent / entry.readlink()
+
+
+def _save_normalized_predictions(output_dir: Path, predictions: dict[str, dict], source_path: Path) -> Path:
+    """Keep the harness snapshot stable and never replace the evaluation input."""
+    latest = output_dir / "predictions.normalized.json"
+    publish_latest = not _input_uses_latest(source_path, latest)
     payload = json.dumps(predictions, indent=2).encode("utf-8")
     snapshots = output_dir / "prediction-inputs"
     snapshots.mkdir(parents=True, exist_ok=True)
@@ -193,8 +215,9 @@ def _save_normalized_predictions(output_dir: Path, predictions: dict[str, dict])
         if not _verified_snapshot_exists(snapshot, digest):
             pending.write_bytes(payload)
             pending.replace(snapshot)
-        pending.write_bytes(payload)
-        pending.replace(output_dir / "predictions.normalized.json")
+        if publish_latest:
+            pending.write_bytes(payload)
+            pending.replace(latest)
     return snapshot
 
 
@@ -303,7 +326,7 @@ def run_evaluation(
 
     # Use the validated in-memory data once; the content-addressed snapshot
     # keeps concurrent evaluations from changing the harness input.
-    normalized_path = _save_normalized_predictions(output_dir, predictions)
+    normalized_path = _save_normalized_predictions(output_dir, predictions, preds_path)
     logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
 
     # run/dataset.py passes custom subset paths straight through; the

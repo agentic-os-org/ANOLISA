@@ -221,14 +221,15 @@ def evaluate_patches_command(
     if not predictions.exists():
         raise CommandUsageError(f"Predictions file not found: {predictions}")
 
-    resolved_predictions = predictions.resolve()
+    # Keep the input's symlink chain so publishing the latest copy cannot change it.
+    predictions_path = predictions.absolute()
     actual_run_id = run_id or f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
     evaluate_output = command_output_dir(output, EVALUATE_OUTPUT_SUBDIR)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
     logger.info(
         "EVALUATE_START predictions=%s subset=%s split=%s output_root=%s output=%s workers=%s run_id=%s",
-        resolved_predictions,
+        predictions_path,
         subset,
         split,
         output,
@@ -237,7 +238,7 @@ def evaluate_patches_command(
         actual_run_id,
     )
     run_patch_evaluation(
-        resolved_predictions,
+        predictions_path,
         evaluate_output,
         subset=subset,
         split=split,
