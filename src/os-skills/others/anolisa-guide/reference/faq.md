@@ -113,6 +113,10 @@ ANOLISA 代码已开源，开源地址：[https://github.com/alibaba/anolisa](ht
 #### **本地文档爬取提示 `无法加载目录锁辅助模块` 怎么排查？**
 当 `scripts/setup_env.py` 缺失、权限不可读、语法损坏或缺少目录锁辅助函数时，`crawl_docs.py` 会在创建输出目录前向 stderr 输出 `错误: 无法加载目录锁辅助模块` 并返回退出码 `1`（无未捕获回溯）；请恢复完整的 `scripts/setup_env.py` 并检查文件读权限后重试。
 
+#### **stdin/stdout/stderr 被关闭时 `check_docs.py` 会怎样？**
+
+当 `stdin`/`stdout`/`stderr` 被关闭（例如无终端的守护进程）时，`os.open()` 可能把目录锁分配到 fd 0/1/2。`check_docs.py` 在把锁传给 `crawl_docs.py` 前会用 `F_DUPFD` 把锁挪到 ≥3，因此爬取不会因“把目录当作 stdin”而崩溃，也不会因锁 fd 被 `capture_output` 管道覆盖而阻塞至超时。
+
 #### **如何获取技术支持？**
 
 技术支持钉钉群：90400034325

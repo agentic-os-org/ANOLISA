@@ -36,6 +36,7 @@ python3 <skill-dir>/scripts/check_docs.py
 - **后续直接复用**: 虚拟环境创建后，后续运行直接复用，无需重复安装
 - **Python 环境隔离**: `check_docs.py` 与 `setup_env.py` 在检查依赖、创建虚拟环境、安装依赖或爬取文档时，不向子进程传递 `PYTHONWARNINGS` 和 `PYTHONINSPECT`。即使调用方设置了 `PYTHONWARNINGS=error`，导入依赖时的普通告警也不会触发虚拟环境重建。
 - **并发更新串行化**: 多个进程同时初始化 `.venv` 或刷新同一缓存目录时会按目录锁串行执行并复用已完成的结果；等待超时时 `check_docs.py` 自动回退至静态文档，不破坏既有缓存
+- **锁描述符避让 stdio**: stdin/stdout/stderr 被关闭时 `os.open()` 可能把目录锁落在 fd 0/1/2；`check_docs.py` 在传给 `crawl_docs.py` 前用 `F_DUPFD` 把锁挪到 ≥3，避免子进程把目录当作 stdin 崩溃，或锁 fd 被 `capture_output` 管道覆盖后阻塞至超时
 - **路径锚定与锁辅助回退**: 调用 `setup_env.py` 或 `crawl_docs.py` 前会以不解析符号链接的绝对路径锚定相对 `HOME` 与输出目录，避免跨工作目录时目录锁继承失效或写入偏移；锁辅助模块缺失或不可读时自动回退至静态文档
 - **输出目录参数校验**: 直接运行 `crawl_docs.py --output-dir <dir>` 时若传入空字符串、纯空白或包含 NUL (`\x00`) 字符，脚本会直接向 stderr 输出错误并返回退出码 `1`，不会静默回退默认缓存目录或在当前目录创建异常路径
 - **行内代码转义保护**: Markdown 后处理清理标题加粗与链接文本尾随空格时，会保留紧跟在转义反引号（奇数个反斜杠后接反引号）之后的行内代码跨度，同时维持代码跨度内部反斜杠的字面语义（CommonMark §6.1）

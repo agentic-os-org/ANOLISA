@@ -395,6 +395,16 @@ def run_crawl(output_dir: Path) -> bool:
         if lock_fd is None:
             print(f"[跳过] 文档缓存正被其他进程更新，等待超时: {output_dir}")
             return False
+        if 0 <= lock_fd <= 2:
+            # A closed stdio descriptor lets os.open() hand out fd 0/1/2. The
+            # crawler would then get a directory as stdin, or capture_output()
+            # would replace the lock fd with a pipe so the child could not see
+            # the inherited lock and would block on it until timeout.
+            import fcntl
+
+            new_fd = fcntl.fcntl(lock_fd, fcntl.F_DUPFD, 3)
+            os.close(lock_fd)
+            lock_fd = new_fd
         if waited:
             fresh, msg = check_freshness(output_dir)
             if fresh:
