@@ -612,9 +612,18 @@ def merge():
         print(f"{path} is not a JSON object", file=sys.stderr)
         sys.exit(3)
     env = document.get("env")
-    if not isinstance(env, dict):
+    if env is None:
+        # Missing or null: there is nothing of the user's to lose.
         env = {}
         document["env"] = env
+    elif not isinstance(env, dict):
+        # Replacing it would drop what the user wrote. Name only the type:
+        # the value may be a token.
+        print(
+            f"env in {path} is not a JSON object (got {type(env).__name__})",
+            file=sys.stderr,
+        )
+        sys.exit(3)
     env["ANTHROPIC_BASE_URL"] = "https://dashscope.aliyuncs.com/apps/anthropic"
     env["ANTHROPIC_AUTH_TOKEN"] = api_key
     env["ANTHROPIC_MODEL"] = "qwen3-coder-plus"
