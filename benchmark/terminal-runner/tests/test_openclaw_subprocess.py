@@ -162,6 +162,16 @@ os._exit(0)
     assert "no stdout" in caplog.text
 
 
+def test_exact_output_limits_preserve_success(
+    adapter: ModuleType, processes: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_STDOUT_BYTES", "4")
+    monkeypatch.setenv("OPENCLAW_MAX_STDERR_BYTES", "4")
+    code = "import os; os.write(1, b'done'); os.write(2, b'info')"
+    result = adapter.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    assert result == (0, "done", "info")
+
+
 def test_descendant_output_respects_stdout_cap(
     adapter: ModuleType,
     processes: list[subprocess.Popen[bytes]],
