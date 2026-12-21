@@ -412,6 +412,111 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), CoshError> {
 }
 
 #[cfg(unix)]
+pub(crate) fn probe_storage_root(root: &Path) -> Result<(), CoshError> {
+    probe_private_dir_unix(root)?;
+    if root.exists() {
+        let v1 = root.join("v1");
+        if std::fs::symlink_metadata(&v1).is_ok() {
+            probe_private_dir_unix(&v1)?;
+            let segments = v1.join("segments");
+            if std::fs::symlink_metadata(&segments).is_ok() {
+                probe_private_dir_unix(&segments)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn probe_storage_root(root: &Path) -> Result<(), CoshError> {
+    validate_root_path(root)?;
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) => {
+            validate_private_dir_metadata(root, &metadata)?;
+            if metadata.permissions().readonly() {
+                return Err(unsafe_path("audit directory is not writable", root));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error("inspect audit directory", root, error)),
+    }
+}
+
+#[cfg(unix)]
+fn probe_private_dir_unix(path: &Path) -> Result<(), CoshError> {
+    use nix::dir::Dir;
+    use nix::errno::Errno;
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::{fstat, Mode, SFlag};
+    use nix::unistd::{access, AccessFlags};
+
+    validate_root_path(path)?;
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut directory = Dir::open("/", flags, Mode::empty())
+        .map_err(|error| audit_error("open audit ancestor", Some(path), error))?;
+    let names = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(Ok(name)),
+            Component::RootDir => None,
+            _ => Some(Err(unsafe_path(
+                "audit root contains unsafe traversal",
+                path,
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if names.is_empty() {
+        return Err(unsafe_path("audit root cannot be filesystem root", path));
+    }
+
+    let mut existing_prefix = PathBuf::from("/");
+    for (index, name) in names.iter().enumerate() {
+        let opened = Dir::openat(Some(directory.as_raw_fd()), *name, flags, Mode::empty());
+        let next = match opened {
+            Ok(next) => {
+                existing_prefix.push(name);
+                next
+            }
+            Err(Errno::ENOENT) => {
+                // Root does not exist yet: verify the deepest existing ancestor
+                // can actually create the missing directory on first write.
+                let parent_meta = fstat(directory.as_raw_fd())
+                    .map_err(|error| audit_error("inspect audit ancestor", Some(path), error))?;
+                let euid = nix::unistd::Uid::effective().as_raw();
+                if parent_meta.st_uid == euid && (parent_meta.st_mode & 0o300) != 0o300 {
+                    return Err(unsafe_path("audit ancestor is not writable", path));
+                }
+                if access(&existing_prefix, AccessFlags::W_OK | AccessFlags::X_OK).is_err() {
+                    return Err(unsafe_path("audit ancestor is not writable", path));
+                }
+                return Ok(());
+            }
+            Err(_) => {
+                return Err(unsafe_path("audit ancestor is not a real directory", path));
+            }
+        };
+        directory = next;
+        if index + 1 == names.len() {
+            let metadata = fstat(directory.as_raw_fd())
+                .map_err(|error| audit_error("inspect audit directory", Some(path), error))?;
+            if SFlag::from_bits_truncate(metadata.st_mode) != SFlag::S_IFDIR
+                || metadata.st_uid != nix::unistd::Uid::effective().as_raw()
+                || metadata.st_mode & 0o077 != 0
+            {
+                return Err(unsafe_path("audit directory owner or mode is unsafe", path));
+            }
+            if (metadata.st_mode & 0o300) != 0o300
+                || access(path, AccessFlags::W_OK | AccessFlags::X_OK).is_err()
+            {
+                return Err(unsafe_path("audit directory is not writable", path));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn ensure_private_dir_unix(path: &Path) -> Result<(), CoshError> {
     use nix::dir::Dir;
     use nix::errno::Errno;
@@ -534,7 +639,7 @@ fn utc_date(timestamp: DateTime<Utc>) -> String {
     timestamp.format("%Y-%m-%d").to_string()
 }
 
-fn safe_basename(path: &Path) -> String {
+pub(crate) fn safe_basename(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("<invalid-basename>")
