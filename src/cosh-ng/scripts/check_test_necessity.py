@@ -60,6 +60,10 @@ class Rule:
         return dict(zip(FIELDS, self.values))
 
     @property
+    def is_wildcard(self) -> bool:
+        return self.data["pattern"].endswith("*")
+
+    @property
     def prefix(self) -> str:
         return self.data["pattern"].removesuffix("*")
 
@@ -68,20 +72,39 @@ def load_rules() -> tuple[list[Rule], list[str]]:
     failures: list[str] = []
     if not REGISTRY.is_file():
         return [], [f"missing test necessity registry: {REGISTRY}"]
-    with REGISTRY.open(encoding="utf-8", newline="") as stream:
-        rows = list(csv.reader(stream, delimiter="\t"))
+    try:
+        with REGISTRY.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter="\t"))
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        return [], [f"unreadable test necessity registry: {REGISTRY}: {error}"]
     if not rows or tuple(rows[0]) != FIELDS:
         failures.append("registry header does not match the required fields")
+        return [], failures
     rules: list[Rule] = []
     seen: set[str] = set()
     for row in rows[1:]:
-        if len(row) != len(FIELDS) or any(not value for value in row):
-            failures.append(f"registry row has missing or extra fields: {chr(9).join(row)}")
+        if len(row) != len(FIELDS) or any(not value.strip() for value in row):
+            failures.append(
+                f"registry row has missing or extra fields: {chr(9).join(row)}"
+            )
             continue
         rule = Rule(tuple(row))
         name = rule.data["rule"]
+        pattern = rule.data["pattern"]
+        if name != name.strip() or pattern != pattern.strip():
+            failures.append(
+                f"registry rule or pattern has leading/trailing whitespace: "
+                f"{name!r} -> {pattern!r}"
+            )
+            continue
+        if pattern == "*" or "*" in pattern[:-1]:
+            failures.append(
+                f"unsupported wildcard position in registry pattern: {pattern}"
+            )
+            continue
         if name in seen:
             failures.append(f"duplicate registry rule: {name}")
+            continue
         seen.add(name)
         rules.append(rule)
     if not rules:
@@ -112,10 +135,15 @@ def source_test_ids(path: pathlib.Path) -> list[str]:
 
 
 def matching_rule(test_id: str, rules: list[Rule]) -> tuple[Rule | None, bool]:
-    matches = [
+    exact = [
         rule
         for rule in rules
-        if test_id == rule.data["pattern"] or test_id.startswith(rule.prefix)
+        if not rule.is_wildcard and test_id == rule.data["pattern"]
+    ]
+    if exact:
+        return exact[0], len(exact) > 1
+    matches = [
+        rule for rule in rules if rule.is_wildcard and test_id.startswith(rule.prefix)
     ]
     if not matches:
         return None, False
@@ -129,6 +157,14 @@ def main(argv=None) -> int:
     parser.add_argument("--report", action="store_true")
     args = parser.parse_args(argv)
     rules, failures = load_rules()
+    if not rules:
+        for failure in failures:
+            print(f"violation: {failure}", file=sys.stderr)
+        print(
+            f"test necessity registry failed with {len(failures)} violation(s)",
+            file=sys.stderr,
+        )
+        return 1
     rule_hits = {rule.data["rule"]: 0 for rule in rules}
     seen_ids: set[str] = set()
     test_count = 0
