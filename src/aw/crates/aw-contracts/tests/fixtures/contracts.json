@@ -1,4 +1,32 @@
 {
+  "approval-request-v1alpha1": {
+    "version": "aw-approval/v1alpha1",
+    "requestId": "request-1",
+    "event": "tool.before",
+    "instanceId": "instance-1",
+    "sessionId": "session-1",
+    "toolCall": {
+      "toolCallId": "call-1",
+      "name": "bash",
+      "rawInputJson": "{\"command\":\"pwd\",\"timeoutMs\":1000.5,\"追跡\":18446744073709551615}",
+      "cwd": "/work",
+      "requestedPermissions": {
+        "directory": [
+          "read"
+        ]
+      },
+      "nativeName": "Bash"
+    },
+    "reason": "Read the current directory",
+    "expiresAtMs": 2000,
+    "configRevision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "reasonCode": "sandbox.read"
+  },
+  "approval-response-v1alpha1": {
+    "version": "aw-approval/v1alpha1",
+    "requestId": "request-1",
+    "decision": "allow_once"
+  },
   "boundary-descriptor-v1": {
     "adapter_id": "fixture-adapter",
     "adapter_version": "1",
@@ -872,5 +900,201 @@
       }
     },
     "error": null
+  },
+  "deployment-descriptor-v1alpha1": {
+    "version": "aw-deployment/v1alpha1",
+    "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "target": "worker",
+    "profile": {
+      "adapter": "qoder-sdk",
+      "version": "public-hooks/v1",
+      "entrypoint": "sdk-worker"
+    },
+    "endpoint": "/run/aw/aw.sock",
+    "wait_for_input_submit": false,
+    "availability": "native_fallback"
+  },
+  "source-capability-v1alpha1": {
+    "version": "aw-source-capability/v1alpha1",
+    "source_id": "qwenpaw-native",
+    "kind": "native",
+    "adapter": "qwenpaw",
+    "contract": "installed-native-hooks/v1",
+    "entrypoint": "app",
+    "hooks": {
+      "input.submit": {
+        "mode": "control",
+        "effects": [
+          "observe",
+          "block"
+        ],
+        "failure_actions": []
+      },
+      "tool.before": {
+        "mode": "control",
+        "effects": [
+          "observe",
+          "block",
+          "replace_input"
+        ],
+        "failure_actions": []
+      },
+      "tool.after": {
+        "mode": "control",
+        "effects": [
+          "observe",
+          "replace_result"
+        ],
+        "failure_actions": [
+          "withhold_result"
+        ]
+      }
+    }
+  },
+  "instrumentation-profile-v1alpha1": {
+    "version": "aw-instrumentation-profile/v1alpha1",
+    "id": "example.client.python",
+    "origin": "builtin",
+    "runtime": "python",
+    "package": {
+      "name": "example-sdk",
+      "versions": ">=1.9,<2"
+    },
+    "targets": [
+      {
+        "id": "session-call-tool",
+        "module": "example_sdk.client.session",
+        "qualname": "ClientSession.call_tool",
+        "call": "async",
+        "hooks": {
+          "tool.before": {
+            "mode": "control",
+            "effects": [
+              "observe",
+              "block",
+              "replace_input"
+            ],
+            "failure_actions": []
+          },
+          "tool.after": {
+            "mode": "control",
+            "effects": [
+              "observe",
+              "replace_result"
+            ],
+            "failure_actions": [
+              "withhold_result"
+            ]
+          }
+        },
+        "fields": {
+          "tool_name": {
+            "from": "arg.0",
+            "codec": "text"
+          },
+          "input": {
+            "from": "arg.1",
+            "codec": "json"
+          },
+          "result": {
+            "from": "result",
+            "codec": "json"
+          }
+        }
+      }
+    ]
+  },
+  "resolved-hook-plan-v1alpha1": {
+    "version": "aw-resolved-hook-plan/v1alpha1",
+    "target": "qwenpaw",
+    "adapter": "qwenpaw",
+    "hooks": {
+      "tool.before": {
+        "event": "tool.before",
+        "required": true,
+        "budget_ms": 250,
+        "event_tools": [
+          "*"
+        ],
+        "control_owner": {
+          "source_id": "qwenpaw-native",
+          "kind": "native",
+          "contract": "installed-native-hooks/v1",
+          "entrypoint": "app",
+          "mode": "control",
+          "effects": [
+            "observe",
+            "block",
+            "replace_input"
+          ],
+          "failure_actions": [],
+          "dispatches_steps": true
+        },
+        "observation_sources": [
+          {
+            "source_id": "sight-observer",
+            "kind": "sight",
+            "contract": "agentsight/v1",
+            "entrypoint": "ebpf",
+            "mode": "observe",
+            "effects": [
+              "observe"
+            ],
+            "failure_actions": [],
+            "dispatches_steps": false
+          }
+        ],
+        "steps": [
+          {
+            "step_id": "check",
+            "provider": "policy",
+            "effects": [
+              "observe",
+              "block"
+            ],
+            "on_error": "block",
+            "step_tools": [
+              "*"
+            ],
+            "native": false,
+            "dispatch_owner": "qwenpaw-native"
+          }
+        ]
+      }
+    },
+    "coverage": {
+      "satisfied": [
+        {
+          "event": "tool.before",
+          "required": true,
+          "control_owner": "qwenpaw-native",
+          "observation_sources": [
+            "sight-observer"
+          ],
+          "effects": [
+            "observe",
+            "block"
+          ],
+          "failure_actions": [
+            "block"
+          ]
+        }
+      ],
+      "gaps": [
+        {
+          "event": "tool.after",
+          "required": false,
+          "status": "degraded",
+          "reason": "unsupported_effect",
+          "missing_effects": [
+            "replace_result"
+          ],
+          "missing_failure_actions": [],
+          "fallback_sources": [
+            "sight-observer"
+          ]
+        }
+      ]
+    }
   }
 }

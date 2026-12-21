@@ -1,3 +1,4 @@
+mod agent_types;
 mod runtime_path;
 mod skill_sec;
 
@@ -90,6 +91,14 @@ fn main() -> ExitCode {
     };
     report_startup("policy_storage", startup_started);
     let paths = asc_security_events::config::DaemonDataDirEnv::from_process();
+    let file_backend = match file_backend_from_env() {
+        Ok(backend) => backend,
+        Err(error) => {
+            report_error(&telemetry, &error);
+            telemetry.shutdown(TELEMETRY_SHUTDOWN);
+            return ExitCode::FAILURE;
+        }
+    };
     let data_dir = paths.override_dir.as_ref().unwrap_or(&paths.system_dir);
     let fallback = paths
         .override_dir
@@ -117,7 +126,14 @@ fn main() -> ExitCode {
     report_startup("tokio_runtime", startup_started);
     // Retain the singleton through the outer Tokio blocking-task shutdown window.
     let outcome = match run_with_shutdown_timeout(
-        run(*cli, &lease, &telemetry, repository, startup_started),
+        run(
+            *cli,
+            &lease,
+            &telemetry,
+            repository,
+            startup_started,
+            file_backend,
+        ),
         RUNTIME_SHUTDOWN_TIMEOUT,
     ) {
         Ok((exit_code, shutdown_plan)) => {
@@ -133,6 +149,15 @@ fn main() -> ExitCode {
     };
     telemetry.shutdown(TELEMETRY_SHUTDOWN);
     outcome
+}
+
+fn file_backend_from_env() -> std::io::Result<asc_daemon::FilePolicyBackend> {
+    asc_daemon::FilePolicyBackend::from_env().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid AGENT_SEC_FILE_BACKEND: expected agentsight, or lua-lsm in a Linux build with the lua-lsm-testing feature",
+        )
+    })
 }
 
 fn report_startup(stage: &'static str, started: Instant) {
@@ -152,7 +177,17 @@ async fn run(
     telemetry: &asc_observability::TelemetryRuntime,
     repository: Arc<SqlitePolicyRepository>,
     startup_started: Instant,
+    file_backend: asc_daemon::FilePolicyBackend,
 ) -> (ExitCode, Option<sinks::ShutdownPlan>) {
+    let mapping_path = std::path::Path::new("/etc/agent-sec/agent-types.json");
+    let agent_types = agent_types::load(mapping_path).map_err(|error| {
+        let reason = format!(
+            "automatic deployment paused: {}: {error}",
+            mapping_path.display()
+        );
+        telemetry.report(&reason);
+        reason
+    });
     report_startup("socket_cleanup", startup_started);
     if let Err(problem) = lease.prepare_socket().await {
         report_error(telemetry, &problem);
@@ -166,8 +201,8 @@ async fn run(
             return (ExitCode::FAILURE, None);
         }
     };
-    let authorization =
-        asc_daemon::authorization::PapAuthorizationPolicy::new(PapService::new(repository.clone()));
+    let pap = PapService::new(repository.clone());
+    let authorization = asc_daemon::authorization::PapAuthorizationPolicy::new(pap.clone());
     report_startup("skillsec", startup_started);
     let (skill_sec, skillfs_config) = match skill_sec::start(cli.skillsec_config.as_deref()) {
         Ok(service) => service,
@@ -285,9 +320,10 @@ async fn run(
         .as_ref()
         .map(|service| service.clone() as Arc<dyn asc_pap::ScopeExecution>);
     report_startup("policy_runtime", startup_started);
-    let mut policy_runtime = match asc_daemon::start_policy_reconciliation_with_gateway(
+    let mut policy_runtime = match asc_daemon::start_policy_reconciliation_with_backend(
         repository.clone(),
         gateway_service.clone(),
+        file_backend,
     ) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -301,8 +337,7 @@ async fn run(
         }
     };
     report_startup("scope_recovery", startup_started);
-    let mut pap =
-        PapService::new(repository.clone()).with_reconcile_enqueuer(policy_runtime.enqueuer());
+    let mut pap = pap.with_reconcile_enqueuer(policy_runtime.enqueuer());
     if let Some(execution) = scope_execution.clone() {
         pap = pap.with_scope_execution(execution);
     }
@@ -313,7 +348,12 @@ async fn run(
     let discovery_registry = Arc::new(asc_daemon::ScopeDiscoveryRegistry::new(Arc::new(
         pap.clone(),
     )));
-    let pap = pap.with_scope_discovery(discovery_registry.clone());
+    let pap = pap
+        .with_scope_discovery(discovery_registry.clone())
+        .with_automatic_scopes(agent_types, file_backend.deployment_selectors(), {
+            let queue = policy_runtime.enqueuer();
+            move || queue.request_scope_cleanup()
+        });
     if let Err(error) = pap.recover_scopes() {
         report_error(telemetry, &error);
         let stop = tokio::time::Instant::now() + RUNTIME_DRAIN_BUDGET;
@@ -353,10 +393,11 @@ async fn run(
     if let Some(gateway) = gateway {
         dispatcher = dispatcher.with_gateway(gateway);
     }
-    let dispatcher = dispatcher.with_authorization(asc_daemon_core::AuthorizationService::new(
+    let authorization = Arc::new(asc_daemon_core::AuthorizationService::new(
         Arc::new(authorization),
         Arc::new(EventSinkAdapter::new(Arc::clone(&durable_sinks.security))),
     ));
+    let dispatcher = dispatcher.with_authorization(Arc::clone(&authorization));
     let dispatcher = Arc::new(asc_daemon::skillfs::SkillFsDispatcher::new(
         dispatcher,
         skillfs.clone(),
@@ -378,6 +419,7 @@ async fn run(
         shutdown.clone(),
     )
     .await;
+    let receipt_task = tokio::spawn(reap_shell_receipts(authorization, shutdown.clone()));
     let result = if admitted {
         report_startup("transport", startup_started);
         Some(
@@ -385,7 +427,7 @@ async fn run(
                 cli.bootstrap,
                 dispatcher,
                 Arc::new(JsonRejectionEncoder),
-                shutdown,
+                shutdown.clone(),
             )
             .await,
         )
@@ -395,6 +437,7 @@ async fn run(
         );
         None
     };
+    shutdown.request();
     signal_task.abort();
     health_task.abort();
     // Cancellation plus terminal join, concurrent with the worker drains
@@ -407,9 +450,10 @@ async fn run(
     // `abort()` cannot guarantee that: the blocking closure keeps running
     // past the abort.
     let stop = tokio::time::Instant::now() + RUNTIME_DRAIN_BUDGET;
-    let (retention_joined, runtimes_drained) = tokio::join!(
+    let (retention_joined, runtimes_drained, receipt_join) = tokio::join!(
         retention_task.shutdown_by(stop),
         drain_runtimes(skill_worker, discovery_registry, policy_runtime, stop),
+        tokio::time::timeout_at(stop, receipt_task),
     );
     // A retention join timeout degrades both final passes: the retention
     // task's blocking attempt covers both stores, so an orphaned pass may
@@ -429,9 +473,10 @@ async fn run(
         telemetry.report("asc-daemon: background worker drain failed or timed out");
         ExitCode::FAILURE
     };
-    if !retention_joined {
+    let stores_drained = retention_joined && matches!(receipt_join, Ok(Ok(())));
+    if !stores_drained {
         telemetry.report(
-            "asc-daemon: retention task did not terminate within the shared drain budget; skipping the final retention passes",
+            "agent-sec-daemon: store maintenance did not drain cleanly; skipping the final retention passes",
         );
         exit_code = ExitCode::FAILURE;
     }
@@ -443,10 +488,38 @@ async fn run(
         exit_code,
         Some(sinks::ShutdownPlan::new(
             durable_sinks,
-            retention_joined,
+            stores_drained,
             Some(final_pass_deadline.into_std()),
         )),
     )
+}
+
+async fn reap_shell_receipts(
+    service: Arc<asc_daemon_core::AuthorizationService>,
+    shutdown: ShutdownToken,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        let service = Arc::clone(&service);
+        let result = tokio::task::spawn_blocking(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| asc_daemon_core::AuthorizationError::Internal)?;
+            service.reap_shell_receipts(now.as_secs())
+        })
+        .await;
+        delay = if matches!(result, Ok(Ok(()))) {
+            Duration::from_secs(1)
+        } else {
+            tracing::warn!(?result, "failed to recover shell receipts");
+            Duration::from_secs(5)
+        };
+    }
 }
 
 /// Builds the production retention pass and starts its lifecycle, with the

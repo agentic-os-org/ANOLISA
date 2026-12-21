@@ -7,7 +7,6 @@ on:
       - '.github/actions/build-ws-ckpt-prebuilt/**'
       - '.github/actions/prebuilt-rust-common/**'
       - '.github/workflows/ws-ckpt-prebuilt-ci.yaml'
-      - '.github/workflows/release.yaml'
       - '.github/workflows/release-preview.yaml'
       - 'src/ws-ckpt/**'
       - 'distribution/anolisa/manifests/components/ws-ckpt/**'
@@ -17,10 +16,10 @@ on:
       - '.github/actions/build-ws-ckpt-prebuilt/**'
       - '.github/actions/prebuilt-rust-common/**'
       - '.github/workflows/ws-ckpt-prebuilt-ci.yaml'
-      - '.github/workflows/release.yaml'
       - '.github/workflows/release-preview.yaml'
       - 'src/ws-ckpt/**'
       - 'distribution/anolisa/manifests/components/ws-ckpt/**'
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -38,6 +37,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/ws-ckpt/
+            /.github/actions/build-ws-ckpt-prebuilt/
+            /.github/actions/prebuilt-rust-common/
+            /distribution/anolisa/manifests/components/ws-ckpt/
+            /LICENSE
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-python@v5
         with:

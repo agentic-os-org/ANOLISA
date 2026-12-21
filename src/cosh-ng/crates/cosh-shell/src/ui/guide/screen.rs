@@ -5,13 +5,14 @@ use std::io::{self, Stdout};
 use ratatui::{
     backend::CrosstermBackend,
     crossterm::{
+        cursor::{Hide, Show},
         execute,
         terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     },
     Terminal,
 };
 
-use super::view::{self, WizardView};
+use super::view::{self, DrawnView, WizardView};
 use super::ScreenEvent;
 
 pub(crate) struct Screen {
@@ -58,19 +59,41 @@ impl Screen {
         })
     }
 
-    pub(crate) fn draw(&mut self, view: &WizardView) -> io::Result<usize> {
+    pub(crate) fn draw(&mut self, view: &WizardView) -> io::Result<DrawnView> {
         if !(self.lifecycle)(ScreenEvent::Drawing) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut scroll = view.scroll;
+        let mut drawn = DrawnView {
+            scroll: view.scroll,
+            review: view.review,
+        };
         let result = self.terminal.draw(|frame| {
-            scroll = view::render(frame, view);
+            drawn = view::render(frame, view);
         });
         if !(self.lifecycle)(ScreenEvent::Active) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         result?;
-        Ok(scroll)
+        Ok(drawn)
+    }
+
+    /// A hosted task drew straight to this screen, so the cached buffer no longer describes it.
+    pub(crate) fn resync(&mut self) -> io::Result<()> {
+        self.terminal.clear()
+    }
+
+    /// Lends the tty to a foreground program without giving up the alternate screen.
+    pub(crate) fn suspend(&mut self) -> io::Result<()> {
+        disable_raw_mode()?;
+        execute!(self.terminal.backend_mut(), Show)
+    }
+
+    /// Takes the tty back after a foreground program owned it in canonical mode.
+    pub(crate) fn resume(&mut self) -> io::Result<()> {
+        enable_raw_mode()?;
+        let cleared = self.terminal.clear();
+        execute!(self.terminal.backend_mut(), Hide)?;
+        cleared
     }
 
     pub(crate) fn too_small(&self) -> bool {

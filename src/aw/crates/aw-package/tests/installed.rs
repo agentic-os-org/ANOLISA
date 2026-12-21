@@ -146,8 +146,8 @@ fn installed_inspect_reads_tokenless_without_starting_security_or_agent_services
             state: &state,
             policy,
             qoder: Some(Path::new("/bin/true")),
-            node: None,
-            openclaw: None,
+            node: Some(Path::new("/bin/true")),
+            openclaw: Some(Path::new("/bin/true")),
         })
         .unwrap();
         let output = aw_exec::run(
@@ -259,6 +259,7 @@ fn installed_binaries_scan_and_recover_audit() {
     }
     let aw = external("AW_TEST_AW");
     let args = [
+        "service".as_ref(),
         "serve".as_ref(),
         "--config".as_ref(),
         config.as_os_str(),

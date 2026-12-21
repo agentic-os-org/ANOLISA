@@ -15,11 +15,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct Qoder;
+pub(super) struct Qoder {
+    pub(super) startup: bool,
+}
 pub(crate) mod reload;
 
 struct Prepared {
     input: LaunchInput,
+    startup: bool,
     settings: Value,
     native: Vec<String>,
     version: String,
@@ -64,6 +67,7 @@ impl Adapter for Qoder {
             format!("could not parse Qoder CLI --version output; expected a bare SemVer such as 1.1.64, got {version:?}: {error}")
         })?;
         Ok(Box::new(Prepared {
+            startup: self.startup,
             input,
             settings,
             native,
@@ -90,7 +94,12 @@ impl Adapter for Qoder {
 
 impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
-        capabilities(&self.native, &self.version)
+        capabilities(
+            &self.native,
+            &self.version,
+            self.startup,
+            self.input.options.reloadable,
+        )
     }
 
     fn validate_steps(&self, steps: &[AdmittedStep]) -> Result<()> {
@@ -203,7 +212,7 @@ impl PreparedLaunch for Prepared {
     }
 }
 
-fn capabilities(args: &[String], version: &str) -> Capabilities {
+fn capabilities(args: &[String], version: &str, startup: bool, reloadable: bool) -> Capabilities {
     let entrypoint = if args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -213,7 +222,17 @@ fn capabilities(args: &[String], version: &str) -> Capabilities {
     } else {
         "tui"
     };
-    super::adapter::catalog::QODER.capabilities(version, entrypoint)
+    let mut capabilities = super::adapter::catalog::QODER.capabilities(version, entrypoint);
+    if !startup && !reloadable && entrypoint == "tui" && matches!(version, "1.1.64" | "1.1.91") {
+        capabilities
+            .events
+            .insert("compact.before".into(), vec!["observe".into()]);
+    }
+    if reloadable && !startup {
+        capabilities.events.remove("session.start");
+        capabilities.events.remove("session.end");
+    }
+    capabilities
 }
 
 pub(super) fn check_args(args: &[String]) -> Result<()> {
@@ -320,6 +339,9 @@ pub(super) fn check_sources(
 
 pub(super) fn event_name(event: &str) -> Result<&'static str> {
     match event {
+        "session.start" => Ok("SessionStart"),
+        "session.end" => Ok("SessionEnd"),
+        "compact.before" => Ok("PreCompact"),
         "input.submit" => Ok("UserPromptSubmit"),
         "tool.before" => Ok("PreToolUse"),
         "tool.after" => Ok("PostToolUse"),
@@ -344,9 +366,17 @@ pub(super) fn generate(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("Qoder hooks must be an object")?;
-    for name in ["input.submit", "tool.before", "tool.after"] {
-        let observe = name != "input.submit" && adapter::observation_enabled(document, target);
-        let selected = adapter::native_steps(steps, name, observe);
+    for name in [
+        "session.start",
+        "input.submit",
+        "tool.before",
+        "tool.after",
+        "session.end",
+        "compact.before",
+    ] {
+        let observe = matches!(name, "tool.before" | "tool.after")
+            && adapter::observation_enabled(document, target);
+        let selected = adapter::native_steps(document, steps, name, observe);
         if selected.is_empty() {
             continue;
         }
@@ -359,19 +389,30 @@ pub(super) fn generate(
         if !(1..=55000).contains(&budget) {
             return Err("native launcher event budgets must be 1..55000 ms".into());
         }
-        let commands: Vec<_> = selected
-            .iter()
-            .map(|step| {
-                json!({
-                    "type": "command", "command": executable,
-                    "args": ["hook", "--adapter", "qoder", "--binding", binding_path, "--event", name,
-                             "--step", step.step_id, "--on-error", step.on_error],
-                    "timeout": budget.div_ceil(1000) + 4,
-                })
+        let command = |step: &str, action: &str| {
+            json!({
+                "type": "command", "command": executable,
+                "args": ["hook", "--adapter", "qoder", "--binding", binding_path, "--event", name,
+                         "--step", step, "--on-error", action],
+                "timeout": budget.div_ceil(1000) + 4,
             })
-            .collect();
+        };
+        let commands: Vec<_> = if name == "compact.before" {
+            // One native invocation owns the operation ID across all observers.
+            vec![command(crate::reload::DISPATCH, "report")]
+        } else {
+            selected
+                .iter()
+                .map(|step| command(&step.step_id, &step.on_error))
+                .collect()
+        };
         // Selector misses still require event validation and their configured failure audit.
-        let mut group = json!({"matcher": "*", "hooks": commands});
+        let mut group = json!({"hooks": commands});
+        if name == "session.start" {
+            group["matcher"] = json!("startup|resume|clear|new");
+        } else if name != "session.end" {
+            group["matcher"] = json!("*");
+        }
         if let Some(sequential) = spec["agents"][target]["qoder"].get("sequential") {
             group["sequential"] = sequential.clone();
         }
@@ -412,6 +453,12 @@ pub(super) fn normalize(binding: &NativeContext, name: &str, native: &Value) -> 
         || native["cwd"].as_str() != binding.cwd.to_str()
     {
         return Err("Qoder callback event or working directory does not match the binding".into());
+    }
+    if matches!(name, "session.start" | "session.end" | "compact.before") {
+        if name == "session.start" && native["source"] == "compact" {
+            return Err("Qoder compaction does not start a session".into());
+        }
+        return crate::adapters::lifecycle::normalize(binding, "qoder", name, native);
     }
     if name == "input.submit" {
         return crate::adapters::submission::normalize_turn(
@@ -455,161 +502,4 @@ pub(super) fn normalize(binding: &NativeContext, name: &str, native: &Value) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failure_callbacks_preserve_result_identity_and_register_both_routes() {
-        let document = json!({"spec":{"execution":{"default_event_budget_ms":1000},
-            "observation":{"enabled":true},"agents":{"qoder":{}},"events":{}}});
-        let step = aw_core::admission::AdmittedStep {
-            event: "tool.after".into(),
-            step_id: "record".into(),
-            provider: "fixture".into(),
-            event_tools: vec!["*".into()],
-            step_tools: vec!["*".into()],
-            on_error: "report".into(),
-            execution: aw_core::admission::StepExecution::Provider {
-                operation: "record".into(),
-                effects: vec!["observe".into()],
-            },
-        };
-        let (settings, _) = generate(
-            json!({}),
-            &document,
-            "qoder",
-            &[step],
-            Path::new("/aw"),
-            Path::new("/binding"),
-        )
-        .unwrap();
-        assert_eq!(
-            settings["hooks"]["PostToolUseFailure"],
-            settings["hooks"]["PostToolUse"]
-        );
-        let (reload, _) = reload::generate(
-            json!({}),
-            Path::new("/aw"),
-            Path::new("/binding"),
-            Some(true),
-        )
-        .unwrap();
-        assert_eq!(
-            reload["hooks"]["PostToolUseFailure"][0]["hooks"][0]["args"][0],
-            "bridge"
-        );
-        let context = NativeContext {
-            target: "qoder".into(),
-            instance_id: "instance".into(),
-            cwd: "/tmp".into(),
-        };
-        let mut native = json!({"hook_event_name":"PostToolUseFailure","cwd":"/tmp",
-            "session_id":"session","tool_use_id":"call","tool_name":"Bash","tool_input":{},
-            "error":"failed","is_interrupt":false});
-        let event = normalize(&context, "tool.after", &native).unwrap();
-        assert_eq!(
-            event["tool"]["result"],
-            json!({"is_error":true,"error":"failed","is_interrupt":false})
-        );
-        assert_eq!(
-            crate::association::association(
-                "qoder",
-                &event,
-                Some(native.to_string().as_bytes()),
-                |bytes| serde_json::from_slice(bytes).ok()
-            )["status"],
-            "verified"
-        );
-        assert!(normalize(&context, "tool.before", &native).is_err());
-        native.as_object_mut().unwrap().remove("error");
-        assert!(normalize(&context, "tool.after", &native).is_err());
-    }
-
-    use aw_core::admission::{AdmittedStep, StepExecution};
-
-    fn qoder_step(event: &str, step_tools: Vec<&str>, on_error: &str) -> AdmittedStep {
-        AdmittedStep {
-            event: event.into(),
-            step_id: "scan-code".into(),
-            provider: "security".into(),
-            event_tools: vec!["*".into()],
-            step_tools: step_tools.into_iter().map(Into::into).collect(),
-            on_error: on_error.into(),
-            execution: StepExecution::Provider {
-                operation: "scan_code".into(),
-                effects: vec!["observe".into(), "block".into()],
-            },
-        }
-    }
-
-    #[test]
-    fn static_qoder_matcher_preserves_wildcard_for_validation_and_failure_audit() {
-        let doc = json!({
-            "spec": {
-                "execution": {"default_event_budget_ms": 2000},
-                "agents": {"qoder": {"adapter": "qoder"}},
-                "events": {}
-            }
-        });
-        let report_exact = [qoder_step(
-            "tool.before",
-            vec!["native:qoder:Bash"],
-            "report",
-        )];
-        let (settings, _) = generate(
-            json!({}),
-            &doc,
-            "qoder",
-            &report_exact,
-            Path::new("/aw"),
-            Path::new("/binding.json"),
-        )
-        .unwrap();
-        assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "*");
-
-        let block_exact = [qoder_step(
-            "tool.before",
-            vec!["native:qoder:Bash"],
-            "block",
-        )];
-        let (block_settings, _) = generate(
-            json!({}),
-            &doc,
-            "qoder",
-            &block_exact,
-            Path::new("/aw"),
-            Path::new("/binding.json"),
-        )
-        .unwrap();
-        assert_eq!(block_settings["hooks"]["PreToolUse"][0]["matcher"], "*");
-
-        let mut observed_doc = doc.clone();
-        observed_doc["spec"]["agents"]["qoder"]["evidence"] = json!({"mode": "metadata_only"});
-        let (observed_settings, _) = generate(
-            json!({}),
-            &observed_doc,
-            "qoder",
-            &report_exact,
-            Path::new("/aw"),
-            Path::new("/binding.json"),
-        )
-        .unwrap();
-        assert_eq!(observed_settings["hooks"]["PreToolUse"][0]["matcher"], "*");
-
-        let wildcard = [qoder_step(
-            "tool.before",
-            vec!["execute_shell_command"],
-            "report",
-        )];
-        let (fallback_settings, _) = generate(
-            json!({}),
-            &doc,
-            "qoder",
-            &wildcard,
-            Path::new("/aw"),
-            Path::new("/binding.json"),
-        )
-        .unwrap();
-        assert_eq!(fallback_settings["hooks"]["PreToolUse"][0]["matcher"], "*");
-    }
-}
+mod tests;

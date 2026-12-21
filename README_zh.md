@@ -42,6 +42,33 @@
 > 本社区以中立、开放的方式参与这一方向的探索；
 > ANOLISA 是本社区设计的 Agentic OS 架构中的核心系统软件栈。
 
+```text
+你的 Agent 应用与框架   （Claude Code、Qoder、OpenClaw、Codex、自研 Harness 等）
+          │
+          ▼
+┌─ ANOLISA 系统软件栈 ──────────────────────────────────────────────────────────────
+│  用户入口层   · cosh-ng（AI 原生终端）· OS Skills（面向 Agent 的 OS 手册）
+│  统一接入层   · AW + Provider 协议（向上接 Agent，向下接可扩展系统软件）
+│  Agent 语义层 · 上下文：tokenless、agent-memory
+│               · 技能与恢复：skillfs（FUSE 按需视图）、ws-ckpt（btrfs 快照回滚）
+│               · 安全与观测：agent-sec-core（OS 级安全内核）、agentsight（eBPF 观测）
+│  发行与调优   · anolisa CLI（安装与生命周期）· ktuner（Linux 内核参数调优）
+└───────────────────────────────────────────────────────────────────────────────────
+          │
+          ▼
+现有操作系统内核与基础设施   （Linux 为一等公民：eBPF、FUSE、btrfs、seccomp · macOS 支持部分组件）
+```
+
+- **不是 Agent 框架**：不替代你正在使用的 Agent，保留原有界面、模型与账号，仅增强其运行环境。
+- **不是从零重写的 OS 内核或发行版**：构建在现有 Linux（及部分 macOS）内核与发行版之上。
+- **不是强绑定全家桶**：各组件可按需独立启用，也可通过 `AW` 及其开放 Provider 协议统一编排。
+
+> [!TIP]
+> **想参与 ANOLISA 协作？直接让你的 AI Coding Agent 带你入门。**
+> 在常用 Coding Agent（Claude Code、Codex、Qoder、Cursor、Antigravity 等）中加载本仓库，直接提问：
+> *「我是一名 `<系统 / SRE / 安全 / 框架>` 工程师，我可以如何加入这个项目的协作？」*
+> Agent 会自动读取 [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md)，结合你的操作系统与技术方向匹配[贡献赛道](contribute/zh/tracks.md)、筛选当前未锁定的开放 Issue，并带你走通 [`CONTRIBUTING_zh.md`](CONTRIBUTING_zh.md) 与 [`GOVERNANCE_zh.md`](GOVERNANCE_zh.md) 中的协作流程。
+
 <a id="快速开始"></a>
 
 ## 1. 快速开始
@@ -173,6 +200,7 @@ ANOLISA 的组件分为用户入口层、统一接入层与 Agent 语义层。�
 |---|---|
 | [cosh (cosh-ng)](https://agentic-os.sh/zh/docs/user-guide/cosh-ng/) | 提供保留熟悉 Shell 交互方式的 AI 原生终端，让用户通过自然语言调用工具与 Skills、完成任务。 |
 | [OS Skills](https://agentic-os.sh/zh/docs/user-guide/os-skills/) | 面向 AI Agent 的 OS 使用说明书，覆盖系统管理、监控、安全和 DevOps 自动化等场景。 |
+| [Omarchy 插件](distribution/omarchy/README_zh.md) | 待验收的桌面接入，提供 cosh、Qoder 入口和本地安全、工具内容统计。 |
 
 <a id="32-统一接入层"></a>
 
@@ -241,7 +269,7 @@ aw config init --prefix "$AW_PREFIX" \
   --config "$AW_HOME/anolisa.yaml" --state-dir "$AW_HOME/anolisa-state" \
   --qoder "$(command -v qodercli)" \
   --provider sec-core+tokenless --socket "$AW_SEC_SOCKET"
-aw validate --config "$AW_HOME/anolisa.yaml"
+aw config validate --config "$AW_HOME/anolisa.yaml"
 cd "$AW_HOME/workspace"
 aw run --config "$AW_HOME/anolisa.yaml" --agent qoder
 ```
@@ -251,11 +279,11 @@ Tokenless 会尝试压缩受支持的文本结果。Agent 调用工具后，你�
 设置与启动 Agent 时所用终端相同的 `PATH` 和 `AW_HOME`，再运行以下命令查看运行记录：
 
 ```bash
-aw status --config "$AW_HOME/anolisa.yaml"
+aw service status --config "$AW_HOME/anolisa.yaml"
 aw inspect --config "$AW_HOME/anolisa.yaml" --json
 ```
 
-退出 Agent 后，请执行 `aw stop --config "$AW_HOME/anolisa.yaml"` 停止 AW 本地服务，
+退出 Agent 后，请执行 `aw service stop --config "$AW_HOME/anolisa.yaml"` 停止 AW 本地服务，
 再根据安全后台的启动方式，使用相应的命令停止该服务。其他 Agent 的接入方式、规则配置
 与观测能力接入方法，见[AW 用户指南](https://agentic-os.sh/zh/docs/user-guide/aw/)。
 
@@ -281,7 +309,7 @@ aw inspect --config "$AW_HOME/anolisa.yaml" --json
 | 在应用中嵌入组件能力 | [SDK 指南](https://agentic-os.sh/zh/docs/developer-guide/sdk/) |
 | 为 Agent 或框架接入 AW | [AW 接入指南](https://agentic-os.sh/zh/docs/developer-guide/aw/) |
 | 开发和分发 AW Provider | [Provider 开发与协议](https://agentic-os.sh/zh/docs/developer-guide/aw/providers/) · [Provider 实现](providers/README_zh.md) |
-| 参与 ANOLISA 开发 | [贡献者指南](CONTRIBUTING_zh.md) · [分组件章节](https://agentic-os.sh/zh/docs/contribute/) |
+| 参与 ANOLISA 开发 | [贡献者指南](CONTRIBUTING_zh.md) · [贡献赛道](contribute/zh/tracks.md) · [社区治理](GOVERNANCE_zh.md) · [Agent 协作引导](specs/contributor-onboarding-guide.md) · [分组件章节](https://agentic-os.sh/zh/docs/contribute/) |
 
 <a id="仓库目录"></a>
 
@@ -341,7 +369,8 @@ ANOLISA 基于 [Apache License 2.0](LICENSE) 发布。
 [故障排查](https://agentic-os.sh/zh/docs/user-guide/getting-started/troubleshooting/) ·
 [源码构建](https://agentic-os.sh/zh/docs/user-guide/getting-started/building/) ·
 [变更日志](https://agentic-os.sh/zh/changelog/) ·
-[Agent 入口](https://agentic-os.sh/zh/agents/)
+[Agent 入口](https://agentic-os.sh/zh/agents/) ·
+[llms.txt](https://agentic-os.sh/llms.txt)
 
 统一源码构建要求 Bash 4.4 或更高版本。受限网络环境可以配置
 `NODE_DIST_MIRROR` 和 `RUSTUP_INIT_SCRIPT_URL`，具体用法见

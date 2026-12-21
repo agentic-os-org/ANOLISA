@@ -127,7 +127,7 @@ fn menu_prepare_results_return_to_user_choice_without_verifying_or_saving() {
         (
             serde_json::json!({"mode": "manual"}),
             false,
-            AuthPhase::SelectingProvider,
+            AuthPhase::ManagingProviders,
             true,
         ),
         (
@@ -136,11 +136,11 @@ fn menu_prepare_results_return_to_user_choice_without_verifying_or_saving() {
             AuthPhase::ManagingProviders,
             true,
         ),
-        (Value::Null, false, AuthPhase::SelectingProvider, false),
+        (Value::Null, false, AuthPhase::ManagingProviders, false),
         (
             serde_json::json!({"error_code": "metadata_access_denied"}),
             true,
-            AuthPhase::SelectingProvider,
+            AuthPhase::ManagingProviders,
             false,
         ),
     ] {
@@ -207,7 +207,7 @@ fn menu_prepare_timeout_reaps_before_returning_to_the_menu() {
     assert_probe_reaped(pid);
     assert_eq!(
         state.auth.state.as_ref().unwrap().phase,
-        AuthPhase::SelectingProvider
+        AuthPhase::ManagingProviders
     );
     assert_eq!(registry_calls(&dir).len(), 1);
     assert!(!state.auth.completed_ids.contains("menu-timeout"));
@@ -999,6 +999,103 @@ fn missing_role_keeps_authorization_wait_and_qr() {
     finish_probe(&mut state);
     assert_eq!(state.auth.ecs.as_ref().unwrap().stage, Stage::Waiting);
     assert!(question(&state).2);
+
+    // The guide challenge body is budgeted: on a 16-row screen the QR block
+    // cannot fit, but the full copyable URL must survive; the QR is all-or-nothing.
+    let base = question(&state).0;
+    let url = "https://example.invalid/authorize";
+    let qr = crate::auth::prompt::generate_qr_text(url).expect("fixture QR");
+    let bounded =
+        crate::auth::prompt::ecs_challenge_body(&base, "i-test", url, Some(&qr), Some(9), 36);
+    assert!(
+        !bounded.contains('\u{2588}'),
+        "a 16-row guide panel must omit the QR whole: {bounded}"
+    );
+    assert!(
+        bounded.contains(&format!("URL: {url}")),
+        "the full URL must survive the QR omission: {bounded}"
+    );
+    let tiny =
+        crate::auth::prompt::ecs_challenge_body(&base, "i-test", url, Some(&qr), Some(5), 36);
+    assert_eq!(
+        tiny, base,
+        "when even the URL cannot fit, keep the actionable status hint"
+    );
+    let roomy =
+        crate::auth::prompt::ecs_challenge_body(&base, "i-test", url, Some(&qr), Some(40), 36);
+    assert!(
+        roomy.contains('\u{2588}') && roomy.contains("ECS Instance ID: i-test"),
+        "a roomy panel keeps the full legacy body: {roomy}"
+    );
+    let unbounded =
+        crate::auth::prompt::ecs_challenge_body(&base, "i-test", url, Some(&qr), None, 36);
+    assert!(
+        unbounded.contains('\u{2588}') && unbounded.contains(&format!("URL: {url}")),
+        "an unbounded panel keeps the legacy body: {unbounded}"
+    );
+
+    // End-to-end at the review's 40x16 entry: the TimedOut challenge keeps a
+    // visible Retry and the full URL, and drops the QR whole.
+    state.auth.host = crate::auth::host::AuthHost::Guide;
+    state.auth.ecs.as_mut().unwrap().stage = Stage::TimedOut;
+    let (base, options, show_link) = question(&state);
+    assert!(show_link);
+    assert_eq!(options.len(), 1);
+    let renderer = crate::runtime::prelude::RatatuiInlineRenderer::with_width(40);
+    let i18n = I18n::new(state.language);
+    let phase = &state.auth.state.as_ref().unwrap().phase;
+    let presentation = crate::auth::prompt::auth_presentation(
+        crate::auth::host::AuthHost::Guide,
+        i18n,
+        phase,
+        options.is_empty(),
+        Some(16),
+    );
+    let probe = crate::runtime::prelude::QuestionPanelModel {
+        id: "challenge-16",
+        question: &base,
+        options: &options,
+        selected_option: 0,
+        selected_options: &[],
+        custom_answer: "",
+        allow_free_text: false,
+        selection_mode: crate::types::QuestionSelectionMode::Single,
+        input_feedback: crate::runtime::prelude::QuestionInputFeedback::Disabled,
+    };
+    let budget = renderer.question_body_budget(&probe, i18n, presentation);
+    let body = crate::auth::prompt::ecs_challenge_body(
+        &base,
+        "i-test",
+        url,
+        Some(&qr),
+        budget,
+        renderer.question_body_width(),
+    );
+    let model = crate::runtime::prelude::QuestionPanelModel {
+        question: &body,
+        ..probe
+    };
+    let lines = renderer.question_panel_lines_with_presentation(model, presentation);
+    assert!(
+        lines.len() <= 15,
+        "40x16 challenge must fit the screen: {} lines: {lines:?}",
+        lines.len()
+    );
+    let text = lines.join("\n");
+    assert!(
+        !text.contains('\u{2588}'),
+        "QR must be omitted whole: {text}"
+    );
+    assert!(
+        text.contains("> [1] Check again"),
+        "Retry must stay visible: {text}"
+    );
+    assert!(text.contains("Keys:"), "{text}");
+    assert!(text.contains("ECS Instance ID: i-test"), "{text}");
+    assert!(
+        text.contains("https://example.invalid/"),
+        "the full URL must survive: {text}"
+    );
 }
 
 #[test]
@@ -1361,7 +1458,7 @@ fn review_fix_shutdown_consumes_configuration_result_as_configure() {
 }
 
 #[test]
-fn rereview_fix_ecs_saving_abort_then_escape_keeps_exit_and_typed_receipt() {
+fn navigation_review_ecs_saving_ignores_abort_and_escape_and_keeps_receipt() {
     use crate::runtime::guide::result::{ActionFacts, ActionKind, EndReason};
     for abort in [0x03, 0x04] {
         for (receipt, expected) in [
@@ -1413,12 +1510,9 @@ fn rereview_fix_ecs_saving_abort_then_escape_keeps_exit_and_typed_receipt() {
             let reason = state.auth.outcome.reason;
             release.send(()).unwrap();
             shutdown(&mut state);
-            assert!(
-                exit_requested,
-                "raw {abort:#x} lost its exit intent while saving"
-            );
-            assert_eq!(reason, EndReason::Cancelled);
-            assert_eq!(state.auth.outcome.reason, EndReason::Cancelled);
+            assert!(!exit_requested, "raw {abort:#x} must not exit while saving");
+            assert_eq!(reason, EndReason::Done);
+            assert_eq!(state.auth.outcome.reason, EndReason::Done);
             assert_eq!(state.auth.outcome.facts(ActionKind::Configure), expected);
             assert!(state.auth.ecs.is_none());
             assert!(!state.auth.menu_reload);
@@ -1427,10 +1521,8 @@ fn rereview_fix_ecs_saving_abort_then_escape_keeps_exit_and_typed_receipt() {
 }
 
 #[test]
-fn publish_fix_ecs_escape_requests_list_not_exit() {
-    use crate::raw_input::{AuthCardInput, RawInputEvent};
+fn navigation_review_ecs_escape_does_not_schedule_a_return_during_save() {
     use crate::runtime::guide::result::{ActionKind, EndReason};
-    use crate::types::{ShellEvent, ShellEventKind};
     let mut state = state("guide-save-escape");
     state.auth.host = super::super::host::AuthHost::Guide;
     let (release, wait_release) = std::sync::mpsc::channel();
@@ -1441,23 +1533,7 @@ fn publish_fix_ecs_escape_requests_list_not_exit() {
     let flow = state.auth.ecs.as_mut().unwrap();
     flow.stage = Stage::Submitting;
     flow.operation = Some(Operation::Configure(Some(worker)));
-    let capture = runtime::pending_auth_capture(&state).unwrap();
-    let raw = AuthCardInput::default().consume(&capture, &[0x1b]);
-    let [RawInputEvent::QuestionCancel(id)] = raw.as_slice() else {
-        panic!("Esc must request one auth layer back");
-    };
-    let mut event = ShellEvent::user_input_intercepted("guide-auth", id);
-    event.kind = ShellEventKind::UserInputIntercepted;
-    event.component = Some("card".into());
-    event.message = Some("question_cancel".into());
-    super::super::card_actions::render_auth_card_actions(
-        &[event],
-        &AdapterInstance::Fake(FakeAgentAdapter),
-        &mut state,
-        &mut Vec::new(),
-        0,
-    )
-    .unwrap();
+    route_guide_reload_key(&mut state, 0x1b, 0);
     let list_requested = state.auth.menu_reload;
     let exit_requested = state.auth.exit_requested;
     let reason = state.auth.outcome.reason;
@@ -1469,8 +1545,8 @@ fn publish_fix_ecs_escape_requests_list_not_exit() {
     release.send(()).unwrap();
     shutdown(&mut state);
     assert!(
-        list_requested,
-        "Esc must return to management after the original save settles"
+        !list_requested,
+        "Esc must not queue a return to management during a save"
     );
     assert!(
         !exit_requested,
@@ -1557,11 +1633,12 @@ fn route_guide_reload_key(state: &mut InlineState, byte: u8, event_index: usize)
         return;
     }
     let capture = runtime::pending_auth_capture(state).unwrap();
-    let raw = AuthCardInput::default().consume(&capture, &[byte]);
+    let mut input = AuthCardInput::default();
+    let mut raw = input.consume(&capture, &[byte]);
+    raw.extend(input.idle(&capture));
     assert_eq!(raw.len(), 1);
     let (id, message) = match &raw[0] {
         RawInputEvent::QuestionCancel(id) => (id, "question_cancel"),
-        RawInputEvent::QuestionAbort(id) => (id, "question_abort"),
         other => panic!("unexpected auth input: {other:?}"),
     };
     let mut event = ShellEvent::user_input_intercepted("guide-auth", id);
@@ -1628,7 +1705,7 @@ fn publish_fix_ecs_escape_reload_retires_each_polled_receipt_without_losing_fact
             expected_failure.as_deref()
         );
         super::super::standalone::retire_ecs_for_reload(&mut state, &mut Vec::new()).unwrap();
-        assert!(list_requested);
+        assert!(!list_requested);
         assert!(!exit_requested);
         assert_eq!(before_retire, expected);
         assert_eq!(state.auth.outcome.facts(ActionKind::Configure), expected);
@@ -1652,7 +1729,7 @@ fn publish_fix_ecs_escape_reload_retires_each_polled_receipt_without_losing_fact
 }
 
 #[test]
-fn publish_fix_ecs_escape_then_abort_keeps_exit_when_each_receipt_is_retired() {
+fn navigation_review_ecs_escape_then_abort_does_not_displace_a_save_receipt() {
     use crate::runtime::guide::result::{ActionKind, EndReason};
     for abort in [0x03, 0x04] {
         for (receipt, expected) in guide_reload_receipts() {
@@ -1669,12 +1746,12 @@ fn publish_fix_ecs_escape_then_abort_keeps_exit_when_each_receipt_is_retired() {
             poll_released_guide_save(&mut state, release);
             super::super::standalone::retire_ecs_for_reload(&mut state, &mut Vec::new()).unwrap();
             assert!(
-                exit_requested,
-                "raw {abort:#x} must upgrade the pending list request"
+                !exit_requested,
+                "raw {abort:#x} must not queue an exit while saving"
             );
-            assert_eq!(reason, EndReason::Cancelled);
-            assert!(state.auth.exit_requested);
-            assert_eq!(state.auth.outcome.reason, EndReason::Cancelled);
+            assert_eq!(reason, EndReason::Done);
+            assert!(!state.auth.exit_requested);
+            assert_eq!(state.auth.outcome.reason, EndReason::Done);
             assert_eq!(state.auth.outcome.facts(ActionKind::Configure), expected);
             assert_eq!(
                 state.auth.outcome.failure(ActionKind::Configure),

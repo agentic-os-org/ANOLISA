@@ -118,10 +118,22 @@ PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
     ":(exclude,glob)AGENTS.md",
 )
 
-_BINARY_MARKER_RE = re.compile(r"(?m)^Binary files .+ differ\s*$")
-_DIFF_HEADER_RE = re.compile(r"(?m)^diff --git a/(.*?) b/(.*?)$")
-_HUNK_RE = re.compile(r"(?m)^@@ ")
-_NEW_FILE_RE = re.compile(r"(?m)^new file mode ")
+_BINARY_MARKER_RE = re.compile(r"^Binary files .+ differ\s*$")
+_GIT_BINARY_PATCH_RE = re.compile(r"^GIT binary patch\s*$")
+_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*?) b/(.*?)\s*$")
+_HUNK_RE = re.compile(r"^@@ ")
+_NEW_FILE_RE = re.compile(r"^new file mode ")
+_DEV_NULL_OLD_RE = re.compile(r"^--- /dev/null(?:\t|\s*$)")
+_COPY_TO_RE = re.compile(r"^copy to (.+?)\s*$")
+_RENAME_TO_RE = re.compile(r"^rename to (.+?)\s*$")
+_GITLINK_MODE_RE = re.compile(r"^(?:new file mode|deleted file mode|old mode|new mode) 160000\s*$")
+_GITLINK_INDEX_RE = re.compile(r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+ 160000\s*$")
+_NON_GITLINK_MODE_RE = re.compile(
+    r"^(?:(?:new file mode|deleted file mode|old mode|new mode) (?!160000\b)\d+|"
+    r"index [0-9a-fA-F]+\.\.[0-9a-fA-F]+ (?!160000\b)\d+)\s*$"
+)
+_GITLINK_SINGLE_LINE_HUNK_RE = re.compile(r"^@@ -(?:0,0|1(?:,1)?) \+(?:0,0|1(?:,1)?) @@\s*$")
+_SUBPROJECT_COMMIT_LINE_RE = re.compile(r"^[+-]Subproject commit [0-9a-fA-F]{7,64}(?:-dirty)?\s*$")
 _ROOT_HELPER_NAMES: frozenset[str] = frozenset(
     {
         "debug.py",
@@ -138,20 +150,95 @@ _ROOT_HELPER_NAMES: frozenset[str] = frozenset(
 def clean_model_patch_diff(diff_text: str) -> str | None:
     """Apply final SWE-bench patch policy to raw ``git diff`` text."""
     cleaned = _strip_binary_only_sections(diff_text) if diff_text.strip() else ""
+    cleaned = _strip_gitlink_sections(cleaned) if cleaned.strip() else ""
     cleaned = _strip_new_root_helper_sections(cleaned) if cleaned.strip() else ""
     if not cleaned.strip():
         return None
     return cleaned if cleaned.endswith("\n") else cleaned + "\n"
 
 
+def _split_diff_sections(diff_text: str) -> list[str]:
+    """Split raw ``git diff`` output into non-empty ``diff --git`` sections."""
+    return [part for part in re.split(r"(?m)^(?=diff --git )", diff_text) if part.strip()]
+
+
+def _split_section_header_and_body(section: str) -> tuple[list[str], list[str]]:
+    """Split a diff section into header lines (before ``@@ ``) and hunk body lines."""
+    lines = section.splitlines()
+    for idx, line in enumerate(lines):
+        if _HUNK_RE.match(line):
+            return lines[:idx], lines[idx:]
+    return lines, []
+
+
+def _unquote_git_path(path: str) -> str:
+    """Remove optional surrounding double quotes from a git header path."""
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        return path[1:-1]
+    return path
+
+
+def _is_binary_section(header_lines: list[str], body_lines: list[str]) -> bool:
+    """Return true when a diff section is a binary marker or ``GIT binary patch``."""
+    if not header_lines or not header_lines[0].startswith("diff --git "):
+        return False
+    for line in header_lines[1:]:
+        if line.startswith(("--- ", "+++ ")):
+            return False
+        if _GIT_BINARY_PATCH_RE.match(line):
+            return True
+        if not body_lines and _BINARY_MARKER_RE.match(line):
+            return True
+    return False
+
+
 def _strip_binary_only_sections(diff_text: str) -> str:
-    """Drop ``diff --git`` sections that only contain a binary marker."""
-    parts = re.split(r"(?m)^(?=diff --git )", diff_text)
+    """Drop ``diff --git`` sections that only contain binary markers or binary patches."""
     kept: list[str] = []
-    for part in parts:
-        if not part.strip():
+    for part in _split_diff_sections(diff_text):
+        header_lines, body_lines = _split_section_header_and_body(part)
+        if _is_binary_section(header_lines, body_lines):
             continue
-        if _BINARY_MARKER_RE.search(part) and not _HUNK_RE.search(part):
+        kept.append(part)
+    return "".join(kept)
+
+
+def _is_gitlink_section(header_lines: list[str], body_lines: list[str]) -> bool:
+    """Return true when a diff section represents a nested gitlink (mode 160000)."""
+    if not header_lines or not header_lines[0].startswith("diff --git "):
+        return False
+
+    has_non_gitlink_mode = False
+    for line in header_lines[1:]:
+        if line.startswith(("--- ", "+++ ")):
+            break
+        if _GITLINK_MODE_RE.match(line) or _GITLINK_INDEX_RE.match(line):
+            return True
+        if _NON_GITLINK_MODE_RE.match(line):
+            has_non_gitlink_mode = True
+
+    if has_non_gitlink_mode or not body_lines:
+        return False
+    if not _GITLINK_SINGLE_LINE_HUNK_RE.match(body_lines[0]):
+        return False
+
+    subproject_lines = 0
+    for line in body_lines[1:]:
+        if not line:
+            continue
+        if _SUBPROJECT_COMMIT_LINE_RE.match(line):
+            subproject_lines += 1
+            continue
+        return False
+    return 1 <= subproject_lines <= 2
+
+
+def _strip_gitlink_sections(diff_text: str) -> str:
+    """Drop ``diff --git`` sections for nested gitlinks (mode 160000)."""
+    kept: list[str] = []
+    for part in _split_diff_sections(diff_text):
+        header_lines, body_lines = _split_section_header_and_body(part)
+        if _is_gitlink_section(header_lines, body_lines):
             continue
         kept.append(part)
     return "".join(kept)
@@ -168,15 +255,52 @@ def _is_root_helper_path(path: str) -> bool:
     )
 
 
-def _strip_new_root_helper_sections(diff_text: str) -> str:
-    """Drop newly-added root helper scripts while preserving tracked files."""
-    parts = re.split(r"(?m)^(?=diff --git )", diff_text)
-    kept: list[str] = []
-    for part in parts:
-        if not part.strip():
+def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
+    """Return the destination path when a section creates, copies, or renames to it."""
+    if not header_lines or not header_lines[0].startswith("diff --git "):
+        return None
+
+    is_created = False
+    relocated_dest: str | None = None
+    plus_dest: str | None = None
+
+    for line in header_lines[1:]:
+        copy_match = _COPY_TO_RE.match(line)
+        if copy_match:
+            relocated_dest = _unquote_git_path(copy_match.group(1))
+            is_created = True
             continue
-        header = _DIFF_HEADER_RE.search(part)
-        if header and _NEW_FILE_RE.search(part) and _is_root_helper_path(header.group(2)):
+        rename_match = _RENAME_TO_RE.match(line)
+        if rename_match:
+            relocated_dest = _unquote_git_path(rename_match.group(1))
+            is_created = True
+            continue
+        if _NEW_FILE_RE.match(line) or _DEV_NULL_OLD_RE.match(line):
+            is_created = True
+            continue
+        if line.startswith("+++ b/"):
+            plus_dest = _unquote_git_path(line[6:].split("\t", 1)[0])
+            continue
+
+    if not is_created:
+        return None
+    if relocated_dest is not None:
+        return relocated_dest
+    if plus_dest is not None:
+        return plus_dest
+    diff_header = _DIFF_HEADER_RE.match(header_lines[0])
+    if diff_header:
+        return _unquote_git_path(diff_header.group(2))
+    return None
+
+
+def _strip_new_root_helper_sections(diff_text: str) -> str:
+    """Drop newly-added, copied, or renamed root helper scripts while preserving tracked files."""
+    kept: list[str] = []
+    for part in _split_diff_sections(diff_text):
+        header_lines, _ = _split_section_header_and_body(part)
+        dest_path = _extract_new_or_relocated_dest_path(header_lines)
+        if dest_path is not None and _is_root_helper_path(dest_path):
             continue
         kept.append(part)
     return "".join(kept)

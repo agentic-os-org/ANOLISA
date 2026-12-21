@@ -2,7 +2,8 @@
 
 mod wire;
 
-use aw_contracts::{canonical, Registry};
+use crate::audit::query::ByteBudget;
+use aw_contracts::canonical;
 use aw_core::journal::reader::{self, JournalReader};
 use serde_json::{json, Value};
 use std::{
@@ -39,7 +40,7 @@ pub fn query(directory: &Path, bytes: &[u8], deadline: Instant, cancelled: &Atom
             return Err("invalid_request");
         }
         let value = canonical::parse(bytes).map_err(|_| "invalid_request")?;
-        let registry = Registry::new().map_err(|_| "export_unavailable")?;
+        let registry = crate::public_projection::registry().map_err(|_| "export_unavailable")?;
         registry
             .validate("audit-export-request-v1alpha1", &value)
             .map_err(|_| "invalid_request")?;
@@ -122,6 +123,7 @@ pub fn query(directory: &Path, bytes: &[u8], deadline: Instant, cancelled: &Atom
                                         reason.as_str(),
                                         "aw.native_metadata_unavailable"
                                             | "aw.observation_callback_limit"
+                                            | "aw.observation_input_limit"
                                     ) =>
                                 {
                                     "projection_unavailable"
@@ -135,12 +137,16 @@ pub fn query(directory: &Path, bytes: &[u8], deadline: Instant, cancelled: &Atom
                 if event["metadata"]["producer"]["scopeId"] != source {
                     return Err("source_changed");
                 }
+                // Stop projecting once the objects alone exceed the response limit.
+                let mut budget = ByteBudget(MAX_RESPONSE_BYTES as u64);
+                charge_projection(&mut budget, &event)?;
                 let mut records = Vec::new();
                 for envelope in &page.records {
                     check_cancel(&cancelled)?;
                     if let Some(record) = crate::public_projection::project_record(envelope, &event)
                         .map_err(|_| "projection_invalid")?
                     {
+                        charge_projection(&mut budget, &record)?;
                         records.push(record);
                     }
                 }
@@ -157,7 +163,7 @@ pub fn query(directory: &Path, bytes: &[u8], deadline: Instant, cancelled: &Atom
             }
         };
         check_cancel(&cancelled)?;
-        let response = response(source_id.as_deref(), Some(value.clone()), None);
+        let response = response(source_id.as_deref(), Some(value), None);
         registry
             .validate("audit-export-response-v1alpha1", &response)
             .map_err(|_| "projection_invalid")?;
@@ -168,12 +174,13 @@ pub fn query(directory: &Path, bytes: &[u8], deadline: Instant, cancelled: &Atom
         {
             return Err("response_limit");
         }
-        Ok(value)
+        Ok(response)
     })();
-    match result {
-        Ok(value) => response(source_id.as_deref(), Some(value), None),
-        Err(code) => response(source_id.as_deref(), None, Some(code)),
-    }
+    result.unwrap_or_else(|code| response(source_id.as_deref(), None, Some(code)))
+}
+
+fn charge_projection(budget: &mut ByteBudget, value: &Value) -> Result<(), &'static str> {
+    serde_json::to_writer(budget, value).map_err(|_| "response_limit")
 }
 
 fn response(source: Option<&str>, result: Option<Value>, error: Option<&str>) -> Value {
@@ -202,5 +209,22 @@ fn read_error(error: reader::Error) -> &'static str {
         reader::Error::Limit => "read_limit",
         reader::Error::Cancelled => "cancelled",
         reader::Error::Changed => "history_changed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_limit_counts_escaped_strings_across_records() {
+        let mut budget = ByteBudget(MAX_RESPONSE_BYTES as u64);
+        let event = json!("\n".repeat(MAX_RESPONSE_BYTES / 2 - 3));
+        charge_projection(&mut budget, &event).unwrap();
+        charge_projection(&mut budget, &Value::Null).unwrap();
+        assert_eq!(
+            charge_projection(&mut budget, &json!(0)),
+            Err("response_limit")
+        );
     }
 }

@@ -146,8 +146,7 @@ fn exchange(
         deadline_ns: deadline::encode(expires)?,
         operation,
     };
-    let mut stream = ipc::connect(socket, expires)?;
-    crate::endpoint::same_user(&stream)?;
+    let mut stream = crate::connect_same_user(socket, expires)?;
     ipc::write(&mut stream, &request, expires)?;
     let response: Response = ipc::read_cancellable(&mut stream, expires, cancelled)?;
     if Instant::now() >= expires {
@@ -319,6 +318,7 @@ mod tests {
         }
         for operation in [
             Operation::OpenEvent {
+                result_status: None,
                 instance_id: "fixture".into(),
                 event: value.clone(),
             },

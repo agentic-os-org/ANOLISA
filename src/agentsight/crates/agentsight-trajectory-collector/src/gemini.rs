@@ -26,8 +26,8 @@ use agentsight_atif::{
 /// existing negative-fingerprint namespace to invalidate pre-fix byte sizes.
 pub(crate) fn scan_fingerprint(project: &str, file_size: i64, mtime_ns: i64) -> i64 {
     let mut digest = Sha256::new();
-    // Refresh stored snapshots that predate tool-input accounting.
-    digest.update(b"agentsight-gemini-project-v2\0");
+    // Retry cached notice-only rewinds that previously retained withdrawn turns.
+    digest.update(b"agentsight-gemini-project-v3\0");
     digest.update(file_size.to_le_bytes());
     digest.update(mtime_ns.to_le_bytes());
     digest.update(project.as_bytes());
@@ -70,6 +70,7 @@ pub fn legacy_document(content: &str) -> Option<serde_json::Value> {
 
 /// Conversation state after replaying the correction records.
 struct Replay {
+    applied_reset: bool,
     metadata: serde_json::Map<String, serde_json::Value>,
     messages: Vec<serde_json::Value>,
 }
@@ -89,7 +90,7 @@ pub fn convert_gemini_events(
     let mut step_id: usize = 0;
     let mut agent_model: Option<String> = None;
 
-    for msg in &replay.messages {
+    for msg in replay.messages.iter().filter(|msg| !is_cli_notice(msg)) {
         let ts = msg.get("timestamp").and_then(|v| v.as_str());
         match msg.get("type").and_then(|v| v.as_str()) {
             Some("user") => {
@@ -111,8 +112,7 @@ pub fn convert_gemini_events(
                 step_id += 1;
                 steps.push(gemini_step(msg, step_id, ts, model));
             }
-            // info/error/warning records are CLI notices surfaced in the UI,
-            // not conversation turns.
+            // Unknown record types do not have an ATIF representation.
             _ => {}
         }
     }
@@ -204,6 +204,7 @@ pub fn extract_private_metadata(
 /// matches what the CLI would resume.
 fn replay_conversation(events: &[serde_json::Value]) -> Replay {
     let mut replay = Replay {
+        applied_reset: false,
         metadata: serde_json::Map::new(),
         messages: Vec::new(),
     };
@@ -217,15 +218,29 @@ fn replay_conversation(events: &[serde_json::Value]) -> Replay {
             {
                 // The rewind target itself is removed too: the CLI rewinds to
                 // the state *before* that message.
-                Some(pos) => replay.messages.truncate(pos),
-                None => replay.messages.clear(),
+                Some(pos) => {
+                    replay.messages.truncate(pos);
+                    replay.applied_reset = true;
+                }
+                None => {
+                    // Mirror CLI replay, but a missing target cannot authorize deletion.
+                    replay.messages.clear();
+                    replay.applied_reset = false;
+                }
             }
         } else if let Some(patch) = event.get("$patch").filter(|v| v.is_object()) {
+            let before = replay.messages.len();
             apply_patch(&mut replay.messages, patch);
+            if replay.messages.len() < before {
+                replay.applied_reset = patch["removeIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().all(|id| id.is_string()));
+            }
         } else if is_message_record(event) {
             upsert_message(&mut replay.messages, event);
         } else if let Some(set) = event.get("$set").filter(|v| v.is_object()) {
             if let Some(messages) = set.get("messages").and_then(|v| v.as_array()) {
+                replay.applied_reset = messages.iter().all(is_message_record);
                 replay.messages.clear();
                 for msg in messages {
                     if is_message_record(msg) {
@@ -236,6 +251,7 @@ fn replay_conversation(events: &[serde_json::Value]) -> Replay {
             merge_metadata(&mut replay.metadata, set);
         } else if is_partial_metadata(event) {
             if let Some(messages) = event.get("messages").and_then(|v| v.as_array()) {
+                replay.applied_reset |= messages.is_empty();
                 for msg in messages {
                     if is_message_record(msg) {
                         upsert_message(&mut replay.messages, msg);
@@ -258,27 +274,14 @@ fn is_message_record(event: &serde_json::Value) -> bool {
     message_id(event).is_some() && event.get("$patch").is_none()
 }
 
-/// Whether a complete history operation authoritatively removed all messages.
+fn is_cli_notice(msg: &serde_json::Value) -> bool {
+    matches!(msg["type"].as_str(), Some("info" | "warning" | "error"))
+}
+
+/// Only an applied reset may withdraw a previously stored conversation.
 pub(crate) fn explicitly_cleared(events: &[serde_json::Value]) -> bool {
-    let has_reset = events.iter().any(|event| {
-        event
-            .get("$rewindTo")
-            .is_some_and(|value| value.is_string())
-            || event
-                .pointer("/$patch/removeIds")
-                .and_then(|value| value.as_array())
-                .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|id| id.is_string()))
-            || event
-                .pointer("/$set/messages")
-                .and_then(|value| value.as_array())
-                .is_some_and(|messages| messages.is_empty())
-            || (is_partial_metadata(event)
-                && event
-                    .get("messages")
-                    .and_then(|value| value.as_array())
-                    .is_some_and(|messages| messages.is_empty()))
-    });
-    has_reset && replay_conversation(events).messages.is_empty()
+    let replay = replay_conversation(events);
+    replay.applied_reset && replay.messages.iter().all(is_cli_notice)
 }
 
 /// The leading/conversation metadata record.
@@ -346,7 +349,7 @@ fn apply_patch(messages: &mut Vec<serde_json::Value>, patch: &serde_json::Value)
     }
 }
 
-/// Patch one message: replace `content`, merge tool-call `result`s by id.
+/// Patch one message: replace `content`, merge tool-call `result`/`status` by id.
 fn apply_single_patch(messages: &mut [serde_json::Value], patch: &serde_json::Value) {
     let Some(id) = patch.get("id").and_then(|v| v.as_str()) else {
         return;
@@ -359,25 +362,36 @@ fn apply_single_patch(messages: &mut [serde_json::Value], patch: &serde_json::Va
             fields.insert("content".to_string(), content.clone());
         }
     }
-    if let Some(call_patches) = patch.get("toolCalls").and_then(|v| v.as_array()) {
-        if let Some(calls) = target.get_mut("toolCalls").and_then(|v| v.as_array_mut()) {
-            for call_patch in call_patches {
-                let Some(call_id) = call_patch.get("id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(result) = call_patch.get("result") else {
-                    continue;
-                };
-                if let Some(call) = calls
-                    .iter_mut()
-                    .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(call_id))
-                {
-                    if let Some(fields) = call.as_object_mut() {
-                        fields.insert("result".to_string(), result.clone());
-                    }
-                }
-            }
-        }
+    let Some(call_patches) = patch.get("toolCalls").and_then(|v| v.as_array()) else {
+        return;
+    };
+    let Some(calls) = target.get_mut("toolCalls").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for call_patch in call_patches {
+        apply_tool_call_patch(calls, call_patch);
+    }
+}
+
+fn apply_tool_call_patch(calls: &mut [serde_json::Value], call_patch: &serde_json::Value) {
+    let Some(call_id) = call_patch.get("id").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(fields) = calls
+        .iter_mut()
+        .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(call_id))
+        .and_then(|c| c.as_object_mut())
+    else {
+        return;
+    };
+    if let Some(result) = call_patch.get("result") {
+        fields.insert("result".to_string(), result.clone());
+    }
+    if let Some(status) = call_patch
+        .get("status")
+        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+    {
+        fields.insert("status".to_string(), status.clone());
     }
 }
 
@@ -396,6 +410,7 @@ fn user_step(step_id: usize, ts: Option<&str>, message: String) -> Step {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
@@ -482,6 +497,7 @@ fn gemini_step(
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
@@ -797,5 +813,89 @@ mod tests {
         let extra = extract_private_metadata(&events, "proj");
         assert_eq!(extra["user_message_count"], serde_json::json!(1));
         assert_eq!(extra["project"], serde_json::json!("proj"));
+    }
+
+    #[test]
+    fn test_convert_patch_propagates_tool_call_status() {
+        let content = concat!(
+            "{\"sessionId\":\"s-patch-status\",\"projectHash\":\"h\"}\n",
+            "{\"id\":\"g1\",\"timestamp\":\"2026-10-22T09:00:02Z\",\"type\":\"gemini\",\"content\":\"running\",\"toolCalls\":[",
+            "{\"id\":\"tc-ok\",\"name\":\"run_shell_command\",\"args\":{\"command\":\"echo hi\"},\"status\":\"scheduled\"},",
+            "{\"id\":\"tc-err\",\"name\":\"run_shell_command\",\"args\":{\"command\":\"false\"},\"status\":\"scheduled\"},",
+            "{\"id\":\"tc-res-only\",\"name\":\"run_shell_command\",\"args\":{\"command\":\"pwd\"},\"status\":\"scheduled\"},",
+            "{\"id\":\"tc-unpatched\",\"name\":\"run_shell_command\",\"args\":{\"command\":\"sleep 1\"},\"status\":\"scheduled\"}",
+            "]}\n",
+            "{\"$patch\":{\"updates\":[{\"id\":\"g1\",\"toolCalls\":[",
+            "{\"id\":\"tc-ok\",\"status\":\"success\",\"result\":\"hi\\n\"},",
+            "{\"id\":\"tc-err\",\"status\":\"error\",\"result\":\"exit 1\"},",
+            "{\"id\":\"tc-res-only\",\"result\":\"/tmp\\n\"}",
+            "]}]}}\n",
+        );
+        let traj = convert_gemini_events(&load_jsonl_events(content), "gemini-cli").unwrap();
+        let obs = traj.steps[0].observation.as_ref().unwrap();
+        assert_eq!(obs.results.len(), 3);
+
+        assert_eq!(obs.results[0].source_call_id.as_deref(), Some("tc-ok"));
+        assert_eq!(obs.results[0].content, Some(serde_json::json!("hi")));
+        assert_eq!(
+            obs.results[0].extra.as_ref().unwrap()[EXTRA_IS_ERROR],
+            serde_json::json!(false)
+        );
+
+        assert_eq!(obs.results[1].source_call_id.as_deref(), Some("tc-err"));
+        assert_eq!(obs.results[1].content, Some(serde_json::json!("exit 1")));
+        assert_eq!(
+            obs.results[1].extra.as_ref().unwrap()[EXTRA_IS_ERROR],
+            serde_json::json!(true)
+        );
+
+        assert_eq!(
+            obs.results[2].source_call_id.as_deref(),
+            Some("tc-res-only")
+        );
+        assert_eq!(obs.results[2].content, Some(serde_json::json!("/tmp")));
+        assert!(obs.results[2].extra.is_none());
+    }
+
+    #[test]
+    fn test_convert_status_only_patch_updates_tool_call() {
+        let content = concat!(
+            "{\"sessionId\":\"s-status-only\",\"projectHash\":\"h\"}\n",
+            "{\"id\":\"g1\",\"timestamp\":\"2026-10-22T09:00:02Z\",\"type\":\"gemini\",\"content\":\"running\",\"toolCalls\":[",
+            "{\"id\":\"tc-1\",\"name\":\"run_shell_command\",\"args\":{\"command\":\"boom\"},\"status\":\"scheduled\"},",
+            "{\"id\":\"tc-2\",\"name\":\"run_shell_command\",\"args\":{\"command\":\"ls\"},\"status\":\"scheduled\"},",
+            "{\"id\":\"tc-3\",\"name\":\"run_shell_command\",\"args\":{\"command\":\"cancel\"},\"status\":\"scheduled\"}",
+            "]}\n",
+            // Result first, then status-only patch (direct shape), then null-status result update.
+            "{\"$patch\":{\"updates\":[{\"id\":\"g1\",\"toolCalls\":[{\"id\":\"tc-1\",\"result\":\"failed\"}]}]}}\n",
+            "{\"$patch\":{\"id\":\"g1\",\"toolCalls\":[{\"id\":\"tc-1\",\"status\":\"error\"}]}}\n",
+            "{\"$patch\":{\"id\":\"g1\",\"toolCalls\":[{\"id\":\"tc-1\",\"status\":null,\"result\":\"failed again\"}]}}\n",
+            // Status-only patch first (updates shape), then result-only patch.
+            "{\"$patch\":{\"updates\":[{\"id\":\"g1\",\"toolCalls\":[{\"id\":\"tc-2\",\"status\":\"executing\"}]}]}}\n",
+            "{\"$patch\":{\"updates\":[{\"id\":\"g1\",\"toolCalls\":[{\"id\":\"tc-2\",\"status\":\"success\"}]}]}}\n",
+            "{\"$patch\":{\"id\":\"g1\",\"toolCalls\":[{\"id\":\"tc-2\",\"result\":\"files\"}]}}\n",
+            // Status-only patch without any result must not fabricate an observation.
+            "{\"$patch\":{\"id\":\"g1\",\"toolCalls\":[{\"id\":\"tc-3\",\"status\":\"error\"}]}}\n",
+        );
+        let traj = convert_gemini_events(&load_jsonl_events(content), "gemini-cli").unwrap();
+        let obs = traj.steps[0].observation.as_ref().unwrap();
+        assert_eq!(obs.results.len(), 2);
+
+        assert_eq!(obs.results[0].source_call_id.as_deref(), Some("tc-1"));
+        assert_eq!(
+            obs.results[0].content,
+            Some(serde_json::json!("failed again"))
+        );
+        assert_eq!(
+            obs.results[0].extra.as_ref().unwrap()[EXTRA_IS_ERROR],
+            serde_json::json!(true)
+        );
+
+        assert_eq!(obs.results[1].source_call_id.as_deref(), Some("tc-2"));
+        assert_eq!(obs.results[1].content, Some(serde_json::json!("files")));
+        assert_eq!(
+            obs.results[1].extra.as_ref().unwrap()[EXTRA_IS_ERROR],
+            serde_json::json!(false)
+        );
     }
 }

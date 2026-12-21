@@ -8,12 +8,219 @@ Usage:
 """
 
 import json
+import math
 import os
+import re
 import shutil
 import stat
 import sys
+import tempfile
+import time
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
+
+
+class _JSONNumberError(ValueError):
+    """A number cannot be written back as JSON without changing its value."""
+
+
+def _reject_nonfinite(_token: str) -> None:
+    raise _JSONNumberError("non-finite JSON number")
+
+
+def _checked_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    # Compare decimal values as written. Binary 0.1 is inexact, but the JSON
+    # writer emits 0.1 again, so it and equivalent spellings are safe.
+    try:
+        original = Decimal(token)
+    except InvalidOperation:
+        raise _JSONNumberError("JSON number is out of range") from None
+    if original != Decimal(json.dumps(value)):
+        raise _JSONNumberError("JSON number would lose precision")
+    return value
+
+
+class _DuplicateKeyError(ValueError):
+    """Keep ambiguous settings out of the malformed-file recovery path."""
+
+
+def _unique_object(pairs: list) -> dict:
+    # The default decoder silently drops every occurrence except the last.
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateKeyError(f"duplicate JSON key {key!a}")
+        obj[key] = value
+    return obj
+
+
+def _checked_int(token: str) -> int:
+    # Python 3.11+ (and backported 3.8-3.10) rejects integer tokens exceeding
+    # sys.get_int_max_str_digits() with a bare ValueError instead of JSONDecodeError.
+    try:
+        return int(token)
+    except ValueError:
+        raise _JSONNumberError("JSON integer is out of range") from None
+
+
+_JSON_DECODE_OPTIONS = {
+    "object_pairs_hook": _unique_object,
+    "parse_constant": _reject_nonfinite,
+    "parse_float": _checked_float,
+    "parse_int": _checked_int,
+}
+
+
+class _SurrogateError(ValueError):
+    """Decoded JSON contains a string that cannot be saved as UTF-8."""
+
+
+def _validate_unicode(document):
+    # JSON escapes can decode to lone surrogates even in an ASCII file.
+    # Walk iteratively so valid deep arrays do not consume Python frames.
+    pending = [document]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise _SurrogateError("unpaired Unicode surrogate") from None
+
+
+def _backup_privately(src_path, dst_path):
+    """Copy ``src_path`` to ``dst_path`` via a private (0600) staging file and atomic replace."""
+    dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+    staging = None
+    fd = None
+    try:
+        with open(src_path, "rb") as src:
+            fd, staging = tempfile.mkstemp(
+                dir=dst_dir,
+                prefix=f".{os.path.basename(dst_path)}.",
+                suffix=".tmp",
+            )
+            with os.fdopen(fd, "wb") as dst:
+                fd = None
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+        os.replace(staging, dst_path)
+        staging = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging and os.path.exists(staging):
+            try:
+                os.remove(staging)
+            except OSError:
+                pass
+
+
+def _ensure_backup_writable(config_path: str, backup_path: str) -> bool:
+    """Abort if a regular recovery backup exists; return True when absent."""
+    # Regular .bak files hold earlier recovery copies and must not be replaced;
+    # symlinks are replaced atomically without following their target.
+    try:
+        st = os.lstat(backup_path)
+    except FileNotFoundError:
+        return True
+    except OSError as err:
+        print(f"ERROR: Cannot back up {config_path}: {err}", file=sys.stderr)
+        sys.exit(1)
+    if not stat.S_ISLNK(st.st_mode):
+        print(f"ERROR: Cannot back up {config_path}: backup already exists at {backup_path}; refusing to overwrite it", file=sys.stderr)
+        sys.exit(1)
+    return False
+
+
+def _try_merge_lock(target: str) -> int:
+    # Replacing the settings changes its inode. Keep the lock on an object
+    # that survives publication, even when the destination is initially absent.
+    parent = os.path.dirname(target)
+    if os.name == "nt":
+        # Delete on close also releases the reservation on process exit.
+        guard = os.path.join(parent, f".{os.path.basename(target)}.merge.lock")
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY
+        return os.open(guard, flags, 0o600)
+
+    import fcntl
+
+    # A directory lock leaves no stale file after a crash. Merges in the
+    # same directory share this short critical section on POSIX.
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _validate_config_path(config_path: str) -> None:
+    """Reject empty, whitespace-only, or NUL-containing config paths."""
+    if not isinstance(config_path, str) or not config_path.strip():
+        print("ERROR: Config path is required", file=sys.stderr)
+        sys.exit(1)
+    if "\x00" in config_path:
+        print("ERROR: Config path must not contain NUL bytes", file=sys.stderr)
+        sys.exit(1)
+
+
+def _reject_trailing_separator(config_path: str) -> None:
+    """Reject directory-style paths before realpath() strips trailing separators."""
+    separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    if config_path.endswith(separators):
+        print(
+            f"ERROR: Config path must be a file path, not a directory: {config_path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def _reject_unfollowable_dots(config_path: str) -> None:
+    """Reject "." and ".." that realpath() would collapse but open() cannot follow.
+
+    merge() writes to the realpath() of the config path but reads the path as
+    given. For "missing/../settings.json", "file/../settings.json" or
+    "settings.json/." the read finds nothing while the write lands on an
+    existing file, which would be replaced without its settings.
+    """
+    separators = os.sep + (os.altsep or "")
+    parts = re.split(f"[{re.escape(separators)}]", config_path)
+    if parts[-1] in (".", ".."):
+        print(
+            f"ERROR: Config path must be a file path, not a directory: {config_path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    for index, part in enumerate(parts):
+        if part not in (".", "..") or index == 0:
+            continue
+        # Like open(), "." and ".." need the path before them to be a directory.
+        # os.path.isdir() follows links, so a linked directory is fine.
+        prefix = os.sep.join(parts[:index]) or os.sep
+        if not os.path.isdir(prefix):
+            print(
+                "ERROR: Config path goes through a missing directory or a file: "
+                f"{config_path}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
 
 def merge(json_str, config_path):
@@ -23,10 +230,26 @@ def merge(json_str, config_path):
     the merge rewrites the whole file, so falling back would delete whatever
     the file held that is not `mcpServers`.
     """
+    _validate_config_path(config_path)
+    _reject_trailing_separator(config_path)
+    _reject_unfollowable_dots(config_path)
+
     try:
-        new = json.loads(json_str)
-    except json.JSONDecodeError as e:
+        new = json.loads(
+            json_str.removeprefix("\ufeff"), **_JSON_DECODE_OPTIONS
+        )
+        _validate_unicode(new)
+    except (
+        json.JSONDecodeError,
+        _DuplicateKeyError,
+        _JSONNumberError,
+        _SurrogateError,
+        RecursionError,
+    ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(new, dict):
+        print("ERROR: Input JSON is not an object", file=sys.stderr)
         sys.exit(1)
 
     servers = new.get("mcpServers", {})
@@ -36,13 +259,65 @@ def merge(json_str, config_path):
     if not servers:
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
+    # Reject the entire update before touching the settings or their backup.
+    if not _check_servers(servers, warn_unsupported=False, check_args=True):
+        sys.exit(1)
 
-    # Read existing config
+    # Follow an existing dotfile link, but replace a dangling link itself.
+    if os.path.islink(config_path) and not os.path.exists(config_path):
+        parent = os.path.realpath(os.path.dirname(config_path) or ".")
+        target = os.path.join(parent, os.path.basename(config_path))
+    else:
+        target = os.path.realpath(config_path)
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                lock = _try_merge_lock(target)
+                break
+            except (BlockingIOError, FileExistsError):
+                if time.monotonic() >= deadline:
+                    print(f"ERROR: Config busy: {config_path}", file=sys.stderr)
+                    sys.exit(1)
+                time.sleep(0.025)
+    except OSError as e:
+        print(f"ERROR: Cannot write {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        merged = _merge_locked(new, config_path, target)
+    finally:
+        os.close(lock)
+
+    try:
+        print(json.dumps(merged, indent=2, ensure_ascii=False))
+    except RecursionError as e:
+        print(f"ERROR: Cannot serialize {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"\nWritten to: {config_path}", file=sys.stderr)
+
+
+def _merge_locked(new: dict, config_path: str, target: str) -> dict:
+    """Read the current settings only after the preceding writer has finished."""
     existing = {}
+    backup_path = None
     if os.path.exists(config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                existing = json.load(f)
+            with open(config_path, "r", encoding="utf-8-sig") as f:
+                existing = json.load(f, **_JSON_DECODE_OPTIONS)
+            _validate_unicode(existing)
+        except (
+            _DuplicateKeyError,
+            _JSONNumberError,
+            _SurrogateError,
+            RecursionError,
+        ) as e:
+            print(
+                f"ERROR: {e} in {config_path}; refusing to overwrite it",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         except UnicodeDecodeError as e:
             # This merge rewrites the file, so an undecodable one is fatal:
             # the settings it holds may be ones this script cannot represent,
@@ -52,24 +327,22 @@ def merge(json_str, config_path):
             sys.exit(1)
         except json.JSONDecodeError as e:
             # Recoverable -- the caller can repair the JSON -- but the
-            # rewrite still replaces it, so keep the bytes and the mode it is
-            # about to take the place of. `copy2` is inside its own handler
-            # because an exception raised by a sibling clause is not caught by
-            # this try's other handlers.
+            # rewrite still replaces it, so preserve the raw bytes privately
+            # (`0600` from creation) and atomically via `os.replace` so a
+            # pre-existing `.bak` symlink cannot be overwritten with secrets.
+            # Validate the backup slot now, but defer writing until the new
+            # config is staged and synced so failed writes do not block retry.
             print(f"WARNING: Could not parse {config_path}: {e}", file=sys.stderr)
-            backup = f"{config_path}.bak"
-            try:
-                shutil.copy2(config_path, backup)
-            except OSError as backup_error:
-                print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
-                sys.exit(1)
-            print(f"WARNING: Original kept at {backup}", file=sys.stderr)
+            backup_path = f"{config_path}.bak"
+            _ensure_backup_writable(config_path, backup_path)
         except OSError as e:
             print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
             sys.exit(1)
 
     if not isinstance(existing, dict):
-        existing = {}
+        print(f"ERROR: Config in {config_path} is not a JSON object; refusing to overwrite it",
+              file=sys.stderr)
+        sys.exit(1)
 
     # Merge. A non-object mcpServers in the existing config follows the same
     # lenient policy as an unparseable config file: warn and start fresh.
@@ -78,60 +351,125 @@ def merge(json_str, config_path):
             print(f"WARNING: mcpServers in {config_path} is not an object; resetting it",
                   file=sys.stderr)
         existing["mcpServers"] = {}
-    existing["mcpServers"].update(servers)
+    existing["mcpServers"].update(new["mcpServers"])
 
     if "mcp" in new and isinstance(new["mcp"], dict):
-        if "mcp" not in existing:
+        if not isinstance(existing.get("mcp"), dict):
+            if "mcp" in existing:
+                print(
+                    f"WARNING: mcp in {config_path} is not an object; resetting it",
+                    file=sys.stderr,
+                )
             existing["mcp"] = {}
         existing["mcp"].update(new["mcp"])
+
+    # Pre-serialize before staging or replacing so a RecursionError on a
+    # parsable-but-deep structure fails cleanly with no .tmp or .bak left behind.
+    try:
+        json.dumps(existing, indent=2, ensure_ascii=False)
+    except RecursionError as e:
+        print(f"ERROR: Cannot serialize {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
 
     # Write. `open(config_path, "w")` truncates before it writes, so a failure
     # part-way would leave a half-written settings file in place of the
     # original; stage beside it and rename instead.
     # The rename publishes a new inode, so it also publishes that inode's
-    # mode: a fresh staging file is `0666 & ~umask`, which would collapse a
-    # 0600 config to 0644 on every merge. This file holds headers and `env`
-    # values, so carry the mode the user chose instead, and start a new file
-    # private rather than umask-default. `realpath` first, because renaming
-    # onto a symlink replaces the link and leaves its target behind.
-    target = os.path.realpath(config_path)
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    # mode: a fresh staging file must start private (`0600`) from creation via
+    # `mkstemp` before any headers or `env` secrets are written, avoiding both
+    # a pre-chmod world-readable window and a predictable `<target>.tmp` path.
+    target_dir = os.path.dirname(target) or "."
     try:
         keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
         keep_mode = 0o600
-    staging = f"{target}.tmp"
+    staging = None
+    fd = None
     try:
-        with open(staging, "w", encoding="utf-8") as f:
+        fd, staging = tempfile.mkstemp(
+            dir=target_dir,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
             json.dump(existing, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        os.chmod(staging, keep_mode)
-        os.replace(staging, target)
+            f.flush()
+            if keep_mode != 0o600 and hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), keep_mode)
+            os.fsync(f.fileno())
+        if keep_mode != 0o600 and not hasattr(os, "fchmod"):
+            os.chmod(staging, keep_mode)
+        backup_created = False
+        if backup_path is not None:
+            backup_created = _ensure_backup_writable(config_path, backup_path)
+            try:
+                _backup_privately(config_path, backup_path)
+            except OSError as backup_error:
+                print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
+                sys.exit(1)
+        try:
+            os.replace(staging, target)
+            staging = None
+        except OSError:
+            if backup_created:
+                try:
+                    os.remove(backup_path)
+                except OSError:
+                    pass
+            raise
+        if backup_path is not None:
+            print(f"WARNING: Original kept at {backup_path}", file=sys.stderr)
+    except RecursionError as e:
+        print(f"ERROR: Cannot serialize {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
     except OSError as e:
         print(f"ERROR: Cannot write {config_path}: {e}", file=sys.stderr)
         sys.exit(1)
     finally:
-        if os.path.exists(staging):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging and os.path.exists(staging):
             try:
                 os.remove(staging)
             except OSError:
                 pass
 
-    print(json.dumps(existing, indent=2, ensure_ascii=False))
-    print(f"\nWritten to: {config_path}", file=sys.stderr)
+    return existing
 
 
 def check(config_path):
     """Validate an existing config file."""
+    _validate_config_path(config_path)
+    _reject_trailing_separator(config_path)
+    _reject_unfollowable_dots(config_path)
     if not os.path.exists(config_path):
         print(f"ERROR: File not found: {config_path}", file=sys.stderr)
         sys.exit(1)
 
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        with open(config_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f, **_JSON_DECODE_OPTIONS)
+        _validate_unicode(data)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        _DuplicateKeyError,
+        _JSONNumberError,
+        _SurrogateError,
+        RecursionError,
+    ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as e:
+        print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(data, dict):
+        print("ERROR: Config is not a JSON object", file=sys.stderr)
         sys.exit(1)
 
     servers = data.get("mcpServers", {})
@@ -142,6 +480,41 @@ def check(config_path):
         print(f"No mcpServers in {config_path}")
         return
 
+    ok = _check_servers(servers, warn_unsupported=True, check_args=True)
+    if ok:
+        print(f"OK: {len(servers)} server(s) in {config_path}")
+    sys.exit(0 if ok else 1)
+
+
+def _valid_remote_address(value: str) -> bool:
+    """Check the literal HTTP(S) endpoint without resolving or contacting it."""
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        return False
+
+    # Copilot Shell expands $VAR and ${VAR} at runtime. A variable can
+    # supply the entire URL. Use stand-ins for host and port variables so
+    # a placeholder in a query cannot hide a malformed literal address.
+    value = value.strip()
+    variable = r"\$(?:\w+|\{[^}]+\})"
+    if re.match(variable, value):
+        return True
+    value = re.sub(r"\[" + variable + r"\]", "[::1]", value)
+    value = re.sub(variable, "1", value)
+
+    try:
+        parts = urlsplit(value)
+        # Accessing .port checks both the numeric form and the range.
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and not re.search(r"[\s\\]", parts.netloc)
+    )
+
+
+def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
@@ -158,31 +531,73 @@ def check(config_path):
             print(f"ERROR: [{name}] has multiple transport fields ({', '.join(has)}); "
                   f"use exactly one of command/httpUrl/url", file=sys.stderr)
             ok = False
+        elif has == ["command"]:
+            # JSON can represent NUL, but process launchers cannot pass it in argv.
+            command = cfg["command"]
+            if isinstance(command, str) and "\x00" in command:
+                print(f"ERROR: [{name}] command must not contain NUL", file=sys.stderr)
+                ok = False
+            args = cfg.get("args")
+            if isinstance(args, list) and any(
+                isinstance(arg, str) and "\x00" in arg for arg in args
+            ):
+                print(f"ERROR: [{name}] args must not contain NUL", file=sys.stderr)
+                ok = False
+        for field in has:
+            value = cfg[field]
+            if not isinstance(value, str) or not value.strip():
+                print(
+                    f"ERROR: [{name}] {field} must be a non-empty string "
+                    f"(got {type(value).__name__})",
+                    file=sys.stderr,
+                )
+                ok = False
+            elif field in ("httpUrl", "url") and not _valid_remote_address(value):
+                print(
+                    f"ERROR: [{name}] {field} must be an absolute HTTP(S) URL "
+                    "with a host and a valid optional port",
+                    file=sys.stderr,
+                )
+                ok = False
 
-        # No forbidden fields
-        bad = FORBIDDEN_FIELDS & cfg.keys()
-        if bad:
-            print(f"WARNING: [{name}] has unsupported fields: {bad}", file=sys.stderr)
+        if check_args and has == ["command"] and "args" in cfg:
+            args = cfg["args"]
+            if not isinstance(args, list) or not all(
+                isinstance(arg, str) for arg in args
+            ):
+                print(
+                    f"ERROR: [{name}] args must be an array of strings", file=sys.stderr
+                )
+                ok = False
 
-    if ok:
-        print(f"OK: {len(servers)} server(s) in {config_path}")
-    sys.exit(0 if ok else 1)
+        if warn_unsupported:
+            bad = FORBIDDEN_FIELDS & cfg.keys()
+            if bad:
+                print(
+                    f"WARNING: [{name}] has unsupported fields: {bad}", file=sys.stderr
+                )
+
+    return ok
 
 
 def main():
     args = sys.argv[1:]
-    if not args:
-        print(__doc__)
-        sys.exit(1)
+    if len(args) == 2 and args[0] == "--check":
+        _validate_config_path(args[1])
+        check(os.path.expanduser(args[1]))
+        return
 
-    if args[0] == "--check":
-        check(os.path.expanduser(args[1]) if len(args) > 1 else "")
-    elif len(args) >= 3 and args[1] == "--merge":
+    if len(args) == 3 and args[0] != "--check" and args[1] == "--merge":
+        _validate_config_path(args[2])
         merge(args[0], os.path.expanduser(args[2]))
-    else:
-        print(__doc__)
-        sys.exit(1)
+        return
+
+    print(__doc__)
+    sys.exit(1)
 
 
 if __name__ == "__main__":
+    # Preserve the host error policy while changing only the report encoding.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors=sys.stdout.errors)
     main()

@@ -130,9 +130,11 @@ expect_line "dry-run install keeps the resolved binary" \
 expect_line "dry-run install previews the marketplace tree" \
     "DRY-RUN: mkdir -p $AGENTS_DIR" "$dry_install_out"
 expect_line "dry-run install previews the plugin symlink" \
-    "DRY-RUN: ln -sfn $PLUGIN_SRC $PLUGIN_LINK" "$dry_install_out"
+    "DRY-RUN: ln -s $PLUGIN_SRC $PLUGIN_LINK" "$dry_install_out"
 expect_line "dry-run install previews the manifest write" \
     "DRY-RUN: write $AGENTS_DIR/marketplace.json" "$dry_install_out"
+expect_line "dry-run install previews the manifest ownership record" \
+    "hard link at $AGENTS_DIR/.tokenless-manifest" "$dry_install_out"
 expect_line "dry-run install previews the conditional marketplace removal" \
     "DRY-RUN: $CODEX_STUB plugin marketplace remove anolisa-tokenless (only when it is already registered)" "$dry_install_out"
 expect_line "dry-run install previews the marketplace registration" \
@@ -226,7 +228,7 @@ expect_line "dry-run uninstall previews the plugin removal" \
 expect_line "dry-run uninstall previews the marketplace removal" \
     "DRY-RUN: $CODEX_STUB plugin marketplace remove anolisa-tokenless (only when it is registered)" "$dry_uninstall_out"
 expect_line "dry-run uninstall previews the marketplace directory removal" \
-    "DRY-RUN: rm -rf $MARKETPLACE_DIR (only when it is there and the registration is confirmed gone)" "$dry_uninstall_out"
+    "DRY-RUN: remove only matching Tokenless files from $MARKETPLACE_DIR after deregistration" "$dry_uninstall_out"
 expect_line "dry-run uninstall previews the binary removal" \
     "DRY-RUN: rm -f $TOKENLESS_BIN (only when it is there; interactive mode asks first; without a terminal it is kept)" "$dry_uninstall_out"
 if [ -L "$PLUGIN_LINK" ] && [ -f "$TOKENLESS_BIN" ] && \
@@ -257,7 +259,7 @@ expect_line "a no-CLI dry run with config.toml naming tokenless keeps the tree" 
 expect_line "that preview still announces the binary removal" \
     "DRY-RUN: rm -f $TOKENLESS_BIN (only when it is there; interactive mode asks first; without a terminal it is kept)" "$mentioned_out"
 expect_no_line "that preview does not announce the directory removal" \
-    "rm -rf $MARKETPLACE_DIR" "$mentioned_out"
+    "remove only matching Tokenless files" "$mentioned_out"
 if [ -L "$PLUGIN_LINK" ]; then
     pass "the dry run kept the marketplace tree it said it would keep"
 else
@@ -279,13 +281,12 @@ fi
 # Restore the stub binary for the scenarios below.
 write_tokenless_stub
 
-# Without a record the real path does remove the directory, so the preview must
-# say so - that was the hidden `rm -rf` this branch used to omit.
+# Without a record the real path can clean up matching files.
 rm -f "$CONFIG_TOML"
 clean_out="$(env_for env ANOLISA_DRY_RUN=1 CODEX_BIN="$SANDBOX/bin/missing-codex" \
     bash "$UNINSTALL_SH" --non-interactive 2>&1)"
 expect_line "a no-CLI dry run without a record announces the directory removal" \
-    "DRY-RUN: rm -rf $MARKETPLACE_DIR (only when it is there), and the real run exits 0" "$clean_out"
+    "DRY-RUN: remove only matching Tokenless files from $MARKETPLACE_DIR" "$clean_out"
 expect_line "that preview announces the binary removal as well" \
     "DRY-RUN: rm -f $TOKENLESS_BIN (only when it is there; interactive mode asks first; without a terminal it is kept)" "$clean_out"
 if [ -L "$PLUGIN_LINK" ] && [ -f "$TOKENLESS_BIN" ]; then
@@ -304,6 +305,417 @@ if [ ! -e "$MARKETPLACE_DIR" ] && [ ! -e "$TOKENLESS_BIN" ]; then
     pass "uninstall removes the marketplace directory and the component binary"
 else
     fail "uninstall left the marketplace directory or the binary behind"
+fi
+
+# Only the generated pair belongs to this installation.
+write_tokenless_stub
+new_marketplace_case() {
+    XDG="$SANDBOX/xdg $1"
+    MARKETPLACE_DIR="$XDG/anolisa/codex-marketplace"
+    AGENTS_DIR="$MARKETPLACE_DIR/.agents/plugins"
+    PLUGIN_LINK="$MARKETPLACE_DIR/tokenless"
+    manifest="$AGENTS_DIR/marketplace.json"
+    mkdir -p "$AGENTS_DIR"
+}
+new_marketplace_case alias
+alias_dir="$SANDBOX/alias to codex"
+ln -s "$PLUGIN_SRC" "$alias_dir"
+if env_for bash "$alias_dir/scripts/install.sh" >/dev/null &&
+        env_for bash "$INSTALL_SH" >/dev/null &&
+        [[ "$(readlink "$PLUGIN_LINK")" == "$alias_dir" ]] &&
+        env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null &&
+        [[ ! -e "$MARKETPLACE_DIR" ]]; then
+    pass "install via alias, reuse and remove via physical path"
+else
+    fail "equivalent plugin paths were treated as foreign"
+fi
+new_marketplace_case orphan
+if env_for bash "$INSTALL_SH" >/dev/null && cp "$manifest" "$SANDBOX/generated.json" &&
+        rm "$PLUGIN_LINK" &&
+        env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null &&
+        [[ ! -e "$MARKETPLACE_DIR" ]]; then
+    pass "unchanged manifest is removed even when the plugin link is gone"
+else
+    fail "an orphaned generated manifest survived"
+fi
+
+new_marketplace_case copied
+cp "$SANDBOX/generated.json" "$manifest"
+if env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null 2>&1 &&
+        cmp -s "$manifest" "$SANDBOX/generated.json"; then
+    pass "a matching manifest copied into an unused marketplace survives"
+else
+    fail "a matching manifest was mistaken for an installed one"
+fi
+if env_for bash "$INSTALL_SH" >/dev/null &&
+        env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null 2>&1 &&
+        [[ ! -L "$PLUGIN_LINK" ]] && cmp -s "$manifest" "$SANDBOX/generated.json"; then
+    pass "reusing an existing manifest does not transfer ownership"
+else
+    fail "installation adopted or changed a local manifest"
+fi
+
+new_marketplace_case replaced
+if env_for bash "$INSTALL_SH" >/dev/null && rm "$PLUGIN_LINK" "$manifest" &&
+        cp "$SANDBOX/generated.json" "$manifest" &&
+        env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null 2>&1 &&
+        cmp -s "$manifest" "$SANDBOX/generated.json"; then
+    pass "a byte-identical replacement survives after the link is lost"
+else
+    fail "stale ownership evidence removed a replacement"
+fi
+
+new_marketplace_case repeat
+if env_for bash "$INSTALL_SH" >/dev/null && env_for bash "$INSTALL_SH" >/dev/null; then
+    pass "repeated installation accepts the generated marketplace"
+else
+    fail "repeated installation rejected its own marketplace"
+fi
+printf 'local notes' > "$MARKETPLACE_DIR/.notes"
+printf 'unrelated plugin' > "$AGENTS_DIR/other.json"
+if env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null 2>&1 &&
+        [[ ! -L "$PLUGIN_LINK" && ! -e "$manifest" ]] &&
+        [[ "$(cat "$MARKETPLACE_DIR/.notes")" == "local notes" ]] &&
+        [[ "$(cat "$AGENTS_DIR/other.json")" == "unrelated plugin" ]]; then
+    pass "confirmed removal prunes only generated files"
+else
+    fail "confirmed removal lost a local file or left managed files behind"
+fi
+
+check_conflict() {
+    local label="$1" before output dry_run
+    before="$(snapshot_log)"
+    for dry_run in 0 1; do
+        if output="$(env_for env ANOLISA_DRY_RUN="$dry_run" bash "$INSTALL_SH" 2>&1)" ||
+                [[ "$(snapshot_log)" != "$before" ]]; then
+            fail "$label: conflicting install reached Codex or reported success"
+        else
+            expect_line "$label: refuses conflict (dry run $dry_run)" \
+                "Conflicting Codex marketplace at $MARKETPLACE_DIR" "$output"
+        fi
+    done
+    if ! env_for env TOKENLESS_DEREGISTER_ONLY=1 CODEX_BIN="$SANDBOX/missing" \
+            bash "$UNINSTALL_SH" >/dev/null 2>&1; then
+        fail "$label: an unregistered local marketplace blocked deregistration"
+    fi
+}
+
+new_marketplace_case redirected-owner
+cp "$SANDBOX/generated.json" "$manifest"
+ln -s "$manifest" "$AGENTS_DIR/.tokenless-manifest"
+check_conflict "symlink posing as a manifest ownership record"
+if [[ -L "$AGENTS_DIR/.tokenless-manifest" && ! -L "$PLUGIN_LINK" ]] &&
+        cmp -s "$manifest" "$SANDBOX/generated.json"; then
+    pass "a symlink cannot claim a local manifest"
+else
+    fail "redirected ownership record changed the marketplace"
+fi
+
+new_marketplace_case file
+printf 'local file' > "$PLUGIN_LINK"
+check_conflict "regular file"
+if [[ -f "$PLUGIN_LINK" && "$(cat "$PLUGIN_LINK")" == "local file" && ! -e "$manifest" ]]; then
+    pass "ordinary file survives both operations without creating a manifest"
+else
+    fail "ordinary file overwritten or partial manifest written"
+fi
+
+new_marketplace_case dangling
+ln -s "$SANDBOX/another checkout" "$PLUGIN_LINK"
+check_conflict "foreign dangling link"
+if [[ "$(readlink "$PLUGIN_LINK")" == "$SANDBOX/another checkout" && ! -e "$manifest" ]]; then
+    pass "a foreign symlink survives"
+else
+    fail "foreign symlink replaced"
+fi
+
+new_marketplace_case custom
+printf '%s' '{"name":"anolisa-tokenless","plugins":[{"name":"local"}]}' > "$manifest"
+cp "$manifest" "$SANDBOX/original"
+check_conflict "custom manifest"
+if cmp -s "$manifest" "$SANDBOX/original" && [[ ! -L "$PLUGIN_LINK" ]]; then
+    pass "custom manifest survives without a partial link"
+else
+    fail "custom manifest changed or partial link created"
+fi
+
+new_marketplace_case edited
+cp "$SANDBOX/original" "$manifest"
+ln -s "$PLUGIN_SRC" "$PLUGIN_LINK"
+check_conflict "manifest edited after installation"
+if cmp -s "$manifest" "$SANDBOX/original" && [[ "$(readlink "$PLUGIN_LINK")" == "$PLUGIN_SRC" ]]; then
+    pass "an edited marketplace keeps its source link"
+else
+    fail "edited marketplace was partially pruned"
+fi
+
+new_marketplace_case linked
+ln -s "$SANDBOX/original" "$manifest"
+check_conflict "linked manifest"
+if [[ -L "$manifest" && ! -L "$PLUGIN_LINK" ]] &&
+        grep -Fq '"name":"local"' "$SANDBOX/original"; then
+    pass "linked manifest and its target survive"
+else
+    fail "linked manifest or target changed"
+fi
+
+new_marketplace_case redirected
+mv "$AGENTS_DIR" "$SANDBOX/external"
+ln -s "$SANDBOX/external" "$AGENTS_DIR"
+check_conflict "redirected metadata directory"
+if [[ -L "$AGENTS_DIR" && ! -L "$PLUGIN_LINK" && ! -e "$SANDBOX/external/marketplace.json" ]]; then
+    pass "redirected metadata directory is not populated"
+else
+    fail "redirected metadata directory was modified"
+fi
+
+rm -f "$AGENTS_DIR"
+mv "$SANDBOX/external" "$AGENTS_DIR"
+
+echo ""
+# HOME-derived discovery must never select a working-directory-relative CLI.
+# The fixture relocates only the two FHS probes into an owned temporary root;
+# separate controls exercise the unmodified helper with explicit/PATH pins.
+if python3 - "$ADAPTER_DIR/codex/scripts/_common.sh" <<'PY_CODEX_HOME'
+import os
+import json
+import pathlib
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SOURCE = pathlib.Path(sys.argv.pop(1)).resolve()
+
+
+class CodexDiscoveryHomeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="codex-home-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = pathlib.Path(self.temporary.name).resolve()
+        self.cwd = self.root / "cwd"
+        self.cwd.mkdir()
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        self.marker = self.root / "executed"
+        self.bash = shutil.which("bash")
+        self.assertTrue(self.bash, "bash is required for the discovery regression")
+        self.local_cli = self.root / "system-local" / "codex"
+        self.system_cli = self.root / "system-bin" / "codex"
+        source = SOURCE.read_text(encoding="utf-8")
+        # Both the command lookup and direct-path loop contain each FHS path.
+        for old, new in [("/usr/local/bin/codex", self.local_cli),
+                         ("/usr/bin/codex", self.system_cli)]:
+            self.assertEqual(source.count(old), 2)
+            source = source.replace(old, str(new))
+        self.helper = self.root / "common.sh"
+        self.helper.write_text(source, encoding="utf-8")
+        self.detector_source = SOURCE.parent / "detect.sh"
+        self.detector_local = self.root / "system-local" / "tokenless"
+        self.detector_system = self.root / "system-bin" / "tokenless"
+        detector = self.detector_source.read_text(encoding="utf-8")
+        for old, new in [("/usr/local/bin/tokenless", self.detector_local),
+                         ("/usr/bin/tokenless", self.detector_system)]:
+            probe = '        "' + old + '"'
+            self.assertEqual(detector.count(probe), 1)
+            detector = detector.replace(probe, '        "' + str(new) + '"')
+        self.detector = self.root / "detect.sh"
+        self.detector.write_text(detector, encoding="utf-8")
+        for name in ["cat", "grep", "head", "jq"]:
+            executable = shutil.which(name)
+            if executable:
+                (self.tools / name).symlink_to(executable)
+
+    def seed(self, path, identity):
+        path = path.resolve()
+        self.assertEqual(os.path.commonpath([str(self.root), str(path)]), str(self.root))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(identity)
+                        + " >> " + shlex.quote(str(self.marker))
+                        + "\nprintf 'canary:" + identity + ":%s\\n' \"$1\"\n",
+                        encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def seed_home(self, home):
+        base = pathlib.Path(home)
+        if not base.is_absolute():
+            base = self.cwd / base
+        return self.seed(base / ".local/bin/codex", "home")
+
+    def invoke(self, home, pin="", direct=False, raw=False):
+        self.clear_marker()
+        environment = dict(os.environ)
+        environment.update(PATH=str(self.tools), CODEX_BIN=pin)
+        if home is None:
+            environment.pop("HOME", None)
+        else:
+            environment["HOME"] = home
+        command = 'set -euo pipefail; source "$1"; '
+        if direct:
+            command += 'command() { if [[ "${1:-}" == "-v" ]]; then return 1; fi; builtin command "$@"; }; '
+        command += 'resolve_codex'
+        result = subprocess.run([self.bash, "-c", command, "codex-home-test", str(SOURCE if raw else self.helper)],
+                                cwd=str(self.cwd), env=environment, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, universal_newlines=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        selected = result.stdout.rstrip("\n")
+        canary = ""
+        if selected:
+            if "/" not in selected:
+                found = shutil.which(selected, path=environment["PATH"])
+                self.assertTrue(found, "selected command must resolve through the fixture PATH")
+                executable = pathlib.Path(found)
+            else:
+                executable = pathlib.Path(selected)
+            if not executable.is_absolute():
+                executable = self.cwd / executable
+            executable = executable.resolve()
+            # A baseline may name a real host binary: never execute it.
+            self.assertEqual(os.path.commonpath([str(self.root), str(executable)]),
+                             str(self.root), "refusing non-fixture executable: " + selected)
+            executed = subprocess.run([str(executable), "argument with spaces"], cwd=str(self.cwd),
+                                      env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      universal_newlines=True, check=False)
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            canary = executed.stdout
+        return selected, canary
+
+    def clear_marker(self):
+        if self.marker.exists():
+            self.marker.unlink()
+
+    def seed_tokenless(self, path, identity):
+        path = self.seed(path, identity)
+        path.write_text("#!/bin/sh\n[ \"${1:-}\" = --version ] || exit 2\n"
+                        + "printf '%s\\n' " + shlex.quote(identity) + " >> " + shlex.quote(str(self.marker))
+                        + "\nprintf 'tokenless 1.2.3\\n'\n", encoding="utf-8")
+        return path
+
+    def invoke_detector(self, home, raw=False):
+        self.clear_marker()
+        environment = dict(os.environ, PATH=str(self.tools))
+        if home is None:
+            environment.pop("HOME", None)
+        else:
+            environment["HOME"] = home
+        if home == "":
+            for suffix in [".local/bin/tokenless", ".local/share/anolisa/tokenless/tokenless", ".local/lib/anolisa/tokenless/tokenless"]:
+                self.assertFalse((pathlib.Path("/") / suffix).exists(), "fixture refuses an existing root fallback")
+        result = subprocess.run([self.bash, str(self.detector_source if raw else self.detector)],
+                                cwd=str(self.cwd), env=environment, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, universal_newlines=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_detection_ignores_each_relative_home_fallback(self):
+        for home in ["relative", "../sibling", "with spaces"]:
+            base = (self.cwd / home).resolve()
+            for suffix in [".local/bin/tokenless", ".local/share/anolisa/tokenless/tokenless", ".local/lib/anolisa/tokenless/tokenless"]:
+                with self.subTest(home=home, suffix=suffix):
+                    executable = self.seed_tokenless(base / suffix, "detector-home")
+                    try:
+                        self.assertEqual(self.invoke_detector(home), {"installed": False})
+                        self.assertFalse(self.marker.exists())
+                    finally:
+                        executable.unlink()
+
+    def test_detection_missing_home_is_read_only_and_fail_open(self):
+        for home in [None, ""]:
+            self.assertEqual(self.invoke_detector(home), {"installed": False})
+            self.assertFalse(self.marker.exists())
+
+    def test_detection_preserves_all_priorities_and_raw_path_lookup(self):
+        home = self.root / "absolute detector home"
+        user_bin = self.seed_tokenless(home / ".local/bin/tokenless", "user-bin")
+        user_share = self.seed_tokenless(home / ".local/share/anolisa/tokenless/tokenless", "user-share")
+        user_lib = self.seed_tokenless(home / ".local/lib/anolisa/tokenless/tokenless", "user-lib")
+        self.seed_tokenless(self.detector_local, "system-local")
+        self.seed_tokenless(self.detector_system, "system-bin")
+        path_cli = self.seed_tokenless(self.tools / "tokenless", "path")
+        for raw in [False, True]:
+            self.assertEqual(self.invoke_detector("relative", raw=raw),
+                             {"installed": True, "version": "1.2.3", "path": str(path_cli)})
+            self.assertEqual(self.marker.read_text(), "path\n")
+        path_cli.unlink()
+        for expected in [user_bin, self.detector_local, self.detector_system, user_share, user_lib]:
+            self.assertEqual(self.invoke_detector(str(home)),
+                             {"installed": True, "version": "1.2.3", "path": str(expected)})
+            expected.unlink()
+
+    def test_relative_home_never_executes_a_cwd_candidate(self):
+        for home in ["relative", "./relative", "relative/", "with spaces", "../sibling", "~/x", "C:\\fake", " /abs"]:
+            self.seed_home(home)
+            for direct in [False, True]:
+                with self.subTest(home=home, direct=direct):
+                    selected, canary = self.invoke(home, direct=direct)
+                    self.assertEqual((selected, canary), ("", ""), "selected executable: " + selected + " " + canary)
+                    self.assertFalse(self.marker.exists())
+
+    def test_unset_and_empty_home_do_not_crash(self):
+        for home in [None, ""]:
+            for direct in [False, True]:
+                with self.subTest(home=home, direct=direct):
+                    self.assertEqual(self.invoke(home, direct=direct), ("", ""))
+                    self.assertFalse(self.marker.exists())
+
+    def test_absolute_home_with_spaces_runs_the_cli(self):
+        home = str(self.root / "absolute home")
+        cli = self.seed_home(home)
+        for direct in [False, True]:
+            self.assertEqual(self.invoke(home, direct=direct),
+                             (str(cli), "canary:home:argument with spaces\n"))
+            self.assertEqual(self.marker.read_text(), "home\n")
+
+    def test_path_and_explicit_pin_remain_authoritative(self):
+        path_cli = self.seed(self.tools / "codex", "path")
+        pin = self.seed(self.root / "pinned cli", "pin")
+        home = str(self.root / "home")
+        self.seed_home(home)
+        for value in [None, "relative", home]:
+            self.assertEqual(self.invoke(value), ("codex", "canary:path:argument with spaces\n"))
+            self.assertEqual(self.invoke(value, pin="codex"), ("codex", "canary:path:argument with spaces\n"))
+            self.assertEqual(self.invoke(value, pin=str(pin)), (str(pin), "canary:pin:argument with spaces\n"))
+
+    def test_unusable_explicit_pin_does_not_fall_back(self):
+        self.seed(self.tools / "codex", "path")
+        home = str(self.root / "home")
+        self.seed_home(home)
+        for pin in ["missing-codex", str(self.root / "absent")]:
+            self.assertEqual(self.invoke(home, pin=pin), ("", ""))
+            self.assertFalse(self.marker.exists())
+
+    def test_codex_system_and_home_discovery_order(self):
+        home = str(self.root / "home")
+        for direct in [False, True]:
+            home_cli = self.seed_home(home)
+            self.seed(self.local_cli, "local")
+            self.seed(self.system_cli, "system")
+            system = [(self.local_cli, "local"), (self.system_cli, "system")]
+            order = [(home_cli, "home"), *system] if direct else [*system, (home_cli, "home")]
+            for expected, identity in order:
+                with self.subTest(direct=direct, identity=identity):
+                    self.assertEqual(self.invoke(home, direct=direct),
+                                     (str(expected), "canary:" + identity + ":argument with spaces\n"))
+                expected.unlink()
+
+    def test_unmodified_source_preserves_explicit_and_path_priority(self):
+        path_cli = self.seed(self.tools / "codex", "path")
+        pin = self.seed(self.root / "raw pinned cli", "pin")
+        self.assertEqual(self.invoke("relative", raw=True),
+                         ("codex", "canary:path:argument with spaces\n"))
+        self.assertEqual(self.invoke(None, pin=str(pin), raw=True),
+                         (str(pin), "canary:pin:argument with spaces\n"))
+
+
+unittest.main(verbosity=2)
+PY_CODEX_HOME
+then
+    pass "Codex discovery preserves HOME boundaries and resolution priority"
+else
+    fail "Codex discovery regression failed (requires python3; see diagnostics)"
 fi
 
 echo ""

@@ -711,6 +711,120 @@ fn approval_capture_turn_consent_selects_approve_turn_and_details() {
     );
 }
 
+#[test]
+fn approval_capture_details_shortcut_enter_preserves_action_identity() {
+    use crate::ui::{ApprovalActionSet, ApprovalPanelAction};
+
+    for action_set in [
+        ApprovalActionSet::Standard,
+        ApprovalActionSet::TurnConsent,
+        ApprovalActionSet::StandardHighRisk,
+        ApprovalActionSet::TurnConsentHighRisk,
+        ApprovalActionSet::Hook,
+    ] {
+        let capture = RawInputCapture::Approval {
+            id: "details-request".to_string(),
+            action_set,
+        };
+        for shortcut in *b"dD" {
+            for split in [false, true] {
+                let mut state = CardInputState::default();
+                state.apply_capture(&capture);
+                let events = if split {
+                    let mut events = state.consume(&capture, &[shortcut]);
+                    state.apply_capture(&capture);
+                    events.extend(state.consume(&capture, b"\n"));
+                    events
+                } else {
+                    state.consume(&capture, &[shortcut, b'\n'])
+                };
+                assert_eq!(
+                    events,
+                    vec![RawInputEvent::CardDetails("details-request".to_string()); 2],
+                    "{action_set:?}, shortcut={shortcut}, split={split}"
+                );
+                assert_eq!(
+                    action_set.action_at(state.selected),
+                    Some(ApprovalPanelAction::Details)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn approval_capture_details_shortcut_survives_queue_action_changes() {
+    use crate::ui::{ApprovalActionSet, ApprovalPanelAction};
+
+    for (before, after) in [
+        (ApprovalActionSet::Standard, ApprovalActionSet::TurnConsent),
+        (ApprovalActionSet::TurnConsent, ApprovalActionSet::Standard),
+        (
+            ApprovalActionSet::StandardHighRisk,
+            ApprovalActionSet::TurnConsentHighRisk,
+        ),
+    ] {
+        let mut capture = RawInputCapture::Approval {
+            id: "details-request".to_string(),
+            action_set: before,
+        };
+        let mut state = CardInputState::default();
+        state.apply_capture(&capture);
+        assert_eq!(
+            state.consume(&capture, b"d"),
+            vec![RawInputEvent::CardDetails("details-request".to_string())]
+        );
+        capture = RawInputCapture::Approval {
+            id: "details-request".to_string(),
+            action_set: after,
+        };
+        state.apply_capture(&capture);
+        assert_eq!(
+            state.consume(&capture, b"\n"),
+            vec![RawInputEvent::CardDetails("details-request".to_string())],
+            "{before:?} -> {after:?}"
+        );
+        let deny = after.action_index(ApprovalPanelAction::Deny).unwrap();
+        let details = after.action_index(ApprovalPanelAction::Details).unwrap();
+        assert_eq!(
+            state.consume(&capture, b"\x1b[C"),
+            vec![RawInputEvent::CardFocus(
+                "details-request".to_string(),
+                deny
+            )]
+        );
+        assert_eq!(
+            state.consume(&capture, b"\x1b[C\x1b[C"),
+            vec![RawInputEvent::CardFocus(
+                "details-request".to_string(),
+                details
+            )]
+        );
+    }
+}
+
+#[test]
+fn approval_capture_details_scroll_keeps_enter_bound_to_details() {
+    let capture = RawInputCapture::Approval {
+        id: "req-1".to_string(),
+        action_set: crate::ui::ApprovalActionSet::Standard,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+    let events = state.consume(&capture, b"d\x1b[B\x1b[A\n");
+    assert_eq!(
+        events,
+        vec![
+            RawInputEvent::CardDetails("req-1".to_string()),
+            RawInputEvent::CardDetailsScroll("req-1".to_string(), true),
+            RawInputEvent::CardDetailsScroll("req-1".to_string(), false),
+            RawInputEvent::CardDetails("req-1".to_string()),
+        ]
+    );
+    assert!(!super::events::releases_capture(&events[1]));
+    assert!(!super::events::releases_capture(&events[2]));
+}
+
 /// 已有焦点后新请求到达（Standard -> TurnConsent）：选择索引按动作值重映射，
 /// 回车提交的仍是切换前高亮的动作，而不是新动作集里同索引的动作。
 #[test]
@@ -1110,6 +1224,220 @@ fn draft_pasted_tab_is_inserted_as_data() {
         .next_back()
         .expect("paste must report a draft change");
     assert_eq!(changed, "第一行A\tB", "pasted tab must survive: {changed}");
+}
+
+#[test]
+fn draft_pasted_del_is_data_not_backspace() {
+    let capture = draft_capture();
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, _) = state.consume_split(&capture, b"\x1b[200~A\x7fB\x1b[201~");
+    let changed = events
+        .iter()
+        .filter_map(|event| match event {
+            RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("paste must report a draft change");
+    assert_eq!(
+        changed, "第一行AB",
+        "pasted DEL must not run backspace: {changed}"
+    );
+}
+
+#[test]
+fn draft_pasted_ctrl_u_is_data_not_line_kill() {
+    let capture = draft_capture();
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, _) = state.consume_split(&capture, b"\x1b[200~A\x15B\x1b[201~");
+    let changed = events
+        .iter()
+        .filter_map(|event| match event {
+            RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("paste must report a draft change");
+    assert_eq!(
+        changed, "第一行AB",
+        "pasted Ctrl+U must not kill the line: {changed}"
+    );
+}
+
+#[test]
+fn draft_pasted_bs_ctrl_a_and_ctrl_e_are_data() {
+    for (byte, before, expected) in [
+        (0x08, &b""[..], "第一行AB"),
+        (0x01, &b""[..], "第一行AB"),
+        (0x05, &b"\x01"[..], "AB第一行"),
+    ] {
+        let capture = draft_capture();
+        let mut state = CardInputState::default();
+        state.apply_capture(&capture);
+        let _ = state.consume(&capture, before);
+
+        let (events, _) = state.consume_split(
+            &capture,
+            &[b"\x1b[200~A".as_slice(), &[byte], b"B\x1b[201~"].concat(),
+        );
+        let changed = events
+            .iter()
+            .filter_map(|event| match event {
+                RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .next_back()
+            .expect("paste must report a draft change");
+        assert_eq!(changed, expected, "pasted byte {byte:#04x} ran an edit");
+    }
+}
+
+#[test]
+fn draft_pasted_ctrl_c_is_data_not_cancel() {
+    let capture = draft_capture();
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, _) = state.consume_split(&capture, b"\x1b[200~A\x03B\x1b[201~");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RawInputEvent::PromptDraftCancel { .. })),
+        "pasted Ctrl+C must not discard the draft: {events:?}"
+    );
+    let changed = events
+        .iter()
+        .filter_map(|event| match event {
+            RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("paste must report a draft change");
+    assert_eq!(changed, "第一行AB");
+}
+
+#[test]
+fn draft_pasted_esc_is_data_not_cancel() {
+    let capture = draft_capture();
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, _) = state.consume_split(&capture, b"\x1b[200~A\x1bZB\x1b[201~");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RawInputEvent::PromptDraftCancel { .. })),
+        "pasted ESC must not discard the draft: {events:?}"
+    );
+    let changed = events
+        .iter()
+        .filter_map(|event| match event {
+            RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("paste must report a draft change");
+    assert_eq!(changed, "第一行AZB");
+}
+
+#[test]
+fn text_question_pasted_del_keeps_typed_text() {
+    let capture = RawInputCapture::TextQuestion {
+        id: "auth@field-0-0".to_string(),
+        initial_text: "ab".to_string(),
+        secret: false,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let _ = state.consume(&capture, b"\x1b[200~\x7f\x1b[201~");
+    let events = state.consume(&capture, b"c\n");
+    assert_eq!(
+        events.last(),
+        Some(&RawInputEvent::CardAnswer("abc".to_string())),
+        "pasted DEL must not pop typed answer text: {events:?}"
+    );
+}
+
+#[test]
+fn text_question_pasted_ctrl_c_keeps_typed_text() {
+    let capture = RawInputCapture::TextQuestion {
+        id: "auth@field-0-0".to_string(),
+        initial_text: "ab".to_string(),
+        secret: false,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let mut events = state.consume(&capture, b"\x1b[200~\x03\x1b[201~");
+    events.extend(state.consume(&capture, b"c\n"));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RawInputEvent::QuestionAbort(_))),
+        "pasted Ctrl+C must not abort the question: {events:?}"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&RawInputEvent::CardAnswer("abc".to_string()))
+    );
+}
+
+#[test]
+fn text_question_pasted_trailing_esc_waits_for_closer() {
+    let capture = RawInputCapture::TextQuestion {
+        id: "auth@field-0-0".to_string(),
+        initial_text: String::new(),
+        secret: false,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, remainder) = state.consume_split(&capture, b"\x1b[200~A\x1b");
+    assert_eq!(
+        events,
+        vec![RawInputEvent::CardInput(
+            "auth@field-0-0".to_string(),
+            "A".to_string()
+        )]
+    );
+    assert!(remainder.is_empty());
+    let events = state.consume(&capture, b"[201~B\n");
+    assert_eq!(
+        events.last(),
+        Some(&RawInputEvent::CardAnswer("AB".to_string())),
+        "split paste closer must not cancel the question: {events:?}"
+    );
+}
+
+#[test]
+fn question_pasted_tab_does_not_move_focus() {
+    let capture = RawInputCapture::Question {
+        id: "q-1".to_string(),
+        option_count: 3,
+        selected: 0,
+        allow_free_text: true,
+        multiple: false,
+        secret: false,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let events = state.consume(&capture, b"\x1b[200~\t\x1b[201~");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RawInputEvent::CardFocus(_, _))),
+        "pasted Tab must not move question focus: {events:?}"
+    );
+    assert_eq!(
+        state.consume(&capture, b"answer\n").last(),
+        Some(&RawInputEvent::CardAnswer("answer".to_string()))
+    );
 }
 
 // CSI-u Backspace (#2150) edits the draft like 0x7f: one character per

@@ -29,6 +29,8 @@ description: One-click installation and configuration of Hermes Agent by Nous Re
 git --version   # 必须可用
 ```
 
+> `install.sh` 会直接校验 `git --version` 的退出状态与版本号输出；若检测到损坏的 `git` 二进制或未安装 Xcode Command Line Tools 的 macOS `/usr/bin/git` 占位 shim，会给出对应平台的安装指引并中止，避免误判为已就绪。
+
 ### 执行安装
 
 ```bash
@@ -53,6 +55,7 @@ hermes doctor      # 验证
 | `--full` | 安装所有 extras（daytona、playwright、WhatsApp 等） |
 | `--with-setup` | 安装完后启动配置向导 |
 | `--skip-tokenless` | 跳过 tokenless 插件自动安装 |
+| `--no-venv` | 不创建虚拟环境直接安装；安装后依次在 `PATH`、所选 Python 同级/`sysconfig` scripts 目录及 `~/.local/bin`（Termux 为 `$PREFIX/bin`）中定位 `hermes` 并补齐软链与 `PATH` |
 
 ### 首次配置
 
@@ -301,6 +304,7 @@ hermes gateway status  # 6. 检查网关
 
 **内置脚本**：
 - 默认改用 `uv pip install`
+- `install_uv()` 会校验 `PATH`、`~/.local/bin/uv` 与 `~/.cargo/bin/uv` 的 `--version` 退出码及非空版本输出；遇到损坏、空输出或非可执行路径时自动回退到下一个候选位置或官方安装脚本，并在安装后再次校验可用性
 - 默认最小安装（不含重型 extras），需要完整功能时加 `--full`：
   ```bash
   bash install.sh --full
@@ -308,7 +312,9 @@ hermes gateway status  # 6. 检查网关
 
 ### 坑 2：Python venv 重复安装（已内置优化）
 
-脚本已内置检查：若 venv 存在且 `pip check` 通过，自动跳过重建和依赖安装，无需手动处理。
+默认最小安装会复用通过检查的 venv。更新仓库时，如果 `pyproject.toml` 发生变化，脚本会在原环境中重新安装依赖。Termux 还会检查 `constraints-termux.txt` 的变化。若依赖声明已更新，但拉取分支、恢复本地修改或安装依赖时出错，解决问题后重新运行脚本即可补装。依赖声明未变且没有待重试的安装时，会跳过依赖安装。
+
+非 Termux 环境下显式指定 `--full` 时，脚本会复用健康的 venv，但仍尝试安装 `.[all]`。安装失败时仍按原流程回退，可能只安装核心包。
 
 ### npm 默认源超时（已内置优化）
 
@@ -413,6 +419,8 @@ hermes          # 启动对话验证
 | `~/.hermes/.env` | 密钥和 Token | API Key、Bot Token |
 | `~/.hermes/config.yaml` | 非密钥配置 | 模型、终端后端、平台设置 |
 | `~/.hermes/auth.json` | OAuth 凭证 | 自动刷新 token |
+
+> 通过 `--hermes-home <PATH>` 指定自定义数据目录时，若未单独传入 `--dir` 或 `HERMES_INSTALL_DIR`，源码默认检出至 `<PATH>/hermes-agent`，且安装过程中的子命令（技能同步、配置向导、网关及插件脚本）均继承解析后的 `HERMES_HOME`。
 
 ### 常用 CLI 命令
 

@@ -16,6 +16,7 @@
 
 import csv
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,24 @@ from swe_runner.trace_extraction.token_counting import count_tokens
 # ---------------------------------------------------------------------------
 # Unit tests for helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scale", [1, 1_000, 1_000_000, 1_000_000_000])
+def test_numeric_epoch_respects_trace_window(tmp_path, scale):
+    from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces
+
+    sessions = tmp_path / "profile" / "agents" / "case" / "sessions"
+    sessions.mkdir(parents=True)
+    epoch = 1_700_000_000
+    for offset in (-1, 0, 1):
+        message = {"role": "assistant", "content": "done", "usage": {"input": 1}}
+        event = {"type": "message", "timestamp": (epoch + offset) * scale, "message": message}
+        (sessions / f"run{offset}.jsonl").write_text(json.dumps(event), encoding="utf-8")
+
+    instant = epoch * 1_000_000_000
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=instant, end_ns=instant)
+    assert [trace["session_id"] for trace in traces] == ["run0"]
+    assert traces[0]["steps"][0]["timestamp_ns"] == instant
 
 
 class TestNsToIso:
@@ -154,6 +173,28 @@ class TestRecordOpenClawJsonlTracesInWindow:
         assert f"line={4 if position == 'middle' else 5}" in caplog.text
         for path, payload in originals.items():
             assert path.read_bytes() == payload
+
+    @pytest.mark.parametrize("separator", ["\n", "\u2028"], ids=["newline", "legacy"])
+    @pytest.mark.parametrize("limit", ["integer", "nesting"])
+    def test_jsonl_reader_recovers_after_decoder_limit(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, separator: str, limit: str
+    ) -> None:
+        from swe_runner.trace_extraction.openclaw_jsonl import _iter_jsonl
+
+        if limit == "integer":
+            digits = sys.get_int_max_str_digits()
+            if not digits:
+                pytest.skip("Python integer conversion limit is disabled")
+            value = "1" * (digits + 1)
+        else:
+            value = "[" * 10_000 + "]" * 10_000
+
+        path = tmp_path / "session.jsonl"
+        records = ['{"id":"before"}', '{"data":' + value + "}", '{"id":"after"}']
+        path.write_text(separator.join(records), encoding="utf-8")
+
+        assert list(_iter_jsonl(path)) == [{"id": "before"}, {"id": "after"}]
+        assert f"Skipping malformed OpenClaw JSONL line file={path} line=2 " in caplog.text
 
     def test_jsonl_reader_propagates_filesystem_errors(self, tmp_path: Path) -> None:
         from swe_runner.trace_extraction.openclaw_jsonl import _iter_jsonl
@@ -935,3 +976,46 @@ class TestTraceAnalysis:
         assert detail_dir.exists()
         assert not stale_file.exists()
         assert (detail_dir / "astropy__astropy-1.csv").exists()
+
+
+@pytest.mark.parametrize("invalid", [True, float("inf"), float("nan")])
+def test_usage_skips_invalid_numbers_before_valid_aliases(invalid):
+    from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
+
+    usage = _normalize_usage(
+        {"input": invalid, "input_tokens": 17, "cost": invalid, "estimatedCost": 0.25}
+    )
+    assert usage == {"input_tokens": 17, "cost": 0.25}
+
+
+def test_usage_overflow_does_not_break_trace_export():
+    from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
+
+    usage = _normalize_usage(json.loads('{"input":1e400,"output":3,"cost":1e400}'))
+    assert usage == {"input_tokens": 0, "output_tokens": 3}
+    json.dumps(usage, allow_nan=False)
+
+
+def test_unrepresentable_integer_cost_uses_valid_estimate():
+    from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
+
+    assert _normalize_usage({"cost": 10**400, "estimated_cost": 0.0}) == {"cost": 0.0}
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_blank_issue_id_uses_agent_instead_of_next_prompt_field(tmp_path, newline):
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "agents" / "django__django-12345" / "sessions" / "run.jsonl"
+    path.parent.mkdir(parents=True)
+    prompt = f"Repository: django/django{newline}Issue ID: \t{newline}Base Commit: abc"
+    messages = [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "done", "usage": {"input": 1}},
+    ]
+    path.write_text("\n".join(json.dumps({"type": "message", "message": msg}) for msg in messages))
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["issue_id"] == "django__django-12345"
+    assert extract_issue_id(prompt) is None

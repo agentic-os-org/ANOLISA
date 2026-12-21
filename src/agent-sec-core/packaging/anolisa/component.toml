@@ -2,7 +2,7 @@ manifest_version = 2
 
 [component]
 name = "sec-core"
-version = "1.2.1"
+version = "1.5.0"
 layer = "runtime"
 domain = "security"
 display_name = "Agent Security Core"
@@ -71,6 +71,12 @@ type = "executable"
 [[component.layout.files]]
 source = "bin/agent-sec-daemon-health"
 target = "{bindir}/agent-sec-daemon-health"
+mode = "0755"
+type = "executable"
+
+[[component.layout.files]]
+source = "bin/asc-sandbox-docker-guard"
+target = "{bindir}/asc-sandbox-docker-guard"
 mode = "0755"
 type = "executable"
 

@@ -1,10 +1,13 @@
 //! Execution and retirement contracts through real PAP persistence and public deployment ports.
 
+mod automatic;
+mod mixed_delivery;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +15,7 @@ use asc_credential_store::{CredentialId, CredentialStore, PairInput, ScopeId, Se
 use asc_pap::PapRepository;
 use asc_policy_repository::{BindingStateRepository, BindingStateWrite, WriteResult};
 use asc_policy_repository_sqlite::SqlitePolicyRepository;
-use asc_policy_target_contracts::TargetDeploymentClient;
+use asc_policy_target_contracts::{TargetDeploymentClient, TargetDeploymentClientFactory};
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::binding::{BindingStatus, PreparedBinding};
 use asc_policy_types::identifiers::{ResourceId, Revision};
@@ -33,6 +36,18 @@ const OTHER_REAL: &str = "ghp_9999999999abcdefghijABCDEFGHIJ012345";
 const FAKE: &str = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
 const UID: u32 = 4001;
 const CA: &str = "-----BEGIN CERTIFICATE-----\ngateway\n-----END CERTIFICATE-----\n";
+
+#[derive(Default)]
+struct TestClock(AtomicU64);
+impl asc_pcp::Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn factory(client: Arc<dyn TargetDeploymentClient>) -> Arc<dyn TargetDeploymentClientFactory> {
+    Arc::new(move || Ok(client.clone()))
+}
 
 struct TestProcess {
     parent: u32,
@@ -90,6 +105,8 @@ struct HostLog {
     on_scope_read: Option<(String, ScopeHook)>,
     // Root of the latest process-tree read, i.e. the Binding whose members are being checked.
     last_tree_root: u32,
+    // Suppress one descendant only in tree snapshots. The live parent remains visible.
+    omitted_tree_pid: Option<u32>,
 }
 #[derive(Clone, Default)]
 struct FakeHost(Arc<Mutex<HostLog>>);
@@ -122,7 +139,7 @@ impl Host for FakeHost {
     }
     fn user_groups(&self, uid: u32) -> Option<Vec<u32>> {
         let log = self.log();
-        (uid == UID || uid == 4002).then(|| {
+        (UID..=UID + 2).contains(&uid).then(|| {
             if log.active && log.owner_sensitive_on_start {
                 vec![uid, 0]
             } else {
@@ -174,6 +191,14 @@ impl Host for FakeHost {
             if matches!(log.failed_operation, Some("unroute" | "all")) {
                 return Err(GatewayError::unavailable("unroute failed"));
             }
+        } else if matches!(
+            log.failed_operation,
+            Some("next route install" | "publish routes")
+        ) {
+            if log.failed_operation == Some("next route install") {
+                log.failed_operation = None;
+            }
+            return Err(GatewayError::unavailable("route installation failed"));
         }
         log.installed_rules = (rules != crate::nft::render_delete()).then(|| rules.into());
         Ok(())
@@ -229,7 +254,7 @@ impl Host for FakeHost {
             pids.extend(
                 log.processes
                     .iter()
-                    .filter(|(_, p)| p.parent == parent)
+                    .filter(|(pid, p)| p.parent == parent && log.omitted_tree_pid != Some(**pid))
                     .map(|(pid, _)| *pid),
             );
             if pids.len() > crate::MAX_PROCESS_TREE {
@@ -249,6 +274,20 @@ impl Host for FakeHost {
             })
             .collect()
     }
+    fn has_ancestor(
+        &self,
+        member: &ProcessIdentity,
+        root: &ProcessIdentity,
+    ) -> Result<bool, GatewayError> {
+        self.verify_process(member)?;
+        self.verify_process(root)?;
+        let log = self.log();
+        let mut parent = log.processes[&member.pid].parent;
+        while parent != 0 && parent != root.pid {
+            parent = log.processes[&parent].parent;
+        }
+        Ok(parent == root.pid)
+    }
     fn scope_processes(&self, path: &str) -> Result<Vec<ProcessIdentity>, GatewayError> {
         let expected = format!("/{path}");
         let mut log = self.log();
@@ -263,7 +302,12 @@ impl Host for FakeHost {
         Ok(log
             .processes
             .iter()
-            .filter(|(_, p)| p.cgroup == expected)
+            .filter(|(_, p)| {
+                p.cgroup == expected
+                    || p.cgroup
+                        .strip_prefix(&expected)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
             .map(|(pid, p)| p.pin(*pid))
             .collect())
     }
@@ -432,7 +476,7 @@ impl Fixture {
         PolicySource::Cedar(asc_policy_types::cedar::CedarPolicySource {
             schema: asc_policy_types::cedar::CedarSchemaReference {
                 schema_id: ResourceId::new("seccore.system").unwrap(),
-                revision: Revision::new(2).unwrap(),
+                revision: Revision::new(3).unwrap(),
             },
             text: include_str!("../../asc-gateway-plan/policies/github.cedar")
                 .replace(
@@ -486,7 +530,7 @@ impl Fixture {
             let PolicySource::Cedar(source) = &template else {
                 unreachable!()
             };
-            let credential_bindings = asc_policy_cedar::credential_rules(source)
+            let credential_bindings = asc_policy_cedar::http::compile(source)
                 .unwrap()
                 .into_iter()
                 .map(|rule| asc_policy_types::policy::CredentialBinding {
@@ -495,6 +539,7 @@ impl Fixture {
                 })
                 .collect();
             PreparedPolicy {
+                deployment: None,
                 policy_id: ResourceId::new(format!("policy:{name}-{index}")).unwrap(),
                 revision: Revision::new(1).unwrap(),
                 policy_name: format!("{name}-{index}"),
@@ -533,7 +578,17 @@ impl Fixture {
             .map(process)
             .collect();
         self.repository
-            .sync_scope_instances(&scope.scope_id, &identities)
+            .sync_observed_scope_instances(
+                &scope.scope_id,
+                &identities,
+                &identities
+                    .iter()
+                    .map(|instance| (instance.clone(), UID))
+                    .collect(),
+                self.repository
+                    .automatic_scope_generation(&scope.scope_id)
+                    .unwrap(),
+            )
             .unwrap()
             .into_iter()
             .filter(|receipt| receipt.spec.scope.process.pid == pid)
@@ -558,13 +613,30 @@ impl Fixture {
             WriteResult::Applied(_)
         ));
     }
+    fn target_plan(binding: &PreparedBinding) -> TargetBindingPlan {
+        let PolicySource::Cedar(source) = &binding.policy.template else {
+            unreachable!()
+        };
+        let network = if let Some(selection) = &binding.policy.deployment {
+            asc_policy_cedar::deployment::selected_pst(source, selection).unwrap()
+        } else {
+            let syntax = asc_policy_cedar::pst(source).unwrap();
+            asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::Network).unwrap()
+        };
+        let plan = asc_gateway_plan::compile_binding(asc_gateway_plan::GatewayBindingView {
+            source: asc_gateway_plan::GatewayBindingSource::from_binding(binding),
+            schema: &source.schema,
+            credential_bindings: &binding.policy.credential_bindings,
+            network: &network,
+        })
+        .unwrap();
+        TargetBindingPlan {
+            format: GATEWAY_BINDING_FORMAT.into(),
+            content: serde_json::to_vec(&plan).unwrap(),
+        }
+    }
     fn prepared(client: &GatewayBindingClient, binding: &PreparedBinding) -> PreparedApply {
-        client
-            .prepare_apply(&TargetBindingPlan {
-                format: GATEWAY_BINDING_FORMAT.into(),
-                content: serde_json::to_vec(binding).unwrap(),
-            })
-            .unwrap()
+        client.prepare_apply(&Self::target_plan(binding)).unwrap()
     }
     fn remove_record(&self, binding: &PreparedBinding) {
         let current = self
@@ -801,6 +873,8 @@ fn version_two_root_only_attachments_load_and_all_shared_paths_are_validated() {
     fs::write(&file, serde_json::to_vec(&projection).unwrap()).unwrap();
     let state =
         crate::state::State::load(&fixture.config.state_dir, &fixture.config.ports).unwrap();
+    assert!(projection.get("releasedCgroups").is_none());
+    assert!(state.released_cgroups.is_empty());
     let id = ScopeId::new(scope.scope_id.as_str()).unwrap();
     assert_eq!(
         serde_json::to_value(&state.scopes[&id].bindings[&binding.binding_id]).unwrap(),
@@ -828,6 +902,38 @@ fn version_two_root_only_attachments_load_and_all_shared_paths_are_validated() {
             );
         } else {
             assert!(loaded.is_err(), "path={path}");
+        }
+    }
+}
+
+#[test]
+fn released_projection_rejects_root_uid_and_unsafe_paths() {
+    use crate::state::{STATE_FILE_NAME, State};
+
+    let fixture = Fixture::new();
+    let directory = &fixture.config.state_dir;
+    State::default().save(directory).unwrap();
+    let valid_path = "agent-sec.slice/agent-sec-instance-1-77-1.scope";
+    for (path, uid) in [
+        (valid_path, UID),
+        (valid_path, 0),
+        ("a/../b", UID),
+        ("/absolute", UID),
+    ] {
+        let mut projection = serde_json::to_value(State::default()).unwrap();
+        projection["releasedCgroups"] = serde_json::json!({
+            (path): { "uid": uid, "scopeId": "first", "process": process(77) }
+        });
+        fs::write(
+            directory.join(STATE_FILE_NAME),
+            serde_json::to_vec(&projection).unwrap(),
+        )
+        .unwrap();
+        let state = State::load(directory, &fixture.config.ports);
+        if path == valid_path && uid == UID {
+            assert_eq!(state.unwrap().released_cgroups[path].process, process(77));
+        } else {
+            assert_eq!(state.unwrap_err().kind(), GatewayErrorKind::Internal);
         }
     }
 }
@@ -1100,6 +1206,98 @@ fn canonical_snapshot_and_applying_phase_fence_side_effects() {
     stale.policy_snapshots[0].revision = Revision::new(2).unwrap();
     assert!(service.prepare_scope(&stale).is_err());
 }
+
+#[test]
+fn translated_network_content_and_source_identity_are_fenced_before_attachment() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let scope = fixture.scope("network-plan-fence", 1);
+    service.prepare_scope(&scope).unwrap();
+    let binding = fixture.instance(&scope, 77, &[]).remove(0);
+    let client = GatewayBindingClient::new(service);
+    let plan = Fixture::target_plan(&binding);
+    for fault in ["host", "header", "revision", "process"] {
+        let mut input: asc_gateway_plan::GatewayBindingPlan =
+            serde_json::from_slice(&plan.content).unwrap();
+        match fault {
+            "host" => input.network.rules[0].matcher.host = "other.example.com".into(),
+            "header" => input.network.rules[0].header = "X-Api-Key".into(),
+            "revision" => input.source.binding_revision = Revision::new(2).unwrap(),
+            "process" => input.source.scope.process.start_time += 1,
+            _ => unreachable!(),
+        }
+        let mut tampered = plan.clone();
+        tampered.content = serde_json::to_vec(&input).unwrap();
+        assert!(client.prepare_apply(&tampered).is_err(), "{fault}");
+        let mut prepared = Fixture::prepared(&client, &binding);
+        prepared.content = tampered.content;
+        assert!(client.create(&prepared).error.is_some(), "{fault}");
+        assert!(fixture.host.log().moves.is_empty());
+    }
+    let unprojected = TargetBindingPlan {
+        format: GATEWAY_BINDING_FORMAT.into(),
+        content: serde_json::to_vec(&binding).unwrap(),
+    };
+    assert!(client.prepare_apply(&unprojected).is_err());
+}
+
+#[test]
+fn one_mixed_policy_keeps_its_canonical_binding_through_gateway_deployment() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let template = fixture.source();
+    let PolicySource::Cedar(mut source) = template else {
+        unreachable!()
+    };
+    let credentials = asc_policy_cedar::http::compile(&source).unwrap();
+    source.text.push_str(
+        "\nforbid(principal, action == SecCore::Action::\"file.read\", resource) when { resource.path == \"/secret\" };",
+    );
+    let policy = fixture
+        .repository
+        .put_policy(&PreparedPolicy {
+            deployment: None,
+            policy_id: ResourceId::new("policy:mixed").unwrap(),
+            policy_name: "mixed".into(),
+            revision: Revision::new(1).unwrap(),
+            template: PolicySource::Cedar(source),
+            credential_bindings: credentials
+                .iter()
+                .map(|rule| asc_policy_types::policy::CredentialBinding {
+                    rule_id: rule.rule_id.clone(),
+                    pair_id: fixture.pair_id().as_str().into(),
+                })
+                .collect(),
+        })
+        .unwrap();
+    let scope = fixture
+        .repository
+        .put_scope(&PreparedScope {
+            scope_id: ResourceId::new("mixed").unwrap(),
+            selector: ScopeSelector::Process {
+                matcher: ProcessMatcher::Name {
+                    process_name: "worker".into(),
+                },
+            },
+            policy_snapshots: vec![policy.clone()],
+            owner_uid: Some(UID),
+            status: ScopeStatus::Active,
+        })
+        .unwrap();
+    service.prepare_scope(&scope).unwrap();
+    service.enable().unwrap();
+    let bindings = fixture.instance(&scope, 77, &[]);
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].policy, policy);
+    let client = GatewayBindingClient::new(service);
+    let prepared = Fixture::prepared(&client, &bindings[0]);
+    assert!(client.create(&prepared).error.is_none());
+    assert_eq!(fixture.rules().matches("counter redirect").count(), 1);
+    assert!(client.delete(&[prepared.target]).error.is_none());
+    assert!(!fixture.rules().contains("counter redirect"));
+}
 #[test]
 fn boot_namespace_start_uid_and_descendant_groups_are_verified_before_moves() {
     for fault in ["boot", "namespace", "start", "uid", "groups"] {
@@ -1130,10 +1328,7 @@ fn boot_namespace_start_uid_and_descendant_groups_are_verified_before_moves() {
             _ => unreachable!(),
         }
         let client = GatewayBindingClient::new(service);
-        let plan = TargetBindingPlan {
-            format: GATEWAY_BINDING_FORMAT.into(),
-            content: serde_json::to_vec(&binding).unwrap(),
-        };
+        let plan = Fixture::target_plan(&binding);
         let prepared = client.prepare_apply(&plan).unwrap();
         assert!(client.create(&prepared).error.is_some());
         assert!(fixture.host.log().moves.is_empty(), "{fault}");
@@ -1577,8 +1772,14 @@ fn overlapping_attachment_faults_preserve_sources_across_restart_and_retry() {
 
 #[test]
 fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_members() {
-    for fault in ["cross-scope", "orphan", "noncanonical", "unpinned"] {
-        let fixture = Fixture::new();
+    for fault in [
+        "cross-scope",
+        "orphan",
+        "deleting",
+        "deleting-during-validation",
+        "unpinned",
+    ] {
+        let fixture = Arc::new(Fixture::new());
         fixture.key(REAL);
         let service = fixture.service();
         let scope = fixture.scope("overlap-rejection", 1);
@@ -1613,7 +1814,17 @@ fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_memb
                 fixture.host.log().processes.get_mut(&79).unwrap().cgroup =
                     format!("/{}/agent-sec-instance-orphan.scope", fixture.config.slice);
             }
-            "noncanonical" => fixture.transition(&child, BindingStatus::Deleting),
+            "deleting" => fixture.transition(&child, BindingStatus::Deleting),
+            "deleting-during-validation" => {
+                let owner = fixture.clone();
+                fixture.host.log().on_scope_read = Some((
+                    source.clone(),
+                    Box::new(move |_| {
+                        owner.transition(&child, BindingStatus::Deleting);
+                        Ok(())
+                    }),
+                ));
+            }
             "unpinned" => fixture.host.log().processes.get_mut(&78).unwrap().start += 1,
             _ => unreachable!(),
         }
@@ -1621,7 +1832,16 @@ fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_memb
         let prepared = Fixture::prepared(&client, &binding);
         let before = fixture.host.log().moves.clone();
         let responsibilities = service.status(0).scopes;
-        assert!(client.create(&prepared).error.is_some(), "{fault}");
+        let error = client.create(&prepared).error.unwrap();
+        assert_eq!(
+            error.kind,
+            if matches!(fault, "deleting" | "deleting-during-validation") {
+                FailureKind::Retryable
+            } else {
+                FailureKind::Rejected
+            },
+            "{fault}"
+        );
         assert_eq!(fixture.host.log().moves, before, "{fault}");
         assert_eq!(fixture.host.log().processes[&78].cgroup, source, "{fault}");
         assert_eq!(service.status(0).scopes, responsibilities, "{fault}");
@@ -2825,7 +3045,7 @@ fn prepare_mixed_scope_with_failed_file_binding(
     let PolicySource::Cedar(source) = &template else {
         unreachable!()
     };
-    let credential_bindings = asc_policy_cedar::credential_rules(source)
+    let credential_bindings = asc_policy_cedar::http::compile(source)
         .unwrap()
         .into_iter()
         .map(|rule| asc_policy_types::policy::CredentialBinding {
@@ -2837,6 +3057,7 @@ fn prepare_mixed_scope_with_failed_file_binding(
     let credential = fixture
         .repository
         .put_policy(&PreparedPolicy {
+            deployment: None,
             policy_id: ResourceId::new("policy:mixed-credential").unwrap(),
             policy_name: "credential".into(),
             revision: Revision::new(1).unwrap(),

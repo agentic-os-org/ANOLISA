@@ -666,3 +666,69 @@ fn service_status_rejects_truncated_output() {
     };
     assert!(parse_systemctl_is_active("example", &output).is_none());
 }
+
+// These tests run once in the library: the binary target compiles the same
+// modules, so plain unit tests here would count toward the exact lib/bin
+// overlap the test-inventory audit caps (980). Wrapping them in
+// `library_tests!` keeps the coverage without growing that overlap.
+library_tests! {
+    fn os_release_fixture_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cosh-shell-os-release-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("fixture dir");
+        dir
+    }
+
+    #[test]
+    fn os_release_falls_back_to_vendor_copy_when_etc_is_missing() {
+        let dir = os_release_fixture_dir("fallback");
+        let primary = dir.join("etc-os-release");
+        let vendor = dir.join("usr-lib-os-release");
+        fs::write(&vendor, "PRETTY_NAME=\"Anolis OS 23\"\n").expect("vendor");
+
+        let content = read_os_release_from(&primary, &vendor).expect("vendor copy is read");
+        assert_eq!(
+            parse_os_release_pretty_name(&content).as_deref(),
+            Some("Anolis OS 23")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn os_release_prefers_etc_and_never_mixes_in_vendor_copy() {
+        let dir = os_release_fixture_dir("precedence");
+        let primary = dir.join("etc-os-release");
+        let vendor = dir.join("usr-lib-os-release");
+        fs::write(&primary, "NAME=\"Local\"\n").expect("primary");
+        fs::write(&vendor, "PRETTY_NAME=\"Vendor OS\"\n").expect("vendor");
+
+        let content = read_os_release_from(&primary, &vendor).expect("primary is read");
+        assert_eq!(parse_os_release_pretty_name(&content), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn os_release_is_absent_when_neither_file_exists() {
+        let dir = os_release_fixture_dir("absent");
+        assert_eq!(
+            read_os_release_from(&dir.join("etc-os-release"), &dir.join("usr-lib-os-release")),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn os_release_ignores_vendor_copy_when_etc_is_unreadable() {
+        let dir = os_release_fixture_dir("unreadable");
+        let primary = dir.join("etc-os-release");
+        let vendor = dir.join("usr-lib-os-release");
+        fs::create_dir(&primary).expect("primary is a directory");
+        fs::write(&vendor, "PRETTY_NAME=\"Vendor OS\"\n").expect("vendor");
+
+        assert_eq!(read_os_release_from(&primary, &vendor), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

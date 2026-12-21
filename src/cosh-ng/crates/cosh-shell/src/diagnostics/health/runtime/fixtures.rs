@@ -145,6 +145,22 @@ fn fixture_source(name: &str) -> Option<&'static str> {
         "linux-critical" | "critical" => Some(include_str!("../fixtures/linux-critical.health")),
         "linux-degraded" | "degraded" => Some(include_str!("../fixtures/linux-degraded.health")),
         "linux-partial" | "partial" => Some(include_str!("../fixtures/linux-partial.health")),
+        "linux-pressure" | "pressure" => Some(include_str!("../fixtures/linux-pressure.health")),
+        "linux-pressure-low" | "pressure-low" => {
+            Some(include_str!("../fixtures/linux-pressure-low.health"))
+        }
+        "linux-conntrack" | "conntrack" => Some(include_str!("../fixtures/linux-conntrack.health")),
+        "linux-conntrack-low" | "conntrack-low" => {
+            Some(include_str!("../fixtures/linux-conntrack-low.health"))
+        }
+        "linux-conntrack-zero" | "conntrack-zero" => {
+            Some(include_str!("../fixtures/linux-conntrack-zero.health"))
+        }
+        "linux-pids" | "pids" => Some(include_str!("../fixtures/linux-pids.health")),
+        "linux-fs-events" | "fs-events" => Some(include_str!("../fixtures/linux-fs-events.health")),
+        "linux-host-events" | "host-events" => {
+            Some(include_str!("../fixtures/linux-host-events.health"))
+        }
         _ => None,
     }
 }

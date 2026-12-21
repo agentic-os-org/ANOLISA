@@ -10,6 +10,7 @@ use super::CoshCoreAdapter;
 pub(super) const REGISTRY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const REGISTRY_MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const AUTH_CONFIGURE_TIMEOUT: Duration = Duration::from_secs(12);
+pub(super) const AUTH_LOGOUT_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub(super) fn guard_auth_params(
     mut params: Value,
@@ -82,17 +83,29 @@ impl CoshCoreAdapter {
         mut params: Value,
     ) -> Result<Value, RegistryQueryError> {
         params = guard_auth_params(params, domain == "auth" && self.guarded_auth_writes)?;
-        if domain == "auth" && matches!(action, "set_trial_preference" | "state") {
+        if domain == "auth"
+            && matches!(
+                action,
+                "set_trial_preference"
+                    | "state"
+                    | "oauth_state"
+                    | "oauth_commit_state"
+                    | "oauth_login_start"
+                    | "oauth_login_cancel"
+            )
+        {
             return self
                 .runtime
                 .registry_idle_query(action, params.clone(), || {
                     self.registry_query_short(domain, action, params)
                 });
         }
-        if domain == "auth" && action == "activate" {
-            return self.runtime.registry_activation_query(params.clone(), || {
-                self.registry_query_short(domain, action, params)
-            });
+        if domain == "auth" && matches!(action, "activate" | "oauth_logout") {
+            return self
+                .runtime
+                .registry_idle_query(action, params.clone(), || {
+                    self.registry_query_short(domain, action, params)
+                });
         }
         if domain == "auth" && action == "activate_trial" {
             return self
@@ -317,6 +330,9 @@ pub(super) fn extension_mutation_requires_reload(domain: &str, action: &str) -> 
 }
 
 pub(super) fn registry_timeout(domain: &str, action: &str) -> Duration {
+    if domain == "auth" && action == "oauth_logout" {
+        return AUTH_LOGOUT_TIMEOUT;
+    }
     if domain == "auth" && matches!(action, "configure" | "activate_trial") {
         return AUTH_CONFIGURE_TIMEOUT;
     }

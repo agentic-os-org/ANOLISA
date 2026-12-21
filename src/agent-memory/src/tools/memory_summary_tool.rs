@@ -4,14 +4,18 @@
 //! what the system remembers, how memories were created (auto vs manual),
 //! and which topics/categories dominate.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
 use crate::error::Result;
 use crate::service::MemoryService;
+
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 
 /// One entry in the recent memories list.
 #[derive(Debug, Serialize)]
@@ -22,6 +26,41 @@ pub struct MemorySummaryEntry {
     pub source: String,
     pub created_at: String,
 }
+
+// The normal display order puts the least desirable entry at the top of
+// the max-heap. The scan index preserves the old stable sort on exact ties.
+struct RecentCandidate {
+    time: Option<DateTime<Utc>>,
+    scan_index: usize,
+    entry: MemorySummaryEntry,
+}
+
+impl RecentCandidate {
+    fn key(&self) -> (&Option<DateTime<Utc>>, &str, &str) {
+        (&self.time, &self.entry.created_at, &self.entry.path)
+    }
+}
+
+impl Ord for RecentCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_created_at_descending(self.key(), other.key())
+            .then_with(|| self.scan_index.cmp(&other.scan_index))
+    }
+}
+
+impl PartialOrd for RecentCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RecentCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RecentCandidate {}
 
 /// Structured memory overview.
 #[derive(Debug, Serialize)]
@@ -48,24 +87,41 @@ pub struct MemorySummary {
     pub total_bytes: u64,
 }
 
-/// Simple frontmatter parser — extracts key: value pairs from YAML block.
-fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
-    let mut fm = HashMap::new();
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                if let Some((key, value)) = line.split_once(": ") {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"');
-                    // Skip list items and nested keys
-                    if !key.starts_with(' ') && !key.starts_with('-') {
-                        fm.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
-        }
+#[derive(Default)]
+struct SummaryScalars<'a> {
+    source: Option<&'a str>,
+    category: Option<&'a str>,
+    created_at: Option<&'a str>,
+    title: Option<&'a str>,
+}
+
+/// Borrow the four scalar fields that contribute to a summary.
+fn parse_summary_scalars(content: &str) -> SummaryScalars<'_> {
+    let mut fields = SummaryScalars::default();
+    // Retain the summary's scalar fence and quoting rules. AMA list fields
+    // use their own rules for CRLF, block items and quoted entries.
+    let Some((header, _)) = content
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---"))
+    else {
+        return fields;
+    };
+
+    for line in header.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let field = match key.trim() {
+            "source" => &mut fields.source,
+            "category" => &mut fields.category,
+            "created_at" => &mut fields.created_at,
+            "title" => &mut fields.title,
+            _ => continue,
+        };
+        *field = Some(value.trim().trim_matches('"'));
     }
-    fm
+
+    fields
 }
 
 /// Extract a list value from frontmatter (e.g. concepts: ["a", "b"]).
@@ -105,7 +161,7 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
 
     let mut concept_counts: HashMap<String, usize> = HashMap::new();
     let mut file_counts: HashMap<String, usize> = HashMap::new();
-    let mut all_entries: Vec<(String, MemorySummaryEntry)> = Vec::new(); // (created_at, entry)
+    let mut recent = BinaryHeap::<RecentCandidate>::new();
 
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
@@ -145,29 +201,25 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
         summary.total_bytes += file_size;
         summary.total_memories += 1;
 
-        let fm = parse_frontmatter_flat(&content);
+        let fields = parse_summary_scalars(&content);
 
         // Source tracking
-        let source = fm.get("source").cloned().unwrap_or_default();
-        match source.as_str() {
+        let source = fields.source.unwrap_or_default();
+        match source {
             "auto-consolidation" | "auto-capture" => summary.auto_created += 1,
             "manual-observe" | "manual-write" => summary.manual_created += 1,
             _ => summary.unknown_source += 1,
         }
         if !source.is_empty() {
-            *summary.by_source.entry(source.clone()).or_insert(0) += 1;
+            *summary.by_source.entry(source.to_owned()).or_insert(0) += 1;
         }
 
         // Category tracking
-        let category = fm.get("category").cloned().unwrap_or_else(|| {
-            // Infer from path: facts/<category>/...
-            rel_path
-                .split('/')
-                .nth(1)
-                .unwrap_or("uncategorized")
-                .to_string()
-        });
-        *summary.by_category.entry(category.clone()).or_insert(0) += 1;
+        // Infer a missing category from paths such as facts/<category>/...
+        let category = fields
+            .category
+            .unwrap_or_else(|| rel_path.split('/').nth(1).unwrap_or("uncategorized"));
+        *summary.by_category.entry(category.to_owned()).or_insert(0) += 1;
 
         // Import writes JSON arrays as block lists; use the export reader for
         // these fields without changing the scalar summary field semantics.
@@ -183,28 +235,40 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
             *file_counts.entry(file_ref).or_insert(0) += 1;
         }
 
-        // Collect for recent memories sorting
-        let created_at = fm.get("created_at").cloned().unwrap_or_default();
-        let title = fm.get("title").cloned().unwrap_or_else(|| rel_path.clone());
+        if recent_limit == 0 {
+            continue;
+        }
 
-        all_entries.push((
-            created_at.clone(),
-            MemorySummaryEntry {
+        // Compare borrowed fields before copying a potentially long title.
+        let created_at = fields.created_at.unwrap_or_default();
+        let time = parse_created_at(created_at);
+        if recent.len() == recent_limit {
+            let key = (&time, created_at, rel_path.as_str());
+            if recent
+                .peek()
+                .is_some_and(|last| !compare_created_at_descending(key, last.key()).is_lt())
+            {
+                continue;
+            }
+            recent.pop();
+        }
+        recent.push(RecentCandidate {
+            time,
+            scan_index: summary.total_memories,
+            entry: MemorySummaryEntry {
+                title: fields.title.unwrap_or(&rel_path).to_owned(),
+                category: category.to_owned(),
                 path: rel_path,
-                title,
-                category,
-                source,
-                created_at,
+                source: source.to_owned(),
+                created_at: created_at.to_owned(),
             },
-        ));
+        });
     }
 
-    // Sort by created_at descending, take top N
-    all_entries.sort_by(|a, b| b.0.cmp(&a.0));
-    summary.recent_memories = all_entries
+    summary.recent_memories = recent
+        .into_sorted_vec()
         .into_iter()
-        .take(recent_limit)
-        .map(|(_, entry)| entry)
+        .map(|candidate| candidate.entry)
         .collect();
 
     // Top concepts (sorted by count descending)
@@ -231,20 +295,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_frontmatter_basic() {
-        let content = "---\nid: abc\ncategory: lesson\nsource: auto-consolidation\ntitle: \"Test title\"\n---\nBody here";
-        let fm = parse_frontmatter_flat(content);
-        assert_eq!(fm.get("id").unwrap(), "abc");
-        assert_eq!(fm.get("category").unwrap(), "lesson");
-        assert_eq!(fm.get("source").unwrap(), "auto-consolidation");
-        assert_eq!(fm.get("title").unwrap(), "Test title");
+    fn parse_summary_scalars_keeps_legacy_field_rules() {
+        let content = concat!(
+            "---\nid: abc\ncategory: lesson\n  source: auto-consolidation\n",
+            "- source: ignored\ntitle: Earlier\n",
+            "title: \"Test: title\"\ncreated_at: 2026-12-01\n",
+            "---\nsource: body-only\ntitle: body-only",
+        );
+        let fields = parse_summary_scalars(content);
+        assert_eq!(fields.category, Some("lesson"));
+        assert_eq!(fields.source, Some("auto-consolidation"));
+        assert_eq!(fields.title, Some("Test: title"));
+        assert_eq!(fields.created_at, Some("2026-12-01"));
     }
 
     #[test]
-    fn parse_frontmatter_no_frontmatter() {
-        let content = "# Just a heading\nSome content";
-        let fm = parse_frontmatter_flat(content);
-        assert!(fm.is_empty());
+    fn parse_summary_scalars_requires_legacy_fences() {
+        let plain = "# Just a heading\ntitle: Body only";
+        let crlf = "---\r\ntitle: Legacy scalar reader skips CRLF\r\n---\r\n";
+        let incomplete = "---\ntitle: No closing fence\n";
+        for content in [plain, crlf, incomplete] {
+            assert_eq!(parse_summary_scalars(content).title, None);
+        }
+        assert_eq!(
+            parse_summary_scalars("---\ntitle: \"\"\n---").title,
+            Some("")
+        );
     }
 
     #[test]

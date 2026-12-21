@@ -2,7 +2,7 @@
 
 [中文版](README_zh.md)
 
-**LLM token optimization toolkit** — content-aware compression + command rewriting + diagnostics.
+**LLM token optimization toolkit** — content-aware compression + command rewriting + fact-guarded error-log compression.
 
 Token-Less combines complementary strategies to minimize LLM token consumption:
 
@@ -21,14 +21,14 @@ Agent adapters are available for:
 
 - **OpenClaw plugin** — delegates PreTool RTK rewriting and PostTool optimization to Protocol v2 Core, with conversation-scoped static-tool recovery.
 - **copilot-shell hook** — intercepts Shell commands via a PreToolUse hook and delegates to RTK for command rewriting + output filtering.
-- **Hermes Agent plugin** — delegates block-and-suggest command rewriting and model-bound result optimization to Core, with Marker-directed recovery through its shell tool.
+- **Hermes Agent plugin** — model-bound terminal and error-output optimization delegated to Core, with opt-in block-and-suggest command rewriting (`TOKENLESS_HERMES_PRETOOL_RTK=1`) and Marker-directed recovery through its shell tool.
 - **Qoder CLI plugin** — registered but hard-disabled Tool Ready, command rewriting, response compression, and Marker-directed recovery via Qoder's native hook system.
 - **Claude Code plugin** — RTK command rewriting, response/TOON compression, Marker-directed recovery, and registered but hard-disabled Tool Ready via Claude Code's official plugin marketplace.
-- **Codex plugin** — RTK command rewriting, environment-failure diagnostics, and registered but hard-disabled Tool Ready via Codex's native hook system.
+- **Codex plugin** — RTK command rewriting, retired PostTool environment diagnostics, and registered but hard-disabled Tool Ready via Codex's native hook system.
 - **OpenCode plugin** — response/TOON compression, Marker-directed recovery, registered but hard-disabled Tool Ready, and command rewriting via OpenCode's V1 local plugin API; Schema passes through without static recovery authorization.
 - **Qwen Code extension** — command rewriting and registered but hard-disabled Tool Ready; current host releases cannot replace post-tool output and skip the declared schema event.
 - **QwenPaw plugin** — schema compression, RTK command rewriting, response/TOON compression, and static-tool recovery through an AgentScope middleware registered by QwenPaw's plugin system; the plugin embeds the `anolisa_tokenless` wheel in-process.
-- **DeepSeek Harness plugin** — RTK retry suggestions, native response compression, Marker-directed recovery, and environment-error attribution through DSH's tool lifecycle.
+- **DeepSeek Harness plugin** — native response and command-error compression, opt-in RTK retry suggestions (`rtkEnabled: true`), and Marker-directed recovery through DSH's tool lifecycle.
 
 For framework developers, the Python SDK has a framework-neutral layer and an **AgentScope-specific
 layer**. Together they cover schema compression, RTK rewriting, response compression, TOON,
@@ -48,17 +48,37 @@ prefixes without Stash while preserving failed tasks, warnings, and record order
 [Gradle build output](../../docs/user-guide/en/tokenless/index.md#gradle-build-output)
 for scope boundaries, output reconstruction, and validation limits.
 
+CTest output reaching PostTool can share repeated `/` and `::` test-name prefixes and
+dot-leader padding across both serial `Start`/result blocks and `-j` parallel interleaved
+streams without Stash while preserving failing tests, diagnostics, summaries, and record
+order. See [CTest output](../../docs/user-guide/en/tokenless/index.md#ctest-output) for
+scope boundaries, output reconstruction, and validation limits.
+
+Ninja (`[k/N]`) and non-verbose CMake Unix Makefiles (`[PPP%]`) build progress reaching
+PostTool can share repeated action verbs, directory paths, and file suffixes without Stash
+while preserving compiler diagnostics, failures, and record order. See
+[CMake and Ninja build output](../../docs/user-guide/en/tokenless/index.md#cmake-and-ninja-build-output)
+for scope boundaries, output reconstruction, and validation limits.
+
+C/C++ compiler invocation streams from CMake (`VERBOSE=1`), Ninja (`-v`), and native GNU Make
+(`V=1`) across GCC and Clang reaching PostTool can also share repeated command flags,
+directory prefixes, and target suffixes without Stash while preserving diagnostics, failures,
+and handwritten short `Makefile` routing. See
+[C/C++ compiler invocation output](../../docs/user-guide/en/tokenless/index.md#cc-compiler-invocation-output)
+for scope boundaries, output reconstruction, and validation limits.
+
 ## Features
 
 | Capability | Savings indicator | Details |
 |---|---|---|
 | Schema compression | 47.3% on reference fixture | Compresses OpenAI Function Calling tool schemas |
 | Content-aware response compression | workload-dependent | Routes successful JSON through `JsonCompressor`; complete candidates retain all fields and empty values; those saving at least 15% take priority, while recoverable record arrays can be reduced to a 32-record base budget |
-| Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, pnpm, Go, Make/C, and generic command logs; pnpm also compacts recognized notification, dependency-list and decorative-bar layouts without recovery, retaining all task-relevant facts |
+| Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, Vitest, pnpm, Go, Make/C, and generic command logs; pnpm also compacts recognized notification, dependency-list and decorative-bar layouts without recovery, retaining all task-relevant facts |
 | Search path sharing | workload-dependent | Enabled by default: API search records and recognized native shell searches share consecutive paths; pure path lists from commands or APIs share a directory prefix, retaining every received path and byte. File reads skip the path-list strategy. Disable with `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` or SDK `search_path_sharing_enabled=False` |
-| Git Diff context cropping | workload-dependent | Enabled by default; disable with `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` or SDK `diff_compression_enabled=False`; preserves all changed lines, reduces context per hunk, and provides original recovery. Stable whole-Agent token savings have not been established |
+| Git Diff compression | workload-dependent | Enabled by default; disable with `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` or SDK `diff_compression_enabled=False`; handles Git diffs (`git diff`, `git show`, `git log -p`, inline `git format-patch`) and bare unified `diff -u` / `diff -ru`. Stage 1 losslessly strips unambiguous outer framing ANSI without Stash (colored Git diffs with residual SGR after outer framing cleanup pass through intact); Stage 2 preserves all changed lines, reduces distant context per hunk, and provides original recovery. Stable whole-Agent token savings have not been established |
 | Mixed-content region compression | workload-dependent | Opt in with `TOKENLESS_MIXED_CONTENT_ENABLED=1`; recognizes explicitly bounded typed regions — fenced `json`/`csv`/`tsv` code blocks and bracket-balanced bare JSON documents — in tool outputs that are neither a whole structured document nor handled by another domain, and compresses each region with the same compressor and policy as the standalone route. Surrounding text stays byte-for-byte, a region the compressor rejects stays verbatim, and a JSON region that selects TOON has its fence label updated. Disabled by default |
 | HTML page rendering | workload-dependent | Enabled by default: renders complete HTML documents from commands or APIs as Markdown, removes only enumerated non-content elements (scripts, styles, navigation, banners, footers, asides, form controls, media embeds) with counts in the view header, and provides original recovery; HTML inside JSON string values from the same sources renders supported rich-text subtrees in place as hybrid Markdown while preserving inline `<svg>`, JSON data `<script>` payloads, `data-*`/`aria-*` attributes, form state, and other local HTML semantics in place, keeping the JSON structure and rejecting values with hidden or illegible text or executable/external hazards; disable with `TOKENLESS_HTML_EXTRACTION_ENABLED=0` or SDK `html_extraction_enabled=False`; file reads pass through |
+| Browser snapshot re-encoding | workload-dependent | Enabled by default: losslessly re-encodes Playwright MCP accessibility snapshots from commands or APIs as TSV record tables, prunes redundant `cursor=pointer` on interactive roles, and shares repeated URL prefixes behind a legend only when characters and estimated tokens both decrease; wrappers, trailers, and every ref stay intact, unparseable input passes through whole, and the complete original stays retrievable through Stash. chrome-devtools-mcp uid snapshots are recognized but passed through unchanged, because their raw-quote serialization has no explicit record boundaries and cannot be decomposed losslessly; disable with `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` or SDK `browser_snapshot_enabled=False`; file reads pass through |
 | CSV/TSV table compression | workload-dependent | Preserves every cell and row/column order while compacting quoting and record separators; returns the original when there is no benefit. No row sampling or Stash writes. Requires a text replacement slot; file reads pass through |
 | Reversible compression (stash) | — | Omitted record collections and bounded values are stashed; supported agents run `tokenless retrieve HASH` or call their static Retrieve Tool when full data is needed |
 | TOON context compression | 17.6% on reference response | Encodes JSON to TOON format for LLMs; since TOON spec v4.4 this also covers nested record arrays and objects keyed by ID, which previously encoded larger than compact JSON |
@@ -66,14 +86,14 @@ for scope boundaries, output reconstruction, and validation limits.
 | Tool Ready | reduces retry waste | Legacy pre-call check, auto-fix, and blocking; hard-disabled |
 | OpenClaw plugin | — | RTK ✅, live PostTool ✅, static Retrieve ✅ with a conversation UUID; Schema unavailable |
 | copilot-shell hooks | — | Tool Ready ⛔ hard-disabled, Command rewriting ✅; Cosh-NG supports response compression and Marker-command recovery, while legacy copilot-shell passes PostTool through; Common BeforeModel passes schemas through without authorized Retrieve |
-| Hermes Agent plugin | — | Tool Ready ⛔ hard-disabled, Core-owned command rewriting/response/TOON ✅, Marker-command recovery ✅, Schema unavailable |
+| Hermes Agent plugin | — | Tool Ready ⛔ hard-disabled, Opt-in PreTool command rewriting (`TOKENLESS_HERMES_PRETOOL_RTK=1`), response/error-output/TOON ✅, Marker-command recovery ✅, Schema unavailable |
 | Qoder CLI plugin | — | Tool Ready ⛔ hard-disabled, Command rewriting ✅, Response compression ✅, Marker-command recovery ✅ |
 | Claude Code plugin | — | Tool Ready ⛔ hard-disabled, Command rewriting ✅, Response compression ✅, TOON ✅, Marker-command recovery ✅ on Claude Code 2.1.121 or newer |
-| Codex plugin | — | Tool Ready ⛔ hard-disabled, Command rewriting ✅, Environment diagnostics ✅, Response compression — protocol-blocked |
+| Codex plugin | — | Tool Ready ⛔ hard-disabled, PostTool diagnostics ⛔ retired, Command rewriting ✅, Response compression — protocol-blocked |
 | OpenCode plugin | — | Tool Ready ⛔ hard-disabled, Command rewriting ✅, Schema passthrough, Response compression ✅, TOON ✅, Marker-command recovery ✅ |
 | Qwen Code extension | — | Tool Ready ⛔ hard-disabled, Command rewriting ✅, Response/Schema replacement unavailable in current host |
 | QwenPaw plugin | — | Schema compression ✅, Command rewriting ✅, Response compression ✅, TOON ✅, Retrieve Tool recovery ✅ |
-| DeepSeek Harness plugin | — | RTK retry suggestions ✅, Response compression ✅, Marker-command recovery ✅, Environment-error attribution ✅ |
+| DeepSeek Harness plugin | — | Opt-in RTK retry suggestions (`rtkEnabled: true`), Response & error compression ✅, Marker-command recovery ✅ |
 | AgentScope framework integration | — | Schema ✅, RTK ✅, Response ✅, TOON ✅, Retrieval ✅ |
 | Zero runtime deps | — | Pure Rust, single static binary |
 
@@ -350,16 +370,9 @@ Agent adapters may apply separate pre-check thresholds; see the
 
 ### compress
 
-Shared Agent hooks send lifecycle requests to `tokenless compress`; only
-successful, non-bypassed PostTool JSON, CSV/TSV tables, and eligible command-output build logs
-enter the Runtime-owned Pipeline. Tool errors bypass compression and keep their
-original output while Core attaches environment-diagnostic context.
+Shared Agent hooks send lifecycle requests to `tokenless compress`; successful (or `exit_code`-opted failing) non-bypassed PostTool JSON, eligible build/test logs, and diffs enter the Runtime-owned Pipeline, while successful non-error inputs can also use CSV/TSV tables, HTML, browser snapshots, and mixed regions. Tool errors omitting `exit_code` and Level E1 hard/short errors bypass compression and keep their original output (`additional_context` environment-error attribution is retired and remains `None`), while longer failing results carrying `exit_code` enter fact-guarded Level E2 compression.
 
-PreTool leaves recognized Cargo, pytest, npm/Jest, Go, and Make build/test
-commands unchanged so their native output has a single PostTool owner. Other
-supported commands may be rewritten by RTK. Successful results enter PostTool only
-when complete execution receipts confirm unchanged output and PostTool supplies the exact
-registered execution command, preserving the original command's file-origin guards.
+Under the default `post_tool_replacement: "full_retrievable"` capability, PreTool leaves recognized Cargo, pytest, npm/Jest, Go, and Make build/test commands as well as native preview/search invocations (`find`, `head`, `tail`, `grep`, `rg`) unchanged across direct and built-in-wrapper spellings (`env -C`/`-S`, `timeout`, `time`, `nice`, `nohup`, `uv run`, etc.) so their output has a single PostTool owner. Hosts declaring `lossless_only` restrict native preservation to preview/search calls, and `none` disables PreTool exemptions so RTK rewriting applies. Other supported commands may be rewritten by RTK. Successful results enter PostTool only when complete execution receipts confirm unchanged output and PostTool supplies the exact registered execution command, preserving the original command's file-origin guards.
 
 Claude Code 2.1.121 or newer, Qoder CLI, OpenCode, and Cosh-NG can replace the
 live result. Their PostTool requests enable recovery when bare `tokenless`
@@ -372,6 +385,13 @@ cannot replace the result remain lossless-only. BeforeModel Schema compression
 still requires its separate authorized recovery capability. See the
 [CLI reference](../../docs/user-guide/en/tokenless/cli-reference.md#compress)
 for the request/response contract and an executable example.
+
+When an accepted `before_model` compression reuses an existing schema recovery
+payload, its statistics still record the emitted artifact and classify it as
+`retrievable`. Refreshing a payload does not make truncation lossless or transfer
+rollback ownership. Rejected candidates do not acquire emitted-artifact records;
+existing payloads remain available to earlier callers. Historical statistics are
+not rewritten by this correction.
 
 ### compress-schema
 
@@ -475,6 +495,15 @@ tokenless stats diff --session <session-id>
 tokenless stats diff --session <session-id> --tool-use-id <tool-use-id>
 tokenless stats diff 42 --json
 ```
+
+Summary gross savings cover the newest selected records (10,000 by default),
+excluding dry runs. If that window omits stored rows, retrieval costs and net
+savings are omitted because whole-history costs cannot be assigned to the
+window reliably. Text output explains the omission; JSON adds `summary_scope`
+with `records_selected`, `records_total` and `complete`, counted before dry-run
+exclusion. Complete windows retain retrieval and net totals. Counts, records
+and costs are read from one SQLite snapshot; no stored data is migrated.
+
 
 `stats summary --limit` must be a positive integer; `--limit 0` is rejected at
 parse time. `--compare` fails if either session has no records instead of
@@ -616,13 +645,15 @@ The plugin translates OpenClaw tool hooks and live result middleware into Protoc
 | Retrieve | `registerTool` / `llm_input` / `after_compaction` | Recovers visible markers through static `tokenless_retrieve`, isolated by conversation UUID; compaction revokes previous grants | ✅ Active |
 | Schema | — | Prompt hooks cannot replace model tool schemas | — |
 
-Core owns RTK execution, JSON detection, compaction, TOON selection, thresholds, diagnostics, and final
-arbitration. The plugin carries Core's per-call `output_optimization` from PreTool into the matching
-PostTool request. Core resumes processing only when complete execution receipts confirm unchanged
+Core owns RTK execution, JSON detection, compaction, TOON selection, thresholds, and final
+arbitration. PreTool explicitly reports `post_tool_replacement` (`full_retrievable`, `lossless_only`,
+or `none`) so Core can coordinate native command handling and RTK exemption. The plugin carries Core's
+per-call `output_optimization` from PreTool into the matching PostTool request and forwards integer
+`exit_code` for `command_output` error-log compression. Core resumes processing only when complete execution receipts confirm unchanged
 output and PostTool supplies the exact registered execution command, restoring the original command
 for file-origin checks; changed or unconfirmed output bypasses
 compression. RTK fallback accepts only lossless candidates. Other results can use the static
-`tokenless_retrieve` tool for HTML, Diff, log reduction, and JSON truncation. Keep this tool allowed
+`tokenless_retrieve` tool for HTML, Diff, browser snapshots, log reduction, and JSON truncation. Keep this tool allowed
 by the host's tool policy. Without the tool API or a conversation UUID, only lossless candidates apply.
 Prompt submission refreshes the allowed marker set. Compaction revokes old grants until the next
 prompt supplies retained history; newly compressed results remain immediately recoverable.
@@ -661,6 +692,14 @@ Options in `openclaw.plugin.json`:
 The previous response, TOON, skip-tool, and shell-tool configuration keys are removed; Core now
 owns those decisions.
 
+The separate optional `selective-claw` context engine persists the recall IDs of its latest
+successfully assembled context window. Its `expand_turn` tool can recover complete turns with
+matching archived roles and content after cache eviction or restart. The saved boundary keeps
+later appends out of the published turn. Turns without a usable anchor are missing after
+cache loss. Old window labels can silently resolve to different turns in
+the latest window, including across concurrent runs in one session. See the
+[context engine configuration and recall boundaries](../../docs/user-guide/en/tokenless/framework-integration.md#openclaw).
+
 ## Hermes Agent Plugin
 
 The plugin registers hooks at three Hermes events while Core owns the lifecycle policy:
@@ -668,17 +707,21 @@ The plugin registers hooks at three Hermes events while Core owns the lifecycle 
 | Strategy | Event | Action | Status |
 |---|---|---|---|
 | Tool Ready | `pre_tool_call` | Registered silent pass-through; no check, repair, context, or block | ⛔ Hard-disabled |
-| Command rewriting | `pre_tool_call` | Sends the command to Core, then blocks and suggests the returned RTK form | ✅ Active |
-| PostTool optimization | `transform_tool_result` | Sends the final model-bound result to Core and applies accepted output | ✅ Active |
+| Command rewriting | `pre_tool_call` | Opt-in (`TOKENLESS_HERMES_PRETOOL_RTK=1`); sends the command to Core, then blocks and suggests the returned RTK form | Opt-in (default off) |
+| PostTool optimization | `transform_tool_result` | Sends final model-bound terminal/error results (with `exit_code`) to Core and applies accepted output | ✅ Active |
 | Session tracking | `on_session_start` | Propagates agent/session IDs for stats recording | ✅ Active |
 | Schema compression | — | Hermes exposes no schema-transform seam | — |
 | Marker recovery | `transform_tool_result` | Labels a successful standalone `tokenless retrieve` shell result for the Core bypass | ✅ Active |
 
-**How command rewriting works in Hermes**: to remain compatible with Hermes releases that only
-support blocking, the plugin asks Core for a rewrite, blocks the original shell command, and tells
-the agent to retry with the returned command. The retry adds one tool-call round-trip. The final
-hook recognizes Core's attributed RTK wrapper from the command Hermes actually executed, so RTK
-output bypasses a second compression pass without correlating two different tool-call IDs.
+**How command rewriting works in Hermes**: PreTool RTK rewriting is disabled by default so shell
+calls do not incur an extra retry round trip. When `TOKENLESS_HERMES_PRETOOL_RTK=1` (or `true` /
+`yes`) is set, to remain compatible with Hermes releases that only support blocking, the plugin asks
+Core for a rewrite, blocks the original shell command, and tells the agent to retry with the
+returned command. The retry adds one tool-call round-trip. The final hook recognizes Core's
+attributed RTK wrapper from the command Hermes actually executed, so RTK output bypasses a second
+compression pass without correlating two different tool-call IDs. On failing terminal results
+without a host `error` envelope field, the plugin also forwards `exit_code`
+so Core can compress large diagnostic output while preserving facts cleanly.
 
 When compression omits recoverable data, the Marker tells Hermes to run
 `tokenless retrieve` through its existing shell tool. The adapter checks the
@@ -736,29 +779,22 @@ with `npm install -g anolisa-tokenless`. For source builds, follow the
 [Windows build instructions](../../docs/developer-guide/en/tokenless/windows.md#build-and-test-on-windows).
 Git Bash and WSL are not required.
 
-The Python adapter registers PowerShell hook commands and handles both Bash and
-PowerShell PreTool inputs. RTK decides which commands can be rewritten;
-unsupported commands pass through. PowerShell PostTool output uses the shared
-command-output policy, including RTK deduplication and file-content protection.
+The Python adapter registers the PowerShell `PostToolUse` hook. Bash and
+PowerShell commands run with their original arguments. PostTool uses the shared
+command-output policy and protects file content.
 See [Windows installation and validation](../../docs/user-guide/en/tokenless/framework-integration.md#qwenwork-windows-x64-local-mode).
 
 ## QwenWork Plugin (macOS)
 
 The `qwenwork` adapter targets QwenWorkCN (千问办公) native Bash and macOS workspace
-Shell sessions. PreToolUse rewrites both shell tool names; PostToolUse observes
-**all tools** and compresses eligible full results through the shared policy. Metadata-only callbacks from
+Shell sessions. It registers `PostToolUse` for **all tools** and compresses
+eligible full results through the shared policy. Metadata-only callbacks from
 `mcp_list`, `mcp_get`, or `mcp_call` pass through without replacing their real
-output; full MCP responses remain compressible. File-content protection and RTK
-deduplication remain unchanged. Statistics use `qwenwork`, independently of Qoder CLI, Qwen Code,
-and QwenPaw. QwenWork workspace Shell hooks use the system user's default
-`~/.tokenless` directory or a valid absolute `TOKENLESS_DATA_DIR` for databases
-and Pre/Post state; `$HOME` does not redirect the default. Invalid paths pass
-through without creating state. Existing workspace databases are not migrated.
-Shell sandbox restrictions can prevent RTK statistics and execution receipts
-from being saved while commands and host Hook compression still work.
-Installation/detection reports this limitation and the current process's data
-directory without testing sandbox access. RTK's native database retains
-its own path configuration.
+output, and full MCP responses can be compressed. Statistics use `qwenwork`.
+Workspace Shell hooks use the system user's `~/.tokenless` directory or a valid
+absolute `TOKENLESS_DATA_DIR` for databases. A recovery-only `PreToolUse` hook
+routes standalone `tokenless retrieve <hash>` commands to the bundled CLI when
+present. Retrieval opens the same Stash in read-only mode.
 
 After `anolisa install tokenless`, quit QwenWorkCN and explicitly sideload the plugin:
 
@@ -878,7 +914,7 @@ AgentScope middleware through `api.register_middleware` and a
 |---|---|---|---|
 | Schema compression | `on_model_call` | Compresses tool schemas and appends the retrieve tool | ✅ Active |
 | Command rewriting | `on_acting` | Rewrites `execute_shell_command` input via RTK after QwenPaw's approval step | ✅ Active |
-| Response + TOON compression | `on_acting` | Replaces text blocks of the tool result for QwenPaw's built-in tools; file readers and tools outside the built-in table pass through untouched | ✅ Active |
+| Response + TOON compression | `on_acting` | Replaces text blocks of tool results as `api_response` by default (including built-ins, MCP tools, skills, and custom plugins); explicit file-reading, media-viewing, and recall built-ins pass through untouched | ✅ Active |
 | Recovery | `tokenless_retrieve` tool | Restores omitted content from the hash in a visible recovery instruction | ✅ Active |
 
 ```bash
@@ -902,9 +938,12 @@ for the full reference.
 
 ## DeepSeek Harness Plugin
 
-The native DSH bundle sends replaceable single-text tool results through
-Tokenless PostTool Core on `tools/post-execute`. Core owns content detection,
-JSON compaction, TOON selection, acceptance, and environment-error diagnostics.
+The native DSH bundle defaults PreTool RTK (`tools/pre-execute`) to off (`rtkEnabled: false`); set
+`rtkEnabled: true` to opt into block-and-suggest RTK retry hints. On `tools/post-execute`, it sends
+replaceable single-text tool results — and replaceable non-`isError`, non-signaled, non-timed-out
+structured command failures — to Tokenless PostTool Core with `exit_code`.
+Core owns content detection, JSON compaction, error-log compression, TOON selection, and acceptance
+(environment-error attribution is retired).
 When a reduced response contains a Retrieve Marker, DSH can run the embedded
 `tokenless retrieve` command through its existing shell tool. The adapter
 classifies the successful standalone command from `exec.arguments.command` and
@@ -1050,8 +1089,7 @@ Retain the default one-hour stash TTL unless the application has a deliberate
 lifecycle policy, and do not expect retrieval across nodes.
 
 Both AgentScope adapters enable schema compression, RTK command rewriting,
-response compression, TOON, retrieval, environment-error guidance, and
-per-call attribution. The native wheel links TOON directly and runs rewritten
+response compression, TOON, retrieval, and per-call attribution. The native wheel links TOON directly and runs rewritten
 commands through its bundled `tokenless` executable; it does not search for
 system executables. Host objects and streaming chunks
 remain unchanged; only copied call arguments and final model-visible text are

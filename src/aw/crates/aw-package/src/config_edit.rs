@@ -9,6 +9,40 @@ use publication::Snapshot;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
+/// Reads exact configuration bytes under the editor's owned-file trust boundary.
+///
+/// This preserves the file, path, ACL and snapshot checks of
+/// [`ConfigurationEditor::open`] without parsing or rewriting the document.
+///
+/// # Errors
+/// Rejects unsupported deployment filesystems, unsafe paths, oversized files and concurrent changes.
+pub fn read_configuration_bytes(path: &Path) -> Result<Vec<u8>> {
+    publication::deployment_bytes(path)
+}
+
+/// Write a new private deployment snapshot without replacing an existing file.
+///
+/// # Errors
+/// Rejects invalid configuration, unsafe parent directories and existing destinations.
+pub fn write_deployment(path: &Path, bytes: &[u8]) -> Result<()> {
+    aw_config::Validator::new()
+        .and_then(|validator| validator.parse(bytes))
+        .map_err(configuration_error)?;
+    crate::filesystem::parent(path)?;
+    crate::filesystem::write_private(path, bytes)
+}
+
+/// Loads a validated document under the same private-file rules as `aw config show`.
+///
+/// # Errors
+/// Rejects unsafe paths, concurrent changes and invalid configuration.
+pub fn read_configuration(path: &Path) -> Result<aw_config::Configuration> {
+    let snapshot = publication::read(path)?;
+    aw_config::Validator::new()
+        .and_then(|validator| validator.parse(&snapshot.bytes))
+        .map_err(configuration_error)
+}
+
 /// A validated configuration snapshot and its unpublished edits.
 ///
 /// Mutations preserve unrelated values and omitted optional fields. Public fields

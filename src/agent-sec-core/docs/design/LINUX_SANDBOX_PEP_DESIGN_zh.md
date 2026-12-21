@@ -5,7 +5,7 @@
 
 ## 1. 范围与架构
 
-目标是复用现有 `linux-sandbox`，根据输入权限启动命令或 Agent，并返回实施和执行结果。CLI 直接接收权限集合；接入 PDP 时，由上层 PEP 完成授权、审批和回执，复用同一执行后端。首期支持文件只读、读写和禁止访问，网络 off/full，并扩展挂载级 noexec。权限在一次运行期间固定；不引入 Landlock，不提供目录 POSIX X 配置。
+目标是复用现有 `linux-sandbox`，根据输入权限启动命令或 Agent，并返回实施和执行结果。CLI 直接接收权限集合；接入 PDP 时，由上层 PEP 完成授权、审批和回执，复用同一执行后端。支持文件只读、读写和禁止访问、网络 off/full 和挂载级 noexec。权限在一次运行期间固定。Linux helper 可叠加默认关闭的 Landlock ABI 3 写入限制。
 
 ![Sandbox 授权与执行流程](assets/linux-sandbox-policy-flow.svg)
 
@@ -67,7 +67,7 @@ Authorizer 求值后合并规则，不引入集合编译器。可读别名留作
 已有对象继续绑定身份并在执行前核验。直接父目录缺失且无已有可写祖先覆盖目标时明确拒绝，
 报错包含目标、父目录及授权已有祖先或预先创建父目录的修正建议。悬空链接及无法表示的排除规则仍失败。
 扩大后的请求交由 PDP 用未改变的 PAP 策略评估，不扩大 PAP 的精确许可或授权后的有效权限；
-直接 `sandbox run` 则不经过 PDP。JSON 路径要求与已有文件的精确权限保持不变。
+直接 `sandbox run` 则不经过 PDP。JSON 与已有文件沿用原有权限语义，挂载路径还须满足下文的 canonical 要求。
 显式文件边界若有多个硬链接，在合并前拒绝，避免丢弃排除项后绕过后端已有的硬链接限制。
 对整棵子树生效的显式排除即使位于允许根之外也保留为 deny；PDP 保留请求的 deny 边界，
 PEP 拒绝丢失边界的有效权限，使后端执行前的递归硬链接检查仍然生效。包含获准子树的补集
@@ -136,6 +136,20 @@ Pull 从 evaluate 开始；Push 接收已绑定动作的 Decision，进入相同
 
 版本必须受支持，默认禁止未授权的文件访问，未知字段或冲突输入拒绝。首期 `rights` 仅含 read/write，W 包含 R；只读不承诺禁止执行。W 涵盖文件修改及目录内创建、删除、重命名。deny 优先于 allow，规则顺序或更深的路径不能越过明确禁止。`execution.deny_paths` 的实施边界见下节。
 
+OS 权限保持版本 1，为 deny 增加可选 `excluded_paths`，表示本条范围减去列出的后代目录子树，
+不构成授权，也不影响其他 deny。不含例外的规则仍遵循 deny 优先，使用例外需要支持该字段的
+CLI、helper 以及 PDP 路径中的 daemon，旧端通过未知字段校验拒绝此类输入。
+例外必须是已存在、canonical、互不重叠的严格后代目录；规则及例外
+合计受 1,024 个路径边界预算限制。Cedar 输入投影与 PDP 分别按 read/write 编译这些范围；
+PEP 把例外纳入路径身份绑定和权限上限校验，拒绝扩大例外、移除原有拒绝或增加有效权限。
+
+Linux 后端按父子层级安装挂载：通过 FD 固定获准子树，以私有 tmpfs 隐藏拒绝父目录，
+合成父目录和中间目录各自在创建 tmpfs 时设为仅可穿越。子树挂回后，各合成挂载单独设为只读，
+子挂载保留其授权读写。需要合成目录时，所有 bind 目标（包括 cwd 和程序）必须是 canonical 路径，
+无论规则是否含有例外。内层 helper 核验已安装的挂载和源对象身份后，再启动目标。
+显式拒绝范围的硬链接检查跳过该条例外子树，独立拒绝规则仍执行各自检查；
+被隐藏祖先的 noexec 继续覆盖恢复的可见子挂载。无法准确安装时拒绝执行。
+
 PDP 只转换文件精确路径、约定的目录前缀及启动时可固定的条件，有效权限不得超出申请范围、当前策略集授权范围。目录内的禁止范围和 advice 必须保留；不能用目录的一次 Allow 或当前文件枚举推导整棵子树授权。仅匹配目录本身的授权不能扩大为递归权限。依赖未来调用程序、操作类型等无法在启动时固定的限制，不能用本次启动参数代替；后端不能准确实施时返回 unsupported。
 
 PEP 解析路径并绑定执行环境，将对象事实随请求交给 PDP；Linux adaptor 在实施前核验实际对象。目录通路由后端提供，不另设 POSIX 遍历 ACL。权限不改变宿主 chmod，实际操作仍受宿主 DAC 等限制。
@@ -166,7 +180,7 @@ adaptor 根据命令、输入权限和实际能力形成 `ExecutionSpec`，涵�
 - **widened**：会扩大输入权限范围，禁止启动。
 - **unsupported**：无法实施或证明，禁止启动。
 
-执行后端不自行改变动作或补充权限；无法实施时返回调用方。是否重新向 PDP 申请由上层 PEP 决定。旧 CLI/JSON 通过兼容层保留原语义；外部格式的范围和优先级必须显式转换。
+执行后端不自行改变动作或补充权限；无法实施时返回调用方。是否重新向 PDP 申请由上层 PEP 决定。旧 CLI/JSON 保留原有权限优先级，也须满足当前后端的 canonical 挂载要求。外部格式的范围和优先级必须显式转换。
 
 ## 4. PDP 决策
 
@@ -174,7 +188,8 @@ PDP 的请求转换按请求类型复用，不按每个 PEP 建立 adaptor；不
 
 Cedar 接入以 [#9298](https://github.com/agentic-os-org/ANOLISA/pull/9298) 的 `asc-policy-cedar`、`PolicySource::Cedar` 和精确 schema 引用为基础，复用其 PST（公共语法树），还原 `PolicySet` 后由进程内 `cedar-policy::Authorizer` 求值。策略快照固定版本，Request 表达本次主体、动作、资源引用和 context，Entities 提供所引用对象的属性。
 
-共享 schema revision 1 支持 `Subject.agent_type`、主体条件、`process.spawn` 和约定的 `@advice`。OS 授权 PDP 对请求主体求值；AgentSight 使用 Scope/Binding 选择进程，拒绝带主体条件或注解的策略。
+OS 授权 PDP 对请求主体求值。AgentSight 使用 Scope/Binding 选择进程，文件规则转换时将
+`@id` 和经过校验的 `forbid` 文案作为元数据处理，详见[转换契约](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)。
 
 ### 4.1 程序调用与文件执行
 
@@ -194,6 +209,35 @@ Cedar 接入以 [#9298](https://github.com/agentic-os-org/ANOLISA/pull/9298) 的
 ### 4.2 五态与处理要求
 
 Cedar 给出每次查询的 Allow/Deny、原因规则 ID 和 diagnostics；PDP 结合调用授权、范围计算及相关 permit 的 advice，形成五态与有效权限。不能仅凭一次目录查询或 Cedar Allow 启动；advice 汇总也不能遗漏其他相关许可规则。
+
+PDP 通过 `evaluate_detailed` 向 daemon 返回决定和可选的 `Denial`。只有 DENY 带有结构化原因。
+RPC 仍通过 `Decision.reason` 返回可读文案，不回传内部规则标识、路径探针或 Cedar 诊断。
+导致拒绝的规则可提供[静态文案](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#cedar-policy-源码)。
+目录裁剪、未命中的规则和求值出错的规则均不贡献拒绝文案。
+
+daemon 将原因与原决定一起保存。回执校验通过后，`authorization_receipt.details.denial`
+中的 `message` 取自原决定，`reason_code` 区分以下情况。
+
+| 原因码 | 诊断依据 |
+|---|---|
+| `explicit_forbid` | `matched_rules` 记录导致拒绝的规则，启动检查合并两个视角 |
+| `missing_permission` | `actions` 列出缺少授权的操作，启动时任一视角获准即可满足该项 |
+| `evaluation_error` | `failed_rules` 记录 Cedar 报错的规则，构造查询失败时可为空 |
+| `unsupported_projection` | 无法将权限投影为可执行的沙箱约束 |
+| `invalid_transform` | 命令替换无效或存在冲突 |
+| `execution_restriction` | 请求中的启动限制阻止执行，例如初始程序位于 noexec 范围 |
+
+规则引用包含 `action`、`policy_id`、`revision` 和原始 `statement_id`。
+可选 `rule_id` 取自不超过 128 字节且满足拒绝文案显示要求的 `@id`。
+含控制字符、双向文本控制符或只含空白和零宽字符的标签会从回执中省略，策略仍按原规则求值。
+每次最多保存 16 条引用，`omitted_rules` 记录其余数量。
+回执沿用决定时的 `policy_version`，不重新求值，
+也不从调用方上报的 `result.error` 推断原因。未收到回执时不会单独写入拒绝事件。
+
+`sec.events.list` 和 `sec.events.get` 沿用 UID 查询范围，仅 root 可跨 UID 查询。
+daemon 根据已认证的调用方角色返回事件详情。`PolicyAdministrator` 可查看完整的
+`details.denial`，普通用户只能查看其中的 `reason_code`、`message` 和 `actions`。
+此过滤仅作用于查询响应，SQLite 和 JSONL 保留完整审计记录。
 
 advice 沿用 AGT 的 `warn / escalate / transform` JSON 结构，例如 `{"verdict":"escalate","reason":"approval_required"}`；transform 使用 `{"path":"$target.args","value":["--safe"]}` 结构。普通 permit 不能取消重叠规则的审批要求；带 advice 的 permit 本身也必须包含完整授权条件。
 
@@ -296,9 +340,9 @@ context 包含 execution_id、agent、launch 和 requested_permissions。
 OS 适配器要求 principal 为 `SecCore::Subject::"request"`、action 为
 `SecCore::Action::"process.spawn"`、resource 为与 launch.program 一致的 `SecCore::Process`。
 这表示一次 OS 启动授权；PDP 内部仍分别检查文件、进程与网络权限。
-context.agent 只含可选 agent_type；Cosh Hook 提供 cosh。当前不认证 Agent 身份或类型，
+context.agent 只含可选 agentType；Cosh Hook 提供 cosh。当前不认证 Agent 身份或类型，
 不要求 UID 登记或进程 Binding。策略通过 `principal is SecCore::Subject` 及
-`principal.agent_type` 条件匹配。个人主体 ID 的授权语义留待身份机制实现后细化。
+`principal.agentType` 条件匹配。个人主体 ID 的授权语义留待身份机制实现后细化。
 内核 peer UID 继续用于 claim/report 的凭据归属校验，不参与策略主体选择。
 命令与权限申请由 PEP 准备，获准结果绑定到完整请求摘要，执行前仍核验真实目标。
 通用信封可承载其它 consumer 的 context；当前 daemon 的求值、决定与执行链路仍只支持 OS，
@@ -352,7 +396,9 @@ RPC、PAP 当前版本读取和安全事件回执均已接入代码。本次拆�
 或故障处理，不能替代实际访问结果；安装成功、目标运行与回执写入分别验证。bubblewrap
 初始化中断的清理竞态仍保留为已知边界，不计为已通过。
 
-首期不包含 Landlock、完整文件 X 模型、目录 POSIX X 配置、意图识别算法、scanner 组合授权、AgentSight/Gateway PEP 实现、细粒度网络策略、运行中权限更新、后代进程逐次授权或任意 Cedar 策略的静态编译。
+Landlock 从最终挂载计划中取得可写对象，在内层 helper 内复核 device/inode 后以同一 FD 加规则。已有挂载承担只读例外，私有设备目录允许写；硬链接和已打开的 FD 仍遵循原有边界。探测通过后，规则安装错误阻断启动。
+
+首期不包含完整文件 X 模型、目录 POSIX X 配置、意图识别算法、scanner 组合授权、AgentSight/Gateway PEP 实现、细粒度网络策略、运行中权限更新、后代进程逐次授权或任意 Cedar 策略的静态编译。
 
 Cosh Hook 使用默认关闭的 `AGENT_SEC_COSH_SANDBOX_ALL_SHELL` 开关。开启 (`1/true`) 后，
 所有已接入的 `shell` / `run_shell_command` 原始命令（含 sudo）进入上层 PEP/PDP，明确
@@ -364,21 +410,47 @@ root 所有权及父目录安全属性必须有效；配置或依赖失败不降
 通过批准扩大权限。
 默认模板不得直接充当动态权限模式的运行时附加权限，以免隐式增加整个工作目录写权限。
 显式设置 `AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE=command` 后，Hook 将原始 command
-（含 sudo）和规范化 cwd 交给 `intent.propose_command`，不传用户任务。`candidate` 与
-`AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` 指定的 Cedar 预设通过
-`PermissionInput::with_runtime` 合并，保留 forbid，复用转换、调用校验和路径绑定。
-运行预设替代固定模板，其 cwd/tmp 许可和 Git 保护不自动继承。空候选仅申请运行预设；
+（含 sudo）和规范化 cwd 交给 `intent.propose_command`，不传用户任务。Rust Hook 将 Cedar
+候选、本次启动的只读基线及可选的 `AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` 预设
+合并后校验、绑定路径并提交 PDP。仅进入 cwd 的申请保存在 `execution.cwd_entry`，
+PDP 求值该路径的 file.read，Linux 后端在私有根中创建目录并挂入单独获批的对象。
+空候选只申请基线及显式追加项；
 澄清、异常和超时阻断，无隐式放权。caveats 显示到原生通知/审批说明。候选按调用临时存放
 并在 prepare 后清理；不写 PAP，finish 无需候选文件或固定模板。
 当前 PAP 集合的参与条件及独立授权配置移除见 Sandbox 指南；任务限制须实际参与
 请求策略集并以 forbid 或受约束的 permit 表达，不能依赖旧的分层交集语义。
 安装约束与回归见 DPROC-V2-SANDBOX-TEMPLATE-1。Hook 准备最终决定，
-通过 `authorization.claim(accept)` 在期限内接收；Cosh 原生 ask 后，前台执行入口用
+通过 `authorization.claim(accept)` 在期限内接收。默认由 Cosh 原生 ask 确认，前台执行入口用
 `claim(execute)` 一次性取回 daemon 保管的请求与决定，再调用 `PepRuntime::resume`。
 这一步不重新求值，也不把权限、环境或审批状态放进可修改的本地凭据。
 执行器正常结束时上报回执。Cosh NG 的 PostToolUse 在工具成功和失败后都会触发，已领取决定但缺少回执时记为结果未知。
 若其他前置 Hook 阻断，Cosh NG 不通知 sandbox。只有同一轮再次申请 sandbox 时才能回收该名额；若本轮就此结束，名额会保留到 daemon 重启。等待审批不设清理时限。
 原版 Cosh 中，同一次调用只由 sandbox Hook 改写命令。交接按 peer UID 隔离，daemon 重启后失效。
 Gateway/ACP 接入仍不包含在本期。
+
+在 command 模式中，可通过 [Guardian](../../../../docs/user-guide/zh/agent-sec-core/sandbox.md#guardian)
+委托本次沙箱审批。Guardian 和意图漂移共用 UserPromptSubmit 和 Stop 两个事件的处理入口，可独立启用。
+Guardian 绑定本轮原话，意图漂移保留已确认的会话目标。候选生成仍只接收命令与目录。
+只有 STEP_UP 交接进入复核。追加资源通过同一请求的 additional_permissions 传入，
+先经 PAP 投影，再要求确认。permission_removals 记录收紧的文件权限，即使同一请求还需要审批。
+没有通过审批的计划不能启动。
+auto 仅在复核通过时免去当前 Hook 的询问，shadow 保留人工审批。
+[asc-guardian](../../v2/crates/asc-guardian/src/lib.rs) 在首次复核时只根据用户任务提取操作类别和文件范围。
+逐字校验引用后按绑定缓存操作标记和路径约束，不缓存命令审批结果。缺少路径列表或无法核实禁止项时，
+不缓存本次提取结果并保留人工确认。更换绑定会隔离旧结果。
+对比 `requested_permissions`、`additional_permissions` 与最终计划。新增文件权限需要用户原话中对应的
+路径及操作。每项追加权限都需要独立的授权和必要性结论，缺项、重复或顺序不符均不能自动通过。
+[计划检查](../../v2/crates/asc-guardian/src/policy/plan.rs) 复用 PEP 的 Linux 启动依赖列表，
+检查已保存计划的读写范围、路径别名和网络目标。父目录写权限覆盖 `.git` 时按元数据写入处理。
+通过后在 pending 锁外
+等待提取并对照原始任务复核具体命令，复核总时限最多 20 秒。引用匹配仅验证来源，不能证明语义正确。
+[通用风险策略](../../v2/crates/asc-guardian/prompts/policy.md) 规定授权、风险和数据流判断标准，
+与[复核输入和输出协议](../../v2/crates/asc-guardian/prompts/reviewer.md) 编译成同一条系统提示词。
+[任务约束提取](../../v2/crates/asc-guardian/prompts/task.md) 只接收用户任务。
+多个公开 HTTPS 目标只可用于公开读取。目标缺失时转人工，不推断默认包源。远端变更仍要求单个明确目标。
+本地根据任务相关性、授权程度、风险、作用范围和网络数据流复核模型建议，返回前
+重新确认任务及交接仍有效。Guardian 复用 Intent 的模型提供方与并发预算，不读取 advice。
+已有 PDP 五态、权限上限和一次领取规则保持不变。依赖宿主正确标识用户输入，
+同 UID 的 session_id 与 run_id 只用于关联，不能证明调用方是 Cosh。
 
 参考：[Cedar 前端开发基线](https://github.com/agentic-os-org/ANOLISA/tree/af1bc18a99ba02e7d800eb8e940a6ba107075fe8/src/agent-sec-core/v2/crates/asc-policy-cedar) · [Codex 权限模型](https://github.com/openai/codex/blob/1c0c45bfc372fb7d7d581508fdef5eef8235eab7/codex-rs/protocol/src/permissions.rs) · [Claude Code sandbox](https://code.claude.com/docs/en/sandboxing) · [Cedar 授权规则](https://docs.cedarpolicy.com/auth/authorization.html) · [AGT advice](https://github.com/microsoft/agent-governance-toolkit/blob/70a4ab8e8a0434f481ba85a52ccf988a0572ceeb/policy-engine/spec/schema/cedar_advice.schema.json) · [Linux 挂载选项](https://man7.org/linux/man-pages/man2/mount.2.html) · [bubblewrap 挂载接口](https://github.com/containers/bubblewrap/blob/main/bwrap.xml)。

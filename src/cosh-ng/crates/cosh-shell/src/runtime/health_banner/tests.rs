@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::guide::GuideStore;
+use crate::config::guide::{ClaimDecision, ClaimRequest, GuideStore, InviteKind};
 use crate::diagnostics::health::{
     HealthFact, HealthFactCategory, HealthFactSource, HealthFactValue, HealthScanReport,
 };
@@ -237,6 +237,62 @@ fn suppressed_or_corrupt_primary_invitation_does_not_fall_back_to_generic_promot
 }
 
 #[test]
+fn declared_maintenance_suppresses_the_notice_card_but_keeps_facts() {
+    use crate::config::{HealthConfig, HealthLoginConfig, HealthMaintenanceConfig};
+    use crate::diagnostics::health::{HealthMessageId, HealthTryItem, HealthTryKind};
+    let (dir, store) = fixture();
+    let snapshot = store.snapshot(None).unwrap();
+    let mut report = report();
+    report.try_items.push(HealthTryItem {
+        id: "memory-primary".to_string(),
+        label_id: HealthMessageId::HealthTryAnalyzeMemoryPressure,
+        label_args: Default::default(),
+        prompt_id: Some(HealthMessageId::HealthPromptAnalyzeMemoryPressure),
+        prompt_args: Default::default(),
+        kind: HealthTryKind::AskAgent,
+        command: None,
+        reason_id: HealthMessageId::HealthTryReasonMemoryLow,
+        reason_args: Default::default(),
+        score: 100,
+        finding_id: String::new(),
+    });
+    report.login_config = Some(HealthLoginConfig {
+        health: HealthConfig {
+            maintenance: HealthMaintenanceConfig {
+                enabled: true,
+                reason: "planned failover drill".to_string(),
+                until_epoch_seconds: Some(2000),
+            },
+            ..HealthConfig::default()
+        },
+        language: "en-US".to_string(),
+        ai_enabled: true,
+    });
+    let renderer = RatatuiInlineRenderer::plain_with_width(80);
+    let suppressed = presentation::prepare(
+        &report,
+        &renderer,
+        (&store, None, &snapshot),
+        Language::EnUs,
+        true,
+        1000,
+    );
+    let text = suppressed.final_text(&store, None);
+    assert!(text.contains("42%"));
+    assert!(!text.contains("cosh --ask"));
+    let expired = presentation::prepare(
+        &report,
+        &renderer,
+        (&store, None, &snapshot),
+        Language::EnUs,
+        true,
+        3_000_000,
+    );
+    assert!(expired.final_text(&store, None).contains("cosh --ask"));
+    let _ = dir;
+}
+
+#[test]
 fn private_absolute_budget_rejects_expired_or_invalid_deadlines_without_rearming() {
     let mut options = Options {
         budget: Duration::from_millis(500),
@@ -445,6 +501,52 @@ fn management_commands_do_not_open_the_language_config() {
     assert!(
         opened.is_empty(),
         "management opened language config: {opened:?}"
+    );
+}
+
+#[test]
+fn visible_summary_repeats_the_full_entry_without_spending_the_login_invitation() {
+    let (_dir, store) = fixture();
+    let snapshot = store.snapshot(None).unwrap();
+    let report = report();
+    let renderer = RatatuiInlineRenderer::plain_with_width(80);
+    for now in [1000, 1001] {
+        let prepared = presentation::prepare(
+            &report,
+            &renderer,
+            (&store, None, &snapshot),
+            Language::EnUs,
+            true,
+            now,
+        );
+        let text = prepared.final_text(&store, None);
+        assert!(text.contains("Type cosh to ask AI"), "{now}: {text}");
+    }
+    // Read the claim state directly instead of inferring it from the wording:
+    // the visible summary must leave the login-entry invitation unspent.
+    let request = ClaimRequest {
+        kind: InviteKind::LoginEntry,
+        host: report.host.as_deref().unwrap_or("local"),
+        problem: "login-entry",
+        session: report.scan_id.as_str(),
+    };
+    let first = store.claim(None, &snapshot, request, 1002).unwrap();
+    assert!(
+        matches!(first, ClaimDecision::Claimed(_)),
+        "the visible summary spent the login-entry claim: {first:?}"
+    );
+    // Same request again: the claim machinery does suppress a second take, so
+    // the assertion above can actually fail.
+    let request = ClaimRequest {
+        kind: InviteKind::LoginEntry,
+        host: report.host.as_deref().unwrap_or("local"),
+        problem: "login-entry",
+        session: report.scan_id.as_str(),
+    };
+    let second = store.claim(None, &snapshot, request, 1003).unwrap();
+    assert!(
+        matches!(second, ClaimDecision::Suppressed),
+        "a second take must be suppressed, otherwise the check above is vacuous: {second:?}"
     );
 }
 

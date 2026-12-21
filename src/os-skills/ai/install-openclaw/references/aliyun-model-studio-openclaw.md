@@ -29,6 +29,8 @@ Do not use the OpenAI-compatible `/compatible-mode/v1` endpoints for OpenClaw un
 - Coding Plan uses the Coding Plan dedicated API key from the Coding Plan console, formatted like `sk-sp-xxxxx`.
 - Token Plan uses the Token Plan team dedicated API key and the token-plan Base URL.
 - A 401 usually means the key is invalid, expired, copied with whitespace, or mismatched with the selected billing endpoint.
+- `install_openclaw.py` trims leading/trailing whitespace from CLI and environment API keys and treats whitespace-only candidates as empty so fallback sources still run.
+- Keys with embedded whitespace or control characters (`\r`, `\n`, `\x00`) are rejected before writing `openclaw.json` or sending `x-api-key` preflight headers.
 - Do not select Coding Plan or Token Plan only by looking at the raw key string.
   If the user only gives a normal DashScope/百炼 key and does not name a plan,
   use pay-as-you-go.
@@ -59,6 +61,12 @@ The help-center examples set:
 ```
 
 This is only suitable for local single-machine use. For shared or remote access, run `openclaw doctor --fix` to configure token auth.
+
+During local setup, the installer reads cached operator state from
+`identity/device-auth.json` and `devices/paired.json` directly inside its
+`OSError` handlers rather than calling `Path.exists()` first. Missing files,
+broken symlinks, and unreadable or unsearchable cache directories are treated
+as absent instead of failing before the gateway write-scope smoke test runs.
 
 ## Model Sets
 
@@ -106,3 +114,7 @@ Do not replace the whole `~/.openclaw/openclaw.json` on machines that may alread
 - `agents.defaults.model.primary`
 - `agents.defaults.models.<providerId>/<model>`
 - local gateway fields when requested
+- identifier rules: `install_openclaw.py` trims `--provider-id`, `--model-id`, and each `--extra-model` value, rejecting empty or whitespace-only IDs, `--provider-id` values containing `/`, and model flags whose segment after `<provider>/` is empty or whitespace-only
+- skill directory rules: `install_openclaw.py` omits `skills.load.extraDirs` when `--skills-extra-dir` yields no non-empty paths, and preserves existing `skills.load.extraDirs` when a config merge supplies an empty, empty-element, or non-string `extraDirs` value
+- base URL rules: `install_openclaw.py` trims leading and trailing whitespace from non-empty `--base-url` overrides (an explicit empty `--base-url ""` falls back to the billing plan default) and rejects whitespace-only overrides, internal whitespace or ASCII control characters, non-`http://`/`https://` schemes, missing hosts, and malformed IPv6/bracketed-host or port syntax before preflight or writing `openclaw.json`
+- nesting depth rules: `install_openclaw.py` rejects overly deeply nested `openclaw.json` structures during JSON parsing, config merging, or JSON serialization with a clean exit diagnostic naming no keys or credentials, leaving the existing `openclaw.json` and any `.bak` backup untouched with no temporary staging files left behind

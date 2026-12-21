@@ -123,4 +123,12 @@ collect_message_ids!([
     login_command_ids,
     cosh_root_help_ids,
     guide_wizard_ids,
+    guide_ai_management_ids,
+    agent_reply_truncation_ids,
+    health_volume_ids,
+    approval_git_repo_config_ids,
+    guide_wizard_navigation_ids,
+    guide_ai_management_navigation_ids,
+    approval_disclosure_ids,
+    startup_legacy_bash_ids,
 ],);

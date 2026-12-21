@@ -15,6 +15,22 @@ python3 benchmark/rewrite-latency/bench.py \
   --output benchmark/rewrite-latency/reports/installed.json
 ```
 
+Each `--variant` requires a path after `=`. An empty, whitespace-only, or
+unresolvable path produces an argument error before timing begins. Use
+`--variant before=.` to select the current directory explicitly.
+An unresolvable `--cwd` also produces an argument error before timing.
+
+Before timing, the script creates missing parent directories for `--output`.
+The script exits with an argument error (exit 2) if the destination is a
+directory, an existing file is unwritable, or a new report cannot be
+created in its parent. A later write failure exits with status 1.
+The script resolves symlinks. New reports respect the process umask.
+Normally it writes a complete temporary file before replacing the target,
+so other hard links keep the previous contents. In a read-only directory,
+it updates a writable report in place. Hard links then see the update,
+and a failed write can leave partial contents. If sampling or writing
+fails, the script tries to remove empty directories it created.
+
 For a source comparison, build each revision with the same Rust toolchain,
 release profile and target. Stage each binary alongside its matching adapter
 resources; the shared hooks must be copied, not left linked to the working tree:

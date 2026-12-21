@@ -4,6 +4,7 @@ use super::*;
 use crate::provider::sysom::{CredentialStatus, ProbeError};
 
 mod ecs_trial;
+mod oauth;
 
 #[cfg(test)]
 #[path = "auth/trial_tests.rs"]
@@ -68,14 +69,35 @@ pub(super) async fn handle_auth(
     config: &mut CoreConfig,
 ) -> OutputMessage {
     let guarded = params.get("guarded_writes").and_then(Value::as_bool) == Some(true);
-    let persist_candidate = |candidate: &crate::config::CoreConfig| {
-        if guarded {
-            crate::config::persist_config_guarded(candidate)
-        } else {
-            crate::config::persist_config(candidate)
-        }
-    };
     match action {
+        "oauth_logout" => oauth::logout(request_id, config).await,
+        "oauth_commit_state" => {
+            let mut reference = params.clone();
+            if let Some(object) = reference.as_object_mut() {
+                if object
+                    .get("guarded_writes")
+                    .is_some_and(serde_json::Value::is_boolean)
+                {
+                    object.remove("guarded_writes");
+                }
+            }
+            let result = serde_json::from_value(reference)
+                .map_err(|_| "invalid commit reference".to_string())
+                .and_then(|plan| {
+                    crate::auth::oauth::store()
+                        .resolve_commit(&plan)
+                        .map_err(|error| error.code().to_string())
+                });
+            match result {
+                Ok(outcome) => OutputMessage::RegistryResponse {
+                    request_id: request_id.into(),
+                    success: true,
+                    data: Some(serde_json::json!({"outcome":outcome})),
+                    error: None,
+                },
+                Err(error) => registry_error(request_id, &error),
+            }
+        }
         "state" => {
             let (trial_preferences, probe) = tokio::join!(
                 async {
@@ -170,6 +192,17 @@ pub(super) async fn handle_auth(
                     "active_provider": active_provider,
                     "effective_auth_required": effective_auth_required,
                     "config_write_guard": "v1",
+                    "oauth_login_task_v1": crate::oauth_login::LIVE_ADMITTED,
+                    "oauth": match crate::auth::oauth::effective(config) {
+                        crate::auth::oauth::SourceState::Active { generation, client_id, .. } =>
+                            serde_json::json!({"source": "oauth_active", "generation": generation, "client_id": client_id}),
+                        crate::auth::oauth::SourceState::NeedsLogin =>
+                            serde_json::json!({"source": "oauth_needs_login"}),
+                        crate::auth::oauth::SourceState::NotSelected =>
+                            serde_json::json!({"source": "not_selected"}),
+                        crate::auth::oauth::SourceState::Unavailable(error) =>
+                            serde_json::json!({"source":"oauth_unavailable","error_code":error.code()}),
+                    },
                 })),
                 error: None,
             }
@@ -226,20 +259,27 @@ pub(super) async fn handle_auth(
             {
                 return ecs_trial::activate(request_id, config, Some(provider_id), guarded).await;
             }
-            let mut candidate = config.clone();
-            candidate.ai.active_provider = Some(provider_id.to_string());
-            candidate.user_ai.active_provider = Some(provider_id.to_string());
-            let model = candidate
-                .ai
-                .providers
-                .get(provider_id)
-                .and_then(|provider| provider.model.clone());
-            candidate.ai.active_model.clone_from(&model);
-            candidate.user_ai.active_model = model;
-            if let Err(e) = persist_candidate(&candidate) {
+            let previous_oauth = oauth::observe_for_provider_select();
+            let persisted = crate::config::persist_auth_update(config, guarded, |latest| {
+                let provider = latest
+                    .ai
+                    .providers
+                    .get(provider_id)
+                    .ok_or("provider not found")?;
+                if provider.is_ecs_identity() {
+                    return Err("provider changed to ECS identity; reload authentication state and activate again".into());
+                }
+                let model = provider.model.clone();
+                latest.ai.active_provider = Some(provider_id.to_string());
+                latest.user_ai.active_provider = Some(provider_id.to_string());
+                latest.ai.active_model.clone_from(&model);
+                latest.user_ai.active_model = model;
+                Ok(None)
+            });
+            if let Err(e) = persisted {
                 return registry_error(request_id, &format!("failed to persist config: {e}"));
             }
-            *config = candidate;
+            oauth::retire_after_provider_select(previous_oauth).await;
             OutputMessage::RegistryResponse {
                 request_id: request_id.to_string(),
                 success: true,
@@ -255,21 +295,26 @@ pub(super) async fn handle_auth(
             if provider_id.is_empty() {
                 return registry_error(request_id, "missing provider_id");
             }
-            let mut candidate = config.clone();
-            let removed = match crate::auth::remove_auth_provider(&mut candidate, provider_id) {
-                Ok(removed) => removed,
-                Err(error) => return registry_error(request_id, &error.to_string()),
-            };
-            if let Err(error) = persist_candidate(&candidate) {
+            let mut previous_oauth = None;
+            let persisted = crate::config::persist_auth_update(config, guarded, |latest| {
+                let active_provider = latest.ai.active_provider.clone();
+                crate::auth::remove_auth_provider(latest, provider_id)
+                    .map_err(|error| error.to_string())?;
+                if active_provider != latest.ai.active_provider {
+                    previous_oauth = oauth::observe_for_provider_select();
+                }
+                Ok(Some(provider_id.to_string()))
+            });
+            if let Err(error) = persisted {
                 return registry_error(request_id, &format!("failed to persist config: {error}"));
             }
-            *config = candidate;
+            oauth::retire_after_provider_select(previous_oauth).await;
             OutputMessage::RegistryResponse {
                 request_id: request_id.to_string(),
                 success: true,
                 data: Some(serde_json::json!({
                     "deleted_provider": provider_id,
-                    "active_provider": removed.active_provider,
+                    "active_provider": config.ai.active_provider,
                 })),
                 error: None,
             }
@@ -367,14 +412,11 @@ pub(super) async fn handle_auth(
                 values,
                 persist: true,
             };
+            let previous_oauth = oauth::observe_for_provider_select();
             let candidate = match crate::auth::prepare_and_persist_auth_candidate(
                 config,
                 &response,
-                if guarded {
-                    crate::config::persist_config_guarded
-                } else {
-                    crate::config::persist_config
-                },
+                |candidate| crate::config::persist_auth_provider(candidate, provider_id, guarded),
             )
             .await
             {
@@ -382,6 +424,7 @@ pub(super) async fn handle_auth(
                 Err(error) => return auth_registry_error(request_id, &error),
             };
             *config = candidate;
+            oauth::retire_after_provider_select(previous_oauth).await;
             OutputMessage::RegistryResponse {
                 request_id: request_id.to_string(),
                 success: true,

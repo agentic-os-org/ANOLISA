@@ -520,14 +520,43 @@ fn legacy_simple_config_is_not_flagged() {
     let prev_home = std::env::var_os("HOME");
     std::env::set_var("HOME", &dir);
 
-    // Legacy `key = value` with an unquoted value is not valid TOML but is
-    // consumed by parse_simple_config, so the doctor must not flag it.
-    std::fs::write(config_dir.join("config.toml"), "ui.language = zh-CN\n")
-        .expect("write legacy config");
-    let status = config_file_status();
+    // Legacy `key = value` lines with an unquoted value are not valid TOML
+    // but are consumed by parse_simple_config, so the doctor must not flag
+    // them. shell.integration / shell.login_identity are the keys the legacy
+    // parser accepts but the doctor's old key list missed.
+    for content in [
+        "ui.language = zh-CN\n",
+        "shell.integration = enhanced\n",
+        "shell.login_identity = off\n",
+    ] {
+        std::fs::write(config_dir.join("config.toml"), content).expect("write legacy config");
+        let status = config_file_status();
+        assert!(
+            status.readable && status.parseable,
+            "legacy simple config {content:?} must be treated as consumable: {status:?}"
+        );
+    }
+
+    // A consumable legacy config must not emit the env-config finding.
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "shell.integration = enhanced\n",
+    )
+    .expect("write legacy config");
+    let mut builder = HealthReportBuilder::for_started_at(0);
+    collect_config(
+        &mut builder,
+        &CoshConfig::default(),
+        0,
+        &EnvironmentConfigSample::read(),
+    );
+    let report = builder.finish(1);
     assert!(
-        status.readable && status.parseable,
-        "legacy simple config must be treated as consumable: {status:?}"
+        !report
+            .findings
+            .iter()
+            .any(|finding| finding.id == "env-config"),
+        "legacy shell.integration config must not emit env-config: {report:?}"
     );
 
     restore_env("HOME", prev_home);

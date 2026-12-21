@@ -9,6 +9,136 @@
 
 ## [未发布]
 
+## [0.5.2] - 2026-12-20
+
+### 升级说明
+
+如果你通过快速安装脚本安装了 0.5.1 或更早版本，请重新运行一次
+`curl -fsSL https://get.agentic-os.sh | bash` 完成升级。如果之前自定义了安装目录，
+请先导出与安装时相同的 `ANOLISA_INSTALL_DIR`。旧版更新器会保留旧的组件配置。
+升级到 0.5.2 后，后续升级可直接使用 `anolisa update self`（[#13901](https://github.com/agentic-os-org/ANOLISA/pull/13901)）。
+
+### 新增
+
+- 随包提供更小的 `anolisa-telemetry`，后台上传遥测数据时无需将完整的 CLI
+  常驻内存（[#13051](https://github.com/agentic-os-org/ANOLISA/pull/13051)）。
+
+### 变更
+
+- 将组件目录更新到 AgentSight `0.18.1`、sec-core `1.5.0`、SkillFS `0.7.0`、
+  Tokenless `0.9.10` 和 ws-ckpt `0.8.0`。
+- Tokenless 适配器支持从 `0.3.0-rc.3` 开始的 DSH 0.3 配置（[#13771](https://github.com/agentic-os-org/ANOLISA/pull/13771)）。
+  ws-ckpt 适配器要求 OpenClaw `2026.4.24` 或更高版本，启用时会授予钩子访问会话的权限（[#12118](https://github.com/agentic-os-org/ANOLISA/pull/12118)）。
+- 启用 Tokenless 时拒绝覆盖非托管的 QwenPaw 插件或符号链接。请在受管运行环境之外启用适配器。
+  如果旧插件目录缺少管理标记，请先检查并移走该目录，重新启用后重启 QwenPaw。
+  禁用时可清理失效的安装记录，同时保留无关插件（[#11576](https://github.com/agentic-os-org/ANOLISA/pull/11576)、[#13867](https://github.com/agentic-os-org/ANOLISA/pull/13867)）。
+
+### 修复
+
+- 自更新时同步替换 CLI、遥测程序和 `share/anolisa/components/` 下的组件配置。
+  如果替换失败，自动回滚（[#13901](https://github.com/agentic-os-org/ANOLISA/pull/13901)）。
+- 重启 AgentSight 和 ws-ckpt 时一并重启对应版本的 `-core` RPM 所属服务，
+  并报告 RPM 依赖查询失败（[#10231](https://github.com/agentic-os-org/ANOLISA/pull/10231)）。
+- 用 `anolisa status` 按完整名称查询本地已安装组件时无需下载索引。
+  状态文件无法访问时会给出提示，`anolisa doctor` 输出的恢复命令会保留
+  `--prefix`（[#11126](https://github.com/agentic-os-org/ANOLISA/pull/11126)、[#10997](https://github.com/agentic-os-org/ANOLISA/pull/10997)、[#10937](https://github.com/agentic-os-org/ANOLISA/pull/10937)）。
+- `anolisa logs` 正确识别位置参数，`anolisa bug --limit` 按时间戳选取最新事件。
+  两条命令都会报告集中日志访问错误（[#10798](https://github.com/agentic-os-org/ANOLISA/pull/10798)、[#10943](https://github.com/agentic-os-org/ANOLISA/pull/10943)、[#10951](https://github.com/agentic-os-org/ANOLISA/pull/10951)）。
+- 限制主机环境探测耗时。`--quiet` 会隐藏 `env` 的摘要并保留 JSON 输出（[#10996](https://github.com/agentic-os-org/ANOLISA/pull/10996)、[#10956](https://github.com/agentic-os-org/ANOLISA/pull/10956)）。
+- 构建时的源码目录不可访问时仍可完成首次配置。列出可用的 raw 版本时保持顺序稳定，
+  迁移旧版状态时保留已有备份（[#13798](https://github.com/agentic-os-org/ANOLISA/pull/13798)、[#10954](https://github.com/agentic-os-org/ANOLISA/pull/10954)、[#12518](https://github.com/agentic-os-org/ANOLISA/pull/12518)）。
+
+## [0.5.1] - 2026-12-09
+
+### 变更
+
+- 将组件目录更新到 AgentSight `0.18.0`、cosh-ng `0.31.0`、OS Skills `0.9.0`
+  和 SkillFS `0.6.1`。OS Skills `0.9.0` 同时为 OpenClaw 和 Hermes 适配器注册
+  `docker-admin`、`mysql-admin`、`redis-admin`、`install-tokenless` 和 `ktuner`
+  Skill ([#11667](https://github.com/agentic-os-org/ANOLISA/pull/11667))。
+
+### 修复
+
+- `anolisa list --installed` 现在保留已安装但版本或架构与保存记录不一致
+  （`drifted`）的 RPM 组件，不再静默省略
+  ([#11952](https://github.com/agentic-os-org/ANOLISA/pull/11952))。
+- 系统模式下，`anolisa doctor <component>` 将 ANOLISA 状态之外安装的 RPM 报告为
+  `observed` 且健康，与 `anolisa status` 的结果一致：不再提示 `install`，退出码为 0。
+  同名记录被隔离时保留 observed 生命周期，并改为报告 `component_quarantined` 错误、
+  给出 `repair` 和 `forget` 指引，退出码为 2
+  ([#11923](https://github.com/agentic-os-org/ANOLISA/pull/11923))。
+- 按名称处理被隔离的旧版记录：`anolisa forget <name>` 删除该名称下的所有记录；
+  `anolisa repair <name>` 对不再管理的记录类型指向 `forget`，而不是报告未安装；
+  `anolisa status <name>` 只提示该记录类型实际支持的退出方式
+  ([#11912](https://github.com/agentic-os-org/ANOLISA/pull/11912))。
+
+## [0.5.0] - 2026-12-06
+
+### 变更
+
+- 将组件目录更新到 Agent Memory `0.2.17`、AgentSight `0.17.1`、
+  cosh-ng `0.30.3`、OS Skills `0.8.1`、agent-sec-core `1.4.0`、
+  SkillFS `0.6.0`、Tokenless `0.9.8` 和 ws-ckpt `0.7.5`。
+
+### 移除
+
+- **破坏性变更：** 移除 `anolisa osbase` 和 `anolisa system` 命令及其子命令、
+  特权 helper 和内置 OS-base 清单。请更新调用这些命令的脚本。
+  包含旧版 `osbase` 记录的安装状态仍可读取。升级不会自动移除已安装的 helper 服务。
+  对于曾运行 `anolisa system setup` 的 Linux 主机，请按
+  [升级指南](../../docs/user-guide/zh/getting-started/installation.md#清理旧版-anolisa-system-helper)
+  清理旧版 helper 服务和可执行文件
+  ([#10677](https://github.com/agentic-os-org/ANOLISA/pull/10677))。
+
+### 修复
+
+- `anolisa telemetry upload` 在 ops 日志包含损坏行时继续处理后续记录。
+  跳过非 JSON 对象的记录，将上传偏移量推进到已丢弃记录之后，并重试未能读取的轮转文件。
+  诊断信息会报告丢弃的行数。仍构成有效 JSON 对象的记录中，无效 UTF-8 会被替换为 Unicode 替换字符
+  ([#10992](https://github.com/agentic-os-org/ANOLISA/pull/10992))。
+
+## [0.4.3] - 2026-11-25
+
+### 新增
+
+- 注册可选的 `sec-core-skill-score` raw 包，支持在 Linux x86_64 上以系统级方式安装和卸载
+  ([#9430](https://github.com/agentic-os-org/ANOLISA/pull/9430))。
+
+### 变更
+
+- 将组件目录更新到 AgentSight `0.17.0`、cosh-ng `0.30.2`、OS Skills `0.8.0`、
+  agent-sec-core `1.3.1` 和 Tokenless `0.9.7`。
+
+### 修复
+
+- `anolisa list` 和 `anolisa install <component> --repo <URL>` 的诊断信息会隐藏校验失败的仓库 URL，
+  保留校验原因，避免错误输出泄露凭据
+  ([#10587](https://github.com/agentic-os-org/ANOLISA/pull/10587))。
+
+## [0.4.2] - 2026-11-20
+
+### 变更
+
+- 通过 AW 运行 sec-core 或 Tokenless 时，`anolisa status <component>` 和
+  `anolisa adapter status [component]` 的文本输出提示使用
+  `aw inspect --config /path/to/aw.yaml --json` 查看 Provider 状态和最近的执行记录。
+  适配器状态也会在有记录时显示启用时间，JSON 输出字段为 `enabled_at`
+  ([#10377](https://github.com/agentic-os-org/ANOLISA/pull/10377))。
+- 将组件目录更新到 Agent Memory `0.2.16`、AgentSight `0.16.2`、cosh-ng `0.30.0`、
+  agent-sec-core `1.3.0`、SkillFS `0.5.8`、Tokenless `0.9.6` 和 ws-ckpt `0.7.3`。
+
+### 移除
+
+- 从内置的 cosh-ng 安装契约中移除 `cosh-switch`，与 `0.30.0` 的安装包一致。
+  升级 cosh-ng 前，请移除脚本中对 `cosh-switch` 的调用
+  ([#9968](https://github.com/agentic-os-org/ANOLISA/pull/9968))。
+
+### 修复
+
+- 内置 RPM 仓库改用 `mirrors-ssl.aliyuncs.com` 的 HTTPS 地址，通过 TLS 下载元数据
+  和软件包。如果升级后 `/etc/anolisa/repo.toml` 仍指向旧镜像，请手动更新 RPM 地址
+  ([#10312](https://github.com/agentic-os-org/ANOLISA/pull/10312))。
+
 ## [0.4.1] - 2026-11-12
 
 ### 变更

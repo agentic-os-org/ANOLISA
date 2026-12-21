@@ -8,9 +8,8 @@ const HEADER: &str = "Maven templates (id<TAB>fields; interleave with literals):
 const PHASE: &str = "[INFO] --- compiler:3.13.0:compile (default-compile) @ sample ---\n";
 const CONTEXT: &str = "[INFO] --- compiler:3.13.0:compile (default-compile) @ sample ---\n[INFO] No sources to compile\n";
 
-#[path = "common/maven_oracle.rs"]
-mod oracle;
-use oracle::decode;
+mod common;
+use common::maven_oracle::{self as oracle, decode};
 
 fn downloads(rows: usize, prefix: &str) -> String {
     (0..rows).map(|index| {
@@ -686,8 +685,10 @@ fn bounded_blocks_are_rejected_atomically() {
         input.insert_str(input.len() - 1, &"x".repeat(length));
         check(&format!("{CONTEXT}{input}"), bytes == 65536);
     }
-    let input = format!("{CONTEXT}{}{}", downloads(20, ""), "x".repeat(65537));
-    check(&input, false);
+    let huge_tail = "x".repeat(65537);
+    let input = format!("{CONTEXT}{}{huge_tail}", downloads(20, ""));
+    let output = check(&input, true);
+    assert!(output.ends_with(&huge_tail));
 }
 
 #[test]

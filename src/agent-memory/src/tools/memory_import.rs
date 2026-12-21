@@ -68,10 +68,15 @@ fn reconstruct_markdown(fm: &HashMap<String, String>, body: &str) -> String {
     let mut out = String::from("---\n");
     let mut keys: Vec<&String> = fm.keys().collect();
     keys.sort();
+    let observation = matches!(
+        fm.get("source").map(String::as_str),
+        Some("manual-observe" | "auto-capture")
+    );
     for key in keys {
         let value = &fm[key];
-        // If value is a JSON array, emit as YAML list items
-        if value.starts_with('[') {
+        // Observation writers always emit hint as text, even for "[]" or "".
+        let text_hint = observation && key == "hint";
+        if !text_hint && value.starts_with('[') {
             if let Ok(items) = serde_json::from_str::<Vec<String>>(value) {
                 // The item form is only safe when every item survives the
                 // line-based format verbatim; otherwise re-serialise the
@@ -97,7 +102,7 @@ fn reconstruct_markdown(fm: &HashMap<String, String>, body: &str) -> String {
         }
         let flat_value = sanitize_scalar(value);
         let flat_key = sanitize_scalar(key);
-        if flat_value.is_empty() {
+        if flat_value.is_empty() && !text_hint {
             out.push_str(&format!("{flat_key}:\n"));
         } else {
             out.push_str(&format!("{flat_key}: {flat_value}\n"));
@@ -417,7 +422,7 @@ fn import_single(
     // Reconstruct the markdown file
     let content = reconstruct_markdown(&mem.frontmatter, &mem.content);
 
-    // Use safe_fs::write for secure write with openat2 + RESOLVE_BENEATH
+    // Resolve the write within the mount.
     let rel_path = crate::ns::paths::relative_to_mount(&svc.mount, &target_path);
     let rel_path_path = Path::new(&rel_path);
 
@@ -431,13 +436,19 @@ fn import_single(
         std::fs::create_dir_all(parent)?;
     }
 
-    crate::safe_fs::write(svc.mount.root_fd.as_fd(), rel_path_path, content.as_bytes())?;
-
-    Ok(if exists {
-        ImportAction::Overwritten
-    } else {
-        ImportAction::Imported
-    })
+    let root_fd = svc.mount.root_fd.as_fd();
+    match crate::safe_fs::write_create_new(root_fd, rel_path_path, content.as_bytes()) {
+        Ok(_) => Ok(ImportAction::Imported),
+        Err(MemoryError::AlreadyExists(_)) if strategy == ImportStrategy::SkipExisting => {
+            Ok(ImportAction::Skipped)
+        }
+        Err(MemoryError::AlreadyExists(_)) => {
+            let staging_dir = Path::new(svc.mount.meta_dir_name());
+            crate::safe_fs::write_atomic(root_fd, staging_dir, rel_path_path, content.as_bytes())?;
+            Ok(ImportAction::Overwritten)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Remove all .md files under the mount root (for overwrite strategy).
@@ -578,6 +589,7 @@ mod tests {
             );
         }
         let (parsed, body) = crate::tools::memory_export::parse_frontmatter(&md);
+        let body = body.unwrap();
         assert!(
             parsed.get("tags").is_some_and(|v| v == "keepme"),
             "keys sorted after the malicious one must survive: {parsed:?}"
@@ -599,6 +611,7 @@ mod tests {
         let md = reconstruct_markdown(&fm, "real body");
 
         let (parsed, body) = crate::tools::memory_export::parse_frontmatter(&md);
+        let body = body.unwrap();
         assert!(
             parsed.get("tags").is_some_and(|v| v == "keepme"),
             "keys sorted after the malicious one must survive: {parsed:?}"
@@ -629,6 +642,7 @@ mod tests {
 
         let md1 = reconstruct_markdown(&fm, "body");
         let (parsed, body1) = crate::tools::memory_export::parse_frontmatter(&md1);
+        let body1 = body1.unwrap();
         assert_eq!(body1.trim(), "body");
         assert_eq!(parsed.get("id").map(String::as_str), Some("abc123"));
         assert_eq!(
@@ -643,6 +657,7 @@ mod tests {
         // reconstruct -> parse round trip is byte-stable.
         let md2 = reconstruct_markdown(&parsed, body1);
         let (parsed2, body2) = crate::tools::memory_export::parse_frontmatter(&md2);
+        let body2 = body2.unwrap();
         assert_eq!(
             parsed, parsed2,
             "parsed values must be stable across cycles"

@@ -4,7 +4,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-function packages(application) {
+export function packages(application) {
   let require = createRequire(pathToFileURL(application));
   const resolved = {};
   for (const name of ["pi-coding-agent", "pi-agent-core"]) {
@@ -53,11 +53,17 @@ export async function runNativeWorker({ application, args = [] }) {
   if (startup.hooks.some(hook => hook.on_error === "withhold_result") &&
       startup.strict_output_supported !== true)
     throw new Error("AW strict Pi output requires a verified SDK pair");
+  const { worker, sdk, core } = await loadWorker(application, args, resolved, startup.strict_output_supported);
+  const { runWorker } = await import(new URL("./resident.mjs", import.meta.url));
+  await runWorker(worker, sdk, core, args);
+}
+
+export async function loadWorker(application, args, resolved, strictOutput) {
   const sdk = await import(pathToFileURL(resolved["pi-coding-agent"]).href);
   const core = await import(pathToFileURL(resolved["pi-agent-core"]).href);
   if (typeof sdk.AgentSession !== "function" || typeof core.Agent !== "function")
     throw new Error("AW Pi SDK requires native AgentSession and Agent");
-  if (startup.strict_output_supported === true &&
+  if (strictOutput &&
       typeof core.Agent.prototype.processEvents !== "function")
     throw new Error("AW strict Pi output requires the native event dispatch seam");
   const app = await import(pathToFileURL(application).href);
@@ -73,8 +79,7 @@ export async function runNativeWorker({ application, args = [] }) {
       await app.run(session, { args, createSession, closeSession });
     },
   };
-  const { runWorker } = await import(new URL("./resident.mjs", import.meta.url));
-  await runWorker(worker, sdk, core, args);
+  return { worker, sdk, core };
 }
 
 if (process.env.AW_PI_PROBE === "1") {
@@ -111,8 +116,9 @@ if (process.env.AW_PI_PROBE === "1") {
     const { runWorker } = await import(new URL("./resident.mjs", import.meta.url));
     await runWorker(app, sdk, core, args);
   } else {
-  if (configuration().hooks.some(hook => hook.event === "input.submit"))
+  if (startup.hooks.some(hook => hook.event === "input.submit"))
     throw new Error("AW Pi input.submit requires the runWorker factory");
+  const cwd = JSON.parse(readFileSync(startup.binding, "utf8")).cwd;
   const installations = new Map();
   // All new/resume/fork/import replacements must use this common application factory.
   const createSession = async (options = {}) => {
@@ -129,8 +135,11 @@ if (process.env.AW_PI_PROBE === "1") {
     if (installations.has(session))
       throw new Error("Pi factory returned an already managed session");
     const bridge = await import(new URL("./bridge.mjs", import.meta.url));
-    const installed = bridge.installSessionBridge(session);
+    let installed;
+    try { installed = bridge.installSessionBridge(session, cwd, null, startup); }
+    catch (error) { await session.dispose(); throw error; }
     installations.set(session, installed);
+    await installed.sessionStart();
     return result;
   };
   try {
@@ -140,7 +149,8 @@ if (process.env.AW_PI_PROBE === "1") {
   } finally {
     for (const [session, installed] of installations) {
       installed.dispose();
-      session.dispose();
+      await session.dispose();
+      await installed.sessionEnd("disposed");
     }
   }
 }

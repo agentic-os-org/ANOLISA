@@ -14,7 +14,7 @@ fn submission_client_checks_and_cleanup_contracts() {
     let result = fixture.run(command);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
-        result.status.success() && stderr.contains("Ran 11 tests") && stderr.contains("\nOK\n"),
+        result.status.success() && stderr.contains("Ran 12 tests") && stderr.contains("\nOK\n"),
         "{stderr}"
     );
 }
@@ -51,6 +51,7 @@ fn submission_provider_faults_and_rejection_close_before_recovery() {
                     Operation::Bind {
                         target: "claude".into(),
                         capabilities: Capabilities {
+                            post_permission: false,
                             failure_actions: Default::default(),
                             adapter: "claude-sdk".into(),
                             version: "0.2.88".into(),

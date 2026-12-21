@@ -1,0 +1,438 @@
+# Agent Plugins 1.0.0 on Linux. The tree is the Git tree ID of the exported package.
+
+[[archive]]
+repo = "aws/agent-toolkit-for-aws"
+rev = "44ba1a5451913998815111cc2d518f5c45f95ef7"
+sha256 = "1117c8f6e02f7c3c70e09441ab4b87a2eaecc5dcd8066c0cefc1d42b49995a68"
+
+[[archive.package]]
+path = "plugins/aws-core"
+tree = "18e4674ea1e46850f176e1aa34ba5c70ab7e164c"
+skills = [
+    "amazon-bedrock", "aws-ai-ml", "aws-auth", "aws-billing-and-cost-management",
+    "aws-blocks", "aws-cdk", "aws-cloudformation", "aws-compute", "aws-containers",
+    "aws-database", "aws-deployment", "aws-iam", "aws-messaging-and-streaming",
+    "aws-networking", "aws-observability", "aws-sdk-js-v3-usage", "aws-sdk-python-usage",
+    "aws-sdk-swift-usage", "aws-secrets-manager", "aws-security", "aws-serverless",
+    "aws-storage", "aws-well-architected-review", "launch-with-aws", "signing-in-to-aws",
+]
+servers = ["aws-mcp:stdio"]
+
+[[archive.package]]
+path = "plugins/aws-agents"
+tree = "51d08dc9b6ebb238122985481584550819f3bec0"
+skills = [
+    "agents-build", "agents-connect", "agents-debug", "agents-deploy", "agents-get-started",
+    "agents-harden", "agents-optimize", "agents-pay",
+]
+servers = ["awsknowledge:streamable-http"]
+
+[[archive.package]]
+path = "plugins/aws-agents-for-devsecops"
+tree = "e844d7ca16f373e855452e408bb020fc12195ce7"
+skills = [
+    "analyzing-release-readiness", "chatting-with-aws-devops-agent",
+    "coordinating-multi-space-devops-agent", "diff-scanning-with-aws-security-agent",
+    "investigating-incidents-with-aws-devops-agent", "pentesting-with-aws-security-agent",
+    "remediating-with-aws-security-agent", "running-release-tests",
+    "scanning-with-aws-security-agent", "setup", "setup-devops-agent",
+    "setup-security-agent", "threat-modeling-with-aws-security-agent",
+]
+
+[[archive]]
+repo = "github/awesome-copilot"
+rev = "657467c384c6c3266464b4fa1d7bff79a8d073a5"
+sha256 = "ccae563a63fdf62b6f9b51ef890f0d242d4990a32b27014475e0bd07b36e61f8"
+
+[[archive.package]]
+path = "plugins/aws-cloud-development"
+tree = "a810faccc047890b797169ef04f54be92e5c9948"
+skills = [
+    "aws-cost-optimize", "aws-resource-health-diagnose", "aws-resource-query",
+    "aws-well-architected-review",
+]
+
+[[archive.package]]
+path = "plugins/frontend-web-dev"
+tree = "c295fd5068c626027b2e6290c3653b5869dc82ce"
+skills = ["playwright-explore-website", "playwright-generate-test"]
+
+[[archive.package]]
+path = "plugins/testing-automation"
+tree = "fcc57f047ccfb648726a0738612f1e6e3712fb1e"
+skills = [
+    "ai-prompt-engineering-safety-review", "csharp-nunit", "java-junit",
+    "playwright-explore-website", "playwright-generate-test",
+]
+
+[[archive.package]]
+path = "plugins/context-matic"
+tree = "a4b688492244c647197145582e35f8dd48c8c679"
+skills = ["integrate-context-matic", "onboard-context-matic"]
+servers = ["context-matic:streamable-http"]
+
+[[archive]]
+repo = "github/awesome-copilot"
+rev = "cb64ad12e32737ae764becd6885462e9b4c7cb00"
+sha256 = "14fbe78e0e308bf98b5003a00b593ea085c1101a2ecdc9f9f1c9520dbdf098ae"
+
+[[archive.package]]
+path = "plugins/context-matic"
+tree = "2307061008cf36ed7c54b38f8c9aa65e2f7c5670"
+servers = ["context-matic:streamable-http"]
+
+[[archive.package]]
+path = "plugins/frontend-web-dev"
+tree = "38a3b0c0c41f65f0056b8fa5ec56485322962efc"
+
+[[archive]]
+repo = "AvdLee/Swift-Concurrency-Agent-Skill"
+rev = "3b1580d8398e0b5408b3bf0bada0e941a1cfc642"
+sha256 = "b9d23ed0e9820048e00be87313325136258c249362cf6924b8d120e9d361c1f1"
+
+[[archive.package]]
+path = "."
+tree = "cb9b661842a527e85775107d04eeae73cd082065"
+skills = ["swift-concurrency"]
+
+[[archive]]
+repo = "camunda/skills"
+rev = "aa0f1cb7a42fb5f04ec9b36b149dd9b627ec70ac"
+sha256 = "5f4b06b95fd491615c7b9045c75674b74663fce3568f15470f1654478a87bdb4"
+
+[[archive.package]]
+path = "."
+tree = "098fbbf552fddafb4f8234067dca6fb6d66001e2"
+skills = [
+    "camunda-ai-agents", "camunda-bpmn", "camunda-c8ctl", "camunda-connectors",
+    "camunda-connectors-development", "camunda-development", "camunda-dmn", "camunda-docs",
+    "camunda-feel", "camunda-forms", "camunda-job-workers", "camunda-process-mgmt",
+    "camunda-process-test",
+]
+
+[[archive]]
+repo = "k8s-servant/k8s-skills"
+rev = "0229910c2618f9021ed9f4eb0b5a4fb33fb55581"
+sha256 = "c48b51b65250c9ea74fe9cd73207ceafe3edbeebab02c79495cf78b0ead9b328"
+
+[[archive.package]]
+path = "."
+tree = "de6f1cc2296d8e80a4ae6a1a76f8e596e7250bfe"
+skills = [
+    "k8s-aks-troubleshooting", "k8s-api-troubleshooting", "k8s-argocd-troubleshooting",
+    "k8s-autoscaling-troubleshooting", "k8s-cert-manager-troubleshooting",
+    "k8s-cilium-troubleshooting", "k8s-cloudnative-pg-troubleshooting",
+    "k8s-cluster-review", "k8s-coredns-troubleshooting",
+    "k8s-envoy-gateway-troubleshooting", "k8s-envoy-troubleshooting",
+    "k8s-external-secrets-troubleshooting", "k8s-fluent-bit-troubleshooting",
+    "k8s-flux-troubleshooting", "k8s-gatekeeper-troubleshooting",
+    "k8s-gateway-api-troubleshooting", "k8s-grafana-troubleshooting",
+    "k8s-helm-troubleshooting", "k8s-istio-troubleshooting", "k8s-kyverno-troubleshooting",
+    "k8s-loki-troubleshooting", "k8s-network-troubleshooting", "k8s-node-troubleshooting",
+    "k8s-opentelemetry-collector-troubleshooting", "k8s-prometheus-troubleshooting",
+    "k8s-rbac-troubleshooting", "k8s-storage-troubleshooting", "k8s-triage",
+    "k8s-upgrade-readiness", "k8s-velero-troubleshooting", "k8s-workload-troubleshooting",
+]
+
+[[archive]]
+repo = "github/lever"
+rev = "a0acf31d730d90248c30237225442bdd991f17b2"
+sha256 = "9aa504b9a77a9f51cb1106f3126474703841ff02692c7db5ff9fa43b4f0584c9"
+
+[[archive.package]]
+path = "."
+tree = "cc8c4d56ec641444249c80a852035bee61b33fc8"
+skills = ["lever"]
+diagnostics = [
+    "skip-skill skills/automate-it/SKILL.md#/user-invocable",
+    "skip-skill skills/autonomous-delivery/SKILL.md#/user-invocable",
+    "skip-skill skills/autonomy-dial/SKILL.md#/user-invocable",
+    "skip-skill skills/brief/SKILL.md#/user-invocable",
+    "skip-skill skills/cross-model-review/SKILL.md#/user-invocable",
+    "skip-skill skills/experiment-arms/SKILL.md#/user-invocable",
+    "skip-skill skills/find-the-loop/SKILL.md#/user-invocable",
+    "skip-skill skills/keep-the-pool-full/SKILL.md#/user-invocable",
+    "skip-skill skills/landing-plan/SKILL.md#/user-invocable",
+    "skip-skill skills/pr-shepherd/SKILL.md#/user-invocable",
+    "skip-skill skills/progress-contract/SKILL.md#/user-invocable",
+    "skip-skill skills/prompt-mirror/SKILL.md#/user-invocable",
+    "skip-skill skills/refactor-pipeline/SKILL.md#/user-invocable",
+    "skip-skill skills/run-health-review/SKILL.md#/user-invocable",
+    "skip-skill skills/steer-once/SKILL.md#/user-invocable",
+]
+
+[[archive]]
+repo = "agentlas-ai/Agentlas-OS"
+rev = "914bc10a24909cef8ccf5097e4860855c218dddd"
+sha256 = "3a0fed0d8b743d19b34de49a1852b4acbe5af65255c8846f342cddcf177b3547"
+
+[[archive.package]]
+path = "."
+tree = "312dec93416de7995f04c7f63a5c9bd96ed9c270"
+skills = [
+    "agent-team-design", "agentlas", "agentlas-auto-activation", "agentlas-browser",
+    "agentlas-build", "agentlas-call", "agentlas-cloud", "agentlas-hub", "agentlas-local",
+    "agentlas-network", "agentlas-one", "agentlas-operations", "agentlas-packaging",
+    "agentlas-search", "agentlas-security-scan", "agentlas-storm", "agentlas-upload",
+    "clarify-question-loop", "hephaestus-cloud", "hephaestus-network", "hephaestus-storm",
+    "hephaestus-upload", "install-verification", "llm-runtime-architecture",
+    "memory-ticketing", "mode-classification", "pm-soul", "public-plugin-packaging",
+    "routing-card-authoring", "runtime-adapters", "self-evolving-single-agent",
+    "session-agent-builder", "sitemap-task-bias", "skill-lifecycle-promotion",
+    "team-builder-packaging",
+]
+servers = ["hephaestus-network:stdio"]
+
+[[archive]]
+repo = "yuyun2000/M5Stack-Skills"
+rev = "e3866943b86657b3614404aba584e426d3a6f271"
+sha256 = "b599ef057ccdcd51ba8ae88cfec3548ace8e3a12c49709e3aca248e790a23a34"
+
+[[archive.package]]
+path = "."
+tree = "9a428749839a4b845fdbfdcd2074990a107486c0"
+skills = [
+    "m5stack-assistant", "m5stack-firmware-query", "uiflow2-coder", "uiflow2-ui-designer",
+]
+servers = ["m5stack-docs:sse"]
+
+[[archive]]
+repo = "atlassian/forge-skills"
+rev = "d3dfd7c428d85c4f899d5262ccec739a8e13a86e"
+sha256 = "ed88d4a63f26b997d4cf1c21b9d9fe968adecc34f450cb65629dd33db6c0c284"
+
+[[archive.package]]
+path = "."
+tree = "ad1897c50aa6b86295bc0cc92837bcf9ec8d8b07"
+skills = [
+    "forge-app-builder", "forge-app-review", "forge-connector", "forge-cost-optimizer",
+    "forge-debugger", "forge-onboarding", "forge-security-review",
+]
+servers = ["ads-mcp:streamable-http", "forge:streamable-http"]
+
+[[archive]]
+repo = "GoogleCloudPlatform/looker-plugin"
+rev = "928d3180b49c4b40f9fbddb9edfb2849eb3f7cf3"
+sha256 = "d07a0a3e26bc6ee0688fba47f79218f3247a7a672421eb8f6fbcc2bc5f74c974"
+
+[[archive.package]]
+path = "."
+tree = "942d97612b769d7533399630865a815aa8d35cc7"
+servers = ["looker-dev:stdio", "looker:stdio"]
+
+[[archive]]
+repo = "perplexityai/api-platform-developers"
+rev = "78f568a867bc7bc44ce625318b60ac0d86802c5f"
+sha256 = "2fb62ea692bb3cd487f195694de293f945db5a1b663c8a25f84399d392c49215"
+
+[[archive.package]]
+path = "."
+tree = "eb57f5a2d730eea57c36784e28eb9669cb85eab8"
+servers = ["perplexity-docs:streamable-http"]
+diagnostics = [
+    "skip-skill skills/migrate-sonar-to-agent-api/SKILL.md#/argument-hint",
+    "skip-skill skills/pplx-cli/SKILL.md#/argument-hint",
+    "skip-skill skills/pplx-search-sdk/SKILL.md#/argument-hint",
+]
+
+[[archive]]
+repo = "team-telnyx/ai"
+rev = "531e8001cee0cbdbb393ec60fb97dc052bd5919d"
+sha256 = "2d0f8ec61e0b2fbfaed27a5f31f888ba7bf84c2b2a2bc9af2897f09915662a81"
+
+[[archive.package]]
+path = "."
+tree = "a2dc5c6fd2e5e4e1f53e19930d97227990b4d3d2"
+skills = [
+    "push-notification-tester", "telnyx-10dlc-curl", "telnyx-10dlc-go", "telnyx-10dlc-java",
+    "telnyx-10dlc-javascript", "telnyx-10dlc-python", "telnyx-10dlc-ruby",
+    "telnyx-account-access-curl", "telnyx-account-access-go", "telnyx-account-access-java",
+    "telnyx-account-access-javascript", "telnyx-account-access-python",
+    "telnyx-account-access-ruby", "telnyx-account-curl", "telnyx-account-go",
+    "telnyx-account-java", "telnyx-account-javascript", "telnyx-account-management-curl",
+    "telnyx-account-management-go", "telnyx-account-management-java",
+    "telnyx-account-management-javascript", "telnyx-account-management-python",
+    "telnyx-account-management-ruby", "telnyx-account-notifications-curl",
+    "telnyx-account-notifications-go", "telnyx-account-notifications-java",
+    "telnyx-account-notifications-javascript", "telnyx-account-notifications-python",
+    "telnyx-account-notifications-ruby", "telnyx-account-python",
+    "telnyx-account-reports-curl", "telnyx-account-reports-go",
+    "telnyx-account-reports-java", "telnyx-account-reports-javascript",
+    "telnyx-account-reports-python", "telnyx-account-reports-ruby", "telnyx-account-ruby",
+    "telnyx-ai-assistants-curl", "telnyx-ai-assistants-go", "telnyx-ai-assistants-java",
+    "telnyx-ai-assistants-javascript", "telnyx-ai-assistants-python",
+    "telnyx-ai-assistants-ruby", "telnyx-ai-inference-curl", "telnyx-ai-inference-go",
+    "telnyx-ai-inference-java", "telnyx-ai-inference-javascript",
+    "telnyx-ai-inference-python", "telnyx-ai-inference-ruby",
+    "telnyx-ai-outbound-voice-python", "telnyx-email-curl", "telnyx-email-domains-curl",
+    "telnyx-email-inbound-curl", "telnyx-email-suppressions-curl", "telnyx-fax-curl",
+    "telnyx-fax-go", "telnyx-fax-java", "telnyx-fax-javascript", "telnyx-fax-python",
+    "telnyx-fax-ruby", "telnyx-iot-curl", "telnyx-iot-go", "telnyx-iot-java",
+    "telnyx-iot-javascript", "telnyx-iot-python", "telnyx-iot-ruby",
+    "telnyx-messaging-curl", "telnyx-messaging-go", "telnyx-messaging-hosted-curl",
+    "telnyx-messaging-hosted-go", "telnyx-messaging-hosted-java",
+    "telnyx-messaging-hosted-javascript", "telnyx-messaging-hosted-python",
+    "telnyx-messaging-hosted-ruby", "telnyx-messaging-java", "telnyx-messaging-javascript",
+    "telnyx-messaging-profiles-curl", "telnyx-messaging-profiles-go",
+    "telnyx-messaging-profiles-java", "telnyx-messaging-profiles-javascript",
+    "telnyx-messaging-profiles-python", "telnyx-messaging-profiles-ruby",
+    "telnyx-messaging-python", "telnyx-messaging-ruby", "telnyx-missions-curl",
+    "telnyx-missions-go", "telnyx-missions-java", "telnyx-missions-javascript",
+    "telnyx-missions-python", "telnyx-missions-ruby", "telnyx-networking-curl",
+    "telnyx-networking-go", "telnyx-networking-java", "telnyx-networking-javascript",
+    "telnyx-networking-python", "telnyx-networking-ruby", "telnyx-numbers-compliance-curl",
+    "telnyx-numbers-compliance-go", "telnyx-numbers-compliance-java",
+    "telnyx-numbers-compliance-javascript", "telnyx-numbers-compliance-python",
+    "telnyx-numbers-compliance-ruby", "telnyx-numbers-config-curl",
+    "telnyx-numbers-config-go", "telnyx-numbers-config-java",
+    "telnyx-numbers-config-javascript", "telnyx-numbers-config-python",
+    "telnyx-numbers-config-ruby", "telnyx-numbers-curl", "telnyx-numbers-go",
+    "telnyx-numbers-java", "telnyx-numbers-javascript", "telnyx-numbers-python",
+    "telnyx-numbers-ruby", "telnyx-numbers-services-curl", "telnyx-numbers-services-go",
+    "telnyx-numbers-services-java", "telnyx-numbers-services-javascript",
+    "telnyx-numbers-services-python", "telnyx-numbers-services-ruby", "telnyx-oauth-curl",
+    "telnyx-oauth-go", "telnyx-oauth-java", "telnyx-oauth-javascript",
+    "telnyx-oauth-python", "telnyx-oauth-ruby", "telnyx-porting-in-curl",
+    "telnyx-porting-in-go", "telnyx-porting-in-java", "telnyx-porting-in-javascript",
+    "telnyx-porting-in-python", "telnyx-porting-in-ruby", "telnyx-porting-out-curl",
+    "telnyx-porting-out-go", "telnyx-porting-out-java", "telnyx-porting-out-javascript",
+    "telnyx-porting-out-python", "telnyx-porting-out-ruby", "telnyx-sip-curl",
+    "telnyx-sip-go", "telnyx-sip-integrations-curl", "telnyx-sip-integrations-go",
+    "telnyx-sip-integrations-java", "telnyx-sip-integrations-javascript",
+    "telnyx-sip-integrations-python", "telnyx-sip-integrations-ruby", "telnyx-sip-java",
+    "telnyx-sip-javascript", "telnyx-sip-python", "telnyx-sip-ruby", "telnyx-storage-curl",
+    "telnyx-storage-go", "telnyx-storage-java", "telnyx-storage-javascript",
+    "telnyx-storage-python", "telnyx-storage-ruby", "telnyx-stt-python",
+    "telnyx-texml-curl", "telnyx-texml-go", "telnyx-texml-java", "telnyx-texml-javascript",
+    "telnyx-texml-python", "telnyx-texml-ruby", "telnyx-tts-python", "telnyx-verify-curl",
+    "telnyx-verify-go", "telnyx-verify-java", "telnyx-verify-javascript",
+    "telnyx-verify-python", "telnyx-verify-ruby", "telnyx-video-curl", "telnyx-video-go",
+    "telnyx-video-java", "telnyx-video-javascript", "telnyx-video-python",
+    "telnyx-video-ruby", "telnyx-voice-advanced-curl", "telnyx-voice-advanced-go",
+    "telnyx-voice-advanced-java", "telnyx-voice-advanced-javascript",
+    "telnyx-voice-advanced-python", "telnyx-voice-advanced-ruby",
+    "telnyx-voice-conferencing-curl", "telnyx-voice-conferencing-go",
+    "telnyx-voice-conferencing-java", "telnyx-voice-conferencing-javascript",
+    "telnyx-voice-conferencing-python", "telnyx-voice-conferencing-ruby",
+    "telnyx-voice-curl", "telnyx-voice-gather-curl", "telnyx-voice-gather-go",
+    "telnyx-voice-gather-java", "telnyx-voice-gather-javascript",
+    "telnyx-voice-gather-python", "telnyx-voice-gather-ruby", "telnyx-voice-go",
+    "telnyx-voice-java", "telnyx-voice-javascript", "telnyx-voice-media-curl",
+    "telnyx-voice-media-go", "telnyx-voice-media-java", "telnyx-voice-media-javascript",
+    "telnyx-voice-media-python", "telnyx-voice-media-ruby", "telnyx-voice-python",
+    "telnyx-voice-ruby", "telnyx-voice-streaming-curl", "telnyx-voice-streaming-go",
+    "telnyx-voice-streaming-java", "telnyx-voice-streaming-javascript",
+    "telnyx-voice-streaming-python", "telnyx-voice-streaming-ruby",
+    "telnyx-webrtc-client-android", "telnyx-webrtc-client-flutter",
+    "telnyx-webrtc-client-ios", "telnyx-webrtc-client-js",
+    "telnyx-webrtc-client-react-native", "telnyx-webrtc-curl", "telnyx-webrtc-go",
+    "telnyx-webrtc-java", "telnyx-webrtc-javascript", "telnyx-webrtc-python",
+    "telnyx-webrtc-ruby", "telnyx-whatsapp-curl", "telnyx-whatsapp-go",
+    "telnyx-whatsapp-java", "telnyx-whatsapp-javascript", "telnyx-whatsapp-python",
+    "telnyx-whatsapp-ruby",
+]
+servers = ["telnyx:streamable-http"]
+diagnostics = [
+    "skip-skill skills/telnyx-acp-payment/SKILL.md#/metadata",
+    "skip-skill skills/telnyx-cli/SKILL.md#/metadata",
+    "skip-skill skills/telnyx-import-elevenlabs/SKILL.md#/user_invocable",
+    "skip-skill skills/telnyx-import-retell/SKILL.md#/user_invocable",
+    "skip-skill skills/telnyx-import-vapi/SKILL.md#/user_invocable",
+    "skip-skill skills/telnyx-meeting-bot/SKILL.md#/metadata",
+    "skip-skill skills/telnyx-mpp-payment/SKILL.md#/metadata",
+    "skip-skill skills/telnyx-twilio-migration/SKILL.md#/user_invocable",
+    "skip-skill skills/telnyx-x402-payment/SKILL.md#/metadata",
+]
+
+[[archive]]
+repo = "aws-samples/sample-aidlc-discovery"
+rev = "f1c8403de0c3438bd0d4d7e27b45fce2a10fbf75"
+sha256 = "c6cd07f97bd07844386dd0d6ea780f5e08f1aa529674afb862602a477c810200"
+
+[[archive.package]]
+path = "."
+tree = "ce3f7cdd371690528710c27f96ad65389ac5a7e3"
+diagnostics = [
+    "skip-skill skills/aidlc-discovery/SKILL.md#/depends-on",
+    "skip-skill skills/discovery-gtm/SKILL.md#/display_name",
+    "skip-skill skills/discovery-handoff/SKILL.md#/display_name",
+    "skip-skill skills/discovery-personas/SKILL.md#/display_name",
+    "skip-skill skills/discovery-prototype/SKILL.md#/depends-on",
+    "skip-skill skills/discovery-signal-brief/SKILL.md#/display_name",
+    "skip-skill skills/discovery-signals/SKILL.md#/display_name",
+    "skip-skill skills/discovery-survey/SKILL.md#/display_name",
+    "skip-skill skills/discovery-team-space/SKILL.md#/display_name",
+    "skip-skill skills/discovery-use-case-scoring/SKILL.md#/display_name",
+    "skip-skill skills/discovery-validate/SKILL.md#/display_name",
+    "skip-skill skills/discovery-working-backwards/SKILL.md#/display_name",
+    "warn plugin.json#/format_version",
+    "warn plugin.json#/id",
+]
+
+[[archive]]
+repo = "agentplugins/agent-plugins-conformance"
+rev = "6bfce5436435ffed10ab0020ee0f331ddeb640d6"
+sha256 = "02baf31abf1e52bda6060ac01d1f5ceb4e6615fef9040cfd51f9cc553226fc5b"
+
+[[archive.package]]
+path = "plugins/agent-plugins-conformance-invalid-mcp"
+tree = "dca1c05237638553c1f184c6cbc09638b7698268"
+skills = ["conformance-invalid-mcp-valid"]
+diagnostics = ["disable-component mcp.json#"]
+
+[[archive.package]]
+path = "plugins/agent-plugins-conformance-recovery"
+tree = "16af5f36566e90dd469e952c931dc7d69dcce5b0"
+skills = ["conformance-recovery-valid"]
+servers = ["recovery-command-symlink-windows:stdio", "recovery-valid:stdio"]
+diagnostics = [
+    "skip-server mcp.json#/mcpServers/recovery-command-symlink-posix/command",
+    "skip-server mcp.json#/mcpServers/recovery-cwd-data-escape/cwd",
+    "skip-server mcp.json#/mcpServers/recovery-cwd-escape/cwd",
+    "skip-server mcp.json#/mcpServers/recovery-cwd-invalid-form/cwd",
+    "skip-server mcp.json#/mcpServers/recovery-cwd-symlink-escape/cwd",
+    "skip-server mcp.json#/mcpServers/recovery-env-plugin-data/env/PLUGIN_DATA",
+    "skip-server mcp.json#/mcpServers/recovery-env-plugin-root/env/PLUGIN_ROOT",
+    "skip-server mcp.json#/mcpServers/recovery-http-duplicate-headers/headers/x-apc-duplicate",
+    "skip-server mcp.json#/mcpServers/recovery-http-fragment/url",
+    "skip-server mcp.json#/mcpServers/recovery-http-header-name/headers/X Apc Fixture",
+    "skip-server mcp.json#/mcpServers/recovery-http-header-value/headers/x-apc-fixture",
+    "skip-server mcp.json#/mcpServers/recovery-http-non-loopback/url",
+    "skip-server mcp.json#/mcpServers/recovery-http-relative-url/url",
+    "skip-server mcp.json#/mcpServers/recovery-http-type/type",
+    "skip-server mcp.json#/mcpServers/recovery-http-userinfo/url",
+    "skip-server mcp.json#/mcpServers/recovery-invalid/command",
+    "skip-server mcp.json#/mcpServers/recovery-missing-type/type",
+    "skip-server mcp.json#/mcpServers/recovery-sse-duplicate-headers/headers/x-apc-duplicate",
+    "skip-server mcp.json#/mcpServers/recovery-sse-fragment/url",
+    "skip-server mcp.json#/mcpServers/recovery-sse-header-name/headers/X Apc Fixture",
+    "skip-server mcp.json#/mcpServers/recovery-sse-header-value/headers/x-apc-fixture",
+    "skip-server mcp.json#/mcpServers/recovery-sse-non-loopback/url",
+    "skip-server mcp.json#/mcpServers/recovery-sse-relative-url/url",
+    "skip-server mcp.json#/mcpServers/recovery-sse-userinfo/url",
+    "skip-server mcp.json#/mcpServers/recovery-unknown-field/conformanceUnknown",
+    "skip-skill skills/conformance-recovery-invalid/SKILL.md#",
+    "warn plugin.json#/conformanceUnknown",
+    "warn plugin.json#/extensions",
+]
+
+[[archive]]
+repo = "GoogleCloudPlatform/bigquery-data-analytics-plugin"
+rev = "93e87e9c8145a4c728d44c2959d4eba596f81e92"
+sha256 = "8590e19644a467c361b404d881face01ecf1f90307940853efb5e1cdded7d935"
+
+[[archive.package]]
+path = "."
+tree = "a1e12176ced047d76a47a4380baee1baf4f77a47"
+skills = ["bigquery-ai-ml", "bigquery-analytic-hints"]
+servers = ["bigquery:stdio"]
+
+[[archive]]
+repo = "gradle/gradle-skills"
+rev = "6d30a9c0dcf863a421f4a0895e34c6a40c844fb1"
+sha256 = "b6f5b672bb43be20339c57ff373ab4c1500db5d93733c773cbec44f03d6be600"
+
+[[archive.package]]
+path = "."
+tree = "f460ff3fe8b40e897ab9105e08394fddc548ad7a"
+skills = ["gradle-best-practices", "gradle-wrapper-upgrade"]

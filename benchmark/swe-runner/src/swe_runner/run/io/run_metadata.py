@@ -79,8 +79,7 @@ def ns_to_iso(ns: int) -> str:
     # Integer arithmetic only; see trace_extraction.helpers.ns_to_iso for why
     # the float conversion is not safe near the supported timestamp bounds.
     micros = (remainder + 500) // 1_000
-    instant = dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(
-        seconds=seconds, microseconds=micros)
+    instant = dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=seconds, microseconds=micros)
     return instant.isoformat()
 
 
@@ -126,17 +125,18 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
         "workers": current.get("workers"),
         "instance_ids": instance_ids,
         "instance_count": len(instance_ids),
-        "attempt_count": _safe_int(existing.get("attempt_count") or existing.get("instance_count"))
-        + _safe_int(current.get("attempt_count") or current.get("instance_count")),
+        "attempt_count": _attempt_count(existing) + _attempt_count(current),
         "succeeded": _safe_int(existing.get("succeeded")) + _safe_int(current.get("succeeded")),
         "failed": _safe_int(existing.get("failed")) + _safe_int(current.get("failed")),
-        "run_count": _safe_int(existing.get("run_count")) + _safe_int(current.get("run_count")),
+        "run_count": _run_count(existing) + _run_count(current),
     }
     if agent_names:
         merged["agent_names"] = agent_names
 
+    attempted = current.get("instance_ids")
+    replaced = {item for item in attempted if isinstance(item, str)} if isinstance(attempted, list) else set()
     for key in sorted(_run_metadata_mapping_keys(existing, current)):
-        metadata_mapping = _merge_metadata_mapping(existing.get(key), current.get(key))
+        metadata_mapping = _merge_metadata_mapping(existing.get(key), current.get(key), replaced)
         if metadata_mapping:
             merged[key] = metadata_mapping
     return merged
@@ -144,13 +144,13 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
 
 def _earliest_timestamp(*values: object) -> int:
     """Return the smallest *known* timestamp, ignoring absent ones."""
-    known = [candidate for candidate in map(_safe_int, values) if candidate]
+    known = [candidate for candidate in map(_safe_int, values) if candidate > 0]
     return min(known) if known else 0
 
 
 def _latest_timestamp(*values: object) -> int:
     """Return the largest *known* timestamp, ignoring absent ones."""
-    known = [candidate for candidate in map(_safe_int, values) if candidate]
+    known = [candidate for candidate in map(_safe_int, values) if candidate > 0]
     return max(known) if known else 0
 
 
@@ -175,24 +175,27 @@ def _metadata_string_values(value: Any) -> list[str]:
 
 def _merge_metadata_mapping(
     old_value: Any,
-    new_value: dict[str, str] | None,
+    new_value: Any,
+    replaced: set[str],
 ) -> dict[str, str] | None:
-    """Merge instance keyed metadata; later runs overwrite the same instance key."""
+    """Carry forward only unattempted cases, then install this attempt's evidence."""
     merged: dict[str, str] = {}
 
     if isinstance(old_value, dict):
         for raw_key, raw_item in old_value.items():
-            if isinstance(raw_key, str) and isinstance(raw_item, str) and raw_item:
+            if isinstance(raw_key, str) and raw_key not in replaced and isinstance(raw_item, str) and raw_item:
                 merged[raw_key] = raw_item
 
-    if new_value:
-        merged.update(new_value)
+    if isinstance(new_value, dict):
+        for raw_key, raw_item in new_value.items():
+            if isinstance(raw_key, str) and isinstance(raw_item, str) and raw_item:
+                merged[raw_key] = raw_item
 
     return merged or None
 
 
 def _is_metadata_mapping(value: Any) -> bool:
-    return isinstance(value, dict) and all(
+    return isinstance(value, dict) and any(
         isinstance(raw_key, str) and isinstance(raw_item, str) and bool(raw_item) for raw_key, raw_item in value.items()
     )
 
@@ -206,5 +209,23 @@ def _run_metadata_mapping_keys(*payloads: dict[str, Any]) -> set[str]:
     return keys
 
 
+def _attempt_count(payload: dict[str, Any]) -> int:
+    for key in ("attempt_count", "instance_count"):
+        value = payload.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    instance_ids = payload.get("instance_ids")
+    if isinstance(instance_ids, list):
+        return len({item for item in instance_ids if isinstance(item, str) and item})
+    return 0
+
+
+def _run_count(payload: dict[str, Any]) -> int:
+    count = _safe_int(payload.get("run_count"))
+    if count > 0:
+        return count
+    return 1 if payload else 0
+
+
 def _safe_int(value: Any) -> int:
-    return value if isinstance(value, int) else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0

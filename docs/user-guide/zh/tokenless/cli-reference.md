@@ -49,6 +49,10 @@ cat response.json | tokenless compress-response
   原文，而统计把更小的预测候选记为 `after_text`。所以 Dry-run 记录的 `after_chars` 与
   `after_tokens` 描述的是预测节省，而不是实际写出的字节（见[最小有效 Payload](#最小有效-payload)）。
 
+Stash 无法打开或无法保存被截断的内容时，`compress-schema` 和 `compress-response`
+会向 stderr 报告错误，并保留完整的 JSON 数据。无损压紧能节省 Token 时输出压紧后的
+JSON，否则输出原文。传入 `--no-stash` 可允许截断后无法检索。
+
 ### 最小有效 Payload
 
 `compress-schema` 和 `compress-response` 没有固定的最小输入大小。对于每个通过输入
@@ -113,6 +117,11 @@ jq -n \
 | `post_tool` | Result Kind、工具名、内容、状态、明确 Content Origin、上游输出优化状态和输出能力 | Output、Disposition、检测类型、实际操作、Recoverability、Token 计数和 Stash Keys |
 | `retrieve` | Hash 或 Marker，以及模型当前可见的 Marker 集合 | 授权后的规范化 Hash 和字节级一致 Payload |
 
+当已采纳的 `before_model` 压缩复用已有 Schema 恢复数据时，统计仍记录本次输出的
+恢复关联，并标记为 `retrievable`。刷新数据不会把截断变成无损操作，也不会转移
+回滚删除权限。未采纳的候选不记录已输出恢复关联；已有数据仍可供先前调用者恢复。
+本次修正不重写历史统计记录。
+
 只有 `post_tool` 会进入 `PostToolPipeline`。当前生产路由为：
 
 - Retrieve Result 和 Interrupted/Denied 调用绕过压缩。
@@ -120,7 +129,7 @@ jq -n \
   PostTool 必须在 `command` 中传入注册的完整执行命令；命令缺失或被修改时保留旁路。
   输出已改变或无法确认时保留旁路；Token 估算持平不能授权回退。回执状态失败会发出警告并保留
   旁路，不会使 PostTool 操作失败。
-- Tool Error 原样透传，并可携带限长 `additional_context` 诊断。
+- 省略 `exit_code` 时，Tool Error 原样透传为 `tool_error`（兼容未改造的旧宿主）。当调用方显式传入 `exit_code` 时，硬执行失败/信号退出码（`126`、`127`、`< 0`、`>= 128`）或字符数低于 `error_min_input_chars`（默认 `400` 字符）的错误进入 Level E1 原样透传；其余更长的失败进入 Level E2 压缩（覆盖 `BuildLogCompressor` 的 `DiagnosticFailure` 模式、Diff、JSON 与无损搜索路径共享，排除 HTML、Browser Snapshot、Tabular 和 Mixed 域），并在提交 Stash 前由 `FactInvariantGuard` 校验诊断事实（任一事实丢失或任一类别锚点超过 `256` 即回滚为 `tool_error`）。环境错误归因（`additional_context`）已下线（恒为 `None`）。
 - 成功 JSON 使用 `JsonCompressor`，并可能选择 Compact JSON 或 TOON。
 - 已识别的成功构建/测试/包安装输出使用 `BuildLogCompressor`。`terminal_cleanup` 清理 SGR
   颜色。现有 `build_log_reduction` 统一表示 pnpm 布局压紧与常规进度缩减，包括两者组合的结果。
@@ -139,7 +148,7 @@ Compressor 列表。
 `before_model` 和 `post_tool` 必须提供 `capabilities.recovery`：`{"kind":"none"}`、
 `{"kind":"shell"}` 或 `{"kind":"tool","name":"tokenless_retrieve"}`。Tool 名称限 1–64 个
 ASCII 字母、数字、下划线或连字符。未知字段、缺失 recovery 和旧的 `retrieval_available`
-布尔字段均会被拒绝。Wire 版本保持 2；BuildLog 沿用现有操作标签，不新增 SDK 枚举。
+布尔字段均会被拒绝。Wire 版本保持 2；BuildLog 沿用现有操作标签，不新增 SDK 枚举。可选的 v2 字段（`PreToolCapabilities.post_tool_replacement` 以及 `PostToolRequest.exit_code`、`stderr`、`original_command`、`cwd`）在省略时保持向后兼容默认语义；其中 `post_tool_replacement`、`exit_code` 与 `original_command`（与 `command` 一同参与 `exclude_commands` 匹配）会由 Core 实际消费，`stderr` 和 `cwd` 当前为协议保留字段，仅接收以维持 Wire 兼容而尚未被 Core 读取（调用方可省略）。由于 Protocol v2 请求结构体启用 `#[serde(deny_unknown_fields)]`，发送这些字段的调用方必须配合或晚于新版 Core 升级。
 只有静态 Tool 能启用 BeforeModel Schema 的可恢复截断；Shell 恢复用于 PostTool，
 不新增或改变 Agent 工具。
 
@@ -161,11 +170,9 @@ Linux 和 macOS 上改写在一个子 `tokenless` 进程中进行，该进程自
 
 `pre_tool` 使用链接进 Tokenless 的 RTK 库改写命令，不会在 `PATH` 中查找独立的 `rtk`
 可执行文件。改写后的命令以绝对路径调用当前运行的 `tokenless`，形式为 `tokenless rtk`，
-因此始终使用同一版本的 RTK。已识别的 Cargo、pytest、npm/Jest、Go 和 Make 构建/测试命令保持
-原生形式，使其输出只有一个 PostTool 所有者。包含已识别原生 `find`、`head`、`tail`、`grep` 或 `rg`
-调用的整条命令也保持原生形式。保护覆盖直接调用，以及 RTK 的内置前缀：
-`env`、`command`、`exec`、`noglob`、`nocorrect`、
-`builtin`、`timeout`、`time`、`nice`、`nohup` 和 `uv run`，支持嵌套和 Shell 反斜杠换行续行。
+因此始终使用同一版本的 RTK。在默认的 `capabilities.post_tool_replacement: "full_retrievable"` 能力下，已识别的 Cargo、pytest、npm/Jest、Go 和 Make 构建/测试命令（直接或经内置 Wrapper 调用）保持原生形式，使其输出只有一个 PostTool 所有者；包含已识别原生 `find`、`head`、`tail`、`grep` 或 `rg` 调用的整条命令也保持原生形式。声明 `"lossless_only"` 时仅对 `head`/`tail` 预览与 `find`/`grep`/`rg` 搜索保留原生形式，允许 RTK 改写构建/测试命令；声明 `"none"` 时关闭两类豁免并恢复 RTK 改写。Wrapper 保护覆盖直接调用以及 RTK 的内置前缀：
+`env`（含 `-u`/`--unset`、`-C`/`--chdir`、`-P`、`--`、`-vS`/`-iS`/`-vC` 等短选项簇，以及有界 GNU `-S`/`--split-string` 拆分）、`command`、`exec`、`noglob`、`nocorrect`、
+`builtin`、`timeout`、`time`、`nice`、`nohup` 和 `uv run`，支持嵌套和 Shell 反斜杠换行续行。`post_tool` 共享同一套包装剥离逻辑，识别经包装调用的 `tokenless retrieve` Shell 命令并原样透传。
 进程 Wrapper 参数按随包 RTK 的语法识别，未知参数会停止识别。设置
 `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` 后仍保持此行为。不会读取自定义 `hooks.transparent_prefixes`，
 此类前缀下的调用仍可能被 RTK 改写；其他受支持命令也仍可由 RTK 改写。
@@ -268,6 +275,13 @@ OpenAI `{"function": {...}}` Wrapper、Gemini `{"functionDeclarations": [...]}` 
 或裸 `{name, description, parameters}` 定义。该结构不要传 `--batch`；非函数工具及
 `tools` 之外的字段会原样保留。
 
+如果任一数字在 Schema 解析时无法保留精确值（例如 `18446744073709551617`、
+`1.234567890123456789` 或 `1e-400`），CLI 仅在有 Token 收益时移除格式化空白。
+全部数字和字符串字面量、描述及批次条目都会保留。该规则也适用于 `--no-stash` 和
+dry-run 模式：不暂存描述，实际或预测节省仅来自无损压紧。字符串中的数字文本不会
+触发此检查。Rust/Python 的原始字符串 API `compress_schema` 以 `passthrough` 返回
+完整原始字节，不预测节省。两个入口均无法恢复调用方传入 JSON 前已经丢失的精度。
+
 ```bash
 tokenless compress-schema -f request.json
 ```
@@ -310,7 +324,7 @@ tokenless compress-schema -f tools.json --batch \
 tokenless compress-response -f response.json
 ```
 
-JSON 格式压紧保留全部字段，包括 `debug`/`trace`/`logs`，并在每层保留 `null`、空字符串/数组/对象。数组空项保留原来的位置。Record Reduction 和显式字符串、数组、深度限制仍可在既有恢复策略下省略内容。常用参数：
+JSON 格式压紧保留全部字段，包括 `debug`/`trace`/`logs`，并在每层保留 `null`、空字符串/数组/对象。数组空项保留原来的位置。任意对象内出现同名成员时，整份 JSON 响应逐字节原样透传。Record Reduction 和显式字符串、数组、深度限制仍可在既有恢复策略下省略内容。常用参数：
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
@@ -377,7 +391,7 @@ tokenless decompress-toon --file payload.toon
 
 `-f` 是 `--file` 的简写形式。不指定时从标准输入读取，这正是上面示例的用法。
 
-`compress-toon` 支持 `--agent-id`、`--session-id`、`--tool-use-id` 和 `--min-toon-chars`。当负载低于最小长度、含有 TOON 无法精确承载的数值（`1e-400`、`-0.0`、`1e3`，或超出 `f64` 精度的小数），或编码后无收益时会输出原 JSON，且不记录该次统计。这类透传场景退出码仍为 `0`，stderr 上的提示仅供参考：在脚本等自动化场景中，请通过比较 stdout 与输入负载来判断是否发生了编码，不要依赖 stderr。透传和无收益场景会在 stdout 上逐字节原样复现输入（不添加、不去除末尾换行符），任何字节差异都说明负载已被编码；作为兜底，也可以检查 stdout 是否仍为合法 JSON。
+`compress-toon` 支持 `--agent-id`、`--session-id`、`--tool-use-id` 和 `--min-toon-chars`。当负载低于最小长度、任意对象内出现同名成员、含有 TOON 无法精确承载的数值（`1e-400`、`-0.0`、`1e3`，或超出 `f64` 精度的小数），或编码后无收益时会输出原 JSON，且不记录该次统计。这类透传场景退出码仍为 `0`，stderr 上的提示仅供参考：在脚本等自动化场景中，请通过比较 stdout 与输入负载来判断是否发生了编码，不要依赖 stderr。透传和无收益场景会在 stdout 上逐字节原样复现输入（不添加、不去除末尾换行符），任何字节差异都说明负载已被编码；作为兜底，也可以检查 stdout 是否仍为合法 JSON。
 
 ## `retrieve`
 
@@ -516,8 +530,22 @@ tokenless stats diff --session <session-id>
 tokenless stats status
 tokenless stats enable
 tokenless stats disable
+tokenless stats prune --older-than 30
+tokenless stats prune --older-than 7 --trim-text --compact
+tokenless stats compact
 tokenless stats clear --yes
 ```
+
+未指定 `--yes` 时，`stats clear` 需要在终端中显示提示并读取确认。自动化脚本须显式传入 `--yes`。
+
+摘要中的压缩节省量只覆盖选中的最新记录（默认最多 10,000 条），并排除 dry-run。
+如果窗口未覆盖全部存储记录，则省略取回成本和净节省量，避免把全历史取回成本
+错误归入有限窗口。文本输出会说明原因；JSON 新增 `summary_scope`，包含
+`records_selected`、`records_total` 和 `complete`，这些条数在排除 dry-run 前统计。
+完整窗口仍提供取回成本和净节省量。记录、条数与成本来自同一 SQLite 读取快照，
+无需迁移已存储的数据。
+覆盖字段描述数据库仍保留的压缩记录。自动清理积压时，压缩记录与取回事件的删除进度可能不同。
+
 
 双跑对比：
 
@@ -526,6 +554,8 @@ tokenless stats summary --compare <baseline-session> <active-session>
 ```
 
 Session ID 不存在时以非零退出码失败，而不是输出 0% 对比，行为与 `stats diff --session` 一致。`stats summary --limit` 必须为正整数；`--limit 0` 会在解析阶段被拒绝，行为与 `stats diff --limit` 一致。
+
+如果任一会话在比较范围内有记录无法读取，命令会报告查询错误并退出，不输出对比结果。`--limit` 先为每个会话选出最近的记录，再读取内容。范围以外的旧记录不影响本次对比。
 
 `stats summary --json` 的百分比字段（`chars_saved_percent`、`tokens_saved_percent`）与 `--compare --json` 的 `saved_percent` 都按节省量除以原始未压缩量计算；summary 与 compare 字段会把节省量钳制为 0，而 `stats diff --json` 保留负值。详见[效果度量 → 节省率字段定义](measuring-savings.md#节省率字段定义)。
 
@@ -548,17 +578,40 @@ tokenless stats diff --session <session-id> \
 | `--sort saved\|time` | Session 总览 | 默认按节省量降序，也可按时间从新到旧 |
 | `-U, --context <n>` | 内容差异 | 每处变化周围的未变化行数，默认 `3` |
 | `--no-color` | 文本输出 | 关闭 ANSI 颜色 |
-| `--json` | 所有范围 | 输出 schema `1.0` JSON 和结构化 diff hunks |
+| `--json` | 所有范围 | 输出 schema `1.0` JSON。Session 总览只包含指标。record 和 tool-use 报告可包含结构化 diff hunk。 |
 
 任一端内容不可用或超过 1 MiB 时不生成内容差异，渲染的 hunk 最多 500 行。单记录和 tool-use 差异可能包含存储的源文本，使用共享终端或收集输出时注意敏感信息。完整说明见[效果度量](measuring-savings.md)和[配置与数据隐私](configuration-and-privacy.md)。
 
-`stats status` 只报告本地统计和 SLS 开关及其来源，因为当前状态读取路径没有读取 compression 开关，所以不显示 `compression_enabled`。该设置应检查 `TOKENLESS_COMPRESSION_ENABLED` 和 `~/.tokenless/config.json`。
+`stats status` 报告本地统计和 SLS 开关，以及已配置的 `stats.db` 记录与正文保留策略及其来源（`env override`、`config file` 或 `default`）。因为当前状态读取路径没有读取 compression 开关，所以不显示 `compression_enabled`，该设置应检查 `TOKENLESS_COMPRESSION_ENABLED` 和 `~/.tokenless/config.json`。
+
+按保留期清理旧记录或正文载荷，并回收 SQLite 磁盘空间：
+
+```bash
+tokenless stats prune --older-than 30 --json
+tokenless stats prune --older-than 7 --trim-text --compact
+tokenless stats prune
+tokenless stats compact --json
+```
+
+`stats prune` 主要选项：
+
+| 选项 | 行为 |
+|------|------|
+| `--older-than <days>` | 正整数天数阈值；未指定时应用当前生效策略（默认记录 30 天、正文 7 天；当两项保留期均通过 `0`/`null` 显式停用时退出码为 `2`） |
+| `--trim-text` | 仅清除存储的压缩前后正文与孤立 `compression_artifacts`，保留数值度量与 `retrieve_events` |
+| `--compact` | 清理后执行尽力而为的 `VACUUM` 与非阻塞 `PRAGMA wal_checkpoint(TRUNCATE)` |
+| `--json` | 输出 schema `1.0` JSON 计数（带 `--compact` 时包含 `reclaim` 详情） |
+
+`stats compact` 执行尽力而为的 `VACUUM` 与非阻塞 `PRAGMA wal_checkpoint(TRUNCATE)`，并维持 `stats.db` 的 `0600` 权限；`stats clear --yes` 在清空全部表后也会执行尽力而为的 WAL 截断与 `VACUUM`。
 
 ## 错误与降级
 
 - CLI 错误写入 stderr，并以非零状态退出。
 - Hook/Plugin 通常捕获错误并透传原始响应。
 - 无压缩收益不是错误；CLI 会输出原文。
-- Stash 写入失败时压缩可能继续，但相关截断内容无法取回。
+- Stash 数据库无法打开或保存被截断的内容时，`compress-schema` 和
+  `compress-response` 会报告错误并保留完整的 JSON 数据。
+- 使用 `--no-stash` 时，两个命令都可能截断内容，且无法检索被截断的部分。
+  参阅[通用输入规则](#通用输入规则)。
 
 遇到输入、数据库或 Adapter 错误时，参阅[故障排查](troubleshooting.md)。

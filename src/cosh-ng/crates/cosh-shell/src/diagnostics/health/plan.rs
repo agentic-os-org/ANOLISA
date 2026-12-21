@@ -111,6 +111,8 @@ pub(super) const CHECKS: &[CheckDefinition] = &[
             "memory.available_mib",
             "memory.available_ratio",
             "memory.used_ratio",
+            "memory.total_kib",
+            "memory.available_kib",
         ],
         true,
     ),
@@ -218,6 +220,8 @@ pub(crate) enum AdviceKind {
     HighLoad,
     ProcessMemory,
     UnavailableChecks,
+    SystemCapacity,
+    FilesystemEvent,
 }
 
 pub(crate) struct AdviceDefinition {
@@ -294,6 +298,24 @@ const UNAVAILABLE_CHECKS_ADVICE: AdviceDefinition = AdviceDefinition {
     bash_surface: false,
 };
 
+const SYSTEM_CAPACITY_ADVICE: AdviceDefinition = AdviceDefinition {
+    kind: AdviceKind::SystemCapacity,
+    legacy_id: "T09",
+    prompt_id: HealthMessageId::HealthPromptInspectSystemCapacity,
+    label_id: HealthMessageId::HealthTryInspectSystemCapacity,
+    reason_id: HealthMessageId::HealthTryReasonSystemCapacity,
+    bash_surface: true,
+};
+
+const FILESYSTEM_EVENT_ADVICE: AdviceDefinition = AdviceDefinition {
+    kind: AdviceKind::FilesystemEvent,
+    legacy_id: "T10",
+    prompt_id: HealthMessageId::HealthPromptInspectFilesystemEvent,
+    label_id: HealthMessageId::HealthTryInspectFilesystemEvent,
+    reason_id: HealthMessageId::HealthFindingExt4ReadonlyRemount,
+    bash_surface: true,
+};
+
 pub(crate) const ADVICE_DEFINITIONS: &[AdviceDefinition] = &[
     MEMORY_PRESSURE_ADVICE,
     SWAP_PRESSURE_ADVICE,
@@ -303,6 +325,8 @@ pub(crate) const ADVICE_DEFINITIONS: &[AdviceDefinition] = &[
     HIGH_LOAD_ADVICE,
     PROCESS_MEMORY_ADVICE,
     UNAVAILABLE_CHECKS_ADVICE,
+    SYSTEM_CAPACITY_ADVICE,
+    FILESYSTEM_EVENT_ADVICE,
 ];
 
 pub(crate) fn advice_definition(kind: AdviceKind) -> &'static AdviceDefinition {
@@ -315,6 +339,8 @@ pub(crate) fn advice_definition(kind: AdviceKind) -> &'static AdviceDefinition {
         AdviceKind::HighLoad => &HIGH_LOAD_ADVICE,
         AdviceKind::ProcessMemory => &PROCESS_MEMORY_ADVICE,
         AdviceKind::UnavailableChecks => &UNAVAILABLE_CHECKS_ADVICE,
+        AdviceKind::SystemCapacity => &SYSTEM_CAPACITY_ADVICE,
+        AdviceKind::FilesystemEvent => &FILESYSTEM_EVENT_ADVICE,
     }
 }
 
@@ -329,12 +355,27 @@ pub(crate) const RULE_ADVICE: &[(&str, &[AdviceKind])] = &[
     ("J08", &[AdviceKind::SwapPressure]),
     ("J09", &[AdviceKind::DiskUsage]),
     ("J10", &[AdviceKind::DiskUsage]),
+    ("J17", &[AdviceKind::DiskUsage]),
+    ("J18", &[AdviceKind::DiskUsage]),
     ("J11", &[AdviceKind::RecentOom, AdviceKind::ProcessMemory]),
     ("J12", &[AdviceKind::RecentOom, AdviceKind::ProcessMemory]),
     ("J13", &[AdviceKind::RecentOom, AdviceKind::ProcessMemory]),
     ("J14", &[]),
     ("J15", &[AdviceKind::ServiceStatus]),
     ("J16", &[AdviceKind::ServiceStatus]),
+    ("J19", &[AdviceKind::MemoryPressure]),
+    ("J20", &[AdviceKind::MemoryPressure]),
+    ("J21", &[AdviceKind::DiskUsage]),
+    ("J22", &[AdviceKind::HighLoad]),
+    ("J23", &[AdviceKind::SystemCapacity]),
+    ("J24", &[AdviceKind::FilesystemEvent]),
+    ("J25", &[AdviceKind::DiskUsage]),
+    ("J26", &[AdviceKind::DiskUsage]),
+    ("J27", &[AdviceKind::DiskUsage]),
+    ("J28", &[AdviceKind::DiskUsage]),
+    ("J29", &[AdviceKind::DiskUsage]),
+    ("J30", &[AdviceKind::HighLoad]),
+    ("J31", &[AdviceKind::HighLoad]),
 ];
 
 pub(crate) fn advice_for_rule(finding_id: &str) -> &'static [AdviceKind] {
@@ -358,6 +399,21 @@ const ROOT_FILESYSTEM_KEYS: &[&str] = &[
     "filesystem.mount./.path",
     "filesystem.mount./.used_ratio",
     "filesystem.mount./.available_gib",
+    "filesystem.mount./.volume_proven",
+    "filesystem.mount./.volume_unknown_reason",
+    "filesystem.mount./.volume_fs_type",
+    "filesystem.mount./.volume_device",
+    "filesystem.mount./.volume_fsid",
+    "filesystem.mount./.volume_bavail_bytes",
+    "filesystem.mount./.volume_bfree_bytes",
+    "filesystem.mount./.volume_used_bytes",
+    "filesystem.mount./.volume_files",
+    "filesystem.mount./.volume_favail",
+    "filesystem.mount./.volume_inode_applicable",
+    "filesystem.mount./.volume_readonly",
+    "filesystem.mount./.volume_expected_writable",
+    "filesystem.mount./.volume_project_quota",
+    "filesystem.volume_*",
 ];
 
 pub(super) fn owns_fact(id: &str, key: &str) -> bool {
@@ -499,7 +555,7 @@ mod tests {
     fn rule_advice_declares_every_rule_exactly_once() {
         let mut declared: Vec<&str> = RULE_ADVICE.iter().map(|(rule, _)| *rule).collect();
         declared.sort_unstable();
-        let expected: Vec<String> = (1..=16).map(|index| format!("J{index:02}")).collect();
+        let expected: Vec<String> = (1..=31).map(|index| format!("J{index:02}")).collect();
         assert_eq!(declared, expected);
         assert!(advice_for_rule("J01").is_empty());
         assert!(advice_for_rule("J14").is_empty());
@@ -519,6 +575,31 @@ mod tests {
     }
 
     #[test]
+    fn root_check_owns_every_volume_fact_it_records() {
+        for key in [
+            "filesystem.mount./.volume_proven",
+            "filesystem.mount./.volume_unknown_reason",
+            "filesystem.mount./.volume_fs_type",
+            "filesystem.mount./.volume_device",
+            "filesystem.mount./.volume_fsid",
+            "filesystem.mount./.volume_bavail_bytes",
+            "filesystem.mount./.volume_bfree_bytes",
+            "filesystem.mount./.volume_used_bytes",
+            "filesystem.mount./.volume_files",
+            "filesystem.mount./.volume_favail",
+            "filesystem.mount./.volume_inode_applicable",
+            "filesystem.volume_over_limit",
+            "filesystem.volume_mnt_ns",
+        ] {
+            assert!(owns_fact("filesystem.root", key), "{key}");
+        }
+        assert!(owns_fact("filesystem.mounts", "filesystem.mount./data.volume_proven"));
+        assert!(!owns_fact("filesystem.mounts", "filesystem.mount./.volume_proven"));
+        assert!(owns_fact("filesystem.mounts", "filesystem.volume_mnt_ns"));
+        assert!(owns_fact("filesystem.mounts", "filesystem.volume_over_limit"));
+    }
+
+    #[test]
     fn advice_definitions_keep_legacy_ids_and_bash_scope() {
         let ids: Vec<&str> = ADVICE_DEFINITIONS
             .iter()
@@ -526,14 +607,14 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08"]
+            ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10"]
         );
         let bash: Vec<&str> = ADVICE_DEFINITIONS
             .iter()
             .filter(|item| item.bash_surface)
             .map(|item| item.legacy_id)
             .collect();
-        assert_eq!(bash, ["T01", "T02", "T03", "T04", "T06", "T07"]);
+        assert_eq!(bash, ["T01", "T02", "T03", "T04", "T06", "T07", "T09", "T10"]);
         for definition in ADVICE_DEFINITIONS {
             assert_eq!(
                 advice_definition(definition.kind).legacy_id,
@@ -574,6 +655,8 @@ mod tests {
         ));
         assert!(!owns_fact("resource.swap", "memory.available_mib"));
         assert!(!owns_fact("resource.memory", "memory.swap_used_mib"));
+        assert!(owns_fact("resource.memory", "memory.total_kib"));
+        assert!(owns_fact("resource.memory", "memory.available_kib"));
     }
 }
 }

@@ -17,7 +17,7 @@ from native_cleanup import own_children, reap_children
 PROVIDER = '''import json, sys
 from pathlib import Path
 request = json.load(sys.stdin)
-reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
+reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [{"name": name, "events": ["input.submit"], "effects": ["observe", "block"]} for name in ("deny", "fault")]
 elif request["method"] == "invoke":
@@ -67,7 +67,7 @@ def exercise(binaries, native, output, native_start=False):
                 "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
                 "audit": {"enabled": True, "payload": "metadata_only"},
                 "agents": {"qoder": {"adapter": "qoder", "argv": [str(native)], "qoder": {"sequential": True}}},
-                "providers": {"scan": {"protocol": "aw-provider/v1alpha1",
+                "providers": {"scan": {"protocol": "aw-provider/v1alpha2",
                     "transport": {"type": "stdio", "location": "agent", "argv": [sys.executable, str(provider)]},
                     "timeout_ms": 4000, "max_output_bytes": 4096, "config": {}}},
                 "events": {"input.submit": {"enabled": True, "steps": steps}}}}
@@ -97,7 +97,7 @@ def exercise(binaries, native, output, native_start=False):
                     assert event["turn_id"] == event["native"]["request_set_id"]
                     identities.add((event["session_id"], event["turn_id"]))
                 assert len(identities) == 1
-                snapshot = json.loads(subprocess.check_output([aw, "status", "--config", str(config)],
+                snapshot = json.loads(subprocess.check_output([aw, "service", "status", "--config", str(config)],
                     env=controls, text=True, timeout=10))["result"]
                 assert snapshot["bindings"] == snapshot["events"] == 0, snapshot
                 if native_start:
@@ -112,7 +112,7 @@ def exercise(binaries, native, output, native_start=False):
                 for journal in (case / "state/journal").glob("*.jsonl"):
                     (output / f"{scenario}-{journal.name}").write_bytes(journal.read_bytes())
                 if (case / "state/aw.sock").exists():
-                    subprocess.run([aw, "stop", "--config", str(config)], env=controls,
+                    subprocess.run([aw, "service", "stop", "--config", str(config)], env=controls,
                                    capture_output=True, check=True, timeout=15)
     (output / "results.json").write_text(json.dumps({"passed": True,
         "native_version": version, "native_start": native_start, "runtime_removed": not root.exists(), "cases": cases}, indent=2) + "\n")

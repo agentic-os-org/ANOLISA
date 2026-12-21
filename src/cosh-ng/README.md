@@ -89,6 +89,13 @@ On Alibaba Cloud Linux 4, the RPM is also available directly:
 sudo yum install cosh-ng
 ```
 
+The [portable RPM build](../../contribute/en/cosh-ng/getting-started.md#build-the-portable-rpm)
+produces `cosh-ng-portable` for legacy RPM systems. Its payload supports
+interactive Cosh, headless Cosh, and `cosh-cli`. The standard `cosh-ng` package
+provides the Gateway service and managed login integration. The portable RPM
+conflicts with `cosh-ng` and `copilot-shell`. Before erasing it, restore the
+previous login shell for accounts assigned to a packaged Cosh path.
+
 The published Linux raw contract is not currently portable across all routed
 distributions, so it is not the recommended Linux installation path. The raw
 package supports macOS 11+ (arm64 / x86_64), where Linux-only package and service operations
@@ -152,8 +159,11 @@ request and resume automatically without `/auth`; existing providers take
 precedence. The service must support ECS identity exchange. See [providers and authentication](../../docs/user-guide/en/cosh-ng/core/providers.md#automatic-model-access-on-ecs).
 
 Use `/auth` to choose a supported provider plan, `/help` to list current slash
-commands, and `/mode approval recommend` when every Agent tool call should wait
-for confirmation. Approval settings use `recommend`, `auto`, or `trust` across
+commands, and `/mode approval recommend` to keep the Agent explaining and
+suggesting with no side-effecting tool running automatically by default
+(read-only inspection may still run; explicit `allowed_tools` entries
+excepted — see [Tool Approval](../../docs/user-guide/en/cosh-ng/shell/approval.md)).
+Approval settings use `recommend`, `auto`, or `trust` across
 the shell and Core. In enhanced integration, the cosh-core runtime makes
 `/agent` open a one-shot
 Composer that accepts a leading `/skill:<name>` and validated workspace-local

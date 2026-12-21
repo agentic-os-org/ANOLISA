@@ -1,5 +1,6 @@
 [Unit]
 Description=AgentSight - eBPF-based AI Agent Observability Tool
+# Keep enforcement optional; its launcher checks kernel compatibility on every start.
 Wants=agentsight-enforcer.service
 After=network.target agentsight-enforcer.service
 # No start rate limit: hitting StartLimitBurst puts the unit in failed state

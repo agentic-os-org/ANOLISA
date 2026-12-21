@@ -11,8 +11,11 @@ use std::os::unix::ffi::OsStrExt;
 use super::cli_args::{parse_raw_shell, LaunchOptions, RawShellKind, ResumeLaunch};
 
 mod exec;
+mod public_headless;
 mod raw;
 pub(crate) use exec::{exec_gateway, exec_shell};
+use public_headless::PublicHeadlessPlan;
+pub(crate) use public_headless::{exec as exec_public_headless, exec_aliyun_cli_credentials};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Invocation {
@@ -32,6 +35,8 @@ pub(crate) enum Invocation {
     LoginGuideWorker(String),
     LoginLifecycle(Vec<OsString>),
     Health(Vec<OsString>),
+    PublicHeadless(PublicHeadlessPlan),
+    AliyunCliCredentials,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +137,9 @@ pub(crate) fn classify_invocation(
 ) -> Invocation {
     if is_cosh_entry(argv0) && matches!(args, [flag] if flag == "--help") {
         return Invocation::Help;
+    }
+    if let Some(invocation) = public_headless::plan(argv0, args) {
+        return invocation;
     }
     if args.first().and_then(|arg| arg.to_str())
         == Some(crate::diagnostics::health::runtime::PRIVATE_HEALTH_WORKER_FLAG)
@@ -411,6 +419,8 @@ mod tests {
             Invocation::LoginGuideWorker(path) => panic!("unexpected login guide worker: {path}"),
             Invocation::LoginLifecycle(args) => panic!("unexpected lifecycle: {args:?}"),
             Invocation::Health(args) => panic!("unexpected health command: {args:?}"),
+            Invocation::PublicHeadless(plan) => panic!("unexpected public headless: {plan:?}"),
+            Invocation::AliyunCliCredentials => panic!("unexpected credential process"),
             Invocation::Login(args) => panic!("unexpected login command: {args:?}"),
             Invocation::ShellIntegration(operation) => {
                 panic!("unexpected shell integration: {operation}")

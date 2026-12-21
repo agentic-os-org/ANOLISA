@@ -259,49 +259,83 @@ function observabilityTimeoutMs(): number {
   return Math.min(seconds, MAX_OBSERVABILITY_TIMEOUT_SECONDS) * 1000;
 }
 
-async function redactTextForObservability(
+type RedactionCache = Map<string, Promise<string | undefined>>;
+
+function redactTextForObservability(
   text: string,
   timeout: number,
+  cache: RedactionCache,
 ): Promise<string | undefined> {
-  const result = await callAgentSecCli(
-    [
-      "scan-pii",
-      "--stdin",
-      "--format",
-      "json",
-      "--redact-output",
-      "--source",
-      "observability",
-    ],
-    { stdin: text, timeout },
-  );
-  if (result.exitCode !== 0) {
-    return undefined;
+  const cached = cache.get(text);
+  if (cached !== undefined) {
+    return cached;
   }
-  try {
-    const data = JSON.parse(result.stdout) as { redacted_text?: unknown };
-    return typeof data.redacted_text === "string" ? data.redacted_text : undefined;
-  } catch {
-    return undefined;
-  }
+
+  const pending = (async () => {
+    const result = await callAgentSecCli(
+      [
+        "scan-pii",
+        "--stdin",
+        "--format",
+        "json",
+        "--redact-output",
+        "--source",
+        "observability",
+      ],
+      { stdin: text, timeout },
+    );
+    if (result.exitCode !== 0) {
+      return undefined;
+    }
+    try {
+      const data: unknown = JSON.parse(result.stdout);
+      if (data && typeof data === "object" && !Array.isArray(data)) {
+        const redactedText = (data as { redacted_text?: unknown }).redacted_text;
+        return typeof redactedText === "string" ? redactedText : undefined;
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+
+  cache.set(text, pending);
+  return pending;
 }
 
 async function redactSensitiveValue(
   value: unknown,
   timeout: number,
+  cache: RedactionCache,
 ): Promise<unknown | typeof DROP> {
+  if (value === null) {
+    return null;
+  }
+  if (value === undefined) {
+    return DROP;
+  }
   if (typeof value === "string") {
-    const redacted = await redactTextForObservability(value, timeout);
+    const redacted = await redactTextForObservability(value, timeout, cache);
     return redacted === undefined ? DROP : redacted;
   }
 
-  let serialized: string;
+  let encoded: string | undefined;
   try {
-    serialized = JSON.stringify(value);
+    encoded = JSON.stringify(value);
   } catch {
-    serialized = String(value);
+    encoded = undefined;
   }
-  const redacted = await redactTextForObservability(serialized, timeout);
+  let serialized: string;
+  if (typeof encoded === "string") {
+    serialized = encoded;
+  } else {
+    try {
+      serialized = String(value);
+    } catch {
+      return DROP;
+    }
+  }
+  const redacted = await redactTextForObservability(serialized, timeout, cache);
   if (redacted === undefined) {
     return DROP;
   }
@@ -315,10 +349,11 @@ async function redactSensitiveValue(
 async function redactObservabilityValue(
   value: unknown,
   timeout: number,
+  cache: RedactionCache,
 ): Promise<unknown | typeof DROP> {
   if (Array.isArray(value)) {
     const redactedItems = await Promise.all(
-      value.map((item) => redactObservabilityValue(item, timeout)),
+      value.map((item) => redactObservabilityValue(item, timeout, cache)),
     );
     return redactedItems.filter((item) => item !== DROP);
   }
@@ -326,8 +361,8 @@ async function redactObservabilityValue(
     const entries = await Promise.all(
       Object.entries(value as Record<string, unknown>).map(async ([key, item]) => {
         const safeItem = OBSERVABILITY_SENSITIVE_KEYS.has(key)
-          ? await redactSensitiveValue(item, timeout)
-          : await redactObservabilityValue(item, timeout);
+          ? await redactSensitiveValue(item, timeout, cache)
+          : await redactObservabilityValue(item, timeout, cache);
         return [key, safeItem] as const;
       }),
     );
@@ -350,7 +385,8 @@ async function redactObservabilityRecord(
   if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) {
     return event;
   }
-  const safeMetrics = await redactObservabilityValue(metrics, timeout);
+  const cache: RedactionCache = new Map();
+  const safeMetrics = await redactObservabilityValue(metrics, timeout, cache);
   return {
     ...event,
     metrics:

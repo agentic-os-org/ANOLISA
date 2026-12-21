@@ -34,20 +34,20 @@ AW 框架包含 `crates/` 下的 10 个 crate。具体 Provider 在 `providers/`
 | Crate | 职责 | 直接依赖的 AW crate |
 | --- | --- | --- |
 | `aw-cli` | 统一 `aw` 入口、启动与命令编排 | adapter、config、core、exec、host、package、provider、service |
-| `aw-service` | 本地服务、客户端与运行状态 | adapter、config、contracts、core、exec、host、provider |
+| `aw-service` | 本地服务、客户端、运行状态及 Instance/Scope 路由快照缓存 | adapter、config、contracts、core、exec、host、provider |
 | `aw-adapter` | 原生注册、回调转换、阶段校验与效果采用 | config、contracts、core、exec、provider |
 | `aw-host` | 准备 Provider，执行已准入的 Hook 步骤 | config、core、exec、provider |
 | `aw-provider` | 校验 Provider 消息与视图契约 | 无 |
 | `aw-exec` | 管理进程期限、输出上限、安装文件读锁和退出清理 | 无 |
 | `aw-config` | 解析配置，校验字段和静态引用 | 无 |
-| `aw-core` | Hook 策略准入、能力计划执行器、Host/Journal 接口和 FileJournal | config、contracts、provider |
-| `aw-contracts` | Schema、规范编码和记录间一致性校验 | 无 |
+| `aw-core` | Hook 策略准入、Source 求解器、纯路由编译、能力计划执行器、Host/Journal 接口和 FileJournal | config、contracts、provider |
+| `aw-contracts` | Schema、规范编码、Source/计划合同和记录间一致性校验 | 无 |
 | `aw-package` | Provider 准入、私有扩展事务与 AW 配置 | config、exec |
 
 依赖列省略 `aw-` 前缀。`aw-package` 的测试还依赖 `aw-service`，`aw-provider` 的测试还依赖 `aw-config`，CLI 集成测试还使用
 `aw-contracts` 和 `reqwest`。底层库不依赖 `aw-cli`；`aw` 在进程内调用配置与本地扩展管理 API。
 独立 `aw-package` 可执行文件已删除，Rust crate 保留。`make -C src/aw build`
-构建 AW CLI；`make -C distribution aw-packages VERSION=0.1.1 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` 通过
+构建 AW CLI；`make -C distribution aw-packages VERSION=0.3.1 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` 通过
 `distribution/packaging/aw/` 下的普通脚本组装独立归档。
 扩展记录、文件校验和持久事务位于 `aw-package` 私有 `store` 模块；
 运行时文件读锁位于 `aw-exec`，不依赖包数据库访问。
@@ -59,7 +59,7 @@ AW 框架包含 `crates/` 下的 10 个 crate。具体 Provider 在 `providers/`
 
 ### 本地软件包操作
 
-`aw-cli` 通过 `aw-package::plan` 管理已经过准入的本地 Provider 扩展或所选卸载内容。每个输入都必须使用 `package.json`，声明 `aw-provider/v1alpha1`，
+`aw-cli` 通过 `aw-package::plan` 管理已经过准入的本地 Provider 扩展或所选卸载内容。每个输入都必须使用 `package.json`，声明 `aw-provider/v1alpha2`，
 拒绝 `manifest.json`、AW core 和普通后端 bundle。封装暴露的是已经过准入的不透明计划，
 不是通用包检查或安装 API。文件引擎保留在 `aw-package` 私有模块中；通用软件
 管理权归发行方或原生包管理器。计划保存包与版本
@@ -129,10 +129,22 @@ Qoder SDK 或 QwenPaw Adapter 提供 `aw_skill`（请求名称、规范化目录
 和签名由后端管理员管理。Adapter 固定或刷新实际原生对象，拒绝校验期间的源文件
 变化。字段与范围见 [Skill 集成合同](../../../../../docs/developer-guide/zh/aw/providers/sec-core.md#加载前校验-skill)。
 
+### 短策略展开
+
+`aw-config` 解析用户持有的 `aw/v1alpha2` 能力文档和独立的
+`aw-deployment/v1alpha1` 绑定，再确定性地生成既有 `aw/v1alpha1` 执行 JSON。
+`aw-adapter` 拥有原生 Shell 选择器、Provider 输入映射和获准结果槽。
+`aw-cli` 在配置、启动、挂接和更新边界组合这些输入；Service、Core 和 Host
+继续消费同一份已校验快照，不增加逐框架分支，也不在工具调用热路径解析 YAML。
+
+用户原文摘要、Adapter 映射摘要和实际执行 revision 分别记录。绑定提供目标 argv、
+Provider 协议／程序和 backend 位置，不把这些内容加入用户策略。自定义 Hook
+继续使用 `aw/v1alpha1`；短配置编译器只处理已注册能力。
+
 ### 显式策略更新
 
 受支持的常驻工厂和已准备原生启动安装 Adapter 更新边界，`aw run --reloadable`
-选择单独的受限桥接。`aw instance update` 与 `aw update` 定位现有实例，
+选择单独的受限桥接。`aw update` 定位现有实例，
 由 `aw-service` 在请求准入门外准备新的不可变 Host，再在同一门内最终复查空闲和版本后发布。
 服务保留启动身份，每个实例持有自己的激活策略。原生 Adapter 报告请求/工具生命周期，
 保留调度与效果采纳；Provider 协议和 Core 计划执行不变。
@@ -162,7 +174,13 @@ Qoder SDK 或 QwenPaw Adapter 提供 `aw_skill`（请求名称、规范化目录
 Hook 策略准备经由 `aw_core::admission` 执行，路径为
 `Service → Core.preflight → Host.discover → Core.admit → Host.from_admitted`；
 Hook 事件执行保持 `aw-service → aw-host → aw-exec`，详见
-[Core 准入](core-admission.md)。服务同时复用 `aw-core::journal::FileJournal`
+[Core 准入](core-admission.md)。`aw_core::routes` 将已准入步骤与事件预算纯函数编译为
+不可变 `PreparedRoutes` 快照，由 `aw-service` 在每个 `Instance` 与子任务 `Scope`
+上缓存并随策略热更新原子刷新，使 `ScopePolicy` 与 `sdk_callback` 共享同一份预计算路由并按
+O(1) 定位事件与步骤。`aw_core::resolver` 基于配置需求投影 `HookRequirement` 与候选
+`aw_contracts::source::SourceCapability` 执行无副作用多源求解，产出单控制 Owner 的
+`aw_contracts::hook_plan::ResolvedHookPlan`（并通过离线 Shadow Plan 与
+`admission::preflight` 核对等价性）。服务同时复用 `aw-core::journal::FileJournal`
 保存审计，不调用 `Core::prepare/execute`。
 
 `aw-core::Core` 是单独的能力计划执行接口。使用它的嵌入方要提供
@@ -182,14 +200,14 @@ Hook 事件执行保持 `aw-service → aw-host → aw-exec`，详见
 | --- | --- |
 | `crates/aw-cli/src/bin/`、`crates/aw-cli/src/lib.rs`、`crates/aw-cli/src/cli/` | CLI 入口、通用启动与 RPC 协调 |
 | `crates/aw-cli/src/command.rs`、`crates/aw-cli/src/command/` | 公开命令的 typed 声明、生成的帮助与处理逻辑分发 |
-| `crates/aw-service/src/server.rs`、`crates/aw-service/src/runtime/` | 本地服务与事件执行 |
+| `crates/aw-service/src/server.rs`、`crates/aw-service/src/runtime/` | 本地服务、Instance/Scope 路由快照缓存与事件执行 |
 | `crates/aw-host/src/lib.rs`、`crates/aw-host/src/event.rs` | Provider 准备与调用 |
-| `crates/aw-core/src/admission.rs`、`crates/aw-core/src/admission/`、`crates/aw-core/src/journal.rs` | Hook 策略准入规则/类型与持久审计实现 |
+| `crates/aw-core/src/admission.rs`、`crates/aw-core/src/admission/`、`crates/aw-core/src/resolver.rs`、`crates/aw-core/src/routes.rs`、`crates/aw-core/src/journal.rs` | Hook 策略准入规则/类型、无副作用多源 Hook 求解器、不可变 `PreparedRoutes` 纯路由编译与持久审计实现 |
 | `crates/aw-package/src/store/{database,open_bundle,plan,transaction}.rs` | 私有扩展记录、本地校验、计划与持久文件变更 |
 | `crates/aw-package/src/configuration/`、`crates/aw-package/src/config_edit.rs` | AW 配置渲染与安全离线编辑 |
 | `../../distribution/packaging/aw/` | AW 独立归档、集成后端构建与具体配置模板 |
 | `crates/aw-exec/src/packages.rs` | 运行时对已知安装文件持有读锁 |
-| `crates/aw-contracts/src/registry.rs` | 编译进程序的契约 Schema 清单 |
+| `crates/aw-contracts/src/registry.rs`、`crates/aw-contracts/src/source.rs`、`crates/aw-contracts/src/hook_plan.rs` | 编译进程序的契约 Schema 清单，以及版本化 `SourceCapability`、`ResolvedHookPlan`、`Coverage` 与 16-Hook `CapabilityCell` 合同 |
 | `../../providers/agent-sec-core/`、`../../providers/tokenless/` | 具体 Provider 实现、配置示例和测试 |
 | `crates/aw-adapter/src/` | 启动器与服务共用的原生方言、能力目录 |
 | `crates/aw-adapter/native/` | 随包分发的 Python/JavaScript 原生桥接资源 |
@@ -204,6 +222,7 @@ Hook 事件执行保持 `aw-service → aw-host → aw-exec`，详见
 
 | 契约 | 归属 |
 | --- | --- |
+| 单次工具审批（`aw-approval/v1alpha1`） | `aw-contracts/schemas/approval-request-v1alpha1` 和 `approval-response-v1alpha1` |
 | 活跃能力、计划与证据 Schema | `aw-contracts/schemas/` |
 | 配置 | `aw-config/schemas/` |
 | Provider 消息与 View 协议 | `aw-provider/schemas/` |
@@ -213,7 +232,10 @@ Hook 事件执行保持 `aw-service → aw-host → aw-exec`，详见
 `aw-contracts/schemas/` 只保存已注册、受测试覆盖的合同。
 [Registry](../../../crates/aw-contracts/src/registry.rs) 列出活跃 Schema；
 [目录清单测试](../../../crates/aw-contracts/tests/schemas.rs) 要求每份 Schema 文件均已注册。
-计划、证据等 v1 合同仍在使用；四类能力的输入、输出使用 v2。
+计划、证据等 v1 合同仍在使用；四类能力的输入、输出使用 v2；离线部署 Descriptor 使用
+`deployment-descriptor-v1alpha1`（`aw-deployment/v1alpha1`）；Hook Source 能力声明
+与单控制 Owner 求解计划使用 `source-capability-v1alpha1`（`aw-source-capability/v1alpha1`）
+和 `resolved-hook-plan-v1alpha1`（`aw-resolved-hook-plan/v1alpha1`）。
 此前八份未注册的能力 v1 草案没有仓库内调用方，已删除，历史内容可从 Git 查阅。
 
 新增 Provider 可在现有事件和效果范围内声明操作，私有配置和后端数据由自身管理。
@@ -243,13 +265,13 @@ Adapter 在原生调度前登记模型产生的身份，等待原生命令队列
 
 ## 外部管理进程的原生接入
 
-`aw install --pid` 复用现有配置与 Adapter 准备、Bind/Host 准入、EnableReload、
+`aw connect --pid` 复用现有配置与 Adapter 准备、Bind/Host 准入、EnableReload、
 AssociateProcess 和稳定 dispatch。CLI 管理私有挂载记录及服务绑定；`aw-adapter`
 管理 Qoder settings 合并与确认，以及 QwenPaw 插件 API 安装和移除，有限时长的
 loopback HTTP 传输复用 workspace 已有的 `reqwest`。CLI 与服务共享现有进程身份帮助函数。
 
 原生回调确认就绪后，调用者才派发输入。后续 `aw update` 使用已有空闲激活门控。
-`install --remove` 通过 Unbind 原子关闭完整请求和工具准入，再清理所属原生注册与
+`aw disconnect --agent TARGET --pid PID` 通过 Unbind 原子关闭完整请求和工具准入，再清理所属原生注册与
 私有产物。这条路径不启动外部进程，也不向其发送信号；普通 `aw run` 继续监督子进程。
 
 语言 SDK 在 Instance／Task 上提供公共 Admission。原生 Source 安装捕获，并根据配置

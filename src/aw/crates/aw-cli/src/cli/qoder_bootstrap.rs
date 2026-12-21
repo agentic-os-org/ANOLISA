@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn descriptor(path: &Path) -> Result<Value> {
+pub(super) fn descriptor(path: &Path) -> Result<(File, Value)> {
     let parent = path.parent().ok_or("startup descriptor has no directory")?;
     let metadata = fs::symlink_metadata(parent)?;
     if !metadata.is_dir()
@@ -24,12 +24,20 @@ pub(super) fn descriptor(path: &Path) -> Result<Value> {
     private_json(path)
 }
 
-fn private_json(path: &Path) -> Result<Value> {
-    let file = OpenOptions::new()
+fn private_json(path: &Path) -> Result<(File, Value)> {
+    let file = open_record(path)?;
+    let value = read_record(&file, &file.metadata()?)?;
+    Ok((file, value))
+}
+
+fn open_record(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
+        .open(path)
+}
+
+fn read_record(file: &File, metadata: &fs::Metadata) -> Result<Value> {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o7777 != 0o600
@@ -60,7 +68,7 @@ pub(super) fn callback(args: &Arguments) -> Result<Exit> {
 fn invoke(args: &Arguments) -> Result<Exit> {
     args.check(&["--descriptor"], false)?;
     let path = Path::new(args.required("--descriptor")?);
-    let descriptor = descriptor(path)?;
+    let (_, descriptor) = descriptor(path)?;
     if descriptor["binary"] != json!(std::env::current_exe()?.canonicalize()?) {
         return Err("startup executable changed; reinstall its native Hooks".into());
     }
@@ -91,10 +99,12 @@ fn invoke(args: &Arguments) -> Result<Exit> {
         .ok_or("startup directory missing")?
         .join(format!("owner-{pid}-{ticks}.json"));
     if event == "SessionStart" {
-        let config = aw_config::Validator::new()?.parse(&super::read_file(
-            configuration,
-            aw_config::MAX_DOCUMENT_BYTES,
-        )?)?;
+        let configuration_bytes = crate::configuration::load(
+            Path::new(configuration),
+            descriptor["policy_binding"].as_str().map(Path::new),
+        )?
+        .bytes;
+        let config = aw_config::Validator::new()?.parse(&configuration_bytes)?;
         let agent = &config.as_value()["spec"]["agents"][target];
         if agent["adapter"] != "qoder" {
             return Err("startup target is not Qoder".into());
@@ -132,12 +142,15 @@ fn invoke(args: &Arguments) -> Result<Exit> {
             .open(&locator)?;
         let inode = claim.metadata()?;
         let mut binding = None;
+        let mut flags = std::collections::BTreeMap::from([
+            ("--config".into(), configuration.into()),
+            ("--agent".into(), target.into()),
+        ]);
+        if let Some(binding) = descriptor["policy_binding"].as_str() {
+            flags.insert("--binding".into(), binding.into());
+        }
         let prepare = Arguments {
-            flags: [
-                ("--config".into(), configuration.into()),
-                ("--agent".into(), target.into()),
-            ]
-            .into(),
+            flags,
             native: Vec::new(),
         };
         let result = (|| -> Result<Exit> {
@@ -167,9 +180,32 @@ fn invoke(args: &Arguments) -> Result<Exit> {
         }
         return result;
     }
-    let locator_inode = fs::symlink_metadata(&locator)?;
-    let record = private_json(&locator)?;
-    if record["process"] != process || record["session_id"] != session {
+    let locator_file = match open_record(&locator) {
+        // Print mode can close another native session after releasing the bound one.
+        Err(error) if event == "SessionEnd" && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Exit::Code(0));
+        }
+        result => result?,
+    };
+    let locator_inode = locator_file.metadata()?;
+    if event == "SessionEnd" && locator_inode.nlink() == 0 {
+        return Ok(Exit::Code(0));
+    }
+    let record = read_record(&locator_file, &locator_inode)?;
+    if record["process"] != process {
+        return Err("stale Qoder startup owner".into());
+    }
+    if event == "SessionEnd" {
+        if record["session_id"] != session {
+            return Ok(Exit::Code(0));
+        }
+        // Hold the matching locator through observation, binding release and unlink.
+        match locator_file.try_lock() {
+            Ok(()) if locator_file.metadata()?.nlink() != 0 => {}
+            Ok(()) | Err(fs::TryLockError::WouldBlock) => return Ok(Exit::Code(0)),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    } else if record["session_id"] != session {
         return Err("stale Qoder startup owner".into());
     }
     let binding_path = record["binding"]
@@ -209,10 +245,16 @@ fn invoke(args: &Arguments) -> Result<Exit> {
             )?)
         }
         "SessionEnd" => {
-            let lifecycle = super::bridge::invoke_bound(binding, bytes);
+            let exit = match super::bridge::invoke_bound(binding, bytes) {
+                Ok(exit) => exit,
+                Err(error) => {
+                    eprintln!("AW session closeout failed: {error}");
+                    Exit::Code(0)
+                }
+            };
             release(binding_path)?;
             remove_exact(&locator, &locator_inode)?;
-            lifecycle
+            Ok(exit)
         }
         _ => super::bridge::invoke_bound(binding, bytes),
     }
@@ -322,7 +364,7 @@ pub(super) fn recover(directory: &Path) -> Result<()> {
             }
             _ => {}
         }
-        let record = match private_json(&path) {
+        let (_, record) = match private_json(&path) {
             Ok(record) => record,
             Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
                 // A killed startup CLI can leave an unpublished claim. The exact
@@ -343,9 +385,10 @@ pub(super) fn recover(directory: &Path) -> Result<()> {
         if binding_path.try_exists()? {
             let binding = record_binding(&record)?;
             let assets = super::native::owned_directory(&binding, binding_path)?;
-            if binding.socket.try_exists()? {
+            let management = binding.socket.with_file_name("aw.sock");
+            if management.try_exists()? {
                 let deadline = Instant::now() + Duration::from_secs(3);
-                let client = aw_service::Client::connect(&binding.socket, deadline)?;
+                let client = aw_service::Client::connect(management, deadline)?;
                 let status = if client.identity() == &binding.binding.identity {
                     client.call(aw_service::Operation::Status, deadline)?
                 } else {

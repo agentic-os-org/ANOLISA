@@ -1,4 +1,4 @@
-//! Explicit startup setup writes private assets without changing native settings.
+//! Explicit startup setup owns its private assets and preserves unrelated settings.
 #![cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "launcher/support.rs"]
@@ -7,6 +7,105 @@ mod support;
 use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt};
 use support::Fixture;
+
+#[test]
+fn qoder_setup_keeps_a_referenced_descriptor_until_removal() {
+    let fixture = Fixture::new();
+    fixture.save(&fixture.document());
+    let profile = fixture.root.join("home/.qoder");
+    fs::create_dir(&profile).unwrap();
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = profile.join("settings.json");
+    let startup = fixture.root.join("startup \"quoted\"");
+    let descriptor = startup.join("aw-native-bootstrap.json");
+    let setup = || {
+        let mut command = fixture.command();
+        command
+            .args(["instance", "setup", "--config"])
+            .arg(fixture.root.join("aw.json"))
+            .args(["--agent", "qoder", "--directory"])
+            .arg(&startup);
+        command
+    };
+    let remove = || {
+        let mut command = setup();
+        command.arg("--remove");
+        assert_eq!(fixture.successful(command)["removed"], true);
+        assert!(!descriptor.exists());
+        let remaining: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(remaining, json!({"theme":"dark"}));
+    };
+
+    fs::write(&settings, br#"{"disableAllHooks":true}"#).unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!fixture.run(setup()).status.success());
+    assert!(!startup.exists());
+
+    fs::write(&settings, br#"{"theme":"dark"}"#).unwrap();
+    fixture.successful(setup());
+    let original = fs::read(&descriptor).unwrap();
+    let result = fixture.run(setup());
+    assert!(!result.status.success());
+    assert_eq!(fs::read(&descriptor).unwrap(), original);
+    remove();
+
+    // An unrelated malformed event permits publication but prevents safe rollback.
+    fs::write(&settings, br#"{"theme":"dark","hooks":{"Other":false}}"#).unwrap();
+    let command = setup();
+    let mut failed_output = std::process::Command::new("/bin/sh");
+    failed_output
+        .env("HOME", fixture.root.join("home"))
+        .args(["-c", r#"exec "$@" > /dev/full"#, "sh"])
+        .arg(command.get_program())
+        .args(command.get_args());
+    let result = fixture.run(failed_output);
+    assert!(!result.status.success());
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(error.contains("Hook rollback failed"), "{error}");
+    assert!(error.contains("aw instance setup --remove"), "{error}");
+    assert!(descriptor.is_file());
+    let mut published: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(
+        published["hooks"]["PreToolUse"][0]["hooks"][0]["args"][2],
+        json!(descriptor)
+    );
+    published["hooks"].as_object_mut().unwrap().remove("Other");
+    fs::write(&settings, published.to_string()).unwrap();
+    remove();
+}
+
+#[test]
+fn qoder_setup_rejects_a_new_policy_when_hooks_still_reference_a_missing_descriptor() {
+    let fixture = Fixture::new();
+    let profile = fixture.root.join("home/.qoder");
+    fs::create_dir(&profile).unwrap();
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = profile.join("settings.json");
+    let startup = fixture.root.join("startup");
+    let descriptor = startup.join("aw-native-bootstrap.json");
+    let setup = |name: &str| {
+        let config = fixture.root.join(name);
+        let mut document = fixture.document();
+        document["spec"]["daemon"]["state_dir"] = json!(config.with_extension("state"));
+        fs::write(&config, document.to_string()).unwrap();
+        let mut command = fixture.command();
+        command
+            .args(["instance", "setup", "--config"])
+            .arg(config)
+            .args(["--agent", "qoder", "--directory"])
+            .arg(&startup);
+        command
+    };
+    fixture.successful(setup("first.yaml"));
+    let original = fs::read(&settings).unwrap();
+    fs::remove_file(&descriptor).unwrap();
+    let result = fixture.run(setup("second.yaml"));
+    assert!(!result.status.success());
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(error.contains("already installed"), "{error}");
+    assert!(!descriptor.try_exists().unwrap());
+    assert_eq!(fs::read(settings).unwrap(), original);
+}
 
 #[test]
 fn python_setup_is_explicit_private_and_preserves_existing_startup() {

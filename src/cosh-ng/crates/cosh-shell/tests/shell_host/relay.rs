@@ -1,19 +1,147 @@
 use super::*;
 
+#[test]
+fn raw_relay_bash_restores_first_command_after_idle_pressure_release() {
+    struct RecoveryInput {
+        ready: std::sync::mpsc::Receiver<()>,
+        current_file: std::path::PathBuf,
+        recovery_file: std::path::PathBuf,
+        phase: usize,
+    }
+
+    impl Read for RecoveryInput {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let command: &[u8] = match self.phase {
+                0 => {
+                    self.ready
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+                    if !std::fs::read(&self.recovery_file)?.is_empty() {
+                        return Err(io::Error::other("idle prompt must keep preexec enabled"));
+                    }
+                    std::fs::write(&self.current_file, "50\n")?;
+                    b"printf '__PRESSURE_RECOVERY__\\n'\n"
+                }
+                1 => {
+                    self.ready
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+                    b"exit\n"
+                }
+                _ => return Ok(0),
+            };
+            self.phase += 1;
+            buffer[..command.len()].copy_from_slice(command);
+            Ok(command.len())
+        }
+    }
+
+    for slash_via_shell in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "cosh-idle-pressure-recovery-{slash_via_shell}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let home = root.join("home");
+        let group = root.join("cg");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&group).expect("group");
+        std::fs::write(group.join("memory.current"), "200\n").expect("current");
+        std::fs::write(group.join("memory.high"), "100\n").expect("high");
+        std::fs::write(
+            home.join(".bashrc"),
+            format!(
+                "_COSH_CGROUP_DIR={}\nPS0='__USER_PS0__'\n",
+                shell_arg(&group)
+            ),
+        )
+        .expect("bashrc");
+        let mut config = ShellHostConfig::new("idle-pressure-recovery", root.join("work"))
+            .with_env("HOME", home.display().to_string());
+        config.slash_via_shell = slash_via_shell;
+        let (sender, ready) = std::sync::mpsc::channel();
+        let input = RecoveryInput {
+            ready,
+            current_file: group.join("memory.current"),
+            recovery_file: root.join("work/terminal-recovery-request.ps0-pressure"),
+            phase: 0,
+        };
+        let mut observed = 0;
+        let mut rendered = Vec::new();
+        let output =
+            run_raw_relay_bash_with_observer(&config, input, &mut rendered, |events, _| {
+                for event in &events[observed..] {
+                    if matches!(
+                        event.kind,
+                        ShellEventKind::ShellReady
+                            | ShellEventKind::CommandCompleted
+                            | ShellEventKind::CommandFailed
+                    ) {
+                        let _ = sender.send(());
+                    }
+                }
+                observed = events.len();
+                Ok(())
+            })
+            .expect("recovery relay");
+        let command = "printf '__PRESSURE_RECOVERY__\\n'";
+        assert!(
+            output.events.iter().any(|event| {
+                event.kind == ShellEventKind::CommandStarted
+                    && event.command.as_deref() == Some(command)
+            }),
+            "{slash_via_shell}: missing recovered preexec: {:?}; terminal: {:?}",
+            output.events,
+            String::from_utf8_lossy(&rendered)
+        );
+        let ledger = ledger_from_output(&output);
+        let block = ledger
+            .blocks
+            .iter()
+            .find(|block| block.command == command)
+            .expect("recovered block");
+        assert_eq!(block.exit_code, 0);
+        let captured = std::fs::read_to_string(
+            block
+                .output
+                .terminal_output_ref
+                .as_ref()
+                .expect("output ref"),
+        )
+        .expect("captured output");
+        assert!(captured.contains("__PRESSURE_RECOVERY__"), "{captured}");
+        let terminal = String::from_utf8_lossy(&rendered);
+        assert!(terminal.contains("__USER_PS0__"), "{terminal}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
+
 fn xtrace_record_contains_secret(rendered: &str, trace_prefix: &str, secret: &str) -> bool {
     rendered
         .split(['\r', '\n'])
         .any(|record| record.contains(trace_prefix) && record.contains(secret))
 }
 
-fn exact_screen_text_occurrences(screen: &str, expected: &str) -> usize {
+/// Counts rendered occurrences even when the expected text spans screen rows.
+/// An ASCII alphanumeric on the same row makes the match a longer token; a
+/// following row does not.
+fn exact_screen_text_occurrences(rows: &[String], expected: &str) -> usize {
+    let screen = rows.concat();
+    let mut row_ends = Vec::with_capacity(rows.len());
+    let mut end_of_row = 0;
+    for row in rows {
+        end_of_row += row.len();
+        row_ends.push(end_of_row);
+    }
     screen
         .match_indices(expected)
         .filter(|(start, _)| {
-            screen
-                .as_bytes()
-                .get(start + expected.len())
-                .is_none_or(|next| !next.is_ascii_alphanumeric())
+            let end = start + expected.len();
+            match screen.as_bytes().get(end) {
+                None => true,
+                Some(next) if !next.is_ascii_alphanumeric() => true,
+                Some(_) => row_ends.contains(&end),
+            }
         })
         .count()
 }
@@ -109,6 +237,37 @@ fn raw_relay_bash_renders_wrapped_ascii_slash_submission_exactly_once() {
     );
 }
 
+struct ShellReadyActions {
+    ready: Option<std::sync::mpsc::Receiver<()>>,
+    actions: std::vec::IntoIter<RawRelayAction>,
+}
+
+impl Read for ShellReadyActions {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(ready) = self.ready.take() {
+            ready
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+        }
+        loop {
+            match self.actions.next() {
+                Some(RawRelayAction::Write(bytes)) => {
+                    buffer[..bytes.len()].copy_from_slice(&bytes);
+                    return Ok(bytes.len());
+                }
+                Some(RawRelayAction::Wait(duration)) => std::thread::sleep(duration),
+                Some(RawRelayAction::Resize(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "slash screen fixtures do not resize",
+                    ));
+                }
+                None => return Ok(0),
+            }
+        }
+    }
+}
+
 fn assert_bash_slash_screen(
     test_id: &str,
     command: &str,
@@ -140,15 +299,30 @@ fn assert_bash_slash_screen(
     config.winsize.ws_row = 50;
     let mut rendered = Vec::new();
     actions.push(RawRelayAction::line("exit"));
-    let output = run_raw_relay_bash_with_actions(&config, actions, &mut rendered)
-        .expect("slash screen relay");
+    let (sender, ready) = std::sync::mpsc::channel();
+    let input = ShellReadyActions {
+        ready: Some(ready),
+        actions: actions.into_iter(),
+    };
+    // Wait for the enhanced prompt before recalling history. Otherwise CPU
+    // starvation can submit the arrow key before Readline is initialized.
+    let output = run_raw_relay_bash_with_observer(&config, input, &mut rendered, |events, _| {
+        if events
+            .iter()
+            .any(|event| event.kind == ShellEventKind::ShellReady)
+        {
+            let _ = sender.send(());
+        }
+        Ok(())
+    })
+    .expect("slash screen relay");
 
     // The enhanced shell adds a UTF-8 ownership glyph outside PS1. Remove
     // that decoration so this oracle exercises only ASCII column semantics.
     let ascii_rendered: Vec<u8> = rendered.iter().copied().filter(u8::is_ascii).collect();
     let screen = render_terminal_screen(&ascii_rendered, usize::from(width), 50);
     assert_eq!(
-        exact_screen_text_occurrences(&screen.concat(), command),
+        exact_screen_text_occurrences(&screen, command),
         1,
         "screen: {screen:#?}"
     );
@@ -1370,6 +1544,7 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
     std::fs::create_dir_all(&work_dir).expect("work dir");
     let history_snapshot = work_dir.join("history-snapshot");
     let secret = "history-secret-value";
+    let append_secret = "history-append-secret-value";
     let edited_secret = "history-edited-secret-value";
     let access_key = "LTAI5tExampleAccessKey";
     let url_password = "history-url-password";
@@ -1382,6 +1557,8 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
         &config,
         vec![
             RawRelayAction::line(format!("TOKEN={secret} true")),
+            RawRelayAction::wait(Duration::from_millis(100)),
+            RawRelayAction::line(format!("MY_SECRET_KEY+={append_secret} /usr/bin/true")),
             RawRelayAction::wait(Duration::from_millis(100)),
             RawRelayAction::write(format!("TOKEN={edited_secret} true").into_bytes()),
             RawRelayAction::write(b"\x1b[D\x1b[C".to_vec()),
@@ -1422,6 +1599,7 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
     let history = std::fs::read_to_string(&history_snapshot).expect("history snapshot");
     let journal = std::fs::read_to_string(&output.journal_path).expect("journal");
     assert!(!history.contains(secret), "{history}");
+    assert!(!history.contains(append_secret), "{history}");
     assert!(!history.contains(edited_secret), "{history}");
     assert!(!history.contains(access_key), "{history}");
     assert!(!history.contains(url_password), "{history}");
@@ -1429,6 +1607,7 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
     assert!(!history.contains(dynamic_option_secret), "{history}");
     assert!(!history.contains(nested_dynamic_option_secret), "{history}");
     assert!(!journal.contains(secret), "{journal}");
+    assert!(!journal.contains(append_secret), "{journal}");
     assert!(!journal.contains(edited_secret), "{journal}");
     assert!(!journal.contains(access_key), "{journal}");
     assert!(!journal.contains(url_password), "{journal}");
@@ -1439,6 +1618,7 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
         .blocks
         .iter()
         .all(|block| !block.command.contains(secret)
+            && !block.command.contains(append_secret)
             && !block.command.contains(edited_secret)
             && !block.command.contains(access_key)
             && !block.command.contains(url_password)
@@ -1461,6 +1641,7 @@ fn raw_relay_zsh_excludes_secrets_from_history_and_journal() {
     std::fs::create_dir_all(&work_dir).expect("work dir");
     let history_snapshot = work_dir.join("history-snapshot");
     let secret = "history-secret-value";
+    let append_secret = "history-append-secret-value";
     let access_key = "LTAI5tExampleAccessKey";
     let url_password = "history-url-password";
     let empty_user_url_password = "history-empty-user-url-password";
@@ -1472,6 +1653,10 @@ fn raw_relay_zsh_excludes_secrets_from_history_and_journal() {
         &config,
         vec![
             RawRelayAction::line(format!("TOKEN={secret} true")),
+            RawRelayAction::wait(Duration::from_millis(100)),
+            // Zsh history privacy is gated only by the shell-side secret
+            // detector, so the append line must use the plain control's key.
+            RawRelayAction::line(format!("TOKEN+={append_secret} /usr/bin/true")),
             RawRelayAction::wait(Duration::from_millis(100)),
             RawRelayAction::line(format!(": {access_key}")),
             RawRelayAction::wait(Duration::from_millis(100)),
@@ -1508,12 +1693,14 @@ fn raw_relay_zsh_excludes_secrets_from_history_and_journal() {
     let history = std::fs::read_to_string(&history_snapshot).expect("history snapshot");
     let journal = std::fs::read_to_string(&output.journal_path).expect("journal");
     assert!(!history.contains(secret), "{history}");
+    assert!(!history.contains(append_secret), "{history}");
     assert!(!history.contains(access_key), "{history}");
     assert!(!history.contains(url_password), "{history}");
     assert!(!history.contains(empty_user_url_password), "{history}");
     assert!(!history.contains(dynamic_option_secret), "{history}");
     assert!(!history.contains(nested_dynamic_option_secret), "{history}");
     assert!(!journal.contains(secret), "{journal}");
+    assert!(!journal.contains(append_secret), "{journal}");
     assert!(!journal.contains(access_key), "{journal}");
     assert!(!journal.contains(url_password), "{journal}");
     assert!(!journal.contains(empty_user_url_password), "{journal}");
@@ -1523,6 +1710,7 @@ fn raw_relay_zsh_excludes_secrets_from_history_and_journal() {
         .blocks
         .iter()
         .all(|block| !block.command.contains(secret)
+            && !block.command.contains(append_secret)
             && !block.command.contains(access_key)
             && !block.command.contains(url_password)
             && !block.command.contains(empty_user_url_password)
@@ -2090,6 +2278,204 @@ fn routing_c3_unwrapped_paste_uses_shell_newline_semantics() {
 }
 
 #[test]
+fn routing_c3_oversized_single_line_stays_shell_owned() {
+    let work_dir = std::env::temp_dir().join(format!(
+        "cosh-shell-c3-oversized-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let config = ShellHostConfig::new("routing-c3-oversized", &work_dir);
+    let mut input = b"nonexist_10317 ".to_vec();
+    input.extend(std::iter::repeat_n(b'P', 100 * 1024));
+    input.extend_from_slice(b"\necho PROBE_AFTER_OVERSIZED\n");
+    let mut rendered = Vec::new();
+    let started = std::time::Instant::now();
+    let output = run_raw_relay_bash(&config, std::io::Cursor::new(input), &mut rendered)
+        .expect("oversized single line");
+    let elapsed = started.elapsed();
+    let rendered = String::from_utf8_lossy(&rendered);
+    assert!(rendered.contains("PROBE_AFTER_OVERSIZED"), "{rendered}");
+    assert!(rendered.contains("command not found"), "{rendered}");
+    assert!(!output.events.iter().any(|event| {
+        event.kind == ShellEventKind::UserInputIntercepted
+            && event.component.as_deref() == Some("natural_language")
+    }));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "oversized single line stalled the input path: {elapsed:?}"
+    );
+}
+
+#[test]
+fn routing_c3_oversized_benign_command_preserved_in_history() {
+    let root = std::env::temp_dir().join(format!(
+        "cosh-shell-c3-oversized-preserving-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let home = root.join("home");
+    let work_dir = root.join("work");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(
+        home.join(".bashrc"),
+        "export HISTFILE=\"$HOME/.bash_history\"\n\
+         export HISTSIZE=1000\n\
+         shopt -s histappend\n",
+    )
+    .expect("bashrc");
+    let mut giant = b"nonexist_10317 ".to_vec();
+    giant.extend(std::iter::repeat_n(b'P', 17 * 1024));
+    giant.extend_from_slice(b"\necho PROBE_AFTER_OVERSIZED_HISTORY\n");
+    let mut config = ShellHostConfig::new("c3-oversized-history", &work_dir)
+        .with_env("HOME", home.display().to_string());
+    config.raw_action_watchdog = Duration::from_secs(10);
+    let mut rendered = Vec::new();
+    let started = std::time::Instant::now();
+    let output = run_raw_relay_bash_with_actions(
+        &config,
+        vec![
+            RawRelayAction::wait(Duration::from_millis(200)),
+            RawRelayAction::write(giant),
+            RawRelayAction::wait(Duration::from_millis(500)),
+            RawRelayAction::line("exit"),
+        ],
+        &mut rendered,
+    )
+    .expect("oversized history relay");
+    let elapsed = started.elapsed();
+    let rendered_text = String::from_utf8_lossy(&rendered);
+    assert!(
+        rendered_text.contains("PROBE_AFTER_OVERSIZED_HISTORY"),
+        "{rendered_text}"
+    );
+    assert!(
+        !output.events.iter().any(|event| {
+            event.kind == ShellEventKind::UserInputIntercepted
+                && event.component.as_deref() == Some("natural_language")
+        }),
+        "oversized line must stay shell-owned: {:?}",
+        output.events
+    );
+    let history = std::fs::read_to_string(home.join(".bash_history")).unwrap_or_default();
+    assert!(
+        history.contains("nonexist_10317"),
+        "benign oversized command must be preserved (bounded detection, no length-based deletion): {history}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "oversized command stalled the input path: {elapsed:?}"
+    );
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn routing_c3_oversized_benign_preserved_under_overage() {
+    let root = std::env::temp_dir().join(format!(
+        "cosh-shell-c3-oversized-overage-preserving-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let home = root.join("home");
+    let work_dir = root.join("work");
+    let cg = root.join("cg");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(&cg).expect("cg");
+    std::fs::write(cg.join("memory.current"), "200\n").expect("current");
+    std::fs::write(cg.join("memory.high"), "100\n").expect("high");
+    std::fs::write(
+        home.join(".bashrc"),
+        "export HISTFILE=\"$HOME/.bash_history\"\n\
+         export HISTSIZE=1000\n\
+         shopt -s histappend\n",
+    )
+    .expect("bashrc");
+    let mut giant = b"nonexist_10317 ".to_vec();
+    giant.extend(std::iter::repeat_n(b'P', 17 * 1024));
+    giant.extend_from_slice(b"\necho PROBE_AFTER_OVERSIZED_OVERAGE\n");
+    let mut config = ShellHostConfig::new("c3-oversized-overage", &work_dir)
+        .with_env("HOME", home.display().to_string())
+        .with_env("_COSH_CGROUP_DIR", cg.display().to_string());
+    config.raw_action_watchdog = Duration::from_secs(10);
+    let mut rendered = Vec::new();
+    run_raw_relay_bash_with_actions(
+        &config,
+        vec![
+            RawRelayAction::wait(Duration::from_millis(200)),
+            RawRelayAction::write(giant),
+            RawRelayAction::wait(Duration::from_millis(500)),
+            RawRelayAction::line("exit"),
+        ],
+        &mut rendered,
+    )
+    .expect("oversized overage relay");
+    let rendered_text = String::from_utf8_lossy(&rendered);
+    assert!(
+        rendered_text.contains("PROBE_AFTER_OVERSIZED_OVERAGE"),
+        "{rendered_text}"
+    );
+    let history = std::fs::read_to_string(home.join(".bash_history")).unwrap_or_default();
+    assert!(
+        history.contains("nonexist_10317"),
+        "degraded overage path must preserve benign imported/oversized history: {history}"
+    );
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn routing_c3_imported_secret_within_budget_removed() {
+    let root = std::env::temp_dir().join(format!(
+        "cosh-shell-c3-imported-secret-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let home = root.join("home");
+    let work_dir = root.join("work");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(
+        home.join(".bashrc"),
+        "export HISTFILE=\"$HOME/.bash_history\"\n\
+         export HISTSIZE=1000\n\
+         shopt -s histappend\n",
+    )
+    .expect("bashrc");
+    let secret = "sk-import-mid-1234567890";
+    let mut entry = b"echo ".to_vec();
+    entry.extend(std::iter::repeat_n(b'A', 7000));
+    entry.extend_from_slice(format!(" {secret} ").as_bytes());
+    entry.extend(std::iter::repeat_n(b'B', 7000));
+    entry.push(b'\n');
+    std::fs::write(home.join("import"), entry).expect("import file");
+    let mut config = ShellHostConfig::new("c3-imported-secret", &work_dir)
+        .with_env("HOME", home.display().to_string());
+    config.raw_action_watchdog = Duration::from_secs(10);
+    let mut rendered = Vec::new();
+    run_raw_relay_bash_with_actions(
+        &config,
+        vec![
+            RawRelayAction::wait(Duration::from_millis(200)),
+            RawRelayAction::write(b"history -r \"$HOME/import\"\n".to_vec()),
+            RawRelayAction::wait(Duration::from_millis(500)),
+            RawRelayAction::line("echo PROBE_AFTER_IMPORT"),
+            RawRelayAction::wait(Duration::from_millis(300)),
+            RawRelayAction::line("exit"),
+        ],
+        &mut rendered,
+    )
+    .expect("imported secret relay");
+    let rendered_text = String::from_utf8_lossy(&rendered);
+    assert!(
+        rendered_text.contains("PROBE_AFTER_IMPORT"),
+        "{rendered_text}"
+    );
+    let history = std::fs::read_to_string(home.join(".bash_history")).unwrap_or_default();
+    assert!(
+        !history.contains(secret),
+        "imported within-budget mid-gap secret must be removed by the complete check: {history}"
+    );
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn routing_c3_mirror_dirty_eof_never_appends_exit() {
     let work_dir = std::env::temp_dir().join(format!(
         "cosh-shell-c3-mirror-{}-{}",
@@ -2411,4 +2797,111 @@ fn routing_c3_explicit_draft_remains_the_only_multiline_agent_entry() {
             && event.component.as_deref() == Some("prompt_draft")
             && event.message.as_deref() == Some("open")
     }));
+}
+
+// issue #10318: 100KB bracketed paste arrives in small terminal chunks; the
+// candidate echo must not amplify super-linearly (base: ~O(n²/chunk)).
+#[test]
+fn raw_relay_bash_large_bracketed_paste_echo_is_bounded() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        eprintln!("SKIP: bash is unavailable");
+        return;
+    }
+
+    let root = tempfile::Builder::new()
+        .prefix("cosh-shell-paste-bounded-")
+        .tempdir()
+        .expect("paste bounded root");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join(".bashrc"), "PS1='paste$ '\n").expect("bashrc");
+    let config = ShellHostConfig::new("paste-bounded", root.path().join("work"))
+        .with_integration(ShellIntegration::Enhanced)
+        .with_env("HOME", home.display().to_string())
+        .with_env("LANG", "C.UTF-8")
+        .with_env("LC_ALL", "C.UTF-8");
+    let config = with_bracketed_paste_readline(config, true);
+
+    let payload_len = 102_400usize;
+    // Split quotes give each marker an echo form (with '') and an execution
+    // form (joined). The paste line and the recovery probe use distinct
+    // markers: if Ctrl-C fails to clear the line, the probe lands inside the
+    // trailing comment and Enter executes the pasted printf instead, which
+    // the joined paste marker would expose.
+    let mut payload = b"printf 'PASTE''LINEEXEC\\n' #".to_vec();
+    payload.resize(payload_len, b'x');
+
+    let mut actions = vec![
+        RawRelayAction::wait(Duration::from_millis(300)),
+        RawRelayAction::write(b"\x1b[200~".to_vec()),
+    ];
+    for chunk in payload.chunks(2048) {
+        actions.push(RawRelayAction::write(chunk.to_vec()));
+        actions.push(RawRelayAction::wait(Duration::from_millis(2)));
+    }
+    actions.push(RawRelayAction::write(b"\x1b[201~".to_vec()));
+    actions.push(RawRelayAction::wait(Duration::from_millis(300)));
+    // Abort the giant readline line instead of executing it: bash huge-line
+    // insertion cost is a separate issue (F3). tty ISIG delivers SIGINT
+    // immediately, so the session must stay responsive afterwards.
+    actions.push(RawRelayAction::write(vec![0x03]));
+    actions.push(RawRelayAction::wait(Duration::from_millis(500)));
+    actions.push(RawRelayAction::line("printf 'PROBE''AFTEROK\\n'"));
+    actions.push(RawRelayAction::wait(Duration::from_millis(1000)));
+    actions.push(RawRelayAction::line("exit"));
+
+    let mut rendered = Vec::new();
+    let output = run_raw_relay_bash_with_actions(&config, actions, &mut rendered)
+        .expect("large bracketed paste");
+
+    let text = String::from_utf8_lossy(&rendered);
+    assert!(
+        rendered.len() < 2_000_000,
+        "100KB paste echo must stay bounded, got {} bytes",
+        rendered.len()
+    );
+    assert!(
+        text.contains("PASTE''LINEEXEC"),
+        "payload echo must be present (echo form, quoted)"
+    );
+    assert!(
+        !text.contains("PASTELINEEXEC"),
+        "pasted line must not execute after Ctrl-C (joined form is execution-only)"
+    );
+    assert!(
+        text.contains("PROBEAFTEROK"),
+        "recovery probe must execute (joined form is execution-only)"
+    );
+    assert_eq!(output.exit_status, Some(0), "shell must exit cleanly");
+}
+
+#[test]
+fn screen_occurrence_oracle_counts_a_wrapped_command_once() {
+    let rows = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        exact_screen_text_occurrences(&rows(&["/mode aaaa", "aaaa", "exit"]), "/mode aaaaaaaa"),
+        1
+    );
+    assert_eq!(
+        exact_screen_text_occurrences(
+            &rows(&["[root@host ~]#  /mode", "[root@host ~]# /mode"]),
+            "/mode"
+        ),
+        2
+    );
+    assert_eq!(
+        exact_screen_text_occurrences(&rows(&["/modex"]), "/mode"),
+        0
+    );
+    assert_eq!(
+        exact_screen_text_occurrences(&rows(&["/mode", "/mode"]), "/mode"),
+        2
+    );
+    assert_eq!(exact_screen_text_occurrences(&rows(&[]), "/mode"), 0);
 }

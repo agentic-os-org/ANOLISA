@@ -25,7 +25,7 @@ lifecycle: production
 
 **重要约束：**
 - 🔒 需要 root 权限执行内核相关操作
-- 📦 仅Linux操作系统
+- 📦 仅Linux操作系统（`setup.sh` / `check-env.sh` / `verify-env.sh` 在缺失 `PRETTY_NAME` 的 Alinux `/etc/os-release` 上回退为 `Alinux4`，非 Alinux 无交互 EOF 时 `setup.sh` 会报错退出）
 - ⚠️ 内核编译会消耗大量系统资源（建议至少 4GB 内存）
 - ⏱️ 编译时间：SRPM 方法 1-3 小时，Upstream 方法 30-60 分钟
 

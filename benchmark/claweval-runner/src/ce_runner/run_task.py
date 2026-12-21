@@ -40,15 +40,17 @@ import time
 from pathlib import Path
 
 from . import batch_runner
-from .sandbox import (execute_task_sandbox, convert_and_grade_sandbox)
-from .infra import check_gateway, cleanup_config, cleanup_mock_services
+from .sandbox import (_atomic_write_json, execute_task_sandbox,
+                      convert_and_grade_sandbox)
+from .infra import (_resolve_config_path, check_gateway, cleanup_config,
+                    cleanup_mock_services, kill_mcp_bridges)
 
 # Add claw-eval to path (repo root is two levels up from src/ce_runner/)
 _CLAW_EVAL_SRC = Path(__file__).resolve().parent.parent.parent / "claw-eval" / "src"
 if _CLAW_EVAL_SRC.is_dir():
     sys.path.insert(0, str(_CLAW_EVAL_SRC))
 
-from ._common import (DEFAULT_AGENT_TIMEOUT_S, OPENCLAW_CONFIG, load_config,
+from ._common import (DEFAULT_AGENT_TIMEOUT_S, load_config,
                        load_task_yaml, log, make_trace_dir,
                        require_valid_config)
 
@@ -65,7 +67,9 @@ def get_judge_config(config: dict) -> dict:
     if not specified in config. Validation/abort on missing fields is delegated
     to :func:`require_valid_config` at the CLI entry points.
     """
-    judge = config.get("judge", {})
+    cfg = config if isinstance(config, dict) else {}
+    raw_judge = cfg.get("judge")
+    judge = raw_judge if isinstance(raw_judge, dict) else {}
     api_key = judge.get("api_key") or os.environ.get("JUDGE_API_KEY", "")
     base_url = judge.get("base_url") or os.environ.get("JUDGE_BASE_URL", "")
     model = judge.get("model_id") or os.environ.get("JUDGE_MODEL_ID", "")
@@ -79,7 +83,9 @@ def get_model_config(config: dict) -> dict:
     if not specified in config. Validation/abort on missing fields is delegated
     to :func:`require_valid_config` at the CLI entry points.
     """
-    model = config.get("model", {})
+    cfg = config if isinstance(config, dict) else {}
+    raw_model = cfg.get("model")
+    model = raw_model if isinstance(raw_model, dict) else {}
     api_key = model.get("api_key") or os.environ.get("MODEL_API_KEY", "")
     base_url = model.get("base_url") or os.environ.get("MODEL_BASE_URL", "")
     model_id = model.get("model_id") or os.environ.get("MODEL_ID", "")
@@ -91,8 +97,11 @@ def get_user_agent_config(config: dict) -> dict:
 
     Falls back to judge config if user_agent_model is not specified.
     """
-    ua = config.get("user_agent_model", {})
-    judge = config.get("judge", {})
+    cfg = config if isinstance(config, dict) else {}
+    raw_ua = cfg.get("user_agent_model")
+    ua = raw_ua if isinstance(raw_ua, dict) else {}
+    raw_judge = cfg.get("judge")
+    judge = raw_judge if isinstance(raw_judge, dict) else {}
     api_key = ua.get("api_key") or judge.get("api_key") or os.environ.get("JUDGE_API_KEY", "")
     base_url = ua.get("base_url") or judge.get("base_url") or os.environ.get("JUDGE_BASE_URL", "")
     model_id = ua.get("model_id") or judge.get("model_id") or os.environ.get("JUDGE_MODEL_ID", "")
@@ -138,7 +147,7 @@ def discover_tasks(tasks_dir: str, tag: str = None, range_str: str = None,
     # Step 3: --filter substring (case-insensitive)
     if filter_str:
         filt = filter_str.lower()
-        task_dirs = [d for d in task_dirs if filt in d.lower()]
+        task_dirs = [d for d in task_dirs if filt in Path(d).name.lower()]
 
     # Step 4: --tag exact match on tags list
     if tag:
@@ -184,7 +193,8 @@ def run_single(args):
     if getattr(args, "sandbox_tools", False):
         log("[WARNING] --sandbox-tools is deprecated: always-sandbox mode is now the default")
 
-    cfg = load_config(config_path) if config_path else {}
+    raw_cfg = load_config(config_path) if config_path else {}
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     judge_config = get_judge_config(cfg)
     model_config = get_model_config(cfg)
     ua_config = get_user_agent_config(cfg)
@@ -205,18 +215,21 @@ def run_single(args):
 
     wall_start = time.time()
 
-    skip_cleanup_dirs = cfg.get("runner", {}).get("skip_cleanup_agent_dirs", False)
+    raw_runner = cfg.get("runner")
+    runner_cfg = raw_runner if isinstance(raw_runner, dict) else {}
+    skip_cleanup_dirs = bool(runner_cfg.get("skip_cleanup_agent_dirs", False))
 
-    gateway_port = check_gateway(OPENCLAW_CONFIG)
+    openclaw_config_path = _resolve_config_path()
+    gateway_port = check_gateway(openclaw_config_path)
     if not gateway_port:
         log(f"[ERROR] openclaw gateway is not running")
         sys.exit(1)
     log(f"  Gateway: running on port {gateway_port}")
 
     # atexit emergency cleanup: if this process crashes (uncaught exception,
-    # sys.exit, KeyboardInterrupt), kill residual mock services and remove
-    # orphan agent/MCP config. Batch mode has its own atexit handler; this
-    # one is only for single-task mode.
+    # sys.exit, KeyboardInterrupt), kill residual mock services/MCP bridges and
+    # remove orphan agent/MCP config. Batch mode has its own atexit handler;
+    # this one is only for single-task mode.
     import atexit
     _cleanup_done = {"done": False}
 
@@ -230,7 +243,12 @@ def run_single(args):
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_mock_services failed: {e}")
         try:
-            cleanup_config(skip_dirs=False)
+            kill_mcp_bridges(task_yaml)
+            log("[atexit-cleanup] kill_mcp_bridges succeeded")
+        except Exception as e:
+            log(f"[atexit-cleanup] kill_mcp_bridges failed: {e}")
+        try:
+            cleanup_config(config_path=openclaw_config_path, skip_dirs=False)
             log("[atexit-cleanup] cleanup_config succeeded")
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_config failed: {e}")
@@ -245,31 +263,56 @@ def run_single(args):
         timeout=timeout,
         gateway_port=gateway_port,
         ua_config=ua_config,
+        config_path=openclaw_config_path,
+        skip_cleanup_dirs=skip_cleanup_dirs,
     )
     if exec_result.get("error"):
         log(f"[ERROR] {exec_result['error']}")
-        cleanup_config(skip_dirs=skip_cleanup_dirs)
+        cleanup_config(
+            config_path=openclaw_config_path,
+            skip_dirs=skip_cleanup_dirs,
+        )
+        _cleanup_done["done"] = True
+        atexit.unregister(_emergency_cleanup)
         sys.exit(1)
 
-    log(f"\n[Phase 2+3] Converting and grading...")
-    result = convert_and_grade_sandbox(
-        task_id, exec_result["session_file"], task_yaml, trace_dir, judge_config,
-        env_snapshot_path=exec_result.get("env_snapshot_path"),
-        session_id=exec_result.get("session_id", ""),
-    )
-    cleanup_config(skip_dirs=skip_cleanup_dirs)
-    atexit.unregister(_emergency_cleanup)
+    session_file = exec_result["session_file"]
+    archive_path = None
+    try:
+        log("\n[Phase 2+3] Converting and grading...")
+        result = convert_and_grade_sandbox(
+            task_id,
+            session_file,
+            task_yaml,
+            trace_dir,
+            judge_config,
+            env_snapshot_path=exec_result.get("env_snapshot_path"),
+            session_id=exec_result.get("session_id", ""),
+            audit_data_path=exec_result.get("audit_data_path") or None,
+        )
+        archive_path = result.get("session_archive_file")
+    finally:
+        # Conversion can fail or be interrupted before archiving starts.
+        # The exit hook would otherwise remove the only raw transcript.
+        cleanup_config(
+            config_path=openclaw_config_path,
+            skip_dirs=skip_cleanup_dirs,
+            preserve_session_file=None if archive_path else session_file,
+        )
+        _cleanup_done["done"] = True
+        atexit.unregister(_emergency_cleanup)
+        if not archive_path and os.path.isfile(session_file):
+            log(f" Original session: {session_file}")
 
     result["wall_time_s"] = round(time.time() - wall_start, 2)
 
     # ── Write session_map.json (trace ↔ openclaw session mapping) ───────────
     trace_path = result.get("trace_file")
-    archive_path = result.get("session_archive_file")
     if trace_path or archive_path:
-        import json as _json
         session_map_file = os.path.join(trace_dir, "session_map.json")
-        with open(session_map_file, "w") as _f:
-            _json.dump({
+        _atomic_write_json(
+            Path(session_map_file),
+            {
                 "trace_dir": trace_dir,
                 "sessions_dir": "sessions",
                 "entries": [{
@@ -282,7 +325,8 @@ def run_single(args):
                                      if archive_path else ""),
                     "original_session_path": result.get("session_origin_file") or "",
                 }],
-            }, _f, indent=2, ensure_ascii=False)
+            },
+        )
         log(f" Session map: {session_map_file}")
 
     if result.get("error"):
@@ -304,19 +348,35 @@ def run_single(args):
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
+def _positive_int(value: str) -> int:
+    """Parse an execution limit that must be at least one."""
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def _nonnegative_int(value: str) -> int:
+    """Parse a worker limit that permits zero for automatic selection."""
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return parsed
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Run claw-eval tasks using openclaw agent.",
     )
     parser.add_argument("-v", "--version", action="version", version=VERSION)
 
-    subparsers = parser.add_subparsers(dest="command")
+    subparsers = parser.add_subparsers(dest="command", required=True)
 
     # run subcommand
     p_run = subparsers.add_parser("run", help="Run a single task")
     p_run.add_argument("task", help="Task directory or task.yaml file path")
     p_run.add_argument(
-        "--timeout", type=int, default=DEFAULT_AGENT_TIMEOUT_S,
+        "--timeout", type=_positive_int, default=DEFAULT_AGENT_TIMEOUT_S,
         help=(f"Per-call agent timeout in seconds (default: {DEFAULT_AGENT_TIMEOUT_S}). "
               "For T/M tasks this is the total wall (single CLI subprocess or HTTP "
               "request). For C tasks each round gets its own budget, so the worst-case "
@@ -395,22 +455,22 @@ Task filtering examples:
                          help="Positional range with optional step (e.g. '1-10' or '1-10:2'). "
                               "Slices the sorted task list by position; step defaults to 1. "
                               "Use --prefix to scope to T/C/M tasks")
-    p_batch.add_argument("--parallel", type=int, default=4, help="Number of parallel workers (default: 4)")
-    p_batch.add_argument("--grade-parallel", type=int, default=0,
+    p_batch.add_argument("--parallel", type=_positive_int, default=4, help="Number of parallel workers (default: 4)")
+    p_batch.add_argument("--grade-parallel", type=_nonnegative_int, default=0,
                          help="Parallel workers for grading (judge API). "
                               "Default: min(parallel, 2) to avoid LLM judge rate-limits")
-    p_batch.add_argument("--chunk-size", type=int, default=4,
+    p_batch.add_argument("--chunk-size", type=_positive_int, default=4,
                          help="Number of tasks to setup/execute/cleanup per chunk. "
                               "Controls peak memory usage by limiting concurrent MCP/mock "
                               "processes. Auto-raised to --parallel if smaller (default: 4)")
     p_batch.add_argument("--config", default=None, help="Path to config.yaml")
     p_batch.add_argument(
-        "--timeout", type=int, default=DEFAULT_AGENT_TIMEOUT_S,
+        "--timeout", type=_positive_int, default=DEFAULT_AGENT_TIMEOUT_S,
         help=(f"Per-call agent timeout in seconds (default: {DEFAULT_AGENT_TIMEOUT_S}). "
               "For T/M tasks this is the total wall (single CLI subprocess or HTTP "
               "request). For C tasks each round gets its own budget, so the worst-case "
               "total wall is approximately this x max_rounds (configured in task.yaml)."))
-    p_batch.add_argument("--trials", type=int, default=1, help="Number of trials per task (default: 1)")
+    p_batch.add_argument("--trials", type=_positive_int, default=1, help="Number of trials per task (default: 1)")
     p_batch.add_argument("--sandbox-image", default=None,
                          help="Docker image for sandbox (default: claw-eval-agent:latest)")
     p_batch.add_argument("--sandbox", action="store_true", default=False,
@@ -423,8 +483,19 @@ Task filtering examples:
                          help="Prefix for trace directory name (default: openclaw)")
     p_batch.add_argument("--skip-preflight", action="store_true", default=False,
                          help="Skip openclaw plugins + docker pre-flight checks")
+    p_batch.add_argument("--dry-run", action="store_true", default=False,
+                         help="Preview selected tasks and trial count without evaluation setup")
+    p_batch.add_argument("--resume-from", default=None, metavar="DIR",
+                         help="Resume an interrupted or partial batch run in an existing trace directory")
+    p_batch.add_argument("--retry-failed", action="store_true", default=False,
+                         help="With --resume-from, re-run trials that recorded an error alongside unattempted trials")
 
-    args = parser.parse_args()
+    # A bare task path is the legacy spelling of "run <task>". Normalize it
+    # before argparse checks subcommand choices so both forms share one parser.
+    argv = sys.argv[1:]
+    if argv and not argv[0].startswith("-") and argv[0] not in subparsers.choices:
+        argv.insert(0, "run")
+    args = parser.parse_args(argv)
 
     if args.command == "batch":
         batch_runner.run_batch(
@@ -436,24 +507,6 @@ Task filtering examples:
         )
     elif args.command == "run":
         run_single(args)
-    else:
-        # No subcommand: backward compat — re-parse as single task
-        parser2 = argparse.ArgumentParser()
-        parser2.add_argument("-v", "--version", action="version", version=VERSION)
-        parser2.add_argument("task")
-        parser2.add_argument("--timeout", type=int, default=DEFAULT_AGENT_TIMEOUT_S)
-        parser2.add_argument("--config", default=None)
-        parser2.add_argument("--sandbox-image", default=None)
-        parser2.add_argument("--sandbox", action="store_true", default=False,
-                            help="(deprecated) Always-sandbox mode is now the default")
-        parser2.add_argument("--sandbox-tools", action="store_true", default=False,
-                            help="(deprecated) Always-sandbox mode is now the default")
-        parser2.add_argument("--mcp-server", action="store_true", default=False,
-                            help="(deprecated) MCP server mode is now the default")
-        parser2.add_argument("--trace-prefix", default="openclaw")
-        args2 = parser2.parse_args()
-        args2.command = "run"
-        run_single(args2)
 
 
 if __name__ == "__main__":

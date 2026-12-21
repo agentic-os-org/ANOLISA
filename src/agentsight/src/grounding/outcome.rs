@@ -127,13 +127,6 @@ const FAILURE_SIGNATURES: &[&str] = &[
 /// serves both rules.
 const EXCEPTION_MARKERS: &[&str] = &["java.lang.", "NullPointerException", "SQLException"];
 
-/// Commands whose whole purpose is to ask whether something exists. A non-zero
-/// exit from these is the answer, not a fault (spec B3).
-///
-/// `[` and `[[` are the POSIX and bash spellings of `test`, so they answer the
-/// same question and belong to the same list.
-const PROBE_COMMANDS: &[&str] = &["ls", "test", "[", "[[", "which", "stat", "pgrep", "ping"];
-
 /// Payload markers meaning the call never actually produced output (spec B8).
 const PLACEHOLDER_MARKERS: &[&str] = &["pending-post-tool-use"];
 
@@ -155,12 +148,16 @@ pub fn classify_call(call: &ToolCall, result: Option<&ObservationResult>) -> Cal
 
     let text = result_text(result);
     let nested = nested_error(&text);
+    let exit_code = last_exit_code(&text);
+    let completed_successfully =
+        result.is_error() != Some(true) && exit_code.is_some_and(|(code, _)| code == 0);
 
-    // R2 first — a user or policy stop must never be attributed to the agent.
+    // R2 — a genuine user or policy stop must never be attributed to the agent.
     // This deliberately outranks the provider flag: a live capture shows a
     // pending permission prompt arriving with `is_error: true`, so checking the
     // flag first would turn the user's own refusal into an agent failure.
-    if let Some(idx) = find_any(&text, INTERCEPTION_MARKERS) {
+    // A successful command receipt distinguishes quoted output from an interception.
+    if let Some(idx) = find_any(&text, INTERCEPTION_MARKERS).filter(|_| !completed_successfully) {
         return with_nested(
             verdict(
                 CallStatus::Blocked,
@@ -200,7 +197,7 @@ pub fn classify_call(call: &ToolCall, result: Option<&ObservationResult>) -> Cal
     }
 
     // R3 — a structured exit code beats any text reading, in both directions.
-    if let Some((code, idx)) = last_exit_code(&text) {
+    if let Some((code, idx)) = exit_code {
         if code == 0 {
             // Deliberate short-circuit: error words in the body of a
             // successful command (a grep hit, a log line) are not this call's
@@ -215,7 +212,7 @@ pub fn classify_call(call: &ToolCall, result: Option<&ObservationResult>) -> Cal
                 nested,
             );
         }
-        let status = if is_probe(call) {
+        let status = if is_expected_probe(call, Some(code)) {
             CallStatus::OkProbe
         } else {
             CallStatus::Failed
@@ -237,7 +234,7 @@ pub fn classify_call(call: &ToolCall, result: Option<&ObservationResult>) -> Cal
 
     // R4 — anchored signatures, still demotable to a probe result.
     if let Some(idx) = find_signature(&text) {
-        let status = if is_probe(call) {
+        let status = if is_expected_probe(call, None) {
             CallStatus::OkProbe
         } else {
             CallStatus::Failed
@@ -512,52 +509,107 @@ fn reported_exit_code(line: &str, offset: usize) -> Option<(i64, usize)> {
     None
 }
 
-/// Whether the call is an existence/availability probe.
+/// Whether the result is expected from an existence/availability probe (B3).
 ///
 /// Requires *every* chained segment to be a probe: one real command mixed in
 /// means a non-zero exit could have come from the real work.
-fn is_probe(call: &ToolCall) -> bool {
+fn is_expected_probe(call: &ToolCall, exit_code: Option<i64>) -> bool {
     let Some(command) = command_of(call) else {
         return false;
     };
     let segments = command_segments(&command);
+    // A chain's exit code does not identify which segment produced it.
+    let may_be_absent = segments.len() > 1 || exit_code.is_none_or(|code| code == 1);
     !segments.is_empty()
         && segments.iter().all(|segment| {
-            segment
-                .split_whitespace()
-                .next()
-                .map(|head| {
-                    let bare = head.rsplit('/').next().unwrap_or(head);
-                    PROBE_COMMANDS.contains(&bare)
-                })
-                .unwrap_or(false)
+            let Some(head) = segment.split_whitespace().next() else {
+                return false;
+            };
+            match head.rsplit('/').next().unwrap_or(head) {
+                "test" | "[" | "[[" | "pgrep" | "which" => may_be_absent,
+                "ls" | "stat" | "ping" => true,
+                _ => false,
+            }
         })
+}
+
+fn has_closing_quote(bytes: &[u8], open: usize, quote: u8) -> bool {
+    let mut i = open + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' && b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Shell command separators, unrolled into the segments they delimit.
 ///
 /// `;`, `|`, `&&`, `||` and a newline chain commands, and so does a bare `&`.
-/// The character `&` on its own is *not* enough to split on, though: inside
-/// `2>&1`, `1>&2`, `&>` and `>&` it belongs to a redirection, which describes
-/// where a stream goes rather than where the next command starts. Splitting per
-/// character turned `ls /nope 2>&1` into `["ls /nope 2>", "1"]`, and the stray
-/// `1` — whose head is not a probe command — made a probe whose non-zero exit
-/// *is* the answer get graded as a real failure.
+/// Separators inside single or double quotes, or escaped by a backslash outside
+/// quotes, are literal data and do not split segments. Unclosed quotes are not
+/// treated as quoting the rest of the command, so a stray quote cannot swallow a
+/// subsequent command chain. Inside `2>&1`, `1>&2`, `&>`, `>&`, and `<&`, the
+/// `&` belongs to a stream redirection rather than a background operator.
 fn command_segments(command: &str) -> Vec<&str> {
     let bytes = command.as_bytes();
     let mut segments = Vec::new();
     let mut start = 0;
+    let mut quote: Option<u8> = None;
     let mut i = 0;
     while i < bytes.len() {
-        let separator_len = match bytes[i] {
-            b'\n' | b';' | b'|' => 1,
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' {
+                    i += 1;
+                    if let Some(ch) = command[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            None => {
+                if b == b'\\' {
+                    i += 1;
+                    if let Some(ch) = command[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if matches!(b, b'\'' | b'"') && has_closing_quote(bytes, i, b) {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        let separator_len = match b {
+            b'\n' | b';' => 1,
+            b'|' => {
+                if bytes.get(i + 1) == Some(&b'|') {
+                    2
+                } else {
+                    1
+                }
+            }
             b'&' => match bytes.get(i + 1) {
                 // `&>` / `&>>` redirect stdout and stderr.
                 Some(b'>') => 0,
                 Some(b'&') => 2,
-                // `<&`/`>&` duplication, written `>&2` or `2>&1`: the `&`
-                // follows the `>` that opened the redirection.
-                _ if i > 0 && bytes[i - 1] == b'>' => 0,
+                // `<&` / `>&` duplication, written `>&2`, `2>&1`, or `<&0`.
+                _ if i > 0 && matches!(bytes[i - 1], b'>' | b'<') => 0,
                 _ => 1,
             },
             _ => 0,

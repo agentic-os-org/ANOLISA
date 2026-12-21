@@ -633,11 +633,10 @@ fn test_readdir_distinguishes_symlink_entries() {
     assert!(saw_symlink && saw_regular, "expected both entries");
 }
 
-/// `readlink` on a passthrough symlink returns the raw target bytes recorded
-/// when the link was created, even when the target does not exist or contains
-/// `..` traversal.
+/// Preserve allowed link text and refuse targets that the kernel could resolve
+/// outside the mounted view, even when the target is missing.
 #[test]
-fn test_readlink_passthrough_returns_raw_target() {
+fn test_readlink_passthrough_checks_preexisting_targets() {
     skip_if_no_fuse!();
 
     let fx = MountFixture::normal(|src| {
@@ -646,15 +645,15 @@ fn test_readlink_passthrough_returns_raw_target() {
         std::fs::create_dir_all(&scripts).unwrap();
         // Relative target with `..` — readlink must return verbatim.
         std::os::unix::fs::symlink("../SKILL.md", scripts.join("up-md")).unwrap();
-        // Absolute target outside source — readlink must return verbatim.
         std::os::unix::fs::symlink("/nonexistent/abs", scripts.join("abs-link")).unwrap();
+        std::os::unix::fs::symlink("../../missing", scripts.join("up-out")).unwrap();
+        std::os::unix::fs::symlink("child/../missing", scripts.join("ambiguous")).unwrap();
         // Broken target — readlink succeeds; only follow-stat would fail.
         std::os::unix::fs::symlink("does-not-exist", scripts.join("broken")).unwrap();
     });
 
     let cases: &[(&str, &str)] = &[
         ("scripts/up-md", "../SKILL.md"),
-        ("scripts/abs-link", "/nonexistent/abs"),
         ("scripts/broken", "does-not-exist"),
     ];
     for (rel, expected) in cases {
@@ -665,6 +664,43 @@ fn test_readlink_passthrough_returns_raw_target() {
             *expected,
             "[{rel}] readlink target mismatch"
         );
+    }
+    for name in ["abs-link", "up-out", "ambiguous"] {
+        let path = fx.passthrough_path("link-skill", &format!("scripts/{name}"));
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&path).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(
+            std::fs::File::open(&path).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+    }
+    let new_link = fx.passthrough_path("link-skill", "scripts/new-link");
+    let err = std::os::unix::fs::symlink("child/../missing", new_link).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+}
+
+#[test]
+fn test_readlink_confines_hermes_and_inbox_targets() {
+    skip_if_no_fuse!();
+
+    let fx = MountFixture::in_place_hermes(|src| {
+        create_skill_dir(src, "tools/nested");
+        std::fs::create_dir(src.join(".hub")).unwrap();
+        for directory in ["tools/nested", ".hub"] {
+            std::os::unix::fs::symlink("/nonexistent/abs", src.join(directory).join("link"))
+                .unwrap();
+        }
+    });
+    for path in [
+        "tools/nested/link",
+        ".hub/link",
+        ".skillfs-inbox/tools/nested/link",
+    ] {
+        let err = std::fs::read_link(fx.mountpoint().join(path)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EACCES), "{path}");
     }
 }
 

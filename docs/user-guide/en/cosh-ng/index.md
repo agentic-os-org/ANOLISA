@@ -114,7 +114,7 @@ Useful first commands in Enhanced Assisted mode:
 /session list
 ```
 
-`/auth` chooses or updates provider authentication, `/help` lists slash commands, `/status` shows runtime and session status, `/mode approval recommend` asks for confirmation before each Agent tool call, and `/session list` lists resumable conversations in this workspace.
+`/auth` chooses or updates provider authentication, `/help` lists slash commands, `/status` shows runtime and session status, `/mode approval recommend` keeps the Agent explaining and suggesting (no side-effecting tool runs automatically by default; read-only inspection may still run — see [Tool Approval](shell/approval.md)), and `/session list` lists resumable conversations in this workspace.
 
 Use `/session list --all` to include conversations from other workspaces. Resume a conversation from the workspace where it was created.
 
@@ -138,7 +138,7 @@ Workspace, user, extension, and system Skill directories are merged by priority.
 | Choose a model and authenticate | [Model providers](core/providers.md) |
 | Connect tools from another service | [Connect an MCP server](mcp.md) |
 | Automate package, service, checkpoint, or audit work | [Structured OS CLI](cli/overview.md) |
-| Integrate another frontend | [Headless mode](core/headless-mode.md) |
+| Automate scripts or integrate another frontend | [Headless mode](core/headless-mode.md) |
 
 ## Start here
 
@@ -502,5 +502,5 @@ as well. Neither form uninstalls cosh-ng nor deletes production Gateway state.
   startup admission succeeds.
 - [Structured OS CLI](cli/overview.md) — command domains and safe automation patterns.
 - [Output format](output-format.md) — the `CoshResponse<T>` success and error envelope.
-- [Headless mode](core/headless-mode.md) — JSONL integration for other frontends.
+- [Headless mode](core/headless-mode.md) — one-shot tasks for scripts and JSONL for other frontends.
 - [Agent tools](core/tools.md) — tool boundaries and approval behavior.

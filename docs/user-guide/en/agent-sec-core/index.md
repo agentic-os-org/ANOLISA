@@ -2,7 +2,7 @@
 
 [中文版](../../zh/agent-sec-core/index.md)
 
-AgentSecCore is an all-local security kernel for AI Agents. It runs entirely on the local machine with zero Token consumption, providing defense-in-depth: prompt injection detection, code scanning, skill integrity verification, PII detection, and sandbox isolation.
+AgentSecCore provides local security controls for AI Agents. Its local scanners require no model tokens and provide defense in depth: prompt injection detection, code scanning, skill integrity verification, PII detection, and sandbox isolation.
 
 For the Rust V2 SkillSec core migration, see the [V2 guide](skillsec-v2.md).
 The RPM package selection below describes the V2 Rust CLI and daemon. Agent
@@ -13,6 +13,11 @@ Use `agent-sec-cli sandbox run` to run a command with explicit filesystem and
 network permissions. The [sandbox guide](sandbox.md) covers this local command
 and its runtime requirements, plus application integration with policy authorization,
 local approval and execution receipts.
+
+Use the [standalone Landlock CLI](landlock.md) to probe a Linux host or apply
+a Cedar file policy directly when starting a command.
+
+The optional [Skill safety assessment](skill-score.md) uses the native ASC CLI and shared model configuration for planning and judging. Base installation remains lightweight; explicitly install its runtime with `agent-sec-cli skillsec score install-runtime`. Image builders may stage files without Docker and preload release-bound images for offline activation.
 
 ## Overview
 
@@ -233,6 +238,29 @@ is outside systemd's unit search paths, link its `agent-sec-core.service` with
 `sudo systemctl link /absolute/path/to/agent-sec-core.service` before reloading
 and starting it.
 
+### Remove a source installation
+
+Run `make -C src/agent-sec-core uninstall` with the same public layout values
+used for installation (`PREFIX`, `AWPRJ`, and any path overrides). Use the same
+`DESTDIR` when removing a staged installation. Like installation, uninstall
+rejects staging paths containing spaces or shell metacharacters before removing
+files. Layout validation completes before any removal, including with `make -j`.
+
+Before removing a live installation, withdraw active gateway routing with
+`agent-sec-cli gateway disable`, then stop and disable `agent-sec-core.service`.
+After removal, run `systemctl daemon-reload`. Uninstall retains the gateway
+withdrawal guard; it does not stop or disable the core service for you.
+
+Keep `ADAPTERDIR` private to sec-core: uninstall removes the complete `codex`,
+`qoder`, `openclaw`, `hermes`, and `qwencode` subdirectories. It preserves
+configuration, `DATADIR/LICENSE`, and unrelated sibling resources. The default
+public layout does not clean up legacy
+`/etc/systemd/system/agent-sec-core.service` or
+`PREFIX/lib/anolisa/sec-core/*-plugin` installations; use the matching legacy
+removal procedure or manual migration for those paths. If a legacy location was
+explicitly selected as part of the public layout, uninstall follows that layout
+and removes its owned files there.
+
 ## Quick Start
 
 ```bash
@@ -309,6 +337,10 @@ Qoder, Codex, and Qwen Code, use `PROMPT_SCANNER_MODE=deny` to block prompt
 scanner findings; `block` is rejected or treated as an unknown mode by those
 prompt hooks. See [Agent Hook Environment Variables](#agent-hook-environment-variables)
 for the full cross-host matrix.
+
+Qwen Code's prompt and code scanner hooks read UTF-8 scanner output regardless of the
+host locale. If the scanner output is invalid UTF-8 or a command contains a NUL byte,
+the hook returns `{}` and lets the operation continue.
 
 See the [Prompt Scanner User Guide](prompt-scanner.md) for full CLI options, verdict semantics, and
 Security Event details.
@@ -403,7 +435,7 @@ Detects personal information and credentials in text input.
 agent-sec-cli scan-pii --text "Contact alice@example.com" --source manual
 
 # Scan from stdin
-echo "my key is AKID1234567890" | agent-sec-cli scan-pii --stdin --format json
+echo "ALIBABA_CLOUD_ACCESS_KEY_ID=LTAI4G4W1RA4JXz2QhogRtPs" | agent-sec-cli scan-pii --stdin --format json
 
 # Scan from file
 agent-sec-cli scan-pii --input ./sample.log --source user_input
@@ -558,7 +590,18 @@ agent-sec-cli capabilities --agent hermes --capability code-scan
 agent-sec-cli capabilities --agent qwen --capability pii-check --output json
 ```
 
-Supported capability names are `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, `observability`, and `sandbox` (Cosh only); plugin-internal IDs such as `scan-code`, `prompt-scan-user-input`, or `pii-scan-user-input` are rejected. Table output is grouped by Agent and includes only `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`; `MODE` is the hook interaction mode, while `SCAN_MODE` is the prompt scanner engine mode (`fast`, `standard`, or `strict`). JSON output uses the same user-facing fields and sanitized `env` entries containing only `effective` and `default` values. Neither format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics name the invalid setting and fallback behavior without echoing the original value.
+Supported capability names are `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, `observability`, and the Cosh-only capabilities `sandbox` and `intent-drift`; plugin-internal IDs such as `scan-code`, `prompt-scan-user-input`, or `pii-scan-user-input` are rejected. Table output is grouped by Agent and includes only `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`; `MODE` is the hook interaction mode, while `SCAN_MODE` is the prompt scanner engine mode (`fast`, `standard`, or `strict`). JSON output uses the same user-facing fields and sanitized `env` entries containing only `effective` and `default` values. Neither format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics name the invalid setting and fallback behavior without echoing the original value.
+
+Run `agent-sec-cli capabilities --agent cosh --capability intent-drift --output json`
+to inspect the current CLI environment. The capability defaults to disabled.
+An exact `ASC_INTENT_DRIFT_MODE=observe` or `block` enables pre-action checks.
+`ASC_INTENT_DRIFT_AUDIT=1` independently enables background audits. With audit
+alone, the view reports `enabled` and mode `-`. The `env` entry for
+`ASC_INTENT_DRIFT_INCLUDE_CONTENT=1` shows permission to include screened
+excerpts. This switch alone leaves checks disabled. Values are case-sensitive
+and whitespace is significant. The five-second timeout covers `intent-drift`
+on prompts and proposals. The `intent-trajectory` hook has one second for
+outcomes and `Stop`.
 
 The configured L2 backend is a deliberate exception: a model name is only useful verbatim, so `PROMPT_SCANNER_L2_MODEL` is reported case-preserved (escaped and length-capped) as an `env` entry of `prompt-scan`. Its `default` — and the `effective` value when the variable is unset — is the default backend reported by the native scanner engine, and a name no backend supports is reported as configured plus a diagnostic, because the engine rejects it at construction and scans then fail rather than falling back. Because host hooks are fail-open on a failed scan, this diagnostic is usually the only place the misconfiguration is visible before prompts start flowing unscanned. It has no table column, so read it with `--capability prompt-scan --output json`.
 
@@ -606,6 +649,7 @@ adapter code actually reads (✓ = read by that host, ✗ = not read):
 | `OBSERVABILITY_TIMEOUT` | `5` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `AGENT_SEC_COSH_SANDBOX_ALL_SHELL` | `false` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE` | `fixed` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| [`AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE`](sandbox.md#guardian) | `manual` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` | unset | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 
 `PROMPT_SCANNER_L2_MODEL` is marked `✓*` because no adapter reads it directly:
@@ -839,8 +883,27 @@ before enabling it. The registered hooks are:
 
 Codex supports `observe` and `block` for `CODE_SCANNER_MODE`; `ask` is treated as
 unset. Its prompt scanner is separate and accepts only `observe` or `deny`; use
-`PROMPT_SCANNER_MODE=deny` for prompt blocking. Set the policy in the environment
-that starts Codex:
+`PROMPT_SCANNER_MODE=deny` for prompt blocking.
+
+Hooks read policy settings from their own process environment. If the Codex TUI
+connects to an already running `codex app-server`, the TUI does not forward
+these variables to it. Set them in the server's startup environment and restart
+the server after changing them.
+
+For a daemon managed by Codex 0.173.0, use the same `CODEX_HOME` that
+was used to start it. The following example checks the running version
+and restarts the daemon with PII blocking enabled.
+
+```bash
+codex app-server daemon version
+PII_CHECKER_MODE=block codex app-server daemon restart
+```
+
+If `restart` reports `app server is running but is not managed by codex app-server daemon`,
+set the variables in the service or launcher that originally started the
+app-server, then use it to stop and relaunch that process.
+
+The example below applies when hooks inherit the environment used to launch `codex`.
 
 ```bash
 CODE_SCANNER_MODE=block PROMPT_SCANNER_MODE=deny PII_CHECKER_MODE=block codex

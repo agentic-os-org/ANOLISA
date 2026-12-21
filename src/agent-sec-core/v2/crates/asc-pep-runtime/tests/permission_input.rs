@@ -29,7 +29,11 @@ fn allows(permissions: &OsPermissionSet, path: &str, right: FileRight) -> bool {
         .rules
         .iter()
         .filter(|rule| {
-            rule.path == "/" || path == rule.path || path.starts_with(&format!("{}/", rule.path))
+            (rule.path == "/" || path == rule.path || path.starts_with(&format!("{}/", rule.path)))
+                && !rule
+                    .excluded_paths
+                    .iter()
+                    .any(|excluded| path == excluded || path.starts_with(&format!("{excluded}/")))
         })
         .collect();
     !applicable.iter().any(|rule| {
@@ -40,6 +44,42 @@ fn allows(permissions: &OsPermissionSet, path: &str, right: FileRight) -> bool {
             && (rule.rights.contains(&right)
                 || right == FileRight::Read && rule.rights.contains(&FileRight::Write))
     })
+}
+
+#[test]
+fn cedar_subtree_exceptions_preserve_independent_denies_and_rights() {
+    let permissions = resolve(
+        r#"
+permit(principal, action == SecCore::Action::"file.read", resource);
+permit(principal, action == SecCore::Action::"file.write", resource);
+permit(principal, action == SecCore::Action::"process.spawn", resource);
+forbid(principal, action == SecCore::Action::"file.read", resource)
+when { resource.path == "/a" || resource.path like "/a/*" }
+unless { resource.path == "/a/b" || resource.path like "/a/b/*" };
+forbid(principal, action == SecCore::Action::"file.write", resource)
+when { resource.path == "/a/b/readonly" || resource.path like "/a/b/readonly/*" };
+forbid(principal, action == SecCore::Action::"file.read", resource)
+when { resource.path == "/a/b/private" || resource.path like "/a/b/private/*" };
+"#,
+    );
+    assert_eq!(permissions.version, 1);
+    for (path, read, write) in [
+        ("/a", false, false),
+        ("/a/other", false, false),
+        ("/a/b", true, true),
+        ("/a/b/new", true, true),
+        ("/a/b/readonly/file", true, false),
+        ("/a/b/private/file", false, false),
+        ("/a/b-other", false, false),
+        ("/elsewhere", true, true),
+    ] {
+        assert_eq!(allows(&permissions, path, FileRight::Read), read, "{path}");
+        assert_eq!(
+            allows(&permissions, path, FileRight::Write),
+            write,
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -207,7 +247,7 @@ fn cedar_regions_preserve_exclusions_and_directory_boundaries() {
     assert_eq!(permissions.network.mode, NetworkMode::Off);
     assert!(permissions.execution.deny_paths.is_empty());
     let envelope = json!({"language":"cedar", "content":{
-        "schema":{"schemaId":"seccore.system","revision":1}, "text":TREE
+        "schema":{"schemaId":"seccore.system","revision":3}, "text":TREE
     }});
     assert_eq!(resolve(&envelope.to_string()), permissions);
 }
@@ -250,6 +290,103 @@ when { context.input.program == "/usr/bin/cat" };
 "#,
     );
     assert!(forbidden.filesystem.rules.is_empty());
+}
+
+#[test]
+fn additional_directory_uses_the_same_subtree_for_binding_and_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let target = ApprovalTarget::Filesystem {
+        path: cwd.clone(),
+        right: FileRight::Read,
+        scope: None,
+        excluded_paths: vec![],
+    };
+    let prepared = asc_pep_runtime::PreparedInvocation::with_additions(
+        &AgentPrincipal { agent_type: None },
+        LaunchSpec {
+            cwd: cwd.clone(),
+            ..launch()
+        },
+        PermissionInput::parse("").unwrap(),
+        vec![target],
+    )
+    .unwrap();
+    let context = prepared.request.context;
+    assert!(matches!(context.additional_permissions.as_slice(),
+        [ApprovalTarget::Filesystem {path, right: FileRight::Read, scope: Some(FileScope::Subtree), ..}] if path == &cwd));
+    assert_eq!(
+        context.requested_permissions.execution.cwd_entry.as_ref(),
+        Some(&cwd)
+    );
+    let child = format!("{cwd}/report");
+    assert!(!allows(
+        &context.requested_permissions,
+        &child,
+        FileRight::Read
+    ));
+    let combined = context.combined_permissions().unwrap();
+    assert_eq!(combined.execution.cwd_entry, None);
+    assert!(allows(&combined, &child, FileRight::Read));
+    assert!(!allows(&combined, &child, FileRight::Write));
+}
+
+#[test]
+fn additions_require_a_supported_target_and_canonical_non_root_path() {
+    let file = |path: &str| ApprovalTarget::Filesystem {
+        path: path.into(),
+        right: FileRight::Read,
+        scope: None,
+        excluded_paths: vec![],
+    };
+    for targets in [
+        vec![],
+        vec![ApprovalTarget::Network; 33],
+        vec![ApprovalTarget::Execution {
+            original_request: true,
+        }],
+        vec![file("/")],
+        vec![file("relative")],
+    ] {
+        let result = asc_pep_runtime::PreparedInvocation::with_additions(
+            &AgentPrincipal { agent_type: None },
+            launch(),
+            PermissionInput::parse("").unwrap(),
+            targets,
+        );
+        assert!(matches!(
+            result,
+            Err(asc_pep_runtime::PepError::Unsupported(_)
+                | asc_pep_runtime::PepError::Validation(_))
+        ));
+    }
+}
+
+#[test]
+fn explicit_additions_cannot_restore_network_forbidden_by_the_candidate() {
+    let proposal = PermissionInput::parse(
+        r#"forbid(principal, action == SecCore::Action::"network.use", resource);"#,
+    )
+    .unwrap();
+    let result = asc_pep_runtime::PreparedInvocation::with_additions(
+        &AgentPrincipal { agent_type: None },
+        LaunchSpec {
+            cwd: "/tmp".into(),
+            ..launch()
+        },
+        proposal,
+        vec![ApprovalTarget::Network],
+    );
+    assert!(
+        matches!(result, Err(asc_pep_runtime::PepError::Authorization(message))
+        if message.contains("network exceeds request"))
+    );
 }
 
 #[test]
@@ -709,7 +846,7 @@ when {{ resource.path == {} }};"#,
     assert!(!alias.join("new").exists());
     std::fs::rename(&parent, dir.path().join("old-parent")).unwrap();
     std::fs::create_dir(&parent).unwrap();
-    let error = asc_pep_runtime::SandboxBackend::new(dir.path().join("unused-helper"))
+    let error = asc_pep_runtime::LinuxSandboxBackend::new(dir.path().join("unused-helper"))
         .execute_bound(&bound)
         .unwrap_err();
     assert!(
@@ -723,7 +860,7 @@ fn unsupported_conditions_and_advice_are_not_discarded() {
     for text in [
         r#"permit(principal, action == SecCore::Action::"file.read", resource) when { resource.path like "/work/*.txt" };"#,
         r#"permit(principal, action == SecCore::Action::"file.write", resource) when { context.input has mode && context.input.mode == 420 };"#,
-        r#"permit(principal, action == SecCore::Action::"file.read", resource) when { principal has agent_type && principal.agent_type == "cosh" };"#,
+        r#"permit(principal, action == SecCore::Action::"file.read", resource) when { principal has agentType && principal.agentType == "cosh" };"#,
         r#"@advice("{\"verdict\":\"escalate\"}") permit(principal, action == SecCore::Action::"file.read", resource);"#,
         r#"permit(principal, action == SecCore::Action::"file.read", resource) when { resource.path == "/work/../etc" };"#,
         r#"permit(principal, action == SecCore::Action::"file.read", resource) when { resource.path == "relative" };"#,
@@ -935,7 +1072,7 @@ fn bound_alias_retargeting_is_rejected_before_helper_start() {
     let bound = input.prepare(&launch()).unwrap();
     std::fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(&second, &alias).unwrap();
-    let error = asc_pep_runtime::SandboxBackend::new(dir.path().join("absent-helper"))
+    let error = asc_pep_runtime::LinuxSandboxBackend::new(dir.path().join("absent-helper"))
         .execute_bound(&bound)
         .unwrap_err();
     assert!(
@@ -1071,8 +1208,332 @@ impl asc_pep_runtime::AuthorizationClient for Client {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn empty_launch_baseline_binds_system_aliases_and_only_enters_cwd() {
+    let cwd = tempfile::tempdir().unwrap();
+    let launch =
+        asc_pep_runtime::prepare_launch("/bin/bash", vec![], cwd.path(), BTreeMap::new()).unwrap();
+    let base = PermissionInput::parse("")
+        .unwrap()
+        .with_launch_baseline(&launch)
+        .unwrap()
+        .prepare(&launch)
+        .unwrap();
+    assert_eq!(
+        base.permissions.execution.cwd_entry.as_ref(),
+        Some(&launch.cwd)
+    );
+    assert_eq!(base.permissions.network.mode, NetworkMode::Off);
+    assert!(
+        base.permissions
+            .filesystem
+            .rules
+            .iter()
+            .all(|rule| !rule.rights.contains(&FileRight::Write))
+    );
+    for link in ["/bin", "/lib", "/lib64"] {
+        if std::path::Path::new(link).is_symlink() {
+            assert!(
+                base.mount_aliases.iter().any(|alias| alias == link),
+                "{link}"
+            );
+        }
+    }
+    assert!(!allows(&base.permissions, &launch.cwd, FileRight::Read));
+    assert!(!allows(&base.permissions, "/etc/passwd", FileRight::Read));
+    let wide = PermissionInput::parse(
+        r#"permit(principal, action == SecCore::Action::"file.write", resource);"#,
+    )
+    .unwrap()
+    .with_launch_baseline(&launch)
+    .unwrap();
+    if std::path::Path::new("/bin").is_symlink() {
+        let error = wide.prepare(&launch).unwrap_err().to_string();
+        assert!(
+            error.contains("writable ancestor: /bin (ancestor /)"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn launch_baseline_requests_resolver_reads_only_with_network() {
+    let launch = launch();
+    let allow = r#"permit(principal, action == SecCore::Action::"network.use", resource);"#;
+    let deny = r#"forbid(principal, action == SecCore::Action::"network.use", resource);"#;
+    let denied = format!("{allow}\n{deny}");
+    let exclude_hosts = format!(
+        r#"{allow}
+        forbid(principal, action == SecCore::Action::"file.read", resource)
+        when {{ resource.path == "/etc/hosts" }};"#
+    );
+    for (text, network, hosts) in [
+        ("// no business permissions", NetworkMode::Off, false),
+        (denied.as_str(), NetworkMode::Off, false),
+        (allow, NetworkMode::Full, true),
+        (exclude_hosts.as_str(), NetworkMode::Full, false),
+    ] {
+        let permissions = PermissionInput::parse(text)
+            .unwrap()
+            .with_launch_baseline(&launch)
+            .unwrap()
+            .prepare(&launch)
+            .unwrap()
+            .permissions;
+        assert_eq!(permissions.network.mode, network);
+        for path in [
+            "/etc/hosts",
+            "/etc/host.conf",
+            "/etc/nsswitch.conf",
+            "/etc/resolv.conf",
+        ] {
+            if std::path::Path::new(path).is_file() {
+                let expected = if path == "/etc/hosts" {
+                    hosts
+                } else {
+                    network == NetworkMode::Full
+                };
+                let target = std::fs::canonicalize(path).unwrap();
+                let target = target.to_str().unwrap();
+                assert_eq!(
+                    allows(&permissions, target, FileRight::Read),
+                    expected,
+                    "{path}"
+                );
+                assert!(!allows(&permissions, target, FileRight::Write));
+            }
+        }
+        assert!(!allows(&permissions, "/etc/passwd", FileRight::Read));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn task_policy_can_deny_resolver_reads_while_network_requires_approval() {
+    use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime};
+    let launch = launch();
+    let network = r#"permit(principal, action == SecCore::Action::"network.use", resource);"#;
+    let input = PermissionInput::parse(network)
+        .unwrap()
+        .with_launch_baseline(&launch)
+        .unwrap();
+    let resolver = std::fs::canonicalize("/etc/resolv.conf").unwrap();
+    let resolver = resolver.to_str().unwrap();
+    let policy = format!(
+        r#"permit(principal, action == SecCore::Action::"file.read", resource);
+        forbid(principal, action == SecCore::Action::"file.read", resource)
+        when {{ resource.path == {} }};
+        permit(principal, action == SecCore::Action::"process.spawn", resource);
+        @advice("{{\"verdict\":\"escalate\",\"message\":\"Confirm network\"}}")
+        {network}"#,
+        json!(resolver)
+    );
+    let client = Client::new(&policy);
+    let backend = LinuxSandboxBackend::new(std::path::PathBuf::new());
+    let mut runtime = PepRuntime::new(backend);
+    let principal = AgentPrincipal {
+        agent_type: Some("cosh".into()),
+    };
+    let (prepared, decision) = runtime
+        .authorize(&principal, launch, &input, &client)
+        .unwrap();
+    assert_eq!(
+        decision.verdict,
+        DecisionVerdict::StepUp,
+        "{}",
+        decision.reason
+    );
+    let requested = &prepared.request.context.requested_permissions;
+    assert!(allows(requested, resolver, FileRight::Read));
+    let effective = decision.effective_permissions.as_ref().unwrap();
+    assert!(!allows(effective, resolver, FileRight::Read));
+    assert_eq!(effective.network.mode, NetworkMode::Full);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn task_policy_runtime_allows_narrow_case_one_launch() {
+    use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime, prepare_launch};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("build.sh");
+    let log = dir.path().join("build.log");
+    std::fs::write(dir.path().join("private"), "unrequested").unwrap();
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(&script, "#!/bin/sh\necho built\ntest ! -e private || exit 40\nif touch private 2>build.log; then exit 41; fi\ngrep -q 'Read-only file system' build.log\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = prepare_launch(
+        "/bin/bash",
+        vec!["-c".into(), "./build.sh".into()],
+        dir.path(),
+        BTreeMap::from([
+            ("LC_ALL".into(), "C".into()),
+            ("PATH".into(), "/bin:/usr/bin".into()),
+        ]),
+    )
+    .unwrap();
+    let candidate = format!(
+        r#"permit(principal, action == SecCore::Action::"file.read", resource)
+        when {{ resource.path == {} }};
+        permit(principal, action == SecCore::Action::"file.write", resource)
+        when {{ resource.path == {} }};"#,
+        json!(script),
+        json!(log)
+    );
+    let input = PermissionInput::parse(&candidate)
+        .unwrap()
+        .with_launch_baseline(&launch)
+        .unwrap();
+    let principal = AgentPrincipal {
+        agent_type: Some("cosh".into()),
+    };
+    let policy = format!(
+        r#"permit(principal, action == SecCore::Action::"file.read", resource);
+        permit(principal, action == SecCore::Action::"process.spawn", resource);
+        permit(principal, action == SecCore::Action::"file.write", resource) when {{ resource.path == {} }};"#,
+        json!(log)
+    );
+    let client = Client::new(&policy);
+    let helper = std::env::var_os("ASC_SANDBOX_HELPER");
+    let backend = LinuxSandboxBackend::new(helper.clone().unwrap_or_default().into());
+    let mut runtime = PepRuntime::new(backend.clone());
+    let (prepared, decision) = runtime
+        .authorize(&principal, launch.clone(), &input, &client)
+        .unwrap();
+    assert_eq!(
+        decision.verdict,
+        DecisionVerdict::Allow,
+        "{}",
+        decision.reason
+    );
+    let effective = decision.effective_permissions.as_ref().unwrap();
+    assert!(!allows(
+        effective,
+        dir.path().join("private").to_str().unwrap(),
+        FileRight::Read
+    ));
+    assert!(allows(effective, log.to_str().unwrap(), FileRight::Write));
+    let deny_cwd = format!(
+        r#"{policy}
+        forbid(principal, action == SecCore::Action::"file.read", resource) when {{ resource.path == {} }};"#,
+        json!(dir.path())
+    );
+    let denied = Client::new(&deny_cwd)
+        .pdp
+        .evaluate(&prepared.request, 100)
+        .unwrap();
+    assert_eq!(denied.verdict, DecisionVerdict::Deny);
+    assert_eq!(
+        denied.reason,
+        "Policy explicitly forbids file.read for the working directory."
+    );
+    assert!(!denied.reason.contains(&launch.cwd));
+    assert!(denied.effective_permissions.is_none());
+    if std::env::var_os("ASC_SANDBOX_INTEGRATION").is_some() {
+        assert!(
+            helper.is_some(),
+            "set ASC_SANDBOX_HELPER to the built static helper"
+        );
+        let plan = runtime.prepare_execution(&prepared, &decision).unwrap();
+        let result = backend.execute_bound(&plan.spec).unwrap();
+        assert!(result.installed && result.started, "{result:?}");
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("private")).unwrap(),
+            "unrequested"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn subtree_exception_decisions_reach_the_real_backend_with_the_same_scope() {
+    use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime, prepare_launch};
+    if std::env::var_os("ASC_SANDBOX_INTEGRATION").is_none() {
+        return;
+    }
+    let helper = std::env::var_os("ASC_SANDBOX_HELPER").expect("built static helper");
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("sessions");
+    let current = parent.join("current");
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::write(parent.join("secret"), "hidden").unwrap();
+    let policy = format!(
+        r#"permit(principal, action, resource);
+forbid(principal, action == SecCore::Action::"file.read", resource)
+when {{ resource.path == {} || resource.path like {} }}
+unless {{ resource.path == {} || resource.path like {} }};"#,
+        json!(parent),
+        json!(format!("{}/*", parent.display())),
+        json!(current),
+        json!(format!("{}/*", current.display())),
+    );
+    let client = Client::new(&policy);
+    let input = PermissionInput::parse(&format!(
+        r#"permit(principal, action == SecCore::Action::"file.read", resource);
+permit(principal, action == SecCore::Action::"file.write", resource)
+when {{ resource.path == {} || resource.path like {} }};"#,
+        json!(current),
+        json!(format!("{}/*", current.display())),
+    ))
+    .unwrap();
+    let command = format!(
+        "set -eu; printf allowed > result; if cat '{}'; then exit 41; fi; if ls '{}'; then exit 42; fi",
+        parent.join("secret").display(),
+        parent.display(),
+    );
+    let launch = prepare_launch(
+        "/bin/sh",
+        vec!["-c".into(), command],
+        &current,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let backend = LinuxSandboxBackend::new(helper.into());
+    let mut runtime = PepRuntime::new(backend.clone());
+    let (prepared, decision) = runtime
+        .authorize(
+            &AgentPrincipal {
+                agent_type: Some("test".into()),
+            },
+            launch,
+            &input,
+            &client,
+        )
+        .unwrap();
+    assert_eq!(
+        decision.verdict,
+        DecisionVerdict::Modify,
+        "{}",
+        decision.reason
+    );
+    let permissions = decision.effective_permissions.as_ref().unwrap();
+    assert_eq!(permissions.version, 1);
+    assert!(allows(
+        permissions,
+        current.to_str().unwrap(),
+        FileRight::Write
+    ));
+    assert!(!allows(
+        permissions,
+        parent.to_str().unwrap(),
+        FileRight::Read
+    ));
+    let plan = runtime.prepare_execution(&prepared, &decision).unwrap();
+    let result = backend.execute_bound(&plan.spec).unwrap();
+    assert!(result.installed && result.started, "{result:?}");
+    assert_eq!(result.exit_code, Some(0), "{result:?}");
+    assert_eq!(
+        std::fs::read_to_string(current.join("result")).unwrap(),
+        "allowed"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn pdp_authorizes_the_widened_creation_request_without_expanding_its_policy() {
-    use asc_pep_runtime::{PepRuntime, SandboxBackend, prepare_launch};
+    use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime, prepare_launch};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new");
     let create = format!(
@@ -1086,7 +1547,7 @@ when {{ resource.path == {} && context.input.operation == SecCore::WriteOperatio
         .with_runtime(PermissionInput::parse(read).unwrap())
         .unwrap();
     let launch = prepare_launch("/usr/bin/true", vec![], dir.path(), BTreeMap::new()).unwrap();
-    let mut runtime = PepRuntime::new(SandboxBackend::new(dir.path().join("unused-helper")));
+    let mut runtime = PepRuntime::new(LinuxSandboxBackend::new(dir.path().join("unused-helper")));
     let principal = AgentPrincipal {
         agent_type: Some("cosh".into()),
     };
@@ -1151,7 +1612,7 @@ when {{ resource.path == {} || resource.path like {} }};"#,
 #[cfg(target_os = "linux")]
 #[test]
 fn fresh_cedar_sources_reach_the_pdp_as_permissions_and_remain_subject_to_policy() {
-    use asc_pep_runtime::{PepRuntime, SandboxBackend, prepare_launch};
+    use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime, prepare_launch};
     let dir = tempfile::tempdir().unwrap();
     let private = dir.path().join("private");
     std::fs::create_dir(&private).unwrap();
@@ -1179,7 +1640,7 @@ when {{ resource.path == {} || resource.path like {} }};
         agent_type: Some("cosh".into()),
     };
     let launch = prepare_launch("/usr/bin/true", vec![], dir.path(), BTreeMap::new()).unwrap();
-    let mut runtime = PepRuntime::new(SandboxBackend::new(dir.path().join("unused-helper")));
+    let mut runtime = PepRuntime::new(LinuxSandboxBackend::new(dir.path().join("unused-helper")));
     let first = PermissionInput::parse(&source).unwrap();
     let (prepared, decision) = runtime
         .authorize(&principal, launch.clone(), &first, &client)
@@ -1237,7 +1698,7 @@ permit(principal, action == SecCore::Action::"network.use", resource);
 #[cfg(target_os = "linux")]
 #[test]
 fn dynamic_pdp_requests_use_bound_canonical_exclusions() {
-    use asc_pep_runtime::{PepRuntime, SandboxBackend, prepare_launch};
+    use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime, prepare_launch};
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("real");
     let alias = dir.path().join("alias");
@@ -1257,7 +1718,7 @@ when {{ resource.path == {} }};"#,
     };
     let launch = prepare_launch("/usr/bin/true", vec![], dir.path(), BTreeMap::new()).unwrap();
     let input = PermissionInput::parse(&source).unwrap();
-    let mut runtime = PepRuntime::new(SandboxBackend::new(dir.path().join("unused-helper")));
+    let mut runtime = PepRuntime::new(LinuxSandboxBackend::new(dir.path().join("unused-helper")));
     runtime
         .authorize(&principal, launch.clone(), &input, &client)
         .unwrap();
@@ -1312,7 +1773,7 @@ when {{ resource.path == {} }};"#,
 #[cfg(target_os = "linux")]
 #[test]
 fn directory_exclusions_survive_pdp_compaction_and_check_hardlinked_descendants() {
-    use asc_pep_runtime::{PepRuntime, SandboxBackend, prepare_launch};
+    use asc_pep_runtime::{LinuxSandboxBackend, PepRuntime, prepare_launch};
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1341,7 +1802,7 @@ fn directory_exclusions_survive_pdp_compaction_and_check_hardlinked_descendants(
         agent_type: Some("cosh".into()),
     };
     let launch = prepare_launch("/usr/bin/true", vec![], &cwd, BTreeMap::new()).unwrap();
-    let mut runtime = PepRuntime::new(SandboxBackend::new(helper));
+    let mut runtime = PepRuntime::new(LinuxSandboxBackend::new(helper));
     let client = Client::new("permit(principal, action, resource);");
     for (action, right) in [
         ("file.read", FileRight::Read),
@@ -1367,7 +1828,7 @@ forbid(principal, action == SecCore::Action::"{action}", resource) when {{ {} }}
                 exclusion
             );
             let envelope = json!({"language":"cedar", "content":{
-                "schema":{"schemaId":"seccore.system","revision":1}, "text":source
+                "schema":{"schemaId":"seccore.system","revision":3}, "text":source
             }});
             for text in [source.clone(), envelope.to_string()] {
                 let input = PermissionInput::parse(&text).unwrap();
@@ -1430,5 +1891,30 @@ forbid(principal, action == SecCore::Action::"{action}", resource) when {{ {} }}
                 std::fs::remove_file(work.join("key")).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn cedar_projection_handles_control_characters_in_paths_and_programs() {
+    let policy = r#"
+permit(principal, action == SecCore::Action::"process.spawn", resource)
+when { resource.program like "/work/*" };
+permit(principal, action == SecCore::Action::"file.read", resource)
+when { resource.path == "/work" || resource.path like "/work/*" };
+"#;
+    for ch in ['\u{001b}', '\u{0008}', '\u{000c}'] {
+        let mut launch_spec = launch();
+        let program = format!("/work/tool-{ch}");
+        launch_spec.program.clone_from(&program);
+        launch_spec.resolved_program.clone_from(&program);
+        let permissions = PermissionInput::parse(policy)
+            .unwrap()
+            .resolve(&launch_spec)
+            .unwrap();
+        assert!(
+            allows(&permissions, &format!("/work/data-{ch}"), FileRight::Read),
+            "char U+{:04X}",
+            u32::from(ch)
+        );
     }
 }

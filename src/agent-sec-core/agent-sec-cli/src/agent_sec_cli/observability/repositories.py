@@ -5,18 +5,28 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import case, delete, func, select, text
+from sqlalchemy.exc import SQLAlchemyError
+
+# isort: split
+from agent_sec_cli.observability.correlation import ZERO_RUN_ID
 from agent_sec_cli.observability.models import ObservabilityEventRecord
 from agent_sec_cli.observability.schema import ObservabilityRecord
 from agent_sec_cli.security_events.orm_store import SqliteStore
-from sqlalchemy import delete, func, select, text
-from sqlalchemy.exc import SQLAlchemyError
 
 _USER_INPUT_PREVIEW_LIMIT = 80
 
 
 @dataclass(frozen=True)
 class SessionSummary:
-    """Aggregated stats for one session, used by the review TUI's session list."""
+    """Aggregated stats for one session, used by the review TUI's session list.
+
+    ``turn_count`` counts distinct real ``run_id`` values plus additional
+    ``before_agent_run`` events emitted under ``ZERO_RUN_ID`` (for example
+    Hermes), keeping a floor of 1 when a filtered window only contains child
+    events. ``count_runs()`` and ``list_runs()`` intentionally remain grouped
+    by distinct ``run_id`` so placeholder sessions still map to one run row.
+    """
 
     session_id: str
     first_seen_epoch: float
@@ -152,7 +162,12 @@ class ObservabilityEventRepository:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[SessionSummary]:
-        """Return all sessions ordered by most recent activity descending."""
+        """Return all sessions ordered by most recent activity descending.
+
+        ``turn_count`` counts distinct non-placeholder runs plus each
+        ``before_agent_run`` start under ``ZERO_RUN_ID`` (retaining a floor of
+        1 for child-only or mid-turn windows without an extra start).
+        """
         session_factory = self._store.session_factory()
         if session_factory is None:
             return []
@@ -163,6 +178,20 @@ class ObservabilityEventRepository:
         if end_epoch is not None:
             conditions.append(ObservabilityEventRecord.observed_at_epoch < end_epoch)
 
+        run_id = ObservabilityEventRecord.run_id
+        placeholder_start = (run_id == ZERO_RUN_ID) & (
+            ObservabilityEventRecord.hook == "before_agent_run"
+        )
+        placeholder_starts = func.count(case((placeholder_start, 1)))
+        # DISTINCT already counts the placeholder once, even in a window with
+        # only child events. Use a portable CASE expression (rather than
+        # SQLite-specific 2-arg scalar MAX) so each additional Hermes start adds
+        # one turn and 0 stays 0.
+        extra_placeholder_turns = case(
+            (placeholder_starts > 1, placeholder_starts - 1),
+            else_=0,
+        )
+        turn_count = func.count(func.distinct(run_id)) + extra_placeholder_turns
         stmt = (
             select(
                 ObservabilityEventRecord.session_id,
@@ -170,9 +199,7 @@ class ObservabilityEventRepository:
                     "first_seen"
                 ),
                 func.max(ObservabilityEventRecord.observed_at_epoch).label("last_seen"),
-                func.count(func.distinct(ObservabilityEventRecord.run_id)).label(
-                    "turn_count"
-                ),
+                turn_count.label("turn_count"),
                 func.count().label("event_count"),
             )
             .where(*conditions)

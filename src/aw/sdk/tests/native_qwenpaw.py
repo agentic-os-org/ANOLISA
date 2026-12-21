@@ -67,7 +67,7 @@ class NativeApp(unittest.TestCase):
                     )
                 )
                 (plugin / "plugin.py").write_text("""from aw_sdk import Instance
-from aw_sdk.qwenpaw import QwenPawPlugin
+from aw_sdk_qwenpaw import QwenPawPlugin
 instance=Instance(endpoint=%r,target='app',cwd=%r,availability='native_fallback',timeout_ms=1000,
  capabilities={'adapter':'qwenpaw','version':'public-middleware/v1','entrypoint':'app','events':{'tool.before':['observe','block'],'tool.after':['observe']}},install=lambda routes:plugin.ready(routes))
 plugin=QwenPawPlugin(instance)
@@ -106,7 +106,7 @@ plugin=QwenPawPlugin(instance)
                 )
                 document = json.loads(config.read_text())
                 document["spec"]["providers"]["policy"] = {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "config": {"deny_file": str(root / "deny")},
                     "transport": {
                         "type": "stdio",
@@ -140,7 +140,7 @@ plugin=QwenPawPlugin(instance)
                 startup_seconds = time.monotonic() - started
                 initial = json.loads(
                     subprocess.check_output(
-                        [str(AW), "status", "--config", str(config)], text=True, timeout=10
+                        [str(AW), "service", "status", "--config", str(config)], text=True, timeout=10
                     )
                 )["result"]
                 self.assertEqual(initial["instances"], [], initial)
@@ -194,8 +194,7 @@ plugin=QwenPawPlugin(instance)
                                 subprocess.check_output(
                                     [
                                         str(AW),
-                                        "instance",
-                                        "attach",
+                                        "connect",
                                         "--socket",
                                         str(root / "state/aw.sock"),
                                         "--sdk-instance",
@@ -209,7 +208,7 @@ plugin=QwenPawPlugin(instance)
                             attach_seconds = time.monotonic() - started
                         status = json.loads(
                             subprocess.check_output(
-                                [str(AW), "status", "--config", str(config)], text=True, timeout=10
+                                [str(AW), "service", "status", "--config", str(config)], text=True, timeout=10
                             )
                         )["result"]
                         self.assertEqual(len(status["instances"]), 1, status)
@@ -234,8 +233,7 @@ plugin=QwenPawPlugin(instance)
                             subprocess.check_output(
                                 [
                                     str(AW),
-                                    "instance",
-                                    "detach" if mode == "detached" else "attach",
+                                    "disconnect" if mode == "detached" else "connect",
                                     "--socket",
                                     str(root / "state/aw.sock"),
                                     "--sdk-instance",
@@ -283,10 +281,11 @@ plugin=QwenPawPlugin(instance)
                         result = turn(
                             self, root, evidence, ports[0], mode, "execute_shell_command", arguments
                         )
-                    self.assertEqual(
-                        result["state"], "denied" if mode == "denied" else "success", result
-                    )
-                    if mode == "denied":
+                    # A live Task keeps its blocking policy across transport loss.
+                    # Explicitly detached replies have no admitted policy.
+                    denied = mode in ("during", "denied")
+                    self.assertEqual(result["state"], "denied" if denied else "success", result)
+                    if denied:
                         self.assertFalse(marker.exists())
                     else:
                         self.assertEqual(marker.read_text(), "x")

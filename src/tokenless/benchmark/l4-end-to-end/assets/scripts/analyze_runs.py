@@ -45,13 +45,35 @@ BOOTSTRAP_SEED = 42
 REPEAT = 1
 
 
+def glob_under(directory: str, pattern: str) -> list[str]:
+    """Match a pattern below a literal directory path."""
+    return glob.glob(os.path.join(glob.escape(directory), pattern))
+
+
 def hosts(runs: str) -> dict[str, str]:
     """Map `hostN` to its on-disk directory name, which carries the IP."""
     out = {}
-    for d in sorted(glob.glob(f"{runs}/host*")):
-        out[os.path.basename(d).split("-", 1)[0]] = os.path.basename(d)
+    ignored = []
+    for d in sorted(glob_under(runs, "host*")):
+        if not os.path.isdir(d):
+            continue
+        name = os.path.basename(d)
+        slot = name.split("-", 1)[0]
+        # Match the numbered slots used by the solve-rate report.
+        if not re.fullmatch(r"host[0-9]+", slot):
+            arms = glob.iglob(f"{glob.escape(d)}/out/repeat-*/arm-*")
+            if any(os.path.isdir(arm) for arm in arms):
+                raise SystemExit(f"run data in {name}: expected host<N>[-suffix] under {runs}")
+            ignored.append(name)
+            continue
+        if slot in out:
+            raise SystemExit(
+                f"ambiguous fleet slot {slot}: {out[slot]} and {name}; select a single fleet collection"
+            )
+        out[slot] = name
     if not out:
-        raise SystemExit(f"no host* run trees under {runs}")
+        found = f" (found: {', '.join(ignored)})" if ignored else ""
+        raise SystemExit(f"no numbered host<N>[-suffix] run trees under {runs}{found}")
     return out
 
 
@@ -69,9 +91,9 @@ def discover_arms(runs: str, hosts_map: dict[str, str]) -> list[str]:
     """
     found = set()
     for hdir in hosts_map.values():
-        for d in glob.glob(f"{runs}/{hdir}/out/repeat-{REPEAT}/arm-*"):
+        for d in glob_under(f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*"):
             letter = os.path.basename(d).split("-", 1)[1]
-            if letter:
+            if os.path.isdir(d) and re.fullmatch("[a-z]", letter):
                 found.add(letter)
     return sorted(found)
 
@@ -81,7 +103,7 @@ def load_arm(runs, hosts_map, host, arm):
     d = arm_dir(runs, hosts_map, host, arm)
     rep = json.load(open(f"{d}/report.json"))
     res = {}
-    for f in glob.glob(f"{d}/run/results/*.json"):
+    for f in glob_under(d, "run/results/*.json"):
         o = json.load(open(f))
         res[o["instance_id"]] = o
     return rep, res
@@ -241,21 +263,24 @@ def totals(runs, hosts_map):
     """Absolute per-arm aggregates. Bases differ per arm, so only the within-arm
     cache composition is cross-comparable."""
     out = {}
+    metrics = ("requests", "prompt_tokens", "input_tokens", "cache_read_tokens", "output_tokens")
     for a in ARMS:
-        g = {
-            "instances": 0,
-            "requests": 0,
-            "prompt_tokens": 0,
-            "input_tokens": 0,
-            "cache_read_tokens": 0,
-            "output_tokens": 0,
-        }
+        g = dict.fromkeys(("instances", *metrics), 0)
         durations = []
+        excluded = 0
         for host in hosts_map:
             rep, res = load_arm(runs, hosts_map, host, a)
-            t = rep.get("totals", {})
-            for k in g:
-                g[k] += t.get(k, 0)
+            totals = rep.get("totals", {})
+            # token-report keeps disputed turns in its raw totals for diagnosis.
+            # Pool the remaining instances when a cell contains exclusions.
+            rejected = set(totals.get("instances_with_disagreeing_aggregate", []))
+            if rejected:
+                excluded += len(rejected)
+                retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]
+                totals = {metric: sum(row[metric] for row in retained) for metric in metrics}
+                totals["instances"] = len(retained)
+            for metric in g:
+                g[metric] += totals.get(metric, 0)
             durations += [
                 o["duration_seconds"]
                 for o in res.values()
@@ -264,6 +289,7 @@ def totals(runs, hosts_map):
         pt = g["prompt_tokens"]
         out[a] = dict(
             g,
+            excluded_billing_instances=excluded,
             fresh_input_share=round(g["input_tokens"] / pt, 4) if pt else None,
             cache_read_share=round(g["cache_read_tokens"] / pt, 4) if pt else None,
             median_duration_seconds=round(st.median(durations), 1)
@@ -322,9 +348,9 @@ def proxy(runs, hosts_map):
 def tokenless_activation(runs, hosts_map):
     """Structural activation evidence for the component under test."""
     out = {}
-    for host, hdir in hosts_map.items():
-        fs = glob.glob(
-            f"{runs}/{hdir}/out/repeat-{REPEAT}/arm-b/run/openclaw-tokenless-evidence/*.json"
+    for host in hosts_map:
+        fs = glob_under(
+            arm_dir(runs, hosts_map, host, "b"), "run/openclaw-tokenless-evidence/*.json"
         )
         out[host] = {
             "instances": len(fs),
@@ -463,6 +489,10 @@ def prompt_guidance(runs, hosts_map):
                 host: doc.get("summary", {}).get("measured_shard")
                 for host, doc in audits.items()
             },
+            "shard_coverage_by_host": {
+                host: doc.get("summary", {}).get("shard_coverage")
+                for host, doc in audits.items()
+            },
             "all_corpus": first.get("summary", {}).get("all_corpus")
             if consistent
             else None,
@@ -565,21 +595,23 @@ def run_integrity(runs, hosts_map):
             }
             durations.append(rows[arm]["duration_minutes"])
         seq = sorted(rows.items(), key=lambda kv: ts(kv[1]["started_at"]))
-        # Gap from one arm's end to the next arm's start. A large gap means the
-        # arm came from an earlier sweep; an hour-boundary crossing does not.
-        gaps = [
-            round(ts(b["started_at"]) - ts(a["ended_at"]))
+        # Check for overlap before rounding so that a negative fraction of a
+        # second cannot be mistaken for a gap of zero.
+        raw_gaps = [
+            ts(b["started_at"]) - ts(a["ended_at"])
             for (_, a), (_, b) in zip(seq, seq[1:])
         ]
+        gaps = [round(gap) for gap in raw_gaps]
+        max_gap = max(gaps) if gaps else None
         out[host] = {
             "arms": rows,
             "arm_order": [a for a, _ in seq],
             "inter_arm_gap_seconds": gaps,
-            "max_gap_seconds": max(gaps) if gaps else None,
-            # With fewer than two arms there is no gap to judge, so contiguity is
-            # undefined (null), not vacuously True: all([]) would otherwise
-            # certify a single-arm host as one contiguous sweep.
-            "contiguous": all(g <= 1800 for g in gaps) if gaps else None,
+            "max_gap_seconds": max_gap,
+            # With fewer than two arms, there is no gap to judge.
+            "contiguous": min(raw_gaps) >= 0 and max_gap <= 1800
+            if max_gap is not None
+            else None,
         }
     return {
         "by_host": out,
@@ -796,7 +828,7 @@ DESIGN = {
 def shared_configuration(config_dir):
     """从本次指定的配置快照读取共享字段，拒绝配置之间的分歧。"""
     values = []
-    paths = sorted(glob.glob(f"{config_dir}/arm-*.json"))
+    paths = sorted(glob_under(config_dir, "arm-*.json"))
     required = {DESIGN["arm_definitions"][arm]["config"] for arm in ARMS}
     missing = required - {os.path.basename(path) for path in paths}
     if missing:
@@ -990,8 +1022,8 @@ def report_date(runs, hosts_map):
     """
     latest = None
     for hdir in hosts_map.values():
-        for mf in glob.glob(
-            f"{runs}/{hdir}/out/repeat-{REPEAT}/arm-*/run/run_metadata.json"
+        for mf in glob_under(
+            f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-[a-z]/run/run_metadata.json"
         ):
             try:
                 ended = json.load(open(mf)).get("ended_at")
@@ -1007,9 +1039,7 @@ def instance_count(runs, hosts_map):
     ids = set()
     for host in hosts_map:
         for a in ARMS:
-            for f in glob.glob(
-                f"{arm_dir(runs, hosts_map, host, a)}/run/results/*.json"
-            ):
+            for f in glob_under(arm_dir(runs, hosts_map, host, a), "run/results/*.json"):
                 try:
                     ids.add(json.load(open(f))["instance_id"])
                 except Exception:  # noqa: BLE001
@@ -1107,7 +1137,7 @@ def main():
             },
         },
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)
     with open(args.out, "w") as f:
         json.dump(doc, f, indent=2)
         f.write("\n")

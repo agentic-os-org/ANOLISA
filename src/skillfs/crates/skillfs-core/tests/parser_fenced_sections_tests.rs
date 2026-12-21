@@ -232,3 +232,187 @@ description: How to author a SKILL.md
         entry.parse_status
     );
 }
+
+#[test]
+fn test_top_level_sections_follow_unclosed_list_fences() {
+    let content = r#"---
+name: demo
+description: List examples followed by contract sections
+---
+
+10. Parameter example
+    ```sh
+    echo example
+
+## Parameters
+
+- `target` (string, required): Output target
+
+10. Return example
+    ~~~sh
+    echo result
+
+## Returns
+
+- `result` (string): Output result
+"#;
+
+    let entry = parse_skill_md(content, "demo");
+    assert!(entry.parse_status.is_ok(), "{:?}", entry.parse_status);
+    assert_eq!(
+        entry
+            .parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["target"],
+    );
+    assert_eq!(
+        entry
+            .returns
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["result"],
+    );
+}
+
+#[test]
+fn test_unclosed_nested_list_fence_ends_at_parent_item_content() {
+    let content = r#"---
+name: demo
+description: A parameter with a nested example
+---
+
+## Parameters
+
+- `source` (string, required): Input source
+  1. Example
+     ```markdown
+
+     - `example` (string, required): Still in the example
+  - `nested` (string, optional): Outside the example
+- `target` (string, required): Output target
+"#;
+
+    let entry = parse_skill_md(content, "demo");
+    assert!(entry.parse_status.is_ok(), "{:?}", entry.parse_status);
+    assert_eq!(
+        entry
+            .parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["source", "nested", "target"],
+    );
+}
+
+#[test]
+fn test_dedented_fence_opens_outside_the_list() {
+    let content = r#"---
+name: demo
+description: Adjacent list and top-level examples
+---
+
+10. A list example
+    ```markdown
+    Literal text
+```
+## Parameters
+
+- `example` (string, required): Still inside the top-level example
+```
+## Parameters
+
+- `target` (string, required): Output target
+"#;
+
+    let entry = parse_skill_md(content, "demo");
+    assert!(entry.parse_status.is_ok(), "{:?}", entry.parse_status);
+    assert_eq!(
+        entry
+            .parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["target"],
+    );
+}
+
+#[test]
+fn test_fence_starting_a_list_item_hides_example_section() {
+    for (opener, indent, closer) in [("- ```markdown", "  ", "```"), ("1. ~~~yaml", "   ", "~~~")] {
+        let content = format!(
+            "---\nname: demo\ndescription: Demo\n---\n\n{opener}\n{indent}## Parameters\n{indent}- `sample` (bogus, required): example\n{indent}{closer}\n"
+        );
+        let entry = parse_skill_md(&content, "demo");
+        assert!(
+            entry.parse_status.is_ok(),
+            "{opener}: {:?}",
+            entry.parse_status
+        );
+        assert!(
+            entry.parameters.is_empty(),
+            "{opener}: {:?}",
+            entry.parameters
+        );
+    }
+}
+
+#[test]
+fn test_fence_starting_a_nested_item_ends_at_indented_closer() {
+    let content = r#"---
+name: demo
+description: Demo
+---
+
+## Parameters
+
+- - ```markdown
+    ## Parameters
+    - `sample` (bogus, required): example
+    ```
+    - `real` (string, required): After the closer, still in the item
+"#;
+    let entry = parse_skill_md(content, "demo");
+    assert!(entry.parse_status.is_ok(), "{:?}", entry.parse_status);
+    assert_eq!(entry.parameters.len(), 1);
+    assert_eq!(entry.parameters[0].name, "real");
+}
+
+#[test]
+fn test_unclosed_fence_starting_a_list_item_ends_at_dedent() {
+    let content = r#"---
+name: demo
+description: Demo
+---
+
+- ```markdown
+  ## Parameters
+  - `sample` (bogus, required): example
+## Parameters
+- `real` (string, required): After the item
+"#;
+    let entry = parse_skill_md(content, "demo");
+    assert!(entry.parse_status.is_ok(), "{:?}", entry.parse_status);
+    assert_eq!(entry.parameters.len(), 1);
+    assert_eq!(entry.parameters[0].name, "real");
+}
+
+#[test]
+fn test_indented_code_starting_a_list_item_does_not_open_a_fence() {
+    let content = r#"---
+name: demo
+description: Demo
+---
+
+-     ```markdown
+
+  ## Parameters
+  - `real` (string, required): At the item content column
+"#;
+    let entry = parse_skill_md(content, "demo");
+    assert!(entry.parse_status.is_ok(), "{:?}", entry.parse_status);
+    assert_eq!(entry.parameters.len(), 1);
+    assert_eq!(entry.parameters[0].name, "real");
+}

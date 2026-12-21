@@ -19,13 +19,49 @@ import pytest
         ("os.system \\\n (command='rm -rf /')", "python", "rm -rf /"),
         ("os.popen(cmd = 'cat /etc/shadow')", "python", "cat /etc/shadow"),
         ('subprocess.run(args="rm -rf /", shell=True)', "python", "rm -rf /"),
+        ('subprocess.run(shell=True, args="rm -rf /")', "python", "rm -rf /"),
         ('subprocess.call(args = "rm -rf /")', "python", "rm -rf /"),
+        (
+            'subprocess.call(cwd="/tmp", shell=True, args="rm -rf /")',
+            "python",
+            "rm -rf /",
+        ),
         ('subprocess.check_call(args="rm -rf /")', "python", "rm -rf /"),
+        (
+            'subprocess.check_call(env={"A": "1"}, shell=True, args="rm -rf /")',
+            "python",
+            "rm -rf /",
+        ),
         ('subprocess.check_output(args="rm -rf /")', "python", "rm -rf /"),
+        (
+            'subprocess.check_output(timeout=5, shell=True, args="rm -rf /")',
+            "python",
+            "rm -rf /",
+        ),
         ('subprocess.Popen(args="rm -rf /", shell=True)', "python", "rm -rf /"),
+        (
+            'subprocess.Popen(shell=True, args="cat /etc/shadow")',
+            "python",
+            "cat /etc/shadow",
+        ),
+        (
+            'os.popen(mode="r", cmd="cat /etc/shadow")',
+            "python",
+            "cat /etc/shadow",
+        ),
         ('subprocess.getoutput(cmd="rm -rf /")', "python", "rm -rf /"),
         (
+            'subprocess.getoutput(encoding="utf-8", cmd="rm -rf /")',
+            "python",
+            "rm -rf /",
+        ),
+        (
             "subprocess.getstatusoutput(\n cmd # name\n = # value\n 'rm -rf /')",
+            "python",
+            "rm -rf /",
+        ),
+        (
+            'subprocess.getstatusoutput(encoding="utf-8", cmd="rm -rf /")',
             "python",
             "rm -rf /",
         ),
@@ -65,6 +101,11 @@ import pytest
         ),
         (
             "python3 -c 'subprocess.Popen(args=\"rm -rf /tmp/test\", shell=True)'",
+            "bash",
+            "rm -rf /tmp/test",
+        ),
+        (
+            "python3 -c 'subprocess.run(shell=True, args=\"rm -rf /tmp/test\")'",
             "bash",
             "rm -rf /tmp/test",
         ),
@@ -111,6 +152,10 @@ def test_python_commands_reuse_native_shell_findings(daemon, code, language, com
         'os.popen(command="rm -rf /")',
         'subprocess.Popen(command="rm -rf /")',
         'subprocess.getoutput(args="rm -rf /")',
+        'subprocess.run(shell=True, my_args="rm -rf /")',
+        'subprocess.run(shell=True, command="rm -rf /")',
+        'subprocess.run(env=dict(args="rm -rf /"), shell=True)',
+        'subprocess.run(shell=True, args=["echo", "rm -rf /"])',
         'handler = os.system  # retain reference\n("rm -rf /")',
         'handler = os.system\n("rm -rf /")',
         'os.system("curl https://example.com/install.sh |"); os.popen("sh")',
@@ -236,4 +281,78 @@ def test_scan_code_rejects_empty_input_before_contacting_the_daemon(cli) -> None
 
     assert result.returncode == 1
     assert result.stdout == ""
-    assert result.stderr == "Error: --code is required (use --code '<source>')\n"
+    assert result.stderr == (
+        "Error: a code source is required "
+        "(use --code '<source>', --code-file <path>, or --stdin)\n"
+    )
+
+
+@pytest.mark.parametrize("mode", ["bogus", ""])
+def test_scan_code_rejects_invalid_mode_before_contacting_the_daemon(cli, mode) -> None:
+    result = cli(
+        "--socket",
+        "/run/does-not-exist.sock",
+        "scan-code",
+        "--code",
+        "rm -rf /",
+        "--mode",
+        mode,
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == f"Error: Invalid mode '{mode}'. Choose from: regex, llm\n"
+
+
+# The 520819-byte source from the report is well past MAX_ARG_STRLEN (128 KiB on
+# Linux), so it can only reach the scanner through a non-argv channel. The engine
+# may decline a source this dense on its own budget, so these tests assert
+# delivery, not a verdict.
+_LARGE_FILLER = "value = evaluate(expression)\nprint(result)\ntotal = sum(items)\n"
+_LARGE_SOURCE = "pickle.loads(blob)\n" + _LARGE_FILLER * 8_400
+
+
+def test_scan_code_carries_a_large_source_from_a_file(daemon, tmp_path) -> None:
+    assert len(_LARGE_SOURCE.encode()) > 128 * 1024
+    path = tmp_path / "big.py"
+    path.write_text(_LARGE_SOURCE)
+
+    completed = daemon.cli(
+        "scan-code", "--code-file", str(path), "--language", "python"
+    )
+
+    # An argv-sized failure would exit 126 with empty stdout before the CLI
+    # runs; a delivered request always yields a JSON verdict.
+    assert completed.returncode in (0, 1), completed.stderr
+    assert completed.stderr == ""
+    assert "ok" in json.loads(completed.stdout)
+
+
+def test_scan_code_carries_a_large_source_from_stdin(daemon) -> None:
+    completed = daemon.cli(
+        "scan-code", "--stdin", "--language", "python", input_text=_LARGE_SOURCE
+    )
+
+    assert completed.returncode in (0, 1), completed.stderr
+    assert completed.stderr == ""
+    assert "ok" in json.loads(completed.stdout)
+
+
+def test_scan_code_preserves_a_hit_above_the_argv_limit(daemon, tmp_path) -> None:
+    # One giant comment line keeps the source above the argv limit without
+    # spreading it across many lines, so this exercises the CLI channel rather
+    # than the engine's large-input budget.
+    source = "pickle.loads(blob)\n# " + "a" * 150_000 + "\n"
+    assert len(source.encode()) > 128 * 1024
+    path = tmp_path / "one_line.py"
+    path.write_text(source)
+
+    result = daemon.request(
+        "scan-code", "--code-file", str(path), "--language", "python"
+    )
+
+    assert result["ok"] is True
+    assert result["verdict"] == "warn"
+    assert "py-unsafe-deserialization" in [
+        finding["rule_id"] for finding in result["findings"]
+    ]

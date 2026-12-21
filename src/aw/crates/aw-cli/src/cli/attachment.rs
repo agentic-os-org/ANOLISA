@@ -85,8 +85,15 @@ fn claim(path: &Path, create: bool) -> Result<File> {
 }
 
 pub(super) fn install(args: &Arguments) -> Result<Exit> {
-    args.check(&["--config", "--agent", "--pid", "--remove"], false)?;
-    let bytes = read_file(args.required("--config")?, aw_config::MAX_DOCUMENT_BYTES)?;
+    args.check(
+        &["--config", "--agent", "--binding", "--pid", "--remove"],
+        false,
+    )?;
+    let bytes = crate::configuration::load(
+        Path::new(args.required("--config")?),
+        args.flags.get("--binding").map(Path::new),
+    )?
+    .bytes;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let agent = &config.as_value()["spec"]["agents"][target];
@@ -148,23 +155,22 @@ fn attach(
     prepared.validate_steps(&steps)?;
     let executable = std::env::current_exe()?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let existing = super::connection::selected(source.1, deadline, true)?;
-    let service = if existing.is_none() {
-        Some(launch_service::ensure_service(
-            source.0,
-            &executable,
-            deadline,
-        )?)
-    } else {
-        None
-    };
-    let (client, socket) = match (&existing, &service) {
-        (Some((client, socket)), _) => (client, socket),
-        (_, Some(service)) => (&service.client, &service.paths.socket),
-        _ => unreachable!("an existing or ensured service is always selected"),
-    };
+    let service = super::connection::connect_or_start(
+        source.1,
+        source.0,
+        deadline,
+        || {
+            Ok(launch_service::ensure_service_cancellable(
+                source.0,
+                &executable,
+                deadline,
+                &run::CANCELLED,
+            )?)
+        },
+        |_| Ok(()),
+    )?;
+    let (client, socket) = service.parts();
     let state_dir = socket.parent().ok_or("service socket has no parent")?;
-    super::connection::remember(source.1, socket, client)?;
     let directory = tempfile::Builder::new()
         .prefix("attach-")
         .tempdir_in(state_dir)?;
@@ -230,7 +236,7 @@ fn attach(
                 reloadable: true,
                 resident_policy_reload: false,
                 binding,
-                socket: socket.clone(),
+                socket: aw_config::service_paths::semantic_socket(socket),
                 cwd: native.command.cwd.clone(),
                 events: aw_adapter::reload::routes(),
             })?,
@@ -343,7 +349,7 @@ fn attach(
             let released = call(client, Operation::ReleaseInstance { instance_id });
             if removed.is_err() || released.is_err() {
                 let _ = directory.keep();
-                return Err(format!("{error}; attachment cleanup incomplete; retry aw install --remove with the same config, target and PID; native={removed:?}, binding={released:?}").into());
+                return Err(format!("{error}; attachment cleanup incomplete; retry aw disconnect --config FILE --agent TARGET --pid PID using the original config, target and PID; native={removed:?}, binding={released:?}").into());
             }
             if let Err(cleanup) = confirm::cleanup(directory.path()) {
                 let _ = directory.keep();

@@ -14,8 +14,24 @@
 | 真实后端兼容 | Tokenless/RTK 与 AW Provider 的四项合同 | `check_tokenless.py` |
 | 集成发行 | 包、后端、原生清单与常驻容器 | AW Integration workflow |
 
+夜间检查失败时，在运行摘要中打开 **AW / Integration result**，从对应 Agent 行找到首个失败用例，再打开该 Agent 的证据产物查看命令日志。若摘要提示缺少报告，先查生成报告的 job。遇到临时故障且构建产物仍可用时，选择 **Re-run failed jobs**；中间产物已过期时，在同一提交上重跑全部 job。
+
 OpenClaw 自动验收覆盖官方 loader/Hook runner，完整 Gateway 模型流程需另验。
 Qoder SDK 托管 MCP 仍有手工容器证据要求。以清单记录的实际边界报告结果。
+
+## 用一份工具策略验证两套部署
+
+在安装了 AW 开发依赖的 Linux 环境中，从 `src/aw` 执行以下命令。
+测试使用本地 Python、Node 应用和模拟 Provider。
+
+```bash
+cargo test -p aw-cli --test profile_launcher profile_launch_uses_explicit_short_policy_binding
+```
+
+测试分别用两份显式绑定检查 `aw plan` 中 `tool.before` 的来源和效果，
+再用同一份短策略启动应用。它核对放行时的实际返回值、拒绝时工具未执行，
+以及每次尝试只调用一次 Provider。Python 绑定加入只能观察的 Profile 后，
+准入应失败。静态覆盖检查保留运行时就绪状态为 `unknown`。
 
 ## Qoder 执行资产覆盖
 
@@ -115,26 +131,53 @@ python3 -B scripts/resident_container.py --candidate-sha "$(git rev-parse HEAD)"
 观察扫描进程进入后关闭原生 Query 或停止 App turn，核对 service 取消记录、扫描进程
 退出和零模型请求。nightly 矩阵要求两端报告均通过。
 
+## Python 工具回调延迟
+
+在 Linux 上准备 Python 3.11+ 和 AW 构建依赖。使用 Cargo 默认输出目录时，可从仓库根目录运行以下可选对照。
+
+```bash
+cd src/aw
+cargo build --locked --release -p aw-cli --bin aw
+AW_TEST_BINARY="$PWD/target/release/aw" PYTHONPATH=sdk/python/src \
+  python3 -B sdk/python/tests/tool_latency.py --warmup 5 --samples 50
+```
+
+`--warmup` 和 `--samples` 合计最多 64 轮。观察模式下，两条 SDK 路径每轮各触发一次调用前和调用后回调。
+64 轮共 256 次回调，达到共享 Scope 的记录上限。需要更多样本时请重新运行命令，确保每轮都包含审计开销。
+
+每轮以不同顺序调用同一个异步工具，分别直接调用、通过 `SourceSession.wrap_tool` 调用和通过 `ProfileSource` 调用。
+两条 SDK 路径共用一个已就绪的会话和本地 Service。工具使用内存中的测试夹具。
+计时从调用开始到结果交付结束，包含 SDK 事件计数、本地 RPC 和审计工作。
+启动、激活和日志核验单独进行。
+
+JSON 将无 Provider 的观察路径 `observe` 和执行改写的 `mutation` 分开报告。
+后者每次放行还会运行三个 Python stdio 操作。
+检查覆盖每次工具执行、前后回调、实际入参和交付结果。改写路径为两种 SDK 接入各检查一次拒绝。
+计数包含预热，`rounds_ns` 仅包含正式采样。`summary` 按最近秩法给出耗时以及各 SDK 路径与同轮直接调用之差的 p50、p95，单位为纳秒。
+请在同一机器上对照相同配置。结果仅适用于这一夹具，包含所选策略的开销。
+
 ## 应用持有的 SDK 包
 
 默认 gate 执行共享协议消费者、Node 生命周期／传输测试与离线包外 npm 安装。
-在仓库根目录构建 tarball：
+在仓库根目录构建核心与 Qoder 适配包的 tarball：
 
 ```bash
 mkdir -p src/aw/target/sdk-package
 npm pack ./src/aw/sdk/typescript --pack-destination src/aw/target/sdk-package
+npm pack ./src/aw/sdk/typescript-adapters/qoder --pack-destination src/aw/target/sdk-package
 ```
 
-真实 Qoder 验收在独立应用目录安装该 tarball 与所选原生 Qoder SDK，并复制
+真实 Qoder 验收在独立应用目录安装这两个 tarball 与所选原生 Qoder SDK，并复制
 `src/aw/sdk/tests/native-qoder.mjs` 和 `src/aw/sdk/tests/fixtures/sdk-deny.py`。
 将 `AW_TEST_BINARY` 设置为候选二进制绝对路径，原生 `QODER_PERSONAL_ACCESS_TOKEN`
 沿既有凭据存储注入。执行 `timeout --kill-after=10s 300s node native-qoder.mjs`。
 测试创建私有临时服务／工作目录，通过实际 Bash 副作用验证在线、失联、恢复及
 AW／原生拒绝。应用负责 daemon／Query 清理。带凭据的原生验收与必跑离线包门禁分别记录。
 
-默认 gate 还会离线构建、安装 Python wheel 并执行合同测试。真实 QwenPaw App
-验收先在仓库外安装 wheel，设置 `AW_TEST_BINARY`、`AW_QWENPAW_BINARY`、
-`AW_SDK_PYTHONPATH`（安装包目录）与 `AW_TEST_OUTPUT`（已存在的私有证据目录），
+默认门禁还会离线构建 Python wheel，并验证安装后的消费者。真实 QwenPaw App 验收需要将配套的
+`anolisa-aw-sdk` 和 `anolisa-aw-sdk-qwenpaw` 两个 wheel 安装到仓库外的同一目录。
+将 `AW_SDK_PYTHONPATH` 指向该目录，`AW_TEST_BINARY`、`AW_QWENPAW_BINARY` 指向候选可执行文件，
+`AW_TEST_OUTPUT` 指向私有证据目录，然后
 在仓库根目录执行
 `timeout --kill-after=10s 180s python3 src/aw/sdk/tests/native_qwenpaw.py`。
 测试使用原生 App、控制模型及 observer 插件，验证工具进入期间 AW 退出、恢复和拒绝。

@@ -23,7 +23,10 @@ if r['method'] == 'describe':
 elif r['method'] == 'invoke':
     with Path(r['config']['calls']).open('a') as f: f.write(r['event']['tool']['call_id']+'\\n')
     if r['event']['tool']['input'].get('slow'):
-        Path(r['config']['pid']).write_text(str(os.getpid()))
+        pid_file = Path(r['config']['pid'])
+        staged = pid_file.with_suffix('.tmp')
+        staged.write_text(str(os.getpid()))
+        staged.replace(pid_file)
         time.sleep(15)
     out['input_digest'] = r['input_digest']
     out['effects'] = []
@@ -38,14 +41,14 @@ print(json.dumps(out))
                 "startup": "external",
                 "endpoint": "auto",
                 "state_dir": str(state),
-                "limits": {"connections": 1},
+                "limits": {"connections": 1, "events": 1},
             },
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 20000},
             "audit": {"enabled": True, "payload": "metadata_only"},
             "agents": {"app": {"adapter": "sdk", "argv": ["/bin/true"]}},
             "providers": {
                 "policy": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",
@@ -89,8 +92,9 @@ print(json.dumps(out))
                 if service.poll() is not None or time.monotonic() > expires:
                     raise RuntimeError((root / "events.log").read_text())
                 time.sleep(0.01)
+            rounds = 12
             result = subprocess.run(
-                [*command, str(endpoint), str(root)],
+                [*command, str(endpoint), str(root), str(rounds)],
                 cwd=root,
                 env=environment,
                 capture_output=True,
@@ -98,19 +102,16 @@ print(json.dumps(out))
                 timeout=30,
             )
             assert result.returncode == 0, result.stdout + result.stderr
-            assert exchange(endpoint, None, {"method": "status"})["result"]["bindings"] == 0
-            assert (root / "event-calls").read_text().splitlines() == [
-                "partial",
-                "complete",
-                "complete",
-                "cancelled",
-                "aborted",
-                "fresh",
-                "fresh",
-                "scope-close",
-                "next-task",
-                "next-task",
-            ]
+            status = exchange(endpoint, None, {"method": "status"})["result"]
+            assert status["bindings"] == 0
+            assert status["resources"]["rejection_reasons"].get("connection_limit", 0) == 0
+            expected = ["partial", "complete", "complete"]
+            for attempt in range(rounds):
+                for outcome in ("cancelled", "aborted"):
+                    call = f"{outcome}-{attempt}"
+                    expected.extend([call, f"fresh-{call}", f"fresh-{call}"])
+            expected.extend(["scope-close", "mismatch", "next-task", "next-task"])
+            assert (root / "event-calls").read_text().splitlines() == expected
         finally:
             service.terminate()
             try:

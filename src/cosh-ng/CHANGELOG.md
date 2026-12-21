@@ -6,6 +6,148 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-07
+
+### Added
+
+- `cosh --headless` runs one bounded task from the command line and prints a final text answer or a JSON result. File access stays off until `--file-tools=read|write` is selected, and the built-in file tools stay inside `--workspace`. Host commands run only with `--exec=host`, and they use the caller's operating-system permissions without a Cosh sandbox, so they can reach paths and the network outside the workspace. An approval or input request ends the task instead of waiting, and every terminal status has a matching exit code (#10664)
+- `cosh --headless --output jsonl` reports progress while a task runs: assistant text deltas, tool start and finish records, and one terminal status. The stream carries visible text and registered tool names only, and it has an output cap and a deadline, so a caller that blocks or disconnects should fall back to the process exit status (#11329)
+- `cosh --headless --skill NAME` loads an installed Skill for a single task and `--mcp SERVER` exposes the tools of the named MCP services. Both options can be repeated, and startup trust, approval policy, cancellation and session cleanup apply to the task as they do interactively (#11310)
+- `cosh --headless --max-turns N` and `--max-tool-calls N` let a caller raise the execution budget. Both accept positive integers and apply independently; omitting them keeps the defaults of 12 turns and 30 tool calls (#11344)
+- `cosh --headless --timeout` accepts any positive duration the platform can represent, such as `60m` or `7200s`, instead of rejecting values above 30 minutes. The deadline covers startup, model requests, tools and output, and individual tool deadlines still draw from the remaining budget (#11725)
+- A Headless task can page results it already captured: older tool results are replaced by task-local references under context pressure, and `read_tool_result` returns bounded pages of the original content within the same task (#11347)
+- `cosh --headless --retain-command-output` keeps one redacted copy of a truncated host command's output for the duration of the task, so the model can read the part past the preview with `read_tool_result`. Existing invocations keep their current output behavior, and a preview explains when retention did not succeed (#11348)
+- A large MCP result is kept in full after its preview is truncated, so `read_tool_result` can return the original tail, including after the task compacts its history, without asking the MCP server to run the tool again (#11357)
+- On eligible ECS instances, Cosh supplies temporary SysOM credentials to the standard Alibaba Cloud CLI through a credential process for the CLI's `External` profile. An administrator-owned UID allowlist decides who may enroll, and recognized credential records are removed from command output the Agent captures. The allowlist is a local enrollment policy, so a deployment that gives an Agent unrestricted host command execution must also restrict the enrolled account and access to instance metadata (#11330)
+- Cosh on a non-ECS host gains an explicit Alibaba Cloud credential source that signs in through the default browser. The AI access picker, auth management and `cosh guide` start the same login, `/auth` begins it without a confirmation page, and an ordinary renewal does not open a browser (#10637)
+- Cosh runs on legacy RPM-based systems with Bash 4.2 or 4.3 and older glibc. A legacy session uses a Readline submission path, keeps Cosh controls and Assisted question routing, and sends ordinary commands to Bash when legacy editing is unavailable; command observation and proactive analysis are reduced in this mode (#10630)
+- `make rpm-portable` builds one portable RPM per architecture from a glibc 2.17 baseline, containing the shell, Core and the standalone CLI. The portable package is a shell and Headless test distribution, so the managed login and service capabilities stay in the standard distribution (#11309)
+
+### Changed
+
+- On an eligible ECS instance, `cosh --headless` reaches a model through the instance identity without manually configured credentials, and returns a structured authentication error when access cannot proceed. Provider preferences and eligibility still decide authentication (#11308)
+- An ECS Auto session uses a 1M-token context window by default, and an explicit model window override still applies. A resumable Auto session can compact its completed history in the background when the session and revision still match (#11328)
+- Provider requests reuse one connection pool per provider across turns instead of building a new client for every request. The existing connect and read-inactivity deadlines and error messages are unchanged (#8267)
+- A provider's `extra_params` survives a configuration save and a 401/403 re-authentication instead of being dropped silently. A value that TOML cannot represent is skipped with a warning instead of discarding the rest of the provider section (#10537)
+- An oversized tool invocation error is truncated to the same 25,000-byte and 1,000-line budget as other tool output, followed by the existing truncation notice. Both failure forms keep their error flag (#10746)
+- Repeated identical tool calls are detected by comparing the tool name and the complete parsed arguments, so a long input no longer produces a false warning and one streak appends at most one warning after the tool batch. Tool result ordering and the terminal result format are unchanged (#11346)
+- The standalone region probe accepts instance metadata session tokens up to 4096 bytes, matching the authentication path, so a hardened instance with a long token no longer falls back to a tokenless request and silently pins telemetry to the default public endpoint (#6564)
+- A failed audit health-state persist now logs a warning naming the retention or export state, instead of leaving the diagnostics cache stale with no signal. Successful operations are unchanged (#3613)
+- When the log directory cannot be written, cosh-core prints one notice to standard error and keeps logging there, instead of degrading silently (#3946)
+
+### Fixed
+
+- A Gateway session whose turn ends with a failed prompt request now releases that turn's tool state, so a long-lived session no longer fails once 256 tool calls have accumulated across failed turns (#5466)
+- An agent question can no longer take the keyboard while the runtime is asking for a secret. The secret field keeps the input, the queued question is painted once the field releases it, and no secret bytes are echoed or sent to the asking agent (#11477)
+- Memory-pressure throttling re-reads cgroup membership on every probe, so a session moved into a throttled cgroup after startup takes the lighter command-boundary path instead of stalling for tens of seconds. An explicitly preset probe directory still overrides the lookup (#11392)
+- The sensitive-path guard covers the standard per-user credential stores, including `~/.aws/credentials`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.kube/config` and GnuPG private keys, so reading them asks for approval instead of being auto-approved as read-only (#4972)
+- Read-only auto-approval is no longer granted to commands that write. `uniq INPUT OUTPUT` and `git branch --sort=... NAME` now require approval instead of overwriting a file or creating a branch (#6769)
+- A read-only pipeline auto-approves a `ps` stage only when its arguments pass the same allowlist the command broker uses, so `ps auxe` can no longer dump the shell's own environment into agent-visible output. Arguments outside the allowlist fall back to asking (#5367)
+- A read-only pipeline resolves its program only from trusted directories, so a user-writable directory earlier in `PATH` can no longer supply a substitute that runs without approval. A program reachable only through `PATH` falls back to asking (#5786)
+- A read-only pipeline rejects options that carry an inline path or program, such as `--output=`, `--compress-program=`, `--files0-from=` and `-f FILE`, so an auto-approved pipeline can no longer write a file, run a program or read an operand file through one (#5364)
+- A compound command that touches a sensitive path no longer auto-executes as read-only. The sensitive-path verdict now decides, so `cat .env && pwd` asks for approval instead of running silently (#6768)
+- A legacy credential field that contains multi-byte characters no longer aborts startup. An undecodable value falls back to the existing warning and default instead of crashing every mode (#6884)
+- An approval card preview drops control bytes before it reaches the terminal, and the plain-text card renders the same wrapped, row-bounded preview as the styled card (#6996)
+- Ctrl+C during a pending question or Shell evidence request ends the current Agent request. The interrupted call is recorded, the remaining calls in that batch are skipped, and a later request runs normally (#10759)
+- A command whose output begins with a backspace no longer ends the interactive session. The backspace can still erase text the running command emitted (#10850)
+- The zsh login path probe runs under the same supervisor as the Bash probe, so a login profile that starts a background daemon no longer leaves an unmanaged orphan on every fresh login (#6775)
+- `cosh pkg search` no longer reports an apt package as installed when it was removed but still has configuration files on disk, so search and `cosh pkg list --installed` agree (#4967)
+- An audit segment left sealed by an interrupted close no longer blocks new audit recording, and macOS Bash and Zsh prompts no longer print a missing cgroup file warning (#10637)
+
+## [0.30.4] - 2026-11-26
+
+### Fixed
+
+- Ordinary shell commands and terminal output do less work under memory pressure, while secret redaction and live input activity tracking are preserved. Repeated editing notifications are compacted in diagnostic journals. Sustained pressure can still delay startup and commands (#10786)
+
+## [0.30.3] - 2026-11-26
+
+### Changed
+
+- `cosh guide` restores the originating page and focus when going back, adds F2 to return to the guide home (`h` also works outside text fields), and asks before discarding unsaved AI settings. Confirmation details can be scrolled in narrow terminals, and completed setup results remain available in the guide and are printed on exit; browsing alone prints no receipt (#10719)
+- Shell approval cards replace repeated warnings on routine requests with command-specific notices for environment values, sensitive files and full process arguments, or a neutral notice when output is unpredictable. Details show the full command and output boundaries with paging; `d` opens Details, Enter keeps the request pending, and Left or Right returns to actions. Whole-turn consent explains its scope, while approval, Auto and trust eligibility remain unchanged (#10718)
+
+### Fixed
+
+- English questions with an internal question mark, including a question wrapped in one balanced pair of double quotes, reach AI routing instead of failing with `command not found`. Actual shell commands and matching unquoted globs remain shell-owned, and commands that do execute keep their command records (#10517)
+- Concurrent AI authentication saves retain services saved by other sessions, and deleted user services no longer survive as stale credentials in the live process. Invalid configuration fails without changing the file or echoing secrets; existing configuration syntax and explicit session choices are preserved (#10624)
+- A saved failure record that is unsafe or no longer usable no longer blocks clean sibling records or prevents new failure invitations. `cosh --ask ... --context ID` can use a clean, fresh record; structurally damaged files and unsafe new records are still rejected (#10658)
+- Gateway task snapshot operations distinguish stale previews from snapshot-service failures and provide clearer retry guidance. A known failed switch requires a fresh preview and request key; an uncertain switch asks the caller to stop and inspect the recovery point. Replaying the same request does not dispatch a second switch (#10671)
+- Enhanced Bash sessions do less work at command boundaries under memory pressure and restore command observation on the next ordinary submission after pressure is released. Sudden or sustained pressure can still delay commands, and observation is reduced while the lightweight path is active; user prompt settings, traps and secret-history protection are preserved (#10696)
+
+## [0.30.2] - 2026-11-24
+
+### Added
+
+- Shell approval cards now disclose that live terminal output is not redacted and may remain in scrollback. The disclosure appears for shell commands and provider shell aliases regardless of the command's risk or exposure classification — including `printenv` — and whole-turn consent (`Allow all this turn`) warns about the entire turn's terminal output, including when a non-shell first card grants it. Approval policy, read-only eligibility, trust keys, model-side redaction and PTY output are unchanged (#10518)
+
+### Fixed
+
+- On ECS, `cosh --ask 'question'` shows the existing OS Console activation QR code or link when the account has not completed authorization, instead of failing with an identity error before any guidance appears. Completing authorization continues the same question through the existing bounded wait, and cancellation still works. Other identity failures — generic internal errors, invalid proofs and permission denials — are not treated as activation, and model-service activation and credits stay separate checks. CLI syntax, saved provider priority and the default login shell are unchanged (#10532)
+- `git diff`, `git show` and related forms no longer appear as low or medium risk while they can execute repository-embedded programs (`diff.external`, `diff.<driver>.textconv`, `core.fsmonitor`, `gpg.program`, and partial-clone lazy fetch through `core.sshCommand` or credential helpers). The approval card now rates them high and adds a "may run repo-embedded scripts" warning, including in pipelines and wrapped forms; when a stronger reason is primary, such as `sudo git diff` showing privilege escalation, the warning still appears in the approval details (#10368)
+
+## [0.30.1] - 2026-11-22
+
+### Added
+
+- Login health gains optional checks for memory pressure, disk space and inode usage, resource quotas, unexpected read-only filesystems, service state, and out-of-memory (OOM) events, with filesystem and host event notices. Every new notice is off by default or diagnostics-only, so default login output is unchanged and the 300 ms login budget still applies (#10362)
+
+### Fixed
+
+- Chinese questions whose `?` is followed by more Chinese text or doubled (such as `你还好吗?我想问问` or `什么是mutex??`) reach AI routing again instead of failing with `command not found`; ASCII questions and expansion-sensitive command positions still run as ordinary shell commands (#10298)
+- `cosh audit status` reports gaps in the audit event sequence — deleted, duplicated, or reordered records — and states the integrity boundary, so a discontinuous local audit trail is visible instead of silently accepted (#10309)
+- `web_fetch` blocks loopback, private, link-local, and cloud instance metadata addresses (including the metadata endpoint outside the usual private ranges) and re-checks every redirect hop, so an approved fetch cannot reach internal services. It also refuses targets that route through a system proxy — including public sites — on the first hop and redirects, so proxy-only egress deployments lose this fetch path; exclude a directly reachable target with `NO_PROXY` to keep it (#10313)
+- `cosh guide` keeps setup on a single screen: choosing Default login shell or Manage AI services no longer flashes the terminal or leaves setup output in shell scrollback, the login entry line stays consistent across logins, and pages repaint correctly on terminal resize (#10322)
+- A model connection that goes silent for more than 120 seconds now ends the turn with a readable timeout error instead of waiting indefinitely; steadily streaming responses keep no total-duration deadline, and the question is preserved so the shell stays usable (#10331)
+- A large paste into an interactive session is buffered and shown once when it completes, instead of redrawing the whole draft on every chunk, so input stays responsive (#10340)
+- A Bash tool request that cannot be handed to the shell (such as a bare-newline heredoc) is blocked with a rewrite hint on the automatic approval path too, instead of showing a sent receipt and then waiting forever (#10343)
+- Leaving the terminal during an agent turn cancels the turn and the in-flight model request, instead of continuing in the background and consuming tokens (#10344)
+- Long agent replies are no longer silently clipped: the reply card renders text within its width, and a reply that exceeds the display capacity shows a localized truncation notice instead of dropping the tail without warning (#10345)
+- An authentication failure from a configured provider (such as HTTP 401 or 403) ends the active turn with the provider error and returns shell input, instead of opening an authentication picker that captures input; run `/auth` to update credentials and ask again (#10346)
+- Saving configuration is serialized and published atomically, so concurrent sessions — for example changing the language while another session saves — no longer truncate the config file or lose existing AI service settings; file ownership and permissions are preserved (#10347)
+- Very long single command lines (above 16K characters) no longer freeze input: they run as ordinary shell commands without the costly routing and history scans on every submission path, and oversized history entries are no longer deleted under memory pressure (#10348, #10384)
+- Agent backend processes show a stable name in process listings again, so `ps` and `pgrep` lookups and out-of-memory accounting identify them correctly instead of a changing descriptor number (#10349)
+- Administrators can review login records left by renamed or deleted managed accounts with `/usr/libexec/cosh/login-preflight reconcile`; `--yes` rebinds records to the current UID owner or removes records whose UID has no account. This changes records only; use `cosh login restore --user CURRENT_NAME` to restore Bash after rebinding. Package upgrade and uninstall checks still reject unresolved record drift (#10354)
+- Foreground commands stay responsive under memory pressure: command-boundary handling avoids spawning helper processes and uses a lightweight path while the session is over its memory limit, so commands no longer stall for tens of seconds (#10356)
+- Stdio MCP servers no longer start automatically at session startup until trusted, whether declared in system or user configuration; HTTP servers keep their existing connection behavior. Trust is pinned to the exact command, arguments, environment, and tool set, and any change re-asks for trust. After upgrading, each preset stdio server needs a one-time `/mcp trust <server>` per user to restore auto-start (#10359)
+- Recommend-mode wording matches actual behavior: the footer and guide state that read-only inspection may still run and explicitly allowed tools run, while side-effecting shell calls are denied before execution (#10361)
+- In the default `auto` approval mode, `printenv` no longer runs automatically: every form goes through an approval prompt instead of printing environment values straight to the terminal. Requests matching `trusted_commands`, explicit read-only overrides, and confirmed `trust` mode still run automatically (#10365)
+- Skill content from project, custom, and extension directories is presented to the model as untrusted data wrapped in a boundary, so instructions embedded in a skill file cannot pose as system or user directives; user and system skills keep their trusted guidance (#10369)
+- Login health filesystem checks are accurate on real hosts: filesystem event notices bind to the correct scanned volumes, and disk capacity alerts evaluate only writable volumes — a read-only or quota-enforced view holds its current state instead of alerting or recovering on headroom alone (#10376, #10381)
+
+## [0.30.0] - 2026-11-19
+
+### Added
+
+- Bash can remain the default login shell while Cosh provides opt-in guidance: a bounded login health banner with resource facts and an AI invitation, persistent `cosh guide` controls, and reversible login-shell switching gated by an explicit capability. Bash owns input and execution until Cosh is started explicitly — no automatic natural-language routing, output capture, or default-shell change; user hooks win, and the RPM does not edit system profile files (#9914)
+- `cosh --help` shows read-only Cosh help instead of forwarding to Bash help, and a bilingual `cosh guide` wizard covers language, AI-service handoff, guidance and recommendation controls, login health, login-shell actions and getting started, with `cosh guide --plain` for non-interactive output; legacy `guide on/off/status` and inline `/help` are retained (#10103)
+- `cosh guide` focuses on setup and learning: the home page leads with the quick guide, then default login shell, AI service, login health, language and more settings; it no longer opens a working shell, explains `cosh --ask`, continued interaction and contextual `exit`, confirms login changes and history import once with Cancel selected, and pages long results (#10266)
+- Startup renders one suggestion area shared by health and personal candidates — up to three, numbered, with a single active marker — instead of a separate health invitation and recommendation card; one snapshot feeds the display, input ghost text and key bindings, and health facts render only once (#10205)
+- Bash login health banners run within a unified 300 ms budget covering preparation, per-source collection, process cleanup and output; `cosh health banner` now defaults to 300 ms (previously 500 ms), `--budget-ms` values above 300 clamp to 300 while smaller budgets still apply, and repeated OOM advice stays suppressed for the same event across log-source changes until a new event or higher severity appears (#10271)
+
+### Changed
+
+- **BREAKING**: The `cosh-switch` package-switch command is removed. Use `cosh login set/restore/status` to change login shells; controlled package replacement, downgrade and erase with account protections remain available (#9968)
+- **BREAKING**: sec-core adds an opt-in mode, enabled with `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1`, that sends every hooked shell invocation — including `sudo` — through the existing approval and sandbox chain using an installed default permission request; explicit block rules still apply and the mode stays off by default. `AGENT_SEC_COSH_SANDBOX_PERMISSIONS` is removed in favor of an administrator-owned `sandbox/permissions.json.template`; the sandbox permits reads and writes under the working directory, `/tmp` and an absolute `$TMPDIR`, disables IP networking, and protects existing `.git` directories (#9954)
+
+### Fixed
+
+- In native Bash mode, command lines edited with Tab completion or arrow keys before submission are recorded in Bash history again — successful and failing commands alike; secret lines and lines with a user-leading space stay hidden (#10189)
+- `cosh login set` works on standard ALinux4 RPM installs: the login lifecycle capability is enabled by default (opt out with `--without login_lifecycle`), supports the current user or an explicitly named local user under existing authorization checks, and accepts the distribution's execute-only sudo; package erase guards all Cosh entry paths, and installing leaves every account's current login shell unchanged (#10001)
+- Chinese sentences containing glob characters, such as `列出所有 *.log 文件`, reach AI routing instead of failing with `command not found`; expansion-sensitive command positions such as `~/run.sh` still run as ordinary shell commands (#9588)
+- `git grep` no longer executes automatically: with `--no-index`, or outside a repository when Git's fallback is enabled, it can read arbitrary filesystem paths, so it now follows the normal approval policy; `git status` and `git ls-files` remain automatic (#10264)
+- Keyboard echo stays responsive under large command output: output without control sequences takes a fast path through the terminal-output parser, cutting loaded echo latency roughly tenfold with output bytes unchanged (#10275)
+- Sanitized UI text no longer carries terminal metadata such as hyperlink targets or window titles; visible hyperlink labels are preserved and display widths stay correct (#9579)
+- When a multi-line Bash command is blocked at shell handoff, the agent receives the specific reason and a rewrite hint — join lines with `;` or `&&`, or pass multi-line code as a single-quoted argument — instead of a fixed denial, so it corrects the command on the first retry (#10177)
+- Welcome and health cards share one width capped at the terminal size; ECS startup says "Ask directly to start an AI conversation" instead of implying model setup is required; disabled automatic access is distinguished from missing configuration with actionable permission-error guidance; approval, trust and privacy wording is corrected, and host-owned command feedback follows the shell language (#9977)
+- Managing the AI service from `cosh guide` runs as a finite task that returns to the guide automatically, instead of opening a full Cosh shell that requires `exit`; Back always returns to the page that opened a setting, simple settings stay on their page after saving, and destructive actions ask for confirmation (#10219)
+- On zero-config ECS hosts, `cosh guide` shows "Zero-config automatic access; ask directly" and defaults to Start asking questions with Manage AI service secondary, instead of directing users to manual configuration; opening the guide performs no identity probe or model request (#10173)
+- Health reports with incomplete collection show a neutral "some checks incomplete" status instead of a green all-clear, while available load, memory and disk values stay visible; the status appears once even on narrow terminals (#9998)
+- Health evidence is more accurate: a single OOM event is counted once across systemd versions, large kernel logs no longer fail the whole check because reads are bounded and confirmed records survive, and small noncritical filesystems turn critical only at 85% usage with less than 2 GiB free (#9999)
+- Failure-context collection yields to user prompt configuration: it stops recording when the guidance-owned prompt entry is replaced, preserves the original exit status, and leaves no active trap behind when it cannot clean up safely (#10000)
+- The guide's default-login-shell page offers only state-valid actions — a restored Bash account no longer sees Restore, conflicts offer Reread, and Other user shows the administrator commands `cosh login status|set|restore --user USER`; a failed re-read reports the failure instead of claiming success, and messages follow the host language (#10178, #10188)
+- Startup and login health banners render exactly one blank line above and below on both interactive and login paths, and the Cosh AI invitation uses the same cyan `┃ Cosh AI` brand line as the Bash invitation; plain and NO_COLOR output is unchanged (#10182, #10194)
+
 ## [0.29.1] - 2026-11-12
 
 ### Changed

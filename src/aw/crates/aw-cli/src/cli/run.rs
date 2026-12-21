@@ -6,7 +6,7 @@ use super::{
 };
 use aw_adapter::LaunchFiles;
 use aw_exec::{CommandSpec, Limits, PackageLeases};
-use aw_service::{launch_service, Binding, Operation, RunOutcome};
+use aw_service::{Binding, Operation, RunOutcome};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -21,10 +21,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-static SIGNAL: AtomicI32 = AtomicI32::new(0);
+pub(super) static SIGNAL: AtomicI32 = AtomicI32::new(0);
 pub(super) static CANCELLED: AtomicBool = AtomicBool::new(false);
 const HERMES_RETIRE_SCRIPT: &str = r#"import json, sys
 from pathlib import Path
+# The parent passes only the frozen source directory checked during preflight.
+sys.path[:0] = sys.argv[3:]
 from hermes_cli.gateway_connection import GatewayConnection
 
 launch_path = Path(sys.argv[1])
@@ -50,14 +52,14 @@ extern "C" fn signal(value: libc::c_int) {
 pub(super) struct Artifacts(pub(super) PathBuf, bool);
 
 impl Artifacts {
-    fn create(state: &Path) -> Result<Self> {
+    pub(super) fn create(state: &Path) -> Result<Self> {
         let id = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
         let path = state.join(format!("launch-{}", id.trim()));
         DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path, false))
     }
 
-    fn cleanup(&self) -> Result<()> {
+    pub(super) fn cleanup(&self) -> Result<()> {
         fs::remove_dir_all(&self.0)?;
         Ok(())
     }
@@ -87,15 +89,21 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             "--reloadable",
             "--config",
             "--agent",
+            "--binding",
             "--native-settings",
             "--native-profile",
             "--native-state-dir",
         ],
         true,
     )?;
-    let bytes = read_file(args.required("--config")?, 4 * 1024 * 1024)?;
-    let config = aw_config::Validator::new()?.parse(&bytes)?;
+    let bytes = crate::configuration::load(
+        Path::new(args.required("--config")?),
+        args.flags.get("--binding").map(Path::new),
+    )?
+    .bytes;
     let target = args.required("--agent")?;
+    let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, target)?;
+    let config = input.configuration();
     let agent = &config.as_value()["spec"]["agents"][target];
     // JSON Schema integers also accept decimal and exponent spellings.
     let shutdown_grace = Duration::from_millis(
@@ -136,6 +144,9 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
         cwd: cwd.clone(),
         environment: std::env::vars_os().collect::<BTreeMap<_, _>>(),
     };
+    if !input.profiles().is_empty() {
+        return super::profile_launch::launch(args, &bytes, input, command, shutdown_grace);
+    }
     let _agent_package_leases = PackageLeases::acquire([&mut command])?;
     let prepared = adapter.prepare(
         LaunchInput {
@@ -181,31 +192,22 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
     if resident_policy_reload {
         aw_adapter::reload::resident_supported(&prepared.capabilities())?;
     }
-    let steps = aw_core::admission::preflight(&config, target, &capabilities.clone().into())?;
-    prepared.validate_steps(&steps)?;
+    let candidate = input.preflight(capabilities.clone().into())?;
+    let name = candidate.capabilities().adapter.as_str();
+    let steps = candidate.requirements();
+    prepared.validate_steps(steps)?;
     let configuration = Path::new(args.required("--config")?);
-    let remember_connection = args.flags.contains_key("--reloadable")
-        || resident_policy_reload
-        || super::connection::recorded(configuration)?;
-    if let Some((client, _)) =
-        super::connection::selected(configuration, Instant::now() + Duration::from_secs(5), true)?
-    {
-        use sha2::{Digest, Sha256};
-        if client.identity().config_revision != format!("{:x}", Sha256::digest(&bytes)) {
-            return Err("configuration path already selects another service; use aw update for its active instances or stop it before launching the edited configuration".into());
-        }
-    }
-    let service = launch_service::ensure_service(
+    let service = super::connection::launch(
+        configuration,
         &bytes,
         &executable,
+        args.flags.contains_key("--reloadable") || resident_policy_reload,
         Instant::now() + Duration::from_secs(30),
-    )?;
+    );
     if let Some(exit) = interrupted() {
         return Ok(exit);
     }
-    if remember_connection {
-        super::connection::remember(configuration, &service.paths.socket, &service.client)?;
-    }
+    let service = service?;
     let mut artifacts = Artifacts::create(&service.paths.state_dir)?;
     let binding_path = artifacts.0.join("binding.json");
     let mut instance = None;
@@ -216,7 +218,7 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             files: &artifacts,
             binding_path: &binding_path,
             executable: &executable,
-            steps: &steps,
+            steps,
         })?;
         if name == "hermes" {
             hermes_command = Some(plan.command.clone());
@@ -257,7 +259,10 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
                 Instant::now() + Duration::from_secs(2),
             )?;
         }
-        if agent.get("evidence").is_some() {
+        if candidate.configuration().as_value()["spec"]["agents"][target]
+            .get("evidence")
+            .is_some()
+        {
             let observation = match service.client.call_cancellable(
                 Operation::StartObservation {
                     instance_id: binding.instance_id.clone(),
@@ -279,7 +284,7 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             reloadable,
             resident_policy_reload,
             binding,
-            socket: service.paths.socket.clone(),
+            socket: service.paths.semantic_socket(),
             cwd,
             events: plan.events,
         };
@@ -293,7 +298,7 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             service.paths.socket.display(),
             service.pid
         );
-        let mut reported: Result<()> = Ok(());
+        let mut admitted: std::result::Result<(), aw_service::Error> = Ok(());
         let failed = AtomicBool::new(false);
         let status = readiness::run(
             &plan.command,
@@ -303,42 +308,37 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             name == "qoder-sdk",
             plan.readiness,
             |pid| {
-                if reloadable || resident_policy_reload {
-                    reported = service
-                        .client
-                        .call(
+                admitted = (|| {
+                    if reloadable || resident_policy_reload {
+                        service.client.call_cancellable(
                             Operation::AssociateProcess {
                                 instance_id: hook_binding.binding.instance_id.clone(),
                                 pid,
                             },
                             Instant::now() + Duration::from_secs(2),
-                        )
-                        .map(|_| ())
-                        .map_err(Into::into);
-                    if reported.is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::Release);
+                            &CANCELLED,
+                        )?;
                     }
-                }
-                if reported.is_ok() {
-                    reported = service
-                        .client
-                        .call(
-                            Operation::ReportRun {
-                                instance_id: hook_binding.binding.instance_id.clone(),
-                                outcome: RunOutcome::Started { pid },
-                            },
-                            Instant::now() + Duration::from_secs(2),
-                        )
-                        .map(|_| ())
-                        .map_err(Into::into);
-                    if reported.is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                }
-                started = true;
+                    service.client.call_cancellable(
+                        Operation::StartManaged {
+                            instance_id: hook_binding.binding.instance_id.clone(),
+                            pid,
+                        },
+                        Instant::now() + Duration::from_secs(2),
+                        &CANCELLED,
+                    )?;
+                    Ok(())
+                })();
+                started = admitted.is_ok() && !CANCELLED.load(std::sync::atomic::Ordering::Acquire);
+                started
             },
         );
-        reported?;
+        if !started {
+            if let Some(exit) = interrupted() {
+                return Ok(exit);
+            }
+        }
+        admitted?;
         let status = status?;
         Ok(match status.code() {
             Some(code) => Exit::Code(code),
@@ -459,16 +459,40 @@ fn hermes_retired(artifacts: &Artifacts, command: &CommandSpec, deadline: Instan
     retire
         .environment
         .insert(OsString::from("HERMES_HOME"), OsString::from(profile));
+    let frozen_source = if command
+        .environment
+        .contains_key(&OsString::from("AW_HERMES_PYTHON"))
+    {
+        // Preflight prepends the verified stock launcher's directory to this parent-owned snapshot.
+        Some(
+            command
+                .environment
+                .get(&OsString::from("PYTHONPATH"))
+                .and_then(|path| std::env::split_paths(path).next())
+                .filter(|path| path.is_absolute())
+                .ok_or("Hermes retirement requires its verified source directory")?,
+        )
+    } else {
+        None
+    };
+    let cache = tempfile::tempdir_in(&artifacts.0)?;
+    let mut prefix = OsString::from("pycache_prefix=");
+    prefix.push(cache.path());
     let uncancelled = AtomicBool::new(false);
     for session in sessions {
         retire.args = vec![
             OsString::from("-I"),
             OsString::from("-B"),
+            OsString::from("-X"),
+            prefix.clone(),
             OsString::from("-c"),
             OsString::from(HERMES_RETIRE_SCRIPT),
             artifacts.0.join("hermes-launch.json").into_os_string(),
             OsString::from(session),
         ];
+        if let Some(source) = &frozen_source {
+            retire.args.push(source.as_os_str().into());
+        }
         loop {
             let attempt_deadline = (Instant::now() + Duration::from_secs(8)).min(deadline);
             if attempt_deadline <= Instant::now() {
@@ -556,6 +580,41 @@ mod tests {
         fs::set_permissions(&sessions, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&sessions, r#"[""]"#).unwrap();
         assert!(hermes_retired(&artifacts, &command, deadline()).is_err());
+    }
+
+    #[test]
+    fn hermes_frozen_retirement_imports_the_verified_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("source/hermes_cli");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        fs::write(package.join("gateway_connection.py"),
+            "class GatewayConnection:\n    def call(self, *args, **kwargs): return {'retired': True}\n    def close(self): pass\n").unwrap();
+        let artifacts = Artifacts(root.to_path_buf(), true);
+        fs::write(
+            root.join("hermes-launch.json"),
+            r#"{"profile":"/tmp","token":"token"}"#,
+        )
+        .unwrap();
+        let sessions = root.join("hermes-sessions.json");
+        fs::write(&sessions, r#"["session"]"#).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o600)).unwrap();
+        let command = CommandSpec {
+            program: "/usr/bin/python3".into(),
+            args: vec![],
+            cwd: root.to_path_buf(),
+            environment: BTreeMap::from([
+                ("AW_HERMES_PYTHON".into(), "/usr/bin/python3".into()),
+                ("PYTHONPATH".into(), root.join("source").into_os_string()),
+            ]),
+        };
+        assert!(hermes_retired(
+            &artifacts,
+            &command,
+            Instant::now() + Duration::from_secs(3)
+        )
+        .unwrap());
     }
 
     #[test]

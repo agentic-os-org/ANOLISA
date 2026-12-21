@@ -47,6 +47,12 @@ active external exporters keep the existing session-resolution wait before deliv
 Output gates are checked for each call, so enabling or resuming Logtail restores that wait for
 subsequent calls.
 
+The optional [AW audit importer](integrations.md#aw-execution-audit) keeps public
+execution objects and chain checkpoints in `aw-audit/audit.db`. Its database
+file is private to the importing user and capped at 64 MiB, with SQLite WAL
+sidecars. At capacity the importer retains existing checkpoints and reports
+write failures. The normal retention sweep leaves this projection intact.
+
 ## Retention and size limits
 
 `trajectories.db` keeps Hermes scan fingerprints in `source_session_states`, keyed by collected
@@ -224,7 +230,7 @@ Endpoint groups in 0.11:
 | Service | `GET /health`, `GET /metrics`, `GET /api/docs` | Liveness, Prometheus metrics, route list (`/health` and `/metrics` are loopback-only) |
 | Authentication | `GET /api/auth/status`, `GET /api/auth/verify`, `POST /api/auth/login` | Auth state, capability list, token → cookie exchange |
 | Sessions and traces | `GET /api/sessions`, `GET /api/sessions/{id}/traces`, `GET /api/sessions/{id}/resources`, `GET /api/traces/{id}`, `GET /api/conversations/{id}`, `POST /api/sessions/search` | Session list, per-session conversation summaries (keyed by `conversation_id`) and process resources, per-call detail by response id, semantic search |
-| Metrics | `GET /api/timeseries`, `GET /api/metrics/latency`, `GET /api/agent-names` | Token time series, latency percentiles, Agent filter values |
+| Metrics | `GET /api/timeseries`, `GET /api/metrics/latency`, `GET /api/metrics/cache`, `GET /api/agent-names` | Token time series, latency percentiles, prompt-cache hit rate and low-hit causes (same fields as `agentsight cache --json`), Agent filter values |
 | Interruptions | `GET /api/interruptions`, `/count`, `/stats`, `/session-counts`, `/conversation-counts`, `POST /api/interruptions/{id}/resolve` | Triage and resolution |
 | Agent health | `GET /api/agent-health`, `DELETE /api/agent-health/{pid}`, `POST /api/agent-health/{pid}/restart` | Live Agent state and recovery actions |
 | Tokenless records | `POST /api/tokenless/refresh`, `GET /api/tokenless/records`, `GET /api/tokenless/records/{cache_id}` | Refresh saved statistics, list metadata, and read details; content requires explicit `include_content=true`. All three routes require Dashboard credentials, including on loopback |
@@ -353,7 +359,9 @@ credentials even on loopback.
   If a compatibility check fails, the response keeps `trajectory`, sets
   `scope: null` and `restore_enabled: false`, and returns an empty `step_snapshots`.
   Pass `completeness.next_cursor` as `cursor` to continue; all pages retain the
-  same Step boundaries and `as_of` cutoff. A changed revision requires a reload.
+  same Step boundaries and `as_of` cutoff. A cursor for a changed snapshot page
+  returns `409` and requires a reload. An unsupported `kind` or malformed
+  `cursor` returns `400`. A missing trajectory returns `404`.
   Snapshots before the first Step or at/after the cutoff appear only in
   `unassigned` diagnostics, never as a Step action.
 - `POST /api/ws-ckpt/diff`: body `{"workspace":"<WS_ID>","snapshot_id":"<FULL_ID>"}`.

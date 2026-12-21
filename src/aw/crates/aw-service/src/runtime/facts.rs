@@ -3,7 +3,7 @@
 use super::Runtime;
 use crate::{
     public_projection::{digest, registry},
-    rejected, Result, RunOutcome,
+    rejected, Result, ResultStatus, RunOutcome,
 };
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +16,7 @@ pub(super) struct NativeFacts {
     // None reserves an identity whose durable write has not completed, including failures.
     pub(super) claims: BTreeMap<(String, String, String), Option<String>>,
     pub(super) overflowed: bool,
+    pub(super) oversized: bool,
 }
 
 pub(crate) fn timestamp() -> Result<String> {
@@ -41,6 +42,74 @@ pub(crate) fn timestamp() -> Result<String> {
         time.tm_sec,
         duration.subsec_millis()
     ))
+}
+
+pub(super) fn event_metadata(value: &Value) -> Result<Value> {
+    if value["name"] == "input.submit" {
+        let fields = [&value["session_id"], &value["turn_id"]];
+        if fields.iter().any(|field| {
+            !field
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 512)
+        }) {
+            return Err(rejected("event_metadata_limit"));
+        }
+        return Ok(json!({"name":"input.submit", "session_id":fields[0], "turn_id":fields[1]}));
+    }
+    let fields = [
+        &value["name"],
+        &value["session_id"],
+        &value["tool"]["name"],
+        &value["tool"]["native_name"],
+        &value["tool"]["call_id"],
+    ];
+    if fields
+        .iter()
+        .any(|field| !(field.is_null() || field.as_str().is_some_and(|text| text.len() <= 512)))
+    {
+        return Err(rejected("event_metadata_limit"));
+    }
+    let mut metadata = json!({"name": fields[0], "session_id": fields[1], "tool": {
+        "name": fields[2], "native_name": fields[3], "call_id": fields[4],
+    }});
+    if let Some(source) = aw_adapter::callback::correlation_source(value) {
+        metadata["correlation_source"] = json!(source);
+    }
+    Ok(metadata)
+}
+
+pub(super) fn reported_result_status(
+    adapter: &str,
+    event: &Value,
+    declared: Option<ResultStatus>,
+) -> Result<Option<ResultStatus>> {
+    if event["name"] != "tool.after" {
+        return match declared {
+            Some(_) => Err(rejected("result_status_requires_tool_after")),
+            None => Ok(None),
+        };
+    }
+    let projected = event["tool"].get("result_projection");
+    if declared.is_none() && projected.is_none() {
+        return Ok(None);
+    }
+    aw_provider::Protocol::new()
+        .and_then(|protocol| protocol.validate_event(event))
+        .map_err(|_| rejected("event_invalid"))?;
+    let projected = projected
+        .map(|projection| serde_json::from_value::<ResultStatus>(projection["status"].clone()))
+        .transpose()
+        .map_err(|_| rejected("event_invalid"))?;
+    let status = declared.or(projected);
+    if let Some(status) = status {
+        let native = aw_adapter::completion::callback_result_status(adapter, event);
+        if projected.is_some_and(|projected| projected != status)
+            || native.is_some_and(|native| native != status.as_str())
+        {
+            return Err(rejected("result_status_conflict"));
+        }
+    }
+    Ok(status)
 }
 
 fn native_id(value: &Value) -> Value {
@@ -107,6 +176,7 @@ impl Runtime {
         instance: &str,
         event: &Value,
         association: &Value,
+        result_status: Option<ResultStatus>,
     ) -> Result<Option<Value>> {
         let Some(name) = event["name"].as_str() else {
             return Ok(None);
@@ -117,9 +187,9 @@ impl Runtime {
             let tool = &event["tool"];
             let mut details = json!({"name":tool["name"],"nativeName":tool.get("native_name").unwrap_or(&tool["name"]),"inputDigest":digest(&tool["input"])?});
             if matches!(name, "tool.after" | "security.violation") {
-                let Some(status) =
-                    aw_adapter::completion::result_status(&host.capabilities().adapter, event)
-                else {
+                let Some(status) = result_status.map(ResultStatus::as_str).or_else(|| {
+                    aw_adapter::completion::audit_result_status(&host.capabilities().adapter, event)
+                }) else {
                     return Ok(None);
                 };
                 details["resultDigest"] = digest(&tool["result"])?;
@@ -167,6 +237,30 @@ impl Runtime {
         &self,
         instance_id: &str,
         outcome: RunOutcome,
+    ) -> Result<Value> {
+        self.record_run(instance_id, outcome, None)
+    }
+
+    pub(super) fn start_managed(
+        &self,
+        instance_id: &str,
+        pid: u32,
+        launcher: &super::process::Process,
+    ) -> Result<Value> {
+        if launcher.pid() == pid {
+            return Err(rejected("managed_child_required"));
+        }
+        let child = super::process::Process::read(pid)?.watch()?;
+        launcher.caller(&child)?;
+        child.check()?;
+        self.record_run(instance_id, RunOutcome::Started { pid }, Some(child))
+    }
+
+    fn record_run(
+        &self,
+        instance_id: &str,
+        outcome: RunOutcome,
+        managed_process: Option<super::process::Process>,
     ) -> Result<Value> {
         let observing = {
             let mut instances = self
@@ -231,6 +325,9 @@ impl Runtime {
                 .fact(&key, &instance.host, instance_id, name, details, None)?
                 .ok_or_else(|| rejected("public_event_invalid"))?;
             self.standalone_fact(event)?;
+            if managed_process.is_some() {
+                instance.managed_process = managed_process;
+            }
             instance.run = Some(outcome.clone());
             instance.observation.is_some()
         };

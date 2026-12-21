@@ -9,6 +9,7 @@ use crate::extension::generation::ReloadOutcome;
 use crate::extension::installer::ExtensionInstaller;
 use crate::extension::scaffold::{scaffold_extension, ExtensionTemplate};
 use crate::extension::settings::{ExtensionSettings, SettingScope, SettingsError};
+use crate::extension::source::{SourceError, StoreLock, StorePaths};
 use crate::extension::{
     ExtensionManager, GenerationController, McpRuntime, RuntimeSnapshot, RuntimeSnapshotBuilder,
 };
@@ -33,6 +34,7 @@ pub(crate) struct LiveExtensionRuntime {
     tool_selection: Option<String>,
     workspace_file_tools: bool,
     state_dir_override: Option<std::path::PathBuf>,
+    store_root_override: Option<std::path::PathBuf>,
     settings_override: Option<std::sync::Arc<ExtensionSettings>>,
 }
 
@@ -59,6 +61,7 @@ impl LiveExtensionRuntime {
             tool_selection,
             workspace_file_tools: true,
             state_dir_override: None,
+            store_root_override: None,
             settings_override: None,
         }
     }
@@ -68,6 +71,7 @@ impl LiveExtensionRuntime {
         controller: GenerationController,
         enable_shell_evidence_tool: bool,
         state_dir: std::path::PathBuf,
+        store_root: std::path::PathBuf,
         settings: std::sync::Arc<ExtensionSettings>,
     ) -> Self {
         Self {
@@ -77,6 +81,7 @@ impl LiveExtensionRuntime {
             tool_selection: None,
             workspace_file_tools: true,
             state_dir_override: Some(state_dir),
+            store_root_override: Some(store_root),
             settings_override: Some(settings),
         }
     }
@@ -88,6 +93,14 @@ impl LiveExtensionRuntime {
 
     fn next_generation(&self) -> u64 {
         self.controller.status().current.saturating_add(1).max(1)
+    }
+
+    fn lock_store(&self) -> Result<StoreLock, SourceError> {
+        let store = match &self.store_root_override {
+            Some(root) => StorePaths::new(root.clone()),
+            None => StorePaths::for_current_user()?,
+        };
+        store.lock(crate::extension::installer::STORE_LOCK_TIMEOUT)
     }
 
     fn configure_builder<'a>(
@@ -122,9 +135,13 @@ impl LiveExtensionRuntime {
         }
         let status = self.controller.status();
         if outcome == ReloadOutcome::Activated {
+            let lock = self
+                .lock_store()
+                .map_err(|error| format!("{}: {error}", error.code()))?;
             crate::extension::state::persist_active_generation(
                 status.current,
                 self.state_dir_override.as_deref(),
+                &lock,
             )
             .map_err(|error| format!("{}: {error}", error.code()))?;
         }
@@ -143,9 +160,13 @@ impl LiveExtensionRuntime {
 
     pub(crate) fn persist_current_generation(&self) -> Result<u64, String> {
         let current = self.controller.status().current;
+        let lock = self
+            .lock_store()
+            .map_err(|error| format!("{}: {error}", error.code()))?;
         crate::extension::state::persist_active_generation(
             current,
             self.state_dir_override.as_deref(),
+            &lock,
         )
         .map_err(|error| format!("{}: {error}", error.code()))
     }
@@ -417,7 +438,7 @@ mod link_runtime_tests {
             .unwrap();
         let mut manager = ExtensionManager::new_isolated_with_state(
             workspace.clone(),
-            Some(user),
+            Some(user.clone()),
             Some(system),
             states.clone(),
         );
@@ -437,6 +458,7 @@ mod link_runtime_tests {
             GenerationController::new(initial),
             false,
             states,
+            user,
             settings,
         );
 
@@ -608,7 +630,34 @@ fn handle_hooks(
 ) -> OutputMessage {
     match action {
         "list" => {
-            let disabled = crate::state::load_disabled(crate::state::HOOKS_STATE);
+            let disabled = match crate::state::load_disabled_checked(crate::state::HOOKS_STATE) {
+                Ok(disabled) => disabled,
+                Err(error) => {
+                    // A corrupt hooks.json must not be reported as an empty
+                    // disabled set: that would silently re-enable hooks the
+                    // user disabled. Surface the failure instead, and keep
+                    // "corrupt" for confirmed parse failures so an unreadable
+                    // file is not mistaken for one that should be discarded.
+                    let reason = match &error {
+                        crate::state::DisabledStateError::Corrupt { .. } => format!(
+                            "{}; repair it, or remove it to reset every hook to enabled, \
+                             before managing hooks again",
+                            error.summary()
+                        ),
+                        crate::state::DisabledStateError::Unreadable { .. } => format!(
+                            "{}; make it readable again before managing hooks; \
+                             it was not modified",
+                            error.summary()
+                        ),
+                    };
+                    return OutputMessage::RegistryResponse {
+                        request_id: request_id.to_string(),
+                        success: false,
+                        data: None,
+                        error: Some(format!("hook {reason}")),
+                    };
+                }
+            };
             let mut hooks_list: Vec<Value> = Vec::new();
             for ext in ext_manager.list() {
                 if !ext.is_active || ext.config.hooks.is_empty() {
@@ -780,6 +829,7 @@ mod tests {
             level: SkillLevel::Extension,
             file_path: PathBuf::from(format!("/{name}/SKILL.md")),
             base_dir: PathBuf::from(format!("/{name}")),
+            content_sha256: String::new(),
         }
     }
 
@@ -844,6 +894,7 @@ mod tests {
             GenerationController::new(runtime_snapshot(1, &[], true)),
             false,
             temporary.path().join("states"),
+            temporary.path().join("extensions"),
             settings.clone(),
         )
         .with_workspace_file_tools(false);
@@ -1068,35 +1119,56 @@ mod tests {
         assert!(!config.user_ai.providers.contains_key("system-provider"));
     }
 
-    #[tokio::test]
-    async fn auth_delete_rejects_system_provider() {
-        let mut config = CoreConfig::default();
-        config.ai.providers.insert(
-            "system-provider".to_string(),
-            ProviderConfig {
-                provider_type: Some("dashscope".to_string()),
-                api_key: Some("sk-system".to_string()),
-                ..Default::default()
-            },
-        );
-        config.system_ai = AiConfig {
-            providers: config.ai.providers.clone(),
-            ..Default::default()
-        };
+    #[test]
+    fn auth_delete_rejects_system_provider() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-        let response = handle_auth(
-            "test-1",
-            "delete",
-            &serde_json::json!({ "provider_id": "system-provider" }),
-            &mut config,
-        )
-        .await;
+        let _lock = crate::sls::tests::ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".copilot-shell");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let path = directory.join("config.toml");
+        std::fs::write(&path, "[ai]\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _home = crate::sls::tests::EnvVarGuard::set("HOME", home.path().to_str().unwrap());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut config = CoreConfig::default();
+                config.ai.providers.insert(
+                    "system-provider".to_string(),
+                    ProviderConfig {
+                        provider_type: Some("dashscope".to_string()),
+                        api_key: Some("sk-system".to_string()),
+                        ..Default::default()
+                    },
+                );
+                config.system_ai = AiConfig {
+                    providers: config.ai.providers.clone(),
+                    ..Default::default()
+                };
 
-        let OutputMessage::RegistryResponse { success, error, .. } = response else {
-            panic!("unexpected response: {response:?}");
-        };
-        assert!(!success);
-        assert!(error.unwrap().contains("not removable"));
-        assert!(config.ai.providers.contains_key("system-provider"));
+                let response = handle_auth(
+                    "test-1",
+                    "delete",
+                    &serde_json::json!({ "provider_id": "system-provider" }),
+                    &mut config,
+                )
+                .await;
+
+                let OutputMessage::RegistryResponse { success, error, .. } = response else {
+                    panic!("unexpected response: {response:?}");
+                };
+                assert!(!success);
+                assert!(error.unwrap().contains("not removable"));
+                assert!(config.ai.providers.contains_key("system-provider"));
+            });
     }
 }

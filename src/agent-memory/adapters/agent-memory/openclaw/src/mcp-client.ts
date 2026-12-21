@@ -8,6 +8,7 @@
  */
 
 import { ChildProcess, spawn } from "node:child_process";
+import { once } from "node:events";
 import type { AgentMemoryConfig } from "./config.js";
 
 // Build-time injection by esbuild's --define flag (see package.json
@@ -41,6 +42,7 @@ type JsonRpcResponse = {
 type PendingCall = {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
+  timeout: NodeJS.Timeout;
 };
 
 const INIT_TIMEOUT_MS = 10_000;
@@ -84,6 +86,8 @@ const ENV_PREFIX_ALLOWLIST = ["MEMORY_", "RUST_"];
 // stderr from the child is logged with a fixed-size ring buffer so a
 // runaway loop can't flood the gateway's logs.
 const STDERR_RING_CAPACITY = 64; // most recent N lines kept per flush cycle
+const STDERR_RING_MAX_BYTES = 64 * 1024;
+const STDERR_LINE_MAX_BYTES = 4 * 1024;
 const STDERR_FLUSH_INTERVAL_MS = 5_000;
 
 // OpenClaw contract name → agent-memory MCP tool name mapping.
@@ -130,18 +134,20 @@ export class McpStdioClient {
   private proc: ChildProcess | null = null;
   private nextId = 1;
   private pending: Map<number, PendingCall> = new Map();
-  private buffer = "";
   private initialized = false;
   private disposed = false;
   private respawnAttempts = 0;
   private giveUp = false;
   private startingPromise: Promise<void> | null = null;
+  private stoppingPromise: Promise<void> | null = null;
   private readonly config: AgentMemoryConfig;
   // Bounded ring buffer for child stderr so a chatty/looping subprocess
   // can't blow up the gateway's log volume.
   private stderrRing: string[] = [];
+  private stderrRingBytes = 0;
   private stderrFlushTimer: NodeJS.Timeout | null = null;
   private stderrDroppedSinceLastFlush = 0;
+  private stderrTruncatedSinceLastFlush = 0;
 
   constructor(config: AgentMemoryConfig) {
     this.config = config;
@@ -149,6 +155,11 @@ export class McpStdioClient {
 
   /** Lazy-start: spawn + initialize on first use. */
   private async ensureStarted(): Promise<void> {
+    // A failed write can reject before the old worker exits. Its exit
+    // handler must finish draining pending calls before we replace it.
+    if (this.stoppingPromise) {
+      await this.stoppingPromise;
+    }
     if (this.disposed) {
       throw new Error("agent-memory client is disposed");
     }
@@ -172,6 +183,14 @@ export class McpStdioClient {
   }
 
   private async doStart(): Promise<void> {
+    // A failed shutdown may still own a live worker. Do not overwrite its
+    // handle or let two workers write to the same session.
+    if (this.proc) {
+      await this.stop();
+      if (this.disposed) {
+        throw new Error("agent-memory client is disposed");
+      }
+    }
     this.spawnProcess();
 
     try {
@@ -190,7 +209,7 @@ export class McpStdioClient {
       }
 
       // Send initialized notification (no response expected).
-      this.sendNotification("notifications/initialized");
+      await this.sendNotification("notifications/initialized");
 
       this.initialized = true;
       // Successful init: reset the respawn counter so the next crash
@@ -219,8 +238,8 @@ export class McpStdioClient {
    * already cleared, and keeps its normal accounting.
    *
    * Never throws: a teardown failure must not mask the startup error the
-   * caller is about to receive. The handle is dropped either way so the
-   * next start cannot inherit a worker we no longer track.
+   * caller is about to receive. Keep a live worker reachable if even the
+   * forced retry fails so a later stop can finish the cleanup.
    */
   private async releaseWorker(): Promise<void> {
     if (!this.proc) {
@@ -229,16 +248,19 @@ export class McpStdioClient {
     try {
       await this.stop();
     } catch (err) {
-      const orphan = this.proc;
-      this.proc = null;
-      this.initialized = false;
-      this.pending.clear();
-      orphan?.kill("SIGKILL");
-      console.error(
-        `[agent-memory] failed to release worker after initialization failure: ${
-          (err as Error).message
-        }`,
-      );
+      console.error("[agent-memory] shutdown after initialization failure failed:", err);
+      const child = this.proc;
+      if (!child || child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
+      try {
+        // A successful signal send does not mean the worker has exited.
+        if (child.kill("SIGKILL")) {
+          await once(child, "exit");
+        }
+      } catch (retryError) {
+        console.error("[agent-memory] failed to terminate worker on retry:", retryError);
+      }
     }
   }
 
@@ -263,10 +285,22 @@ export class McpStdioClient {
 
     const env = buildChildEnv(process.env, pluginEnv);
 
-    this.proc = spawn(this.config.binaryPath, ["serve"], {
+    const child = spawn(this.config.binaryPath, ["serve"], {
       stdio: ["pipe", "pipe", "pipe"],
       env,
       detached: false,
+    });
+    this.proc = child;
+
+    // A failed write also emits an independent error on the pipe. The
+    // write callback rejects the caller, but cannot consume this event.
+    // Reap a worker that can no longer accept requests without replaying
+    // calls that may already have taken effect.
+    child.stdin.on("error", () => {
+      if (this.proc !== child || this.deliberateStop) return;
+      void this.stop().catch((err) => {
+        console.error("[agent-memory] failed to stop worker after stdin error", err);
+      });
     });
 
     // Decode both child streams through the stream's own incremental UTF-8
@@ -276,23 +310,26 @@ export class McpStdioClient {
     // silently corrupting Chinese text, accents and emoji in tool results.
     // setEncoding("utf8") keeps a trailing partial code point buffered until
     // its remaining bytes arrive; the newline framing in handleData is
-    // unchanged, and each spawn gets a fresh stream decoder.
-    this.proc.stdout?.setEncoding("utf8");
-    this.proc.stdout?.on("data", (chunk: string) => {
-      this.handleData(chunk);
+    // unchanged. The decoder and partial frame belong to this worker.
+    let partialFrame = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (this.proc === child) {
+        partialFrame = this.handleData(partialFrame + chunk);
+      }
     });
 
-    this.proc.stderr?.setEncoding("utf8");
-    this.proc.stderr?.on("data", (chunk: string) => {
-      this.appendStderr(chunk);
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      if (this.proc === child) this.appendStderr(chunk);
     });
 
-    this.proc.on("exit", (code, signal) => {
-      this.handleExit(code, signal);
+    child.on("exit", (code, signal) => {
+      if (this.proc === child) this.handleExit(code, signal);
     });
 
-    this.proc.on("error", (err) => {
-      this.handleError(err);
+    child.on("error", (err) => {
+      if (this.proc === child) this.handleError(err);
     });
   }
 
@@ -357,33 +394,37 @@ export class McpStdioClient {
         params,
       };
 
-      const pending: PendingCall = { resolve, reject };
+      const timeoutMs =
+        timeoutOverrideMs ?? (method === "initialize" ? INIT_TIMEOUT_MS : DEFAULT_CALL_TIMEOUT_MS);
+      const pending: PendingCall = {
+        resolve,
+        reject,
+        timeout: setTimeout(() => {
+          this.takePending(id)?.reject(
+            new Error(`agent-memory call '${method}' timed out after ${timeoutMs}ms`),
+          );
+        }, timeoutMs).unref(),
+      };
       this.pending.set(id, pending);
 
       const payload = JSON.stringify(request) + "\n";
       this.proc.stdin!.write(payload, (err) => {
         if (err) {
-          this.pending.delete(id);
-          reject(new Error(`Failed to write to agent-memory stdin: ${err.message}`));
+          this.takePending(id)?.reject(
+            new Error(`Failed to write to agent-memory stdin: ${err.message}`),
+          );
         }
       });
-
-      // Timeout: reject the call if no response arrives.
-      const timeoutMs =
-        timeoutOverrideMs ?? (method === "initialize" ? INIT_TIMEOUT_MS : DEFAULT_CALL_TIMEOUT_MS);
-      setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`agent-memory call '${method}' timed out after ${timeoutMs}ms`));
-        }
-      }, timeoutMs).unref();
     });
   }
 
   /** Send a JSON-RPC notification (no id, no response expected). */
-  private sendNotification(method: string, params?: Record<string, unknown>): void {
+  private async sendNotification(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<void> {
     if (!this.proc || this.proc.killed) {
-      return;
+      throw new Error("agent-memory process not running");
     }
     const notification: Record<string, unknown> = {
       jsonrpc: "2.0",
@@ -393,25 +434,23 @@ export class McpStdioClient {
       notification.params = params;
     }
     const payload = JSON.stringify(notification) + "\n";
-    // Notifications have no id, so a write failure can't reject any
-    // pending call — log it instead of swallowing silently.
-    this.proc.stdin!.write(payload, (err) => {
-      if (err) {
-        console.error(
-          `[agent-memory] failed to send notification '${method}': ${err.message}`,
-        );
-      }
+    const stdin = this.proc.stdin!;
+    // There is no reply to await, but startup still depends on delivery.
+    return new Promise<void>((resolve, reject) => {
+      stdin.write(payload, (err) => {
+        if (err) {
+          reject(new Error(`Failed to write '${method}' to agent-memory stdin: ${err.message}`));
+        } else {
+          resolve();
+        }
+      });
     });
   }
 
-  /** Parse incoming stdout data for JSON-RPC responses. */
-  private handleData(data: string): void {
-    this.buffer += data;
-
-    // JSON-RPC messages are separated by newlines.
-    const lines = this.buffer.split("\n");
-    // Keep the last (possibly incomplete) fragment in the buffer.
-    this.buffer = lines.pop() ?? "";
+  /** Parse complete JSON-RPC frames and return the incomplete suffix. */
+  private handleData(data: string): string {
+    const lines = data.split("\n");
+    const partial = lines.pop() ?? "";
 
     for (const line of lines) {
       const trimmed = line.trim();
@@ -425,14 +464,30 @@ export class McpStdioClient {
         // Not a JSON-RPC message; skip (could be debug output).
       }
     }
+    return partial;
+  }
+
+  private takePending(id: number): PendingCall | undefined {
+    const pending = this.pending.get(id);
+    if (pending) {
+      this.pending.delete(id);
+      clearTimeout(pending.timeout);
+    }
+    return pending;
+  }
+
+  private rejectPendingCalls(message: string): void {
+    // Promise reactions run later; deleting the current Map entry is safe.
+    for (const id of this.pending.keys()) {
+      this.takePending(id)?.reject(new Error(message));
+    }
   }
 
   private handleResponse(msg: JsonRpcResponse): void {
-    const pending = this.pending.get(msg.id);
+    const pending = this.takePending(msg.id);
     if (!pending) {
       return;
     }
-    this.pending.delete(msg.id);
 
     if (msg.error) {
       pending.reject(
@@ -446,13 +501,27 @@ export class McpStdioClient {
   /** Append a stderr chunk to the ring buffer and arm the flush timer. */
   private appendStderr(chunk: string): void {
     for (const line of chunk.split(/\r?\n/)) {
-      const trimmed = line.trim();
+      let trimmed = line.trim();
       if (!trimmed) continue;
-      if (this.stderrRing.length >= STDERR_RING_CAPACITY) {
-        this.stderrRing.shift();
+      let bytes = Buffer.byteLength(trimmed, "utf8");
+      if (bytes > STDERR_LINE_MAX_BYTES) {
+        const encoded = Buffer.from(trimmed, "utf8");
+        let start = encoded.length - STDERR_LINE_MAX_BYTES;
+        // Keep a recent suffix without splitting a UTF-8 code point.
+        while ((encoded[start] & 0xc0) === 0x80) start++;
+        trimmed = encoded.toString("utf8", start);
+        bytes = encoded.length - start;
+        this.stderrTruncatedSinceLastFlush++;
+      }
+      while (
+        this.stderrRing.length >= STDERR_RING_CAPACITY ||
+        this.stderrRingBytes + bytes > STDERR_RING_MAX_BYTES
+      ) {
+        this.stderrRingBytes -= Buffer.byteLength(this.stderrRing.shift()!, "utf8");
         this.stderrDroppedSinceLastFlush++;
       }
       this.stderrRing.push(trimmed);
+      this.stderrRingBytes += bytes;
     }
     if (!this.stderrFlushTimer) {
       this.stderrFlushTimer = setTimeout(() => this.flushStderr(), STDERR_FLUSH_INTERVAL_MS);
@@ -461,18 +530,28 @@ export class McpStdioClient {
   }
 
   private flushStderr(): void {
-    this.stderrFlushTimer = null;
-    if (this.stderrRing.length === 0 && this.stderrDroppedSinceLastFlush === 0) return;
+    if (this.stderrFlushTimer) {
+      clearTimeout(this.stderrFlushTimer);
+      this.stderrFlushTimer = null;
+    }
+    if (this.stderrRing.length === 0) return;
     if (this.stderrDroppedSinceLastFlush > 0) {
       console.error(
         `[agent-memory stderr] (dropped ${this.stderrDroppedSinceLastFlush} earlier lines due to volume)`,
       );
       this.stderrDroppedSinceLastFlush = 0;
     }
+    if (this.stderrTruncatedSinceLastFlush > 0) {
+      console.error(
+        `[agent-memory stderr] (truncated ${this.stderrTruncatedSinceLastFlush} oversized lines, keeping their most recent text)`,
+      );
+      this.stderrTruncatedSinceLastFlush = 0;
+    }
     for (const line of this.stderrRing) {
       console.error(`[agent-memory stderr] ${line}`);
     }
     this.stderrRing = [];
+    this.stderrRingBytes = 0;
   }
 
   /** Handle child process exit: reject all pending calls. The next
@@ -483,14 +562,9 @@ export class McpStdioClient {
     this.flushStderr();
 
     // Reject all pending calls so awaiters don't hang forever.
-    for (const [id, pending] of this.pending) {
-      this.pending.delete(id);
-      pending.reject(
-        new Error(
-          `agent-memory process exited (code=${code ?? "unknown"}, signal=${signal ?? "none"})`,
-        ),
-      );
-    }
+    this.rejectPendingCalls(
+      `agent-memory process exited (code=${code ?? "unknown"}, signal=${signal ?? "none"})`,
+    );
 
     // Count this as a crash if the exit was unexpected. SIGTERM /
     // SIGKILL from `stop()` are deliberate and don't count.
@@ -515,10 +589,7 @@ export class McpStdioClient {
     this.proc = null;
     this.flushStderr();
 
-    for (const [id, pending] of this.pending) {
-      this.pending.delete(id);
-      pending.reject(new Error(`agent-memory process error: ${err.message}`));
-    }
+    this.rejectPendingCalls(`agent-memory process error: ${err.message}`);
   }
 
   private deliberateStop = false;
@@ -533,45 +604,66 @@ export class McpStdioClient {
 
   /** Gracefully shut down the worker, allowing a later startup retry. */
   async stop(): Promise<void> {
+    if (this.stoppingPromise) {
+      return this.stoppingPromise;
+    }
     const child = this.proc;
     if (!child) {
       return;
     }
+    this.stoppingPromise = this.stopWorker(child);
+    try {
+      await this.stoppingPromise;
+    } finally {
+      this.stoppingPromise = null;
+    }
+  }
+
+  private async stopWorker(child: ChildProcess): Promise<void> {
     this.initialized = false;
     this.deliberateStop = true;
 
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch (error) {
+              // A timer callback must reject shutdown, not crash the host.
+              onError(error instanceof Error ? error : new Error(String(error)));
+            }
+          }
+        }, 2000);
+        timeout.unref();
+
+        const onExit = () => {
+          clearTimeout(timeout);
+          child.removeListener("error", onError);
+          resolve();
+        };
+        const onError = (error: Error) => {
+          clearTimeout(timeout);
+          child.removeListener("exit", onExit);
+          child.removeListener("error", onError);
+          reject(error);
+        };
+        child.once("exit", onExit);
+        child.once("error", onError);
+        try {
+          child.kill("SIGTERM");
+          child.stdin?.end();
+        } catch (error) {
+          onError(error instanceof Error ? error : new Error(String(error)));
         }
-      }, 2000);
-      timeout.unref();
-
-      const onExit = () => {
-        clearTimeout(timeout);
-        child.removeListener("error", onError);
-        resolve();
-      };
-      const onError = (error: Error) => {
-        clearTimeout(timeout);
-        child.removeListener("exit", onExit);
-        reject(error);
-      };
-      child.once("exit", onExit);
-      child.once("error", onError);
-      child.kill("SIGTERM");
-      child.stdin?.end();
-    });
-
-    this.proc = null;
-    this.pending.clear();
-    // flushStderr writes once more, but we also need to cancel the
-    // pending flush timer so no extra summary line fires after stop().
-    this.flushStderr();
-    if (this.stderrFlushTimer) {
-      clearTimeout(this.stderrFlushTimer);
-      this.stderrFlushTimer = null;
+      });
+    } finally {
+      // Settle requests even when termination fails. The exit handler owns
+      // handle removal so releaseWorker can retry a failed signal.
+      if (this.proc === child || this.proc === null) {
+        this.rejectPendingCalls("agent-memory process stopped");
+      }
     }
+    this.flushStderr();
   }
 }

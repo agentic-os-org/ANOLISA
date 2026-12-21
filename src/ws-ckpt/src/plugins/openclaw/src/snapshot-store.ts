@@ -9,6 +9,16 @@
 import type { SnapshotInfo } from "./types.js";
 
 /**
+ * Return a copy of `snapshots` sorted newest-first by createdAt.
+ * The sort is stable, so equal timestamps keep their input order.
+ */
+export function sortNewestFirst(snapshots: SnapshotInfo[]): SnapshotInfo[] {
+  return [...snapshots].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
+}
+
+/**
  * In-memory snapshot store.
  *
  * This is **not** a persistent database — it mirrors the snapshot list
@@ -31,9 +41,7 @@ export class SnapshotStore {
    * Return all cached snapshots, sorted newest-first by createdAt.
    */
   public getAll(): SnapshotInfo[] {
-    return [...this.snapshots].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-    );
+    return sortNewestFirst(this.snapshots);
   }
 
   /**
@@ -59,11 +67,19 @@ export class SnapshotStore {
    */
   public remove(snapshotId: string): boolean {
     const idx = this.snapshots.findIndex((s) => s.snapshot === snapshotId);
+    // An in-flight list can contain an ID that was never cached.
+    ++this.deletions;
     if (idx >= 0) {
       this.snapshots.splice(idx, 1);
       return true;
     }
     return false;
+  }
+
+  private deletions = 0;
+
+  public get deletionCount(): number {
+    return this.deletions;
   }
 
   /**

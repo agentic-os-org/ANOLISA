@@ -1,5 +1,10 @@
 use super::*;
 
+mod evidence_facts;
+pub(super) use evidence_facts::{
+    format_evidence_fact, pressure_evidence_text, quota_evidence_text,
+};
+
 pub(super) fn finding_insight_lines(
     report: &HealthScanReport,
     i18n: crate::I18n,
@@ -126,6 +131,7 @@ pub(super) fn insight_id_for_finding(finding: &HealthFinding) -> HealthMessageId
             HealthMessageId::HealthInsightMemoryAvailableLow
         }
         HealthMessageId::HealthFindingDiskHigh => HealthMessageId::HealthInsightDiskHigh,
+        HealthMessageId::HealthFindingMountReadonly => HealthMessageId::HealthInsightMountReadonly,
         HealthMessageId::HealthFindingRecentOom => HealthMessageId::HealthInsightRecentOom,
         HealthMessageId::HealthFindingCpuLoadHigh => HealthMessageId::HealthInsightCpuLoadHigh,
         HealthMessageId::HealthFindingSwapPressure => HealthMessageId::HealthInsightSwapPressure,
@@ -133,6 +139,19 @@ pub(super) fn insight_id_for_finding(finding: &HealthFinding) -> HealthMessageId
         | HealthMessageId::HealthFindingServiceInactive => {
             HealthMessageId::HealthInsightServiceState
         }
+        HealthMessageId::HealthFindingCgroupMemoryPressure => {
+            HealthMessageId::HealthInsightCgroupMemoryPressure
+        }
+        HealthMessageId::HealthFindingPressureHigh => HealthMessageId::HealthInsightPressureHigh,
+        HealthMessageId::HealthFindingConntrackCapacity => {
+            HealthMessageId::HealthInsightConntrackCapacity
+        }
+        HealthMessageId::HealthFindingExt4Error => HealthMessageId::HealthInsightExt4Error,
+        HealthMessageId::HealthFindingJournalError => HealthMessageId::HealthInsightJournalError,
+        HealthMessageId::HealthFindingXfsShutdown => HealthMessageId::HealthInsightXfsShutdown,
+        HealthMessageId::HealthFindingBlockIoError => HealthMessageId::HealthInsightBlockIoError,
+        HealthMessageId::HealthFindingHungTask => HealthMessageId::HealthInsightHungTask,
+        HealthMessageId::HealthFindingSoftLockup => HealthMessageId::HealthInsightSoftLockup,
         _ => HealthMessageId::HealthInsightGeneric,
     }
 }
@@ -151,7 +170,27 @@ pub(super) fn insight_text_for_finding(
         }
         return format_health_message(i18n, finding.title_id, &finding.detail_args);
     }
+    if finding.title_id == HealthMessageId::HealthFindingPressureHigh {
+        return format_health_message(i18n, insight_id, &pressure_args(finding, i18n));
+    }
     format_health_message(i18n, insight_id, &finding.detail_args)
+}
+
+pub(super) fn pressure_args(
+    finding: &HealthFinding,
+    i18n: crate::I18n,
+) -> BTreeMap<String, String> {
+    let mut args = finding.detail_args.clone();
+    if let Some(resource) = finding.detail_args.get("resource") {
+        let label = match resource.as_str() {
+            "memory" => i18n.t(crate::MessageId::HealthMetricMemory),
+            "io" => i18n.t(crate::MessageId::HealthMetricDisk),
+            "cpu" => i18n.t(crate::MessageId::HealthMetricCpu),
+            _ => resource.as_str(),
+        };
+        args.insert("resource".into(), label.to_string());
+    }
+    args
 }
 
 pub(super) fn append_evidence_sentence(insight: &str, evidence: &str, i18n: crate::I18n) -> String {
@@ -205,6 +244,75 @@ pub(super) fn evidence_text(
             return text;
         }
     }
+    if finding.title_id == HealthMessageId::HealthFindingMountReadonly {
+        if let Some(text) = disk_evidence_text(finding, report, i18n) {
+            return text;
+        }
+    }
+    if finding.title_id == HealthMessageId::HealthFindingPressureHigh {
+        if let Some(text) = pressure_evidence_text(finding, i18n) {
+            return text;
+        }
+    }
+    if finding.title_id == HealthMessageId::HealthFindingCgroupMemoryPressure {
+        if let Some(text) = quota_evidence_text(finding, i18n) {
+            return text;
+        }
+    }
+    if finding.title_id == HealthMessageId::HealthFindingConntrackCapacity {
+        if let (Some(count), Some(max)) = (
+            finding.detail_args.get("count"),
+            finding.detail_args.get("max"),
+        ) {
+            return i18n.format(
+                crate::MessageId::HealthEvidenceConntrack,
+                &[("count", count), ("max", max)],
+            );
+        }
+    }
+    if matches!(
+        finding.title_id,
+        HealthMessageId::HealthFindingExt4Error
+            | HealthMessageId::HealthFindingExt4ReadonlyRemount
+            | HealthMessageId::HealthFindingJournalError
+            | HealthMessageId::HealthFindingXfsShutdown
+            | HealthMessageId::HealthFindingBlockIoError
+    ) {
+        if let (Some(device), Some(mount)) = (
+            finding.detail_args.get("device"),
+            finding.detail_args.get("mount"),
+        ) {
+            return i18n.format(
+                crate::MessageId::HealthEvidenceFsDevice,
+                &[
+                    ("device", &middle_ellipsis(device, 20)),
+                    ("mount", &middle_ellipsis(mount, 26)),
+                ],
+            );
+        }
+    }
+    if finding.title_id == HealthMessageId::HealthFindingHungTask {
+        if let (Some(process), Some(pid)) = (
+            finding.detail_args.get("process"),
+            finding.detail_args.get("pid"),
+        ) {
+            return i18n.format(
+                crate::MessageId::HealthEvidenceHungTask,
+                &[("process", &middle_ellipsis(process, 16)), ("pid", pid)],
+            );
+        }
+    }
+    if finding.title_id == HealthMessageId::HealthFindingSoftLockup {
+        if let (Some(cpu), Some(seconds)) = (
+            finding.detail_args.get("cpu"),
+            finding.detail_args.get("seconds"),
+        ) {
+            return i18n.format(
+                crate::MessageId::HealthEvidenceSoftLockup,
+                &[("cpu", cpu), ("seconds", seconds)],
+            );
+        }
+    }
 
     let mut pieces = Vec::new();
     for fact_id in &finding.evidence_fact_ids {
@@ -227,134 +335,6 @@ pub(super) fn pieces_with_candidate(pieces: &[String], candidate: &str) -> Vec<S
     let mut values = pieces.to_vec();
     values.push(candidate.to_string());
     values
-}
-
-pub(super) fn format_evidence_fact(
-    fact: &HealthFact,
-    report: &HealthScanReport,
-    i18n: crate::I18n,
-) -> Option<String> {
-    match fact.key.as_str() {
-        "cpu.load_per_core_1m" | "cpu.load_per_core_5m" => number_from_fact(fact).map(|value| {
-            format!(
-                "{} {:.1}{}",
-                load_evidence_label(fact.key.as_str(), i18n),
-                value,
-                i18n.t(crate::MessageId::HealthMetricCpuPerCoreUnit)
-            )
-        }),
-        "memory.available_ratio" => number_from_fact(fact).map(|value| {
-            format!(
-                "{} {}",
-                i18n.t(crate::MessageId::HealthMetricMemoryAvailable),
-                percent(value)
-            )
-        }),
-        "memory.available_mib" => number_from_fact(fact).map(|value| {
-            format!(
-                "{} {:.0} MiB",
-                i18n.t(crate::MessageId::HealthMetricMemoryAvailable),
-                value
-            )
-        }),
-        "memory.swap_used_ratio" => number_from_fact(fact).map(|value| {
-            format!(
-                "{} {}",
-                i18n.t(crate::MessageId::HealthMetricSwapUsed),
-                percent(value)
-            )
-        }),
-        "memory.swap_used_mib" => {
-            number_from_fact(fact).map(|value| format!("Swap {:.0} MiB", value))
-        }
-        "filesystem.max_used_ratio" => number_from_fact(fact).map(|value| {
-            let mount = string_fact(&report.facts, "filesystem.riskiest_mount").unwrap_or("?");
-            let label = i18n.format(
-                crate::MessageId::HealthMetricDiskMountUsed,
-                &[("mount", &middle_ellipsis(mount, 26))],
-            );
-            format!("{label} {}", percent(value))
-        }),
-        "filesystem.available_gib" => number_from_fact(fact).map(|value| {
-            let gib = format!("{value:.1}");
-            i18n.format(
-                crate::MessageId::HealthEvidenceDiskAvailable,
-                &[("gib", &gib)],
-            )
-        }),
-        "filesystem.riskiest_mount" => string_from_fact(fact).map(|value| {
-            let value = middle_ellipsis(value, 26);
-            i18n.format(crate::MessageId::HealthEvidenceMount, &[("mount", &value)])
-        }),
-        "kernel.oom_latest_age_seconds" => {
-            number_from_fact(fact).map(|value| format_oom_age(value as u64, i18n))
-        }
-        "kernel.oom_killed_process" | "kernel.oom_latest_process" => {
-            string_from_fact(fact).map(|value| {
-                i18n.format(
-                    crate::MessageId::HealthEvidenceOomKilledProcess,
-                    &[("process", value)],
-                )
-            })
-        }
-        "kernel.oom_latest_pid" => number_from_fact(fact).map(|value| format!("PID {:.0}", value)),
-        "kernel.oom_latest_scope_label_id" => {
-            string_from_fact(fact).map(|value| oom_scope_label_from_id(value, i18n))
-        }
-        "kernel.oom_latest_constraint" => {
-            string_from_fact(fact).map(|value| oom_scope_label_from_constraint(value, i18n))
-        }
-        "kernel.oom_latest_task_cgroup" | "kernel.oom_latest_oom_cgroup" => string_from_fact(fact)
-            .map(|value| {
-                let cgroup = middle_ellipsis(value, 28);
-                i18n.format(
-                    crate::MessageId::HealthEvidenceOomCgroup,
-                    &[("cgroup", &cgroup)],
-                )
-            }),
-        "kernel.oom_event_count_last_1h" => oom_count_text(
-            fact,
-            report,
-            i18n,
-            crate::MessageId::HealthEvidenceOomOneHourCount,
-            "1h",
-        ),
-        "kernel.oom_event_count_last_24h" => oom_count_text(
-            fact,
-            report,
-            i18n,
-            crate::MessageId::HealthEvidenceOomTwentyFourHourCount,
-            "24h",
-        ),
-        _ => None,
-    }
-}
-
-fn oom_count_text(
-    fact: &HealthFact,
-    report: &HealthScanReport,
-    i18n: crate::I18n,
-    id: crate::MessageId,
-    window: &str,
-) -> Option<String> {
-    let count = format!("{:.0}", number_from_fact(fact)?);
-    let complete = report.fact_metadata.get(&fact.id).is_some_and(|metadata| {
-        matches!(
-            metadata.coverage,
-            crate::diagnostics::health::model::HealthFactCoverage::ReadWindow {
-                complete: true,
-                ..
-            }
-        )
-    });
-    if complete {
-        return Some(i18n.format(id, &[("count", &count)]));
-    }
-    Some(if is_zh(i18n) {
-        format!("{window} OOM 已读范围至少 {count} 次")
-    } else {
-        format!("{window} OOM: at least {count} in the read window")
-    })
 }
 
 pub(super) fn memory_available_evidence_text(
@@ -397,6 +377,40 @@ pub(super) fn disk_evidence_text(
     report: &HealthScanReport,
     i18n: crate::I18n,
 ) -> Option<String> {
+    if let Some(members) = finding.detail_args.get("members") {
+        let mount = finding
+            .detail_args
+            .get("mount")
+            .map(String::as_str)
+            .unwrap_or("/");
+        if members == "readonly" {
+            return Some(i18n.format(
+                crate::MessageId::HealthEvidenceMountReadonly,
+                &[("mount", &middle_ellipsis(mount, 26))],
+            ));
+        }
+        let label = i18n.format(
+            crate::MessageId::HealthMetricDiskMountUsed,
+            &[("mount", &middle_ellipsis(mount, 26))],
+        );
+        let mut parts = vec![label];
+        if let Some(gib) = finding.detail_args.get("available_gib") {
+            parts.push(i18n.format(
+                crate::MessageId::HealthEvidenceVolumeAvailable,
+                &[("gib", gib)],
+            ));
+        }
+        if members.contains("inode") {
+            if let Some(count) = finding.detail_args.get("inode_free") {
+                parts.push(i18n.format(
+                    crate::MessageId::HealthEvidenceInodeFree,
+                    &[("count", count)],
+                ));
+            }
+        }
+        let separator = if is_zh(i18n) { "，" } else { "; " };
+        return Some(parts.join(separator));
+    }
     let scoped = finding.evidence_fact_ids.iter().find_map(|id| {
         let fact = report.facts.iter().find(|fact| {
             &fact.id == id
@@ -448,19 +462,69 @@ pub(super) fn disk_evidence_text(
 }
 
 pub(super) fn oom_evidence_text(report: &HealthScanReport, i18n: crate::I18n) -> Option<String> {
-    let age = number_fact(&report.facts, "kernel.oom_latest_age_seconds")
-        .map(|value| format_age_seconds(value as u64));
-    let process = string_fact(&report.facts, "kernel.oom_killed_process")
-        .or_else(|| string_fact(&report.facts, "kernel.oom_latest_process"));
-    let pid = number_fact(&report.facts, "kernel.oom_latest_pid");
-    let scope = string_fact(&report.facts, "kernel.oom_latest_scope_label_id")
-        .map(|value| oom_scope_label_from_id(value, i18n))
-        .or_else(|| {
-            string_fact(&report.facts, "kernel.oom_latest_constraint")
-                .map(|value| oom_scope_label_from_constraint(value, i18n))
-        });
-    let cgroup = string_fact(&report.facts, "kernel.oom_latest_oom_cgroup")
-        .or_else(|| string_fact(&report.facts, "kernel.oom_latest_task_cgroup"));
+    let attributed_scope = string_fact(&report.facts, "kernel.oom_attributed_scope");
+    if attributed_scope.is_none()
+        && number_fact(&report.facts, "kernel.cgroup_oom_kill_increment")
+            .is_some_and(|value| value > 0.0)
+        && string_fact(&report.facts, "kernel.current_cgroup_path").is_some()
+    {
+        if let (Some(start), Some(end), Some(delta)) = (
+            number_fact(&report.facts, "kernel.cgroup_oom_kill_window_start_epoch"),
+            number_fact(&report.facts, "kernel.cgroup_oom_kill_window_end_epoch"),
+            number_fact(&report.facts, "kernel.cgroup_oom_kill_increment"),
+        ) {
+            if end >= start {
+                let age = format_age_seconds((end - start) as u64);
+                return Some(i18n.format(
+                    crate::MessageId::HealthEvidenceOomCounterWindow,
+                    &[("age", &age), ("count", &format!("{delta:.0}"))],
+                ));
+            }
+        }
+    }
+    let attributed = attributed_scope.is_some();
+    let age = number_fact(
+        &report.facts,
+        if attributed {
+            "kernel.oom_attributed_age_seconds"
+        } else {
+            "kernel.oom_latest_age_seconds"
+        },
+    )
+    .map(|value| format_age_seconds(value as u64));
+    let process = if attributed {
+        string_fact(&report.facts, "kernel.oom_attributed_process")
+    } else {
+        string_fact(&report.facts, "kernel.oom_killed_process")
+            .or_else(|| string_fact(&report.facts, "kernel.oom_latest_process"))
+    };
+    let pid = number_fact(
+        &report.facts,
+        if attributed {
+            "kernel.oom_attributed_pid"
+        } else {
+            "kernel.oom_latest_pid"
+        },
+    );
+    let scope = match attributed_scope {
+        Some("current-cgroup") => Some(
+            i18n.t(crate::MessageId::HealthOomScopeCurrentCgroup)
+                .to_string(),
+        ),
+        Some("host") => Some(oom_scope_label_from_id("host", i18n)),
+        _ => string_fact(&report.facts, "kernel.oom_latest_scope_label_id")
+            .map(|value| oom_scope_label_from_id(value, i18n))
+            .or_else(|| {
+                string_fact(&report.facts, "kernel.oom_latest_constraint")
+                    .map(|value| oom_scope_label_from_constraint(value, i18n))
+            }),
+    };
+    let cgroup = if attributed {
+        string_fact(&report.facts, "kernel.oom_attributed_task_cgroup")
+    } else {
+        string_fact(&report.facts, "kernel.oom_latest_oom_cgroup")
+            .or_else(|| string_fact(&report.facts, "kernel.oom_latest_task_cgroup"))
+    };
 
     if age.is_none() && process.is_none() && pid.is_none() && scope.is_none() {
         return None;
@@ -497,18 +561,22 @@ pub(super) fn oom_evidence_text(report: &HealthScanReport, i18n: crate::I18n) ->
         };
         format_oom_evidence_sentence_en(&victim, scope.as_deref(), cgroup)
     };
-    let count = report
-        .facts
-        .iter()
-        .find(|fact| fact.key == "kernel.oom_event_count_last_1h")
-        .or_else(|| {
-            report
-                .facts
-                .iter()
-                .find(|fact| fact.key == "kernel.oom_event_count_last_24h")
-        })
-        .filter(|fact| number_from_fact(fact).is_some_and(|count| count > 0.0))
-        .and_then(|fact| format_evidence_fact(fact, report, i18n));
+    let count = if attributed {
+        None
+    } else {
+        report
+            .facts
+            .iter()
+            .find(|fact| fact.key == "kernel.oom_event_count_last_1h")
+            .or_else(|| {
+                report
+                    .facts
+                    .iter()
+                    .find(|fact| fact.key == "kernel.oom_event_count_last_24h")
+            })
+            .filter(|fact| number_from_fact(fact).is_some_and(|count| count > 0.0))
+            .and_then(|fact| format_evidence_fact(fact, report, i18n))
+    };
     Some(if let Some(count) = count {
         format!("{text}; {count}")
     } else {

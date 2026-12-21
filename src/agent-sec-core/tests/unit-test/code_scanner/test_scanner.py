@@ -1,7 +1,6 @@
 from unittest.mock import patch
 
 from agent_sec_cli.code_scanner.errors import (
-    CodeScanError,
     ErrRegexCompile,
     ErrRuleFileNotFound,
     ErrRuleRefResolve,
@@ -271,3 +270,95 @@ def test_scan_rule_ref_resolve_error(mock_load: object) -> None:
     assert result.ok is False
     assert result.verdict == Verdict.ERROR
     assert "rule reference resolve failed" in result.summary
+
+
+def test_scan_near_miss_option_cluster_stays_linear() -> None:
+    """Overlapping option splits would backtrack quadratically on this input."""
+    code = f"bash -{'c' * 100_000} x\nrm -rf /tmp/fixture\n"
+    result = scan(
+        code,
+        Language.BASH,
+        rules=["shell-download-exec", "shell-recursive-delete"],
+    )
+    assert result.ok is True
+    assert result.elapsed_ms < 5_000
+    findings = {finding.rule_id for finding in result.findings}
+    assert "shell-download-exec" not in findings
+    assert "shell-recursive-delete" in findings
+
+
+def test_scan_leading_whitespace_runs_stay_linear() -> None:
+    """Long leading space/tab runs must stay linear and preserve findings."""
+    for prefix in (" " * 1_000, "\t" * 1_000, " " * 10_000, "\t" * 10_000):
+        benign = scan(f"{prefix}echo hi", Language.BASH)
+        assert benign.ok is True
+        assert benign.verdict == Verdict.PASS
+        assert benign.findings == []
+        assert benign.elapsed_ms < 2_000
+
+        for command, expected_rule in (
+            ("rm -rf /", "shell-recursive-delete"),
+            ("cat /etc/shadow", "shell-read-sensitive-file"),
+            ("systemctl enable demo.service", "shell-persistence"),
+        ):
+            result = scan(f"{prefix}{command}", Language.BASH)
+            assert result.ok is True
+            assert result.verdict == Verdict.WARN
+            assert expected_rule in {finding.rule_id for finding in result.findings}
+            assert result.elapsed_ms < 2_000
+
+        commented = scan(f"{prefix}# systemctl enable demo.service", Language.BASH)
+        assert commented.ok is True
+        assert commented.verdict == Verdict.PASS
+        assert commented.findings == []
+
+
+def test_scan_with_long_uv_options_still_checks_bash() -> None:
+    flags = "--with=pkg " * 2_000
+    result = scan(f"rm -rf /tmp/fixture # uv run {flags}script.py", Language.BASH)
+
+    assert result.ok is True
+    assert result.language == Language.BASH
+    assert result.elapsed_ms < 1_000
+    assert "shell-recursive-delete" in {finding.rule_id for finding in result.findings}
+
+
+def test_scan_with_long_unclosed_inline_body_still_checks_bash() -> None:
+    body = "print(1) " * 5_000
+    result = scan(f'rm -rf /tmp/fixture # python3 -c "{body}', Language.BASH)
+
+    assert result.ok is True
+    assert result.language == Language.BASH
+    assert result.elapsed_ms < 1_000
+    assert "shell-recursive-delete" in {finding.rule_id for finding in result.findings}
+
+
+def test_scan_python_wrapper_clean_source_passes() -> None:
+    """The wrapper is scanned as Python and leaves no finding behind."""
+    result = scan("python3 -c 'print(1)'", Language.BASH)
+    assert result.ok is True
+    assert result.language == Language.PYTHON
+    assert result.verdict == Verdict.PASS
+    assert result.findings == []
+
+
+# -- Engine-mode dispatch (issue #6038) --
+
+
+@patch("agent_sec_cli.code_scanner.scanner.scan_with_llm")
+def test_scan_llm_mode_case_and_whitespace_insensitive(mock_scan_with_llm) -> None:
+    """Any case/whitespace variant of "llm" must select the LLM engine."""
+    mock_scan_with_llm.return_value = "llm-result"
+    for mode in ("llm", "LLM", "Llm", " llm ", "\tLLM\n"):
+        mock_scan_with_llm.reset_mock()
+        result = scan("echo hello", Language.BASH, mode=mode)
+        assert result == "llm-result", mode
+        mock_scan_with_llm.assert_called_once_with("echo hello", Language.BASH)
+
+
+@patch("agent_sec_cli.code_scanner.scanner.scan_with_llm")
+def test_scan_regex_mode_does_not_use_llm(mock_scan_with_llm) -> None:
+    """The default regex engine must not delegate to the LLM engine."""
+    result = scan("echo hello", Language.BASH)
+    assert result.ok is True
+    mock_scan_with_llm.assert_not_called()

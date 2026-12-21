@@ -71,6 +71,25 @@ tokenless stats summary --limit 1000
 
 `--limit` must be a positive integer. `--limit 0` is rejected at parse time with a non-zero exit, matching `stats diff --limit`.
 
+The normal summary (`--compare` has a separate scope) reports gross savings
+over the successfully decoded rows in this window, excluding dry-run rows
+from the savings totals. Whole-history retrieval costs and net savings are
+included only when the window covers every stored compression row. Otherwise
+text output appends a `Summary window` notice, and JSON omits the optional
+retrieval/net fields rather than treating an unknown cost as zero.
+
+JSON adds `summary_scope`: `records_selected` counts successfully decoded
+rows before dry-run exclusion; `records_total` counts all stored compression
+rows in the same database snapshot; `complete` indicates equal counts.
+Unreadable rows skipped by the reader also make a window incomplete, even
+when the limit covers all stored rows. If all rows decode successfully, a
+`--limit` at least as large as `records_total` covers all retained compression rows.
+Increasing the limit loads more records and their payloads into memory.
+
+The coverage fields describe the compression rows retained in the database.
+During automatic pruning, compression rows and retrieval events can be
+removed at different rates.
+
 ## Saving-rate field definitions
 
 Tokenless saving rates follow the “saved amount ÷ original uncompressed amount” definition; the fields differ only in aggregation scope and negative-value handling. Every percentage field emitted by `tokenless stats` is defined as follows:
@@ -158,7 +177,7 @@ behavior across Tokenless revisions. On Linux, run the following command from
 `src/tokenless/benchmark/l1-compressor` in an ANOLISA source checkout:
 
 ```bash
-cargo run --release --bin compression_rate -- --json
+cargo run --release --locked --bin compression_rate -- --json
 ```
 
 The report uses the committed
@@ -177,15 +196,29 @@ uncompressed canonical response saves 17.6% instead of 17.0%, and the full stack
 the same values and verifies actual compaction without omissions; focused suites
 cover record reduction and string, array, and depth bounds.
 
+The current source report's headline is `component_domains` on `o200k_base`.
+The historical bytes/4 snapshot is auxiliary under `legacy_estimates`; these
+path changes do not re-measure or re-label the original snapshot values.
+
+For an optional isolated Headroom comparison, first export private cases with
+`cargo run --release --locked --bin component_cases -- --output reports/components.json`.
+The `assets/worker/headroom_components.py` worker accepts `--fact-checker` pointing
+to that built `component_cases` binary, or finds `target/release/component_cases`.
+It calls `--check-facts-stdin` over private stdin to share the Rust regex rules,
+including Unicode properties; stdout contains only the score. Missing checker
+support leaves the affected row explicitly unverified, not a competitor failure.
+Search checks preserve path/line identity and normalize only matched body text.
+Equal Token counts alone never establish candidate/Runtime output identity.
+
 | JSON field | Isolated stage and input | Saving |
 |---|---|---:|
-| `canonical.response.savings_pct` | Response compression on the canonical response | 0.0% |
-| `canonical.schema.savings_pct` | Schema compression on the canonical schema | 47.3% |
-| `canonical.response.toon_only_savings_pct` | TOON encoding of the uncompressed canonical response | 17.6% |
-| `canonical.schema.toon_only_savings_pct` | TOON encoding of the uncompressed canonical schema | -2.3% |
+| `legacy_estimates.canonical.response.savings_pct` | Response compression on the canonical response | 0.0% |
+| `legacy_estimates.canonical.schema.savings_pct` | Schema compression on the canonical schema | 47.3% |
+| `legacy_estimates.canonical.response.toon_only_savings_pct` | TOON encoding of the uncompressed canonical response | 17.6% |
+| `legacy_estimates.canonical.schema.toon_only_savings_pct` | TOON encoding of the uncompressed canonical schema | -2.3% |
 
 The same report measures mixed-workload stacking configurations over both
-canonical fixtures (`stacking.configs`), against their combined baseline of
+canonical fixtures (`legacy_estimates.stacking.configs`), against their combined baseline of
 5,551 estimated tokens — so single-track rows read lower than the isolated
 rates above:
 
@@ -212,9 +245,10 @@ criterion performance benches; takes a few minutes), run
 `./run-benchmarks.sh --quick` from the same directory.
 
 This is a regression workload, not a promised production range. The response
-fixture is synthetic and already compact, the report uses one response and
-one schema, and token counts use the approximate `ceil(bytes / 4)` rule rather
-than a model tokenizer. It also excludes adapter behavior and the share of tool
+fixture is synthetic and already compact. Its `legacy_estimates` snapshot uses
+one response and one schema with approximate `ceil(bytes / 4)` counts; current
+`component_domains` instead covers multiple content domains using a real
+tokenizer. Neither collection certifies adapter behavior or the share of tool
 data in a complete session. Use the snapshot only to check that the same source
 revision behaves comparably; use your own representative payloads and the
 dry-run comparison below to evaluate an actual workload. See the
@@ -273,7 +307,7 @@ The compression rate depends on how much removable material a payload contains, 
 - **High savings**: tools returning many uniform records (lists, tables, search results), JSON with substantial formatting or repeated structural overhead, or schemas with verbose descriptions.
 - **Moderate savings**: shell output is truncated only beyond the Layer 2 thresholds (65,536-character strings, a 128-item array head window, depth 8); below them, lossless compaction and record reduction (object arrays of at least 33 records) are what change the payload.
 - **Near-zero savings**: responses shorter than the 200-character minimum gate; already-compact JSON without redundancy; any input that does not shrink (the size guard keeps the original).
-- **Not compressed**: content-retrieval tool output (Read/Glob/Grep and the like, except the narrow native-Grep path-sharing case) and file-content results. Build/test logs, CSV/TSV tables, and supported API search listings do have their own compressors; Git diff context cropping is enabled by default when output replacement and recovery are available, and `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` disables it; complete HTML documents from command output or API responses are rendered as Markdown unless `TOKENLESS_HTML_EXTRACTION_ENABLED=0` disables it; mixed tool outputs opt into typed-region compression with `TOKENLESS_MIXED_CONTENT_ENABLED`; other plain text, stack traces, and source code pass through unchanged for now.
+- **Not compressed**: content-retrieval tool output (Read/Glob/Grep and the like, except the narrow native-Grep path-sharing case) and file-content results. Build/test logs, CSV/TSV tables, and supported API search listings do have their own compressors; Git diff compression is enabled by default when text replacement is available (`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` disables it): Stage 1 losslessly strips unambiguous outer framing ANSI without recovery (colored Git diffs that still retain SGR after outer cleanup — including default `+` sign-split framing — pass through intact without recovery), while Stage 2 requires Stash-backed recovery to crop unchanged context and clean uniform Git `+` sign-split framing; standard English `git status` command outputs are compacted losslessly by default without Stash or recovery (`TOKENLESS_VCS_STATUS_ENABLED=0` disables it and remaps the wire label back to `plain_text`); standard `git log` / `git show --stat` command outputs are compacted by default in two stages (`TOKENLESS_VCS_LOG_ENABLED=0` disables it and remaps the wire label back to `plain_text`): Stage 1 runs losslessly without Stash for small/medium logs (`<= 10` commits or `< 1,500` Stage 1 tokens) or hosts without recovery, while Stage 2 folds prose bodies behind single-key Stash on larger logs saving `>= 500` extra tokens while preserving full SHAs, `Merge:` parents, subjects, key trailers, and all filenames; complete HTML documents from command output or API responses are rendered as Markdown unless `TOKENLESS_HTML_EXTRACTION_ENABLED=0` disables it; Playwright MCP accessibility snapshots from command output or API responses are re-encoded as lossless TSV record tables unless `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` disables it (chrome-devtools-mcp uid snapshots are recognized but passed through unchanged); mixed tool outputs opt into typed-region compression with `TOKENLESS_MIXED_CONTENT_ENABLED`; other plain text, stack traces, and source code pass through unchanged for now.
 
 Reference numbers always belong to the exact commit they were measured on — see [Run the repository reference workload](#run-the-repository-reference-workload) for the reproducible load, the current snapshot, and its limits. Real session savings must additionally be multiplied by the share of tool payloads in total session tokens; see [Interpret the saving rate correctly](#interpret-the-saving-rate-correctly). For the full trigger rules, see [User manual · Compression trigger conditions and thresholds](index.md#compression-trigger-conditions-and-thresholds).
 
@@ -300,6 +334,7 @@ Default behavior:
 - Tokenless appends only when the target file already exists; otherwise it skips the write.
 - ANOLISA SLS/Logtail infrastructure creates, rotates, and removes the file.
 - SLS records contain metrics and identifiers, never the original before/after text.
+- Each record carries `tokenless.compression.mode`: `active` when the compressed text was emitted, `dry-run` when the original was emitted and the saving is only predicted. Leave `dry-run` records out of savings totals, as `stats summary` does. Records written before this field existed do not carry the key; treat an absent value as `active` instead of dropping the row, so historical savings are not under-reported.
 - When the agent host or adapter injects a W3C `traceparent` into the environment Tokenless runs in, records also carry `tokenless.trace_id` and `tokenless.span_id` so an observability backend such as AgentLoop can attribute the savings to the trace that produced them. Nothing sets that variable automatically — OpenTelemetry keeps the active span in an in-process carrier — so both keys are omitted unless the launcher injected a usable context.
 - The bundled RTK statistics writer records `rewrite-command` rows only in local SQLite; it does not call the SLS writer.
 

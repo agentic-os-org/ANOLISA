@@ -14,6 +14,25 @@ strict output acceptance covered all 24 published matching SDK pairs from
 Other releases must retain the Agent/AgentSession and tool lifecycle interfaces.
 The native Pi CLI is outside this contract.
 
+In an application-owned `runPiWorker`, the local prompt lifetime and the remote
+Task ledger are independent. A failed admission leaves the session without a
+policy. Tool calls then fail before execution, and configured input submission
+checks still gate prompts. A failed watch, registration or drain retires that
+attachment. An admitted session keeps its own selectors for unrelated calls.
+For a result-only policy the bridge tracks the native call identity and snapshots
+the effective arguments after native preparation. Approval and input policies retain
+their own argument checks.
+Release faults cannot replace completed replies or worker exceptions. Native
+cancellation and disposal retain their existing semantics. The next factory
+session can attach after recovery. A session spans multiple prompts, so the
+bridge never installs another revision midway through that session.
+
+The cooperative `pi-worker-approvals` profile verifies streamed and final Responses argument text
+against the model call and Pi's validated arguments. The existing built-in tool
+identity and native permission checks precede the shared Service approval wait.
+The execution Scope checks the call during polling and again before adopting
+a terminal launcher rewrite. See [single-use Bash approvals](../../../../../../docs/developer-guide/en/aw/agents/pi.md#single-use-bash-approvals).
+
 ## Factory and lifecycle
 
 `spec.agents.<target>.argv` is `[node, /absolute/application.mjs, ...arguments]`.
@@ -85,31 +104,48 @@ the native session untouched, allowing the next prompt after drain.
 
 ## Tool semantics
 
-The original before callback runs first. Its exceptions and denials retain their
-Pi meaning; AW does not grant native permission. AW sees validated arguments
-including original callback mutations. AW denial returns `{block:true,reason}`;
-Pi skips execution and its after callback. Unknown tools, argument validation
+Each factory must use the canonical AW binding path as its tool directory.
+Pi retains the supplied path for execution, so a symlink alias is rejected.
+Pi exposes this directory through the SDK extension context. A resident task
+also checks its session manager directory. For a terminal handoff the bridge
+checks the tool selected for this turn against the current registry and its
+built-in origin. SDK and extension overrides can choose a different directory.
+
+For a matching logical rewrite, the native before callback checks the revised
+arguments. For a matching terminal handoff, it checks the original arguments
+before AW runs the Provider steps. In both cases the callback receives a copy.
+Changing its value blocks execution. AW writes the accepted arguments into the
+object Pi will pass to the tool. For other tools the native callback runs first
+and AW sees any in-place argument normalization. AW denial returns
+`{block:true,reason}`. Pi skips execution and its after callback. Unknown tools, argument validation
 errors, early abort and native before failures also skip after. Tool exceptions
-reach after with `isError:true`.
+reach after with `isError:true`. A `block` response can include the Provider's
+retry reason. Pi adds the denied result to the next model context. A model
+retry starts a new call through all before checks and native permissions.
 
 The original after callback runs first. AW observes its field-by-field replacement
 using Pi's nullish merge semantics, including image normalization, `isError`,
 and `structuredContent`. A content override without structured output drops
-the stale structured field; AW text replacement does the same.
-Native callback exceptions keep the SDK's error behavior; strict output uses a
-generic error message to avoid exposing unchecked callback data. AW before supports
-`observe`/`block`, including a Provider's literal retry reason. Pi adds the denied
-tool result to the next model context; AW never executes a suggestion or rewrites
-arguments. A model retry is a new call through all before checks and native permissions.
+the stale structured field.
+A native callback failure rejects one call. The bridge retires any registered
+invocation before Pi continues. Protected results use a fixed error message.
 
 AW after supports `observe` and `replace_result`. Steps execute in configuration
 order against the same effective native result: observers and custom Hooks precede
 one final structured replacement step. Only that protected step can return
-`aw_replacement`. The bridge validates that only the single text slot changed and
-returns a content override while preserving the original callback's other fields.
-No additional model message is inserted. Media, multiple blocks and unsuccessful
-results are not compressed by Tokenless. Report-mode failures keep the original
-SDK callback result; neither observation nor compression rolls back tool effects.
+`aw_replacement`. For a successful result with one text block, if
+`structuredContent.output` equals the string in `content[0].text`, the adapter
+declares both JSON pointers in `result_projection.text_paths`. The bridge checks
+that the replacement writes the same string to both fields and preserves the
+rest of the scanned JSON. A single text block without a matching output keeps
+its text-only projection. A text-only replacement drops stale structured output.
+
+On successful replacement, the bridge installs the complete detached JSON result
+on Pi's final event before subscribers receive it, including under `report`.
+This preserves checked metadata even when the tool mutates its original result
+during the scan. Pi uses the existing tool result message. Tokenless skips media,
+multiple blocks and unsuccessful results. Observation and compression cannot
+roll back a tool that has already executed.
 
 Each preparation reads the current `sessionManager.getSessionId()`, not the
 Agent's provider-cache `sessionId`. Each preparation creates a fresh UUID v4 `invocation_id`, used as the normalized
@@ -127,16 +163,26 @@ use model-produced identity, active-state reclamation and configurable concurren
 budgets; see [long sessions](resident-sdk.md). A denial before the final configured step explicitly
 closes the event without running remaining steps, including native invalid JSON,
 nonzero/signal exits and execution failures under `on_error:block`. A failure to
-close is reported and never changes a denial into an allow. A managed
-`tool.after` step whose Provider invocation fails under `on_error: report`
-receives a neutral reply: the audit already records the fault, the unchecked
-original result is kept, and the same session continues with its next prompt.
-Under `on_error: withhold_result`, audited Provider execution, timeout and
-response faults discard the complete result through the native SDK error path;
-the model and subscribers receive `AW post-tool check failed; result withheld by policy`, and
-the next prompt can use the same session. Before-tool faults, block faults,
-cancellation, identity and cleanup failures keep stopping the task. SDK cancellation or a
-local transport limit may terminate the helper before it can acknowledge close;
+close is reported and never changes a denial into an allow.
+
+A matching shadow opens the event for evaluation without granting approval or replacement authority.
+If the arguments exceed the registration limit, the bridge logs the missed evaluation.
+The bridge checks both event and step selectors before registering arguments.
+An event with no matching steps opens no Service journal. If any step matches,
+the Service receives the complete event in order and records individual skips.
+When neither tool event applies, it keeps local model and completion identity
+and lets the native tool run without sending its arguments to the Service.
+The managed CLI limit applies to the complete registration request, including the Scope handle.
+Only a local rejection before sending lets the next call reuse the registration sequence.
+If only the after event applies and arguments exceed the registration limit,
+the tool can still execute. A required result check then withholds the output.
+An oversized input that needs a before check blocks that call before execution.
+
+A failed matching replacement discards the whole result even under `report`.
+Pi returns a fixed tool error and can continue the same prompt or start another
+one in the session. A report-only observer fault preserves native delivery.
+Cancellation, invalid execution identity and unconfirmed cleanup still propagate.
+SDK cancellation or a local transport limit may terminate the helper before it can acknowledge close;
 any already opened event then reaches its original deadline or binding release,
 without extending its budget. This differs from an awaited policy denial.
 
@@ -148,16 +194,15 @@ Pi packages at the same stable version from 0.84.2 through 1.5.2, inclusive.
 All 24 published pairs passed the focused native final-event suite for the
 `Agent.processEvents` delivery boundary. Prereleases, mixed package versions
 and later releases cannot activate strict output until separately accepted.
-AW suppresses `tool_execution_update` for the entire target whenever any strict
-after route is configured, including tools outside that route's selectors. The
-native final event contains the adopted result; AW does not replay partial chunks.
-Targets without a strict after route retain native streaming and report-mode
-Tokenless behavior.
+On Pi versions with `Agent.processEvents`, AW suppresses `tool_execution_update`
+for calls selected by a strict check or a replacement. Other tools retain native streaming. The final event delivers the
+adopted result without replaying intermediate chunks.
 
-Before invoking Providers, AW clones the effective result after native callback
-overrides. Strict adoption returns detached fields and restores the full checked
-snapshot on Pi's newly allocated final envelope before dispatch. This covers
-nullish fallbacks and extra execute-result fields that Pi otherwise retains.
+Before invoking Providers, AW takes a detached JSON snapshot of the effective
+result after native callback overrides. Even when a strict check approves the
+original text, AW restores the full checked JSON snapshot on Pi's newly
+allocated final envelope before dispatch. This covers nullish fallbacks and extra
+execute-result fields that Pi otherwise retains.
 References held by tools or callbacks cannot change the scanned result during
 Provider calls, cleanup or final delivery.
 
@@ -165,8 +210,8 @@ PII risk uses the existing validated text replacement and preserves native statu
 and metadata. If inspection fails or the retained envelope contains sensitive
 fields, the SDK error path discards the entire original result and supplies the
 fixed placeholder. The private `aw_withheld` reply comes only from an audited
-Provider fault; native Hooks cannot forge it. Protocol, identity, cancellation and
-cleanup failures retain their managed task failure behavior.
+Provider fault; native Hooks cannot forge it. Invalid execution identity, cancellation and
+unconfirmed cleanup still stop managed execution.
 
 ## Callback protocol and verification
 
@@ -177,7 +222,7 @@ owned process group. Native command output may be empty or a JSON object with
 only boolean `block` and optional string `reason`; blocking is valid for
 `input.submit` and `tool.before`. Resident submissions invoke the same dialect
 through `aw scope --action invoke` with their private task handle.
-Approvals, input rewriting and native result rewriting are rejected. Nonzero or
+Native command replies that request approval or modify tool arguments or results are rejected. Nonzero or
 signal exits and invalid output use the configured failure action. A native Hook
 cannot forge `aw_replacement`; only an admitted final structured replacement step
 can emit it through the protected AW configuration.

@@ -280,6 +280,12 @@ failed item 导致 `success=false, exit_code=1`，但 `error_type` 为空，因�
 正常返回 `success=true, exit_code=0`，stdout 是 human-readable summary。当前 backend 不
 捕获 reader exception，异常按 middleware unhandled-error path 传播。
 
+[CURRENT] `agent-sec-cli events --summary` 的 human-readable hardening 合规率
+以最新含有效 `passed/total` 统计的 scan 为基线，
+只追加时间严格晚于该 scan 的 reinforce `fixed` 数；较早或同一时间的修复不重复累计。
+含可用统计的非零退出 scan 同样更新基线；无统计的失败 scan 不替代已有基线。
+此修正不改变上述 `data` 字段、事件总数、命令参数或 lifecycle 副作用。
+
 查询发生在本次 summary SecurityEvent 写入之前，因此 `data` 不包含本次 summary event；
 调用完成后 lifecycle 会新增一条 summary event。
 
@@ -291,10 +297,15 @@ failed item 导致 `success=false, exit_code=1`，但 `error_type` 为空，因�
 | --- | --- | --- |
 | `code` | string | `""`；空/纯空白产生 error verdict |
 | `language` | string | `bash`；恰好 `bash/python` |
-| `mode` | string | `regex`；`llm` 使用模型，其它当前值走 regex compatibility path |
+| `mode` | string | `regex`；V1 中 `llm`（大小写/首尾空白不敏感，`strip().lower()`）使用模型；其它未知值保留 regex compatibility path |
 
-未知字段当前忽略。新增实现应保留非 `llm` mode 的 regex 兼容行为，若未来收紧值域必须
-版本化并修改 CLI validation。
+未知字段当前忽略。V1 保留非 `llm` mode 的 regex 兼容行为；V2 已收紧 `mode` 值域：
+CLI 只接受 `regex`/`llm`，其它值在本地以退出码 1 返回
+`Error: Invalid mode '<value>'. Choose from: regex, llm`，daemon 对直接请求以
+`ErrInvalidMode` 投影 `invalid_argument`。
+
+当前 `mode` 归一（`strip().lower()`）为 `[CURRENT]` V1 可观察行为；V2 Rust 执行器只精确
+匹配 `regex`/`llm`，大小写或首尾空白变体按非法 mode 拒绝。归一化差异仍另行跟踪。
 
 ### 7.2 Data schema
 
@@ -322,7 +333,7 @@ verdict 值域严格为 `pass/warn/deny/error`；finding severity 只为 `warn/d
 regex rules 当前可能只产生 pass/warn，但 deny 是 custom/LLM rule 的合法值，不能删除。
 
 regex 模式扫描 Python 时，除 Python 规则外，还从 `os.system`、`os.popen` 以及受支持的
-`subprocess` 执行 API 中提取在第一个参数位置通过位置参数或对应关键字参数传入的直接
+`subprocess` 执行 API 中提取通过第一个位置参数或任意位置对应关键字参数传入的直接
 字符串命令，并复用 Bash 规则扫描该命令。关键字参数按 API 的 Python 签名匹配：`os.system` 使用
 `command`，`os.popen`、`subprocess.getoutput` 和 `subprocess.getstatusoutput` 使用 `cmd`，
 其余受支持的 `subprocess` API 使用 `args`。结果保留 Bash 规则原生的 `rule_id`、severity、
@@ -355,6 +366,16 @@ service backend/base URL/timeout 使用共享 model-service 配置。LLM mode �
 结果和 `llm-judge` finding；无法判定的输出产生 `error` verdict，summary 保留最多 120
 个字符的原始输出上下文。模型不可用或请求失败同样是 `error` verdict，不是 daemon
 protocol error。
+
+HTTP 200 的响应体还必须是已解析的 JSON chat 信封：顶层为对象、`message` 为对象、
+`message.content` 为字符串。响应体不是对象、缺少 `message` 或 `message` 不是对象、
+缺少 `content` 或 `content` 不是字符串时，同样产生 `error` verdict，但 summary 只
+报告信封中缺失或类型不符的部分及其 JSON 类型（例如
+`non-object chat response body: array`），不包含原始响应内容，也不会回退为空 summary。
+信封校验先于 verdict 解析，因此响应中出现 `PASS` 文本也不代表成功扫描。合法的字符串
+`content` 无法判定 verdict 时，仍保留最多 120 个字符的原始输出上下文。以上所有
+`error` 情况都沿用 success 为 false、exit_code 为 1、error_type 为 `CodeScanError`
+的 error 行，daemon RPC 信封本身仍成功返回；PASS/DENY 映射不变。
 
 ## 8. `prompt_scan`
 
@@ -725,11 +746,14 @@ root 注入依赖；agent-sec-cli 只处理终端交互和 RPC DTO，不读取�
 V2 使用 fancy-regex，回溯上限 1,000,000、循环预算 200 ms；不承诺 20 ms 中断单次匹配。
 100 条自定义发现之后首次省略命中会停止后续匹配。自定义规则直接采用 fancy-regex 原生语义；
 与 Python 不同本身不构成错误，invalid_regex 仅用于实际解析/编译/引擎限制或加载求值失败。
-检测语义版本 `scanner_version=2.1.2` 纳入规则标识，成功/失败报告及审计均保留；
+检测语义版本 `scanner_version=2.2.2` 纳入规则标识，成功/失败报告及审计均保留；
 内置 engine 为 regex_v2，自定义为 fancy_regex。2.0.0 修复空 claims JWT 的候选漏报，
 接受结构正确的大整数/深层 JSON；身份证统一 decimal 校验并支持全角 X，银行卡排除全零。
 2.0.1 与保留的 Python 检测器同步要求完整卡号表达式、支持网络的前缀/长度组合及 Luhn；
-非常规分组及不合法表达式内部的局部匹配被拒绝。格式范围和边界见
+非常规分组及不合法表达式内部的局部匹配被拒绝。2.2.1 在完整表达式校验失败时仅按空白
+切分并独立校验片段（校验前去掉片段末尾空格、连字符），只掩码能够独立通过校验的片段，
+连字符连接及其他不合法局部匹配仍被拒绝。Rust V2 从 2.2.2 起还能在相邻数字字段中
+识别最多五组的空格分组卡号，保留通过同样校验的最长完整卡号。格式范围和边界见
 [PII 用户指南](../../../../docs/user-guide/zh/agent-sec-core/pii-checker.md#支持的银行卡格式)。
 其他检测类型、置信度和脱敏格式保留，变化由共享卡号语料及独立质量用例定义。
 

@@ -30,6 +30,10 @@ pub(super) fn from_payload(payload: &[u8], dispatch: DispatchState) -> Option<Pr
             "Sysom.CreditsExhausted",
             ProviderFailureKind::QuotaExhausted,
         ),
+        "Sysom.EntitlementUnavailable" => (
+            "Sysom.EntitlementUnavailable",
+            ProviderFailureKind::Transport,
+        ),
         "SecurityTokenExpired" => (
             "SecurityTokenExpired",
             ProviderFailureKind::CredentialsExpired,
@@ -67,12 +71,39 @@ pub(super) fn from_payload(payload: &[u8], dispatch: DispatchState) -> Option<Pr
         ProviderFailureKind::ActivationRequired
             | ProviderFailureKind::CreditsPreparing
             | ProviderFailureKind::QuotaExhausted
-    ) {
+    ) || code == "Sysom.EntitlementUnavailable"
+    {
         dispatch
     } else {
         DispatchState::Unknown
     };
-    let request_id = ["request_id", "requestId", "RequestId"]
+    let request_id = request_id(&value);
+    Some(ProviderFailure {
+        code: code.into(),
+        kind,
+        dispatch,
+        request_id,
+    })
+}
+
+pub(super) fn json_response_failure(payload: &[u8], dispatch: DispatchState) -> ProviderFailure {
+    from_payload(payload, dispatch).unwrap_or_else(|| {
+        let mut failure = fixed(
+            "Sysom.ProviderFailure",
+            ProviderFailureKind::Other,
+            DispatchState::Unknown,
+        );
+        if payload.len() <= 64 * 1024 {
+            failure.request_id = serde_json::from_slice::<Value>(payload)
+                .ok()
+                .and_then(|value| request_id(&value));
+        }
+        failure
+    })
+}
+
+fn request_id(value: &Value) -> Option<String> {
+    ["request_id", "requestId", "RequestId"]
         .iter()
         .find_map(|key| value.get(*key).and_then(Value::as_str))
         .filter(|id| {
@@ -82,13 +113,7 @@ pub(super) fn from_payload(payload: &[u8], dispatch: DispatchState) -> Option<Pr
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b))
         })
-        .map(str::to_owned);
-    Some(ProviderFailure {
-        code: code.into(),
-        kind,
-        dispatch,
-        request_id,
-    })
+        .map(str::to_owned)
 }
 
 pub(super) fn fixed(
@@ -105,6 +130,7 @@ pub(super) fn fixed(
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
     #[test]
@@ -165,4 +191,5 @@ mod tests {
             assert!(from_payload(body, DispatchState::Unknown).is_none());
         }
     }
+}
 }

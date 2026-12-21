@@ -10,7 +10,7 @@ use std::time::Duration;
 const MAX_CONTEXT_BYTES: usize = 32 * 1024;
 const MAX_BUSINESS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REQUEST_FRAME_BYTES: usize = MAX_BUSINESS_BYTES + MAX_CONTEXT_BYTES;
-const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Version constant for `TraceCarrierV1` (`1`).
 pub const TRACE_CARRIER_VERSION_V1: u8 = 1;
@@ -107,7 +107,7 @@ pub enum DaemonResponse {
 fn is_supported_action_method(method: &str) -> bool {
     matches!(
         method,
-        "action.code_scan" | "action.prompt_scan" | "action.pii_scan"
+        "action.code_scan" | "action.prompt_scan" | "action.pii_scan" | "session.bind"
     )
 }
 
@@ -216,9 +216,20 @@ pub fn call(
     }
     let request = build_request(method, params, trace_context)?;
     let (encoded, _) = encode_bounded_request(&request)?;
+    exchange(socket, &encoded, timeout)
+}
+
+pub(super) fn exchange(
+    socket: &Path,
+    encoded: &[u8],
+    timeout: Duration,
+) -> Result<Value, &'static str> {
+    if timeout.as_millis() == 0 {
+        return Err("deadline_exceeded");
+    }
     let line = uds::exchange(
         socket,
-        &encoded,
+        encoded,
         timeout,
         expected_daemon_uid(),
         MAX_RESPONSE_FRAME_BYTES,

@@ -14,14 +14,29 @@ SKILL.md 指导:
     在执行 check_docs.py 前，AI 应先调用此脚本确保环境就绪
 """
 
+from __future__ import annotations
+
+import os
 import subprocess
 import sys
 import shutil
+import time
 from pathlib import Path
+from typing import Dict, Optional, Sequence, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+
+def _abspath_path(path: Path) -> Path:
+    """Normalize a path to absolute form without resolving symlinks."""
+    return Path(os.path.abspath(os.fspath(path)))
 
 
 # 用户缓存目录
-USER_CACHE_DIR = Path.home() / ".cache" / "anolisa"
+USER_CACHE_DIR = _abspath_path(Path.home()) / ".cache" / "anolisa"
 
 # 文档缓存目录
 CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
@@ -29,26 +44,159 @@ CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
 # 虚拟环境目录
 VENV_DIR = USER_CACHE_DIR / ".venv"
 
+# 需要校验安全性的虚拟环境受管子目录
+VENV_MANAGED_SUBDIRS = ("bin", "lib", "lib64", "include", "share", "Scripts")
+
 # 需要安装的依赖
 DEPENDENCIES = ["requests", "beautifulsoup4", "markdownify"]
+
+# 子进程超时配置（秒）
+VENV_CREATE_TIMEOUT = 60
+PIP_INSTALL_TIMEOUT = 120
+VENV_LOCK_TIMEOUT = 120.0
+INHERITED_LOCK_FD_ENV = "ANOLISA_GUIDE_LOCK_FD"
+
+
+def acquire_dir_lock(lock_dir: Path, timeout: Optional[float] = None) -> Tuple[Optional[int], bool]:
+    if fcntl is None:
+        return -1, False
+    deadline = time.monotonic() + max(0.0, VENV_LOCK_TIMEOUT if timeout is None else timeout)
+    waited = False
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    target = _abspath_path(lock_dir)
+    while True:
+        fd = os.open(str(target), flags)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd, waited
+        except BlockingIOError:
+            os.close(fd)
+        except Exception:
+            os.close(fd)
+            raise
+        if time.monotonic() >= deadline:
+            return None, True
+        waited = True
+        time.sleep(0.05)
+
+
+def inherited_dir_lock_matches(lock_dir: Path, env_var: str = INHERITED_LOCK_FD_ENV) -> bool:
+    raw = os.environ.get(env_var, "").strip()
+    if not raw.isdigit():
+        return False
+    target = _abspath_path(lock_dir)
+    try:
+        fs, ds = os.fstat(int(raw)), os.lstat(str(target))
+    except (OSError, OverflowError, ValueError):
+        return False
+    return fs.st_dev == ds.st_dev and fs.st_ino == ds.st_ino
+
+
+def release_dir_lock(fd) -> None:
+    if fd is not None and fd >= 0:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _inspect_dir_path(path: Path) -> Tuple[bool, Optional[OSError]]:
+    """Return (is_unsafe, stat_error) for a managed directory path, failing closed on OSError."""
+    try:
+        return path.is_symlink() or (path.exists() and not path.is_dir()), None
+    except OSError as exc:
+        return True, exc
+
+
+def _has_safe_venv_dirs() -> bool:
+    """Return True when VENV_DIR, its parent, and its bin subdirectory are real directories."""
+    try:
+        return all(not p.is_symlink() and p.is_dir() for p in (VENV_DIR.parent, VENV_DIR, VENV_DIR / "bin"))
+    except OSError:
+        return False
+
+
+def _probe_unsafe_venv_subdirs(venv_dir: Path) -> bool:
+    for name in VENV_MANAGED_SUBDIRS:
+        subdir = venv_dir / name
+        if subdir.is_symlink():
+            if name == "lib64":
+                try:
+                    target = os.readlink(str(subdir))
+                except OSError:
+                    return True
+                lib_dir = venv_dir / "lib"
+                if target == "lib" and not lib_dir.is_symlink() and (not lib_dir.exists() or lib_dir.is_dir()):
+                    continue
+            return True
+        if subdir.exists() and not subdir.is_dir():
+            return True
+    cfg_path = venv_dir / "pyvenv.cfg"
+    return cfg_path.is_symlink() or (cfg_path.exists() and cfg_path.is_dir())
+
+
+def _has_unsafe_venv_subdirs(venv_dir: Path) -> bool:
+    """Return True if a managed venv subdir or pyvenv.cfg is an unsafe symlink, wrong type, or inaccessible."""
+    try:
+        return _probe_unsafe_venv_subdirs(venv_dir)
+    except OSError:
+        return True
+
+
+def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
+    """Return True if cache_dir or any managed parent is a symlink, non-directory, or inaccessible."""
+    candidates = [cache_dir, cache_dir.parent]
+    try:
+        rel = cache_dir.relative_to(base_dir)
+        current = base_dir
+        candidates.append(current)
+        for part in rel.parts:
+            current = current / part
+            candidates.append(current)
+    except ValueError:
+        pass
+    return any(_inspect_dir_path(path)[0] for path in candidates)
+
+
+ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
+ISOLATED_PIP_OVERRIDE_ENV_VARS = (
+    "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS",
+)
+
+
+def _isolated_venv_env(strip_pip_overrides: bool = False) -> Dict[str, str]:
+    """Return a copy of os.environ with venv-breaking Python/pip overrides removed."""
+    env = dict(os.environ)
+    for key in ISOLATED_PYTHON_ENV_VARS:
+        env.pop(key, None)
+    if strip_pip_overrides:
+        for key in ISOLATED_PIP_OVERRIDE_ENV_VARS:
+            env.pop(key, None)
+    return env
 
 
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
-    if not VENV_DIR.exists():
+    if not _has_safe_venv_dirs():
         return False
-    
-    venv_python = VENV_DIR / "bin" / "python"
-    if not venv_python.exists():
+
+    venv_python = get_venv_python()
+    try:
+        if not venv_python.exists():
+            return False
+    except OSError:
         return False
-    
+
     # 尝试导入依赖
     try:
         result = subprocess.run(
-            [str(venv_python), "-c", 
+            [str(venv_python), "-c",
              "import requests, bs4, markdownify"],
             capture_output=True,
-            timeout=5
+            timeout=5,
+            cwd=str(VENV_DIR),
+            env=_isolated_venv_env(),
         )
         return result.returncode == 0
     except Exception:
@@ -57,29 +205,70 @@ def check_venv() -> bool:
 
 def create_venv() -> bool:
     """创建虚拟环境"""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    
-    result = subprocess.run(
-        [sys.executable, "-m", "venv", str(VENV_DIR)],
-        capture_output=True
-    )
-    
+    if (
+        _inspect_dir_path(VENV_DIR.parent)[0]
+        or _inspect_dir_path(VENV_DIR)[0]
+        or _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR)
+    ):
+        return False
+
+    try:
+        venv_exists = VENV_DIR.exists()
+    except OSError:
+        return False
+
+    if venv_exists and _has_unsafe_venv_subdirs(VENV_DIR):
+        return False
+
+    try:
+        VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+
+    cmd = [sys.executable, "-m", "venv"]
+    if venv_exists:
+        cmd.append("--clear")
+    cmd.append(str(VENV_DIR))
+
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=VENV_CREATE_TIMEOUT,
+            cwd=str(VENV_DIR.parent),
+            env=_isolated_venv_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
     return result.returncode == 0
 
 
 def install_dependencies() -> bool:
     """安装依赖"""
-    venv_pip = VENV_DIR / "bin" / "pip"
-    
-    if not venv_pip.exists():
+    if not _has_safe_venv_dirs():
         return False
-    
-    result = subprocess.run(
-        [str(venv_pip), "install", "--quiet", "--disable-pip-version-check"] + DEPENDENCIES,
-        capture_output=True,
-        timeout=120
-    )
-    
+
+    venv_python = get_venv_python()
+    try:
+        if not venv_python.exists():
+            return False
+    except OSError:
+        return False
+
+    try:
+        result = subprocess.run(
+            [str(venv_python), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
+            + DEPENDENCIES,
+            capture_output=True,
+            timeout=PIP_INSTALL_TIMEOUT,
+            cwd=str(VENV_DIR),
+            env=_isolated_venv_env(strip_pip_overrides=True),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
     return result.returncode == 0
 
 
@@ -88,14 +277,30 @@ def get_venv_python() -> Path:
     return VENV_DIR / "bin" / "python"
 
 
-def main():
+def _report_error(message: str) -> None:
+    """Write a failure diagnostic to stderr so callers like check_docs capture it."""
+    print(f"[失败] {message}", file=sys.stderr)
+
+
+def _ensure_safe_parent_dir(parent_dir: Path) -> None:
+    """Abort with a stderr diagnostic when VENV_DIR's parent is unsafe or unreadable."""
+    unsafe_parent, parent_err = _inspect_dir_path(parent_dir)
+    if parent_err is not None:
+        _report_error(f"无法访问虚拟环境父目录: {parent_dir} ({parent_err})")
+        sys.exit(1)
+    if unsafe_parent:
+        _report_error(f"虚拟环境父目录不安全: {parent_dir}")
+        sys.exit(1)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
     import argparse
     
     parser = argparse.ArgumentParser(description="创建虚拟环境")
     parser.add_argument("--check", action="store_true", help="仅检查状态")
     parser.add_argument("--force", action="store_true", help="强制重建")
     
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     
     # 仅检查
     if args.check:
@@ -106,9 +311,38 @@ def main():
             print("NOT_READY")
             sys.exit(1)
     
+    if not args.force and check_venv():
+        print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
+        sys.exit(0)
+    _ensure_safe_parent_dir(VENV_DIR.parent)
+    try:
+        VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd, _ = acquire_dir_lock(VENV_DIR.parent)
+    except OSError as e:
+        _report_error(f"无法锁定或创建虚拟环境父目录: {e}")
+        sys.exit(1)
+    if lock_fd is None:
+        _report_error(f"虚拟环境正被其他进程更新，等待超时: {VENV_DIR}")
+        sys.exit(1)
+    try:
+        _run_locked_setup(args)
+    finally:
+        release_dir_lock(lock_fd)
+
+
+def _run_locked_setup(args):
     # 强制重建
-    if args.force and VENV_DIR.exists():
-        shutil.rmtree(VENV_DIR)
+    if args.force:
+        _ensure_safe_parent_dir(VENV_DIR.parent)
+        try:
+            if VENV_DIR.is_symlink() or VENV_DIR.exists():
+                if VENV_DIR.is_symlink() or VENV_DIR.is_file():
+                    VENV_DIR.unlink()
+                else:
+                    shutil.rmtree(VENV_DIR)
+        except OSError as e:
+            _report_error(f"无法清理旧虚拟环境: {e}")
+            sys.exit(1)
     
     # 检查是否已就绪
     if check_venv():
@@ -118,15 +352,19 @@ def main():
     # 创建虚拟环境
     print(f"[创建] {VENV_DIR}")
     if not create_venv():
-        print("[失败] 创建虚拟环境失败")
+        _report_error("创建虚拟环境失败")
         sys.exit(1)
     
     # 安装依赖
     print(f"[安装] {', '.join(DEPENDENCIES)}")
     if not install_dependencies():
-        print("[失败] 安装依赖失败")
+        _report_error("安装依赖失败")
         sys.exit(1)
-    
+
+    if not check_venv():
+        _report_error("安装后无法导入虚拟环境依赖")
+        sys.exit(1)
+
     # 输出 Python 路径供后续使用
     print(f"[完成] {get_venv_python()}")
     sys.exit(0)

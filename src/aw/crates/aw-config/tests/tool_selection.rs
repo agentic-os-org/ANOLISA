@@ -26,7 +26,7 @@ fn selectors_preserve_explicit_configuration_for_every_step_protocol() {
     for (protocol, step) in [
         ("aw-hook/v1alpha1", json!({"effects":["block"]})),
         (
-            "aw-provider/v1alpha1",
+            "aw-provider/v1alpha2",
             json!({"operation":"check","effects":["block"]}),
         ),
         ("native-hook/v1alpha1", json!({"native":{}})),
@@ -34,6 +34,7 @@ fn selectors_preserve_explicit_configuration_for_every_step_protocol() {
         for selectors in [
             json!(["*"]),
             json!(["bash", "file_read", "file_write"]),
+            json!(["native:pi:*"]),
             json!([
                 "native:pi:custom:name",
                 "native:claude-sdk:mcp__files__send"
@@ -128,11 +129,34 @@ fn native_selectors_use_adapter_union_across_shared_agent_targets() {
 }
 
 #[test]
+fn agent_selectors_reject_undeclared_targets_at_event_and_step_levels() {
+    let validator = Validator::new().unwrap();
+    for path in [
+        "/spec/events/tool.before",
+        "/spec/events/tool.before/steps/0",
+    ] {
+        let mut value = document();
+        let selected = value.pointer_mut(path).unwrap();
+        selected["match"] = json!({"agents":["qoder", "typo"]});
+        let error = validator
+            .parse(&serde_json::to_vec(&value).unwrap())
+            .err()
+            .expect("unknown target must fail validation");
+        assert!(matches!(error, Error::Invariant { path: actual, .. }
+            if actual == format!("{path}/match/agents/1")));
+    }
+}
+
+#[test]
 fn invalid_selectors_are_rejected_even_on_disabled_steps() {
     let validator = Validator::new().unwrap();
     for enabled in [true, false] {
         for selector in [
             json!({}),
+            json!({"agents":[]}),
+            json!({"agents":["qoder","qoder"]}),
+            json!({"agents":["*"]}),
+            json!({"agents":"qoder"}),
             json!({"tools":[]}),
             json!({"tools":["*","bash"]}),
             json!({"tools":["bash","bash"]}),
@@ -155,4 +179,31 @@ fn invalid_selectors_are_rejected_even_on_disabled_steps() {
             );
         }
     }
+}
+
+#[test]
+fn native_wildcard_retains_its_owner_and_intersects_exact_native_names() {
+    use aw_config::requirements::{matches_tool_selector, selectors_overlap};
+    let wildcard = ["native:qoder:*".to_owned()];
+    let exact = ["native:qoder:Bash".to_owned()];
+    assert!(selectors_overlap(&wildcard, &exact, "qoder"));
+    assert!(!selectors_overlap(&wildcard, &exact, "pi"));
+    assert!(matches_tool_selector(
+        &wildcard[0],
+        Some("qoder"),
+        Some("bash"),
+        Some("Bash")
+    ));
+    assert!(!matches_tool_selector(
+        &wildcard[0],
+        Some("pi"),
+        Some("bash"),
+        Some("Bash")
+    ));
+    assert!(!matches_tool_selector(
+        &wildcard[0],
+        Some("qoder"),
+        Some("bash"),
+        None
+    ));
 }

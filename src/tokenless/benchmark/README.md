@@ -26,7 +26,7 @@ One subdirectory per layer of the four-layer tokenless benchmark plan:
 L1–L3 are standalone Cargo workspaces (each with its own `Cargo.toml` carrying an
 empty `[workspace]` table) kept out of the main tokenless workspace on purpose.
 **L4 is not a Cargo workspace**: it drives an agent against real repositories, so
-its harness is the Python runner in [`src/benchmark/swe-runner`](../../benchmark/swe-runner)
+its harness is the Python runner in [`benchmark/swe-runner`](../../../benchmark/swe-runner)
 plus docker, and it borrows only the naming and reporting conventions. See the
 per-layer `README.md` files for build/run instructions and methodology.
 
@@ -40,3 +40,9 @@ reports are run/machine-specific artifacts and are never committed — regenerat
 them locally or attach them to the PR as CI artifacts. The suite-wide
 [`.gitignore`](.gitignore) is the backstop, so a new layer cannot leak reports
 before someone remembers to add its own rules.
+
+Generate final results for any subset of L1–L4 with the offline
+[report reader](reporting/README.md). It takes explicitly selected measurement
+files, produces a Tokenless-only report and a two-product comparison, and keeps
+unrun layers, unverified scores and missing billing visible. It does not run a
+model, infer prices, or publish host identities from input metadata.

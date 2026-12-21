@@ -3,6 +3,7 @@
 mod audit_export;
 mod cli;
 mod command;
+mod configuration;
 mod output;
 mod package;
 
@@ -41,12 +42,16 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
         install_stop_signals()?;
     }
     if command == "inspect" {
-        args.check(&["--config", "--json"], false)?;
+        args.check(&["--config", "--binding", "--json"], false)?;
         let config = PathBuf::from(args.required("--config")?);
         if !config.is_absolute() || !args.flags.contains_key("--json") {
             return Err("inspect requires --config ABS_FILE --json".into());
         }
-        let bytes = cli::read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
+        let bytes = configuration::load(
+            &config,
+            args.flags.get("--binding").map(std::path::Path::new),
+        )?
+        .bytes;
         let context = aw_host::ProcessContext {
             cwd: std::env::current_dir()?,
             environment: std::env::vars_os().collect(),
@@ -81,46 +86,28 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
     }
     let flags = &args.flags;
     let allowed: &[&str] = match command {
-        "validate" => &["--config", "--against"],
-        "serve" => &["--config", "--state-dir"],
-        "status" | "stop" => &["--socket", "--config"],
+        "serve" => &["--config", "--state-dir", "--binding"],
+        "status" | "stop" => &["--socket", "--config", "--binding"],
         "request" => &["--socket", "--timeout-ms"],
         _ => return Err("unknown command".into()),
     };
     args.check(allowed, false)?;
     let required = |name: &str| args.required(name);
     match command {
-        "validate" if flags.contains_key("--against") => {
-            let validator = aw_config::Validator::new()?;
-            let load = |path: &str| -> cli::Result<_> {
-                let bytes = cli::read_file(path, aw_config::MAX_DOCUMENT_BYTES)?;
-                Ok(validator.parse(&bytes)?)
-            };
-            let candidate =
-                load(required("--config")?).map_err(|error| format!("candidate: {error}"))?;
-            let baseline =
-                load(required("--against")?).map_err(|error| format!("baseline: {error}"))?;
-            baseline.validate_policy_update(&candidate)?;
-            let projected_out_steps = output::projection::collect(&candidate)?;
-            println!("policy update scope valid; runtime activation is not checked");
-            output::projection::human(&projected_out_steps, &mut std::io::stdout().lock())?;
-        }
-        "validate" | "serve" => {
-            let mut bytes = Vec::new();
-            std::fs::File::open(required("--config")?)?
-                .take(4 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)?;
-            if command == "validate" {
-                let config = aw_config::Validator::new()?.parse(&bytes)?;
-                let projected_out_steps = output::projection::collect(&config)?;
-                println!("configuration valid");
-                output::projection::human(&projected_out_steps, &mut std::io::stdout().lock())?;
-            } else {
-                let server = Server::bind(bytes, PathBuf::from(required("--state-dir")?))?;
-                install_stop_signals()?;
-                eprintln!("AW service listening on {}", server.socket_path().display());
-                server.run(&STOP)?;
-            }
+        "serve" => {
+            let bytes = configuration::load(
+                std::path::Path::new(required("--config")?),
+                flags.get("--binding").map(std::path::Path::new),
+            )?
+            .bytes;
+            let server = Server::bind(bytes, PathBuf::from(required("--state-dir")?))?;
+            install_stop_signals()?;
+            eprintln!("AW service listening on {}", server.socket_path().display());
+            eprintln!(
+                "AW semantic endpoint {}",
+                server.semantic_socket_path().display()
+            );
+            server.run(&STOP)?;
         }
         _ => {
             let budget: u64 = flags
@@ -146,7 +133,7 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
                 }
             };
             let expires = Instant::now() + Duration::from_millis(budget);
-            let client = cli::connect_service(args, expires)?;
+            let client = cli::connect_endpoint(args, expires, flags.contains_key("--binding"))?;
             let result = client.call(operation, expires)?;
             if command == "stop" {
                 if let Some(config) = args.flags.get("--config") {

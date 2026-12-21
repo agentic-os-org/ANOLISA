@@ -26,7 +26,7 @@ daemon 独立于前台 Agent。服务执行记录不能认证 Agent 已采用响
 安全引擎规则。
 
 
-接入循环同时监听服务 socket 和 owner 的 pidfd，按最近的确认、桥接有效期截止时间
+接入循环同时监听两处服务 socket 和 owner 的 pidfd，按最近的确认、桥接有效期截止时间
 安排等待，并保留原有 5 ms 外部取消检查上限。owner 检查复用 procfs 目录描述符，
 继续核验实时 UID 和 PID namespace；pidfd 固定进程生命周期，免去每次重新打开、
 解析 `/proc/<pid>/stat`。建立监听时重新核验原身份；pidfd 不可用时沿用原 procfs
@@ -35,14 +35,37 @@ daemon 独立于前台 Agent。服务执行记录不能认证 Agent 已采用响
 进行中的轮询持有监测描述符，清理在最后一个持有者结束后关闭描述符，重放记录
 继续保留至本次服务退出。
 
+## 端点
+
+同一个 daemon 在私有状态目录发布两个 Unix socket。`aw.sock` 供管理端使用，处理实例
+准备、策略更新、Service 停止、审计读取和 CLI 挂载请求。`io.sock` 供 Agent 与 SDK 使用，
+提供协议发现、经对端核验的 SDK 登记与确认、任务 Scope 和语义回调。管理请求在语义端点
+入口返回 `management_endpoint_required`，发现响应仅公布协议版本。运行清单和审计仍从
+`aw.sock` 读取。
+
+将 `aw.sock` 和服务状态目录保留在管理环境中。`aw.sock` 是完全受信的管理凭据，
+能访问状态目录的同 UID 进程共享这一信任。只有部署仅暴露 `io.sock` 而不暴露 `aw.sock`
+（例如应用使用独立文件系统命名空间）时，两个端点才构成不同的信任边界。
+Service 读取 Unix 同 UID 对端凭据并固定进程代次。SDK 回调和任务请求由
+所属进程直接发送，原生 Hook 传输及 native factory 的就绪/释放按已记录的进程祖先关系核验。SDK 登记使用服务准入的
+配置快照。若语义端点的 SDK 登记请求携带配置，字节须与 daemon 启动快照一致。
+SDK 消息格式沿用 `aw-service/v1alpha7`。
+异常关停后，在原私有状态目录重启服务以保留审计日志。
+
 ## 本地协议
 
 [wire.rs](../../../../crates/aw-service/src/wire.rs) 定义实验性协议
 `aw-service/v1alpha7`。第 6 版 daemon 缺少调用生产者登记和回收，连接发现阶段即拒绝。
 第 5 版 task-scope daemon 缺少 `unbind` 的完整原生请求空闲检查，
-连接发现阶段即拒绝。该协议与 Provider 的 stdio 协议 `aw-provider/v1alpha1` 分开。
-每条连接承载一个带长度前缀的 JSON 请求及一个响应，每帧上限为 8 MiB。原生 stdin 和归一化事件各自仍受 1 MiB 限制；
-帧空间包含字节数组编码为 JSON 后的膨胀。
+连接发现阶段即拒绝。该协议与 Provider 的 stdio 协议 `aw-provider/v1alpha2` 分开。
+每条连接承载一个带长度前缀的 JSON 请求及一个响应。每帧上限为 9 MiB。
+解码器允许每帧最多嵌套 40 层，最多包含 1,638,402 个 JSON 值。
+每个标量、数组和对象各计一个值，根节点也计入总数。每帧的预算由三部分组成。
+
+- 1 MiB 原生输入占用 1,048,577 个值，每个字节各计一个值，数组本身也计一个值。
+- 归一化事件单独受 1 MiB 限制。计入 JSON 语法后，每增加一个值平均至少需要
+  2 字节，因此为事件预留 1,048,576 / 2 + 1 = 524,289 个值。
+- RPC 信封、环境和诊断信息另有 65,536 个值的余量。
 
 请求包含 `api_version`、`identity`、`deadline_ns` 和 `operation`。
 `Client::connect_with_status` 同时返回经过认证的发现状态与保留身份的客户端。
@@ -65,14 +88,14 @@ daemon 独立于前台 Agent。服务执行记录不能认证 Agent 已采用响
 
 | `operation.method` | 信封以外的输入 | 结果 |
 | --- | --- | --- |
-| `status` | 无 | PID、资源数量、审计健康状态及尚未验证的采用状态 |
+| `status` | 无 | PID、`semantic_endpoint`、资源数量、审计健康状态及尚未验证的采用状态 |
 | `bind` | `target`、可信 `capabilities`、绝对 `cwd`、完整 `environment` | 服务签发的 `instance_id`、身份和准备阶段 `audit_key` |
 | `own_instance` | `instance_id`、launcher `pid` | 不可变进程归属和审计 key |
 | `open_scope` | 根 `parent_id`、launcher 自身或其后代 worker `pid`、绝对 `cwd`、完整 `environment` | 继承根策略、独立完成准入的任务 binding |
 | `acknowledge_scope` | 任务 `instance_id` | 准备完成五秒内确认句柄交接，再允许回调 |
 | `unbind` | `instance_id` | 在全部事件关闭后释放绑定 |
 | `release_instance` | `instance_id` | 取消并等待本实例清理，再释放绑定，不停止共享服务 |
-| `open_event` | `instance_id`、归一化 `event` | 事件 ID、实例 ID 和已准入步骤 ID |
+| `open_event` | `instance_id`、归一化 `event`、tool.after 的可选 `result_status` | 事件 ID、实例 ID 和已准入步骤 ID |
 | `enable_submissions` | `instance_id`，首个输入声明之前 | 启用递增输入轮次，关闭后回收明细 |
 | `close_input_event` | `instance_id`、`session_id`、`turn_id` | 取消并排空输入事件；顺序协议绑定回收关联明细 |
 | `open_hook_event` | `instance_id`、归一化 `event`、原始 `native_input` 字节 | 共享原生事件句柄，后续回调沿用原截止时间 |
@@ -85,6 +108,12 @@ daemon 独立于前台 Agent。服务执行记录不能认证 Agent 已采用响
 | `freeze_context` | `event_id`、`instance_id`、原始 `candidate_revision` | 一个不可变有界证据上下文，不执行步骤 |
 | `audit` | 准备阶段或事件的 `key` | 已验证的持久记录信封和 `terminal` 标志 |
 | `stop` | 无 | 确认收到停止请求；进程退出才表示清理完成 |
+
+普通工具完成事件通过 `open_event` 操作层的类型化 `result_status`，或已有的
+`event.tool.result_projection.status` 上报状态。服务校验上报状态与可识别原生完成
+回调的一致性，并在确认打开前持久化 ExecutionEvent。使用操作层字段时须具备有效的
+公共元数据。仅使用投影的请求在缺少公共元数据时仍可执行 Provider，并记录审计缺口。
+完整输入要求和可运行示例见[完成事件审计](../../../../../../docs/developer-guide/zh/aw/reference/cli.md#普通-rpc-完成事件审计)。
 
 提交事件在实例内按 `(input.submit, session_id, turn_id)` 关联，与工具调用账本独立。
 事件包含 `input.text`，不带 `tool`。同轮步骤回调保留首次输入、原生字节和截止时间；
@@ -276,7 +305,11 @@ Linux `CLOCK_MONOTONIC` 截止时间覆盖连接建立和消息传输，一次�
 注册表无需同时存放所有者与借用它的 Event，也不需要自引用结构。
 
 并发限制通过 spec.daemon.limits 配置，默认值和用量见上文。每个 binding 跨事件合计最多 64 个配置步骤。
-全部活动连接（含控制 RPC）占用共享连接额度；额度用满后，额外 16 条连接只接纳控制/清理操作。
+全部活动连接（含控制 RPC）占用共享连接额度。服务为控制和清理操作额外预留 16 个工作线程。
+`io.sock` 最多可使用其中 8 个，仍在读取首帧的线程也计入上限。
+普通请求达到连接上限时，语义客户端仍可查询状态和关闭事件。
+即使慢速语义连接占满这些槽位，仍有至少 8 个工作线程专供 `aw.sock` 使用。
+解码后，服务只允许控制和清理操作超出共享连接额度。
 过载明确失败，不隐式重试或重新开执行预算。
 
 ## 审计与结果不确定的调用
@@ -308,7 +341,7 @@ Provider 和请求 ID、时长、字节数以及执行状态。不记录工具�
 同一用户的其他进程。
 
 显式 `spec.daemon.state_dir` 和 `spec.daemon.endpoint` 必须匹配选定目录与
-socket。`auto` 将路径选择交给启动方，`aw serve` 仍要求 `--state-dir`。
+socket。`auto` 将路径选择交给启动方，`aw service serve` 仍要求 `--state-dir`。
 `aw run` 实现按需启动，`external` 要求已有服务。两个路径均为 `auto` 时，启动器
 选择 `$XDG_RUNTIME_DIR/aw/<revision-prefix>`；未设置运行目录变量时使用
 `/tmp/aw-UID/<revision-prefix>`。显式提供的运行目录必须已存在、属于当前用户并
@@ -318,24 +351,30 @@ Service 启动文档校验一次，资源限额和证据源初始化共用该不
 证据校验与公开审计投影共用进程内编译的契约 Registry。新 binding 和策略更新
 仍分别校验自身文档并完成 Provider 准入，不缓存就绪状态或策略判定。
 
+创建或刷新连接记录时，CLI 在调用方的剩余预算内等待配置路径锁，持锁读取记录、
+选择或启动服务并写回新身份。直接重启或独立运行的服务子进程可能在持有 `service.lock`
+期间暂时移除 `aw.sock`。切换到其他端点前，CLI 先取得原服务的既有锁，复查 socket
+仍然缺失，并持锁至切换完成。等待 SDK 发现或执行 Agent 前会释放两把锁。
+
 启动阶段持有状态目录专属的私有锁，并写入不可变配置快照。新服务使用独立 session、
 空 stdin/stdout 和私有 stderr 日志。已有服务通过身份及审计健康检查后才复用；
-未知或遗留端点不会被静默替换，启动失败只清理本次创建的子进程。不安装 supervisor。
+连接被拒且启动器能取得既有服务锁时，可启动新子进程执行恢复。启动失败只清理本次创建的子进程。不安装 supervisor。
 `status`、`stop` 可通过 `--config FILE` 使用同一解析器，也可使用显式 socket。
 
 前台启动器拥有自己生成的配置和绑定文件。Agent 退出后调用 `release_instance`，
 取消并等待本实例清理，移除自身文件，其他实例与 daemon 继续运行。释放超时会让
 实例保持清理状态并拒绝新事件；后续 release 可完成清理，不重新执行事件。
 
-`Server` 不安装信号处理器，由接入方提供取消标志。`aw serve` CLI 处理
+`Server` 不安装信号处理器，由接入方提供取消标志。`aw service serve` CLI 处理
 SIGINT/SIGTERM，取消活跃工作并等待连接和事件 worker。成功的 `stop` 响应仅确认
 收到请求，必须等待前台进程退出才能认定关闭完成。执行器清理和文件系统同步不
 提供硬实时保证。
 
-正常关闭只删除该服务创建且 inode 仍匹配的 socket，保留 `service.lock` 和
-`journal/`。强制终止后遗留的 socket 会使下一次启动明确报错。先确认上一个服务
-进程已经退出，再显式删除其所属的 `aw.sock`；不要删除活跃服务的 socket 或锁文件。
-使用同一目录重启会保留审计历史，并产生新的 generation。
+正常关闭会删除服务创建的 socket 并保留 `service.lock` 和 `journal/`。
+强制退出后，直接启动和按需启动均可恢复 `aw.sock` 和 `io.sock`。服务须取得既有锁文件的
+排他 flock，该文件须为当前用户所有、权限 0600 且只有一个硬链接的普通文件。每个已存在的端点
+须为拒绝连接、当前用户所有且权限 0600 的 Unix socket。恢复后产生新的服务身份，
+审计历史保留，中断事件维持未完成状态。
 
 ## 源码入口
 
@@ -360,7 +399,7 @@ reason code，false 不请求效果，保留关联、共享预算、一次调用
 CLI 组合入口在 core 制品内仍提供 `aw policy`，作为内置 stdio Provider 桥接。
 命令读取标准化事件并返回一个 JSON 布尔值，私有配置声明命中后的
 `observe`/`block` effect，服务不内置安全引擎或业务规则。桥接实现现有三个
-Provider 方法并回显关联 invoke 的摘要。这些字段保留在 `aw-provider/v1alpha1`
+Provider 方法并回显关联 invoke 的摘要。这些字段保留在 `aw-provider/v1alpha2`
 中，不暴露给用户命令。摘要绑定内容，不认证 Provider 身份。
 
 命令复用 `aw-exec` 的字面 argv、固定工作目录、Host 选定环境、限制和自有进程

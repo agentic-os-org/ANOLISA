@@ -17,6 +17,9 @@ use thiserror::Error;
 
 use crate::commands::common;
 use crate::commands::state_view::{ScopedInstalledObject, StateScope, StateView};
+use crate::commands::tier1::install::rpm_package_candidates_with_index;
+use crate::repo_config::BackendConfig;
+use crate::resolution::ComponentIndex;
 
 /// Selects which visible state records a read-only consumer observes.
 #[derive(Clone, Copy)]
@@ -180,6 +183,55 @@ pub(crate) fn absent_snapshot(
         component: component.to_string(),
         source,
     })
+}
+
+/// A system RPM the host has installed but ANOLISA state does not record (§8).
+///
+/// rpmdb is the authority for that fact, so every read-only consumer resolves
+/// it here and projects its own record: `status` and `doctor` must not reach
+/// opposite conclusions about the same component's installedness.
+#[derive(Debug, Clone)]
+pub(crate) struct ObservedRpm {
+    /// Canonical component identity the package was resolved from.
+    pub(crate) component: String,
+    /// Package name rpmdb reported.
+    pub(crate) package: String,
+    /// Full EVR of the installed package.
+    pub(crate) evr: String,
+    /// Repo/label that supplied the package, when it could be determined.
+    pub(crate) source_repo: Option<String>,
+}
+
+/// Resolve the observed RPM behind a component absent from ANOLISA state.
+///
+/// Returns `None` when no candidate is installed or the host has no rpm
+/// tooling — the caller keeps its `not_installed` projection. Read-only and
+/// best-effort: a hard query failure on one candidate moves on rather than
+/// failing the command, and multi-version drift is not adjudicated here.
+/// `query` is injected so tests drive this without a live rpmdb.
+pub(crate) fn observed_rpm(
+    component: &str,
+    rpm_backend: Option<&BackendConfig>,
+    component_index: Option<&ComponentIndex>,
+    query: &dyn PackageQuery,
+) -> Option<ObservedRpm> {
+    // Same resolver as adopt (§5), minus the CLI `--package` override
+    // (read-only queries take no such flag).
+    let candidates =
+        rpm_package_candidates_with_index(None, rpm_backend, component_index, query, component)
+            .ok()?;
+    for target in candidates {
+        let Ok(Some(info)) = query.query_installed(&target.package) else {
+            continue;
+        };
+        return Some(ObservedRpm {
+            component: target.component,
+            package: info.name,
+            evr: info.version.to_string(),
+            source_repo: query.installed_origin(&target.package).ok().flatten(),
+        });
+    }
+    None
 }
 
 fn push_requested_probe<T, P>(

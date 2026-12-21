@@ -189,7 +189,7 @@ test('an imported user observation remains searchable and expands through the re
 
   page.search('user-observation-needle');
   let rendered = page.renderAll();
-  assert.ok(JSON.stringify(rendered).includes(page.t('atif.matchingRounds', { matched: 1, total: 2 })));
+  assert.ok(JSON.stringify(rendered).includes(page.t('atif.activeRoundMatch', { index: 1, matched: 1, total: 2 })));
 
   const title = page.t('atif.observation');
   let buttons = collapsibles(page, rendered, title);
@@ -305,7 +305,7 @@ test('embedded document identities survive validation and render in the actual g
   assert.equal(data.subagent_trajectories[0].trajectory_id, 'child/id');
 });
 
-const { buildTrajectoryTree, findNodeByRef, layoutTree, NODE_H } = require(process.env.AGENTSIGHT_TRAJECTORY_TREE_BUILD);
+const { buildTrajectoryTree, decodeNodePath, encodeNodePath, findNodeByPath, findNodeByRef, layoutTree, NODE_H } = require(process.env.AGENTSIGHT_TRAJECTORY_TREE_BUILD);
 
 test('an explicit subagent trajectory wins over a shared run session', () => {
   const data = document({
@@ -365,5 +365,124 @@ test('an embedded subagent with an empty id keeps its own key and row', () => {
       centres.get(edge.toKey),
       `edge ${JSON.stringify(edge.fromKey)}->${JSON.stringify(edge.toKey)} leaves the target row`,
     );
+  }
+});
+
+test('external subagent ref with empty trajectory_id is preserved instead of silently dropped', () => {
+  const tree = buildTrajectoryTree(document({
+    trajectory_id: 'parent',
+    session_id: 'parent-run',
+    steps: [{
+      step_id: 1,
+      source: 'agent',
+      message: 'spawned subagent',
+      observation: {
+        results: [{
+          subagent_trajectory_ref: [{ trajectory_id: '', session_id: 'ext-session-1' }],
+        }],
+      },
+    }],
+  }));
+  assert.ok(tree, 'tree must not be null when an external subagent ref has empty trajectory_id');
+  assert.equal(tree.children.length, 1);
+  assert.equal(tree.children[0].externalSessionId, 'ext-session-1');
+  const found = findNodeByRef(tree, { trajectory_id: '', session_id: 'ext-session-1' });
+  assert.ok(found, 'findNodeByRef must resolve external subagent ref with empty trajectory_id');
+  assert.equal(found.externalSessionId, 'ext-session-1');
+});
+
+test('external subagent ref with explicit trajectory_id resolves via findNodeByRef', () => {
+  const tree = buildTrajectoryTree(document({
+    trajectory_id: 'parent',
+    session_id: 'parent-run',
+    steps: [{
+      step_id: 1,
+      source: 'agent',
+      message: 'spawned two external trajectories in one session',
+      observation: {
+        results: [{
+          subagent_trajectory_ref: [
+            { trajectory_id: 'ext-traj-1', session_id: 'ext-session-2' },
+            { trajectory_id: 'ext-traj-2', session_id: 'ext-session-2' },
+          ],
+        }],
+      },
+    }],
+  }));
+  assert.ok(tree);
+  assert.equal(tree.children.length, 1, 'same external session must stay deduplicated to one node');
+  const found1 = findNodeByRef(tree, { trajectory_id: 'ext-traj-1', session_id: 'ext-session-2' });
+  const found2 = findNodeByRef(tree, { trajectory_id: 'ext-traj-2', session_id: 'ext-session-2' });
+  assert.ok(found1, 'first external trajectory_id must resolve to its external node');
+  assert.ok(found2, 'second external trajectory_id on the same session must also resolve');
+  assert.equal(found1.externalSessionId, 'ext-session-2');
+  assert.equal(found2.externalSessionId, 'ext-session-2');
+  assert.equal(
+    findNodeByRef(tree, { trajectory_id: 'unknown-traj', session_id: 'ext-session-2' }),
+    null,
+    'unreferenced trajectory_id must not falsely match an external node',
+  );
+});
+
+test('sibling embedded subagents sharing a run session_id keep distinct keys, edges, and paths', () => {
+  const tree = buildTrajectoryTree(document({
+    trajectory_id: 'parent',
+    session_id: 'shared-run',
+    subagent_trajectories: [
+      document({ session_id: 'shared-run', agent: { name: 'researcher', version: '1' } }),
+      document({ session_id: 'shared-run', agent: { name: 'reviewer', version: '1' } }),
+      document({ trajectory_id: '#3', session_id: 'explicit-hash' }),
+      document({ trajectory_id: '', session_id: '' }),
+    ],
+  }));
+
+  const layout = layoutTree(tree);
+  const keys = layout.nodes.map((n) => n.node.key);
+  assert.equal(new Set(keys).size, keys.length, `duplicate node keys: ${JSON.stringify(keys)}`);
+
+  const centres = new Map(layout.nodes.map((n) => [n.node.key, n.y + NODE_H / 2]));
+  for (const edge of layout.edges) {
+    assert.equal(
+      edge.y2,
+      centres.get(edge.toKey),
+      `edge ${JSON.stringify(edge.fromKey)}->${JSON.stringify(edge.toKey)} leaves the target row`,
+    );
+  }
+
+  // Every sibling must survive URL encode/decode round-trip and resolve back to itself.
+  for (const child of tree.children) {
+    const roundTripped = decodeNodePath(encodeNodePath(child.path));
+    assert.equal(findNodeByPath(tree, roundTripped), child, `child ${child.label} must be uniquely selectable`);
+  }
+});
+
+test('external subagent nodes whose fallback refId collides with a sibling still get unique keys', () => {
+  const tree = buildTrajectoryTree(document({
+    trajectory_id: 'parent',
+    session_id: 'parent-run',
+    subagent_trajectories: [
+      document({ trajectory_id: 'ext-a', session_id: 'embedded-1' }),
+      document({ trajectory_id: 'ext-b', session_id: 'embedded-2' }),
+    ],
+    steps: [{
+      step_id: 1,
+      source: 'agent',
+      message: 'spawned external refs with colliding fallback ids',
+      observation: {
+        results: [{
+          subagent_trajectory_ref: [
+            { trajectory_id: 'shared-ext-traj', session_id: 'ext-a' },
+            { trajectory_id: 'shared-ext-traj', session_id: 'ext-b' },
+          ],
+        }],
+      },
+    }],
+  }));
+
+  const layout = layoutTree(tree);
+  const keys = layout.nodes.map((n) => n.node.key);
+  assert.equal(new Set(keys).size, keys.length, `duplicate node keys: ${JSON.stringify(keys)}`);
+  for (const child of tree.children) {
+    assert.equal(findNodeByPath(tree, decodeNodePath(encodeNodePath(child.path))), child);
   }
 });

@@ -74,6 +74,52 @@ RPM 安装请通过包管理器卸载，raw `anolisa install` 部署请使用
 > "显示运行中的容器及其资源使用"
 ```
 
+用户安装后，可用以下命令查找 ANOLISA 手册：
+
+```bash
+python3 ~/.copilot-shell/skills/anolisa-guide/scripts/check_docs.py
+```
+
+成功时，最后一行是可供读取的文档目录。刷新失败时，指南会在自身的安装目录下查找
+`reference/`。如果设置了 `SKILLS_DIR`，请运行该集合中的脚本。
+
+---
+
+## 复用已有的 OpenClaw 安装
+
+配置已有的 OpenClaw 安装前，先检查依赖：
+
+```bash
+python3 ~/.copilot-shell/skills/install-openclaw/scripts/install_openclaw.py \
+  --skip-install-openclaw --precheck-only
+```
+
+跳过安装时，启动 Gateway 或安装 DingTalk 插件需要已有的 OpenClaw CLI。
+CLI 缺失会在依赖预检阶段退出，模型预检和配置修改都不会开始。
+如需只生成配置，将 `--skip-install-openclaw` 与 `--skip-gateway` 一起使用，
+且不要传入 `--install-dingtalk-plugin`。此时依赖预检会跳过本机命令和安装权限检查。
+除非指定 `--skip-preflight`，写入前仍会执行模型预检。没有 CLI 时也可使用
+`--dry-run` 预演。
+
+多个本地安装进程会依次读取、合并和写入 OpenClaw 配置。在 POSIX 系统上，
+同一目录下的不同配置文件也会相互等待。如果等待约两秒后仍无法写入，
+等待的安装进程会提示 `OpenClaw config busy` 并退出，不改动配置或备份。
+等另一个安装进程结束后，再执行原命令。此机制不涵盖手动编辑或 Gateway 操作。
+
+---
+
+## 内核开发环境搭建
+
+在 Alinux4 上，从源码检出目录运行内核开发环境搭建脚本：
+
+```bash
+sudo bash src/os-skills/devops/kernel-dev/scripts/setup.sh
+```
+
+通用依赖安装失败时，脚本会向 stderr 输出错误并以状态码 1 退出，
+不再安装内核开发包，也不会报告开发环境就绪，即使 GCC 和内核构建目录已经存在。
+请先解决软件包安装失败的原因，再重新运行脚本；失败前已安装的软件包不会自动回滚。
+
 ---
 
 ## 技能分类

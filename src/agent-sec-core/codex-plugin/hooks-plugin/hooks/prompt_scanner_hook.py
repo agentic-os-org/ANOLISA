@@ -36,7 +36,7 @@ from trace_context import with_trace_context
 # -- config ----------------------------------------------------------------
 
 _HOOK_ENABLED = env_flag_enabled("PROMPT_SCANNER_HOOK_ENABLED", True)
-MODE = os.environ.get("PROMPT_SCANNER_MODE", "observe").lower()
+MODE = os.environ.get("PROMPT_SCANNER_MODE", "observe").strip().lower()
 try:
     TIMEOUT = int(os.environ.get("PROMPT_SCANNER_TIMEOUT", "10"))
 except (ValueError, TypeError):
@@ -105,6 +105,12 @@ def main() -> None:
     except (json.JSONDecodeError, EOFError, ValueError):
         return
 
+    # Valid JSON that is not an object (array/scalar/null) has no hook fields
+    # to read: exit silently so Codex treats it as allow, same as undecodable
+    # input above - mirroring the observability hook's payload guard.
+    if not isinstance(input_data, dict):
+        return
+
     # 2. Extract user prompt text
     prompt_text = input_data.get("prompt", "")
     if not prompt_text or not isinstance(prompt_text, str) or not prompt_text.strip():
@@ -148,11 +154,17 @@ def main() -> None:
     except (json.JSONDecodeError, ValueError):
         return  # fail-open on parse error
 
+    # Valid JSON that is not an object (array/scalar/null) carries no verdict
+    # field: fail open, mirroring the qwen/qoder/hermes prompt scanners.
+    if not isinstance(scan_result, dict):
+        return
+
     # 5. Mode-based output
     verdict = scan_result.get("verdict", "pass")
-
-    if verdict in ("pass", "error"):
-        return  # allow (fail-open for error)
+    # Only explicit "warn"/"deny" verdicts can trigger enforcement; malformed,
+    # error, or unknown verdicts fail open instead of blocking.
+    if not isinstance(verdict, str) or verdict not in {"warn", "deny"}:
+        return  # allow (fail-open)
 
     # verdict is "warn" or "deny":
     # - agent-sec-cli 返回 warn 表示有风险但不严重

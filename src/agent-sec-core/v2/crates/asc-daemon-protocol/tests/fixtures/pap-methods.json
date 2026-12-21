@@ -131,44 +131,6 @@
     "resultType": "PreparedPolicy"
   },
   {
-    "method": "policy.scopes.create",
-    "params": {
-      "selector": {
-        "kind": "pid",
-        "pid": 4242
-      },
-      "policyTemplates": [
-        {
-          "policyId": "policy-1",
-          "policyRevision": 1
-        }
-      ]
-    },
-    "canonicalParams": {
-      "selector": {
-        "kind": "pid",
-        "pid": 4242
-      },
-      "policyTemplates": [
-        {
-          "policyId": "policy-1",
-          "policyRevision": 1
-        }
-      ]
-    },
-    "resultType": "PreparedScope"
-  },
-  {
-    "method": "policy.scopes.retry",
-    "params": {
-      "id": "scope-1"
-    },
-    "canonicalParams": {
-      "id": "scope-1"
-    },
-    "resultType": "PreparedScope"
-  },
-  {
     "method": "policy.scopes.get",
     "params": {
       "id": "scope-1"
@@ -189,16 +151,6 @@
       "offset": 50
     },
     "resultType": "ListResult<PreparedScope>"
-  },
-  {
-    "method": "policy.scopes.delete",
-    "params": {
-      "id": "scope-1"
-    },
-    "canonicalParams": {
-      "id": "scope-1"
-    },
-    "resultType": "ScopeDeletion"
   },
   {
     "method": "policy.bindings.get",

@@ -16,8 +16,8 @@ BOLD='\033[1m'
 # Configuration
 REPO_URL_SSH="git@gitcode.com:GitHub_Trending/he/hermes-agent.git"
 REPO_URL_HTTPS="https://gitcode.com/GitHub_Trending/he/hermes-agent.git"
-HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
-INSTALL_DIR="${HERMES_INSTALL_DIR:-$HERMES_HOME/hermes-agent}"
+export HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+INSTALL_DIR="${HERMES_INSTALL_DIR:-}"
 PYTHON_VERSION="3.11"
 NODE_VERSION="22"
 NPM_REGISTRY="https://registry.npmmirror.com"
@@ -54,14 +54,26 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --branch)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --branch requires a non-empty value" >&2
+                exit 1
+            fi
             BRANCH="$2"
             shift 2
             ;;
         --dir)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --dir requires a non-empty value" >&2
+                exit 1
+            fi
             INSTALL_DIR="$2"
             shift 2
             ;;
         --hermes-home)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --hermes-home requires a non-empty value" >&2
+                exit 1
+            fi
             HERMES_HOME="$2"
             shift 2
             ;;
@@ -98,6 +110,28 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Default the checkout under the selected HERMES_HOME unless overridden via
+# --dir or HERMES_INSTALL_DIR, and keep HERMES_HOME exported for child tools.
+if [[ -z "$INSTALL_DIR" && -n "$HERMES_HOME" ]]; then
+    INSTALL_DIR="${HERMES_HOME%/}/hermes-agent"
+fi
+
+# Later setup steps reuse both paths after entering the checkout.
+if [[ -z "$INSTALL_DIR" ]]; then
+    echo "Error: INSTALL_DIR must not be empty" >&2
+    exit 1
+fi
+if [[ -z "$HERMES_HOME" ]]; then
+    echo "Error: HERMES_HOME must not be empty" >&2
+    exit 1
+fi
+if [[ "$INSTALL_DIR" != /* ]]; then
+    INSTALL_DIR="$PWD/$INSTALL_DIR"
+fi
+if [[ "$HERMES_HOME" != /* ]]; then
+    HERMES_HOME="$PWD/$HERMES_HOME"
+fi
+
 # ============================================================================
 # Helper functions
 # ============================================================================
@@ -129,6 +163,11 @@ log_error() {
     echo -e "${RED}✗${NC} $1"
 }
 
+can_use_tty() {
+    # /dev/tty can exist even when this process has no controlling terminal.
+    ( : < /dev/tty > /dev/tty ) 2>/dev/null
+}
+
 prompt_yes_no() {
     local question="$1"
     local default="${2:-yes}"
@@ -143,7 +182,7 @@ prompt_yes_no() {
 
     if [ "$IS_INTERACTIVE" = true ]; then
         read -r -p "$question $prompt_suffix " answer || answer=""
-    elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    elif can_use_tty; then
         printf "%s %s " "$question" "$prompt_suffix" > /dev/tty
         IFS= read -r answer < /dev/tty || answer=""
     else
@@ -250,47 +289,77 @@ install_uv() {
 
     log_info "Checking for uv package manager..."
 
-    # Check common locations for uv
-    if command -v uv &> /dev/null; then
-        UV_CMD="uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
-        log_success "uv found ($UV_VERSION)"
-        return 0
-    fi
+    local uv_cand="" uv_ver="" cand="" label=""
 
-    # Check ~/.local/bin (default uv install location) even if not on PATH yet
-    if [ -x "$HOME/.local/bin/uv" ]; then
-        UV_CMD="$HOME/.local/bin/uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
-        log_success "uv found at ~/.local/bin ($UV_VERSION)"
-        return 0
-    fi
+    # Check common locations for a usable uv binary (PATH, ~/.local/bin, ~/.cargo/bin)
+    uv_cand="$(command -v uv 2>/dev/null || true)"
+    for label in "PATH" "~/.local/bin" "~/.cargo/bin"; do
+        case "$label" in
+            PATH) cand="$uv_cand" ;;
+            "~/.local/bin") cand="$HOME/.local/bin/uv" ;;
+            "~/.cargo/bin") cand="$HOME/.cargo/bin/uv" ;;
+        esac
+        [ -n "$cand" ] || continue
+        [ "$label" != "PATH" ] && [ "$cand" = "$uv_cand" ] && continue
+        if [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; then
+            if uv_ver="$("$cand" --version 2>/dev/null)"; then
+                uv_ver="${uv_ver%%$'\n'*}"
+                uv_ver="${uv_ver//$'\r'/}"
+                uv_ver="${uv_ver#"${uv_ver%%[![:space:]]*}"}"
+                uv_ver="${uv_ver%"${uv_ver##*[![:space:]]}"}"
+                if [ -n "$uv_ver" ]; then
+                    UV_CMD="$cand"
+                    UV_VERSION="$uv_ver"
+                    [ "$label" = "PATH" ] && log_success "uv found ($UV_VERSION)" || log_success "uv found at $label ($UV_VERSION)"
+                    return 0
+                fi
+            fi
+            log_warn "uv at $label is unusable; continuing..."
+        elif [ -e "$cand" ] || [ -L "$cand" ]; then
+            log_warn "Skipping non-executable uv path at $cand"
+        fi
+    done
 
-    # Check ~/.cargo/bin (alternative uv install location)
-    if [ -x "$HOME/.cargo/bin/uv" ]; then
-        UV_CMD="$HOME/.cargo/bin/uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
-        log_success "uv found at ~/.cargo/bin ($UV_VERSION)"
-        return 0
-    fi
-
-    # Install uv
+    # Install uv (scope pipefail to a subshell so curl failures are not masked by sh exiting 0 on EOF)
     log_info "Installing uv (fast Python package manager)..."
-    if curl -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null; then
-        # uv installs to ~/.local/bin by default
-        if [ -x "$HOME/.local/bin/uv" ]; then
-            UV_CMD="$HOME/.local/bin/uv"
-        elif [ -x "$HOME/.cargo/bin/uv" ]; then
-            UV_CMD="$HOME/.cargo/bin/uv"
-        elif command -v uv &> /dev/null; then
-            UV_CMD="uv"
+    if (set -o pipefail; curl -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null); then
+        hash -r 2>/dev/null || true
+        local post_path_uv="" saw_candidate=false
+        post_path_uv="$(command -v uv 2>/dev/null || true)"
+        if [ "$post_path_uv" = "$HOME/.local/bin/uv" ] || [ "$post_path_uv" = "$HOME/.cargo/bin/uv" ]; then
+            post_path_uv=""
+        fi
+        # uv installs to ~/.local/bin by default; verify candidate can actually execute
+        for cand in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" "$post_path_uv"; do
+            [ -n "$cand" ] || continue
+            if [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; then
+                saw_candidate=true
+                if uv_ver="$("$cand" --version 2>/dev/null)"; then
+                    uv_ver="${uv_ver%%$'\n'*}"
+                    uv_ver="${uv_ver//$'\r'/}"
+                    uv_ver="${uv_ver#"${uv_ver%%[![:space:]]*}"}"
+                    uv_ver="${uv_ver%"${uv_ver##*[![:space:]]}"}"
+                    if [ -n "$uv_ver" ]; then
+                        UV_CMD="$cand"
+                        UV_VERSION="$uv_ver"
+                        log_success "uv installed ($UV_VERSION)"
+                        return 0
+                    fi
+                fi
+                log_warn "Installed uv candidate at $cand is unusable; checking remaining locations..."
+            elif [ -e "$cand" ] || [ -L "$cand" ]; then
+                saw_candidate=true
+                log_warn "Skipping non-executable uv path at $cand"
+            fi
+        done
+        if [ "$saw_candidate" = "true" ]; then
+            log_error "uv was installed but no usable uv binary could be executed"
+            log_info "Install manually: https://docs.astral.sh/uv/getting-started/installation/"
         else
             log_error "uv installed but not found on PATH"
             log_info "Try adding ~/.local/bin to your PATH and re-running"
-            exit 1
         fi
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
-        log_success "uv installed ($UV_VERSION)"
+        exit 1
     else
         log_error "Failed to install uv"
         log_info "Install manually: https://docs.astral.sh/uv/getting-started/installation/"
@@ -299,44 +368,95 @@ install_uv() {
 }
 
 check_python() {
+    local cand="" py_ver=""
+
     if [ "$DISTRO" = "termux" ]; then
         log_info "Checking Termux Python..."
-        if command -v python >/dev/null 2>&1; then
-            PYTHON_PATH="$(command -v python)"
-            if "$PYTHON_PATH" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-                PYTHON_FOUND_VERSION="$("$PYTHON_PATH" --version 2>/dev/null)"
-                log_success "Python found: $PYTHON_FOUND_VERSION"
-                return 0
+        if cand="$(command -v python 2>/dev/null)" && [ -n "$cand" ]; then
+            if { [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; } \
+                && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
+                && py_ver="$("$cand" --version 2>/dev/null)"; then
+                py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
+                py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
+                if [ -n "$py_ver" ]; then
+                    PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
+                    log_success "Python found: $PYTHON_FOUND_VERSION"
+                    return 0
+                fi
             fi
+            log_warn "Termux Python at $cand is unusable or older than 3.11; installing via pkg..."
         fi
 
         log_info "Installing Python via pkg..."
-        pkg install -y python >/dev/null
-        PYTHON_PATH="$(command -v python)"
-        PYTHON_FOUND_VERSION="$("$PYTHON_PATH" --version 2>/dev/null)"
-        log_success "Python installed: $PYTHON_FOUND_VERSION"
-        return 0
+        if ! pkg install -y python >/dev/null; then
+            log_error "Failed to install Python via pkg"
+            log_info "Install Python 3.11+ manually: pkg install python"
+            exit 1
+        fi
+        hash -r 2>/dev/null || true
+        if cand="$(command -v python 2>/dev/null)" && [ -n "$cand" ] \
+            && { [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; } \
+            && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
+            && py_ver="$("$cand" --version 2>/dev/null)"; then
+            py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
+            py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
+            if [ -n "$py_ver" ]; then
+                PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
+                log_success "Python installed: $PYTHON_FOUND_VERSION"
+                return 0
+            fi
+        fi
+        log_error "Python installation via pkg did not produce a usable Python 3.11+ binary"
+        log_info "Install Python 3.11+ manually: pkg install python"
+        exit 1
     fi
 
     log_info "Checking Python $PYTHON_VERSION..."
 
     # Let uv handle Python — it can download and manage Python versions
     # First check if a suitable Python is already available
-    if PYTHON_PATH="$("$UV_CMD" python find "$PYTHON_VERSION" 2>/dev/null)"; then
-        PYTHON_FOUND_VERSION="$("$PYTHON_PATH" --version 2>/dev/null)"
-        log_success "Python found: $PYTHON_FOUND_VERSION"
-        return 0
+    if cand="$("$UV_CMD" python find "$PYTHON_VERSION" 2>/dev/null)"; then
+        cand="${cand%%$'\n'*}"; cand="${cand//$'\r'/}"
+        cand="${cand#"${cand%%[![:space:]]*}"}"; cand="${cand%"${cand##*[![:space:]]}"}"
+        if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+            if py_ver="$("$cand" --version 2>/dev/null)"; then
+                py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
+                py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
+                if [ -n "$py_ver" ]; then
+                    PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
+                    log_success "Python found: $PYTHON_FOUND_VERSION"
+                    return 0
+                fi
+            fi
+            log_warn "Python candidate at $cand is unusable; installing via uv..."
+        else
+            log_warn "uv python find returned an unusable path (${cand:-empty}); installing via uv..."
+        fi
     fi
 
     # Python not found — use uv to install it (no sudo needed!)
     log_info "Python $PYTHON_VERSION not found, installing via uv..."
     if "$UV_CMD" python install "$PYTHON_VERSION"; then
-        PYTHON_PATH="$("$UV_CMD" python find "$PYTHON_VERSION")"
-        PYTHON_FOUND_VERSION="$("$PYTHON_PATH" --version 2>/dev/null)"
-        log_success "Python installed: $PYTHON_FOUND_VERSION"
+        if cand="$("$UV_CMD" python find "$PYTHON_VERSION" 2>/dev/null)"; then
+            cand="${cand%%$'\n'*}"; cand="${cand//$'\r'/}"
+            cand="${cand#"${cand%%[![:space:]]*}"}"; cand="${cand%"${cand##*[![:space:]]}"}"
+            if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ] \
+                && py_ver="$("$cand" --version 2>/dev/null)"; then
+                py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
+                py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
+                if [ -n "$py_ver" ]; then
+                    PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
+                    log_success "Python installed: $PYTHON_FOUND_VERSION"
+                    return 0
+                fi
+            fi
+        fi
+        log_error "Python $PYTHON_VERSION was installed via uv but no usable interpreter could be executed"
+        log_info "Try running: uv python install $PYTHON_VERSION"
+        exit 1
     else
         log_error "Failed to install Python $PYTHON_VERSION"
-        log_info "Install Python $PYTHON_VERSION manually, then re-run this script"
+        log_info "Install Python $PYTHON_VERSION manually (e.g. uv python install $PYTHON_VERSION), then re-run this script"
         exit 1
     fi
 }
@@ -344,22 +464,37 @@ check_python() {
 check_git() {
     log_info "Checking Git..."
 
-    if command -v git &> /dev/null; then
-        GIT_VERSION=$(git --version | awk '{print $3}')
-        log_success "Git $GIT_VERSION found"
-        return 0
-    fi
+    local git_out=""
+    local git_ver=""
 
-    log_error "Git not found"
+    if command -v git >/dev/null 2>&1; then
+        if git_out="$(git --version 2>/dev/null)" && [ -n "$git_out" ]; then
+            if git_ver="$(printf '%s\n' "$git_out" | awk 'NR==1 {print $3}')" && [ -n "$git_ver" ]; then
+                GIT_VERSION="$git_ver"
+                log_success "Git $GIT_VERSION found"
+                return 0
+            fi
+        fi
+        log_error "Git on PATH is not usable (git --version did not report a version)"
+    else
+        log_error "Git not found"
+    fi
 
     if [ "$DISTRO" = "termux" ]; then
         log_info "Installing Git via pkg..."
-        pkg install -y git >/dev/null
-        if command -v git >/dev/null 2>&1; then
-            GIT_VERSION=$(git --version | awk '{print $3}')
-            log_success "Git $GIT_VERSION installed"
-            return 0
+        if pkg install -y git >/dev/null; then
+            hash -r 2>/dev/null || true
+            if command -v git >/dev/null 2>&1 \
+                && git_out="$(git --version 2>/dev/null)" \
+                && [ -n "$git_out" ]; then
+                if git_ver="$(printf '%s\n' "$git_out" | awk 'NR==1 {print $3}')" && [ -n "$git_ver" ]; then
+                    GIT_VERSION="$git_ver"
+                    log_success "Git $GIT_VERSION installed"
+                    return 0
+                fi
+            fi
         fi
+        log_error "Git installation via pkg did not produce a usable git binary"
     fi
 
     log_info "Please install Git:"
@@ -396,22 +531,40 @@ check_git() {
 check_node() {
     log_info "Checking Node.js (for browser tools)..."
 
+    local found_ver
     if command -v node &> /dev/null; then
-        local found_ver=$(node --version)
-        log_success "Node.js $found_ver found"
-        HAS_NODE=true
-        return 0
+        if found_ver="$(node --version 2>/dev/null)"; then
+            found_ver="${found_ver%%$'\n'*}"
+            found_ver="${found_ver//$'\r'/}"
+            found_ver="${found_ver#"${found_ver%%[![:space:]]*}"}"
+            found_ver="${found_ver%"${found_ver##*[![:space:]]}"}"
+            if [ -n "$found_ver" ]; then
+                log_success "Node.js $found_ver found"
+                HAS_NODE=true
+                return 0
+            fi
+        fi
+        log_warn "Node.js on PATH is unusable; checking managed runtime..."
     fi
 
     # Check our own managed install from a previous run
     if [ -x "$HERMES_HOME/node/bin/node" ]; then
-        export PATH="$HERMES_HOME/node/bin:$PATH"
-        local found_ver=$("$HERMES_HOME/node/bin/node" --version)
-        log_success "Node.js $found_ver found (Hermes-managed)"
-        HAS_NODE=true
-        return 0
+        if found_ver="$("$HERMES_HOME/node/bin/node" --version 2>/dev/null)"; then
+            found_ver="${found_ver%%$'\n'*}"
+            found_ver="${found_ver//$'\r'/}"
+            found_ver="${found_ver#"${found_ver%%[![:space:]]*}"}"
+            found_ver="${found_ver%"${found_ver##*[![:space:]]}"}"
+            if [ -n "$found_ver" ]; then
+                export PATH="$HERMES_HOME/node/bin:$PATH"
+                log_success "Node.js $found_ver found (Hermes-managed)"
+                HAS_NODE=true
+                return 0
+            fi
+        fi
+        log_warn "Hermes-managed Node.js at $HERMES_HOME/node/bin/node is unusable; continuing..."
     fi
 
+    HAS_NODE=false
     if [ "$DISTRO" = "termux" ]; then
         log_info "Node.js not found — installing Node.js via pkg..."
     else
@@ -425,13 +578,24 @@ install_node() {
         log_info "Installing Node.js via pkg..."
         if pkg install -y nodejs >/dev/null; then
             local installed_ver
-            installed_ver=$(node --version 2>/dev/null)
-            log_success "Node.js $installed_ver installed via pkg"
-            HAS_NODE=true
+            if installed_ver=$(node --version 2>/dev/null); then
+                log_success "Node.js $installed_ver installed via pkg"
+                HAS_NODE=true
+            else
+                log_warn "Node.js could not run after pkg install; continuing without it"
+                HAS_NODE=false
+            fi
         else
             log_warn "Failed to install Node.js via pkg"
             HAS_NODE=false
         fi
+        return 0
+    fi
+
+    local node_dir="$HERMES_HOME/node"
+    if [ -e "$node_dir" ] || [ -L "$node_dir" ]; then
+        log_warn "Keeping existing path $node_dir. Skipping optional Node.js installation."
+        HAS_NODE=false
         return 0
     fi
 
@@ -494,10 +658,15 @@ install_node() {
     fi
 
     log_info "Extracting to ~/.hermes/node/..."
-    if [[ "$tarball_name" == *.tar.xz ]]; then
-        tar xf "$tmp_dir/$tarball_name" -C "$tmp_dir"
-    else
-        tar xzf "$tmp_dir/$tarball_name" -C "$tmp_dir"
+    local tar_flags=xf
+    if [[ "$tarball_name" != *.tar.xz ]]; then
+        tar_flags=xzf
+    fi
+    if ! tar "$tar_flags" "$tmp_dir/$tarball_name" -C "$tmp_dir"; then
+        log_warn "Extraction failed"
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
     fi
 
     local extracted_dir
@@ -510,23 +679,47 @@ install_node() {
         return 0
     fi
 
-    # Place into ~/.hermes/node/ and symlink binaries to ~/.local/bin/
-    rm -rf "$HERMES_HOME/node"
-    mkdir -p "$HERMES_HOME"
-    mv "$extracted_dir" "$HERMES_HOME/node"
+    # Publish by basename so a directory created during the download cannot
+    # become a parent of the extracted tree. mv -n can skip a move and exit 0.
+    local staged_node="$tmp_dir/node"
+    if ! mkdir -p "$HERMES_HOME" ||
+       ! mv "$extracted_dir" "$staged_node" ||
+       ! mv -n "$staged_node" "$HERMES_HOME/" ||
+       [ -e "$staged_node" ]; then
+        log_warn "Could not install Node.js at $node_dir without replacing an existing path."
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
+    fi
     rm -rf "$tmp_dir"
 
-    mkdir -p "$HOME/.local/bin"
-    ln -sf "$HERMES_HOME/node/bin/node" "$HOME/.local/bin/node"
-    ln -sf "$HERMES_HOME/node/bin/npm"  "$HOME/.local/bin/npm"
-    ln -sf "$HERMES_HOME/node/bin/npx"  "$HOME/.local/bin/npx"
+    local installed_ver=""
+    if installed_ver="$("$node_dir/bin/node" --version 2>/dev/null)"; then
+        installed_ver="${installed_ver%%$'\n'*}"
+        installed_ver="${installed_ver//$'\r'/}"
+        installed_ver="${installed_ver#"${installed_ver%%[![:space:]]*}"}"
+        installed_ver="${installed_ver%"${installed_ver##*[![:space:]]}"}"
+    else
+        installed_ver=""
+    fi
 
-    export PATH="$HERMES_HOME/node/bin:$PATH"
+    if [ -n "$installed_ver" ]; then
+        mkdir -p "$HOME/.local/bin"
+        local tool
+        for tool in node npm npx; do
+            if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
+                log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
+            fi
+        done
 
-    local installed_ver
-    installed_ver=$("$HERMES_HOME/node/bin/node" --version 2>/dev/null)
-    log_success "Node.js $installed_ver installed to ~/.hermes/node/"
-    HAS_NODE=true
+        export PATH="$node_dir/bin:$PATH"
+        log_success "Node.js $installed_ver installed to ~/.hermes/node/"
+        HAS_NODE=true
+    else
+        log_warn "Installed Node.js at $node_dir/bin/node could not run; continuing without optional Node.js"
+        HAS_NODE=false
+        return 0
+    fi
 }
 
 install_system_packages() {
@@ -593,8 +786,12 @@ install_system_packages() {
         desc_parts+=("ffmpeg for TTS voice messages")
         pkgs+=("ffmpeg")
     fi
-    local description
-    description=$(IFS=" and "; echo "${desc_parts[*]}")
+    # "${arr[*]}" joins with only the first IFS character, so join by hand.
+    local description="${desc_parts[0]}"
+    local part
+    for part in "${desc_parts[@]:1}"; do
+        description+=" and $part"
+    done
 
     # ── macOS: brew ──
     if [ "$OS" = "macos" ]; then
@@ -656,7 +853,7 @@ install_system_packages() {
                         return 0
                     fi
                 fi
-            elif [ -e /dev/tty ]; then
+            elif can_use_tty; then
                 # Non-interactive (e.g. curl | bash) but a terminal is available.
                 # Read the prompt from /dev/tty (same approach the setup wizard uses).
                 echo ""
@@ -760,23 +957,47 @@ check_venv_deps_satisfied() {
 clone_repo() {
     log_info "Installing to $INSTALL_DIR..."
 
-    if [ -d "$INSTALL_DIR" ]; then
-        if [ -d "$INSTALL_DIR/.git" ]; then
+    if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+        if [ -d "$INSTALL_DIR/.git" ] || { [ -f "$INSTALL_DIR/.git" ] && git -C "$INSTALL_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; }; then
             log_info "Existing installation found, updating..."
             cd "$INSTALL_DIR"
+
+            local previous_head=""
+            if [ -d venv ] && [ "$USE_VENV" = true ]; then
+                previous_head="$(git rev-parse HEAD)"
+            fi
 
             local autostash_ref=""
             if [ -n "$(git status --porcelain)" ]; then
                 local stash_name
-                stash_name="hermes-install-autostash-$(date -u +%Y%m%d-%H%M%S)"
+                stash_name="hermes-install-autostash-$(date -u +%Y%m%d-%H%M%S)-$$-$RANDOM"
                 log_info "Local changes detected, stashing before update..."
                 git stash push --include-untracked -m "$stash_name"
-                autostash_ref="$(git rev-parse --verify refs/stash)"
+                # A dirty submodule shows up in status, but stash push can
+                # succeed without saving anything in the parent. Only restore
+                # an entry bearing this invocation's marker.
+                autostash_ref="$(git stash list -1 --format=%H --grep-reflog="$stash_name$")"
             fi
 
             git fetch origin
             git checkout "$BRANCH"
-            git pull --ff-only origin "$BRANCH"
+            local pull_status=0
+            git pull --ff-only origin "$BRANCH" || pull_status=$?
+
+            # Checkout may already have changed the manifest even if pull
+            # failed. Record it before a conflicting stash can abort the update.
+            if [ -n "$previous_head" ]; then
+                local inputs=(pyproject.toml)
+                if [ "$DISTRO" = "termux" ]; then
+                    inputs+=(constraints-termux.txt)
+                fi
+                if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}"; then
+                    mkdir -p venv/.hermes-deps-pending
+                fi
+            fi
+            if [ "$pull_status" -ne 0 ]; then
+                return "$pull_status"
+            fi
 
             if [ -n "$autostash_ref" ]; then
                 local restore_now="yes"
@@ -802,7 +1023,14 @@ clone_repo() {
                 if [ "$restore_now" = "yes" ]; then
                     log_info "Restoring local changes..."
                     if git stash apply "$autostash_ref"; then
-                        git stash drop "$autostash_ref" >/dev/null
+                        local autostash_selector
+                        autostash_selector="$(git stash list --format='%gd %H' |
+                            awk -v oid="$autostash_ref" '$2 == oid { print $1; exit }')"
+                        if [ -n "$autostash_selector" ]; then
+                            git stash drop "$autostash_selector" >/dev/null
+                        else
+                            log_warn "The restored autostash is no longer listed; other stashes were left unchanged."
+                        fi
                         log_warn "Local changes were restored on top of the updated codebase."
                         log_warn "Review git diff / git status if Hermes behaves unexpectedly."
                     else
@@ -817,8 +1045,8 @@ clone_repo() {
                 fi
             fi
         else
-            log_error "Directory exists but is not a git repository: $INSTALL_DIR"
-            log_info "Remove it or choose a different directory with --dir"
+            log_error "Path exists but is not a git repository: $INSTALL_DIR"
+            log_info "Choose a different directory with --dir"
             exit 1
         fi
     else
@@ -830,7 +1058,13 @@ clone_repo() {
            git clone --branch "$BRANCH" "$REPO_URL_SSH" "$INSTALL_DIR" 2>/dev/null; then
             log_success "Cloned via SSH"
         else
-            rm -rf "$INSTALL_DIR" 2>/dev/null  # Clean up partial SSH clone
+            # Git cleans up failed clones. A path left here may belong to
+            # another installer, so never remove it to make room for a retry.
+            if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+                log_error "SSH clone failed and the destination exists: $INSTALL_DIR"
+                log_info "Check the path or choose a different directory with --dir"
+                exit 1
+            fi
             log_info "SSH failed, trying HTTPS..."
             if git clone --branch "$BRANCH" "$REPO_URL_HTTPS" "$INSTALL_DIR"; then
                 log_success "Cloned via HTTPS"
@@ -895,12 +1129,22 @@ setup_venv() {
 }
 
 install_deps() {
-    # Skip if the venv was already verified as up-to-date by setup_venv
-    if [ "$VENV_DEPS_OK" = true ]; then
+    local pending="$INSTALL_DIR/venv/.hermes-deps-pending"
+    # pip check sees installed metadata, not new requirements or missing extras.
+    # Termux uses its own dependency set regardless of --full.
+    if [ "$VENV_DEPS_OK" = true ] && [ ! -d "$pending" ] &&
+        { [ "$INSTALL_MINIMAL" = true ] || [ "$DISTRO" = "termux" ]; }; then
         log_success "Dependencies already satisfied, skipping installation"
         return 0
     fi
 
+    install_python_packages
+    if [ "$USE_VENV" = true ] && [ -d "$pending" ]; then
+        rmdir "$pending"
+    fi
+}
+
+install_python_packages() {
     log_info "Installing dependencies..."
 
     if [ "$DISTRO" = "termux" ]; then
@@ -920,7 +1164,9 @@ install_deps() {
             log_info "Using ANDROID_API_LEVEL=$ANDROID_API_LEVEL for Android wheel builds"
         fi
 
-        "$PIP_PYTHON" -m pip install --upgrade pip setuptools wheel >/dev/null
+        if ! "$PIP_PYTHON" -m pip install --upgrade pip setuptools wheel >/dev/null; then
+            log_warn "Could not upgrade pip/setuptools/wheel; continuing with existing versions..."
+        fi
         if ! "$PIP_PYTHON" -m pip install -e '.[termux]' -c constraints-termux.txt; then
             log_warn "Termux feature install (.[termux]) failed, trying base install..."
             if ! "$PIP_PYTHON" -m pip install -e '.' -c constraints-termux.txt; then
@@ -962,14 +1208,20 @@ install_deps() {
             log_info "Some build tools may be needed for Python packages..."
             if command -v sudo &> /dev/null; then
                 if sudo -n true 2>/dev/null; then
-                    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1 || true
-                    log_success "Build tools installed"
+                    if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; then
+                        log_success "Build tools installed"
+                    else
+                        log_warn "Failed to install build tools (build-essential, python3-dev, libffi-dev)"
+                    fi
                 else
                     log_info "sudo is needed ONLY to install build tools (build-essential, python3-dev, libffi-dev) via apt."
                     log_info "Hermes Agent itself does not require or retain root access."
                     if prompt_yes_no "Install build tools?" "yes"; then
-                        sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1 || true
-                        log_success "Build tools installed"
+                        if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; then
+                            log_success "Build tools installed"
+                        else
+                            log_warn "Failed to install build tools (build-essential, python3-dev, libffi-dev)"
+                        fi
                     fi
                 fi
             fi
@@ -1002,7 +1254,9 @@ install_deps() {
         --python "$PIP_PYTHON"; then
         log_warn "uv pip install failed, falling back to pip..."
         log_info "Upgrading pip..."
-        "$PIP_PYTHON" -m pip install --upgrade pip setuptools wheel -q
+        if ! "$PIP_PYTHON" -m pip install --upgrade pip setuptools wheel -i https://mirrors.aliyun.com/pypi/simple/ -q; then
+            log_warn "Could not upgrade pip/setuptools/wheel; continuing with existing versions..."
+        fi
         if ! "$PIP_PYTHON" -m pip install -e "$INSTALL_EXTRAS" -i https://mirrors.aliyun.com/pypi/simple/; then
             # Last resort: base install without any extras
             log_warn "Install with extras failed, trying base install..."
@@ -1030,10 +1284,40 @@ install_deps() {
 setup_path() {
     log_info "Setting up hermes command..."
 
+    local command_link_dir
+    local command_link_display_dir
+    local python_bin_dir
+    local python_scripts_dir
+    command_link_dir="$(get_command_link_dir)"
+    command_link_display_dir="$(get_command_link_display_dir)"
+
     if [ "$USE_VENV" = true ]; then
         HERMES_BIN="$INSTALL_DIR/venv/bin/hermes"
     else
-        HERMES_BIN="$(which hermes 2>/dev/null || echo "")"
+        HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
+        case "$HERMES_BIN" in
+            */*) [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ] || HERMES_BIN="" ;;
+            *) HERMES_BIN="" ;;
+        esac
+        if [ -z "$HERMES_BIN" ] && [ -n "${PYTHON_PATH:-}" ]; then
+            case "$PYTHON_PATH" in
+                */*)
+                    python_bin_dir="$(dirname "$PYTHON_PATH")"
+                    if [ -f "${python_bin_dir%/}/hermes" ] && [ -x "${python_bin_dir%/}/hermes" ]; then
+                        HERMES_BIN="${python_bin_dir%/}/hermes"
+                    fi
+                    ;;
+            esac
+        fi
+        if [ -z "$HERMES_BIN" ] && [ -n "${PYTHON_PATH:-}" ] && [ -f "$PYTHON_PATH" ] && [ -x "$PYTHON_PATH" ]; then
+            python_scripts_dir="$("$PYTHON_PATH" -c 'import sysconfig; print(sysconfig.get_path("scripts") or "")' 2>/dev/null || true)"
+            if [ -n "$python_scripts_dir" ] && [ -f "${python_scripts_dir%/}/hermes" ] && [ -x "${python_scripts_dir%/}/hermes" ]; then
+                HERMES_BIN="${python_scripts_dir%/}/hermes"
+            fi
+        fi
+        if [ -z "$HERMES_BIN" ] && [ -f "${command_link_dir%/}/hermes" ] && [ -x "${command_link_dir%/}/hermes" ]; then
+            HERMES_BIN="${command_link_dir%/}/hermes"
+        fi
         if [ -z "$HERMES_BIN" ]; then
             log_warn "hermes not found on PATH after install"
             return 0
@@ -1052,15 +1336,14 @@ setup_path() {
         return 0
     fi
 
-    local command_link_dir
-    local command_link_display_dir
-    command_link_dir="$(get_command_link_dir)"
-    command_link_display_dir="$(get_command_link_display_dir)"
-
     # Create a user-facing shim for the hermes command.
     mkdir -p "$command_link_dir"
-    ln -sf "$HERMES_BIN" "$command_link_dir/hermes"
-    log_success "Symlinked hermes → $command_link_display_dir/hermes"
+    if [ "$HERMES_BIN" -ef "$command_link_dir/hermes" ]; then
+        log_info "hermes is already available at $command_link_display_dir/hermes"
+    else
+        ln -sf "$HERMES_BIN" "$command_link_dir/hermes"
+        log_success "Symlinked hermes → $command_link_display_dir/hermes"
+    fi
 
     if [ "$DISTRO" = "termux" ]; then
         export PATH="$command_link_dir:$PATH"
@@ -1072,9 +1355,10 @@ setup_path() {
     # Check if ~/.local/bin is on PATH; if not, add it to shell config.
     # Detect the user's actual login shell (not the shell running this script,
     # which is always bash when piped from curl).
-    if ! echo "$PATH" | tr ':' '\n' | grep -q "^$command_link_dir$"; then
+    if ! printf '%s\n' "$PATH" | tr ':' '\n' | grep -qxF -- "$command_link_dir"; then
         SHELL_CONFIGS=()
         IS_FISH=false
+        local bash_login_extra=""
         LOGIN_SHELL="$(basename "${SHELL:-/bin/bash}")"
         case "$LOGIN_SHELL" in
             zsh)
@@ -1088,7 +1372,21 @@ setup_path() {
                 ;;
             bash)
                 [ -f "$HOME/.bashrc" ] && SHELL_CONFIGS+=("$HOME/.bashrc")
-                [ -f "$HOME/.bash_profile" ] && SHELL_CONFIGS+=("$HOME/.bash_profile")
+                if [ -f "$HOME/.bash_profile" ]; then
+                    SHELL_CONFIGS+=("$HOME/.bash_profile")
+                elif [ -f "$HOME/.bash_login" ]; then
+                    if [ -w "$HOME/.bash_login" ]; then
+                        bash_login_extra="$HOME/.bash_login"
+                    else
+                        log_warn "Could not update ~/.bash_login; add ~/.local/bin to PATH there if needed."
+                    fi
+                elif [ ! -f "$HOME/.profile" ]; then
+                    # Use the lowest-precedence login file for a fresh Bash home.
+                    bash_login_extra="$HOME/.profile"
+                fi
+                if [ -n "$bash_login_extra" ]; then
+                    SHELL_CONFIGS+=("$bash_login_extra")
+                fi
                 ;;
             fish)
                 # fish uses ~/.config/fish/config.fish and fish_add_path — not export PATH=
@@ -1112,7 +1410,16 @@ setup_path() {
             if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE 'PATH=.*\.local/bin'; then
                 echo "" >> "$SHELL_CONFIG"
                 echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$SHELL_CONFIG"
-                echo "$PATH_LINE" >> "$SHELL_CONFIG"
+                if [ "$SHELL_CONFIG" = "$bash_login_extra" ]; then
+                    # An earlier sourced config may already have added this entry.
+                    printf '%s\n' \
+                        'case ":$PATH:" in' \
+                        '    *":$HOME/.local/bin:"*) ;;' \
+                        "    *) $PATH_LINE ;;" \
+                        'esac' >> "$SHELL_CONFIG"
+                else
+                    echo "$PATH_LINE" >> "$SHELL_CONFIG"
+                fi
                 log_success "Added ~/.local/bin to PATH in $SHELL_CONFIG"
             fi
         done
@@ -1141,38 +1448,109 @@ setup_path() {
     log_success "hermes command ready"
 }
 
+_replace_env_file() {
+    local src="$1"
+    local dst="$2"
+    local py=""
+
+    if [ -x "$INSTALL_DIR/venv/bin/python" ]; then
+        py="$INSTALL_DIR/venv/bin/python"
+    elif [ -n "${PYTHON_PATH:-}" ] && [ -x "$PYTHON_PATH" ]; then
+        py="$PYTHON_PATH"
+    elif command -v python3 >/dev/null 2>&1; then
+        py="$(command -v python3)"
+    elif command -v python >/dev/null 2>&1; then
+        py="$(command -v python)"
+    fi
+
+    if [ -n "$py" ]; then
+        "$py" -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$src" "$dst"
+        return $?
+    fi
+
+    if mv --version 2>/dev/null | grep -qi 'GNU'; then
+        mv -f -T "$src" "$dst"
+    else
+        if [ -L "$dst" ]; then
+            rm -f "$dst" || return 1
+        fi
+        mv -f "$src" "$dst"
+    fi
+}
+
 copy_config_templates() {
     log_info "Setting up configuration files..."
 
     # Create ~/.hermes directory structure (config at top level, code in subdir)
     mkdir -p "$HERMES_HOME"/{cron,sessions,logs,pairing,hooks,image_cache,audio_cache,memories,skills}
 
-    # Create .env at ~/.hermes/.env (top level, easy to find)
-    if [ ! -f "$HERMES_HOME/.env" ]; then
-        if [ -f "$INSTALL_DIR/.env.example" ]; then
-            cp "$INSTALL_DIR/.env.example" "$HERMES_HOME/.env"
-            log_success "Created ~/.hermes/.env from template"
-        else
-            touch "$HERMES_HOME/.env"
-            log_success "Created ~/.hermes/.env"
+    local env_file="$HERMES_HOME/.env"
+    if [ -f "$env_file" ]; then
+        if [ ! -L "$env_file" ]; then
+            local env_mode
+            if ! env_mode="$(stat -c '%a' "$env_file" 2>/dev/null || stat -f '%OLp' "$env_file" 2>/dev/null)" \
+                || ! [[ "$env_mode" =~ ^[0-7]+$ ]]; then
+                log_error "Could not read permissions on $env_file"
+                return 1
+            fi
+            if (( 8#$env_mode & 077 )); then
+                if ! chmod go-rwx "$env_file"; then
+                    log_error "Could not restrict permissions on $env_file"
+                    return 1
+                fi
+                log_warn "Restricted permissions on $env_file by removing group and other access"
+            fi
         fi
-    else
         log_info "~/.hermes/.env already exists, keeping it"
+    elif [ ! -e "$env_file" ] || { [ -L "$env_file" ] && [ -d "$env_file" ]; }; then
+        local env_tmp created_message="Created ~/.hermes/.env"
+        if ! env_tmp="$(umask 077 && mktemp "$env_file.XXXXXX")"; then
+            log_error "Could not stage a private .env file in $HERMES_HOME"
+            return 1
+        fi
+        if [ -f "$INSTALL_DIR/.env.example" ]; then
+            if ! cat "$INSTALL_DIR/.env.example" > "$env_tmp"; then
+                rm -f "$env_tmp"
+                return 1
+            fi
+            created_message="Created ~/.hermes/.env from template"
+        fi
+        # Rename the directory entry itself on every platform, including when
+        # .env is a symlink to a directory that mv would treat as a destination.
+        if ! chmod 600 "$env_tmp" || ! _replace_env_file "$env_tmp" "$env_file"; then
+            rm -f "$env_tmp"
+            log_error "Could not install a private .env file at $env_file"
+            return 1
+        fi
+        log_success "$created_message"
+    else
+        log_error "Cannot set up $env_file: expected a regular file, found an unsupported path"
+        return 1
     fi
 
-    # Create config.yaml at ~/.hermes/config.yaml (top level, easy to find)
-    if [ ! -f "$HERMES_HOME/config.yaml" ]; then
+    # Create config.yaml at ~/.hermes/config.yaml privately (0600) via
+    # umask 077 + mktemp + mv -f so a dangling symlink cannot be followed.
+    if [ ! -e "$HERMES_HOME/config.yaml" ]; then
         if [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
-            cp "$INSTALL_DIR/cli-config.yaml.example" "$HERMES_HOME/config.yaml"
+            local config_tmp
+            config_tmp="$(umask 077 && mktemp "$HERMES_HOME/.config.yaml.XXXXXX")"
+            cat "$INSTALL_DIR/cli-config.yaml.example" > "$config_tmp" || { rm -f "$config_tmp"; return 1; }
+            if ! chmod 600 "$config_tmp" || ! mv -f "$config_tmp" "$HERMES_HOME/config.yaml"; then
+                rm -f "$config_tmp"
+                return 1
+            fi
             log_success "Created ~/.hermes/config.yaml from template"
         fi
     else
         log_info "~/.hermes/config.yaml already exists, keeping it"
     fi
 
-    # Create SOUL.md if it doesn't exist (global persona file)
-    if [ ! -f "$HERMES_HOME/SOUL.md" ]; then
-        cat > "$HERMES_HOME/SOUL.md" << 'SOUL_EOF'
+    # Create SOUL.md privately (0600) via umask 077 + mktemp + mv -f so a
+    # dangling symlink at SOUL.md cannot be followed.
+    if [ ! -e "$HERMES_HOME/SOUL.md" ]; then
+        local soul_tmp
+        soul_tmp="$(umask 077 && mktemp "$HERMES_HOME/.SOUL.md.XXXXXX")"
+        cat > "$soul_tmp" << 'SOUL_EOF' || { rm -f "$soul_tmp"; return 1; }
 # Hermes Agent Persona
 
 <!--
@@ -1189,6 +1567,10 @@ This file is loaded fresh each message -- no restart needed.
 Delete the contents (or this file) to use the default personality.
 -->
 SOUL_EOF
+        if ! chmod 600 "$soul_tmp" || ! mv -f "$soul_tmp" "$HERMES_HOME/SOUL.md"; then
+            rm -f "$soul_tmp"
+            return 1
+        fi
         log_success "Created ~/.hermes/SOUL.md (edit to customize personality)"
     fi
 
@@ -1196,7 +1578,11 @@ SOUL_EOF
 
     # Seed bundled skills into ~/.hermes/skills/ (manifest-based, one-time per skill)
     log_info "Syncing bundled skills to ~/.hermes/skills/ ..."
-    if "$INSTALL_DIR/venv/bin/python" "$INSTALL_DIR/tools/skills_sync.py" 2>/dev/null; then
+    local sync_python="$INSTALL_DIR/venv/bin/python"
+    if [ "$USE_VENV" = false ]; then
+        sync_python="$PYTHON_PATH"
+    fi
+    if "$sync_python" "$INSTALL_DIR/tools/skills_sync.py" 2>/dev/null; then
         log_success "Skills synced to ~/.hermes/skills/"
     else
         # Fallback: simple directory copy if Python sync fails
@@ -1227,16 +1613,17 @@ install_node_deps() {
     fi
 
     if [ -f "$INSTALL_DIR/package.json" ]; then
-        log_info "Configuring npm registry to $NPM_REGISTRY ..."
-        npm config set registry "$NPM_REGISTRY" 2>/dev/null || true
+        # Let npx inherit the mirror without changing the user's npmrc.
+        local -x npm_config_registry="$NPM_REGISTRY"
 
         log_info "Installing Node.js dependencies (browser tools)..."
         cd "$INSTALL_DIR"
-        npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null || {
+        if npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null; then
+            log_success "Node.js dependencies installed"
+        else
             log_warn "npm install failed (browser tools may not work)"
             log_info "Retry manually: cd $INSTALL_DIR && npm install --registry=$NPM_REGISTRY"
-        }
-        log_success "Node.js dependencies installed"
+        fi
 
         # Install WhatsApp Bridge dependencies if present.
         # NOTE: @whiskeysockets/baileys is fetched directly from GitHub (not npm registry),
@@ -1322,11 +1709,12 @@ install_node_deps() {
     if [ -f "$INSTALL_DIR/ui-tui/package.json" ]; then
         log_info "Installing TUI dependencies..."
         cd "$INSTALL_DIR/ui-tui"
-        npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null || {
+        if npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null; then
+            log_success "TUI dependencies installed"
+        else
             log_warn "TUI npm install failed (hermes --tui may not work)"
             log_info "Retry manually: cd $INSTALL_DIR/ui-tui && npm install --registry=$NPM_REGISTRY"
-        }
-        log_success "TUI dependencies installed"
+        fi
     fi
 
 
@@ -1341,7 +1729,7 @@ run_setup_wizard() {
     # The setup wizard reads from /dev/tty, so it works even when the
     # install script itself is piped (curl | bash). Only skip if no
     # terminal is available at all (e.g. Docker build, CI).
-    if ! [ -e /dev/tty ]; then
+    if ! can_use_tty; then
         log_info "Setup wizard skipped (no terminal available). Run 'hermes setup' after install."
         return 0
     fi
@@ -1352,30 +1740,142 @@ run_setup_wizard() {
 
     cd "$INSTALL_DIR"
 
-    # Run hermes setup using the venv Python directly (no activation needed).
+    # Run setup with the same interpreter used to install Hermes.
     # Redirect stdin from /dev/tty so interactive prompts work when piped from curl.
     if [ "$USE_VENV" = true ]; then
         "$INSTALL_DIR/venv/bin/python" -m hermes_cli.main setup < /dev/tty
     else
-        python -m hermes_cli.main setup < /dev/tty
+        "$PYTHON_PATH" -m hermes_cli.main setup < /dev/tty
     fi
 }
 
+_read_env_value() {
+    local env_file="$1"
+    local target_key="$2"
+    local value=""
+    local line key raw_val rest parsed i ch next_ch closed
+
+    if [ ! -f "$env_file" ] || [ ! -r "$env_file" ]; then
+        return 0
+    fi
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            ''|'#'*) continue ;;
+            export[[:space:]]*)
+                line="${line#export}"
+                line="${line#"${line%%[![:space:]]*}"}"
+                ;;
+        esac
+        case "$line" in
+            *=*) ;;
+            *) continue ;;
+        esac
+
+        key="${line%%=*}"
+        key="${key%"${key##*[![:space:]]}"}"
+        if [ "$key" != "$target_key" ]; then
+            continue
+        fi
+
+        raw_val="${line#*=}"
+        raw_val="${raw_val#"${raw_val%%[![:space:]]*}"}"
+
+        case "$raw_val" in
+            \"*)
+                parsed=""
+                closed=false
+                rest="${raw_val#\"}"
+                i=0
+                while [ "$i" -lt "${#rest}" ]; do
+                    ch="${rest:i:1}"
+                    if [ "$ch" = "\\" ] && [ $((i + 1)) -lt "${#rest}" ]; then
+                        next_ch="${rest:$((i + 1)):1}"
+                        if [ "$next_ch" = "\"" ] || [ "$next_ch" = "\\" ]; then
+                            parsed="${parsed}${next_ch}"
+                            i=$((i + 2))
+                            continue
+                        fi
+                    fi
+                    if [ "$ch" = "\"" ]; then
+                        rest="${rest:$((i + 1))}"
+                        rest="${rest#"${rest%%[![:space:]]*}"}"
+                        case "$rest" in
+                            ''|'#'*) closed=true ;;
+                        esac
+                        break
+                    fi
+                    parsed="${parsed}${ch}"
+                    i=$((i + 1))
+                done
+                if [ "$closed" = true ]; then
+                    value="$parsed"
+                else
+                    value="${raw_val%"${raw_val##*[![:space:]]}"}"
+                fi
+                ;;
+            \'*)
+                rest="${raw_val#\'}"
+                case "$rest" in
+                    *\'*)
+                        parsed="${rest%%\'*}"
+                        rest="${rest#*\'}"
+                        rest="${rest#"${rest%%[![:space:]]*}"}"
+                        case "$rest" in
+                            ''|'#'*) value="$parsed" ;;
+                            *) value="${raw_val%"${raw_val##*[![:space:]]}"}" ;;
+                        esac
+                        ;;
+                    *)
+                        value="${raw_val%"${raw_val##*[![:space:]]}"}"
+                        ;;
+                esac
+                ;;
+            \#*)
+                value=""
+                ;;
+            *)
+                parsed="${raw_val%%[[:space:]]#*}"
+                value="${parsed%"${parsed##*[![:space:]]}"}"
+                ;;
+        esac
+    done < "$env_file"
+
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+_is_env_enabled() {
+    # Use case patterns (not ${var,,}) so this works on bash 3.2 (macOS /bin/bash).
+    case "${1:-}" in
+        [tT][rR][uU][eE]|1|[yY][eE][sS]|[oO][nN]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 maybe_start_gateway() {
-    # Check if any messaging platform tokens were configured
+    # Check if any messaging platform tokens or WhatsApp were configured
     ENV_FILE="$HERMES_HOME/.env"
     if [ ! -f "$ENV_FILE" ]; then
         return 0
     fi
 
     HAS_MESSAGING=false
-    for VAR in TELEGRAM_BOT_TOKEN DISCORD_BOT_TOKEN SLACK_BOT_TOKEN SLACK_APP_TOKEN WHATSAPP_ENABLED; do
-        VAL=$(grep "^${VAR}=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2-)
+    for VAR in TELEGRAM_BOT_TOKEN DISCORD_BOT_TOKEN SLACK_BOT_TOKEN SLACK_APP_TOKEN; do
+        VAL="$(_read_env_value "$ENV_FILE" "$VAR")"
         if [ -n "$VAL" ] && [ "$VAL" != "your-token-here" ]; then
             HAS_MESSAGING=true
             break
         fi
     done
+
+    WHATSAPP_VAL="$(_read_env_value "$ENV_FILE" "WHATSAPP_ENABLED")"
+    if _is_env_enabled "$WHATSAPP_VAL"; then
+        HAS_MESSAGING=true
+    fi
 
     if [ "$HAS_MESSAGING" = false ]; then
         return 0
@@ -1386,9 +1886,8 @@ maybe_start_gateway() {
     log_info "The gateway needs to be running for Hermes to send/receive messages."
 
     # If WhatsApp is enabled and no session exists yet, run foreground first for QR scan
-    WHATSAPP_VAL=$(grep "^WHATSAPP_ENABLED=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2-)
     WHATSAPP_SESSION="$HERMES_HOME/whatsapp/session/creds.json"
-    if [ "$WHATSAPP_VAL" = "true" ] && [ ! -f "$WHATSAPP_SESSION" ]; then
+    if _is_env_enabled "$WHATSAPP_VAL" && [ ! -f "$WHATSAPP_SESSION" ]; then
         if [ "$IS_INTERACTIVE" = true ]; then
             echo ""
             log_info "WhatsApp is enabled but not yet paired."
@@ -1396,14 +1895,14 @@ maybe_start_gateway() {
             echo ""
             if prompt_yes_no "Pair WhatsApp now?" "yes"; then
                 HERMES_CMD="$(get_hermes_command_path)"
-                $HERMES_CMD whatsapp || true
+                "$HERMES_CMD" whatsapp || true
             fi
         else
             log_info "WhatsApp pairing skipped (non-interactive). Run 'hermes whatsapp' to pair."
         fi
     fi
 
-    if ! [ -e /dev/tty ]; then
+    if ! can_use_tty; then
         log_info "Gateway setup skipped (no terminal available). Run 'hermes gateway install' later."
         return 0
     fi
@@ -1425,9 +1924,9 @@ maybe_start_gateway() {
 
         if [ "$DISTRO" != "termux" ] && command -v systemctl &> /dev/null; then
             log_info "Installing systemd service..."
-            if $HERMES_CMD gateway install 2>/dev/null; then
+            if "$HERMES_CMD" gateway install 2>/dev/null; then
                 log_success "Gateway service installed"
-                if $HERMES_CMD gateway start 2>/dev/null; then
+                if "$HERMES_CMD" gateway start 2>/dev/null; then
                     log_success "Gateway started! Your bot is now online."
                 else
                     log_warn "Service installed but failed to start. Try: hermes gateway start"
@@ -1441,7 +1940,7 @@ maybe_start_gateway() {
             else
                 log_info "systemd not available — starting gateway in background..."
             fi
-            nohup $HERMES_CMD gateway > "$HERMES_HOME/logs/gateway.log" 2>&1 &
+            nohup "$HERMES_CMD" gateway > "$HERMES_HOME/logs/gateway.log" 2>&1 &
             GATEWAY_PID=$!
             log_success "Gateway started (PID $GATEWAY_PID). Logs: ~/.hermes/logs/gateway.log"
             log_info "To stop: kill $GATEWAY_PID"

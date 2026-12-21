@@ -19,7 +19,7 @@ DESTRUCTIVE_RULES = [
     {"command": "init", "reason": "系统初始化"},
     {
         "command": "rm",
-        "flags": ["-f", "-rf", "-fr"],
+        "predicate": "rm_force",
         "target_in": [
             "/",
             "/*",
@@ -43,7 +43,7 @@ DESTRUCTIVE_RULES = [
     },
     {
         "command": "kill",
-        "args_contain": ["-9 -1", "-KILL -1"],
+        "predicate": "kill_sigkill_all",
         "reason": "杀死所有进程",
     },
     {"command": "kill", "target_in": ["1"], "reason": "杀死 init 进程"},

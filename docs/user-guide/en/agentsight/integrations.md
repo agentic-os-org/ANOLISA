@@ -5,6 +5,35 @@
 AgentSight observes Agents without being wired into them, and it shows data from the other ANOLISA
 components when they happen to be installed. Nothing on this page is required to use AgentSight.
 
+## AW execution audit
+
+On Linux, run AgentSight under the effective user that owns the AW state and
+use an absolute path to an installed AW executable. Set `AW_STATE` to the
+private AW service state directory and `SIGHT_DATA` to the AgentSight data
+directory. `SOURCE_ID` is the `source_id` in the AW audit export inventory.
+In a terminal, start the importer as part of `serve`:
+
+```bash
+agentsight serve --db "$SIGHT_DATA/genai_events.db" \
+  --aw-binary "$(command -v aw)" --aw-audit-state-dir "$AW_STATE"
+```
+
+In another terminal, use the same data directory and a UTC range covering the run:
+
+```bash
+agentsight aw-audit --storage-base "$SIGHT_DATA" --source-id "$SOURCE_ID" \
+  --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z
+```
+
+The JSON timeline contains public execution objects, native association when
+available, and per-chain history gaps. `pending` counts chains without a
+confirmed terminal checkpoint. Restarting `serve` resumes pending chains from
+their persisted checkpoints. For a previously discovered source, `ingestion.state`
+reports the current attempt and `ingestion.last_success_at_ms` records the last
+successful check even when the source is unavailable. The importer works with
+eBPF disabled. Stop `serve` to stop the importer, or omit both import flags
+on restart.
+
 ## Supported Agents
 
 Any process matched by a discovery rule is traced. The shipped rule set (36 rules) covers:
@@ -144,14 +173,37 @@ package and is started by `agentsight-enforcer.service`. When its socket
 AgentSight enforcement unavailable: enforcer I/O failed: No such file or directory (os error 2)
 ```
 
-Capture and analysis are unaffected; only the Risk Enforcement page and the
-`/api/enforcement/*` endpoints disappear. Start the enforcer daemon separately.
-For source builds, see [Source build](deployment.md#source-build).
+Capture and analysis are unaffected; the Risk Enforcement page and
+`/api/enforcement/*` endpoints are unavailable. On Linux 7.0.x, the packaged launcher intentionally
+skips the enforcer even when its systemd unit is started separately. See
+[Packaged install with systemd](deployment.md#packaged-install-with-systemd-recommended) for the
+compatibility limit and [Source build](deployment.md#source-build) for source installation.
 
 ActPlane policy application supports both the host's initial PID namespace and a container's
 default PID namespace. `hostPID: true` / `--pid=host` remains supported but is not required when
 the enforcer and its target share a container PID namespace. Capture and analysis are unaffected
 by policy-application errors.
+
+Binding installation attempts to adopt pre-existing descendants in at most four passes, then checks coverage read-only.
+The check retains observed PID/start-time identities, including live descendants reparented outside the tree.
+Failed map writes preserve partial inactive state instead of deleting keys a concurrent fork may activate;
+retries reuse identical state only, and conflicting state remains a visible coverage gap.
+Generic file bindings return `Degraded` on missing coverage, map/procfs errors, or PID namespace mismatches.
+The HTTP API redacts `message`; inspect enforcer daemon logs for PID/map/procfs details.
+Credential policy application rejects partial coverage and removes the partial binding. Failed cleanup is
+persisted as `Detaching` for a detach retry; rejected credential intent is not automatically reapplied.
+Cleanup starts only after this intent is stored. If SQLite cannot store it, partial backend protection may
+remain; restore database availability so reconciliation can retry. A storage error is not a cleanup acknowledgement.
+A live child reparented to a subreaper retains its adopted protection. Builds containing the namespace-adoption
+fix also adopt existing descendants from a verified container procfs view, translating each process to its
+validated kernel identity for policy checks and updates. The native host path keeps direct PID keys.
+Unverifiable live descendants still produce a coverage gap. When a process identity changes after an update,
+the enforcer reports the gap rather than deleting a PID key that may now belong to another process.
+Earlier builds, including 0.17.1, support container-local root binding but report existing-descendant coverage
+as incomplete. A child that establishes a different filesystem mount after binding is not automatically
+protected at the new objects: bind that inner process after its mounts are established.
+Keep the tree quiescent during Apply: this is not atomic isolation. Treat `Degraded` as incomplete protection.
+Quiesce or restart the tree before detaching and applying again; detach temporarily removes protection.
 
 The daemon itself logs to the journal — engine startup, socket bind, policy apply outcomes
 (including rollback detail when a kernel step fails), and poller errors:
@@ -209,18 +261,77 @@ Apply and detach retain Dashboard authentication: even loopback calls require a 
 - Existing private or shared file mappings reject activation; restart the affected processes. Previously
   read memory cannot be revoked. Keep file access and process-tree changes quiescent during Apply;
   atomic isolation for concurrent activation is not guaranteed.
-- Protects the regular-file identity held at Apply, not a directory tree. Re-apply after external file
+- Protects the regular-file identity held at Apply. To cover a whole directory, use
+  [directory-tree read denial](#deny-reads-below-a-directory-tree). Re-apply after external file
   replacement or secret rotation. Read protection does not imply write or delete protection; combine
   `ordinary_write` and `delete` independently when needed.
 - This is not a complete sandbox: io_uring/AIO, process-memory access, and dynamic mounts are outside coverage.
+
+### Deny reads below a directory tree
+
+Use this when secrets live in a directory whose contents change, such as a mounted secret volume.
+One binding covers existing files, deeper subdirectories, and files created, replaced, or moved in
+after Apply, without re-applying.
+
+Send the same request to `POST /api/enforcement/file-read-bindings` with `"kind": "directory_tree"`
+and an absolute directory path. The binding carries a structured `directory_tree` target with only
+`protections.read: true`:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"agent_id":"demo-agent","root_pid":<PID>,"path":"/run/asc-demo/secrets","kind":"directory_tree"}' \
+  http://127.0.0.1:7396/api/enforcement/file-read-bindings
+```
+
+To add exclusions, or to combine read denial with `delete` or `ordinary_write`, submit the
+structured target through `POST /api/enforcement/bindings`:
+
+```json
+{
+  "path": "/run/asc-demo/secrets",
+  "kind": "directory_tree",
+  "protections": { "delete": false, "ordinary_write": false, "read": true },
+  "exclusions": []
+}
+```
+
+- Health must report `directory_tree_read_protection: true`: the `agent-file-guard` profile with
+  the file read hooks and the hard-link hook. Older enforcers reject a directory-tree read target,
+  and an older `agentsight serve` ignores `kind` and rejects the directory as not a regular file;
+  neither applies a narrower policy silently. The file-binding route rejects `directory_tree` with
+  `file_read_route_required`.
+- The bound process tree cannot read, map, or read through previously opened descriptors any regular
+  file reached through a path inside the tree, including bind-mount aliases of the tree and mounts
+  below it. Directory listings, `stat`, and writes keep working. Unbound processes are unaffected,
+  and detaching restores reads. Denials are recorded as `read`; the event reason names the protected
+  tree root.
+- Coverage follows the location of the opened file: a symlink inside the tree that points outside
+  it is not protected, while a symlink from outside into the tree is. Exclusions work as they do for
+  delete and write protection.
+- A protected file that also has a hard link outside the tree could be read through that name, so
+  Apply rejects a tree holding a regular file with more than one link; remove the extra links or
+  exclude the entry. Apply also rejects trees with more than 100,000 entries to check.
+- While bound, the process tree cannot hard-link protected files to a name outside the protected
+  scope (recorded as `link`), move protected entries out of the tree or into an excluded subtree, or
+  rename, replace, or exchange the tree root or its ancestor directories (recorded as `rename`). Hard
+  links created later by unbound processes are not covered. If an unbound process replaces the tree
+  root directory itself, re-apply the binding.
+- Existing file mappings under the tree reject activation, as for exact files, including mappings
+  made through a bind-mount alias or another path to the same file; data read into memory before
+  activation cannot be revoked.
+- If a file's position cannot be established within the 256-step ancestry budget, the read is
+  allowed. Overlay filesystems that intersect the tree reject Apply. io_uring/AIO and process-memory
+  access remain outside coverage.
 
 ### Structured file protection: phase-one boundaries
 
 The `file_protection_policy` payload protects exact file entries or directory trees, including
 future children, with per-target exact-entry and directory-subtree exclusions. `delete` and
-`ordinary_write` are independent protections. Check `/api/enforcement/health` for
+`ordinary_write` are independent protections; `read` is described in the two read-denial
+sections above. Check `/api/enforcement/health` for
 `file_entry_delete_protection`, `directory_tree_delete_protection`, `ordinary_write_protection`,
-and `static_mount_topology` before applying the corresponding policy. The ActPlane backend
+`file_read_protection`, `directory_tree_read_protection`, and `static_mount_topology` before
+applying the corresponding policy. The ActPlane backend
 requires explicit `policy_mode: "enforce"` for structured policies; omitted mode, `audit`, and
 `observe` are rejected before topology preparation or kernel changes. This restriction does not
 change legacy DSL handling.
@@ -238,6 +349,12 @@ change legacy DSL handling.
 - `truncate`, `ftruncate`, `O_TRUNC`, shared writable `mmap`/`mprotect`, and `fallocate` hole punching
   are outside this protection contract, even for protected files. io_uring/AIO and chmod/chown are
   also outside the phase-one coverage guarantee; `complete_content_protection` remains false.
+- With builds containing the target-mount preflight fix, exact-file write preflight and activation
+  reuse the same target identity; the enforcer does not need a second workload-volume mount.
+  Existing writable descriptors and shared mappings for trees are checked by file identities
+  in the target view, including bind aliases, while excluded subtrees remain writable.
+  The preflight visits at most 100,000 entries and rejects Apply on unreadable or oversized trees;
+  narrow the target or exclude large subtrees.
 - Mount topology is fixed at apply time. Existing supported bind aliases/submounts are resolved,
   but later mount/bind/unmount changes and dynamic overlay changes are not supported.
 - Preparation and pre-activation checks re-resolve path identities, but do not atomically lock

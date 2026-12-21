@@ -4,7 +4,7 @@
 # Removes:
 #   - Codex plugin registration (codex plugin remove)
 #   - Codex marketplace entry (codex plugin marketplace remove)
-#   - Marketplace symlink directory
+#   - Matching plugin symlink and unmodified, installer-owned manifest
 #   - The tokenless binary from the install prefix (skipped in
 #     deregistration-only mode, see TOKENLESS_DEREGISTER_ONLY below)
 #
@@ -52,6 +52,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=./_common.sh
 source "$SCRIPT_DIR/_common.sh"
+PLUGIN_SRC="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 echo "[tokenless] Codex plugin uninstall"
 
@@ -67,7 +68,7 @@ if [ "$DRY_RUN" = "1" ]; then
     if [ -n "$CODEX_BIN" ]; then
         echo "DRY-RUN: ${CODEX_BIN} plugin remove tokenless@${MARKETPLACE_NAME} (only when it is registered)"
         echo "DRY-RUN: ${CODEX_BIN} plugin marketplace remove ${MARKETPLACE_NAME} (only when it is registered)"
-        echo "DRY-RUN: rm -rf ${MARKETPLACE_DIR} (only when it is there and the registration is confirmed gone)"
+        echo "DRY-RUN: remove only matching Tokenless files from ${MARKETPLACE_DIR} after deregistration"
     else
         # No CLI to ask, so the real path decides on config.toml alone; the same
         # read-only check decides here, or the preview would report a kept
@@ -78,7 +79,7 @@ if [ "$DRY_RUN" = "1" ]; then
             echo "DRY-RUN: ${MARKETPLACE_DIR} and exits 1"
         else
             echo "DRY-RUN: no codex CLI resolved and ${codex_config} records no tokenless registration:"
-            echo "DRY-RUN: rm -rf ${MARKETPLACE_DIR} (only when it is there), and the real run exits 0"
+            echo "DRY-RUN: remove only matching Tokenless files from ${MARKETPLACE_DIR}"
         fi
     fi
     # The component binary is a separate decision: the real path removes it
@@ -198,15 +199,28 @@ else
     fi
 fi
 
-# 2. Remove marketplace symlink directory — but only once the registration that
-#    points into it is known to be gone. Deleting it first would leave a surviving
-#    marketplace entry aimed at a directory that no longer exists, and the failure
-#    is only reported at the end of this script.
+# tokenless: scoped-codex-marketplace-cleanup-v1
+# The standalone wrappers use the declaration above to distinguish this
+# implementation from older uninstallers that remove the entire directory.
 if [[ $DEREGISTER_FAILED -eq 1 ]]; then
     echo "[tokenless] Keeping marketplace directory ${MARKETPLACE_DIR}: the Codex registration was not removed."
-elif [[ -d "$MARKETPLACE_DIR" ]]; then
-    rm -rf "$MARKETPLACE_DIR"
-    echo "[tokenless] Removed marketplace directory: $MARKETPLACE_DIR"
+elif [[ -d "$MARKETPLACE_DIR" || -L "$MARKETPLACE_DIR" ]]; then
+    if codex_marketplace_compatible "$MARKETPLACE_DIR" "$PLUGIN_SRC"; then
+        agents="$MARKETPLACE_DIR/.agents/plugins"
+        if [[ -L "$MARKETPLACE_DIR/tokenless" || -f "$agents/.tokenless-manifest" ]]; then
+            if [[ -L "$MARKETPLACE_DIR/tokenless" ]]; then
+                rm -- "$MARKETPLACE_DIR/tokenless"
+            fi
+            if [[ -f "$agents/.tokenless-manifest" ]]; then
+                rm -- "$agents/marketplace.json" "$agents/.tokenless-manifest"
+            fi
+            # Empty directories only. Extra files may appear even during cleanup.
+            rmdir -- "$agents" "$MARKETPLACE_DIR/.agents" "$MARKETPLACE_DIR" 2>/dev/null || true
+        fi
+    fi
+    if [[ -e "$MARKETPLACE_DIR" || -L "$MARKETPLACE_DIR" ]]; then
+        echo "[tokenless] WARN: Preserved local marketplace files in $MARKETPLACE_DIR. Check links before reinstalling." >&2
+    fi
 fi
 
 # 3. Remove binary

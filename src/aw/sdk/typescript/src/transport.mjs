@@ -14,13 +14,24 @@ const unavailable = new Set([
   "ETIMEDOUT",
 ]);
 export class AwError extends Error {
-  constructor(code, { transport = false, cause } = {}) {
-    super(code, { cause });
+  constructor(code, { transport = false, requestSent = false, cause, message } = {}) {
+    super(message ?? code, { cause });
     this.name = "AwError";
     this.code = code;
     this.unavailable = transport && unavailable.has(code);
+    this.requestSent = Boolean(requestSent);
   }
 }
+export function parseExactJson(text) {
+  return JSON.parse(text, (_key, value, ctx) =>
+    typeof value === "number" &&
+    ctx?.source &&
+    JSON.stringify(value) !== ctx.source
+      ? JSON.rawJSON(ctx.source)
+      : value,
+  );
+}
+
 export function sameIdentity(a, b) {
   return (
     a &&
@@ -63,6 +74,8 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
     const socket = net.createConnection({ path: endpoint });
     let data = Buffer.alloc(0),
       size,
+      reply,
+      requestSent = false,
       settled = false;
     const finish = (error, value) => {
       if (settled) return;
@@ -73,28 +86,34 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       if (error) reject(error);
       else resolve(value);
     };
+    // A complete validated frame stays authoritative if socket teardown stalls.
+    const close = (error) => {
+      if (reply) finish(reply.error, reply.value);
+      else finish(error);
+    };
     const abort = () =>
-      finish(signal.reason ?? new DOMException("Cancelled", "AbortError"));
+      close(signal.reason ?? new DOMException("Cancelled", "AbortError"));
     const left = Number((expires - process.hrtime.bigint()) / 1000000n);
     const timer = setTimeout(
-      () => finish(new AwError("ETIMEDOUT", { transport: true })),
+      () => close(new AwError("ETIMEDOUT", { transport: true, requestSent })),
       Math.max(0, left),
     );
     signal?.addEventListener("abort", abort, { once: true });
     socket.on("connect", () => {
       if (signal?.aborted) return abort();
+      requestSent = true;
       socket.write(Buffer.concat([prefix, payload]));
     });
     socket.on("error", (error) =>
-      finish(new AwError(error.code, { transport: true, cause: error })),
+      close(new AwError(error.code, { transport: true, requestSent, cause: error })),
     );
-    socket.on("end", () => {
-      if (!settled) finish(new AwError("ECONNRESET", { transport: true }));
-    });
+    socket.on("end", () =>
+      close(new AwError("ECONNRESET", { transport: true, requestSent })),
+    );
     socket.on("data", (chunk) => {
       if (settled) return;
       if (process.hrtime.bigint() >= expires)
-        return finish(new AwError("ETIMEDOUT", { transport: true }));
+        return finish(new AwError("ETIMEDOUT", { transport: true, requestSent }));
       if (data.length + chunk.length > MAX_FRAME + 4)
         return finish(new AwError("frame_limit"));
       data = Buffer.concat([data, chunk]);
@@ -106,7 +125,8 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       if (size === undefined || data.length < size + 4) return;
       try {
         if (data.length !== size + 4) throw new AwError("invalid_frame");
-        const response = JSON.parse(data.subarray(4).toString("utf8"));
+        const text = data.subarray(4).toString("utf8");
+        const response = JSON.parse(text);
         if (response.api_version !== SERVICE)
           throw new AwError("protocol_version");
         if (
@@ -114,16 +134,29 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
           !response.identity?.config_revision
         )
           throw new AwError("invalid_response");
-        if (identity && !sameIdentity(identity, response.identity))
-          throw new AwError("ECONNRESET", { transport: true });
+        if (identity && !sameIdentity(identity, response.identity)) {
+          if (["release_instance", "approval_next"].includes(operation.method) || operation.close === true)
+            throw new AwError("stale_service");
+          throw new AwError("ECONNRESET", { transport: true, requestSent });
+        }
         if (response.error !== null) {
           if (typeof response.error !== "string" || response.result !== null)
             throw new AwError("invalid_response");
-          throw new AwError(response.error);
+          reply = { error: new AwError(response.error) };
+        } else {
+          if (!response.result || typeof response.result !== "object")
+            throw new AwError("invalid_response");
+          // Older peers only include the structured replacement. Recover its
+          // tokens from the frame before exposing a JavaScript number projection.
+          if (response.result.directive?.type === "replace_input" &&
+              response.result.replacement_json === undefined) {
+            response.result.replacement_json = JSON.stringify(parseExactJson(text).result.directive.input);
+          }
+          reply = { value: response };
         }
-        if (!response.result || typeof response.result !== "object")
-          throw new AwError("invalid_response");
-        finish(null, response);
+        // Each AW connection carries one reply. Let the peer retire its slot
+        // before the caller submits another operation on a fresh connection.
+        socket.end();
       } catch (error) {
         finish(
           error instanceof AwError

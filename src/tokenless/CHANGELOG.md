@@ -9,6 +9,106 @@ Releases from 0.7.2 onward follow
 
 ## [Unreleased]
 
+## [0.9.10] - 2026-12-19
+
+### Added
+
+- PostTool compacts standard English `git status` output losslessly and shortens `git log` and `git show --stat` by default. Large logs can fold commit prose when recovery is available. Set `TOKENLESS_VCS_STATUS_ENABLED=0` or `TOKENLESS_VCS_LOG_ENABLED=0` to turn off the corresponding format ([#12050](https://github.com/agentic-os-org/ANOLISA/pull/12050), [#12246](https://github.com/agentic-os-org/ANOLISA/pull/12246)).
+- Git diff compression recognizes `--no-prefix` patches. With Stash and a supported recovery path, agents can retrieve folded lockfiles, generated files, binary patches and large deletions one file at a time ([#12083](https://github.com/agentic-os-org/ANOLISA/pull/12083), [#12053](https://github.com/agentic-os-org/ANOLISA/pull/12053), [#12516](https://github.com/agentic-os-org/ANOLISA/pull/12516)).
+- Vitest logs can fold runs of passing or skipped tests while keeping failure details and summaries visible. Search compression recognizes Windows drive paths and leaves compiler diagnostics to the build log compressor ([#11574](https://github.com/agentic-os-org/ANOLISA/pull/11574), [#13570](https://github.com/agentic-os-org/ANOLISA/pull/13570)).
+
+### Changed
+
+- The Tokenless plugin now loads in DSH 0.3 profiles starting with `0.3.0-rc.3`. DSH, Cosh-NG and Claude Code handle the host's shell output framing more precisely. Claude Code can compress a Playwright snapshot inside a single MCP text block while retaining the block structure ([#13771](https://github.com/agentic-os-org/ANOLISA/pull/13771), [#13470](https://github.com/agentic-os-org/ANOLISA/pull/13470), [#11095](https://github.com/agentic-os-org/ANOLISA/pull/11095)).
+- Protocol v2 retrieval can read an existing read-only Stash without creating a missing database. Opening a large Stash avoids a full scan of cached payloads. On Unix, RTK restricts access to its statistics and command receipt databases to the owner ([#13832](https://github.com/agentic-os-org/ANOLISA/pull/13832), [#9921](https://github.com/agentic-os-org/ANOLISA/pull/9921), [#13387](https://github.com/agentic-os-org/ANOLISA/pull/13387), [#13879](https://github.com/agentic-os-org/ANOLISA/pull/13879)).
+- L1 reports measure individual compression domains and L2 reports show quality gate coverage. L3 separates scenario groups. L4 excludes evaluation backups and disputed usage from comparisons ([#10236](https://github.com/agentic-os-org/ANOLISA/pull/10236), [#12129](https://github.com/agentic-os-org/ANOLISA/pull/12129), [#12144](https://github.com/agentic-os-org/ANOLISA/pull/12144), [#12453](https://github.com/agentic-os-org/ANOLISA/pull/12453), [#11821](https://github.com/agentic-os-org/ANOLISA/pull/11821)).
+
+### Fixed
+
+- JSON compression preserves inputs with duplicate object keys. TOON skips integers outside the supported 64-bit range. Schema compression preserves the original input when parsing would round numeric constraints ([#12180](https://github.com/agentic-os-org/ANOLISA/pull/12180), [#13617](https://github.com/agentic-os-org/ANOLISA/pull/13617), [#12535](https://github.com/agentic-os-org/ANOLISA/pull/12535)).
+- `tokenless stats enable` and `tokenless stats disable` change only `stats_enabled`, preserve symbolic links and leave invalid configuration files intact. `tokenless stats diff` reports unreadable records instead of comparing incomplete sessions. SLS distinguishes estimated dry-run savings ([#12502](https://github.com/agentic-os-org/ANOLISA/pull/12502), [#13490](https://github.com/agentic-os-org/ANOLISA/pull/13490), [#12542](https://github.com/agentic-os-org/ANOLISA/pull/12542), [#12291](https://github.com/agentic-os-org/ANOLISA/pull/12291)).
+- Shared hooks honor explicit host errors. Qwen Code recognizes errors in serialized tool responses, QwenPaw reads shell failure headers, and QwenWork can process shell results that carry additional metadata ([#10152](https://github.com/agentic-os-org/ANOLISA/pull/10152), [#11782](https://github.com/agentic-os-org/ANOLISA/pull/11782), [#13012](https://github.com/agentic-os-org/ANOLISA/pull/13012), [#13093](https://github.com/agentic-os-org/ANOLISA/pull/13093)).
+- Codex checks marketplace conflicts before installation and preserves local files during cleanup. Qwen Code protects existing settings if saving fails and preserves unrelated extensions during manual removal ([#12885](https://github.com/agentic-os-org/ANOLISA/pull/12885), [#11353](https://github.com/agentic-os-org/ANOLISA/pull/11353), [#12839](https://github.com/agentic-os-org/ANOLISA/pull/12839)).
+- Hermes and OpenClaw cleanup now preserves local plugin files when removal cannot be verified. The QwenPaw uninstall script checks the installed bundle before removing it and leaves unrelated plugins in place ([#12168](https://github.com/agentic-os-org/ANOLISA/pull/12168), [#12883](https://github.com/agentic-os-org/ANOLISA/pull/12883), [#10931](https://github.com/agentic-os-org/ANOLISA/pull/10931)).
+- Selective Claw keeps published recall windows stable after cache loss, aligns archived turns with the conversation and retries provisional summaries ([#9277](https://github.com/agentic-os-org/ANOLISA/pull/9277), [#11820](https://github.com/agentic-os-org/ANOLISA/pull/11820), [#11833](https://github.com/agentic-os-org/ANOLISA/pull/11833)).
+
+## [0.9.9] - 2026-12-06
+
+### Added
+
+- PostTool recognizes colored Git diffs, `git show`, `git log -p`, inline `git format-patch`, combined merge and submodule diffs, binary summaries, and bare unified diffs from `diff -u` or `diff -ru`. Unambiguous color framing can be stripped without Stash. Context cropping and recoverable color cleanup require Stash and a supported recovery path; ambiguous framing and unsupported sections retain their original content ([#11422](https://github.com/agentic-os-org/ANOLISA/pull/11422)).
+- Playwright MCP `browser_find` results can be compacted into retrievable tables retaining element refs, shared URL legends, and match-block indices. The existing browser snapshot compression switch applies ([#10553](https://github.com/agentic-os-org/ANOLISA/pull/10553)).
+- Generate offline product and comparison reports from selected L1–L4 benchmark artifacts without model calls. L3 adds Tokenless-only production-path and explicit recovery-evidence modes; the standalone L3 Rust runner still has a known build failure ([#10239](https://github.com/agentic-os-org/ANOLISA/pull/10239), [#10238](https://github.com/agentic-os-org/ANOLISA/pull/10238)).
+
+### Changed
+
+- QwenPaw now sends previously unlisted MCP tools, skills, custom plugins, and other tool results to Core as API responses, enabling structured-output compression with `tokenless_retrieve` recovery. Explicit file, media, and recall tools still pass through, while the shell tool keeps its command-specific behavior ([#11154](https://github.com/agentic-os-org/ANOLISA/pull/11154)).
+- Statistics summaries in the CLI and Python SDK expose `summary_scope` and omit retrieval costs and net savings when only a partial record window is selected. Full-history summaries retain their existing attribution fields ([#8869](https://github.com/agentic-os-org/ANOLISA/pull/8869)).
+
+### Fixed
+
+- Standalone `tokenless compress-response` and `tokenless compress-schema` preserve the complete payload when an expected Stash cannot open or store a record, including a SQLite insert that affects zero rows. The backend diagnostic remains visible and successfully stored originals remain retrievable ([#11317](https://github.com/agentic-os-org/ANOLISA/pull/11317)).
+- Statistics record the actual compressor for newly emitted Stash artifacts, including repeated schema recovery references. Historical records are retained ([#10941](https://github.com/agentic-os-org/ANOLISA/pull/10941), [#8870](https://github.com/agentic-os-org/ANOLISA/pull/8870)).
+- Shared PreTool hooks for Qoder, OpenCode, QwenWork, Claude Code, and Cosh-NG allow RTK routing for build and test commands when Stash recovery is unavailable. Hermes infers exit status from its native integer shell exit code without treating non-shell JSON fields as failures ([#11043](https://github.com/agentic-os-org/ANOLISA/pull/11043)).
+- Markdown documents containing tables alongside prose, headings, or code blocks can reach mixed-content compression while standalone GFM tables retain their tabular handling ([#10550](https://github.com/agentic-os-org/ANOLISA/pull/10550)).
+- Selective Claw fits assembled summaries within the local token estimate while preserving recent complete turns, rejects oversized protected tails, speeds up legacy turn migration, and allows a busy archive with the known legacy FTS trigger to open and retry its optional upgrade later ([#9394](https://github.com/agentic-os-org/ANOLISA/pull/9394), [#10438](https://github.com/agentic-os-org/ANOLISA/pull/10438), [#10875](https://github.com/agentic-os-org/ANOLISA/pull/10875)).
+- Adapter detection handles unset HOME and preserves explicitly configured OpenClaw and Hermes state-directory paths, including the root directory and names ending in newlines. Codex detection ignores relative HOME values ([#8692](https://github.com/agentic-os-org/ANOLISA/pull/8692), [#8941](https://github.com/agentic-os-org/ANOLISA/pull/8941)).
+- Qoder installation verifies user-scoped registration independently of other scopes. Qwen Code uninstall reports surviving registrations and keeps resources for retry. npm installation preserves native CLI availability when auxiliary adapter cleanup fails, and incomplete npm uninstall retains the PATH entry when its recorded executable survives ([#10927](https://github.com/agentic-os-org/ANOLISA/pull/10927), [#10921](https://github.com/agentic-os-org/ANOLISA/pull/10921), [#10924](https://github.com/agentic-os-org/ANOLISA/pull/10924), [#10940](https://github.com/agentic-os-org/ANOLISA/pull/10940)).
+- L4 benchmark analysis handles literal run and evaluation paths containing glob characters, SQLite evidence paths with special characters, bare output filenames, and overlapping sweep arms. Invalid repeat selections leave existing reports intact, and proxy log extraction with `--since` excludes rows with missing or invalid timestamps ([#10619](https://github.com/agentic-os-org/ANOLISA/pull/10619), [#10896](https://github.com/agentic-os-org/ANOLISA/pull/10896), [#10579](https://github.com/agentic-os-org/ANOLISA/pull/10579), [#10622](https://github.com/agentic-os-org/ANOLISA/pull/10622), [#11332](https://github.com/agentic-os-org/ANOLISA/pull/11332), [#11471](https://github.com/agentic-os-org/ANOLISA/pull/11471), [#11459](https://github.com/agentic-os-org/ANOLISA/pull/11459)).
+
+## [0.9.8] - 2026-11-27
+
+### Added
+
+- PostTool compacts repeated flags and paths in recognized verbose CMake, Ninja, and GNU Make C/C++ build logs without writing to Stash. Compiler diagnostics and build failures remain visible ([#10710](https://github.com/agentic-os-org/ANOLISA/pull/10710)).
+- On hosts that support output replacement and supply the exit code, PostTool can compress eligible failed shell output while preserving failure diagnostics. Omitting log records requires Stash and a supported recovery path. Protocol v2 callers that send the new optional fields must upgrade Core first or at the same time ([#10711](https://github.com/agentic-os-org/ANOLISA/pull/10711), [#10775](https://github.com/agentic-os-org/ANOLISA/pull/10775)).
+- Configure per-domain RTK routing with `rtk_rollout` and exempt command prefixes from both PreTool rewriting and PostTool compression with `exclude_commands`. The CLI and Python SDK honor the settings in `~/.tokenless/config.json` and their environment overrides ([#10848](https://github.com/agentic-os-org/ANOLISA/pull/10848)).
+- Use `tokenless stats prune` to apply retention manually and `tokenless stats compact` to reclaim database space. `tokenless stats status` reports the effective retention windows and their sources ([#10780](https://github.com/agentic-os-org/ANOLISA/pull/10780)).
+
+### Changed
+
+- Local statistics now expire after 30 days by default, with saved before/after text cleared after 7 days. To keep existing history indefinitely, set `stats_retention_days` and `stats_text_retention_days` to `0` before upgrading. The corresponding `TOKENLESS_STATS_RETENTION_DAYS` and `TOKENLESS_STATS_TEXT_RETENTION_DAYS` overrides also accept `0`. Compaction can truncate the statistics WAL, and large Stash expiry purges can checkpoint the Stash WAL while preserving read-only retrieval ([#10780](https://github.com/agentic-os-org/ANOLISA/pull/10780)).
+- Hermes and DeepSeek Harness disable PreTool RTK block-and-suggest by default. To opt in, set `TOKENLESS_HERMES_PRETOOL_RTK=1` for Hermes or `rtkEnabled: true` for DeepSeek Harness. PostTool no longer emits the separate `[tokenless:env]` attribution hint ([#10775](https://github.com/agentic-os-org/ANOLISA/pull/10775)).
+- **Breaking for unified source installations:** Builds that select AW install Tokenless Core and its AW provider. Select `cosh-ng` alongside them to receive the native Cosh extension. To install the full standalone adapter bundle, select Tokenless without AW ([#9736](https://github.com/agentic-os-org/ANOLISA/pull/9736)).
+
+### Fixed
+
+- `tokenless stats clear` requires terminal input and output for interactive confirmation. Automation can use `--yes` ([#10104](https://github.com/agentic-os-org/ANOLISA/pull/10104)).
+- The Python SDK leaves PreTool arguments unchanged if Core returns an unexpected operation or protocol version ([#10217](https://github.com/agentic-os-org/ANOLISA/pull/10217)).
+- On macOS, `TOKENLESS_SLS_PATH` accepts supported paths under `/tmp`, `/private/tmp`, and `/private/var/log`, and the environment check can report file-read access without Linux's `/proc` ([#10530](https://github.com/agentic-os-org/ANOLISA/pull/10530)).
+- Selective Claw rolls back failed SQLite startup migrations so they can be retried, and avoids reindexing unchanged message text when saving summaries ([#10418](https://github.com/agentic-os-org/ANOLISA/pull/10418), [#10263](https://github.com/agentic-os-org/ANOLISA/pull/10263)).
+- The prebuilt wheel check now requires a single importable native SDK extension for the target platform ([#10847](https://github.com/agentic-os-org/ANOLISA/pull/10847)).
+
+## [0.9.7] - 2026-11-22
+
+### Added
+
+- PostTool compacts repeated records in recognized serial and parallel CTest output without requiring Stash. The output preserves test order, numbers, names, statuses, durations, failure diagnostics, and summaries. ([#10342](https://github.com/agentic-os-org/ANOLISA/pull/10342))
+- PostTool compacts repeated build steps in recognized Ninja and non-verbose CMake Unix Makefiles output without requiring Stash. The output preserves step counters, target paths, compiler diagnostics, and build failures. ([#10383](https://github.com/agentic-os-org/ANOLISA/pull/10383))
+- PostTool can compact Playwright MCP accessibility snapshots into tables that retain element refs for browser actions. Compression requires host support for text replacement and Stash recovery, and `tokenless retrieve <hash>` returns the exact original. Chrome DevTools MCP snapshots pass through unchanged. The feature is enabled by default and adds the `browser_snapshot` content type and `browser_snapshot_reduction` operation to Protocol v2. Upgrade Core and the Python SDK together if a client strictly validates response values. Set `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` or the Python SDK's `browser_snapshot_enabled=False` to disable the feature and keep snapshot responses compatible with older parsers. ([#10439](https://github.com/agentic-os-org/ANOLISA/pull/10439))
+
+### Fixed
+
+- The L4 reproducibility report reads the requested run directory when its path contains glob characters such as brackets. ([#10270](https://github.com/agentic-os-org/ANOLISA/pull/10270))
+
+## [0.9.6] - 2026-11-19
+
+### Added
+
+- PostTool compacts repeated records in recognized Maven and Gradle logs without requiring Stash. The compact output preserves record order, download or task details, and build diagnostics. Logs anchored by a command and exit status can still use retrievable progress reduction when no layout edits apply and the host supports recovery. ([#9975](https://github.com/agentic-os-org/ANOLISA/pull/9975), [#10249](https://github.com/agentic-os-org/ANOLISA/pull/10249))
+- Set `TOKENLESS_MIXED_CONTENT_ENABLED=1` to compress fenced JSON, CSV, and TSV blocks and bracket-balanced bare JSON documents embedded in otherwise unhandled PostTool output. Surrounding text stays byte-for-byte. The feature is off by default, and Python callers can override the environment setting with `mixed_content_enabled`. ([#9370](https://github.com/agentic-os-org/ANOLISA/pull/9370))
+
+### Changed
+
+- Eligible HTML strings inside JSON can combine Markdown with retained markup such as inline SVG, JSON data scripts, semantic attributes, and subtrees with unclassified inline styles. Styles that can affect visibility or other elements still keep the original string. Recovery returns the exact original HTML. ([#10068](https://github.com/agentic-os-org/ANOLISA/pull/10068), [#10183](https://github.com/agentic-os-org/ANOLISA/pull/10183))
+- On macOS, QwenWork runs ordinary shell commands with their original arguments. PreTool handles standalone `tokenless retrieve <hash>` and routes it to the bundled CLI and the same Stash when available. Workspace Shell and plugin-private runtimes use lossless compression when that recovery route is unavailable. ([#10289](https://github.com/agentic-os-org/ANOLISA/pull/10289))
+
+### Fixed
+
+- QwenWork replaces eligible single-stream Bash output with plain text when the delivered result decreases both characters and estimated tokens. Failed, multi-stream, and multimodal results retain their original output. ([#10042](https://github.com/agentic-os-org/ANOLISA/pull/10042))
+- `tokenless retrieve <hash>` opens the existing Stash read-only and reports the database path if it is missing. Updated Stash writers retain SQLite sidecar files so later reads can succeed in a read-only directory. If an older writer left the Stash without sidecars, first run a compression that writes to the same Stash with the updated plugin or CLI, then retry sandboxed retrieval. ([#10289](https://github.com/agentic-os-org/ANOLISA/pull/10289))
+- Packaging validators report the path and decoding error for malformed UTF-8 in manifests, install contracts, and generated requirements files. ([#9769](https://github.com/agentic-os-org/ANOLISA/pull/9769))
+
 ## [0.9.5] - 2026-11-12
 
 ### Added

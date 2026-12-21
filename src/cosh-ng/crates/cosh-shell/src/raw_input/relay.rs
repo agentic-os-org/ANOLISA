@@ -438,25 +438,25 @@ fn relay_native_passthrough(
         PromptLineSoftNewline::Stripped(stripped) => stripped.as_slice(),
         _ => bytes,
     };
+    let at_prompt = relay.main_prompt_gate.is_at_prompt();
+    let classifier = relay.input_classifier;
     let private_history = history_private_submission(
-        relay
-            .input_classifier
-            .bash_readline_history_privacy_enabled(),
+        classifier.bash_readline_history_privacy_enabled(),
         relay.native_line_state,
         relay.line_submits,
-        relay.main_prompt_gate.is_at_prompt(),
+        at_prompt,
         bytes,
     );
     let guard_submission = bash_submission_needs_guard(
-        relay.input_classifier.bash_slash_submission_guard_enabled(),
-        relay.main_prompt_gate.is_at_prompt(),
-        relay.input_classifier,
+        classifier.bash_pressure_guard_enabled(),
+        at_prompt,
+        classifier,
         relay.native_line_state,
         relay.line_submits,
         bytes,
     ) || bash_submission_has_leading_whitespace(
-        relay.input_classifier.bash_slash_submission_guard_enabled(),
-        relay.main_prompt_gate.is_at_prompt(),
+        classifier.bash_slash_submission_guard_enabled(),
+        at_prompt,
         relay.native_line_state,
         relay.line_submits,
         bytes,
@@ -477,7 +477,7 @@ fn relay_native_passthrough(
         private_history
             .as_ref()
             .is_some_and(|submission| submission.recoverable),
-        relay.input_classifier,
+        classifier,
         relay.line_submits,
         pty_bytes,
     );
@@ -551,7 +551,6 @@ fn flush_candidate_line_to_shell(
         ShellBatchOwnership::ReadlineSafe,
     )
 }
-
 #[derive(Clone, Copy)]
 pub(super) enum ShellBatchOwnership {
     Opaque,
@@ -574,28 +573,29 @@ fn submit_line_bytes_to_shell(
     bytes.extend_from_slice(&remainder);
     let _ = relay.input_events.send(RawInputEvent::CandidateClearLine);
     let readline_safe = matches!(ownership, ShellBatchOwnership::ReadlineSafe);
-    let guard_submission = readline_safe
-        && (bash_submission_needs_guard(
+    let at_prompt = relay.main_prompt_gate.is_at_prompt();
+    let guard_submission = bash_submission_needs_guard(
+        relay.input_classifier.bash_pressure_guard_enabled(),
+        at_prompt,
+        relay.input_classifier,
+        relay.native_line_state,
+        relay.line_submits,
+        &bytes,
+    ) || readline_safe
+        && bash_submission_has_leading_whitespace(
             relay.input_classifier.bash_slash_submission_guard_enabled(),
-            relay.main_prompt_gate.is_at_prompt(),
-            relay.input_classifier,
+            at_prompt,
             relay.native_line_state,
             relay.line_submits,
             &bytes,
-        ) || bash_submission_has_leading_whitespace(
-            relay.input_classifier.bash_slash_submission_guard_enabled(),
-            relay.main_prompt_gate.is_at_prompt(),
-            relay.native_line_state,
-            relay.line_submits,
-            &bytes,
-        ));
+        );
     send_raw_input_events(&bytes, relay.input_events);
     observe_native_line(relay.native_line_state, &bytes, relay.input_events);
     if emit_activity && !bytes.is_empty() {
         send_shell_input_state(relay.native_line_state.is_empty(), relay.input_events);
     }
     relay.exit_tracker.observe_shell_bytes(&bytes);
-    let guarded_bytes = matches!(ownership, ShellBatchOwnership::ReadlineSafe)
+    let guarded_bytes = (readline_safe || guard_submission)
         .then(|| {
             guarded_bash_submission(
                 guard_submission,
@@ -624,6 +624,14 @@ fn redraw_candidate_line(
 ) {
     let original = line_buffer.visible_line_bytes();
     send_shell_input_state(original.is_empty(), input_events);
+    // A streaming paste is fully buffered until the closer; redrawing the
+    // whole draft per chunk amplifies terminal output O(n²/chunk) (#10318).
+    // Coalesce echo into the single redraw the closer chunk already triggers.
+    // Skip before display construction: redaction copies the accumulated
+    // line, so building it per chunk is quadratic CPU as well as output.
+    if line_buffer.in_paste() {
+        return;
+    }
     if line_buffer.soft_newline_enabled
         && !line_buffer.in_paste()
         && contains_soft_newline_sequence(original)

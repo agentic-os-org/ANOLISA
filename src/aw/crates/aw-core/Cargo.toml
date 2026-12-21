@@ -1,6 +1,6 @@
 [package]
 name = "aw-core"
-version = "0.1.1"
+version = "0.3.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Pinned AW capability execution using versioned contracts"
@@ -11,6 +11,10 @@ aw-config = { workspace = true }
 aw-contracts = { workspace = true }
 aw-provider = { workspace = true }
 libc = { workspace = true }
+rustix = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

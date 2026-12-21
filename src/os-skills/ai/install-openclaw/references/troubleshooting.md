@@ -4,7 +4,25 @@ Use this when non-interactive OpenClaw installation or Alibaba Cloud Model Studi
 
 ## Quick Checks
 
-Always start by rerunning the one entry script. It checks Node.js/npm, installs
+If the script reports `OpenClaw config busy`, wait until the other installer
+finishes before retrying. If it reports `Cannot lock OpenClaw config`, check
+directory permissions and local filesystem locking support first. Keep the
+existing configuration and backup in place.
+
+If the installer reports `unpaired Unicode surrogate`, check for a truncated
+character in the existing JSON or the supplied settings. Correct the value
+and retry. If writing the temporary config fails, the installer leaves
+`openclaw.json` and any existing `openclaw.json.bak` unchanged.
+
+If the installer reports `Cannot write OpenClaw config`, check write permissions
+on the config directory and verify `openclaw.json.bak` is not a directory, then retry.
+
+If the installer reports `Cannot safely update OpenClaw config`, the existing
+file repeats a key within one object or contains a number that cannot be saved
+as standard JSON, such as `NaN` or `1e400`. Both files are left unchanged. Keep
+one copy of the repeated key or correct the number, then retry.
+
+For a retry, run the same entry script. It checks Node.js/npm, installs
 missing prerequisites with `dnf`/`yum` on Alibaba Cloud Linux 4 or Anolis-like
 images, installs OpenClaw with npm, writes config, and restarts the gateway.
 
@@ -32,6 +50,16 @@ If an agent shell appears stuck during gateway startup, use `scripts/install_ope
 
 If the script stops because the gateway port is used by a non-OpenClaw process, ask the user whether to stop that process or choose another port with `--gateway-port`.
 
+Captured output from helper commands (`ps`, `fuser`, `lsof`, `journalctl`, and `openclaw` status or smoke checks) is decoded as UTF-8 with replacement characters (`U+FFFD`), so non-UTF-8 bytes in process arguments or gateway logs will not abort port cleanup or diagnostics.
+
+When resolving executables across `PATH` and the default system bin directories (`/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`), `find_command()` skips unreadable, unsearchable, or invalid entries (such as permission-denied directories, overly long paths, or NUL-containing entries) and continues probing later entries instead of aborting command discovery.
+
+When probing for the optional `tokenless` adapter (`ANOLISA_TOKENLESS_ADAPTER_DIR`, `/usr/share/anolisa/adapters/tokenless`, `~/.local/share/anolisa/adapters/tokenless`, or the source-tree relative `tokenless/adapters/tokenless` path), unreadable or unsearchable candidate paths are skipped cleanly instead of aborting installation. If `openclaw/scripts/install.sh` cannot be inspected (or is missing), the installer prints a diagnostic and returns without a retry command—fix directory permissions or pass `--skip-tokenless`. Only when launching `install.sh` fails does the installer print a shell-quoted `ANOLISA_ADAPTER_DIR=... bash ...` retry command.
+
+If the installer reports `Invalid --config path`, pass a file path rather than an empty or whitespace-only string, a path containing NUL bytes, a trailing directory separator (such as `/tmp/cfgdir/`), or a directory target like `.`, `..`, or `~`. Validation runs before preflight checks, directory creation, locking, or `--dry-run` output.
+
+During the model endpoint pre-flight check, if an HTTP error response body cannot be decoded or re-serialized as JSON (for example, malformed JSON, deeply nested payloads, or integers exceeding Python's digit conversion limit), `extract_error_message()` falls back to the raw response text truncated to 500 characters so the installer still reports the HTTP status code and actionable hint instead of aborting with a traceback.
+
 If `openclaw agent --message ...` prints `EMBEDDED FALLBACK`, do not count the model smoke test as healthy. Rerun the installer first so it can reset stale read-only local operator device state, then check whether the gateway itself is healthy:
 
 ```bash
@@ -47,6 +75,8 @@ python3 scripts/install_openclaw.py \
   --billing payg \
   --api-key "$BAILIAN_API_KEY"
 ```
+
+If `identity/` or `devices/` is read-only and the installer warns that it could not update or remove cached device-auth or pairing files, fix directory write permissions before rerunning so stale read-only operator state can be cleared.
 
 Check the config:
 
@@ -163,6 +193,8 @@ openclaw channels status --probe
 ```
 
 If schema validation says `must NOT have additional properties`, remove unsupported fields from `channels.dingtalk` and rerun the installer.
+
+If the installer exits with `Invalid OpenClaw config in ...: "plugins" must be a JSON object` or `"plugins.allow" must be a JSON array of plugin names`, the existing `openclaw.json` carries a malformed plugin section (for example `"plugins": null` or `"allow": "dingtalk"`). Nothing is written or backed up in that case. Edit the file so `plugins` is an object and `plugins.allow` is an array of plugin name strings, then rerun the installer.
 
 ## Device Identity Required
 

@@ -1,4 +1,4 @@
-//! Direct bounded daemon client transport tests (strict V2 wire contract, peer UID auth, parity, trace propagation, no retry).
+//! Direct bounded daemon client transport tests (strict V2 wire contract, peer UID auth, parity, trace propagation, PII admission retries).
 
 #[path = "support/daemon.rs"]
 mod support;
@@ -216,6 +216,67 @@ fn invoke_binary_daemon(socket: &Path, request: &Value) -> Value {
 }
 
 #[cfg(feature = "testing")]
+fn scan_with_replies(name: &str, error: &str, refusals: usize, budget_ms: u64) -> (Value, usize) {
+    let dir = temp_dir(name);
+    let socket = dir.join("scan.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (reply, count) = thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let mut calls = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let request: DaemonRequest = serde_json::from_str(&line).unwrap();
+                assert_eq!(request.method, "action.pii_scan");
+                calls += 1;
+                let summary = if calls <= refusals {
+                    json!({"error_type":error})
+                } else {
+                    json!({"source":"user_input","bytes_scanned":4,"truncated":false})
+                };
+                let result = json!({"ok":calls > refusals,"verdict":"pass","summary":summary});
+                let _ = writeln!(stream, "{}", json!({"requestId":"scan","result":result}));
+            }
+            calls
+        });
+        let reply = invoke_binary_daemon(&socket, &scan_user_pii_request("safe", budget_ms));
+        drop(std::os::unix::net::UnixStream::connect(&socket).unwrap());
+        (reply, server.join().unwrap())
+    });
+    fs::remove_dir_all(dir).unwrap();
+    (reply, count)
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn busy_pii_scan_retries_until_admitted() {
+    let (reply, count) = scan_with_replies("transient", "scan_busy", 3, 1000);
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(count, 4);
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn other_scan_errors_are_terminal() {
+    let (reply, count) = scan_with_replies("terminal", "scan_error", 1, 1000);
+    assert_eq!(reply["error_code"], "scan_error", "{reply}");
+    assert_eq!(count, 1);
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn busy_pii_scan_exhausts_one_budget() {
+    let start = std::time::Instant::now();
+    let (reply, count) = scan_with_replies("busy", "scan_busy", 200, 100);
+    assert_eq!(reply["error_code"], "deadline_exceeded", "{reply}");
+    assert!((2..200).contains(&count), "{count}");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(feature = "testing")]
 #[test]
 fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     let dir = temp_dir("parity");
@@ -266,6 +327,13 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                     continue;
                 }
                 let srv_req_id = format!("daemon-srv-{seq}");
+                let redact = req.params["redactOutput"] == true;
+                if (redact && current_mode == "drop-redaction")
+                    || (current_mode == "drop-review"
+                        && req.params["text"].as_str().unwrap().contains("[MASKED]"))
+                {
+                    continue;
+                }
                 let resp = if current_mode == "error" {
                     serde_json::to_value(ErrorResponse {
                         request_id: srv_req_id,
@@ -301,18 +369,37 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                                 "layer_results": [{"layer": "rule_engine"}]
                             })
                         }
+                        "action.pii_scan" if redact && current_mode == "busy-once" => {
+                            *mode.lock().unwrap() = "normal".into();
+                            json!({"ok":false,"verdict":"pass","summary":{"error_type":"scan_busy"}})
+                        }
                         "action.pii_scan" => {
                             let text = req.params["text"].as_str().unwrap();
                             let risky = text.contains("SENSITIVE");
-                            json!({
+                            let mut report = json!({
                                 "ok": true,
                                 "verdict": if risky { "deny" } else { "pass" },
                                 "summary": {
                                     "source": req.params["source"],
+                                    "ruleset_id": "fixture-v2",
                                     "truncated": false,
                                     "bytes_scanned": text.len()
                                 }
-                            })
+                            });
+                            if redact {
+                                report["redacted_text"] =
+                                    json!(text.replace("SENSITIVE", "[MASKED]"));
+                                if current_mode == "omitted" {
+                                    report["summary"]["redacted_text_omitted"] = json!(true);
+                                }
+                                if current_mode == "invalid-omission" {
+                                    report["summary"]["redacted_text_omitted"] = json!("false");
+                                }
+                                if current_mode == "incomplete" {
+                                    report["summary"]["truncated"] = json!(true);
+                                }
+                            }
+                            report
                         }
                         _ => unreachable!(),
                     };
@@ -385,7 +472,11 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         &scan_tool_output_pii_request("secret SENSITIVE value", 2000),
     );
     assert_eq!(replace_tool_out["status"], "ok");
-    assert_eq!(replace_tool_out["effects"][0]["type"], "replace_result");
+    assert_eq!(
+        replace_tool_out["effects"][0],
+        json!({"type":"replace_result",
+        "reason_code":"pii_risk","text":"Sensitive data detected by AW; content withheld."})
+    );
 
     let deny_final = invoke_binary_daemon(
         &sock,
@@ -408,6 +499,74 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     assert!(baggage.contains("agentsec.agent.name=qoder"));
     assert!(baggage.contains("agentsec.session.id=sess-1"));
     assert!(baggage.contains("agentsec.tool_call.id=native-tool-9"));
+
+    let mask_request = |text: &str| {
+        let mut request = scan_tool_output_pii_request(text, 2000);
+        request.as_object_mut().unwrap().remove("input_digest");
+        request["config"]["pii"]["output_mode"] = json!("mask");
+        request["event"]["tool"]["result"] = json!(text);
+        support::bind_req(request)
+    };
+    recorded.lock().unwrap().clear();
+    let pass = invoke_binary_daemon(&sock, &mask_request("public"));
+    assert_eq!(
+        pass["effects"],
+        json!([{"type":"observe","reason_code":"pii_pass"}])
+    );
+    let calls = std::mem::take(&mut *recorded.lock().unwrap());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["redactOutput"], false);
+
+    let mask = mask_request("contact SENSITIVE for delivery");
+    let result = invoke_binary_daemon(&sock, &mask);
+    assert_eq!(
+        result["effects"],
+        json!([{"type":"replace_result","reason_code":"pii_risk",
+        "text":"contact [MASKED] for delivery"}])
+    );
+    let calls = std::mem::take(&mut *recorded.lock().unwrap());
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].params["redactOutput"], false);
+    assert_eq!(calls[1].params["redactOutput"], false);
+    assert_eq!(calls[1].params["text"], "");
+    assert_eq!(calls[2].params["redactOutput"], true);
+    assert_eq!(calls[2].params["text"], "contact SENSITIVE for delivery");
+    assert_eq!(calls[2].trace_context, calls[0].trace_context);
+    assert_eq!(calls[3].params["redactOutput"], false);
+    assert_eq!(calls[3].params["text"], "contact [MASKED] for delivery");
+
+    *mode.lock().unwrap() = "busy-once".into();
+    let retried = invoke_binary_daemon(&sock, &mask);
+    assert_eq!(retried["effects"], result["effects"]);
+    let retried_calls = std::mem::take(&mut *recorded.lock().unwrap());
+    assert_eq!(retried_calls.len(), calls.len() + 1);
+    assert_eq!(retried_calls[2].params, calls[2].params);
+    assert_eq!(retried_calls[3].params, calls[2].params);
+    assert_eq!(retried_calls[4].params, calls[3].params);
+
+    *mode.lock().unwrap() = "omitted".into();
+    assert_eq!(
+        invoke_binary_daemon(&sock, &mask)["effects"][0]["text"],
+        "Sensitive data detected by AW; content withheld."
+    );
+    for (case, error) in [
+        ("incomplete", "incomplete_pii_scan"),
+        ("invalid-omission", "invalid_scan_result"),
+        ("drop-redaction", "daemon_transport_error"),
+    ] {
+        *mode.lock().unwrap() = case.into();
+        let reply = invoke_binary_daemon(&sock, &mask);
+        assert_eq!(reply["error_code"], error);
+        assert!(reply.get("effects").is_none());
+    }
+
+    *mode.lock().unwrap() = "drop-review".into();
+    let mut structured = mask.clone();
+    structured.as_object_mut().unwrap().remove("input_digest");
+    structured["event"]["tool"]["result"] = json!({"stdout":"contact SENSITIVE for delivery"});
+    let reply = invoke_binary_daemon(&sock, &support::bind_req(structured));
+    assert_eq!(reply["error_code"], "daemon_transport_error");
+    assert!(reply.get("effects").is_none());
 
     // 6. Daemon error & timeout never retry and never fall back to CLI
     *mode.lock().unwrap() = "error".to_string();

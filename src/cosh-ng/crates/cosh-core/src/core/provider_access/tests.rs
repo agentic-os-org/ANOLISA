@@ -9,8 +9,32 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::mpsc;
 
-use crate::protocol::ecs_trial::TrialIntent;
 use crate::provider::{DispatchState, GenerateEvent, ProviderFailureKind};
+
+#[tokio::test]
+async fn only_control_transport_eof_stops_automatic_access() {
+    for control_input in [true, false] {
+        let (provider, access, inner) =
+            fixture_with_control(vec![events()], Arc::new(|| true), control_input);
+        let mut reader = BufReader::new(&b""[..]).lines();
+        let result = drive(
+            Some(&access),
+            collect(&*provider),
+            &mut reader,
+            &mut std::io::sink(),
+        )
+        .await;
+        if control_input {
+            assert_eq!(result.unwrap_err(), "trial_cancelled");
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(
+                matches!(&result.unwrap()[0], GenerateEvent::TextDelta(text) if text == "answer")
+            );
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
 
 enum Reply {
     Events(Vec<GenerateEvent>),
@@ -96,30 +120,160 @@ fn activation() -> ProviderFailure {
         request_id: None,
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn automatic_access_without_control_returns_the_activation_failure() {
+    for code in [
+        "Sysom.ServiceNotActivated",
+        "Sysom.Identity.SysomNotActivated",
+    ] {
+        let failure = ProviderFailure {
+            code: code.into(),
+            ..activation()
+        };
+        let (provider, access, inner) = fixture_with_control(
+            vec![
+                Reply::Events(vec![GenerateEvent::ProviderFailure(failure.clone())]),
+                events(),
+            ],
+            Arc::new(|| true),
+            false,
+        );
+        let mut reader = BufReader::new(&b""[..]).lines();
+        let result = drive(
+            Some(&access),
+            collect(&*provider),
+            &mut reader,
+            &mut std::io::sink(),
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err(), failure.code);
+        assert_eq!(access.failure().as_ref(), Some(&failure));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn identity_activation_reuses_waiting_and_keeps_the_original_model_step() {
+    let failure = ProviderFailure {
+        code: "Sysom.Identity.SysomNotActivated".into(),
+        ..activation()
+    };
+    let (provider, access, inner) = fixture(
+        vec![
+            Reply::Events(vec![GenerateEvent::ProviderFailure(failure)]),
+            events(),
+        ],
+        Arc::new(|| true),
+    );
+    let (_client, mut reader, mut writer, _) = io();
+    let result = drive(Some(&access), collect(&*provider), &mut reader, &mut writer)
+        .await
+        .unwrap();
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    assert!(matches!(&result[0], GenerateEvent::TextDelta(text) if text == "answer"));
+    let states = String::from_utf8(writer.bytes).unwrap();
+    assert!(states.contains("waiting_activation"));
+    assert!(states.contains("Sysom.Identity.SysomNotActivated"));
+    assert!(access.failure().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn identity_then_model_activation_waits_once_before_actual_model_output() {
+    let identity = ProviderFailure {
+        code: "Sysom.Identity.SysomNotActivated".into(),
+        ..activation()
+    };
+    let (provider, access, inner) = fixture(
+        vec![
+            Reply::Events(vec![GenerateEvent::ProviderFailure(identity)]),
+            Reply::Events(vec![GenerateEvent::ProviderFailure(activation())]),
+            events(),
+        ],
+        Arc::new(|| true),
+    );
+    let (_client, mut reader, mut writer, _) = io();
+    let result = drive(Some(&access), collect(&*provider), &mut reader, &mut writer)
+        .await
+        .unwrap();
+    let states: Vec<Value> = String::from_utf8(writer.bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        states
+            .iter()
+            .filter(|state| state["phase"] == "waiting_activation")
+            .count(),
+        1
+    );
+    assert_eq!(
+        states
+            .iter()
+            .filter(|state| state["phase"] == "ready")
+            .count(),
+        1
+    );
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 3);
+    assert!(matches!(&result[0], GenerateEvent::TextDelta(text) if text == "answer"));
+    assert!(access.failure().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn identity_activation_wait_cancel_prevents_the_next_model_step() {
+    let identity = ProviderFailure {
+        code: "Sysom.Identity.SysomNotActivated".into(),
+        ..activation()
+    };
+    let (provider, access, inner) = fixture(
+        vec![
+            Reply::Events(vec![GenerateEvent::ProviderFailure(identity)]),
+            events(),
+        ],
+        Arc::new(|| true),
+    );
+    let (mut client, mut reader, mut writer, mut receiver) = io();
+    let cancel = async {
+        let waiting = next_phase(&mut receiver, "waiting_activation").await;
+        client
+            .write_all(control(&waiting, 2, "cancel").as_bytes())
+            .await
+            .unwrap();
+    };
+    let (result, _) = tokio::join!(
+        drive(Some(&access), collect(&*provider), &mut reader, &mut writer),
+        cancel,
+    );
+    assert!(result.is_err());
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.failure().unwrap().code, "trial_cancelled");
+}
 fn events() -> Reply {
     Reply::Events(vec![
         GenerateEvent::TextDelta("answer".into()),
         GenerateEvent::MessageEnd,
     ])
 }
-fn context() -> EcsTrialContext {
-    EcsTrialContext {
-        schema_version: 1,
-        shell_session_id: "session".into(),
-        intent: TrialIntent::UserInitiated,
-        auto_use_allowed: true,
-    }
-}
 fn fixture(
     replies: Vec<Reply>,
     preference: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> (Box<dyn ContentGenerator>, Arc<TrialAccess>, Arc<Fixture>) {
+    fixture_with_control(replies, preference, true)
+}
+
+fn fixture_with_control(
+    replies: Vec<Reply>,
+    preference: Arc<dyn Fn() -> bool + Send + Sync>,
+    control_input: bool,
 ) -> (Box<dyn ContentGenerator>, Arc<TrialAccess>, Arc<Fixture>) {
     let inner = Arc::new(Fixture {
         replies: Mutex::new(replies.into()),
         calls: AtomicUsize::new(0),
         dropped: Arc::new(AtomicUsize::new(0)),
     });
-    let (provider, access) = wrap_with_check(inner.clone(), context(), preference);
+    let (provider, access) = wrap_with_check(inner.clone(), control_input, preference);
     (provider, access, inner)
 }
 
@@ -225,8 +379,66 @@ async fn activation_retries_the_same_step_and_keeps_the_first_real_event() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn oauth_not_activated_reuses_the_ecs_activation_polling() {
+    let oauth_not_activated = ProviderFailure {
+        code: "Sysom.Identity.SysomNotActivated".into(),
+        kind: ProviderFailureKind::ActivationRequired,
+        dispatch: DispatchState::NotDispatched,
+        request_id: None,
+    };
+    let (provider, access, inner) = fixture(
+        vec![
+            Reply::Events(vec![GenerateEvent::ProviderFailure(oauth_not_activated)]),
+            events(),
+        ],
+        Arc::new(|| true),
+    );
+    let (_client, mut reader, mut writer, _) = io();
+    let result = drive(Some(&access), collect(&*provider), &mut reader, &mut writer)
+        .await
+        .unwrap();
+    assert_eq!(
+        inner.calls.load(Ordering::SeqCst),
+        2,
+        "OAuth not-activated must reuse the activation retry/poll entry"
+    );
+    assert!(matches!(&result[0], GenerateEvent::TextDelta(text) if text=="answer"));
+    let states: Vec<Value> = String::from_utf8(writer.bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        states
+            .iter()
+            .any(|state| state["phase"] == "waiting_activation"),
+        "OAuth not-activated must surface the same waiting_activation guidance"
+    );
+    assert!(access.failure().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_exact_predispatch_commercial_failures_may_poll() {
     for failure in [
+        ProviderFailure {
+            code: "Sysom.Identity.SysomNotActivated".into(),
+            dispatch: DispatchState::Unknown,
+            ..activation()
+        },
+        ProviderFailure {
+            code: "Sysom.Identity.SysomNotActivated".into(),
+            dispatch: DispatchState::Accepted,
+            ..activation()
+        },
+        ProviderFailure {
+            code: "Sysom.Identity.SysomNotActivated".into(),
+            kind: ProviderFailureKind::Identity,
+            ..activation()
+        },
+        ProviderFailure {
+            code: "Sysom.Identity.InternalError".into(),
+            ..activation()
+        },
         ProviderFailure {
             dispatch: DispatchState::Unknown,
             ..activation()

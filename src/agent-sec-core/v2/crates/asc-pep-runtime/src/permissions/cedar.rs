@@ -15,7 +15,9 @@ use cedar_policy::pst::{
     ActionConstraint, BinaryOp, Clause, Expr, Literal, PatternElem, PrincipalConstraint,
     ResourceConstraint, UnaryOp, Var,
 };
-use cedar_policy::{Authorizer, Context, Entities, EntityUid, PolicySet, Request, Schema};
+use cedar_policy::{
+    Authorizer, Context, Entities, EntityId, EntityTypeName, EntityUid, PolicySet, Request, Schema,
+};
 use serde_json::{Value, json};
 
 use super::PermissionInputError as Error;
@@ -118,7 +120,7 @@ pub(super) fn bind(
                 )?;
                 if rules_allow(&permissions.filesystem.rules, resolved, FileRight::Write) {
                     return Err(unsupported(format!(
-                        "permission alias has a writable ancestor: {path}"
+                        "permission alias has a writable ancestor: {path} (ancestor {resolved})"
                     ))
                     .into());
                 }
@@ -156,6 +158,19 @@ pub(super) fn project(
     facts: Option<&[PathFact]>,
 ) -> Result<OsPermissionSet> {
     project_parsed(source, launch, parse(source)?, facts)
+}
+
+pub(super) fn requests_network(source: &CedarPolicySource) -> Result<bool> {
+    // Empty candidates still acquire a launch baseline before policy admission.
+    let policies = source
+        .text
+        .parse::<PolicySet>()
+        .map_err(|error| unsupported(error.to_string()))?;
+    Evaluator {
+        policies,
+        schema: asc_policy_cedar::schema::load_schema(&source.schema)?,
+    }
+    .requests_network()
 }
 
 // Keep scope widening and exclusion retention in the same projection pipeline for review.
@@ -232,7 +247,7 @@ fn project_parsed(
             "Cedar permission projection exceeds its region budget",
         ));
     }
-    let network = evaluator.query("network.use", "Network", "all", &json!({}), json!({}))?;
+    let network = evaluator.requests_network()?;
     let mut permissions = OsPermissionSet {
         version: 1,
         filesystem: FilesystemPermissions {
@@ -241,7 +256,7 @@ fn project_parsed(
         },
         execution: ExecutionPermissions::default(),
         network: NetworkPermissions {
-            mode: if network.allowed {
+            mode: if network {
                 NetworkMode::Full
             } else {
                 NetworkMode::Off
@@ -254,10 +269,20 @@ fn project_parsed(
     let mut readable = BTreeSet::new();
     let mut writable = BTreeSet::new();
     for path in ordered {
-        let (access, mut forbidden) = evaluator.project_access(path, &programs, &create_parents)?;
+        let (mut access, mut forbidden) =
+            evaluator.project_access(path, &programs, &create_parents)?;
         let (children, child_forbidden) =
             evaluator.project_access(&probe(path, &paths)?, &programs, &create_parents)?;
-        if access != children && !is_file(path, facts)? {
+        if path == &launch.cwd
+            && access.read
+            && !access.write
+            && !children.read
+            && !rules_allow(&permissions.filesystem.rules, path, FileRight::Read)
+        {
+            // Bind only separately authorized children into a fresh working directory.
+            permissions.execution.cwd_entry = Some(path.clone());
+            access.read = false;
+        } else if access != children && !is_file(path, facts)? {
             return Err(unsupported(format!(
                 "point-only or descendants-only directory permissions at {path}"
             )));
@@ -277,17 +302,16 @@ fn project_parsed(
             (FileRight::Write, access.write),
         ] {
             if allowed != rules_allow(&permissions.filesystem.rules, path, right) {
-                if allowed
-                    && permissions.filesystem.rules.iter().any(|rule| {
-                        rule.effect == RuleEffect::Deny
-                            && contains(&rule.path, path)
+                if allowed {
+                    for rule in &mut permissions.filesystem.rules {
+                        if rule.effect == RuleEffect::Deny
+                            && rule.covers_path(path, true)
                             && (rule.rights.contains(&right)
                                 || rule.rights.contains(&FileRight::Read))
-                    })
-                {
-                    return Err(unsupported(format!(
-                        "grant below a denied ancestor at {path}"
-                    )));
+                        {
+                            rule.excluded_paths.push(path.clone());
+                        }
+                    }
                 }
                 permissions.filesystem.rules.push(FilesystemRule {
                     effect: if allowed {
@@ -297,6 +321,7 @@ fn project_parsed(
                     },
                     path: path.clone(),
                     rights: vec![right],
+                    excluded_paths: Vec::new(),
                 });
             }
         }
@@ -392,7 +417,7 @@ fn retain_exclusions(
                 && !grants.is_empty()
                 && !rules.iter().any(|rule| {
                     rule.effect == RuleEffect::Deny
-                        && contains(&rule.path, path)
+                        && rule.covers_path(path, true)
                         && (rule.rights.contains(&right) || rule.rights.contains(&FileRight::Read))
                 })
             {
@@ -400,6 +425,7 @@ fn retain_exclusions(
                     effect: RuleEffect::Deny,
                     path: path.into(),
                     rights: vec![right],
+                    excluded_paths: Vec::new(),
                 });
             }
         }
@@ -521,7 +547,9 @@ fn is_missing(path: &str) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(unsupported(format!(
+            "cannot inspect permission path {path}: {error}"
+        ))),
     }
 }
 
@@ -802,6 +830,12 @@ struct Access {
 }
 
 impl Evaluator {
+    fn requests_network(&self) -> Result<bool> {
+        Ok(self
+            .query("network.use", "Network", "all", &json!({}), json!({}))?
+            .allowed)
+    }
+
     fn can_create(&self, path: &str, programs: &BTreeSet<String>) -> Result<bool> {
         for program in programs {
             if self.query("file.write", "File", path, &json!({"path": path}), json!({"input": {
@@ -939,9 +973,13 @@ impl Evaluator {
 }
 
 fn uid(kind: &str, id: &str) -> Result<EntityUid> {
-    format!("SecCore::{kind}::{}", serde_json::to_string(id)?)
+    let type_name: EntityTypeName = format!("SecCore::{kind}")
         .parse()
-        .map_err(|error: cedar_policy::ParseErrors| unsupported(error.to_string()))
+        .map_err(|error: cedar_policy::ParseErrors| unsupported(error.to_string()))?;
+    Ok(EntityUid::from_type_name_and_id(
+        type_name,
+        EntityId::new(id),
+    ))
 }
 
 fn contains(parent: &str, child: &str) -> bool {
@@ -975,7 +1013,7 @@ fn probe(parent: &str, boundaries: &BTreeSet<String>) -> Result<String> {
 
 fn rules_allow(rules: &[FilesystemRule], path: &str, right: FileRight) -> bool {
     let mut allowed = false;
-    for rule in rules.iter().filter(|rule| contains(&rule.path, path)) {
+    for rule in rules.iter().filter(|rule| rule.covers_path(path, true)) {
         if rule.effect == RuleEffect::Deny
             && (rule.rights.contains(&right) || rule.rights.contains(&FileRight::Read))
         {

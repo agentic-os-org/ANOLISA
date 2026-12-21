@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { join } from "path";
 
 // We need to mock the promisified execFile that commands.ts uses internally.
 // The module does: const execFileAsync = promisify(execFile);
@@ -13,8 +14,20 @@ vi.mock("child_process", () => {
   return { execFile: fn };
 });
 
+vi.mock("fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("fs")>();
+  return {
+    ...fs,
+    mkdtempSync: vi.fn(fs.mkdtempSync),
+    writeFileSync: vi.fn(fs.writeFileSync),
+    unlinkSync: vi.fn(fs.unlinkSync),
+    rmdirSync: vi.fn(fs.rmdirSync),
+  };
+});
+
 import { execFile } from "child_process";
-import { CommandExecutor } from "../commands.js";
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "fs";
+import { CommandExecutor, runCrontab } from "../commands.js";
 
 const promisifiedMock = (execFile as any)[
   Symbol.for("nodejs.util.promisify.custom")
@@ -54,6 +67,17 @@ describe("CommandExecutor", () => {
       const r = await exec.checkpoint("/ws", "snap1", { message: "test" });
       expect(r.exitCode).toBe(0);
     });
+
+    it.each(["- first item\n- second item", "--help"])(
+      "keeps a dash-prefixed message attached to its option: %j",
+      async (message) => {
+        mockSuccess("ok");
+        const metadata = '{"turn":1}';
+        await new CommandExecutor().checkpoint("/ws", "snap1", { message, metadata });
+        const args = promisifiedMock.mock.calls[0][1];
+        expect(args.slice(-3)).toEqual([`--message=${message}`, "--metadata", metadata]);
+      },
+    );
 
     it("with metadata", async () => {
       mockSuccess("ok");
@@ -232,6 +256,77 @@ describe("CommandExecutor", () => {
       const r = await exec.init("/ws");
       expect(r.exitCode).toBe(1);
     });
+
+    it("falls back to spawn diagnostic when command is missing and stderr is empty", async () => {
+      const err: any = new Error("spawn ws-ckpt ENOENT");
+      err.code = "ENOENT";
+      err.cmd = "ws-ckpt checkpoint --workspace /ws --message secret-user-prompt";
+      err.stdout = "";
+      err.stderr = "";
+      promisifiedMock.mockRejectedValue(err);
+      const exec = new CommandExecutor();
+      const r = await exec.checkpoint("/ws", "snap1", { message: "secret-user-prompt" });
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("spawn ws-ckpt ENOENT");
+      expect(r.stderr).not.toContain("secret-user-prompt");
+    });
+
+    it("reports signal termination on timeout without echoing command arguments", async () => {
+      const err: any = new Error(
+        "Command failed: ws-ckpt checkpoint --workspace /ws --message secret-user-prompt\n",
+      );
+      err.code = null;
+      err.killed = true;
+      err.signal = "SIGTERM";
+      err.cmd = "ws-ckpt checkpoint --workspace /ws --message secret-user-prompt";
+      err.stdout = "";
+      err.stderr = "";
+      promisifiedMock.mockRejectedValue(err);
+      const exec = new CommandExecutor();
+      const r = await exec.checkpoint("/ws", "snap1", { message: "secret-user-prompt" });
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain("SIGTERM");
+      expect(r.stderr).toContain("timeout");
+      expect(r.stderr).not.toContain("secret-user-prompt");
+    });
+
+    it.each([
+      ["empty string", ""],
+      ["whitespace only", "   \n\t  "],
+    ])(
+      "replaces %s stderr with sanitized exit-code diagnostic",
+      async (_label, blankStderr) => {
+        const err: any = new Error(
+          "Command failed: ws-ckpt checkpoint --workspace /ws --metadata secret-meta\n",
+        );
+        err.code = 2;
+        err.cmd = "ws-ckpt checkpoint --workspace /ws --metadata secret-meta";
+        err.stdout = "";
+        err.stderr = blankStderr;
+        promisifiedMock.mockRejectedValue(err);
+        const exec = new CommandExecutor();
+        const r = await exec.checkpoint("/ws", "snap1", { metadata: "secret-meta" });
+        expect(r.exitCode).toBe(2);
+        expect(r.stderr).toBe('Command "ws-ckpt" exited with code 2');
+        expect(r.stderr).not.toContain("secret-meta");
+      },
+    );
+
+    it("preserves non-empty stderr verbatim", async () => {
+      mockFailure(1, "  workspace locked by another process\n");
+      const exec = new CommandExecutor();
+      const r = await exec.init("/ws");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("  workspace locked by another process\n");
+    });
+
+    it("falls back to Unknown command error when stderr and message are blank", async () => {
+      promisifiedMock.mockRejectedValue({ stderr: "   \n", message: "  " });
+      const exec = new CommandExecutor();
+      const r = await exec.init("/ws");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("Unknown command error");
+    });
   });
 
   describe("rollback — numAncestors", () => {
@@ -248,6 +343,36 @@ describe("CommandExecutor", () => {
     it("throws when neither target nor numAncestors", async () => {
       const exec = new CommandExecutor();
       await expect(exec.rollback("/ws")).rejects.toThrow("Either");
+    });
+
+    it.each([false, true])(
+      "rejects target together with numAncestors without running the CLI (preview=%s)",
+      async (preview) => {
+        mockSuccess("rolled back");
+        const exec = new CommandExecutor();
+        await expect(exec.rollback("/ws", "snap-1", 2, preview)).rejects.toThrow(
+          "'target' and 'numAncestors' are mutually exclusive",
+        );
+        expect(promisifiedMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("passes only --snapshot when only target is given", async () => {
+      mockSuccess("ok");
+      const exec = new CommandExecutor();
+      await exec.rollback("/ws", "snap-1");
+      expect(promisifiedMock.mock.calls[0][1]).toEqual([
+        "rollback", "--workspace", "/ws", "--snapshot", "snap-1",
+      ]);
+    });
+
+    it("treats an empty target as absent when numAncestors is given", async () => {
+      mockSuccess("ok");
+      const exec = new CommandExecutor();
+      await exec.rollback("/ws", "", 2);
+      expect(promisifiedMock.mock.calls[0][1]).toEqual([
+        "rollback", "--workspace", "/ws", "--num-ancestors", "2",
+      ]);
     });
 
     it("uses numAncestors when target is undefined", async () => {
@@ -267,12 +392,12 @@ describe("CommandExecutor", () => {
 // ---------------------------------------------------------------------------
 
 describe("runCrontab", () => {
-  // runCrontab uses execFile directly (not the CommandExecutor class),
-  // but the same child_process mock applies.
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
 
   it("runs crontab -l successfully", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "line1\n", stderr: "" });
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toBe("line1\n");
@@ -284,7 +409,6 @@ describe("runCrontab", () => {
     err.stdout = "";
     err.stderr = "permission denied";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(1);
     expect(r.stderr).toContain("permission denied");
@@ -295,14 +419,12 @@ describe("runCrontab", () => {
     err.code = "ENOENT";
     err.stderr = "not found";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(1);
   });
 
   it("runs with input via temp file", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "", stderr: "" });
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-"], { input: "line1\n" });
     expect(r.exitCode).toBe(0);
   });
@@ -313,8 +435,78 @@ describe("runCrontab", () => {
     err.stdout = "";
     err.stderr = "error";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-"], { input: "line1\n" });
+    expect(r).toEqual({ exitCode: 1, stdout: "", stderr: "error" });
+  });
+
+  it("returns structured error when temp directory creation fails", async () => {
+    vi.mocked(mkdtempSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("cannot create temp directory"), { code: "EACCES" });
+    });
+    const r = await runCrontab(["-"], { input: "line1\n" });
+    expect(r).toEqual({ exitCode: 1, stdout: "", stderr: "cannot create temp directory" });
+    expect(writeFileSync).not.toHaveBeenCalled();
+    expect(promisifiedMock).not.toHaveBeenCalled();
+    expect(unlinkSync).not.toHaveBeenCalled();
+    expect(rmdirSync).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing file", "partial file"])(
+    "cleans up after a write failure with a %s",
+    async (scenario) => {
+      const dir = "crontab-test-dir";
+      vi.mocked(mkdtempSync).mockReturnValueOnce(dir);
+      vi.mocked(writeFileSync).mockImplementationOnce(() => {
+        throw Object.assign(new Error("cannot write crontab"), { code: "ENOSPC" });
+      });
+      vi.mocked(unlinkSync).mockImplementationOnce(() => {
+        if (scenario === "missing file") {
+          throw Object.assign(new Error("no crontab file"), { code: "ENOENT" });
+        }
+      });
+      vi.mocked(rmdirSync).mockImplementationOnce(() => {});
+
+      const r = await runCrontab(["-"], { input: "line1\n" });
+      expect(r).toEqual({ exitCode: 1, stdout: "", stderr: "cannot write crontab" });
+      expect(promisifiedMock).not.toHaveBeenCalled();
+      expect(unlinkSync).toHaveBeenCalledExactlyOnceWith(join(dir, "crontab"));
+      expect(rmdirSync).toHaveBeenCalledExactlyOnceWith(dir);
+    },
+  );
+
+  it.each([
+    ["without input", ["-l"], undefined],
+    ["with input", ["-"], { input: "0 * * * * echo secret\n" }],
+  ] as const)(
+    "reports diagnostic when crontab fails with blank stderr (%s)",
+    async (_label, args, opts) => {
+      const err: any = new Error("spawn crontab ENOENT");
+      err.code = "ENOENT";
+      err.cmd = "crontab /tmp/secret-path";
+      err.stdout = "";
+      err.stderr = "  \n";
+      promisifiedMock.mockRejectedValue(err);
+
+      const r = await runCrontab([...args], opts);
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("spawn crontab ENOENT");
+      expect(r.stderr).not.toContain("secret-path");
+    },
+  );
+
+  it("reports crontab timeout without echoing temp path arguments", async () => {
+    const err: any = new Error("Command failed: crontab /tmp/ws-ckpt-cron-xyz/crontab\n");
+    err.code = null;
+    err.killed = true;
+    err.signal = "SIGTERM";
+    err.cmd = "crontab /tmp/ws-ckpt-cron-xyz/crontab";
+    err.stdout = "";
+    err.stderr = "";
+    promisifiedMock.mockRejectedValue(err);
+
+    const r = await runCrontab(["-"], { input: "0 * * * * true\n" });
     expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain("SIGTERM");
+    expect(r.stderr).not.toContain("ws-ckpt-cron-xyz");
   });
 });

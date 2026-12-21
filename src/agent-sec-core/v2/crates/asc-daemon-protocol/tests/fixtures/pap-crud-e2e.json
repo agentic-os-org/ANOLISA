@@ -2,8 +2,7 @@
   "schemaVersion": 1,
   "dynamicValues": {
     "request_id": "a fresh UUID returned by the daemon for each response",
-    "policy_id": "the UUID returned by create Policy and reused by later steps",
-    "scope_id": "the UUID returned by create Scope and reused by later steps"
+    "policy_id": "the UUID returned by create Policy and reused by later steps"
   },
   "objects": {
     "policyV1": {
@@ -67,21 +66,6 @@
           }
         ]
       }
-    },
-    "scopeV1": {
-      "scopeId": "${scope_id}",
-      "selector": {
-        "kind": "process",
-        "match": {
-          "processName": "no-such-agent"
-        }
-      },
-      "policySnapshots": [
-        {
-          "$ref": "policyV1"
-        }
-      ],
-      "status": "ACTIVE"
     }
   },
   "steps": [
@@ -137,39 +121,6 @@
         "requestId": "${request_id}",
         "result": {
           "$ref": "policyV1"
-        }
-      }
-    },
-    {
-      "name": "create-scope",
-      "request": {
-        "method": "policy.scopes.create",
-        "params": {
-          "selector": {
-            "kind": "process",
-            "match": {
-              "processName": "no-such-agent"
-            }
-          },
-          "policyTemplates": [
-            {
-              "policyId": "${policy_id}",
-              "policyRevision": 1
-            }
-          ]
-        }
-      },
-      "captures": [
-        {
-          "name": "scope_id",
-          "pointer": "/result/scopeId",
-          "format": "uuid"
-        }
-      ],
-      "expectedResponse": {
-        "requestId": "${request_id}",
-        "result": {
-          "$ref": "scopeV1"
         }
       }
     },
@@ -249,22 +200,6 @@
       }
     },
     {
-      "name": "get-scope",
-      "request": {
-        "method": "policy.scopes.get",
-        "params": {
-          "id": "${scope_id}"
-        }
-      },
-      "captures": [],
-      "expectedResponse": {
-        "requestId": "${request_id}",
-        "result": {
-          "$ref": "scopeV1"
-        }
-      }
-    },
-    {
       "name": "list-scopes",
       "request": {
         "method": "policy.scopes.list",
@@ -277,12 +212,8 @@
       "expectedResponse": {
         "requestId": "${request_id}",
         "result": {
-          "items": [
-            {
-              "$ref": "scopeV1"
-            }
-          ],
-          "total": 1
+          "items": [],
+          "total": 0
         }
       }
     },
@@ -318,39 +249,6 @@
         "requestId": "${request_id}",
         "result": {
           "$ref": "policyV2"
-        }
-      }
-    },
-    {
-      "name": "retry-scope",
-      "request": {
-        "method": "policy.scopes.retry",
-        "params": {
-          "id": "${scope_id}"
-        }
-      },
-      "captures": [],
-      "expectedResponse": {
-        "requestId": "${request_id}",
-        "result": {
-          "$ref": "scopeV1"
-        }
-      }
-    },
-    {
-      "name": "delete-scope",
-      "request": {
-        "method": "policy.scopes.delete",
-        "params": {
-          "id": "${scope_id}"
-        }
-      },
-      "captures": [],
-      "expectedResponse": {
-        "requestId": "${request_id}",
-        "result": {
-          "scopeId": "${scope_id}",
-          "completed": true
         }
       }
     }

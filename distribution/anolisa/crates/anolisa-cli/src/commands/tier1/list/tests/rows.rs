@@ -228,7 +228,9 @@ fn installed_filter_keeps_only_currently_installed_local_states() {
             what_provides: Vec::new(),
         }),
     );
-    assert!(drifted_rows.is_empty());
+    assert_eq!(drifted_rows.len(), 1);
+    assert_eq!(drifted_rows[0].name, "agentsight");
+    assert_eq!(drifted_rows[0].local_state, "drifted");
 
     let missing_rows = build_rows(&index, &args, &rpm_state, Some(&FakeRpmQuery::default()));
     assert!(missing_rows.is_empty());

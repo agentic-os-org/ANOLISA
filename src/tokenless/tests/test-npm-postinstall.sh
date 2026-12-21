@@ -67,6 +67,8 @@ fi
 
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
+# Match Node's physical package path on macOS (/var -> /private/var).
+TEST_DIR="$(CDPATH='' cd "$TEST_DIR" && pwd -P)"
 
 FAKE_VERSION="9.9.9"
 PKG="$TEST_DIR/pkg"
@@ -369,6 +371,94 @@ else
 fi
 
 # =============================================================================
+# A failed cleanup must not turn an optional adapter failure into an install error
+# =============================================================================
+run_postinstall cleanup-fails
+assert_eq "cleanup failure fixture installs" "$STATUS" "0"
+CLEANUP_DEST="$(adapters_of cleanup-fails)"
+CLEANUP_PARENT="$(dirname "$CLEANUP_DEST")"
+CLEANUP_BEFORE="$(cat "$CLEANUP_DEST/manifest.json")"
+CLEANUP_PRELOAD="$TEST_DIR/cleanup-failure.cjs"
+cat > "$CLEANUP_PRELOAD" <<'JS'
+const fs = require('node:fs');
+const { syncBuiltinESMExports } = require('node:module');
+const { homedir } = require('node:os');
+const { join } = require('node:path');
+const stagePrefix = join(homedir(), '.local/share/anolisa/adapters/tokenless.tokenless-new-');
+const copy = fs.cpSync;
+const remove = fs.rmSync;
+fs.cpSync = (source, destination, ...args) => {
+  if (!String(destination).startsWith(stagePrefix)) return copy(source, destination, ...args);
+  fs.mkdirSync(destination, { recursive: true });
+  fs.writeFileSync(join(destination, 'partial'), 'incomplete adapter fixture');
+  throw Object.assign(new Error('fixture adapter copy failed'), { code: 'ENOSPC' });
+};
+fs.rmSync = (path, ...args) => {
+  if (String(path).startsWith(stagePrefix) && fs.existsSync(path)) {
+    throw Object.assign(new Error('fixture adapter cleanup failed'), { code: 'EACCES' });
+  }
+  return remove(path, ...args);
+};
+syncBuiltinESMExports();
+JS
+run_postinstall cleanup-fails "NODE_OPTIONS=--require=\"$CLEANUP_PRELOAD\""
+assert_eq "cleanup errors do not fail the native install" "$STATUS" "0"
+assert_contains "reports the original adapter failure" "$OUT" "fixture adapter copy failed"
+assert_contains "reports the cleanup failure" "$OUT" "fixture adapter cleanup failed"
+assert_contains "names the retained staging directory" "$OUT" "$CLEANUP_DEST.tokenless-new-"
+assert_contains "keeps the package-local recovery location visible" "$OUT" "$PKG/adapters/tokenless"
+assert_eq "keeps the previous adapter contents" "$(cat "$CLEANUP_DEST/manifest.json")" "$CLEANUP_BEFORE"
+assert_eq "keeps the previous ownership marker" "$(cat "$CLEANUP_DEST/.tokenless-owner")" \
+  "npm:anolisa-tokenless@$FAKE_VERSION"
+assert_eq "the native launcher remains executable" "$("$PKG/bin/tokenless")" "tokenless"
+leftovers=0
+for entry in "$CLEANUP_PARENT"/tokenless.tokenless-new-*; do
+  [ -d "$entry" ] || continue
+  assert_file "retains the incomplete staging payload for recovery" "$entry/partial"
+  leftovers=$((leftovers + 1))
+done
+assert_eq "only the failed staging tree remains" "$leftovers" "1"
+
+# chmod cannot model an inaccessible directory for root; the injected case above
+# always runs so elevated CI still rejects an escaping cleanup exception.
+if [ "$(id -u)" = "0" ]; then
+  echo "SKIP the inaccessible-parent permission fixture cannot be exercised as root"
+else
+  run_postinstall inaccessible-parent
+  assert_eq "inaccessible parent fixture installs" "$STATUS" "0"
+  INACCESSIBLE="$(adapters_of inaccessible-parent)"
+  INACCESSIBLE_PARENT="$(dirname "$INACCESSIBLE")"
+  INACCESSIBLE_BEFORE="$(cat "$INACCESSIBLE/manifest.json")"
+  chmod 000 "$INACCESSIBLE_PARENT"
+  run_postinstall inaccessible-parent
+  chmod 0755 "$INACCESSIBLE_PARENT"
+  assert_eq "an inaccessible adapter parent does not fail the native install" "$STATUS" "0"
+  assert_contains "reports the adapter operation failure" "$OUT" "Could not install adapters"
+  assert_contains "reports the staging cleanup failure" "$OUT" "Could not remove staged adapters"
+  assert_contains "reports the package-local resources" "$OUT" "$PKG/adapters/tokenless"
+  assert_eq "preserves inaccessible adapter contents" "$(cat "$INACCESSIBLE/manifest.json")" \
+    "$INACCESSIBLE_BEFORE"
+  assert_eq "preserves inaccessible adapter ownership" "$(cat "$INACCESSIBLE/.tokenless-owner")" \
+    "npm:anolisa-tokenless@$FAKE_VERSION"
+  assert_eq "the native launcher still executes" "$("$PKG/bin/tokenless")" "tokenless"
+fi
+
+# Required native payload failures must still stop before adapter installation.
+for missing in platform-package native-binary; do
+  if [ "$missing" = platform-package ]; then
+    missing_path="$PKG/node_modules/$PLATFORM_PKG"
+  else
+    missing_path="$PKG/node_modules/$PLATFORM_PKG/bin/tokenless"
+  fi
+  mv "$missing_path" "$missing_path.saved"
+  run_postinstall "missing-$missing"
+  mv "$missing_path.saved" "$missing_path"
+  assert_eq "a missing $missing still fails installation" "$STATUS" "1"
+  assert_contains "a missing $missing has a diagnostic" "$OUT" "not found"
+  assert_no_file "a missing $missing never installs adapters" "$(adapters_of "missing-$missing")"
+done
+
+# =============================================================================
 # 8. A staging directory left behind by a failed run cannot corrupt this one
 # =============================================================================
 # A fixed staging name collides with whatever a previous failure left there, and
@@ -399,5 +489,40 @@ assert_eq "the tokenless launcher targets the installed platform package" \
 assert_eq "the repaired tokenless launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
 run_postinstall dangling-launchers
 assert_eq "rebuilding repaired launchers is idempotent" "$STATUS" "0"
+
+# =============================================================================
+# 10. A payload that is not a regular file is rejected, not linked
+# =============================================================================
+# Runs after scenario 9 so a launcher from a healthy install is already in
+# place: the rejected payload must not keep a stale launcher pointing at it.
+assert_file "a healthy launcher exists before the payload is broken" "$PKG/bin/tokenless"
+NATIVE="$PKG/node_modules/$PLATFORM_PKG/bin/tokenless"
+mv "$NATIVE" "$NATIVE.saved"
+mkdir -p "$NATIVE"
+run_postinstall non-file-payload
+rmdir "$NATIVE"
+mv "$NATIVE.saved" "$NATIVE"
+assert_eq "postinstall fails when a native payload is a directory" "$STATUS" "1"
+assert_contains "says the payload is not a regular file" "$OUT" \
+  "Binary tokenless is not a regular file in $PLATFORM_PKG"
+assert_contains "names the rejected payload path" "$OUT" "$NATIVE"
+assert_contains "fails the install as incomplete" "$OUT" "missing or unusable: tokenless"
+assert_no_file "leaves no launcher for the rejected payload" "$PKG/bin/tokenless"
+assert_no_file "a rejected payload never installs adapters" "$(adapters_of non-file-payload)"
+# A directory makes unlink fail even when running as root.
+mkdir "$PKG/bin/tokenless"
+mv "$NATIVE" "$NATIVE.saved"
+run_postinstall blocked-cleanup
+mv "$NATIVE.saved" "$NATIVE"
+rmdir "$PKG/bin/tokenless"
+assert_eq "blocked cleanup still fails installation" "$STATUS" "1"
+assert_contains "reports the missing payload" "$OUT" "Binary tokenless not found in $PLATFORM_PKG"
+assert_contains "warns about the blocked path" "$OUT" "Could not remove stale launcher $PKG/bin/tokenless"
+assert_contains "keeps the incomplete package summary" "$OUT" "missing or unusable: tokenless"
+assert_no_file "blocked cleanup skips adapters" "$(adapters_of blocked-cleanup)"
+
+run_postinstall non-file-payload-restored
+assert_eq "restoring the payload relinks the launcher" "$STATUS" "0"
+assert_eq "the relinked launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
 
 echo "npm-postinstall test passed"

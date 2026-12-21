@@ -75,9 +75,37 @@ unset _cosh_user_handler_definition _cosh_user_handler_xtrace_prefix \
 _cosh_command_not_found_handle() {
   local command="$1"
   shift || true
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 && "${BASH_SUBSHELL:-0}" != 0 ]]; then
+    _cosh_delegate_bash_command_not_found "$command" "$@"
+    return $?
+  fi
+  local _cosh_route_chars=${#command}
+  local _cosh_route_arg
+  for _cosh_route_arg in "$@"; do
+    (( _cosh_route_chars += ${#_cosh_route_arg} + 1 ))
+  done
+  if (( _cosh_route_chars > _COSH_MAX_ROUTE_LINE_CHARS )); then
+    _cosh_delegate_bash_command_not_found "$command" "$@"
+    return $?
+  fi
   if [[ "${_COSH_ATTEMPT_ACTIVE:-0}" != 1 ]]; then
     local history_entry history_no history_command classification_command first_word
-    if [[ -n "${_COSH_PENDING_RECOVERY_INPUT+x}" ]]; then
+    if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+      if [[ -z "${_COSH_SUBMITTED_LINE+x}" ]] \
+         || (( ${#_COSH_SUBMITTED_LINE} > _COSH_MAX_ROUTE_LINE_CHARS )); then
+        unset _COSH_SUBMITTED_LINE _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION
+        _cosh_delegate_bash_command_not_found "$command" "$@"
+        return $?
+      fi
+      history_command="${_COSH_PENDING_RECOVERY_INPUT:-$_COSH_SUBMITTED_LINE}"
+      classification_command="${_COSH_PENDING_RECOVERY_CLASSIFICATION:-$history_command}"
+      while [[ "$classification_command" == ' '* || "$classification_command" == $'\t'* ]]; do
+        classification_command="${classification_command#?}"
+      done
+      _COSH_ATTEMPT_GENERATION=$((_COSH_ATTEMPT_GENERATION + 1))
+      history_no="$_COSH_ATTEMPT_GENERATION"
+      unset _COSH_SUBMITTED_LINE _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION
+    elif [[ -n "${_COSH_PENDING_RECOVERY_INPUT+x}" ]]; then
       history_command="$_COSH_PENDING_RECOVERY_INPUT"
       classification_command="${_COSH_PENDING_RECOVERY_CLASSIFICATION:-$history_command}"
       unset _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION \
@@ -157,7 +185,7 @@ _cosh_command_not_found_handle() {
       _cosh_delegate_bash_command_not_found "$command" "$@"
       return $?
     fi
-    _cosh_emit_intercept_marker "$original" "natural_language" false "$sensitive"
+    _cosh_emit_intercept_marker "$original" "natural_language" true "$sensitive"
     return 0
   fi
   _cosh_emit_top_level_missing_marker "$intent" "$sensitive" false
@@ -272,6 +300,11 @@ _cosh_bounded_preexec_marker() {
     printf '\r\033[K' > /dev/tty
     return 0
   fi
+  if _cosh_memory_overage; then
+    _COSH_ATTEMPT_GENERATION=$((_COSH_ATTEMPT_GENERATION + 1))
+    printf '%s' "$_COSH_PS0_FALLBACK"
+    return 0
+  fi
   history_entry="$(_cosh_history_entry)"
   history_no="$(_cosh_history_no "$history_entry")"
   command="$(_cosh_history_command_from_entry "$history_entry")"
@@ -280,6 +313,25 @@ _cosh_bounded_preexec_marker() {
     command="$_COSH_PENDING_RECOVERY_INPUT"
     classification_command="${_COSH_PENDING_RECOVERY_CLASSIFICATION:-$command}"
     pending_recovery=true
+  fi
+  if (( ${#classification_command} > _COSH_MAX_ROUTE_LINE_CHARS )); then
+    if [[ -n "${COSH_HANDOFF_REQUEST_FILE:-}" && -f "$COSH_HANDOFF_REQUEST_FILE" ]]; then
+      return 0
+    fi
+    # Record the oversized submission only when history 1 is this accepted
+    # line. Bash may have excluded the real command (HISTIGNORE), leaving a
+    # stale or imported oversized entry as history 1; that entry is not this
+    # submission and must not be scoped for cleanup.
+    local submitted="${_COSH_SUBMITTED_LINE:-}"
+    while [[ "$submitted" == ' '* || "$submitted" == $'\t'* ]]; do
+      submitted="${submitted#?}"
+    done
+    if [[ -n "$submitted" && "$command" == "$submitted" ]]; then
+      _cosh_remember_preexec_history_no "$history_no"
+    fi
+    _COSH_ATTEMPT_GENERATION=$((_COSH_ATTEMPT_GENERATION + 1))
+    _cosh_emit_marker "preexec" "<redacted untracked command>" 0 false
+    return 0
   fi
   if [[ -n "${COSH_HANDOFF_REQUEST_FILE:-}" && -f "$COSH_HANDOFF_REQUEST_FILE" ]]; then
     return 0
@@ -312,14 +364,11 @@ _cosh_bounded_preexec_marker() {
       return 0
     fi
   fi
-  if ! builtin type -t -- "$first_word" >/dev/null 2>&1; then
-    local intent
-    intent="$(_cosh_classify_missing "$classification_command" "$first_word")"
-    if [[ "${_COSH_HAS_USER_COMMAND_NOT_FOUND:-0}" != 1 \
-       && "$intent" == natural_language ]] && _cosh_ai_enabled; then
-      return 0
-    fi
-  fi
+  # Always record the execution boundary. A missing command intercepted as
+  # natural language emits a correlated intercept with this same generation,
+  # and the ledger silent-closes the start without a block; a command the shell
+  # actually runs keeps its block. Skipping the record here on a natural-language
+  # guess dropped executed commands whose quoted text merely looked like a question.
 
   display_command="$command"
   if _cosh_is_handoff_wrapper "$command"; then
@@ -352,11 +401,32 @@ _cosh_report_startup_environment_once() {
     "$(_cosh_json_escape "$startup_path")" > /dev/tty 2>/dev/null || true
 }
 _cosh_bounded_prompt_marker() {
-  _cosh_precmd_marker "${1:-$?}"
+  local readline_fragment=""
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    readline_fragment=',"rl":false'
+    # The saved trap list ends with DEBUG when set. Bash runs that trap
+    # before a bind-x callback, where extdebug can also veto the callback.
+    if [[ ( -o emacs || -o vi ) && "${_COSH_PROMPT_TRAPS-}" != *' DEBUG'
+       && -z "${_COSH_PROMPT_DEBUG_TRAP-}" ]]; then
+      readline_fragment=',"rl":true'
+    fi
+  fi
+  _cosh_refresh_ps0_for_memory_pressure
+  _cosh_precmd_marker "${1:-$?}" "$readline_fragment"
   return 0
 }
 _cosh_precmd_marker() {
   local status="${1:-$?}"
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    unset _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION _COSH_SUBMITTED_LINE
+    _COSH_ATTEMPT_ACTIVE=0
+  fi
+  if _cosh_memory_overage; then
+    _cosh_scrub_sensitive_native_history
+    _cosh_emit_throttled_precmd "$status" "${2-}"
+    _COSH_AT_PROMPT=1
+    return 0
+  fi
   _cosh_apply_internal_recovery
   _cosh_commit_pending_recovery_history
   _cosh_commit_pending_slash
@@ -371,14 +441,35 @@ _cosh_precmd_marker() {
   _cosh_restore_handoff_pager_policy
   unset _COSH_HANDOFF_ACTIVE 2>/dev/null || true
   unset _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION \
-    _COSH_PENDING_RECOVERY_HISTORY_INPUT 2>/dev/null || true
+    _COSH_PENDING_RECOVERY_HISTORY_INPUT _COSH_SUBMITTED_LINE 2>/dev/null || true
   _COSH_ATTEMPT_ACTIVE=0
   # The precmd marker still carries the handoff token (#2142): it closes the
   # same command the preexec claimed. Cleared right after so the following
   # prompt_ready and ordinary markers stay token-free.
-  _cosh_emit_boundary_marker "$status"
+  _cosh_emit_boundary_marker "$status" "${2-}"
   unset _COSH_HANDOFF_TOKEN 2>/dev/null || true
   _COSH_AT_PROMPT=1
+}
+_cosh_refresh_ps0_for_memory_pressure() {
+  local state_file="${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.ps0-pressure"
+  _cosh_json_escape_var "$_COSH_MARKER_TOKEN"
+  printf -v _COSH_PS0_FALLBACK '\033]1337;COSH;{"event":"preexec","token":"%s"}\a' \
+    "$_COSH_JSON_ESCAPE_RESULT"
+  if _cosh_memory_overage && [[ "${1:-false}" == true ]]; then
+    if [[ "${PS0-}" == "${_COSH_WRAPPED_PS0}" && -f "$state_file" ]] \
+       && printf '1' 2>/dev/null >| "$state_file"; then
+      _COSH_PS0_PREEXEC_ENABLED=
+      _COSH_PS0_PRESSURE_BOUNDARY="$_COSH_PS0_FALLBACK"
+      _COSH_PS0_PRESSURE_DISABLED=1
+    fi
+    return 0
+  fi
+  if [[ "${_COSH_PS0_PRESSURE_DISABLED:-0}" == 1 ]]; then
+    _COSH_PS0_PREEXEC_ENABLED=1
+    _COSH_PS0_PRESSURE_BOUNDARY=
+    : 2>/dev/null >| "$state_file" || true
+  fi
+  _COSH_PS0_PRESSURE_DISABLED=0
 }
 {
   if [[ -n "${COSH_SHELL_ISOLATED:-}" ]]; then
@@ -389,7 +480,11 @@ _cosh_precmd_marker() {
   _cosh_initial_history_entry="$(_cosh_history_entry)"
   _cosh_remember_preexec_history_no "$(_cosh_history_no "$_cosh_initial_history_entry")"
   unset _cosh_initial_history_entry
-  PS0='$(set +x; trap - DEBUG RETURN ERR 2>/dev/null; _cosh_bounded_preexec_marker > /dev/tty)'"$_COSH_USER_PS0"
+  _COSH_PS0_PREEXEC_ENABLED=1
+  _COSH_PS0_PRESSURE_BOUNDARY=
+  PS0='${_COSH_PS0_PREEXEC_ENABLED:+$(set +x; trap - DEBUG RETURN ERR 2>/dev/null; if _cosh_memory_overage; then printf "%s" "$_COSH_PS0_FALLBACK" > /dev/tty; exit 0; fi; _cosh_bounded_preexec_marker > /dev/tty)}${_COSH_PS0_PRESSURE_BOUNDARY}'"$_COSH_USER_PS0"
+  _COSH_WRAPPED_PS0="$PS0"
+  _COSH_PS0_PRESSURE_DISABLED=0
   _COSH_USER_PROMPT_COMMAND=()
   if [[ -z "${COSH_SHELL_ISOLATED:-}" ]]; then
     if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
@@ -403,9 +498,17 @@ _cosh_precmd_marker() {
   # resume. Bash before 5.1 executes only element zero of an array
   # PROMPT_COMMAND, so those versions receive the same sequence as one scalar
   # command.
-  PROMPT_COMMAND=('_COSH_PROMPT_STATUS="$?"; _COSH_PROMPT_XTRACE=0; case "$-" in *x*) _COSH_PROMPT_XTRACE=1; set +x;; esac; _COSH_PROMPT_DEBUG_TRAP="$(trap -p DEBUG 2>/dev/null)"; _COSH_PROMPT_RETURN_TRAP="$(trap -p RETURN 2>/dev/null)"; _COSH_PROMPT_ERR_TRAP="$(trap -p ERR 2>/dev/null)"; trap - DEBUG RETURN ERR 2>/dev/null; eval "unset _COSH_PROMPT_DEBUG_TRAP _COSH_PROMPT_RETURN_TRAP _COSH_PROMPT_ERR_TRAP ${_COSH_PROMPT_RETURN_TRAP:+; ${_COSH_PROMPT_RETURN_TRAP}} ${_COSH_PROMPT_ERR_TRAP:+; ${_COSH_PROMPT_ERR_TRAP}} ${_COSH_PROMPT_DEBUG_TRAP:+; ${_COSH_PROMPT_DEBUG_TRAP}}"; if (( _COSH_PROMPT_XTRACE == 1 )); then unset _COSH_PROMPT_XTRACE; set -x; else unset _COSH_PROMPT_XTRACE; fi')
+  _COSH_PROMPT_TRAP_BASE="${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.prompt"
+  _COSH_PROMPT_UMASK="$(umask)"
+  umask 077
+  rm -f -- "${_COSH_PROMPT_TRAP_BASE}.traps" 2>/dev/null || true
+  : 2>/dev/null >| "${_COSH_PROMPT_TRAP_BASE}.traps"
+  : 2>/dev/null >| "${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.ps0-pressure"
+  umask "$_COSH_PROMPT_UMASK"
+  unset _COSH_PROMPT_UMASK
+  PROMPT_COMMAND=('_COSH_PROMPT_STATUS="$?"; _COSH_PROMPT_XTRACE=0; case "$-" in *x*) _COSH_PROMPT_XTRACE=1; set +x;; esac; _COSH_PROMPT_TRAPS=; _COSH_PROMPT_TRAPS_SAVED=0; if [[ -f "${_COSH_PROMPT_TRAP_BASE}.traps" ]] && trap -p RETURN ERR DEBUG 2>/dev/null >| "${_COSH_PROMPT_TRAP_BASE}.traps" && _COSH_PROMPT_TRAPS="$(<"${_COSH_PROMPT_TRAP_BASE}.traps")"; then _COSH_PROMPT_TRAPS_SAVED=1; fi; if (( _COSH_PROMPT_TRAPS_SAVED )); then trap - DEBUG RETURN ERR 2>/dev/null; eval "unset _COSH_PROMPT_TRAPS ${_COSH_PROMPT_TRAPS:+; ${_COSH_PROMPT_TRAPS}}"; fi; unset _COSH_PROMPT_TRAPS_SAVED; if (( _COSH_PROMPT_XTRACE == 1 )); then unset _COSH_PROMPT_XTRACE; set -x; else unset _COSH_PROMPT_XTRACE; fi')
   PROMPT_COMMAND+=("${_COSH_USER_PROMPT_COMMAND[@]}")
-  PROMPT_COMMAND+=('_COSH_PROMPT_XTRACE=0; case "$-" in *x*) _COSH_PROMPT_XTRACE=1; set +x;; esac; _COSH_PROMPT_DEBUG_TRAP="$(trap -p DEBUG 2>/dev/null)"; _COSH_PROMPT_RETURN_TRAP="$(trap -p RETURN 2>/dev/null)"; _COSH_PROMPT_ERR_TRAP="$(trap -p ERR 2>/dev/null)"; trap - DEBUG RETURN ERR 2>/dev/null; _cosh_report_startup_environment_once; _cosh_bounded_prompt_marker "$_COSH_PROMPT_STATUS" > /dev/tty; eval "unset _COSH_PROMPT_STATUS _COSH_PROMPT_DEBUG_TRAP _COSH_PROMPT_RETURN_TRAP _COSH_PROMPT_ERR_TRAP ${_COSH_PROMPT_RETURN_TRAP:+; ${_COSH_PROMPT_RETURN_TRAP}} ${_COSH_PROMPT_ERR_TRAP:+; ${_COSH_PROMPT_ERR_TRAP}} ${_COSH_PROMPT_DEBUG_TRAP:+; ${_COSH_PROMPT_DEBUG_TRAP}}"; if (( _COSH_PROMPT_XTRACE == 1 )); then unset _COSH_PROMPT_XTRACE; set -x; else unset _COSH_PROMPT_XTRACE; fi')
+  PROMPT_COMMAND+=('_COSH_PROMPT_XTRACE=0; case "$-" in *x*) _COSH_PROMPT_XTRACE=1; set +x;; esac; _COSH_PROMPT_TRAPS=; _COSH_PROMPT_TRAPS_SAVED=0; if [[ -f "${_COSH_PROMPT_TRAP_BASE}.traps" ]] && trap -p RETURN ERR DEBUG 2>/dev/null >| "${_COSH_PROMPT_TRAP_BASE}.traps" && _COSH_PROMPT_TRAPS="$(<"${_COSH_PROMPT_TRAP_BASE}.traps")"; then _COSH_PROMPT_TRAPS_SAVED=1; fi; if (( _COSH_PROMPT_TRAPS_SAVED )); then trap - DEBUG RETURN ERR 2>/dev/null; _cosh_report_startup_environment_once; _cosh_bounded_prompt_marker "$_COSH_PROMPT_STATUS" > /dev/tty; eval "unset _COSH_PROMPT_STATUS _COSH_PROMPT_TRAPS ${_COSH_PROMPT_TRAPS:+; ${_COSH_PROMPT_TRAPS}}"; else _COSH_PROMPT_DEBUG_TRAP="$(trap -p DEBUG 2>/dev/null)"; _COSH_PROMPT_RETURN_TRAP="$(trap -p RETURN 2>/dev/null)"; _COSH_PROMPT_ERR_TRAP="$(trap -p ERR 2>/dev/null)"; trap - DEBUG RETURN ERR 2>/dev/null; _cosh_report_startup_environment_once; _cosh_bounded_prompt_marker "$_COSH_PROMPT_STATUS" > /dev/tty; eval "unset _COSH_PROMPT_STATUS _COSH_PROMPT_TRAPS _COSH_PROMPT_DEBUG_TRAP _COSH_PROMPT_RETURN_TRAP _COSH_PROMPT_ERR_TRAP ${_COSH_PROMPT_RETURN_TRAP:+; ${_COSH_PROMPT_RETURN_TRAP}} ${_COSH_PROMPT_ERR_TRAP:+; ${_COSH_PROMPT_ERR_TRAP}} ${_COSH_PROMPT_DEBUG_TRAP:+; ${_COSH_PROMPT_DEBUG_TRAP}}"; fi; unset _COSH_PROMPT_TRAPS_SAVED; if (( _COSH_PROMPT_XTRACE == 1 )); then unset _COSH_PROMPT_XTRACE; set -x; else unset _COSH_PROMPT_XTRACE; fi')
   if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
     _COSH_PROMPT_COMMAND_SCALAR="${PROMPT_COMMAND[0]}"
     if [[ -n "${_COSH_USER_PROMPT_COMMAND[0]-}" ]]; then
@@ -423,12 +526,25 @@ _cosh_precmd_marker() {
   # accept boundary. The widget inspects and clears Readline's unexpanded
   # buffer so guarded slash controls never reach Bash parsing.
   for _cosh_keymap in emacs-standard emacs-meta vi-insert vi-command; do
-    bind -m "$_cosh_keymap" -x '"\e[99~":_cosh_guard_slash_submission' 2>/dev/null || true
-    bind -m "$_cosh_keymap" -x '"\e[100~":_cosh_guard_private_slash_submission' 2>/dev/null || true
-    bind -m "$_cosh_keymap" -x '"\e[101~":_cosh_guard_recoverable_history_submission' 2>/dev/null || true
+    if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+      bind -m "$_cosh_keymap" -x '"\C-x\C-]":_cosh_guard_slash_submission' 2>/dev/null || true
+      bind -m "$_cosh_keymap" -x '"\C-x\C-^":_cosh_guard_private_slash_submission' 2>/dev/null || true
+      bind -m "$_cosh_keymap" -x '"\C-x\C-_":_cosh_guard_recoverable_history_submission' 2>/dev/null || true
+    else
+      bind -m "$_cosh_keymap" -x '"\e[99~":_cosh_guard_slash_submission' 2>/dev/null || true
+      bind -m "$_cosh_keymap" -x '"\e[100~":_cosh_guard_private_slash_submission' 2>/dev/null || true
+      bind -m "$_cosh_keymap" -x '"\e[101~":_cosh_guard_recoverable_history_submission' 2>/dev/null || true
+    fi
   done
   unset _cosh_keymap
-  IFS= read -r _COSH_USER_DEBUG_TRAP < "${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.user-debug-trap" || true
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 && -n "${_COSH_LEGACY_BASH_NOTICE:-}" ]]; then
+    printf 'cosh: %s\n' "$_COSH_LEGACY_BASH_NOTICE" >&2
+  fi
+  unset _COSH_LEGACY_BASH_NOTICE
+  _COSH_USER_DEBUG_TRAP=
+  if [[ -f "${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.user-debug-trap" ]]; then
+    _COSH_USER_DEBUG_TRAP="$(<"${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.user-debug-trap")"
+  fi
   rm -f -- "${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.user-debug-trap" 2>/dev/null || true
   if [[ -n "${_COSH_USER_DEBUG_TRAP:-}" ]]; then
     eval "$_COSH_USER_DEBUG_TRAP"

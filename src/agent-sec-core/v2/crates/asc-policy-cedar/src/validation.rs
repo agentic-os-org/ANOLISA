@@ -3,24 +3,20 @@
 use asc_policy_types::Validate;
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::cedar::CedarPolicySource;
+use cedar_policy::pst::{Clause, Expr, Policy};
 use cedar_policy::{PolicySet, ValidationMode, ValidationWarning, Validator};
+use unicode_width::UnicodeWidthChar;
 
-use crate::{
-    CedarError,
-    advice::Advice,
-    http::{self, CredentialRule},
-    schema::load_schema,
-};
+use crate::{CedarError, advice::Advice, http, schema::load_schema};
 
 pub(super) fn parse_and_validate(
     source: &CedarPolicySource,
-) -> Result<(PolicySet, Vec<ValidationWarning>, Vec<CredentialRule>), CedarError> {
+) -> Result<(PolicySet, Vec<ValidationWarning>), CedarError> {
     PolicySource::Cedar(source.clone()).validate()?;
     check_source_budget(&source.text)?;
     let schema = load_schema(&source.schema)?;
     let policies: PolicySet = source.text.parse().map_err(Box::new)?;
     check_subset(&policies)?;
-    let rules = http::lower(&policies, source.schema.revision.get())?;
 
     let validation = Validator::new(schema).validate(&policies, ValidationMode::Strict);
     // The SDK reports action applicability as a warning; admission rejects it.
@@ -39,12 +35,14 @@ pub(super) fn parse_and_validate(
     Ok((
         policies,
         validation.validation_warnings().cloned().collect(),
-        rules,
     ))
 }
 
-// Bound recursive CST forms before SDK conversion, without counting flat binary operators.
-fn check_source_budget(text: &str) -> Result<(), CedarError> {
+/// Bounds source size, token count, and recursive forms before parsing Cedar.
+///
+/// # Errors
+/// Rejects source exceeding any of the shared frontend limits.
+pub fn check_source_budget(text: &str) -> Result<(), CedarError> {
     let reject = || {
         unsupported(
             "policy-set",
@@ -143,10 +141,47 @@ fn check_subset(policies: &PolicySet) -> Result<(), CedarError> {
         ));
     }
     for policy in policies.policies() {
+        // Cedar can accept a guard on an absent attribute as an always-false condition.
+        let syntax = policy
+            .to_pst()
+            .map_err(|error| CedarError::Representation(Box::new(error.into())))?;
+        if let Policy::Static(statement) = syntax
+            && statement.body().clauses().iter().any(|clause| {
+                let (Clause::When(expr) | Clause::Unless(expr)) = clause;
+                expr.reduce(
+                    &|expr| match expr {
+                        Expr::GetAttr { attr, .. } => (attr == "agent_type").then_some(true),
+                        Expr::HasAttr { attrs, .. } => attrs
+                            .iter()
+                            .any(|attr| attr == "agent_type")
+                            .then_some(true),
+                        _ => None,
+                    },
+                    &|a, b| a || b,
+                    false,
+                )
+            })
+        {
+            return Err(CedarError::LegacyAgentType {
+                statement_id: policy.id().to_string(),
+            });
+        }
         for (name, value) in policy.annotations() {
             match name {
                 "id" if !value.is_empty() => {}
                 name if http::is_annotation(name) => {}
+                "message" => {
+                    if policy.effect() != cedar_policy::Effect::Forbid
+                        || value.len() > 512
+                        || !is_displayable_annotation(value)
+                    {
+                        return Err(unsupported(
+                            policy.id().as_ref(),
+                            "message requires a forbid and a nonblank single line of at most \
+                             512 UTF-8 bytes without control characters or bidi controls",
+                        ));
+                    }
+                }
                 "advice" if policy.effect() == cedar_policy::Effect::Permit => {
                     Advice::parse(value).map_err(|_| {
                         unsupported(
@@ -165,6 +200,22 @@ fn check_subset(policies: &PolicySet) -> Result<(), CedarError> {
         }
     }
     Ok(())
+}
+
+/// Checks that a single-line annotation has non-whitespace content of positive
+/// display width and contains no control characters or bidirectional controls.
+/// Callers enforce the byte budget for each annotation separately.
+pub fn is_displayable_annotation(value: &str) -> bool {
+    // Joiners can be part of a word or emoji but cannot stand alone as an explanation.
+    !value.chars().any(is_display_control)
+        && value
+            .chars()
+            .any(|ch| !ch.is_whitespace() && ch.width().is_some_and(|width| width > 0))
+}
+
+fn is_display_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 fn unsupported(policy_id: &str, reason: &'static str) -> CedarError {

@@ -34,9 +34,20 @@ const ctx = {
     ready = true;
   },
 };
+// Emulate the registry publication point; pinned npm acceptance exercises the preload.
+const config = JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG));
+const slot = { current: null };
+if (config.result_gate) ctx.tools[Symbol.for("aw.deepseek.resultGate")] = slot;
 plugin.apply(ctx);
 if (!ready) throw Error("unready runner");
 const mode = process.env.DSH_TEST_MODE ?? "allow";
+if (mode === "compact") {
+  for (const callback of listeners.get("session/event") ?? []) {
+    const data = { compactionId: "native-operation", turn: 0 };
+    callback({ id: "session" }, { type: "compaction/start", data });
+    callback({ id: "session" }, { type: "compaction/end", data });
+  }
+}
 const waterfall = async (event, args, last) => {
   const callbacks = [...(listeners.get(event) ?? [])];
   const next = () => (callbacks.shift() ?? last)(...args, next);
@@ -48,7 +59,7 @@ const exec = {
   agent: { id: "session" },
   callId: "call",
   name: "bash",
-  arguments: { command: mode === "deny" ? "forbidden" : "echo okay" },
+  arguments: { ...(process.env.LARGE_TOOL_INPUT && { padding: "x".repeat(600000) }), command: mode === "deny" ? "forbidden" : "echo okay" },
   signal: controller.signal,
 };
 const pre =
@@ -67,14 +78,21 @@ const result = {
 const decision = await waterfall("tools/post-execute", [exec, result], () => ({
   kind: "accept",
 }));
-const final = {
+let final = {
   ...result,
   ...(decision.content ? { content: decision.content } : {}),
 };
+if (config.result_gate) final = await slot.current.after(exec, final);
 for (const callback of listeners.get("tools/result") ?? [])
   callback(exec, final);
+if (process.env.WAIT_FOR_SHADOW) {
+  const { statSync } = await import("node:fs");
+  const deadline = Date.now() + 5000;
+  while (!statSync(process.env.WAIT_FOR_SHADOW, { throwIfNoEntry: false })?.size && Date.now() < deadline)
+    await new Promise(resolve => setTimeout(resolve, 10));
+}
 console.log(JSON.stringify({ executed: !reason, result: final }));
-for (const dispose of effects.reverse()) dispose();
+for (const dispose of effects.reverse()) await dispose();
 if (
   guards.size ||
   [...listeners.values()].some((callbacks) => callbacks.length)

@@ -1,7 +1,8 @@
 obj-m += proc_module.o
 
 KERNEL_DIR := /lib/modules/$(shell uname -r)/build
-PWD := $(shell pwd)
+MODULE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+MAKEFILE_PATH := $(abspath $(lastword $(MAKEFILE_LIST)))
 MODULE_NAME := proc_module
 PROC_NAME := hello_proc
 
@@ -20,12 +21,17 @@ check-deps:
 	@echo "✓ Kernel build directory: $(KERNEL_DIR)"
 
 modules:
-	make -C $(KERNEL_DIR) M=$(PWD) modules
+	make -C $(KERNEL_DIR) M=$(MODULE_DIR) modules
 
 clean:
-	make -C $(KERNEL_DIR) M=$(PWD) clean
+	make -C $(KERNEL_DIR) M=$(MODULE_DIR) clean
 
 rebuild: clean all
+
+# Finish cleaning before either build prerequisite when rebuilding.
+ifneq ($(filter clean rebuild,$(MAKECMDGOALS)),)
+check-deps modules: | clean
+endif
 
 install:
 	sudo insmod $(MODULE_NAME).ko
@@ -35,11 +41,16 @@ unload:
 
 reload: unload install
 
-status:
+# Finish unloading before installing when reloading under -j.
+ifneq ($(filter reload,$(MAKECMDGOALS)),)
+install: unload
+endif
+
+status status-after-unload:
 	@echo "=== Module Status ==="
-	@if lsmod | grep -q $(MODULE_NAME); then \
+	@if lsmod | grep -q "^$(MODULE_NAME) "; then \
 		echo "Module is loaded"; \
-		lsmod | grep $(MODULE_NAME); \
+		lsmod | grep "^$(MODULE_NAME) "; \
 	else \
 		echo "Module is not loaded"; \
 	fi
@@ -53,7 +64,7 @@ status:
 	fi
 	@echo ""
 	@echo "=== Recent dmesg logs ==="
-	@dmesg | tail -10 | grep -i $(MODULE_NAME) || echo "No recent logs found"
+	@dmesg | awk -v mod="$(MODULE_NAME)" 'BEGIN{m=tolower(mod)} {l=tolower($$0); if (l ~ ("(^|[^a-z0-9_-])" m "([^a-z0-9_-]|$$)")) print}' | tail -n 10 | grep . || echo "No recent logs found"
 
 info:
 	@echo "=== Module Information ==="
@@ -61,7 +72,7 @@ info:
 
 log:
 	@echo "=== Kernel Logs ==="
-	@dmesg | tail -20 | grep -i $(MODULE_NAME) || echo "No logs found"
+	@dmesg | awk -v mod="$(MODULE_NAME)" 'BEGIN{m=tolower(mod)} {l=tolower($$0); if (l ~ ("(^|[^a-z0-9_-])" m "([^a-z0-9_-]|$$)")) print}' | tail -n 20 | grep . || echo "No logs found"
 
 test: all install status
 	@echo ""
@@ -72,8 +83,20 @@ test: all install status
 	@echo "Reading /proc/$(PROC_NAME) (2nd read):"
 	@cat /proc/$(PROC_NAME)
 	@echo ""
-	@make status
+	@$(MAKE) -f "$(MAKEFILE_PATH)" KERNEL_DIR="$(KERNEL_DIR)" status
 
-unload-test: status unload status
+# Order the test workflow under -j without changing standalone targets.
+ifneq ($(filter test,$(MAKECMDGOALS)),)
+install: all
+status: install
+endif
 
-.PHONY: all check-deps modules clean rebuild install unload reload status info log test unload-test
+unload-test: status unload status-after-unload
+
+# Order this workflow under -j without changing standalone targets.
+ifneq ($(filter unload-test,$(MAKECMDGOALS)),)
+unload: status
+status-after-unload: unload
+endif
+
+.PHONY: all check-deps modules clean rebuild install unload reload status status-after-unload info log test unload-test

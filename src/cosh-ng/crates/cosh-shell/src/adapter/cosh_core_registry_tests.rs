@@ -36,6 +36,33 @@ fn candidate_building_mutations_share_the_mutation_timeout() {
         AUTH_CONFIGURE_TIMEOUT
     );
     assert!(AUTH_CONFIGURE_TIMEOUT > std::time::Duration::from_secs(8));
+    assert!(registry_timeout("auth", "oauth_logout") >= std::time::Duration::from_secs(35));
+    assert_eq!(
+        registry_timeout("auth", "oauth_state"),
+        REGISTRY_READ_TIMEOUT
+    );
+}
+
+library_tests! {
+#[test]
+fn short_oauth_logout_preserves_a_delayed_remote_report() {
+    let script = write_mock_script(
+        "delayed-logout",
+        r#"read REQUEST
+sleep 6
+printf '%s\n' '{"type":"registry_response","request_id":"logout-test","success":true,"data":{"removed_generation":1,"remote_revoked":false,"remote_error_code":"Cosh.OAuth.Timeout"}}'
+"#,
+    );
+    let adapter = test_adapter_with_program(&script.to_string_lossy());
+    let result = adapter.registry_query("auth", "oauth_logout", Value::Null);
+    let _ = std::fs::remove_file(script);
+    assert_eq!(
+        result.unwrap(),
+        serde_json::json!({
+            "removed_generation": 1, "remote_revoked": false, "remote_error_code": "Cosh.OAuth.Timeout"
+        })
+    );
+}
 }
 
 fn test_adapter_with_program(program: &str) -> CoshCoreAdapter {

@@ -1,6 +1,6 @@
 [component]
 name = "tokenless"
-version = "0.9.5"
+version = "0.9.10"
 layer = "runtime"
 domain = "optimization"
 display_name = "Tokenless"
@@ -112,7 +112,7 @@ managed_packages = ["tokenless-plugins"]
 entry = "package.json"
 
 [adapters.compat]
-framework_version = ">=0.1.0-rc.2 <0.2.0"
+framework_version = ">=0.1.0-rc.2 <0.2.0 || >=0.3.0-rc.3 <0.4.0-0"
 
 [[adapters]]
 framework = "hermes"

@@ -84,6 +84,7 @@ class Commands:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         ) as child:
+            descendants: list[int] = []
             try:
                 record = {
                     "command": argv,
@@ -98,7 +99,7 @@ class Commands:
                 }
                 with (self.evidence / "processes.jsonl").open("a") as ledger:
                     ledger.write(json.dumps(record) + "\n")
-                code = wait_child(child, timeout)
+                code = wait_child(child, timeout, descendants)
             except BaseException:
                 try:
                     # Let running fixtures unwind and reap their own process groups.
@@ -106,7 +107,7 @@ class Commands:
                 except ProcessLookupError:
                     pass
                 try:
-                    wait_child(child, min(timeout, 15))
+                    wait_child(child, min(timeout, 15), descendants)
                 except subprocess.TimeoutExpired:
                     pass
                 raise
@@ -116,11 +117,11 @@ class Commands:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                cleanup = {"descendants": [], "containers": [], "passed": False}
+                cleanup = {"descendants": descendants, "containers": [], "passed": False}
                 try:
                     try:
                         child.wait(timeout=5)
-                        cleanup["descendants"] = reap_children()
+                        descendants.extend(reap_children())
                     finally:
                         if owner:
                             cleanup["containers"] = remove_containers(owner, environment)
@@ -184,6 +185,17 @@ def setup(row: dict, work: Path, commands: Commands) -> dict[str, str]:
                 ["uv", "pip", "install", "--python", str(python), *row["requirements"]],
                 AW,
             )
+    if row["versions"].get("agentscope") == "2.0.6":
+        commands.run(
+            ["uv", "pip", "install", "--python", str(python), "./sdk/python",
+             "./sdk/python-adapters/agentscope"], AW,
+        )
+    if "qwenpaw" in row.get("versions", {}):
+        commands.run(
+            [str(python), "-m", "pip", "install", "--no-index", "--no-deps",
+             "--no-build-isolation", "./sdk/python", "./sdk/python-adapters/qwenpaw"],
+            AW,
+        )
     versions = commands.run(
         [
             str(python),
@@ -377,20 +389,21 @@ def main() -> None:
             environment["OPENCLAW_PACKAGE_DIR"] = values["npm"] + "/node_modules/openclaw"
             for case in row["cases"]:
                 start = time.monotonic()
+                record = {
+                    "name": case["name"], "status": "failed",
+                    "log": f"command-{commands.number + 1:02}.log",
+                }
+                result["cases"].append(record)
                 log = commands.run(
                     [arg.format_map(values) for arg in case["argv"]],
                     AW,
                     case["timeout_seconds"],
-                    containers=case["name"] == "sec-core",
+                    containers=case["name"] in {"sec-core", "short-config-sec-core"},
                 )
                 verify_case(case, log, work)
-                result["cases"].append(
-                    {
-                        "name": case["name"],
-                        "status": "passed",
-                        "log": f"command-{commands.number:02}.log",
-                        "seconds": round(time.monotonic() - start, 2),
-                    }
+                record.update(
+                    status="passed",
+                    seconds=round(time.monotonic() - start, 2),
                 )
             result["status"] = "passed"
         finally:

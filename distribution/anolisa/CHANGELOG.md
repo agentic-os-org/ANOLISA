@@ -9,6 +9,159 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-20
+
+### Upgrade notes
+
+If you installed 0.5.1 or earlier with the quickstart script, run
+`curl -fsSL https://get.agentic-os.sh | bash` once to upgrade. Export the
+same `ANOLISA_INSTALL_DIR` first if you customized it. The old updater leaves
+the previous component definitions in place. Starting with 0.5.2, you can use
+`anolisa update self` for subsequent upgrades ([#13901](https://github.com/agentic-os-org/ANOLISA/pull/13901)).
+
+### Added
+
+- Ship a smaller `anolisa-telemetry` worker so the background uploader
+  no longer needs to keep the full CLI in memory ([#13051](https://github.com/agentic-os-org/ANOLISA/pull/13051)).
+
+### Changed
+
+- Update the catalog to AgentSight `0.18.1`, sec-core `1.5.0`, SkillFS `0.7.0`,
+  Tokenless `0.9.10`, and ws-ckpt `0.8.0`.
+- Support DSH 0.3 profiles from `0.3.0-rc.3` in the Tokenless adapter ([#13771](https://github.com/agentic-os-org/ANOLISA/pull/13771)).
+  The ws-ckpt adapter requires OpenClaw `2026.4.24` or later and grants its
+  hooks conversation access when enabled ([#12118](https://github.com/agentic-os-org/ANOLISA/pull/12118)).
+- Refuse to overwrite unmanaged QwenPaw plugins or symlinks. Run adapter
+  enablement outside managed runtimes. Inspect and move aside any unmarked
+  legacy plugin directory before re-enabling Tokenless, then restart QwenPaw.
+  Disabling the adapter can now clear stale installation records without
+  removing an unrelated plugin ([#11576](https://github.com/agentic-os-org/ANOLISA/pull/11576), [#13867](https://github.com/agentic-os-org/ANOLISA/pull/13867)).
+
+### Fixed
+
+- Refresh `share/anolisa/components/` together with the CLI and telemetry
+  worker during self-update. Roll back the installation if replacement fails
+  ([#13901](https://github.com/agentic-os-org/ANOLISA/pull/13901)).
+- Restart services owned by the matching AgentSight and ws-ckpt `-core` RPMs
+  and report failures to query RPM dependencies ([#10231](https://github.com/agentic-os-org/ANOLISA/pull/10231)).
+- Show locally installed components by exact name with `anolisa status`
+  without fetching the index. Report inaccessible state files and keep
+  `--prefix` in recovery commands printed by `anolisa doctor`
+  ([#11126](https://github.com/agentic-os-org/ANOLISA/pull/11126), [#10997](https://github.com/agentic-os-org/ANOLISA/pull/10997), [#10937](https://github.com/agentic-os-org/ANOLISA/pull/10937)).
+- Honor positional selectors in `anolisa logs`, select the newest events by
+  timestamp in `anolisa bug --limit`, and report central log access errors
+  in both commands ([#10798](https://github.com/agentic-os-org/ANOLISA/pull/10798), [#10943](https://github.com/agentic-os-org/ANOLISA/pull/10943), [#10951](https://github.com/agentic-os-org/ANOLISA/pull/10951)).
+- Bound the time spent probing the host and suppress the `env` summary with
+  `--quiet` while retaining JSON output ([#10996](https://github.com/agentic-os-org/ANOLISA/pull/10996), [#10956](https://github.com/agentic-os-org/ANOLISA/pull/10956)).
+- Allow first-run configuration when the original build tree is inaccessible,
+  list available raw versions in a stable order, and preserve existing backups
+  when migrating legacy state ([#13798](https://github.com/agentic-os-org/ANOLISA/pull/13798), [#10954](https://github.com/agentic-os-org/ANOLISA/pull/10954), [#12518](https://github.com/agentic-os-org/ANOLISA/pull/12518)).
+
+## [0.5.1] - 2026-12-09
+
+### Changed
+
+- Update the component catalog to AgentSight `0.18.0`, cosh-ng `0.31.0`,
+  OS Skills `0.9.0`, and SkillFS `0.6.1`. OS Skills `0.9.0` also registers the
+  `docker-admin`, `mysql-admin`, `redis-admin`, `install-tokenless`, and
+  `ktuner` Skills for the OpenClaw and Hermes adapters
+  ([#11667](https://github.com/agentic-os-org/ANOLISA/pull/11667)).
+
+### Fixed
+
+- Keep installed RPM components in `anolisa list --installed` when their
+  installed version or architecture drifted from the saved record, instead of
+  omitting them
+  ([#11952](https://github.com/agentic-os-org/ANOLISA/pull/11952)).
+- Report an RPM installed outside ANOLISA state as `observed` and healthy in
+  `anolisa doctor <component>` on system-mode hosts, matching what
+  `anolisa status` already reported. The command no longer suggests `install`
+  and exits 0. A quarantined record for the same name keeps the observed
+  lifecycle and now reports a `component_quarantined` error with `repair` and
+  `forget` guidance and exit code 2
+  ([#11923](https://github.com/agentic-os-org/ANOLISA/pull/11923)).
+- Address quarantined legacy records by name. `anolisa forget <name>` drops
+  every record under the name, `anolisa repair <name>` points at `forget` for
+  a record kind it no longer manages instead of reporting it as not installed,
+  and `anolisa status <name>` hints only the exits that record kind has
+  ([#11912](https://github.com/agentic-os-org/ANOLISA/pull/11912)).
+
+## [0.5.0] - 2026-12-06
+
+### Changed
+
+- Update the component catalog to Agent Memory `0.2.17`, AgentSight `0.17.1`,
+  cosh-ng `0.30.3`, OS Skills `0.8.1`, agent-sec-core `1.4.0`,
+  SkillFS `0.6.0`, Tokenless `0.9.8`, and ws-ckpt `0.7.5`.
+
+### Removed
+
+- **Breaking:** Remove the `anolisa osbase` and `anolisa system` command
+  families, their privileged helper, and bundled OS-base manifests. Update
+  scripts that invoke these commands. Existing installation state with legacy
+  `osbase` records remains readable. Upgrades leave previously installed helper
+  services in place. On Linux hosts configured with `anolisa system setup`,
+  follow the [upgrade guide](../../docs/user-guide/en/getting-started/installation.md#retiring-anolisa-system-helper)
+  to retire the old helper service and executable
+  ([#10677](https://github.com/agentic-os-org/ANOLISA/pull/10677)).
+
+### Fixed
+
+- Keep `anolisa telemetry upload` processing subsequent records when an ops
+  log contains malformed lines. Skip non-object JSON records, advance the
+  upload offset past discarded records, and retry unread rotated files.
+  Report discarded-line counts in diagnostics. Invalid UTF-8 in otherwise
+  valid JSON objects is replaced with the Unicode replacement character
+  ([#10992](https://github.com/agentic-os-org/ANOLISA/pull/10992)).
+
+## [0.4.3] - 2026-11-25
+
+### Added
+
+- Register the optional `sec-core-skill-score` raw package for system
+  installation and removal on Linux x86_64
+  ([#9430](https://github.com/agentic-os-org/ANOLISA/pull/9430)).
+
+### Changed
+
+- Update the component catalog to AgentSight `0.17.0`, cosh-ng `0.30.2`,
+  OS Skills `0.8.0`, agent-sec-core `1.3.1`, and Tokenless `0.9.7`.
+
+### Fixed
+
+- Redact rejected repository URLs in diagnostics from `anolisa list` and
+  `anolisa install <component> --repo <URL>` to keep credentials out of error
+  output while preserving the validation reason
+  ([#10587](https://github.com/agentic-os-org/ANOLISA/pull/10587)).
+
+## [0.4.2] - 2026-11-20
+
+### Changed
+
+- Text output from `anolisa status <component>` and
+  `anolisa adapter status [component]` points sec-core and Tokenless users
+  running through AW to
+  `aw inspect --config /path/to/aw.yaml --json` for Provider status and recent
+  executions. Adapter status also reports the recorded enable time when
+  available, as `enabled_at` in JSON output
+  ([#10377](https://github.com/agentic-os-org/ANOLISA/pull/10377)).
+- Update the component catalog to Agent Memory `0.2.16`, AgentSight `0.16.2`,
+  cosh-ng `0.30.0`, agent-sec-core `1.3.0`, SkillFS `0.5.8`, Tokenless `0.9.6`,
+  and ws-ckpt `0.7.3`.
+
+### Removed
+
+- Drop `cosh-switch` from the bundled cosh-ng install contract to match the
+  `0.30.0` packages. Remove calls to `cosh-switch` from scripts before upgrading
+  cosh-ng ([#9968](https://github.com/agentic-os-org/ANOLISA/pull/9968)).
+
+### Fixed
+
+- Use HTTPS at `mirrors-ssl.aliyuncs.com` for the shipped RPM repository so
+  metadata and package downloads use TLS. If `/etc/anolisa/repo.toml` still
+  points to the old mirror after upgrading, update its RPM URL manually
+  ([#10312](https://github.com/agentic-os-org/ANOLISA/pull/10312)).
+
 ## [0.4.1] - 2026-11-12
 
 ### Changed

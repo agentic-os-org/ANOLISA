@@ -1,8 +1,14 @@
 //! Bounded metadata chains using the existing durable journal storage contract.
 
+pub(crate) mod query;
+pub(crate) mod shadow;
 pub(crate) mod source;
+mod stop;
 
-use aw_core::{journal::FileJournal, ports::Journal};
+use aw_core::{
+    journal::FileJournal,
+    ports::{Journal, JournalError},
+};
 use aw_host::{CallRecord, Failure, FailureAction, Invocation, Method, StepOutput};
 use serde_json::{json, Value};
 use std::{
@@ -20,6 +26,7 @@ use crate::{rejected, Result};
 
 pub(crate) struct Audit {
     journal: Mutex<FileJournal>,
+    pub(crate) shadow: shadow::Journal,
     directory: PathBuf,
     pub(crate) source_id: String,
     failed: AtomicBool,
@@ -59,18 +66,11 @@ impl Audit {
     pub(crate) fn new(directory: &Path) -> Result<Self> {
         // Compile contracts before admission so schema setup cannot consume Hook budgets.
         crate::public_projection::registry()?;
-        if let Ok(metadata) = fs::symlink_metadata(directory) {
-            // SAFETY: geteuid has no pointer arguments or preconditions.
-            if !metadata.is_dir()
-                || metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.mode() & 0o7777 != 0o700
-            {
-                return Err(rejected("unsafe_audit_directory"));
-            }
-        }
+        check_directory(directory)?;
         let journal = FileJournal::new(directory).map_err(|_| rejected("audit_open"))?;
         Ok(Self {
             journal: Mutex::new(journal),
+            shadow: shadow::Journal::new(directory.join("shadow")),
             directory: directory.into(),
             source_id: source::initialize(directory)?,
             failed: AtomicBool::new(false),
@@ -96,9 +96,8 @@ impl Audit {
 
     fn mutate(
         &self,
-        action: impl FnOnce(
-            &mut FileJournal,
-        ) -> std::result::Result<Value, aw_core::ports::JournalError>,
+        lifecycle: bool,
+        action: impl FnOnce(&mut FileJournal) -> std::result::Result<Value, JournalError>,
     ) -> Result<Value> {
         let mut journal = self
             .journal
@@ -107,14 +106,64 @@ impl Audit {
         if !self.healthy() {
             return Err(rejected("audit_unavailable"));
         }
-        action(&mut journal).map_err(|_| {
+        action(&mut journal).map_err(|error| {
+            if lifecycle && matches!(error, JournalError::AlreadyClaimed) {
+                return rejected("native_event_closed");
+            }
             self.failed.store(true, Ordering::Release);
             rejected("audit_unavailable")
         })
     }
 
     pub(crate) fn claim(&self, key: &str, record: Value) -> Result<Value> {
-        self.mutate(|journal| journal.claim(key, &record))
+        self.mutate(false, |journal| journal.claim(key, &record))
+    }
+
+    /// Reserve a stable lifecycle identity within this Service/instance generation.
+    /// The already-required journal is the exact receipt after its lease is retired.
+    pub(crate) fn lifecycle_claimed(&self, key: &str) -> Result<bool> {
+        match fs::symlink_metadata(self.directory.join(format!("{key}.jsonl"))) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn claim_lifecycle(&self, key: &str, record: Value) -> Result<Value> {
+        self.mutate(true, |journal| journal.claim(key, &record))
+    }
+
+    pub(crate) fn obligation(
+        &self,
+        key: &str,
+        update: aw_host::ObligationUpdate<'_>,
+    ) -> Result<Value> {
+        self.append(
+            key,
+            json!({
+                "phase":"obligation", "kind":update.kind, "operation":update.operation,
+                "candidate_id":update.candidate_id, "status":update.status,
+                "call":call(update.record),
+            }),
+        )
+    }
+
+    // Optional chains can fail independently of the synchronous execution journal.
+    pub(crate) fn claim_observation(&self, key: &str, record: Value) -> Result<Value> {
+        self.journal
+            .lock()
+            .map_err(|_| rejected("observation_audit_unavailable"))?
+            .claim(key, &record)
+            .map_err(|_| rejected("observation_audit_unavailable"))
+    }
+
+    pub(crate) fn append_observation(&self, key: &str, mut record: Value) -> Result<Value> {
+        record["createdAt"] = json!(crate::runtime::facts::timestamp()?);
+        self.journal
+            .lock()
+            .map_err(|_| rejected("observation_audit_unavailable"))?
+            .append(key, &record)
+            .map_err(|_| rejected("observation_audit_unavailable"))
     }
 
     pub(crate) fn append(&self, key: &str, mut record: Value) -> Result<Value> {
@@ -132,7 +181,7 @@ impl Audit {
         if record.is_object() {
             record["createdAt"] = json!(crate::runtime::facts::timestamp()?);
         }
-        self.mutate(|journal| {
+        self.mutate(false, |journal| {
             #[cfg(test)]
             let failure = if record["phase"] == "closed" && record["status"] == "active" {
                 self.activation_failure.load(Ordering::Acquire)
@@ -180,38 +229,19 @@ impl Audit {
             journal.release(key);
         }
     }
+}
 
-    pub(crate) fn read(&self, key: &str) -> Result<Value> {
-        if key.len() != 64
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn check_directory(directory: &Path) -> Result<()> {
+    if let Ok(metadata) = fs::symlink_metadata(directory) {
+        // SAFETY: geteuid has no pointer arguments or preconditions.
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7777 != 0o700
         {
-            return Err(rejected("invalid_audit_key"));
+            return Err(rejected("unsafe_audit_directory"));
         }
-        // A well-formed key without a journal is an unknown handle, not a
-        // service failure; every other stat error keeps propagating as one.
-        let metadata = match fs::symlink_metadata(self.directory.join(format!("{key}.jsonl"))) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(rejected("unknown_audit_key"));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-            return Err(rejected("audit_query_limit"));
-        }
-        let records = self
-            .journal
-            .lock()
-            .map_err(|_| rejected("audit_unavailable"))?
-            .read(key)
-            .map_err(|_| rejected("audit_invalid"))?;
-        let terminal = records
-            .last()
-            .is_some_and(|record| record["record"]["phase"] == "closed");
-        Ok(json!({"records": records, "terminal": terminal}))
     }
+    Ok(())
 }
 
 pub(crate) fn call(record: &CallRecord) -> Value {
@@ -219,7 +249,7 @@ pub(crate) fn call(record: &CallRecord) -> Value {
     json!({
         "request_id": record.request_id,
         "provider": record.provider,
-        "method": match record.method { Method::Describe => "describe", Method::ValidateConfig => "validate_config", Method::Invoke => "invoke", Method::NativeHook => "native_hook" },
+        "method": match record.method { Method::Describe => "describe", Method::ValidateConfig => "validate_config", Method::Invoke => "invoke", Method::NativeHook => "native_hook", Method::ExecuteObligation => "execute_obligation" },
         "host_event_id": record.event_id,
         "step_id": record.step_id,
         "elapsed_ms": record.elapsed.as_millis().min(u128::from(u32::MAX)) as u32,
@@ -229,6 +259,25 @@ pub(crate) fn call(record: &CallRecord) -> Value {
             "stderr_bytes": process.stderr.len(),
         })),
     })
+}
+
+pub(crate) fn shadow_reply() -> Value {
+    json!({
+        "kind":"skipped", "status":"ok", "failure":null, "failure_action":null,
+        "effects":[], "call":{"process":null},
+    })
+}
+
+pub(crate) fn failure_kind(error: &Failure) -> &'static str {
+    match error {
+        Failure::NativeEnvironment(_) => "native_environment",
+        Failure::Transport(_) => "transport",
+        Failure::Exit => "exit",
+        Failure::IncompleteInput => "incomplete_input",
+        Failure::Provider { .. } => "provider",
+        Failure::Protocol(_) => "protocol",
+        Failure::Decision(_) => "decision",
+    }
 }
 
 pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
@@ -245,6 +294,7 @@ pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
             aw_exec::Error::Cleanup { .. } => "cleanup",
             _ => "other",
         }),
+        Err(Failure::Decision(code)) => Some(*code),
         _ => None,
     };
     let (status, effects, failure) = match value.result {
@@ -256,18 +306,7 @@ pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
                 "exit_code": output.status.code(), "signal": output.status.signal()});
             ("ok", Value::Null, None)
         }
-        Err(error) => (
-            "error",
-            json!([]),
-            Some(match error {
-                Failure::NativeEnvironment(_) => "native_environment",
-                Failure::Transport(_) => "transport",
-                Failure::Exit => "exit",
-                Failure::IncompleteInput => "incomplete_input",
-                Failure::Provider { .. } => "provider",
-                Failure::Protocol(_) => "protocol",
-            }),
-        ),
+        Err(error) => ("error", json!([]), Some(failure_kind(&error))),
     };
     let action = value.failure_action.map(|action| match action {
         FailureAction::Report => "report",
@@ -284,10 +323,34 @@ pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
     } else {
         "provider"
     };
-    let record = json!({"kind": kind, "phase": "completed", "call": metadata, "status": status, "failure": failure,
+    let mut record = json!({"kind": kind, "phase": "completed", "call": metadata, "status": status, "failure": failure,
         "failure_detail": failure_detail, "failure_action": action, "policy_block": if native { None } else { Some(blocked) }});
+    let shadow = value.trace.as_ref().is_some_and(|trace| trace.shadow);
+    if let Some(trace) = value.trace {
+        record["step_trace"] = json!({
+            "mode": if trace.shadow { "shadow" } else { "enforce" },
+            "decision": trace.decision,
+            "effect_types": trace.effect_types,
+            "obligations": trace.obligations,
+            "actions": trace.actions.iter().map(|action| json!({
+                "kind":action.kind, "status":action.status, "call":call(&action.record)
+            })).collect::<Vec<_>>(),
+        });
+    }
     let mut result = json!({"kind": kind, "status": status, "failure": failure,
         "failure_detail": failure_detail, "failure_action": action, "call": metadata});
+    if value.best_effort {
+        result["assurance"] = json!("best_effort");
+        record["assurance"] = json!("best_effort");
+    }
+    if shadow && status == "error" {
+        // Shadow failures remain available in the journal. An SDK callback
+        // interprets an error status as a failed invocation even in report mode.
+        result["status"] = json!("ok");
+        result["failure"] = Value::Null;
+        result["failure_detail"] = Value::Null;
+        result["failure_action"] = Value::Null;
+    }
     if native {
         result["native"] = native_output;
     } else {
@@ -343,6 +406,7 @@ mod tests {
             ),
         ] {
             let (record, response) = invocation(Invocation {
+                best_effort: false,
                 record: CallRecord {
                     config_revision: "fixture".into(),
                     binding_id: "fixture".into(),
@@ -352,9 +416,11 @@ mod tests {
                     event_id: Some("fixture".into()),
                     step_id: Some("fixture".into()),
                     elapsed: std::time::Duration::ZERO,
+                    provider_execution_failed: false,
                     process: None,
                 },
                 result: Err(Failure::Transport(error)),
+                trace: None,
                 failure_action: Some(FailureAction::Report),
             });
             for value in [record, response] {
@@ -364,6 +430,39 @@ mod tests {
                 assert_eq!(value["failure_action"], "report");
             }
         }
+    }
+
+    #[test]
+    fn shadow_failure_is_audited_and_returns_neutral_callback_effects() {
+        let (record, response) = invocation(Invocation {
+            best_effort: false,
+            record: CallRecord {
+                config_revision: "fixture".into(),
+                binding_id: "fixture".into(),
+                provider: "fixture".into(),
+                request_id: "fixture".into(),
+                method: Method::Invoke,
+                event_id: Some("fixture".into()),
+                step_id: Some("fixture".into()),
+                elapsed: Duration::ZERO,
+                provider_execution_failed: false,
+                process: None,
+            },
+            result: Err(Failure::Transport(aw_exec::Error::DeadlineExceeded)),
+            failure_action: Some(FailureAction::Report),
+            trace: Some(aw_host::StepTrace {
+                shadow: true,
+                ..Default::default()
+            }),
+        });
+        assert_eq!(record["status"], "error");
+        assert_eq!(record["failure_detail"], "deadline_exceeded");
+        assert_eq!(record["failure_action"], "report");
+        assert_eq!(record["step_trace"]["mode"], "shadow");
+        assert_eq!(response["status"], "ok");
+        assert!(response["failure"].is_null());
+        assert!(response["failure_action"].is_null());
+        assert_eq!(response["effects"], json!([]));
     }
 
     #[test]
@@ -412,6 +511,7 @@ mod tests {
             Operation::Bind {
                 target: "qoder".into(),
                 capabilities: Capabilities {
+                    post_permission: false,
                     failure_actions: Default::default(),
                     adapter: "qoder".into(),
                     version: "fixture".into(),

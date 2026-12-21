@@ -145,8 +145,8 @@ impl Aggregator {
 
         // One SSL read may yield several SSE messages (including a synthetic
         // chunk terminator). Feed its original, longest source buffer only once
-        // when HTTP response framing owns the connection.
-        let response_event = result
+        // when HTTP framing owns the bytes.
+        let capture_event = result
             .messages
             .iter()
             .filter_map(|message| match message {
@@ -154,21 +154,22 @@ impl Aggregator {
                 ParsedMessage::Response(r) => Some(r.source_event.as_ref()),
                 ParsedMessage::RawData(event) => Some(event.as_ref()),
                 ParsedMessage::SseEvent(event) => Some(event.capture_event()),
-                ParsedMessage::Http2Frames(frames) => {
-                    frames.first().map(|f| f.source_event.as_ref())
-                }
-                ParsedMessage::ProcEvent(_) => None,
+                // Reassembled HTTP/2 bytes must bypass HTTP/1 framing.
+                ParsedMessage::Http2Frames(_) | ParsedMessage::ProcEvent(_) => None,
             })
             .max_by_key(|event| event.buf_size());
         let captured_sse = result
             .messages
             .iter()
             .any(|message| matches!(message, ParsedMessage::SseEvent(_)));
-        let handled = response_event.and_then(|event| {
+        let handled = capture_event.and_then(|event| {
             if self.http.discard_retired_sse(event) {
                 Some(None)
-            } else if self.http.accepts_response_bytes(event)
+            } else if self.http.accepts_pipelined_request_bytes(event)
+                || self.http.accepts_request_header_bytes(event)
+                || self.http.accepts_response_bytes(event)
                 || self.http.accepts_compact_sse_bytes(event)
+                || self.http.accepts_compressed_sse_bytes(event)
             {
                 Some(self.http.process_raw_body_data(event))
             } else if captured_sse && self.http.accepts_unmatched_sse(event) {
@@ -186,8 +187,8 @@ impl Aggregator {
             }
         });
         if let Some(completed) = handled {
-            let mut results = self.http.take_ready();
-            results.extend(completed);
+            let mut results: Vec<_> = completed.into_iter().collect();
+            results.extend(self.http.take_ready());
             self.enforce_bytes_budget();
             results.extend(self.http.take_ready());
             results.extend(self.http2.take_ready());
@@ -216,8 +217,8 @@ impl Aggregator {
                     self.http.cleanup_completed(&id);
                 }
             }
-            results.extend(self.http.take_ready());
             results.extend(completed);
+            results.extend(self.http.take_ready());
             self.enforce_bytes_budget();
             results.extend(self.http.take_ready());
             results.extend(self.http2.take_ready());
@@ -251,15 +252,17 @@ impl Aggregator {
         if self.http.discard_retired_sse(event) {
             return Some(Vec::new());
         }
-        if !self.http.accepts_compact_sse_bytes(event) {
+        if !self.http.accepts_compact_sse_bytes(event)
+            && !self.http.accepts_compressed_sse_bytes(event)
+        {
             return None;
         }
         let complete = self.http.process_raw_body_data(event);
         self.enforce_bytes_budget();
         self.publish_connection_metrics();
-        let mut results = self.http.take_ready();
+        let mut results: Vec<_> = complete.into_iter().collect();
+        results.extend(self.http.take_ready());
         results.extend(self.http2.take_ready());
-        results.extend(complete);
         for result in &results {
             export_trace_events(result);
         }
@@ -1345,5 +1348,237 @@ mod tests {
             drained[0].id.ssl_ptr, p2.ssl_ptr,
             "sibling evidence survives"
         );
+    }
+
+    #[test]
+    fn http2_active_stream_defers_end_stream_until_continuation_finishes() {
+        for retain_raw_sse in [false, true] {
+            let mut aggregator = Aggregator::with_limits(
+                8,
+                &RuntimeLimits {
+                    retain_raw_sse,
+                    ..Default::default()
+                },
+            );
+            let mut requests = hpack::Encoder::new();
+            let mut responses = hpack::Encoder::new();
+
+            let req1 = requests.encode([
+                (b":method".as_slice(), b"POST".as_slice()),
+                (
+                    b":path".as_slice(),
+                    b"/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse".as_slice(),
+                ),
+                (b"x-client".as_slice(), b"agent-fixture".as_slice()),
+            ]);
+            let resp1 = responses.encode([
+                (b":status".as_slice(), b"200".as_slice()),
+                (b"content-type".as_slice(), b"text/event-stream".as_slice()),
+            ]);
+            let trailers1 = responses.encode([(
+                b"x-trailer-token".as_slice(),
+                b"keep-hpack-alive".as_slice(),
+            )]);
+            assert!(trailers1.len() >= 3);
+
+            // Request HEADERS carries END_STREAM (0x01) while CONTINUATION carries END_HEADERS (0x04).
+            assert!(
+                feed_http2(
+                    &mut aggregator,
+                    vec![
+                        test_frame(1, 1, 1, req1[..2].to_vec(), test_event(42, 1, 1, 100)),
+                        test_frame(1, 9, 4, req1[2..].to_vec(), test_event(42, 1, 1, 150)),
+                        test_frame(1, 1, 4, resp1, test_event(42, 1, 0, 200)),
+                        test_frame(
+                            1,
+                            0,
+                            0,
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"
+                                .to_vec(),
+                            test_event(42, 1, 0, 300),
+                        ),
+                        // Active-stream trailers with END_STREAM on HEADERS and END_HEADERS on the
+                        // final CONTINUATION must not finalize early or reset the HPACK table.
+                        test_frame(1, 1, 1, trailers1[..1].to_vec(), test_event(42, 1, 0, 400)),
+                        test_frame(1, 9, 0, trailers1[1..2].to_vec(), test_event(42, 1, 0, 500)),
+                    ],
+                )
+                .is_empty(),
+                "stream must remain open until the final CONTINUATION carries END_HEADERS"
+            );
+
+            let completed = feed_http2(
+                &mut aggregator,
+                vec![test_frame(
+                    1,
+                    9,
+                    4,
+                    trailers1[2..].to_vec(),
+                    test_event(42, 1, 0, 600),
+                )],
+            );
+            let [AggregatedResult::Http2StreamComplete(stream1)] = completed.as_slice() else {
+                panic!("final CONTINUATION must complete stream 1, got {completed:?}");
+            };
+            assert_eq!(stream1.status_code(), 200);
+            assert_eq!(
+                stream1.path(),
+                "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+            );
+            assert!(
+                String::from_utf8_lossy(&stream1.response_body()).contains("hello"),
+                "SSE body must survive trailer completion"
+            );
+
+            // Stream 3 reuses both the request and response dynamic tables and answers with a
+            // header-only 429 split across HEADERS(END_STREAM) + CONTINUATION(END_HEADERS).
+            let req3 = requests.encode([
+                (b":method".as_slice(), b"POST".as_slice()),
+                (
+                    b":path".as_slice(),
+                    b"/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse".as_slice(),
+                ),
+                (b"x-client".as_slice(), b"agent-fixture".as_slice()),
+            ]);
+            let resp3 = responses.encode([
+                (b":status".as_slice(), b"429".as_slice()),
+                (
+                    b"x-trailer-token".as_slice(),
+                    b"keep-hpack-alive".as_slice(),
+                ),
+            ]);
+            assert!(resp3.len() >= 2);
+            assert!(
+                feed_http2(
+                    &mut aggregator,
+                    vec![
+                        test_frame(3, 1, 5, req3, test_event(42, 1, 1, 700)),
+                        test_frame(3, 1, 1, resp3[..1].to_vec(), test_event(42, 1, 0, 800)),
+                    ],
+                )
+                .is_empty(),
+                "header-only response must wait for CONTINUATION before completing"
+            );
+
+            let completed3 = feed_http2(
+                &mut aggregator,
+                vec![test_frame(
+                    3,
+                    9,
+                    4,
+                    resp3[1..].to_vec(),
+                    test_event(42, 1, 0, 900),
+                )],
+            );
+            let [AggregatedResult::Http2StreamComplete(stream3)] = completed3.as_slice() else {
+                panic!("final CONTINUATION must complete stream 3, got {completed3:?}");
+            };
+            assert_eq!(stream3.status_code(), 429);
+            assert_eq!(stream3.end_timestamp_ns, 900);
+            assert!(
+                stream3
+                    .decoded_response_headers
+                    .as_ref()
+                    .expect("HPACK dynamic table from stream 1 trailers must remain intact")
+                    .iter()
+                    .any(|(k, v)| k == "x-trailer-token" && v == "keep-hpack-alive")
+            );
+            assert!(!aggregator.has_pending());
+        }
+    }
+
+    #[test]
+    fn split_stored_gzip_sse_with_done_in_middle_read_waits_for_footer() {
+        use crate::parser::Parser;
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let plain =
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"stored-ok\"}}]}\n\ndata: [DONE]\n\n";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::none());
+        encoder.write_all(plain).unwrap();
+        let gzip_body = encoder.finish().unwrap();
+
+        // Locate the stored plaintext inside the level-0 gzip frame so we
+        // split cleanly into [gzip+DEFLATE header] | [stored SSE with [DONE]] | [gzip footer].
+        let text_start = gzip_body
+            .windows(plain.len())
+            .position(|w| w == plain)
+            .expect("level-0 gzip stores plaintext verbatim");
+        let text_end = text_start + plain.len();
+        assert!(text_start > 0 && text_end < gzip_body.len());
+
+        let req_bytes = b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\nContent-Length: 2\r\n\r\n{}";
+        let resp_headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nContent-Length: {}\r\n\r\n",
+            gzip_body.len(),
+            gzip_body.len()
+        );
+        let mut read1 = resp_headers.into_bytes();
+        read1.extend_from_slice(&gzip_body[..text_start]);
+        let read2 = &gzip_body[text_start..text_end];
+        let read3 = &gzip_body[text_end..];
+
+        let make_ev = |rw: i32, ts: u64, bytes: &[u8]| SslEvent {
+            source: 0,
+            timestamp_ns: ts,
+            delta_ns: 0,
+            pid: 7777,
+            tid: 1,
+            uid: 0,
+            len: bytes.len() as u32,
+            rw,
+            comm: "test".into(),
+            buf: bytes.to_vec(),
+            is_handshake: false,
+            ssl_ptr: 0x5555,
+        };
+
+        let parser = Parser::new();
+        let mut aggregator = Aggregator::new();
+        // Exercise the legacy raw-retained compressed SSE path (`retain_raw_sse = true`).
+        aggregator.set_compact_sse(false);
+
+        let req_ev = make_ev(1, 100, req_bytes);
+        assert!(
+            aggregator
+                .process_result(parser.parse_ssl_event(Rc::new(req_ev)))
+                .is_empty()
+        );
+
+        let ev1 = make_ev(0, 200, &read1);
+        assert!(
+            aggregator
+                .process_result(parser.parse_ssl_event(Rc::new(ev1)))
+                .is_empty()
+        );
+
+        // Stateless parser classifies read2 (verbatim stored SSE ending in [DONE])
+        // as SseEvent(s); Aggregator must route it through the active
+        // compressed buffer rather than completing early with zero events.
+        let ev2 = make_ev(0, 300, read2);
+        let parsed2 = parser.parse_ssl_event(Rc::new(ev2));
+        assert!(
+            parsed2
+                .messages
+                .iter()
+                .any(|m| matches!(m, ParsedMessage::SseEvent(_))),
+            "precondition: stateless parser classifies stored SSE block as SseEvent"
+        );
+        let mid_results = aggregator.process_result(parsed2);
+        assert!(
+            mid_results.is_empty(),
+            "middle compressed read must not complete before gzip footer arrives: {mid_results:?}"
+        );
+
+        let ev3 = make_ev(0, 400, read3);
+        let final_results = aggregator.process_result(parser.parse_ssl_event(Rc::new(ev3)));
+        let [AggregatedResult::SseComplete(pair)] = final_results.as_slice() else {
+            panic!("expected SseComplete after gzip footer, got {final_results:?}");
+        };
+        assert_eq!(pair.response.sse_event_count(), 2);
+        assert!(pair.response.sse_events[0].body_str().contains("stored-ok"));
+        assert_eq!(pair.response.sse_events[1].body_str(), "[DONE]");
+        assert_eq!(pair.response.sse_events[0].source_event().timestamp_ns, 400);
     }
 }

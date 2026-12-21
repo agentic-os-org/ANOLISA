@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, HashSet};
 use crate::config::{HealthConfig, HealthServiceExpectedState};
 
 use super::model::{
-    HealthCollector, HealthFact, HealthFactValue, HealthFinding, HealthFindingCategory,
-    HealthMessageId, HealthScanReport, HealthSeverity, HealthUnavailableReason,
+    HealthCheckStatus, HealthCollector, HealthFact, HealthFactValue, HealthFinding,
+    HealthFindingCategory, HealthMessageId, HealthScanReport, HealthSeverity,
+    HealthUnavailableReason,
 };
 
 pub(crate) fn apply_judgement_rules(report: &mut HealthScanReport, config: &HealthConfig) {
@@ -18,6 +19,9 @@ pub(crate) fn evaluate_judgement_rules(
 ) -> Vec<HealthFinding> {
     let mut findings = Vec::new();
     let facts = &report.facts;
+    let host_qualified = report.check_results.iter().any(|check| {
+        check.collector == Some(HealthCollector::Host) && check.status == HealthCheckStatus::Ok
+    });
     let memory_low = memory_low_level(facts);
     let service_issue = configured_service_issue(facts, config);
     let oom_age = number(facts, "kernel.oom_latest_age_seconds");
@@ -82,7 +86,9 @@ pub(crate) fn evaluate_judgement_rules(
         ));
     }
 
-    if memory_low == Some(HealthSeverity::Critical) {
+    if memory::memory_active(facts) {
+        findings.extend(memory::memory_findings(facts, host_qualified));
+    } else if memory_low == Some(HealthSeverity::Critical) {
         findings.push(finding(
             "J05",
             HealthSeverity::Critical,
@@ -134,9 +140,70 @@ pub(crate) fn evaluate_judgement_rules(
         ));
     }
 
-    findings.extend(disk_findings(facts, config));
+    if volume::volume_active(facts) {
+        findings.extend(volume::volume_findings(facts));
+        findings.extend(ro::ro_findings(facts));
+    } else {
+        findings.extend(disk_findings(facts, config));
+    }
 
-    if oom_age.is_some_and(|age| age <= 300.0) {
+    if number(facts, "kernel.current_cgroup_version").is_some() {
+        let attributed_age = number(facts, "kernel.oom_attributed_age_seconds");
+        let verified = string_value(facts, "kernel.oom_attributed_confidence") == Some("high");
+        if verified && attributed_age.is_some_and(|age| age <= 300.0) {
+            findings.push(finding(
+                "J11",
+                HealthSeverity::Critical,
+                HealthFindingCategory::RootCause,
+                HealthMessageId::HealthFindingRecentOom,
+                attributed_oom_evidence_ids(facts),
+            ));
+        } else if verified && attributed_age.is_some_and(|age| age <= 3600.0) {
+            findings.push(finding(
+                "J12",
+                HealthSeverity::Warning,
+                HealthFindingCategory::RootCause,
+                HealthMessageId::HealthFindingRecentOom,
+                attributed_oom_evidence_ids(facts),
+            ));
+        } else if number(facts, "kernel.cgroup_oom_kill_increment").is_some_and(|delta| delta > 0.0)
+        {
+            let window_start = number(facts, "kernel.cgroup_oom_kill_window_start_epoch");
+            let window_end = number(facts, "kernel.cgroup_oom_kill_window_end_epoch");
+            if let (Some(start), Some(end)) = (window_start, window_end) {
+                if end >= start {
+                    let span = end - start;
+                    let rule = if span <= 300.0 {
+                        Some(("J11", HealthSeverity::Critical))
+                    } else if span <= 3600.0 {
+                        Some(("J12", HealthSeverity::Warning))
+                    } else {
+                        None
+                    };
+                    if let Some((id, severity)) = rule {
+                        findings.push(finding(
+                            id,
+                            severity,
+                            HealthFindingCategory::RootCause,
+                            HealthMessageId::HealthFindingRecentOom,
+                            evidence_ids(
+                                facts,
+                                &[
+                                    "kernel.cgroup_oom_kill_increment",
+                                    "kernel.cgroup_oom_kill_window_start_epoch",
+                                    "kernel.cgroup_oom_kill_window_end_epoch",
+                                    "kernel.cgroup_oom_kill_count",
+                                    "kernel.cgroup_oom_kill_source",
+                                    "kernel.current_cgroup_path",
+                                    "kernel.boot_id",
+                                ],
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    } else if oom_age.is_some_and(|age| age <= 300.0) {
         findings.push(finding(
             "J11",
             HealthSeverity::Critical,
@@ -174,34 +241,56 @@ pub(crate) fn evaluate_judgement_rules(
         ));
     }
 
-    for service in &config.services {
-        let key = format!("service.{}.status", service.name);
-        let Some(status) = string_value(facts, &key) else {
-            continue;
-        };
-        if status == "failed" {
-            let mut service_finding = finding(
-                format!("J15:{}", service.name),
-                HealthSeverity::Critical,
-                HealthFindingCategory::RootCause,
-                HealthMessageId::HealthFindingServiceFailed,
-                evidence_ids(facts, &[&key]),
-            );
-            service_finding.detail_args =
-                service_detail_args(&service.name, status, service.expected);
-            findings.push(service_finding);
-        } else if status == "inactive" && service.expected == HealthServiceExpectedState::Active {
-            let mut service_finding = finding(
-                format!("J16:{}", service.name),
-                HealthSeverity::Warning,
-                HealthFindingCategory::Anomaly,
-                HealthMessageId::HealthFindingServiceInactive,
-                evidence_ids(facts, &[&key]),
-            );
-            service_finding.detail_args =
-                service_detail_args(&service.name, status, service.expected);
-            findings.push(service_finding);
+    if service::service_active(facts) {
+        findings.extend(service::service_findings(facts, config));
+    } else {
+        for service in &config.services {
+            let key = format!("service.{}.status", service.name);
+            let Some(status) = string_value(facts, &key) else {
+                continue;
+            };
+            if status == "failed" {
+                let mut service_finding = finding(
+                    format!("J15:{}", service.name),
+                    HealthSeverity::Critical,
+                    HealthFindingCategory::RootCause,
+                    HealthMessageId::HealthFindingServiceFailed,
+                    evidence_ids(facts, &[&key]),
+                );
+                service_finding.detail_args =
+                    service_detail_args(&service.name, status, service.expected);
+                findings.push(service_finding);
+            } else if status == "inactive" && service.expected == HealthServiceExpectedState::Active
+            {
+                let mut service_finding = finding(
+                    format!("J16:{}", service.name),
+                    HealthSeverity::Warning,
+                    HealthFindingCategory::Anomaly,
+                    HealthMessageId::HealthFindingServiceInactive,
+                    evidence_ids(facts, &[&key]),
+                );
+                service_finding.detail_args =
+                    service_detail_args(&service.name, status, service.expected);
+                findings.push(service_finding);
+            }
         }
+    }
+
+    if config.pressure_notices {
+        findings.extend(psi::pressure_findings(facts, host_qualified));
+        findings.extend(quota::quota_findings(facts));
+    }
+
+    if config.network_capacity_notices && host_qualified {
+        findings.extend(conntrack::conntrack_findings(facts));
+    }
+
+    if config.fs_event_notices {
+        findings.extend(fs_events::fs_event_findings(facts));
+    }
+
+    if config.host_event_notices {
+        findings.extend(host_events::host_event_findings(facts));
     }
 
     findings.sort_by_key(|finding| {
@@ -252,6 +341,23 @@ fn expected_state_label(expected: HealthServiceExpectedState) -> &'static str {
         HealthServiceExpectedState::Active => "active",
         HealthServiceExpectedState::Inactive => "inactive",
     }
+}
+
+fn attributed_oom_evidence_ids(facts: &[HealthFact]) -> Vec<String> {
+    evidence_ids(
+        facts,
+        &[
+            "kernel.oom_attributed_age_seconds",
+            "kernel.oom_attributed_process",
+            "kernel.oom_attributed_pid",
+            "kernel.oom_attributed_scope",
+            "kernel.oom_attributed_task_cgroup",
+            "kernel.oom_attributed_oom_cgroup",
+            "kernel.oom_attributed_event_identity",
+            "kernel.boot_id",
+            "kernel.current_cgroup_path",
+        ],
+    )
 }
 
 fn oom_evidence_ids(facts: &[HealthFact]) -> Vec<String> {
@@ -468,5 +574,19 @@ fn fact<'a>(facts: &'a [HealthFact], key: &str) -> Option<&'a HealthFact> {
     facts.iter().find(|fact| fact.key == key)
 }
 
+pub(crate) mod conntrack;
+pub(crate) mod fs_events;
+pub(crate) mod handles;
+pub(crate) mod host_events;
+pub(crate) mod memory;
+pub(crate) mod pids;
+pub(crate) mod psi;
+pub(crate) mod quota;
+pub(crate) mod ro;
+pub(crate) mod service;
+pub(crate) mod volume;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v37_tests;

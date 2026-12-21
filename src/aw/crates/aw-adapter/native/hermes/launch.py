@@ -138,8 +138,6 @@ def main() -> None:
             original_discovery(force=force)
     rewrite_error = "Hermes tool argument modification is unsupported with AW before callbacks"
 
-    before = any(hook["event"] == "tool.before" for hook in launch["hooks"])
-
     @contextmanager
     def guarded_hooks() -> Any:
         nonlocal executing
@@ -152,17 +150,17 @@ def main() -> None:
             with manager._discovery_lock:
                 executing -= 1
 
-    def directives(*values: Any, **options: Any) -> plugins._PreToolCallDirective:
+    def directives(tool_name: str, *values: Any, **options: Any) -> plugins._PreToolCallDirective:
         with guarded_hooks():
             cell = {}
             token = session.rewritten_input.set(cell)
             try:
-                details = original_directives(*values, **options)
+                details = original_directives(tool_name, *values, **options)
                 checked = cell.get("input")
             finally:
                 session.rewritten_input.reset(token)
             # Only an AW response checked by every before policy may change input.
-            if (before and details.modified_args is not None and
+            if (details.modified_args is not None and session.guards_before(tool_name) and
                     (checked is None or json.dumps(details.modified_args, sort_keys=True) != checked)):
                 return plugins._PreToolCallDirective(
                     action="block", message=details.message if details.action == "block" else
@@ -176,11 +174,12 @@ def main() -> None:
         with guarded_hooks(), (skills.invocation(tool_name, arguments, dynamic=launch.get("reloadable", False)) if skills else nullcontext()):
             # Freeze JSON values before middleware, including nested mutations and
             # type changes that Python equality would treat as unchanged.
-            inspected = json.dumps(arguments, sort_keys=True) if before else None
+            guarded = session.guards_before(tool_name)
+            inspected = json.dumps(arguments, sort_keys=True) if guarded else None
 
             def dispatch(effective: dict[str, Any]) -> Any:
                 require_hooks()
-                if before:
+                if guarded:
                     from tools.registry import tool_error
                     if not _json_native(effective):
                         return tool_error("Hermes tool arguments contain unsupported JSON values")
@@ -189,6 +188,8 @@ def main() -> None:
                 return next_call(effective)
 
             return original_execution(tool_name, arguments, dispatch, **context)
+
+    cli_hooks = [hook for hook in launch["hooks"] if hook["event"] != "compact.before"]
 
     def prepare(args: Namespace) -> None:
         nonlocal post_restore, skill_restore, dispatch_restore, input_restore, reload_restore, reload_runtime, gateway_restore
@@ -199,13 +200,13 @@ def main() -> None:
         # Join native background discovery without changing registration order.
         discover_plugins()
         expected = {"version": 1, "adapter": "hermes", "token": launch["token"],
-                    "pid": os.getpid(), "hooks": len(launch["hooks"])}
+                    "pid": os.getpid(), "hooks": len(cli_hooks)}
         try:
             receipt = json.loads(Path(launch["ready_path"]).read_text())
         except (OSError, ValueError):
             raise SystemExit(
                 "Hermes AW callbacks were not registered before chat; "
-                "check plugin selections and rerun aw install"
+                "check plugin selections and rerun aw connect"
             ) from None
         if receipt != expected or env_var_enabled("HERMES_SAFE_MODE"):
             raise SystemExit("Hermes AW registration does not match this launch")
@@ -214,7 +215,8 @@ def main() -> None:
             try:
                 from hermes_cli.gateway_agent import GatewayAgent
             except ImportError:
-                pass  # Older in-process Hermes releases have no GatewayAgent.
+                if len(cli_hooks) != len(launch["hooks"]):
+                    raise SystemExit("Hermes compact.before requires GatewayAgent") from None
             else:
                 original_run = GatewayAgent.run_conversation
 
@@ -239,6 +241,7 @@ def main() -> None:
             import cli
             from aw_reload import Runtime
             reload_runtime = Runtime(launch, lambda: executing)
+            session.reload_runtime = reload_runtime
             admit_reload = reload_runtime
             original_chat = cli.HermesCLI.chat
             reload_restore = (cli.HermesCLI, original_chat)
@@ -309,11 +312,11 @@ def main() -> None:
         if len(loaded) != 1 or not loaded[0][1].enabled or loaded[0][1].error:
             raise SystemExit(
                 "Hermes AW plugin is not loaded and enabled; "
-                "check plugin selections and rerun aw install"
+                "check plugin selections and rerun aw connect"
             )
         key, plugin = loaded[0]
-        events = {"tool.before": "pre_tool_call", "tool.after": "post_tool_call"}
-        expected_hooks = Counter("transform_tool_result" if hook.get("replace_result") else events[hook["event"]] for hook in launch["hooks"])
+        expected_hooks = Counter(plugin.module.callback_event(hook, launch.get("final_result", False))
+                                 for hook in cli_hooks)
         active_hooks = Counter(registration.key
                                for registration in manager._ownership_ledger.get(key, [])
                                if registration.kind == "hook" and registration.active)

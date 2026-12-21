@@ -330,7 +330,9 @@ def main() -> None:
 
     # 6. Mode-based output
     verdict = _safe_text(scan_result.get("verdict")) or "pass"
-    findings = _as_list(scan_result.get("findings"))
+    findings = [
+        item for item in _as_list(scan_result.get("findings")) if isinstance(item, dict)
+    ]
 
     if verdict == "pass" or not findings:
         return  # no PII detected, allow

@@ -38,11 +38,13 @@ class DeliveryTests(unittest.TestCase):
             "v2/bin/agent-sec-cli",
             "v2/bin/agent-sec-daemon",
             "v2/bin/agent-sec-daemon-health",
+            "v2/bin/asc-sandbox-docker-guard",
             "linux-sandbox",
         ):
             self.artifact(name, "#!/bin/sh\nexit 0\n", executable=True)
         for name in (
             "cosh-extension/cosh-extension.json",
+            "cosh-extension/hooks/sandbox-guard.py",
             "codex-plugin/install.sh",
             "qoder-plugin/install.sh",
             "qoder-plugin/hooks/fixture.py",
@@ -77,29 +79,31 @@ class DeliveryTests(unittest.TestCase):
             )
 
     def test_sandbox_template_install_preserves_edits_and_matches_hook_layout(self):
-        stage = self.base / "sandbox-stage"
-        args = ("install", f"DESTDIR={stage}", "CONFIGDIR=/srv/config")
-        result = self.make(*args)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        template = stage / "srv/config/sandbox/permissions.json.template"
-        self.assertEqual(
-            template.read_bytes(),
-            (ROOT / "packaging/sandbox/permissions.json.template").read_bytes(),
-        )
-        self.assertEqual(template.stat().st_mode & 0o777, 0o644)
-        hook = (
-            stage / "usr/share/anolisa/extensions/agent-sec-core/hooks/sandbox_paths.py"
-        )
-        self.assertEqual(
-            ast.literal_eval(ast.parse(hook.read_text()).body[1].value),
-            "/srv/config/sandbox/permissions.json.template",
-        )
-        template.write_text("administrator configuration")
-        template.chmod(0o600)
-        result = self.make(*args)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(template.read_text(), "administrator configuration")
-        self.assertEqual(template.stat().st_mode & 0o777, 0o600)
+        template_path = "srv/config/sandbox/permissions.json.template"
+        hook_path = "usr/share/anolisa/extensions/agent-sec-core/hooks/sandbox_paths.py"
+        for target in ("install", "install-core-and-skills-with-cosh"):
+            with self.subTest(target=target):
+                stage = self.base / target
+                args = (target, f"DESTDIR={stage}", "CONFIGDIR=/srv/config")
+                result = self.make(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                template = stage / template_path
+                self.assertEqual(
+                    template.read_bytes(),
+                    (ROOT / "packaging/sandbox/permissions.json.template").read_bytes(),
+                )
+                self.assertEqual(template.stat().st_mode & 0o777, 0o644)
+                hook = stage / hook_path
+                self.assertEqual(
+                    ast.literal_eval(ast.parse(hook.read_text()).body[1].value),
+                    f"/{template_path}",
+                )
+                template.write_text("administrator configuration")
+                template.chmod(0o600)
+                result = self.make(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(template.read_text(), "administrator configuration")
+                self.assertEqual(template.stat().st_mode & 0o777, 0o600)
 
     def test_sandbox_install_renders_literal_paths(self) -> None:
         stage = self.base / "quoted-stage"
@@ -168,6 +172,7 @@ class DeliveryTests(unittest.TestCase):
                     "install-core",
                     "install-plugins",
                     "install-skills",
+                    "install-core-and-skills-with-cosh",
                 }
                 for arg in arguments
             )
@@ -268,6 +273,16 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("Show this help message", default.stdout)
         self.assertNotIn("cargo build", default.stdout)
 
+    def test_staged_policy_authoring_schema_matches_runtime(self) -> None:
+        result = self.make("stage-skills", f"BUILD_DIR={self.build}", source=ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reference = (
+            self.build / "skills/policy-authoring/references/seccore.cedarschema"
+        )
+        runtime = ROOT / "v2/crates/asc-policy-cedar/schema/seccore.cedarschema"
+        self.assertFalse(reference.is_symlink())
+        self.assertEqual(reference.read_bytes(), runtime.read_bytes())
+
     def test_stage_products_without_distribution_or_component_manifest(self):
         stage = self.base / "stage"
         result = self.make("install", f"DESTDIR={stage}", "AWPRJ=")
@@ -276,6 +291,7 @@ class DeliveryTests(unittest.TestCase):
             "agent-sec-cli",
             "agent-sec-daemon",
             "agent-sec-daemon-health",
+            "asc-sandbox-docker-guard",
             "linux-sandbox",
         ):
             self.assertTrue((stage / "usr/bin" / name).stat().st_mode & 0o111)
@@ -429,6 +445,7 @@ class DeliveryTests(unittest.TestCase):
                     "agent-sec-cli",
                     "agent-sec-daemon",
                     "agent-sec-daemon-health",
+                    "asc-sandbox-docker-guard",
                 },
             )
             self.assertTrue(
@@ -602,6 +619,234 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((stage / "usr/share/suite/extensions/agent-sec-core").exists())
 
+    def test_uninstall_rejects_invalid_layout_before_any_removal(self):
+        stage = self.base / "reject-uninstall"
+        for jobs in ("-j1", "-j8"):
+            for name in ("ADAPTERDIR", "UNITDIR", "BINDIR", "SKILLDIR"):
+                for value in ("relative", "/srv/one two", "/srv/*", "/srv/../bad"):
+                    with self.subTest(jobs=jobs, name=name, value=value):
+                        installed = self.make("install", f"DESTDIR={stage}")
+                        self.assertEqual(installed.returncode, 0, installed.stderr)
+                        before = {
+                            path.relative_to(stage): path.read_bytes()
+                            for path in stage.rglob("*")
+                            if path.is_file()
+                        }
+                        result = self.make(
+                            "uninstall",
+                            jobs,
+                            "PREFIX=/usr",
+                            f"DESTDIR={stage}",
+                            f"{name}={value}",
+                        )
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        after = {
+                            path.relative_to(stage): path.read_bytes()
+                            for path in stage.rglob("*")
+                            if path.is_file()
+                        }
+                        self.assertEqual(before, after)
+
+    def test_parallel_uninstall_waits_for_failed_validation(self):
+        stage = self.base / "parallel"
+        result = self.make("install", f"DESTDIR={stage}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = {
+            path.relative_to(stage): path.read_bytes()
+            for path in stage.rglob("*")
+            if path.is_file()
+        }
+        # Delay the failure so a sibling removal prerequisite would have time
+        # to run. Validation must gate the entire recursive removal graph.
+        with (self.source / "Makefile").open("a") as makefile:
+            makefile.write(
+                "\n.PHONY: fail-uninstall-validation\n"
+                "delivery-validate-uninstall: fail-uninstall-validation\n"
+                "fail-uninstall-validation:\n\t@sleep 0.2; exit 1\n"
+            )
+        result = self.make("uninstall", "-j8", "PREFIX=/usr", f"DESTDIR={stage}")
+        self.assertNotEqual(result.returncode, 0)
+        after = {
+            path.relative_to(stage): path.read_bytes()
+            for path in stage.rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(before, after)
+
+    def test_uninstall_rejects_unsafe_destdir_and_shell_input(self):
+        marker = self.base / "injected"
+        values = (
+            "relative",
+            "/",
+            "//",
+            str(self.base / "stage space"),
+            f"{self.base}/stage*",
+            f"{self.base}/../bad",
+            f"{self.base}/`touch {marker}`",
+            f"{self.base}/$$(touch {marker})",
+            f"{self.base}/a'`touch {marker}`",
+            f"{self.base}/a'$$(touch {marker})",
+            f'{self.base}/";touch {marker};#',
+            f"{self.base}/'quoted",
+        )
+        for name in ("DESTDIR", "ADAPTERDIR", "UNITDIR"):
+            for value in values:
+                # Root is a valid system layout path, but not a staging root.
+                if name != "DESTDIR" and value in ("/", "//"):
+                    continue
+                with self.subTest(name=name, value=value):
+                    result = self.make(
+                        "uninstall",
+                        "-j8",
+                        f"DESTDIR={self.base}/safe",
+                        f"{name}={value}",
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertFalse(marker.exists())
+
+    def test_uninstall_uses_environment_layout(self):
+        source_skill = self.source / "skills/demo/SKILL.md"
+        source_skill.parent.mkdir(parents=True)
+        source_skill.write_text("demo skill\n")
+        stage = self.base / "environment"
+        environment = {
+            "PREFIX": "/opt/suite",
+            "AWPRJ": "work",
+            "DESTDIR": str(stage),
+            "BINDIR": "/srv/bin",
+            "ADAPTERDIR": "/srv/adapters",
+            "UNITDIR": "/srv/units",
+            "SKILLDIR": "/srv/skills",
+        }
+        installed = self.make("install", env_overrides=environment)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        removed = self.make("uninstall", "-j8", env_overrides=environment)
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        for path in (
+            "srv/bin/agent-sec-cli",
+            "srv/bin/agent-sec-daemon",
+            "srv/units/agent-sec-core.service",
+            "srv/adapters/codex",
+            "srv/skills/demo",
+        ):
+            self.assertFalse((stage / path).exists(), path)
+        self.assertTrue((stage / "opt/suite/etc/agent-sec/skillsec.json").is_file())
+        self.assertTrue(
+            (stage / "opt/suite/share/work/agent-sec-core/LICENSE").is_file()
+        )
+
+    def test_uninstall_removes_matching_units_and_adapters(self):
+        for prefix, namespace, overrides in (
+            ("/usr/local", "anolisa", ()),
+            ("/opt/sec-core", "suite", ()),
+            (
+                "/srv/sec-core",
+                "",
+                ("UNITDIR=/srv/units", "ADAPTERDIR=/srv/adapters"),
+            ),
+        ):
+            with self.subTest(prefix=prefix, namespace=namespace):
+                stage = self.base / (namespace or "standalone")
+                args = (
+                    f"DESTDIR={stage}",
+                    f"PREFIX={prefix}",
+                    f"AWPRJ={namespace}",
+                    *overrides,
+                )
+                layout = self.make("layout", *args)
+                self.assertEqual(layout.returncode, 0, layout.stderr)
+                paths = dict(line.split("=", 1) for line in layout.stdout.splitlines())
+                installed = self.make("install", *args)
+                self.assertEqual(installed.returncode, 0, installed.stderr)
+                unit_dir = stage / paths["UNITDIR"].lstrip("/")
+                adapter_dir = stage / paths["ADAPTERDIR"].lstrip("/")
+                unit = unit_dir / "agent-sec-core.service"
+                adapters = [
+                    adapter_dir / name
+                    for name in ("codex", "hermes", "openclaw", "qoder", "qwencode")
+                ]
+                self.assertTrue(unit.is_file())
+                for adapter in adapters:
+                    self.assertTrue(adapter.is_dir())
+                retained = [
+                    stage / "etc/systemd/system/agent-sec-core.service",
+                    unit_dir / "unrelated.service",
+                    adapter_dir / "unrelated/plugin.json",
+                    stage / paths["CONFIGDIR"].lstrip("/") / "skillsec.json",
+                    stage
+                    / paths["CONFIGDIR"].lstrip("/")
+                    / "sandbox/permissions.json.template",
+                ]
+                # Legacy installation paths are not owned by this layout.
+                retained.extend(
+                    stage / prefix.lstrip("/") / "lib/anolisa/sec-core" / name / "keep"
+                    for name in (
+                        "codex-plugin",
+                        "hermes-plugin",
+                        "openclaw-plugin",
+                        "qoder-plugin",
+                        "qwen-code-extension",
+                    )
+                )
+                for path in retained:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("administrator or unrelated content\n")
+                removed = self.make("uninstall", *args)
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                self.assertFalse(unit.exists())
+                for adapter in adapters:
+                    self.assertFalse(adapter.exists())
+                for path in retained:
+                    self.assertEqual(
+                        path.read_text(), "administrator or unrelated content\n"
+                    )
+
+    def test_core_skills_and_cosh_install_does_not_require_other_plugins(self):
+        for name in (
+            "codex-plugin",
+            "qoder-plugin",
+            "openclaw-plugin",
+            "hermes-plugin",
+            "qwen-code-extension",
+        ):
+            shutil.rmtree(self.build / name)
+        stage = self.base / "core-skills-cosh"
+        result = self.make(
+            "install-core-and-skills-with-cosh", "-j4", f"DESTDIR={stage}"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((stage / "usr/bin/agent-sec-cli").is_file())
+        self.assertTrue((stage / "usr/bin/linux-sandbox").is_file())
+        data = stage / "usr/share/anolisa"
+        self.assertTrue((data / "skills/demo/SKILL.md").is_file())
+        extension = data / "extensions/agent-sec-core"
+        self.assertTrue((extension / "cosh-extension.json").is_file())
+        self.assertTrue((extension / "hooks/sandbox-guard.py").is_file())
+        self.assertFalse((data / "agent-sec-core/adapters").exists())
+
+    def test_core_skills_and_cosh_install_preflights_all_groups_before_writing(self):
+        for name in (
+            "v2/bin/agent-sec-daemon",
+            "skills/demo/SKILL.md",
+            "cosh-extension/hooks/sandbox-guard.py",
+            "cosh-extension/hooks/sandbox_paths.py",
+        ):
+            with self.subTest(name=name):
+                missing = self.build / name
+                saved = self.base / "saved-input"
+                missing.replace(saved)
+                stage = self.base / "missing-core-skills-cosh"
+                try:
+                    result = self.make(
+                        "install-core-and-skills-with-cosh", "-j4", f"DESTDIR={stage}"
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("missing", result.stderr)
+                    self.assertIn(missing.name, result.stderr)
+                    self.assertFalse(stage.exists())
+                finally:
+                    saved.replace(missing)
+
     def test_gateway_uninstall_withdraws_before_removal_and_retains_files_on_failure(
         self,
     ):
@@ -729,11 +974,21 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(stage.exists())
 
     def test_build_and_grouped_installs_exclude_retired_stage_entrypoints(self):
-        result = self.make("-n", "build")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("cd v2 &&", result.stdout)
-        self.assertIn("cargo build --release --locked", result.stdout)
-        self.assertNotIn("maturin", result.stdout)
+        for target in ("build", "build-core", "build-core-with-cosh"):
+            for layout, gateway in (
+                (
+                    ("PREFIX=/opt/vendor", "AWPRJ=suite"),
+                    "/opt/vendor/share/suite/agent-sec-core/gateway",
+                ),
+                (("DATADIR=/srv/assets",), "/srv/assets/gateway"),
+            ):
+                with self.subTest(target=target, layout=layout):
+                    result = self.make("-n", target, *layout)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("cd v2 &&", result.stdout)
+                    self.assertIn("cargo build --release --locked", result.stdout)
+                    self.assertIn(f'ASC_GATEWAY_DATADIR="{gateway}"', result.stdout)
+                    self.assertNotIn("maturin", result.stdout)
         for target in (
             "stage-package",
             "stage-package-core",

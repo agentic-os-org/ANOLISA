@@ -31,9 +31,10 @@ pub enum SkillLayout {
     /// (rejected at startup). Control socket resolver and activation write
     /// methods support full nested Skill ids.
     ///
-    /// **Parser model:** purely lexical. Every non-management
-    /// top-level entry is classified as `CategoryDir`; every second-
-    /// level entry as `NestedSkillDir`. The parser does not probe
+    /// **Parser model:** except for management paths and the virtual
+    /// `skill-discover`, the parser classifies top-level entries as
+    /// `CategoryDir` and second-level entries as `NestedSkillDir`.
+    /// The parser does not probe
     /// for `SKILL.md` — a subdirectory without `SKILL.md` is still
     /// a valid `NestedSkillDir` for POSIX traversal purposes.
     Hermes,
@@ -297,6 +298,14 @@ pub fn parse_path_with_layout(path: &Path, in_place: bool, layout: SkillLayout) 
     }
 
     let components: Vec<_> = path.components().collect();
+
+    // The virtual Skill has flat semantics even without a physical marker.
+    if components
+        .get(if in_place { 1 } else { 2 })
+        .is_some_and(|name| name.as_os_str() == "skill-discover")
+    {
+        return parse_path(path, in_place);
+    }
 
     // Inbox namespace: same in every layout.
     if components.len() >= 2 {

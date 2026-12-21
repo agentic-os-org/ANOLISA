@@ -23,8 +23,8 @@ Tool Ready 在产品范围内硬关闭，不属于该 API。
 
 Python Hook 的宿主协议规则放在各自的
 `adapters/tokenless/<host>/hook_adapter.py`：输入解析、能力检查和返回信封由该宿主负责。
-例如 Cosh-NG 将 Shell 替换结果序列化为文本，Claude Code 保留结构化字段，千问办公将单流
-Shell 的 `stdout` 替换为文本并保留非 Shell 的结构化 MCP 字段，
+例如 Cosh-NG 将 Shell 替换结果序列化为文本，Claude Code 保留结构化字段，千问办公将符合条件的原生
+Shell 槽位替换为文本并保留非 Shell 的结构化 MCP 字段，
 Qoder 保留原生 Bash 的 stdout 对象。`common/hooks` 负责 Protocol v2 通信、归一化结果的
 通用转换和生命周期状态。原有命令文件保留为启动入口，宿主选择位于
 `adapters/tokenless/hook_dispatch.py`。Cosh 扩展随包携带自己的适配器，独立复制的千问办公
@@ -64,8 +64,8 @@ PreTool 使用与 `find` 相同的直接调用及内置 Wrapper 识别规则，�
 与原生 `Grep` 工具一样，只调用 `SearchResultsCompressor`。统一入口识别带路径和行号的
 匹配记录及纯路径列表，格式识别和收益判断都保留在压缩器内部。关闭搜索压缩或没有候选时
 原样返回，即使设置 `force_json` 也不尝试其他领域压缩器。Qoder 原生 Bash Adapter 只替换
-字符串 `stdout`，即使它较短、为空或 `stderr` 更长。`stdout` 缺失或不是字符串时禁用替换；
-错误诊断仍可读取 `stderr`。回填结果时保留其他所有字段。
+字符串 `stdout`，即使它较短、为空或 `stderr` 更长。`stdout` 缺失或不是字符串时禁用替换。
+回填结果时保留其他所有字段。
 
 此保护覆盖包含已识别搜索的复合命令的完整输出。例如，`grep -q needle Cargo.toml && cargo build`
 也会保留完整构建日志，因为 Hook 不提供各子命令的输出边界。在能保证搜索匹配完整的混合输出
@@ -84,12 +84,17 @@ SDK 不保存进程级“当前 Session”。`before_model` 返回精确的可�
 中的 Marker。宿主应用继续保存原始工具结果供 UI 和业务逻辑使用，只把复制
 后的最终模型可见文本传给 `post_tool`；Retrieve 输出禁止再次进入 PostTool。
 
-千问办公的 Hook Adapter 在两个生命周期请求之前，将识别到的工作区 Shell MCP 名称统一为
-`Bash`。仅对恰好一个普通文本块解包；未知块数组直接透传。工作区事件的绝对 `cwd`
-确定 `.tokenless` 状态位置，两个 Hook 和 RTK 命令共用它。原生 Bash 保留原有状态位置，仅将单流 `stdout` 替换进宿主文本槽，对多流、失败或未知
-Shell 包装保持透传，并按最终交付文本核验净节省。插件私有二进制也由 Adapter 解析；macOS 上经验证的 PreTool 桥接将
-独立恢复命令绑定到该二进制及相同的状态、Stash 选择和归属。桥接不可用时，私有运行时
-路径声明 `recovery.kind = none`。桥接和精确恢复识别由千问办公适配器独立负责。
+macOS 千问办公注册 PostToolUse 和仅用于恢复的 PreToolUse。PostTool 将识别到的工作区
+Shell MCP 名称统一为 `Bash`。
+仅解包恰好一个普通文本块，未知块数组直接透传。原生 Bash 在宿主文本槽中选取主字符串流（`stdout` 或 `stderr`）并组合非空同级流与非零退出码，
+不再因额外的宿主元数据或遥测字段拒压；对被中断、信号终止（`signal` 非空）、图片、报错标记、
+多模态、退出码冲突或非字符串流的 Shell 信封保持透传，并按最终交付文本核验净节省。
+
+PostTool 使用配置的 Tokenless 数据目录，可以调用插件自带的二进制。macOS 上，PreTool 为独立的
+恢复命令提供插件自带的可执行文件和相同的数据目录，其他命令保持透传。此路径不可用时，
+工作区 Shell 和使用插件私有 CLI 的环境不声明恢复能力。使用独立安装 CLI 的原生 Shell 可以
+通过 `PATH` 恢复。恢复命令以只读方式打开已有的 Stash。写入端保留 SQLite WAL 辅助文件供
+只读恢复使用，并清理过期记录。
 
 非法输入、内置 `tokenless` 可执行文件缺失、生命周期操作失败、挂载失败和工具重名会快速失败。Passthrough、
 No Savings 和 Recoverability Unavailable 等正常 Core Disposition 返回 typed 结果。候选
@@ -106,8 +111,8 @@ Marker 集合，取回内容绕过 PostTool。
 不再通过单独的持久化 hook 重复处理结果。Adapter 捕获压缩
 失败并保留收到的宿主结果，因为宿主会把 middleware 抛出的异常转为工具失败。
 旧版 middleware 预处理可能已裁剪文本或元数据。Tokenless 不会在 API 最低版本之上
-额外拒绝这些宿主，也不会重建缺失内容。仅 `applied` 压缩替换文本；工具错误诊断仍可
-追加上下文。详见[宿主兼容边界](../../../../docs/user-guide/zh/tokenless/framework-integration.md#openclaw)。
+额外拒绝这些宿主，也不会重建缺失内容。仅 `applied` 压缩替换文本；环境错误 `additional_context`
+已下线并恒为 `None`。详见[宿主兼容边界](../../../../docs/user-guide/zh/tokenless/framework-integration.md#openclaw)。
 
 构建 CLI 和 OpenClaw Adapter 后，可在 `src/tokenless` 使用本地宿主镜像运行可选容器回归：
 
@@ -122,10 +127,12 @@ python3 tests/test-openclaw-gateway.py --image <fixed-image> --host-output-polic
 原生输入进入 middleware，并无损交付 JSON 候选。此测试验证传输行为，不验证模型
 回答质量或计费节省。
 
-Python 生命周期配置在构造时读取总开关、搜索、HTML 和 Diff 环境开关。显式
-`TokenlessConfig` 参数优先于环境默认值，解析后的开关传入进程内 Runtime，因此也覆盖
-QwenPaw 和 AgentScope；直接 Runtime 构造仍采用显式配置。Diff 默认开启，关闭压缩
-总开关只选择 dry-run，不会关闭 PreTool RTK。
+Python 生命周期配置在构造时读取总开关、搜索、HTML 和 Diff 环境开关，以及
+`~/.tokenless/config.json` 与环境变量中的 `rtk_rollout` 和 `exclude_commands` 策略。显式
+`TokenlessConfig` 参数优先于文件/环境默认值：解析后的开关与 `exclude_commands` 传入进程内
+Runtime，同时 `rtk_rollout` 与 `exclude_commands` 透传给 `pre_tool` 子进程，保证 CLI 与
+SDK 行为一致，也覆盖 QwenPaw 和 AgentScope；直接 Runtime 构造仍采用显式配置。Diff 默认开启，
+关闭压缩总开关只选择 dry-run，不会关闭 PreTool RTK。
 
 ## BuildLog 布局与进度
 

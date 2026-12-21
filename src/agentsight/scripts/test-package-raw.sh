@@ -104,7 +104,7 @@ tar -xzOf "$TMP_ROOT/linux-one/$LINUX_ARTIFACT" \
 tar -xzOf "$TMP_ROOT/linux-one/$LINUX_ARTIFACT" \
     ./share/anolisa/agentsight/agentsight.service | grep -Fxq 'ExecStart={bindir}/agentsight-start'
 tar -xzOf "$TMP_ROOT/linux-one/$LINUX_ARTIFACT" \
-    ./share/anolisa/agentsight/agentsight-enforcer.service | grep -Fxq 'ExecStart={bindir}/agentsight-enforcer'
+    ./share/anolisa/agentsight/agentsight-enforcer.service | grep -Fxq 'ExecStart={bindir}/agentsight-start --enforcer'
 tar -xzOf "$TMP_ROOT/linux-one/$LINUX_ARTIFACT" \
     ./bin/agentsight-start > "$TMP_ROOT/raw-launcher"
 grep -Fxq '    "$(dirname -- "$0")/agentsight" trace &' "$TMP_ROOT/raw-launcher"

@@ -52,9 +52,13 @@ if probe == selected:
     (root / 'probe.pid.tmp').replace(root / 'probe.pid')
     time.sleep(90)
 elif probe == 'dotenv':
-    print(json.dumps([[list(os.fsencode(key)), list(os.fsencode(value))] for key, value in os.environ.items()]))
+    assert os.environ.get('OTEL_SDK_DISABLED') == 'false'
+    assert os.environ['PYTHONPATH'].endswith('/opentelemetry/instrumentation/auto_instrumentation')
+    Path(sys.argv[-1]).write_text(json.dumps([[list(os.fsencode(key)), list(os.fsencode(value))] for key, value in os.environ.items()]))
 elif probe == 'discovery':
-    print(json.dumps([str(Path(__file__).parent), []]))
+    assert os.environ['OTEL_SDK_DISABLED'] == 'true'
+    assert 'PYTHONPATH' not in os.environ
+    Path(sys.argv[-1]).write_text(json.dumps([str(Path(__file__).parent), False, []]))
 elif writer:
     path = Path(sys.argv[-3]) / 'config.yaml'
     value = json.loads(path.read_text())
@@ -84,24 +88,7 @@ else:
             for file in [&python, &hermes, &git] {
                 fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
             }
-            let plugin = profile.join("plugins/aw-native-hooks");
-            fs::create_dir_all(&plugin).unwrap();
-            for directory in [profile.join("plugins"), plugin.clone()] {
-                fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../aw-adapter/native/hermes");
-            for name in [
-                "plugin.yaml",
-                "__init__.py",
-                "aw_gateway.py",
-                "aw_gateway_lifecycle.py",
-                "aw_skill.py",
-            ] {
-                fs::copy(source.join(name), plugin.join(name)).unwrap();
-                fs::set_permissions(plugin.join(name), fs::Permissions::from_mode(0o600)).unwrap();
-            }
-            fs::write(plugin.join(".aw-owned"), "aw-hermes-plugin/v1alpha1\n").unwrap();
+            super::copy_hermes_plugin(&profile, 0o755);
             let installing = !probe.starts_with("run-");
             let original = if installing {
                 r#"{"plugins":{"enabled":[],"disabled":["aw-native-hooks"]},"unknown":"keep"}"#
@@ -109,9 +96,11 @@ else:
                 r#"{"plugins":{"enabled":["aw-native-hooks"]},"unknown":"keep"}"#
             };
             fs::write(profile.join("config.yaml"), original).unwrap();
-            for file in [plugin.join(".aw-owned"), profile.join("config.yaml")] {
-                fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
-            }
+            fs::set_permissions(
+                profile.join("config.yaml"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
             let mut document = fixture.document();
             document["spec"]["agents"] =
                 json!({"hermes":{"adapter":"hermes","argv":[hermes,"chat"]}});
@@ -123,11 +112,16 @@ else:
                 .current_dir(&bin)
                 .env("PATH", std::env::join_paths(paths).unwrap())
                 .env("HERMES_PROBE", probe)
+                .env("OTEL_SDK_DISABLED", "false")
+                .env(
+                    "PYTHONPATH",
+                    "/opt/opentelemetry/instrumentation/auto_instrumentation",
+                )
                 .env("GIT_CONFIG_SYSTEM", "/dev/null")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("TMPDIR", profile.parent().unwrap());
             command
-                .args([if installing { "install" } else { "run" }, "--config"])
+                .args([if installing { "connect" } else { "run" }, "--config"])
                 .arg(fixture.root.join("aw.json"))
                 .args(["--agent", "hermes", "--native-profile"])
                 .arg(&profile);

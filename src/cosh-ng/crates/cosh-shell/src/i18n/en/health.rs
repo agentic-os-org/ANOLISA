@@ -52,6 +52,10 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::HealthOomScopeCpuset => "cpuset/NUMA memory pressure",
         MessageId::HealthOomScopeMemoryPolicy => "memory policy pressure",
         MessageId::HealthOomScopeUnknown => "unknown OOM scope",
+        MessageId::HealthOomScopeCurrentCgroup => "current login cgroup",
+        MessageId::HealthEvidenceVolumeAvailable => "{gib} GiB available (statfs)",
+        MessageId::HealthEvidenceInodeFree => "{count} inodes free",
+        MessageId::HealthEvidenceOomCounterWindow => "{count} new OOM kills in the current group over the last {age}",
         MessageId::HealthTryAnalyzeMemoryPressure => "analyze memory pressure",
         MessageId::HealthTryCheckSwapPressure => "check active swap pressure",
         MessageId::HealthTryCheckRecentOom => "analyze latest OOM cause",
@@ -115,6 +119,9 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::HealthInsightDiskHigh => {
             "disk usage is high on this mount"
         }
+        MessageId::HealthInsightMountReadonly => {
+            "mount is read-only, expected writable"
+        }
         MessageId::HealthInsightRecentOom => {
             "Recent OOM event"
         }
@@ -139,6 +146,55 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::HealthFindingMemoryAvailableLow => "available memory low",
         MessageId::HealthFindingSwapPressure => "swap pressure with context",
         MessageId::HealthFindingDiskHigh => "disk usage high",
+        MessageId::HealthFindingMountReadonly => "mount read-only deviation",
+        MessageId::HealthEvidenceMountReadonly => {
+            "mount {mount} is read-only, configured expected writable"
+        }
+        MessageId::HealthFindingCgroupMemoryPressure => "cgroup memory quota pressure",
+        MessageId::HealthInsightCgroupMemoryPressure => {
+            "cgroup memory quota is tight with sustained PSI stall"
+        }
+        MessageId::HealthEvidenceCgroupQuota => {
+            "quota {percent}% used, {remaining_mib} MiB headroom"
+        }
+        MessageId::HealthEvidenceCgroupQuotaZero => "memory.max=0, no allocable quota",
+        MessageId::HealthFindingPressureHigh => "{resource} pressure high",
+        MessageId::HealthInsightPressureHigh => {
+            "{resource} {kind} pressure stayed high across windows"
+        }
+        MessageId::HealthEvidencePressureAvg => {
+            "{resource} {kind} avg10 {avg10}% · avg60 {avg60}%"
+        }
+        MessageId::HealthFindingConntrackCapacity => "conntrack capacity near limit",
+        MessageId::HealthInsightConntrackCapacity => {
+            "connection tracking capacity is nearly exhausted"
+        }
+        MessageId::HealthEvidenceConntrack => "conntrack {count}/{max} in current netns",
+        MessageId::HealthTryInspectSystemCapacity => "Inspect system capacity limits",
+        MessageId::HealthPromptInspectSystemCapacity => {
+            "Help me check system capacity limits (file handles, conntrack) and the top consumers, then suggest safe relief"
+        }
+        MessageId::HealthTryReasonSystemCapacity => "a system capacity limit is near exhaustion",
+        MessageId::HealthFindingExt4Error => "ext4 filesystem error",
+        MessageId::HealthFindingExt4ReadonlyRemount => "ext4 read-only remount recorded",
+        MessageId::HealthTryInspectFilesystemEvent => "Investigate ext4 remount",
+        MessageId::HealthPromptInspectFilesystemEvent => {
+            "Check the mount options and recent kernel logs for {mount} ({device}) after the ext4 read-only remount. Use read-only checks."
+        }
+        MessageId::HealthInsightExt4Error => "ext4 reported an error on this filesystem",
+        MessageId::HealthFindingJournalError => "ext4 journal error",
+        MessageId::HealthInsightJournalError => "the ext4 journal aborted or hit flush errors",
+        MessageId::HealthFindingXfsShutdown => "XFS shutdown",
+        MessageId::HealthInsightXfsShutdown => "XFS shut down after an error cause chain",
+        MessageId::HealthFindingBlockIoError => "block I/O error",
+        MessageId::HealthInsightBlockIoError => "a block read/write request failed",
+        MessageId::HealthEvidenceFsDevice => "{device} ({mount})",
+        MessageId::HealthFindingHungTask => "task blocked record",
+        MessageId::HealthInsightHungTask => "a task was recorded blocked for over {seconds}s",
+        MessageId::HealthFindingSoftLockup => "soft lockup record",
+        MessageId::HealthInsightSoftLockup => "CPU#{cpu} was recorded stuck for {seconds}s",
+        MessageId::HealthEvidenceHungTask => "{process} (PID {pid})",
+        MessageId::HealthEvidenceSoftLockup => "CPU#{cpu} stuck {seconds}s",
         MessageId::HealthFindingRecentOom => "recent OOM signal",
         MessageId::HealthFindingKernelPanic => "recent kernel panic",
         MessageId::HealthFindingServiceFailed => "service failed",

@@ -37,6 +37,14 @@ CLI 接受带时区的时间字符串，也兼容 V1 的秒/毫秒数值时间�
 统一转换为带时区的字符串发送给 daemon。日期 fixtures 包含 V1 对负浮点数与负数
 字符串不同的转换行为；这些是有界差分证据，不宣称穷尽 Pydantic 的所有隐式转换。
 
+[TARGET V2] `observedAt` 另接受已发布闰秒日的 `:60[.ffffff]` 及等价时区偏移；
+普通日期以 `:60` 结尾仍拒绝。写入时保留原始文本（含偏移）为权威时间，并把闰秒
+索引到其 `:59.999999` 共享桶，桶内顺序由文本派生 rank 决定，因此不会进位到次日。
+该扩展是 V2-only：此前 V2 observability 行按 chrono 粗 epoch
+（次午夜加小数）写入，读取侧仍由文本映射到同一桶，旧数据无需迁移；回滚到不识别
+闰秒的旧版本前需确认其处理方式。查询侧的下界含、上界不含以及纳秒精度规则见
+[查询契约 §4.1](V2_SECURITY_OBSERVABILITY_QUERY_zh.md#41-过滤分页与关联)。
+
 CLI 用 `bind_metadata` 将本条输入的 metadata 绑定到 OTel Context，然后注入 carrier。
 本条 session/run/call/tool 字段替换继承值，包括清除缺失的可选字段；技术父链路、
 独立 agent.name 与兼容标签保留。不把 metadata 复制到 daemon params。

@@ -1,6 +1,9 @@
 //! Native dialects own registration and response semantics; the launcher owns lifetimes.
 
 pub(crate) mod catalog;
+mod python;
+pub use catalog::{coverage_cells, policies};
+pub(crate) use python::{isolate_python_environment, PYTHON_PROBE_TIMEOUT};
 
 #[cfg(test)]
 use crate::Exit;
@@ -205,6 +208,18 @@ pub fn block_reason(adapter: &str, reply: &mut HookOutput, text: &str) -> Result
 
 /// Native dialect implementation; no service state or RPC ownership crosses this port.
 pub trait Adapter: Sync {
+    /// Checks profile-specific prompt constraints on already projected requirements.
+    fn validate_approval_scope(
+        &self,
+        _requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether this entrypoint adopts execution arguments after native permission checks.
+    fn post_permission(&self, _entrypoint: &str) -> bool {
+        false
+    }
     /// Validate native configuration and probe the selected runtime with cancellation.
     fn prepare(
         &self,
@@ -228,14 +243,18 @@ pub trait Adapter: Sync {
 
 /// Select a compiled native integration by its configured name.
 pub fn select(name: &str) -> Result<&'static dyn Adapter> {
-    catalog::PROFILES
-        .iter()
-        .find(|profile| profile.name == name)
+    catalog::profile(name)
         .map(|profile| profile.adapter)
         .ok_or_else(|| format!("unsupported launcher adapter: {name}").into())
 }
 
 pub(crate) struct Probe<'a>(pub(crate) &'a AtomicBool);
+
+pub(crate) const PROBE_LIMITS: aw_exec::Limits = aw_exec::Limits {
+    input_bytes: 0,
+    stdout_bytes: 4096,
+    stderr_bytes: 4096,
+};
 
 impl Probe<'_> {
     pub(crate) fn version_output(
@@ -257,21 +276,15 @@ impl Probe<'_> {
         }
         let mut probe = command.clone();
         probe.args = args.to_vec();
-        let output = aw_exec::run(
-            &probe,
-            &[],
-            aw_exec::Limits {
-                input_bytes: 0,
-                stdout_bytes: 4096,
-                stderr_bytes: 4096,
-            },
-            Instant::now() + timeout,
-            self.0,
-        )?;
+        let output = self.run(&probe, Instant::now() + timeout)?;
         if !output.status.success() {
             return Err("native version probe failed".into());
         }
         Ok(std::str::from_utf8(&output.stdout)?.trim().into())
+    }
+
+    pub(crate) fn run(&self, command: &CommandSpec, deadline: Instant) -> Result<aw_exec::Output> {
+        Ok(aw_exec::run(command, &[], PROBE_LIMITS, deadline, self.0)?)
     }
 }
 
@@ -291,17 +304,21 @@ pub(super) struct NativeStep {
     pub replaces_result: bool,
 }
 
-pub(super) fn native_steps(steps: &[AdmittedStep], event: &str, observe: bool) -> Vec<NativeStep> {
-    let mut selected: Vec<_> = steps
-        .iter()
-        .filter(|step| step.event == event)
+pub(super) fn native_steps(
+    document: &Value,
+    steps: &[AdmittedStep],
+    event: &str,
+    observe: bool,
+) -> Vec<NativeStep> {
+    let mut selected: Vec<_> = aw_core::routes::callback_steps(document, steps, event)
+        .into_iter()
         .map(|step| NativeStep {
             step_id: step.step_id.clone(),
             on_error: step.on_error.clone(),
             replaces_result: step.execution.replaces_result(),
         })
         .collect();
-    if selected.is_empty() && observe {
+    if selected.is_empty() && observe && !aw_config::requirements::explicit_hooks(document) {
         selected.push(NativeStep {
             step_id: OBSERVE_STEP.into(),
             on_error: "report".into(),

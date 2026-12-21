@@ -13,7 +13,8 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
-import { Admission, Instance } from "../src/client.mjs";
+import { Admission, AwError, Instance, Task } from "../src/client.mjs";
+import { TaskScope } from "../src/task-scope.mjs";
 import { rpc } from "../src/transport.mjs";
 const binary =
   process.env.AW_TEST_BINARY ??
@@ -83,7 +84,7 @@ function instance(endpoint, options = {}) {
     endpoint,
     target: "app",
     availability: "native_fallback",
-    timeoutMs: 300,
+    timeoutMs: 1500,
     capabilities: {
       adapter: "qoder-sdk",
       version: "public-hooks/v1",
@@ -152,7 +153,7 @@ test(
       await assert.rejects(client.connect(), (error) => !error.unavailable);
       await assert.rejects(client.task());
       const ok = instance(server.endpoint);
-      await ok.connect();
+      assert.equal(await ok.connect(), true);
       const abort = new AbortController();
       abort.abort();
       await assert.rejects(ok.task({ signal: abort.signal }));
@@ -181,7 +182,7 @@ test(
     let moved = false;
     try {
       await server.start();
-      await client.connect();
+      assert.equal(await client.connect(), true);
       const task = await client.task();
       await rename(server.endpoint, `${server.endpoint}.held`);
       moved = true;
@@ -348,7 +349,7 @@ test(
       assert.equal(settled, false);
       assert.equal(client.tasks.size, 0);
       await server.start();
-      await client.connect();
+      assert.equal(await client.connect(), true);
       await Promise.all([first, second]);
       assert.equal(client.tasks.size, 1);
       assert.equal(admission.fallback, false);
@@ -424,7 +425,7 @@ test(
     const client = instance(server.endpoint);
     try {
       await server.start();
-      await client.connect();
+      assert.equal(await client.connect(), true);
       const task = await client.task();
       client.lost(task.connection);
       let released = false;
@@ -455,3 +456,176 @@ test(
     }
   },
 );
+
+test(
+  "deferred Scope acknowledgement permits wiring before execution and releases failed wiring",
+  { timeout: 15000 },
+  async () => {
+    const server = await setup();
+    const client = instance(server.endpoint, { availability: "required" });
+    try {
+      await server.start();
+      await client.connect();
+      const uninstalled = await client.task({ deferAcknowledgement: true });
+      assert.equal(uninstalled.routes.hooks[0].event, "tool.before");
+      await assert.rejects(
+        uninstalled.invokeStep(uninstalled.routes.hooks[0], payload()),
+        (error) => error.code === "scope_unacknowledged",
+      );
+      await uninstalled.close();
+
+      const task = await client.task({ deferAcknowledgement: true });
+      await task.acknowledge();
+      assert.equal((await task.invoke(task.routes.hooks[0], payload())).code, 0);
+      await client.close();
+      assert.equal(
+        (await rpc(server.endpoint, null, { method: "status" }, 500)).result.bindings,
+        0,
+      );
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  },
+);
+
+test(
+  "SDK TaskScope carries the shared resident Scope protocol over one Task",
+  { timeout: 15000 },
+  async () => {
+    const server = await setup();
+    const client = instance(server.endpoint, { availability: "required" });
+    try {
+      await server.start();
+      await client.connect();
+      const scope = new TaskScope(client, { timeoutMs: 2000 });
+      await scope.open(process.cwd(), {});
+      const routes = await scope.policy();
+      const hook = routes.hooks.find((route) => route.event === "tool.before");
+      // Native wiring installs from the snapshot before the Scope is acknowledged.
+      await assert.rejects(
+        scope.task.invokeStep(hook, payload()),
+        (error) => error.code === "scope_unacknowledged",
+      );
+      await scope.acknowledge();
+      assert.ok(scope.invocationLimit > 0);
+      scope.begin();
+      const { tool_use_id, tool_name, tool_input } = payload();
+      await scope.register(tool_use_id, tool_name, tool_input);
+      assert.equal((await scope.invoke(hook, payload())).code, 0);
+      await scope.register("mismatch", tool_name, {});
+      await assert.rejects(
+        scope.task.invoke(hook, { ...payload(), tool_use_id: "mismatch" }),
+        { code: "invocation_input_mismatch" },
+      );
+      await scope.finish("mismatch");
+      await scope.register("next", tool_name, tool_input);
+      assert.equal((await scope.task.invoke(hook, { ...payload(), tool_use_id: "next" })).code, 0);
+      await scope.drain();
+      await assert.rejects(
+        scope.command("ready", {}),
+        (error) => error.code === "unsupported_scope_operation",
+      );
+      await scope.close();
+      assert.equal(
+        (await rpc(server.endpoint, null, { method: "status" }, 500)).result.bindings,
+        1,
+      );
+      await client.close();
+      assert.equal(
+        (await rpc(server.endpoint, null, { method: "status" }, 500)).result.bindings,
+        0,
+      );
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  },
+);
+
+test("attached release retires an uncertain registration and recovers on the same Service", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = instance(server.endpoint, { availability: "required", reconnectMs: 100 });
+  const admit = () => new Admission(client, { events: ["tool.before"], timeoutMs: 1500 });
+  try {
+    await server.start();
+    client.listen({ automatic: true });
+    const first = admit();
+    assert.ok(await first.prepareAttached());
+    assert.equal(first.attached, true);
+    await rename(server.endpoint, server.endpoint + ".offline");
+    try {
+      await first.closeAttached();
+      assert.equal(first.attached, false);
+      assert.notEqual(client.state, "ready");
+    } finally {
+      await rename(server.endpoint + ".offline", server.endpoint);
+    }
+    await until(() => client.state === "ready");
+    assert.equal(client.tasks.has(first.task), false);
+    const next = admit();
+    assert.ok(await next.prepareAttached());
+    assert.equal(next.attached, true);
+    assert.notEqual(next.task.connection, first.task.connection);
+    await next.closeAttached();
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("only the admitted Task keeps its selectors after attachment loss", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = instance(server.endpoint);
+  const admit = () => new Admission(client, { events: ["tool.before"] });
+  try {
+    await server.start();
+    assert.equal(await client.connect(), true);
+    const first = admit();
+    const snapshot = await first.prepareAttached();
+    assert.ok(snapshot);
+    const sibling = admit();
+    assert.ok(await sibling.prepareAttached());
+    first.task.call = async () => undefined;
+    first.task.closeEvent = async () => { throw Error("fixture cleanup failure"); };
+    await assert.rejects(first.invoke(snapshot.hooks[0], payload()), { code: "invalid_callback_response" });
+    assert.equal(first.attached, false);
+    assert.equal(sibling.attached, true);
+    assert.equal(await first.prepareAttached(), snapshot);
+    await server.stop();
+    await sibling.invoke(snapshot.hooks[0], payload());
+    assert.equal(sibling.attached, false);
+    assert.equal(await sibling.prepareAttached(), sibling.routes);
+    const next = admit();
+    assert.equal(await next.prepareAttached(), undefined);
+    next.cancel();
+    await assert.rejects(next.prepareAttached(), { name: "AbortError" });
+    await Promise.all([first, sibling, next].map(a => a.closeAttached()));
+  } finally {
+    await client.closeAttached();
+    await server.close();
+  }
+});
+
+test("an already reclaimed child does not interrupt its sibling", { timeout: 15000 }, async () => {
+  const server = await setup();
+  const client = instance(server.endpoint, { availability: "required" });
+  try {
+    await server.start();
+    await client.connect();
+    const first = await client.task();
+    const sibling = await client.task();
+    await rpc(server.endpoint, first.connection.identity, {
+      method: "release_instance", instance_id: first.binding.instance_id,
+    }, 1000);
+    await assert.rejects(first.close());
+    assert.equal(client.state, "ready");
+    assert.equal((await sibling.invoke(sibling.routes.hooks[0], payload())).code, 0);
+    await sibling.close();
+    assert.equal(client.state, "unavailable");
+    assert.equal(await client.connect(), true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});

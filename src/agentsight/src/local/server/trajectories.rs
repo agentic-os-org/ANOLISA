@@ -22,6 +22,10 @@ pub struct TrajectoryQuery {
     pub source: Option<String>,
     pub agent_name: Option<String>,
     pub limit: Option<i64>,
+    /// Inclusive effective-activity window in nanoseconds. Either bound may
+    /// be supplied alone and is applied before `limit`.
+    pub start_ns: Option<i64>,
+    pub end_ns: Option<i64>,
     /// Keep only trajectories whose effective reuse label is one of these
     /// (comma-separated: `good,bad`). Never-triaged sessions match nothing.
     pub label: Option<String>,
@@ -38,6 +42,9 @@ pub async fn list_trajectories(
     query: web::Query<TrajectoryQuery>,
 ) -> impl Responder {
     if let Err(response) = reject_unknown_label_tokens(&query) {
+        return response;
+    }
+    if let Some(response) = reject_inverted_window(query.start_ns, query.end_ns) {
         return response;
     }
     let Some(tstore) = state.trajectory_store() else {
@@ -57,12 +64,24 @@ pub async fn list_trajectories(
     } else {
         limit
     };
-    match tstore.list_summaries(
-        query.project.as_deref(),
-        query.source.as_deref(),
-        query.agent_name.as_deref(),
-        fetch_limit,
-    ) {
+    let rows = if query.start_ns.is_some() || query.end_ns.is_some() {
+        tstore.list_summaries_in_activity_window(
+            query.project.as_deref(),
+            query.source.as_deref(),
+            query.agent_name.as_deref(),
+            query.start_ns,
+            query.end_ns,
+            fetch_limit,
+        )
+    } else {
+        tstore.list_summaries(
+            query.project.as_deref(),
+            query.source.as_deref(),
+            query.agent_name.as_deref(),
+            fetch_limit,
+        )
+    };
+    match rows {
         Ok(mut rows) => {
             if let Err(response) = filter_rows_by_reuse_labels(state.as_ref(), &query, &mut rows) {
                 return response;
@@ -74,6 +93,14 @@ pub async fn list_trajectories(
             HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
         }
     }
+}
+
+fn reject_inverted_window(start_ns: Option<i64>, end_ns: Option<i64>) -> Option<HttpResponse> {
+    matches!((start_ns, end_ns), (Some(start), Some(end)) if start > end).then(|| {
+        HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "start_ns must not exceed end_ns",
+        }))
+    })
 }
 
 /// Whether the query asks for any `reuse.db`-backed filtering.
@@ -879,6 +906,76 @@ mod tests {
         assert!(resp.status().is_success());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[actix_web::test]
+    async fn trajectory_activity_window_survives_collection_order_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("trajectories.db");
+        let store = Arc::new(TrajectoryStore::new_with_path(&db_path).unwrap());
+        let record =
+            |session: &str, end_time: &str| agentsight_trajectory_collector::TrajectoryRecord {
+                session_id: session.to_string(),
+                schema_version: "ATIF-v1.7".to_string(),
+                agent_name: "codex".to_string(),
+                model_name: None,
+                num_steps: 1,
+                total_prompt_tokens: None,
+                total_completion_tokens: None,
+                start_time: Some("2026-11-20T11:59:00Z".to_string()),
+                end_time: Some(end_time.to_string()),
+                first_user_message: None,
+                last_user_message: None,
+                atif_json: "{\"schema_version\":\"ATIF-v1.7\",\"steps\":[]}".to_string(),
+                project: "p".to_string(),
+                source: "codex".to_string(),
+                is_subagent: false,
+                file_path: format!("/tmp/{session}.jsonl"),
+                file_size: 1,
+                file_mtime_ns: 1,
+            };
+        store
+            .upsert_trajectory(&record("recent", "2026-11-30T23:00:00Z"))
+            .unwrap();
+        store
+            .upsert_trajectory(&record("backfill", "2026-11-20T12:00:00Z"))
+            .unwrap();
+
+        let state = make_state_with_store(store, db_path);
+        let app = test::init_service(App::new().app_data(state).service(list_trajectories)).await;
+        let range_start = chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let range_end = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let uri = format!("/api/trajectories?limit=1&start_ns={range_start}&end_ns={range_end}");
+        let resp = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+        assert!(resp.status().is_success());
+        let rows: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(rows[0]["session_id"], "recent");
+    }
+
+    #[actix_web::test]
+    async fn trajectory_activity_window_rejects_an_inverted_range() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(None))
+                .service(list_trajectories),
+        )
+        .await;
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/trajectories?start_ns=2000&end_ns=1000")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 400);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["error"], "start_ns must not exceed end_ns");
     }
 
     #[actix_web::test]

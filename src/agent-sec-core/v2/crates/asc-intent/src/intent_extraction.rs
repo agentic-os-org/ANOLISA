@@ -13,7 +13,7 @@ use crate::CEDAR_SCHEMA;
 /// Upper bound for one model call; an earlier caller deadline takes precedence.
 pub const INTENT_BUDGET: Duration = Duration::from_secs(30);
 /// Version of the current Cedar generation prompt.
-pub const PROMPT_VERSION: &str = "cedar-policy@1";
+pub const PROMPT_VERSION: &str = "cedar-policy@3";
 /// Version of the direct Cedar draft format.
 pub const DRAFT_VERSION: &str = "asc.intent.draft.v1";
 
@@ -64,6 +64,13 @@ impl CommandInput {
     }
 }
 
+pub(crate) fn validate_model(model: &str) -> Result<(), IntentError> {
+    if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        return Err(IntentError::InvalidInput);
+    }
+    Ok(())
+}
+
 /// The command prompt's output wrapper; `caveats` records gaps that do not block a candidate.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -86,14 +93,11 @@ pub(crate) fn generate_command_response(
     rejection: Option<&str>,
 ) -> Result<CommandResponse, IntentError> {
     check_deadline(deadline)?;
-    input.validate()?;
-    if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
-        return Err(IntentError::InvalidInput);
-    }
     let mut payload = serde_json::to_string(input).map_err(|_| IntentError::InvalidInput)?;
     if let Some(rejection) = rejection {
-        payload =
-            format!("{payload}\n上次输出被本地校验拒绝：{rejection}。请只输出修正后的 JSON。");
+        payload = format!(
+            "{payload}\nThe previous response failed local validation: {rejection}. Return only the corrected JSON."
+        );
     }
     let system = format!("{COMMAND_SYSTEM_PROMPT}\n```cedar\n{CEDAR_SCHEMA}\n```\n");
     let content = provider.complete(model, &system, &payload, deadline)?;
@@ -178,6 +182,17 @@ pub fn generate_policy_draft(
     task: &TaskInput,
     deadline: Instant,
 ) -> Result<PolicyDraft, IntentError> {
+    generate_policy_draft_after(provider, model, task, deadline, None)
+}
+
+/// `rejection` replays the local check that refused the previous draft, so a retry is not blind.
+pub(crate) fn generate_policy_draft_after(
+    provider: &dyn ModelProvider,
+    model: &str,
+    task: &TaskInput,
+    deadline: Instant,
+    rejection: Option<&str>,
+) -> Result<PolicyDraft, IntentError> {
     let deadline = deadline.min(Instant::now() + INTENT_BUDGET);
     check_deadline(deadline)?;
     if task.source_id.is_empty()
@@ -185,16 +200,27 @@ pub fn generate_policy_draft(
         || task.source_id.chars().any(char::is_control)
         || task.text.trim().is_empty()
         || task.text.len() > 64 * 1024
-        || model.trim().is_empty()
-        || model.len() > 256
-        || model.chars().any(char::is_control)
     {
         return Err(IntentError::InvalidInput);
     }
-    let input = json!({
-        "task": {"source_id": task.source_id, "text": task.text},
+    validate_model(model)?;
+    let numbered_text = task
+        .text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| format!("[L{}] {line}", index + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut input = json!({
+        "task": {"source_id": task.source_id, "text": numbered_text},
     })
     .to_string();
+    if let Some(rejection) = rejection {
+        input = format!(
+            "{input}\nThe previous response failed local validation: {rejection}. Rewrite the complete policy using the task requirements. Preserve every grant, restriction and requested confirmation. Return only the corrected JSON."
+        );
+    }
     let system =
         format!("{SYSTEM_PROMPT}\n## Shared type contract\n```cedar\n{CEDAR_SCHEMA}\n```\n");
     let content = provider.complete(model, &system, &input, deadline)?;

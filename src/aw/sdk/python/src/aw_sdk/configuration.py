@@ -1,4 +1,4 @@
-"""Read deployment configuration through AW's authoritative offline parser."""
+"""Select native wiring from trusted deployment hints or the offline parser."""
 
 import json
 import os
@@ -11,28 +11,83 @@ import subprocess
 from aw_sdk.transport import AwError
 
 
+def claude_transport_hints(document: dict, profile: dict) -> dict:
+    hints = {}
+    if "model_transport" in document:
+        mode = document["model_transport"]
+        if profile["adapter"] != "claude-sdk" or mode not in ("direct", "relay"):
+            raise ValueError("invalid Claude model transport")
+        hints["model_transport"] = mode
+    if "allow_plaintext_http_hosts" not in document:
+        return hints
+    from aw_sdk.aw_http_hosts import host_grants
+
+    if profile["adapter"] != "claude-sdk":
+        raise ValueError("unexpected HTTP host grants")
+    entries = document["allow_plaintext_http_hosts"]
+    host_grants(entries)
+    return {**hints, "allow_plaintext_http_hosts": entries}
+
+
 def load_configuration(
-    config_file: str, adapter: str, target: str | None, executable: str
-) -> tuple[dict, str, str]:
+    config_file: str,
+    profile: dict,
+    target: str | None,
+    executable: str,
+    *,
+    descriptor_file: str | None = None,
+    requires_service: bool = False,
+) -> dict:
     if not isinstance(config_file, str) or not Path(config_file).is_absolute():
         raise AwError("sdk_configuration_required")
-    spec = json.loads(_configuration_output(executable, config_file))["spec"]
-    candidates = [name for name, agent in spec["agents"].items() if agent["adapter"] == adapter]
-    if target is None and len(candidates) == 1:
-        target = candidates[0]
-    if target not in candidates:
+    if descriptor_file is not None:
+        from aw_sdk.deployment import load_descriptor
+
+        return load_descriptor(
+            config_file,
+            descriptor_file,
+            profile,
+            target,
+            requires_service=requires_service,
+        )
+    projection = json.loads(
+        _configuration_output(executable, config_file, profile["adapter"], target)
+    )
+    selected = projection.get("target")
+    if not isinstance(selected, str) or not selected or (target is not None and target != selected):
         raise AwError("sdk_target_required")
-    daemon = spec["daemon"]
-    endpoint = daemon["endpoint"]
-    if endpoint == "auto":
-        endpoint = str(Path(daemon["state_dir"]) / "aw.sock")
-    if not Path(endpoint).is_absolute():
+    if any(
+        type(projection.get(key)) is not bool
+        for key in ("input_enabled", "target_requires_service")
+    ):
+        raise AwError("sdk_configuration_invalid")
+    if type(projection.get("observe_session_start", False)) is not bool:
+        raise AwError("sdk_configuration_invalid")
+    try:
+        hints = claude_transport_hints(projection, profile)
+    except ValueError:
+        raise AwError("sdk_configuration_invalid") from None
+    endpoint = projection.get("endpoint")
+    if not isinstance(endpoint, str) or not Path(endpoint).is_absolute():
         raise AwError("sdk_explicit_service_path_required")
-    return spec, target, endpoint
+    return {
+        **hints,
+        **({"tool_policy": projection["tool_policy"]} if "tool_policy" in projection else {}),
+        **({"session_start_enabled": True} if projection.get("observe_session_start") else {}),
+        "target": selected,
+        "endpoint": endpoint,
+        "input_enabled": projection["input_enabled"],
+        "availability": (
+            "required"
+            if (requires_service and "tool_policy" not in projection) or projection["target_requires_service"]
+            else "native_fallback"
+        ),
+    }
 
 
-def _configuration_output(executable: str, config_file: str) -> bytes:
-    command = [executable, "config", "show", "--config", config_file]
+def _configuration_output(executable: str, config_file: str, adapter: str, target: str | None) -> bytes:
+    selection = adapter if target is None else f"{adapter}/{target}"
+    command = [executable, "config", "show", "--config", config_file, "--sdk-target", selection]
     deadline = time.monotonic() + 5
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     limits = {"stdout": 9 * 1024 * 1024, "stderr": 65536}

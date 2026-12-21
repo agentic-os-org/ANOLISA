@@ -27,7 +27,10 @@ interface HistoryEntry {
   caseData: CausalCase;
 }
 
-const HISTORY_KEY_PREFIX = 'agentsight.causal.history.v2';
+// v3: aligns cached round indices with the round-boundary rule that ignores
+// empty and system-injected user steps, preventing old indices from surfacing
+// stale verdicts under a shifted round.
+const HISTORY_KEY_PREFIX = 'agentsight.causal.history.v3';
 const HISTORY_MAX_ENTRIES = 20;
 
 function historyKey(
@@ -101,6 +104,8 @@ interface CausalAttributionPanelProps {
   isPreambleRound?: boolean;
   /** "conversation" when the parent page is viewing a conversation_id; unset otherwise. */
   idKind?: 'session' | 'conversation';
+  /** True when the active view is an embedded subagent without its own backend session id. */
+  unsupportedTarget?: boolean;
   /** Called when the user clicks a causal node — parent scrolls the trajectory to that step. */
   onScrollToStep?: (stepId: number) => void;
 }
@@ -491,6 +496,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   roundLabel,
   isPreambleRound = false,
   idKind,
+  unsupportedTarget = false,
   onScrollToStep,
 }) => {
   const navigate = useNavigate();
@@ -510,6 +516,22 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   const requestVersion = useRef(0);
   const runTimerRef = useRef<number | null>(null);
 
+  const retireRun = () => {
+    requestVersion.current += 1;
+    if (runTimerRef.current !== null) {
+      window.clearInterval(runTimerRef.current);
+      runTimerRef.current = null;
+    }
+  };
+
+  const leaveRun = () => {
+    retireRun();
+    setLoading(false);
+    setError(null);
+    setStageIdx(0);
+    setElapsed(0);
+  };
+
   // Stage definitions with estimated durations (seconds)
   const stages = [
     { name: '验收标准 + 逐步评估', est: 60 },
@@ -523,15 +545,15 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   // any in-flight run (bump the version) and clears the previous key's case:
   // leaving it up would render the old round's verdict under the new label.
   useEffect(() => {
-    if (runTimerRef.current !== null) {
-      window.clearInterval(runTimerRef.current);
-      runTimerRef.current = null;
+    leaveRun();
+    if (unsupportedTarget || !sessionId.trim()) {
+      setHistory([]);
+      setCaseData(null);
+      setCached(false);
+      setComplaint('');
+      setSelectedAltIdx(null);
+      return retireRun;
     }
-    requestVersion.current += 1;
-    setLoading(false);
-    setError(null);
-    setStageIdx(0);
-    setElapsed(0);
     const past = readHistory(sessionId, roundIndex, idKind);
     setHistory(past);
     if (past.length > 0) {
@@ -545,13 +567,15 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
       setComplaint('');
     }
     setSelectedAltIdx(null);
-  }, [sessionId, roundIndex, idKind]);
+    return retireRun;
+  }, [sessionId, roundIndex, idKind, unsupportedTarget]);
 
-  const canRun = complaint.trim().length > 0 && !loading;
+  const hasTarget = !unsupportedTarget && sessionId.trim().length > 0;
+  const canRun = hasTarget && complaint.trim().length > 0 && !loading;
 
   const run = async (force: boolean) => {
     if (!canRun) return;
-    const version = requestVersion.current;
+    const version = ++requestVersion.current;
     setLoading(true);
     setError(null);
     setStageIdx(0);
@@ -623,6 +647,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   };
 
   const loadFromHistory = (entry: HistoryEntry) => {
+    leaveRun();
     setComplaint(entry.complaint);
     setCaseData(entry.caseData);
     setCached(true);
@@ -630,6 +655,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   };
 
   const clearHistory = () => {
+    leaveRun();
     try {
       if (typeof window !== 'undefined') {
         window.localStorage?.removeItem(historyKey(sessionId, roundIndex, idKind));
@@ -684,6 +710,12 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
         </span>
       </div>
 
+      {unsupportedTarget && (
+        <div className="mt-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-snug">
+          <b>提示：</b>当前嵌入式子 Agent 轨迹没有独立的 Session ID，无法单独发起因果归因；请切回主轨迹或选择带独立 Session ID 的子轨迹后再分析。
+        </div>
+      )}
+
       {isPreambleRound && (
         <div className="mt-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-snug">
           <b>提示：</b>“前置”轮只包含系统 prompt，没有 agent 决策可分析。建议切到左侧某个“第 N 轮”再发起归因，结果会更有意义。
@@ -695,16 +727,18 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
           <textarea
             value={complaint}
             onChange={(e) => setComplaint(e.target.value)}
+            disabled={!hasTarget}
             placeholder="如：这轮引用靠谱吗？总觉得不太对…"
             rows={2}
-            className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-transparent"
+            className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-transparent disabled:bg-gray-50 disabled:text-gray-400 disabled:cursor-not-allowed"
           />
           <div className="flex flex-wrap gap-2 mt-2">
             {DEFAULT_PROMPTS.map((p) => (
               <button
                 key={p}
+                disabled={!hasTarget}
                 onClick={() => setComplaint(p)}
-                className="text-xs px-2.5 py-1 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-full"
+                className="text-xs px-2.5 py-1 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-full disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {p}
               </button>

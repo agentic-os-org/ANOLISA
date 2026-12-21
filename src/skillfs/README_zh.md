@@ -50,7 +50,7 @@ SkillFS 是面向 agent skill 的本地 FUSE 文件系统。它解析 `SKILL.md`
 
 ## 范围
 
-- 公开 CLI 命令是 `mount`、`stop`、`classify`、`validate` 和 `list`。
+- 公开 CLI 命令是 `mount`、`stop`、`explain`、`classify`、`validate`、`list` 和 `tools`（实验功能，需安装 mcpfs-fusefs）。
 - skill 可见性由 `skillfs-views.toml` 控制。
 - FUSE 支持挂载期间写透传，但只有 `SKILL.md` 变化会触发 store 同步。
 - 权威 skill key 是目录名，不是 rename 后可能滞后的 frontmatter `name:`。
@@ -121,11 +121,17 @@ make build
 # 验证 skills
 cargo run -p skillfs -- validate /path/to/skills
 
+# 验证 Agent Plugins 包（Experimental）
+cargo run -p skillfs -- validate --package /path/to/package --format json
+
 # 列出 skills
 cargo run -p skillfs -- list /path/to/skills
 
 # 生成或查看 skillfs-views.toml
 cargo run -p skillfs -- classify /path/to/skills
+
+# 不挂载，解释源优先级与视图归属
+cargo run -p skillfs -- explain --config /path/to/skillfs-mount.toml
 
 # 挂载 FUSE 文件系统
 cargo run -p skillfs -- mount /path/to/skills /path/to/mountpoint
@@ -142,6 +148,8 @@ cargo run -p skillfs -- stop /path/to/mountpoint
 使用 `skillfs mount --config /path/to/skillfs-mount.toml`，通过 `mountpoint` 和
 有序 `sources` 数组聚合目录。同名 skill 整体选用较早的来源，多个不同来源的挂载
 强制只读；单源默认可写，除非指定 `--read-only`。路径必须为绝对路径。
+实验选项 `[[packages]]` 可在 `/plugins/<id>/` 提供只读 Agent Plugins 目录，
+可单独使用，也可与 `sources` 同时配置。
 添加 `--managed` 可启用 supervisor 恢复：
 
 ```bash
@@ -154,6 +162,11 @@ skillfs mount --config /path/to/skillfs-mount.toml --managed
 `skillfs stop <MOUNTPOINT>`，再通过 `--config ... --managed` 重新启动。
 TOML 示例、支持的参数和 OpenClaw 接入限制见
 [配置参考](../../docs/user-guide/zh/skillfs/index.md#挂载配置)。
+
+`explain --config` 检查磁盘上的当前配置。对于运行中的 Linux 托管多来源挂载，
+可用 `skillfs explain --mountpoint /mnt/skillfs --skill demo` 查看工作进程选中的来源，
+以及默认目录是否列出该技能。输出和退出码见
+[诊断参考](../../docs/user-guide/zh/skillfs/index.md#explain)。
 
 ### Managed Mount 模式
 
@@ -172,9 +185,10 @@ TOML 示例、支持的参数和 OpenClaw 接入限制见
   backoff 后重新挂载。
 - 只有 `skillfs stop <MOUNTPOINT>` 会清除 desired mounted state，终止
   supervisor/worker 并卸载。`stop` 是幂等的，对已经卸载的路径重复执行也是安全的。
-  成功清理后会删除运行时状态和冻结的挂载配置。对于配置文件启动的挂载，若挂载点
-  busy 或无法确认已卸载，会返回错误并保留 `stopped` 状态和冻结配置；解决原因后
-  再次执行 `stop` 可重试清理。
+  成功清理后会删除运行时状态和冻结的挂载配置。挂载点被占用时会保留 worker 和控制
+  socket。释放占用后再次运行 `stop`。若 worker 已退出，命令可继续清理实例记录的
+  backing 资源。启动和停止操作均会
+  拒绝处理其他文件系统占用的挂载点。
 - 如果 supervisor 被 `kill -9` 强制终止，可能留下仍在服务但无人监控的 orphan
   worker。重新启动 `mount --managed` 前，先执行 `skillfs stop <MOUNTPOINT>` 清理
   残留 state、process 和 mount。
@@ -264,7 +278,8 @@ Linux 上直接检查 `PATH` 中的可执行文件，无需额外安装 `which`�
   独立调用使用保守的命令位置启发式判断；未结束的
   参数（包括续行和命令替换）保持原样。文件描述符重定向不会终止参数检查。
   列表或散文中的行内代码片段单独处理；命令后的括号说明不会阻止改写。
-- `python -m venv` -> `uv venv`
+- `python -m venv .venv` -> `uv venv .venv`。一次创建多个环境的命令保留 Python，
+  例如 `python3 -m venv build test`。
 - `npm install` -> `pnpm install` / `yarn install`
 
 ## 读时转换流水线
@@ -402,7 +417,7 @@ YAML 格式错误、非法的 `direction`/`auto_apply`/`match` 值、重复或�
 crates/
   skillfs-core/   parser, store, views, compiler, env, watcher
   skillfs-fuse/   FUSE 文件系统与 POSIX passthrough 层
-  skillfs-cli/    mount / stop / classify / validate / list
+  skillfs-cli/    mount / stop / explain / classify / validate / list / tools
 container/        Sidecar 镜像：Dockerfile、entrypoint、preflight、mount probe
 deploy/kubernetes/  Kubernetes Sidecar manifest 与示例 Skill source
 docs/specs/       实现规格
@@ -423,6 +438,12 @@ scripts/          build.sh、test.sh 与可选 POSIX harness
   - 验证 `skill-discover` 提供的路径可读取 secondary skills。
   - 验证 skill 目录中物理文件的 passthrough read。
   - 验证通过 `SIGTERM` 干净卸载。
+- [用 Hermes 验证挂载的插件（可选）](docs/testing/plugin-consumers_zh.md)
+- [公开插件兼容性测试](docs/testing/plugin-corpus_zh.md)。
+  [工作流](https://github.com/agentic-os-org/ANOLISA/actions/workflows/skillfs-plugin-compatibility.yaml)
+  每周在 `main` 上运行。手动检查时，选择 `main` 分支并点击 **Run workflow**。
+  从运行页面下载 `skillfs-plugin-compatibility`，查看每个包的测试结果。
+  兼容性检查失败时也会保留日志。
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - 可选 external POSIX harness；普通 `cargo test` 不依赖它。
 

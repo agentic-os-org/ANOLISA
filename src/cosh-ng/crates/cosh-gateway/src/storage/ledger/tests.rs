@@ -3521,6 +3521,82 @@ fn runtime_input_expiry_and_stale_fence_fail_without_dispatch() {
 }
 
 #[test]
+fn pending_runtime_input_transition_rejects_timestamp_before_record() {
+    let mut store = SqliteTaskStore::open_in_memory().unwrap();
+    let actor_id = ActorId::new();
+    let run_id = RunId::new();
+    let task_id = create_task(&mut store, &actor_id, &run_id);
+    let lease = acquire_lease(
+        &mut store,
+        &actor_id,
+        &task_id,
+        &run_id,
+        "stale-cancel-input-lease",
+        2,
+        200,
+    );
+    let binding = runtime_binding(&task_id, &run_id, lease.generation);
+    store
+        .bind_runtime(
+            &command(&actor_id, "stale-cancel-input-bind", '8', 3),
+            &binding,
+            &lease,
+        )
+        .unwrap();
+    let request = runtime_input_request(&run_id);
+    store
+        .record_runtime_input_request(
+            &command(&actor_id, "stale-cancel-input-record", '9', 4),
+            &request,
+            100,
+            &binding.binding_id,
+            &binding.runtime_instance_id,
+            binding.runtime_generation,
+            1,
+            &lease,
+        )
+        .unwrap();
+    append_task_event(
+        &mut store,
+        &actor_id,
+        &task_id,
+        5,
+        "stale-cancel-input-cancel-request",
+        5,
+        TaskEvent::CancellationRequested {
+            run_id: run_id.clone(),
+            cause: cosh_gateway_contracts::task::CancelReason::UserRequested,
+        },
+    );
+    assert!(matches!(
+        store.cancel_runtime_input_request(
+            &command(&actor_id, "stale-cancel-input-stale", 'a', 3),
+            request.request_id(),
+            1,
+        ),
+        Err(StoreError::LedgerConflict { .. })
+    ));
+    let pending = store
+        .load_runtime_input_request(request.request_id())
+        .unwrap();
+    assert_eq!(pending.state, RuntimeInputRequestState::Pending);
+    assert_eq!(pending.revision, 1);
+    assert_eq!(pending.updated_at_ms, 4);
+    let LedgerOutcome::Applied(cancelled) = store
+        .cancel_runtime_input_request(
+            &command(&actor_id, "stale-cancel-input-cancel", 'b', 5),
+            request.request_id(),
+            1,
+        )
+        .unwrap()
+    else {
+        panic!("input cancellation at a monotonic timestamp must converge")
+    };
+    assert_eq!(cancelled.state, RuntimeInputRequestState::Cancelled);
+    assert_eq!(cancelled.updated_at_ms, 5);
+}
+
+#[test]
 fn task_cancel_or_suspend_wins_before_runtime_input_dispatch_start() {
     for winner in ["cancel", "suspend"] {
         let mut store = SqliteTaskStore::open_in_memory().unwrap();

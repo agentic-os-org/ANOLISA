@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use crate::engine::run_regex_rules_for_inputs;
 use crate::errors::CodeScanError;
-use crate::extractor::{extract_inline_code, extract_python_shell_commands};
+use crate::extractor::{extract_all_inline_code, extract_python_shell_commands};
 use crate::findings::{Finding, Verdict, build_summary, compute_verdict, merge_findings};
 use crate::rules::{Language, load_rules};
 use crate::run_regex_rules;
@@ -25,10 +25,12 @@ pub(crate) const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The mode literal that selects the LLM engine.
 ///
-/// Dispatch is exact-match, exactly as V1: only this literal selects the LLM
-/// path, and every other value — a misspelling, a different case — falls
-/// through to regex.
+/// Dispatch is exact-match: only `regex` and `llm` are served, and any other
+/// value is rejected rather than falling through to regex.
 const LLM_MODE: &str = "llm";
+
+/// The mode literal that selects the regex engine.
+const REGEX_MODE: &str = "regex";
 
 /// Outcome of one scan, serialized to the wire contract V1 established.
 ///
@@ -81,8 +83,8 @@ impl ScanResult {
 /// `Some`, only rules whose id appears in it are run; `None` runs the language's
 /// rules plus Bash rules for direct Python command literals. The action executor routes `"llm"` to the
 /// injected local-model client; this direct regex entry point returns its
-/// V1-compatible unavailable result for that mode. Any other value runs the
-/// regex engine.
+/// V1-compatible unavailable result for that mode. Only `"regex"` runs the
+/// regex engine; any other value is an error result naming the supported modes.
 ///
 /// Never returns `Err`: every failure is folded into an error [`ScanResult`],
 /// because the caller must always be able to act on a verdict.
@@ -102,16 +104,36 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
         );
     }
 
+    if mode != REGEX_MODE {
+        return ScanResult::error(
+            language,
+            elapsed_ms(start),
+            &CodeScanError::InvalidMode(mode.to_owned()),
+        );
+    }
+
     // Resolved before the pipeline runs so that a failure reports the language
     // actually scanned. V1 rebinds its `code`/`language` locals inside the try
     // block, so its error handler already sees the rewritten language.
-    let (target, language) = resolve_target(code, language);
-    let findings = scan_with_regex(&target, language, rules).and_then(|mut findings| {
-        if matches!(target, Cow::Owned(_)) {
+    let resolved = resolve_targets(code, language);
+    let language = resolved.language;
+    let findings = if resolved.has_inline {
+        (|| {
+            let mut findings = Vec::new();
+            for (target, target_language) in &resolved.targets {
+                let target_findings = scan_with_regex(target, *target_language, rules)?;
+                if findings.is_empty() {
+                    findings = target_findings;
+                } else {
+                    merge_findings(&mut findings, target_findings);
+                }
+            }
             merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
-        }
-        Ok(findings)
-    });
+            Ok(findings)
+        })()
+    } else {
+        scan_with_regex(code, language, rules)
+    };
 
     match findings {
         Ok(findings) => {
@@ -131,21 +153,47 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
     }
 }
 
-/// Returns the code and language that will actually be scanned.
+/// Returns every code snippet and language that will be scanned, together with
+/// the reported language and whether inline extraction occurred.
 ///
-/// A Bash command may wrap an inline interpreter call; rewriting code and
-/// language together is what makes a python-in-bash snippet report
-/// `language = python`. Nested interpreters are out of scope, matching V1.
-///
-/// Kept separate from the pipeline so the success and error paths cannot
-/// disagree about the language.
-fn resolve_target(code: &str, language: Language) -> (Cow<'_, str>, Language) {
-    if language == Language::Bash
-        && let Some((inline_code, inline_language)) = extract_inline_code(code)
-    {
-        return (Cow::Owned(inline_code), inline_language);
+/// A Bash command may wrap one or more inline interpreter calls; rewriting code
+/// and language together is what makes a python-in-bash snippet report
+/// `language = python`, while scanning every extracted snippet prevents a
+/// benign leading inline call from shadowing a dangerous trailing one.
+struct ResolvedTargets<'a> {
+    targets: Vec<(Cow<'a, str>, Language)>,
+    language: Language,
+    has_inline: bool,
+}
+
+fn resolve_targets(code: &str, language: Language) -> ResolvedTargets<'_> {
+    if language == Language::Bash {
+        let extracted = extract_all_inline_code(code);
+        if let Some((_, first_language)) = extracted.first() {
+            let first_language = *first_language;
+            let targets = extracted
+                .into_iter()
+                .map(|(inline_code, inline_language)| (Cow::Owned(inline_code), inline_language))
+                .collect();
+            return ResolvedTargets {
+                targets,
+                language: first_language,
+                has_inline: true,
+            };
+        }
     }
-    (Cow::Borrowed(code), language)
+    ResolvedTargets {
+        targets: vec![(Cow::Borrowed(code), language)],
+        language,
+        has_inline: false,
+    }
+}
+
+#[cfg(test)]
+fn resolve_target(code: &str, language: Language) -> (Cow<'_, str>, Language) {
+    let mut resolved = resolve_targets(code, language);
+    let (first_code, _) = resolved.targets.remove(0);
+    (first_code, resolved.language)
 }
 
 /// Loads the rule set for `language`, narrows it, and runs the regex engine.
@@ -164,7 +212,7 @@ fn scan_with_regex(
     }
     let mut findings = run_regex_rules(code, &rule_set, language)?;
     if language == Language::Python {
-        let commands = extract_python_shell_commands(code)?;
+        let commands = extract_python_shell_commands(code);
         if !commands.is_empty() {
             let mut shell_rules = load_rules(Language::Bash)?;
             if let Some(enabled) = rules {
@@ -247,13 +295,18 @@ mod tests {
     }
 
     #[test]
-    fn unknown_mode_falls_through_to_regex() {
-        // Only the literal "llm" selects the LLM path; a typo runs regex.
-        let typo = scan("rm -rf /tmp/test", Language::Bash, None, "Llm");
-        let regex = scan("rm -rf /tmp/test", Language::Bash, None, "regex");
-        assert_eq!(typo.ok, regex.ok);
-        assert_eq!(typo.verdict, regex.verdict);
-        assert_eq!(typo.findings, regex.findings);
+    fn unknown_mode_is_an_error_result() {
+        for mode in ["bogus", "", "Llm", "Regex", " llm "] {
+            let result = scan("rm -rf /tmp/test", Language::Bash, None, mode);
+            assert!(!result.ok, "{mode:?} must not run regex");
+            assert_eq!(result.verdict, Verdict::Error, "{mode:?}");
+            assert_eq!(
+                result.summary,
+                format!("scan error: invalid mode '{mode}'. Choose from: regex, llm"),
+                "{mode:?}"
+            );
+            assert!(result.findings.is_empty(), "{mode:?}");
+        }
     }
 
     #[test]
@@ -388,6 +441,31 @@ mod tests {
     }
 
     #[test]
+    fn inline_interpreter_variants_and_trailing_invocations_are_scanned() {
+        for code in [
+            r#"/usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"python3.11 -c "pickle.loads(data)""#,
+            r#"python3 -u -c "pickle.loads(data)""#,
+            r#"python3 -uc "pickle.loads(data)""#,
+            r#"echo ok;python3 -c "pickle.loads(data)""#,
+            r#"python3 -c "print(1)"; python3 -c "pickle.loads(data)""#,
+            r#"bash -c "echo ok" && python3 -c "pickle.loads(data)""#,
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "{code}: missing py-unsafe-deserialization in {:?}",
+                result.findings
+            );
+        }
+    }
+
+    #[test]
     fn harmless_inline_interpreters_still_pass() {
         for code in [
             r#"python3 -c "print(1)""#,
@@ -480,5 +558,134 @@ mod tests {
             json.starts_with("{\n  \"ok\":"),
             "unexpected layout: {json}"
         );
+    }
+
+    #[test]
+    fn large_python_input_keeps_deserialization_finding() {
+        // Regression for #11853: appending benign padding pushed a Python scan
+        // past a ~104 KiB extractor backtracking cliff, which failed the whole
+        // scan (`verdict=error`, `findings=[]`). The head hit must survive at the
+        // reported byte sizes, which straddle the failure point and both budget
+        // tiers.
+        let filler = "value = evaluate(expression)\nprint(result)\ntotal = sum(items)\n";
+        let hit = "pickle.loads(blob)\n";
+        for reps in [1674usize, 1675, 3000, 10000] {
+            let code = format!("{hit}{}", filler.repeat(reps));
+            let result = scan(&code, Language::Python, None, "regex");
+            assert!(
+                result.ok,
+                "reps={reps} len={} summary={}",
+                code.len(),
+                result.summary
+            );
+            assert_eq!(
+                result.verdict,
+                Verdict::Warn,
+                "reps={reps} len={}",
+                code.len()
+            );
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "reps={reps} len={} findings={:?}",
+                code.len(),
+                result
+                    .findings
+                    .iter()
+                    .map(|finding| &finding.rule_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_python_subprocess_keyword_arguments_match_first_position() {
+        for (first_pos, reordered, expected_rule) in [
+            (
+                "import subprocess\nsubprocess.run(args=\"rm -rf /\", shell=True)",
+                "import subprocess\nsubprocess.run(shell=True, args=\"rm -rf /\")",
+                "shell-recursive-delete",
+            ),
+            (
+                "import subprocess\nsubprocess.Popen(args=\"cat /etc/shadow\", shell=True)",
+                "import subprocess\nsubprocess.Popen(shell=True, args=\"cat /etc/shadow\")",
+                "shell-read-sensitive-file",
+            ),
+            (
+                r#"subprocess.call(args="rm -rf /", cwd="/tmp", shell=True)"#,
+                r#"subprocess.call(cwd="/tmp", shell=True, args="rm -rf /")"#,
+                "shell-recursive-delete",
+            ),
+            (
+                r#"subprocess.check_call(args="rm -rf /", env={"A": "1"}, shell=True)"#,
+                r#"subprocess.check_call(env={"A": "1"}, shell=True, args="rm -rf /")"#,
+                "shell-recursive-delete",
+            ),
+            (
+                r#"subprocess.check_output(args="cat /etc/shadow", shell=True)"#,
+                r#"subprocess.check_output(shell=True, args="cat /etc/shadow")"#,
+                "shell-read-sensitive-file",
+            ),
+            (
+                r#"os.popen(cmd="cat /etc/shadow", mode="r")"#,
+                r#"os.popen(mode="r", cmd="cat /etc/shadow")"#,
+                "shell-read-sensitive-file",
+            ),
+            (
+                r#"subprocess.getoutput(cmd="rm -rf /", encoding="utf-8")"#,
+                r#"subprocess.getoutput(encoding="utf-8", cmd="rm -rf /")"#,
+                "shell-recursive-delete",
+            ),
+            (
+                r#"subprocess.getstatusoutput(cmd="rm -rf /", encoding="utf-8")"#,
+                r#"subprocess.getstatusoutput(encoding="utf-8", cmd="rm -rf /")"#,
+                "shell-recursive-delete",
+            ),
+        ] {
+            let baseline = scan(first_pos, Language::Python, None, "regex");
+            let actual = scan(reordered, Language::Python, None, "regex");
+            assert!(actual.ok, "{reordered}: {}", actual.summary);
+            assert_eq!(actual.language, Language::Python, "{reordered}");
+            assert_eq!(actual.verdict, Verdict::Warn, "{reordered}");
+            assert_eq!(actual.verdict, baseline.verdict, "{reordered}");
+            assert_eq!(actual.findings, baseline.findings, "{reordered}");
+            assert_eq!(actual.summary, baseline.summary, "{reordered}");
+            assert!(
+                actual
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == expected_rule),
+                "{reordered}: missing {expected_rule} in {:?}",
+                actual.findings
+            );
+        }
+
+        let inline = scan(
+            r#"python3 -c 'import subprocess; subprocess.run(shell=True, args="rm -rf /")'"#,
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert!(inline.ok, "{}", inline.summary);
+        assert_eq!(inline.language, Language::Python);
+        assert_eq!(inline.verdict, Verdict::Warn);
+        assert!(
+            inline
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell-recursive-delete")
+        );
+
+        let non_matching = scan(
+            r#"subprocess.run(shell=True, my_args="rm -rf /")"#,
+            Language::Python,
+            None,
+            "regex",
+        );
+        assert!(non_matching.ok);
+        assert_eq!(non_matching.verdict, Verdict::Pass);
+        assert_eq!(non_matching.findings, []);
     }
 }

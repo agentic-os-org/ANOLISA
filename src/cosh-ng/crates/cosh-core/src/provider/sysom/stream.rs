@@ -63,6 +63,8 @@ enum SysomStreamError {
     ToolIdentityMissing { index: u32 },
     /// A later frame reported a different `id` or `function.name` for the index.
     ToolIdentityChanged { index: u32 },
+    /// `function` was present but not an object (or null).
+    FunctionWrongType { index: u32 },
     /// `function.arguments` was present but not a string.
     ArgumentsWrongType { index: u32 },
     /// Cumulative tool arguments stopped extending their previous snapshot.
@@ -142,6 +144,9 @@ impl std::fmt::Display for SysomStreamError {
             ),
             Self::ArgumentsWrongType { index } => {
                 write!(f, "SysOM stream: tool {index} arguments were not a string")
+            }
+            Self::FunctionWrongType { index } => {
+                write!(f, "SysOM stream: tool {index} function was not an object")
             }
             Self::ArgumentsRewritten {
                 index,
@@ -264,6 +269,17 @@ fn parse_sysom_sse_events(
     }
 
     if event_type != "OK" || data_str.trim().is_empty() {
+        if state.structured_failures && serde_json::from_str::<Value>(block).is_ok() {
+            state.stream_ended = true;
+            let failure =
+                super::failure::json_response_failure(block.as_bytes(), DispatchState::Unknown);
+            tracing::warn!(
+                code = failure.code,
+                request_id = failure.request_id.as_deref(),
+                "SysOM returned JSON instead of a model stream"
+            );
+            return Ok(vec![GenerateEvent::ProviderFailure(failure)]);
+        }
         return Ok(Vec::new());
     }
 
@@ -397,9 +413,18 @@ fn collect_tool_events(
             },
         };
 
+        // A missing or null `function` is "no snapshot in this frame", but a
+        // present non-object would hide both the name and the arguments behind
+        // `Value::get`, letting EOF close the tool call with incomplete input.
+        let function = match entry.get("function") {
+            None | Some(Value::Null) => None,
+            Some(function @ Value::Object(_)) => Some(function),
+            Some(_) => return Err(SysomStreamError::FunctionWrongType { index }),
+        };
+
         // As with `content`, a missing or empty arguments field is "no snapshot
         // in this frame" rather than a snapshot that shrank to nothing.
-        let arguments = match entry.get("function").and_then(|f| f.get("arguments")) {
+        let arguments = match function.and_then(|f| f.get("arguments")) {
             None | Some(Value::Null) => None,
             Some(Value::String(args)) if args.is_empty() => None,
             Some(Value::String(args)) => Some(args.as_str()),
@@ -407,7 +432,7 @@ fn collect_tool_events(
         };
 
         let id = identity_field(entry.get("id"), index)?;
-        let name = identity_field(entry.get("function").and_then(|f| f.get("name")), index)?;
+        let name = identity_field(function.and_then(|f| f.get("name")), index)?;
 
         match state.tool_mut(index) {
             // Core keys tool results by id and dispatches by name, so a slot that
@@ -469,6 +494,14 @@ fn collect_tool_events(
 /// Terminal events for a stream that reached EOF without an explicit failure:
 /// close every open tool call, then report usage, then end the message.
 fn sysom_eof_events(state: &mut SseParseState) -> Vec<GenerateEvent> {
+    if state.structured_failures && state.last_content.is_empty() && state.tools.is_empty() {
+        state.stream_ended = true;
+        return vec![GenerateEvent::ProviderFailure(super::failure::fixed(
+            "Sysom.InvalidResponse",
+            ProviderFailureKind::Other,
+            DispatchState::Unknown,
+        ))];
+    }
     let mut events = Vec::new();
     for tool in &mut state.tools {
         if !tool.ended {
@@ -859,5 +892,7 @@ fn line_end_at(buf: &[u8], position: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-#[path = "stream/tests.rs"]
-mod tests;
+library_tests! {
+    #[path = "stream/tests.rs"]
+    mod tests;
+}

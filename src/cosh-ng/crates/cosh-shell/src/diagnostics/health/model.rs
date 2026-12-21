@@ -253,6 +253,7 @@ pub(crate) enum HealthFactSource {
     ProcLoadavg,
     ProcMeminfo,
     DfP,
+    Statfs,
     JournalctlK,
     Dmesg,
     Systemctl,
@@ -400,6 +401,7 @@ pub(crate) enum HealthMessageId {
     HealthTryInspectHighLoad,
     HealthTryInspectProcessMemory,
     HealthTryReviewUnavailableChecks,
+    HealthTryInspectSystemCapacity,
     HealthPromptAnalyzeMemoryPressure,
     HealthPromptCheckSwapPressure,
     HealthPromptCheckRecentOom,
@@ -408,13 +410,24 @@ pub(crate) enum HealthMessageId {
     HealthPromptInspectHighLoad,
     HealthPromptInspectProcessMemory,
     HealthPromptReviewUnavailableChecks,
+    HealthPromptInspectSystemCapacity,
     HealthInsightMemoryAvailableLow,
     HealthInsightDiskHigh,
+    HealthInsightMountReadonly,
     HealthInsightRecentOom,
     HealthInsightCpuLoadHigh,
     HealthInsightSwapPressure,
     HealthInsightServiceState,
     HealthInsightGeneric,
+    HealthInsightCgroupMemoryPressure,
+    HealthInsightPressureHigh,
+    HealthInsightConntrackCapacity,
+    HealthInsightExt4Error,
+    HealthInsightJournalError,
+    HealthInsightXfsShutdown,
+    HealthInsightBlockIoError,
+    HealthInsightHungTask,
+    HealthInsightSoftLockup,
     HealthUnavailablePermissionDenied,
     HealthUnavailableCommandMissing,
     HealthUnavailableTimeout,
@@ -426,10 +439,20 @@ pub(crate) enum HealthMessageId {
     HealthFindingMemoryAvailableLow,
     HealthFindingSwapPressure,
     HealthFindingDiskHigh,
+    HealthFindingMountReadonly,
     HealthFindingRecentOom,
     HealthFindingKernelPanic,
     HealthFindingServiceFailed,
     HealthFindingServiceInactive,
+    HealthFindingCgroupMemoryPressure,
+    HealthFindingPressureHigh,
+    HealthFindingConntrackCapacity,
+    HealthFindingExt4Error,
+    HealthFindingJournalError,
+    HealthFindingXfsShutdown,
+    HealthFindingBlockIoError,
+    HealthFindingHungTask,
+    HealthFindingSoftLockup,
     HealthFindingProviderUnconfigured,
     HealthFindingConfigUnavailable,
     HealthFindingHooksUntrusted,
@@ -450,10 +473,15 @@ pub(crate) enum HealthMessageId {
     HealthTryReasonServiceState,
     HealthTryReasonHighLoad,
     HealthTryReasonMissingCoreCheck,
+    HealthTryReasonSystemCapacity,
+    HealthFindingExt4ReadonlyRemount,
+    HealthTryInspectFilesystemEvent,
+    HealthPromptInspectFilesystemEvent,
 }
 
 impl HealthMessageId {
     pub(crate) fn to_i18n(self) -> crate::MessageId {
+        use crate::MessageId;
         match self {
             Self::HealthBannerTitle => crate::MessageId::HealthBannerTitle,
             Self::HealthBannerTryLabel => crate::MessageId::HealthBannerTryLabel,
@@ -484,6 +512,9 @@ impl HealthMessageId {
             Self::HealthTryReviewUnavailableChecks => {
                 crate::MessageId::HealthTryReviewUnavailableChecks
             }
+            Self::HealthTryInspectSystemCapacity => {
+                crate::MessageId::HealthTryInspectSystemCapacity
+            }
             Self::HealthPromptAnalyzeMemoryPressure => {
                 crate::MessageId::HealthPromptAnalyzeMemoryPressure
             }
@@ -500,15 +531,32 @@ impl HealthMessageId {
             Self::HealthPromptReviewUnavailableChecks => {
                 crate::MessageId::HealthPromptReviewUnavailableChecks
             }
+            Self::HealthPromptInspectSystemCapacity => {
+                crate::MessageId::HealthPromptInspectSystemCapacity
+            }
             Self::HealthInsightMemoryAvailableLow => {
                 crate::MessageId::HealthInsightMemoryAvailableLow
             }
             Self::HealthInsightDiskHigh => crate::MessageId::HealthInsightDiskHigh,
+            Self::HealthInsightMountReadonly => crate::MessageId::HealthInsightMountReadonly,
             Self::HealthInsightRecentOom => crate::MessageId::HealthInsightRecentOom,
             Self::HealthInsightCpuLoadHigh => crate::MessageId::HealthInsightCpuLoadHigh,
             Self::HealthInsightSwapPressure => crate::MessageId::HealthInsightSwapPressure,
             Self::HealthInsightServiceState => crate::MessageId::HealthInsightServiceState,
             Self::HealthInsightGeneric => crate::MessageId::HealthInsightGeneric,
+            Self::HealthInsightCgroupMemoryPressure => {
+                crate::MessageId::HealthInsightCgroupMemoryPressure
+            }
+            Self::HealthInsightPressureHigh => crate::MessageId::HealthInsightPressureHigh,
+            Self::HealthInsightConntrackCapacity => {
+                crate::MessageId::HealthInsightConntrackCapacity
+            }
+            Self::HealthInsightExt4Error => crate::MessageId::HealthInsightExt4Error,
+            Self::HealthInsightJournalError => crate::MessageId::HealthInsightJournalError,
+            Self::HealthInsightXfsShutdown => crate::MessageId::HealthInsightXfsShutdown,
+            Self::HealthInsightBlockIoError => crate::MessageId::HealthInsightBlockIoError,
+            Self::HealthInsightHungTask => crate::MessageId::HealthInsightHungTask,
+            Self::HealthInsightSoftLockup => crate::MessageId::HealthInsightSoftLockup,
             Self::HealthUnavailablePermissionDenied => {
                 crate::MessageId::HealthUnavailablePermissionDenied
             }
@@ -530,10 +578,29 @@ impl HealthMessageId {
             }
             Self::HealthFindingSwapPressure => crate::MessageId::HealthFindingSwapPressure,
             Self::HealthFindingDiskHigh => crate::MessageId::HealthFindingDiskHigh,
+            Self::HealthFindingMountReadonly => crate::MessageId::HealthFindingMountReadonly,
             Self::HealthFindingRecentOom => crate::MessageId::HealthFindingRecentOom,
             Self::HealthFindingKernelPanic => crate::MessageId::HealthFindingKernelPanic,
             Self::HealthFindingServiceFailed => crate::MessageId::HealthFindingServiceFailed,
             Self::HealthFindingServiceInactive => crate::MessageId::HealthFindingServiceInactive,
+            Self::HealthFindingCgroupMemoryPressure => {
+                crate::MessageId::HealthFindingCgroupMemoryPressure
+            }
+            Self::HealthFindingPressureHigh => crate::MessageId::HealthFindingPressureHigh,
+            Self::HealthFindingConntrackCapacity => {
+                crate::MessageId::HealthFindingConntrackCapacity
+            }
+            Self::HealthFindingExt4Error => crate::MessageId::HealthFindingExt4Error,
+            Self::HealthFindingExt4ReadonlyRemount => MessageId::HealthFindingExt4ReadonlyRemount,
+            Self::HealthTryInspectFilesystemEvent => MessageId::HealthTryInspectFilesystemEvent,
+            Self::HealthPromptInspectFilesystemEvent => {
+                MessageId::HealthPromptInspectFilesystemEvent
+            }
+            Self::HealthFindingJournalError => crate::MessageId::HealthFindingJournalError,
+            Self::HealthFindingXfsShutdown => crate::MessageId::HealthFindingXfsShutdown,
+            Self::HealthFindingBlockIoError => crate::MessageId::HealthFindingBlockIoError,
+            Self::HealthFindingHungTask => crate::MessageId::HealthFindingHungTask,
+            Self::HealthFindingSoftLockup => crate::MessageId::HealthFindingSoftLockup,
             Self::HealthFindingProviderUnconfigured => {
                 crate::MessageId::HealthFindingProviderUnconfigured
             }
@@ -570,6 +637,7 @@ impl HealthMessageId {
             Self::HealthTryReasonMissingCoreCheck => {
                 crate::MessageId::HealthTryReasonMissingCoreCheck
             }
+            Self::HealthTryReasonSystemCapacity => crate::MessageId::HealthTryReasonSystemCapacity,
         }
     }
 }

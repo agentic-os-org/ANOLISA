@@ -41,6 +41,11 @@ UNINSTALL_SH="$ADAPTER_DIR/opencode/scripts/uninstall.sh"
 PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 PLUGIN_LINK="$CONFIG_DIR/plugins/tokenless.js"
 
+detect_without_home() {
+    env -u HOME -u XDG_CONFIG_HOME -u OPENCODE_CONFIG_DIR -u TOKENLESS_OPENCODE_CONFIG_DIR \
+        OPENCODE_BIN="$FAKE_BIN/opencode" "$@" bash "$DETECT_SH"
+}
+
 if bash "$DETECT_SH" >/dev/null 2>&1; then
     detect_rc=0
 else
@@ -51,6 +56,18 @@ if [ "$detect_rc" -eq 1 ]; then
 else
     fail "detect returned $detect_rc before installation"
 fi
+
+for home_state in unset empty; do
+    home_env=()
+    if [ "$home_state" = empty ]; then home_env=(HOME=); fi
+    detect_rc=0
+    report="$(detect_without_home "${home_env[@]}" 2>&1)" || detect_rc=$?
+    if [ "$detect_rc" -eq 1 ] && [[ "$report" == *"plugin not installed"*"HOME is unset"* ]]; then
+        pass "detect reports missing config with $home_state HOME"
+    else
+        fail "detect returned $detect_rc with $home_state HOME: $report"
+    fi
+done
 
 if bash "$INSTALL_SH" >/dev/null; then
     pass "OpenCode plugin installation succeeds"
@@ -67,6 +84,15 @@ if bash "$DETECT_SH" >/dev/null; then
 else
     fail "detect did not recognize the installed plugin"
 fi
+for config_key in TOKENLESS_OPENCODE_CONFIG_DIR OPENCODE_CONFIG_DIR XDG_CONFIG_HOME; do
+    config_value="$CONFIG_DIR"
+    if [ "$config_key" = XDG_CONFIG_HOME ]; then config_value="${CONFIG_DIR%/opencode}"; fi
+    if report="$(detect_without_home "$config_key=$config_value" 2>&1)" && [[ "$report" == *"ready (1.2.3-test)"* ]]; then
+        pass "detect finds the plugin via $config_key without HOME"
+    else
+        fail "detect rejected $config_key without HOME: $report"
+    fi
+done
 if bash "$INSTALL_SH" >/dev/null; then
     pass "OpenCode plugin installation is idempotent"
 else
@@ -170,6 +196,50 @@ case "$present_output" in
     *"mkdir -p $CONFIG_DIR/plugins"*) fail "an existing plugin directory is still previewed as a creation" ;;
     *) pass "an existing plugin directory is not previewed as a creation" ;;
 esac
+
+# An executable living in a directory whose name contains spaces must still be
+# probed as a single shell word, both through an explicit OPENCODE_BIN override
+# and through PATH discovery. The plugin link is absent here, so a working probe
+# reports the stub version and exits 1 (detected, not installed) instead of
+# exiting 2 with "did not report a version".
+rm -f "$PLUGIN_LINK"
+SPACED_BIN_DIR="$SANDBOX/bin with spaces"
+mkdir -p "$SPACED_BIN_DIR"
+cp "$FAKE_BIN/opencode" "$SPACED_BIN_DIR/opencode"
+
+reports_stub_version() {
+    case "$1" in
+        *"(1.2.3-test)"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+spaced_override_output="$(OPENCODE_BIN="$SPACED_BIN_DIR/opencode" bash "$DETECT_SH" 2>&1)" && spaced_override_rc=0 || spaced_override_rc=$?
+if [ "$spaced_override_rc" -eq 1 ] && reports_stub_version "$spaced_override_output"; then
+    pass "detect probes an OPENCODE_BIN override in a directory with spaces"
+else
+    fail "detect returned $spaced_override_rc for a spaced OPENCODE_BIN override: $spaced_override_output"
+fi
+
+spaced_path_output="$(PATH="$SPACED_BIN_DIR:$PATH" bash "$DETECT_SH" 2>&1)" && spaced_path_rc=0 || spaced_path_rc=$?
+if [ "$spaced_path_rc" -eq 1 ] && reports_stub_version "$spaced_path_output"; then
+    pass "detect probes an opencode found in a PATH directory with spaces"
+else
+    fail "detect returned $spaced_path_rc for a spaced PATH directory: $spaced_path_output"
+fi
+
+bash "$INSTALL_SH" >/dev/null
+if OPENCODE_BIN="$SPACED_BIN_DIR/opencode" bash "$DETECT_SH" >/dev/null 2>&1; then
+    pass "detect reports a spaced OPENCODE_BIN override as ready once installed"
+else
+    fail "detect did not report ready for a spaced OPENCODE_BIN override"
+fi
+if PATH="$SPACED_BIN_DIR:$PATH" bash "$DETECT_SH" >/dev/null 2>&1; then
+    pass "detect reports a spaced PATH executable as ready once installed"
+else
+    fail "detect did not report ready for a spaced PATH executable"
+fi
+bash "$UNINSTALL_SH" >/dev/null
 
 echo ""
 echo "OpenCode adapter tests: $PASS passed, $FAIL failed"

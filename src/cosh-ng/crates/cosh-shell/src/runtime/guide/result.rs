@@ -71,6 +71,7 @@ impl ActionFacts {
 pub(crate) struct TaskOutcome {
     pub(crate) reason: EndReason,
     pub(crate) error: Option<String>,
+    pub(crate) oauth_pending_commit: crate::auth::oauth_task::PendingCommit,
     actions: BTreeMap<ActionKind, ActionFacts>,
     failures: BTreeMap<ActionKind, String>,
     unconfirmed: Vec<ActionKind>,
@@ -81,6 +82,7 @@ impl Default for TaskOutcome {
         Self {
             reason: EndReason::Done,
             error: None,
+            oauth_pending_commit: Default::default(),
             actions: BTreeMap::new(),
             failures: BTreeMap::new(),
             unconfirmed: Vec::new(),
@@ -89,6 +91,47 @@ impl Default for TaskOutcome {
 }
 
 impl TaskOutcome {
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.reason == EndReason::Done
+            && self.error.is_none()
+            && self.failures.is_empty()
+            && !self.oauth_pending_commit.is_pending()
+            && !self
+                .actions
+                .values()
+                .any(|facts| facts.committed || facts.partial || facts.unknown)
+            && self.unconfirmed.is_empty()
+    }
+
+    pub(crate) fn summary(history: &[Self], i18n: I18n) -> Option<String> {
+        let latest = history.last()?;
+        let id = if history.iter().any(Self::unconfirmed_any) {
+            MessageId::GuideWizardAiSummaryUnconfirmed
+        } else if history
+            .iter()
+            .any(|outcome| outcome.actions.values().any(|facts| facts.partial))
+        {
+            MessageId::GuideWizardAiSummaryPartial
+        } else if history.iter().any(|outcome| {
+            outcome.reason == EndReason::Failed
+                || outcome.error.is_some()
+                || !outcome.failures.is_empty()
+        }) {
+            MessageId::GuideWizardAiSummaryFailed
+        } else if history.iter().any(Self::committed_any) {
+            if latest.reason == EndReason::Cancelled {
+                MessageId::GuideWizardResultCancelled
+            } else {
+                MessageId::GuideWizardAiSummarySaved
+            }
+        } else if latest.reason == EndReason::Interrupted {
+            MessageId::GuideWizardResultInterrupted
+        } else {
+            MessageId::GuideWizardResultCancelledNone
+        };
+        Some(i18n.t(id).to_string())
+    }
+
     pub(crate) fn record(
         &mut self,
         kind: ActionKind,
@@ -131,8 +174,16 @@ impl TaskOutcome {
         self.actions.values().any(|facts| facts.committed)
     }
 
+    pub(crate) fn saved_any(&self) -> bool {
+        self.actions
+            .values()
+            .any(|facts| facts.committed || facts.partial)
+    }
+
     pub(crate) fn unconfirmed_any(&self) -> bool {
-        !self.unconfirmed.is_empty() || self.actions.values().any(|facts| facts.unknown)
+        self.oauth_pending_commit.is_pending()
+            || !self.unconfirmed.is_empty()
+            || self.actions.values().any(|facts| facts.unknown)
     }
 
     fn kinds(&self, select: impl Fn(&ActionFacts) -> bool) -> Vec<ActionKind> {
@@ -157,6 +208,10 @@ impl TaskOutcome {
 
     /// Full result text: saved facts, unconfirmed facts, and the scope note.
     pub(crate) fn message(&self, i18n: I18n) -> String {
+        self.message_with_saved_context(i18n, false)
+    }
+
+    pub(crate) fn message_with_saved_context(&self, i18n: I18n, saved: bool) -> String {
         let mut parts = Vec::new();
         let committed = self.kinds(|facts| facts.committed);
         if !committed.is_empty() {
@@ -188,8 +243,32 @@ impl TaskOutcome {
                 &[("actions", &Self::joined(i18n, &unknown))],
             ));
         }
-        if parts.is_empty() {
-            parts.push(i18n.t(MessageId::GuideWizardResultNone).to_string());
+        if self.oauth_pending_commit.is_pending() {
+            parts.push(
+                crate::auth::oauth_task::commit_result_message(
+                    false,
+                    false,
+                    i18n.language() == crate::config::Language::ZhCn,
+                )
+                .into(),
+            );
+        }
+        let cancelled_without_change = self.reason == EndReason::Cancelled && parts.is_empty();
+        if parts.is_empty()
+            && self.failures.is_empty()
+            && self.error.is_none()
+            && self.reason != EndReason::Failed
+        {
+            parts.push(
+                i18n.t(if cancelled_without_change && saved {
+                    MessageId::GuideWizardResultCancelled
+                } else if cancelled_without_change {
+                    MessageId::GuideWizardResultCancelledNone
+                } else {
+                    MessageId::GuideWizardResultNone
+                })
+                .to_string(),
+            );
         }
         for (kind, error) in &self.failures {
             parts.push(i18n.format(
@@ -204,15 +283,19 @@ impl TaskOutcome {
             ));
         }
         match self.reason {
-            EndReason::Cancelled => {
+            EndReason::Cancelled if !cancelled_without_change => {
                 parts.push(i18n.t(MessageId::GuideWizardResultCancelled).to_string())
             }
             EndReason::Interrupted => {
                 parts.push(i18n.t(MessageId::GuideWizardResultInterrupted).to_string())
             }
-            EndReason::Done | EndReason::Failed => {}
+            EndReason::Done | EndReason::Failed | EndReason::Cancelled => {}
         }
-        if self.committed_any() || !partial.is_empty() || self.unconfirmed_any() {
+        if committed.contains(&ActionKind::Configure)
+            && !partial.contains(&ActionKind::Configure)
+            && !unknown.contains(&ActionKind::Configure)
+            && !self.failures.contains_key(&ActionKind::Configure)
+        {
             parts.push(i18n.t(MessageId::GuideWizardResultScope).to_string());
         }
         parts.join(" ")
@@ -226,6 +309,17 @@ mod tests {
 
     fn i18n() -> I18n {
         I18n::new(Language::EnUs)
+    }
+
+    #[test]
+    fn cancel_without_any_change_does_not_claim_kept_changes() {
+        let outcome = TaskOutcome {
+            reason: EndReason::Cancelled,
+            ..Default::default()
+        };
+        let message = outcome.message(i18n());
+        assert!(message.contains("No configuration changed."), "{message}");
+        assert!(!message.contains("saved changes are kept"), "{message}");
     }
 
     #[test]
@@ -355,6 +449,25 @@ mod tests {
                     "{text}"
                 );
             }
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn unknown_oauth_commit_never_claims_no_configuration_changed() {
+    for language in [crate::config::Language::EnUs, crate::config::Language::ZhCn] {
+        for reason in [EndReason::Done, EndReason::Cancelled, EndReason::Failed] {
+            let outcome = TaskOutcome {
+                reason,
+                oauth_pending_commit: crate::auth::oauth_task::PendingCommit::Unknown(None),
+                ..Default::default()
+            };
+            assert!(!outcome.is_quiet());
+            let text = outcome.message(I18n::new(language));
+            assert!(
+                !text.contains("No configuration changed") && !text.contains("未更改配置"),
+                "{text}"
+            );
         }
     }
 }

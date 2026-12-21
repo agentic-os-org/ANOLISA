@@ -39,6 +39,11 @@ SQLite 为唯一活跃输出时会立即保存已经完成的调用。默认 Log
 的 session ID 与完整事件 JSON。FFI callback 和活跃的外部 exporter 仍在投递前等待 session 解析。
 每次调用都会检查输出门控，因此启用或恢复 Logtail 后，后续调用会恢复该等待。
 
+可选的 [AW 审计导入](integrations.md#aw-执行审计)将公共执行对象和链游标保存在
+`aw-audit/audit.db`。数据库文件由导入用户私有，主文件上限为 64 MiB，随库保留
+SQLite WAL 文件。达到上限时保留已有游标并报告写入失败，常规保留策略不会清理
+该投影。
+
 ## 保留与容量上限
 
 `trajectories.db` 通过 `source_session_states` 保存 Hermes 扫描指纹，按采集会话 ID、来源和
@@ -194,7 +199,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://<host>:7396/api/sessions
 | 服务 | `GET /health`、`GET /metrics`、`GET /api/docs` | 存活探测、Prometheus 指标、路由清单（`/health` 与 `/metrics` 仅本机可访问） |
 | 认证 | `GET /api/auth/status`、`GET /api/auth/verify`、`POST /api/auth/login` | 认证状态、能力列表、令牌换 cookie |
 | 会话与调用 | `GET /api/sessions`、`GET /api/sessions/{id}/traces`、`GET /api/sessions/{id}/resources`、`GET /api/traces/{id}`、`GET /api/conversations/{id}`、`POST /api/sessions/search` | 会话列表、会话内对话摘要（以 `conversation_id` 为键）与进程资源、按 response_id 的单次调用详情、语义搜索 |
-| 指标 | `GET /api/timeseries`、`GET /api/metrics/latency`、`GET /api/agent-names` | Token 时序、延迟分位、Agent 过滤项 |
+| 指标 | `GET /api/timeseries`、`GET /api/metrics/latency`、`GET /api/metrics/cache`、`GET /api/agent-names` | Token 时序、延迟分位、提示词缓存命中率与低命中原因（字段同 `agentsight cache --json`）、Agent 过滤项 |
 | 中断 | `GET /api/interruptions`、`/count`、`/stats`、`/session-counts`、`/conversation-counts`、`POST /api/interruptions/{id}/resolve` | 排查与关闭 |
 | Agent 健康 | `GET /api/agent-health`、`DELETE /api/agent-health/{pid}`、`POST /api/agent-health/{pid}/restart` | 实时状态与恢复动作 |
 | Tokenless 记录 | `POST /api/tokenless/refresh`、`GET /api/tokenless/records`、`GET /api/tokenless/records/{cache_id}` | 刷新已保存统计、列出元数据和读取详情；内容需显式指定 `include_content=true`。三条路由即使来自 loopback 也需要 Dashboard 凭据 |
@@ -309,7 +314,8 @@ sudo systemctl start agentsight.service
   返回 `trajectory`、`scope`、`step_snapshots`、`unassigned`、`association` 与
   `completeness`；未解析工作区时 `scope: null`。兼容性检查失败时保留 `trajectory`，
   返回 `scope: null`、`restore_enabled: false` 和空的 `step_snapshots`。把 `completeness.next_cursor` 作为
-  `cursor` 继续读取，各页共享 Step 边界和 `as_of`；轨迹版本变化时需重新查询。
+  `cursor` 继续读取，各页共享 Step 边界和 `as_of`。游标对应的快照页已变化时返回 `409`，
+  需重新查询。不支持的 `kind` 或格式无效的 `cursor` 返回 `400`。轨迹不存在时返回 `404`。
   首 Step 之前或截止时刻及之后的快照仅保留在 `unassigned` 诊断中，不生成 Step 按钮。
 - `POST /api/ws-ckpt/diff`：请求体为
   `{"workspace":"<WS_ID>","snapshot_id":"<FULL_ID>"}`。返回文件级 `changes`、权威

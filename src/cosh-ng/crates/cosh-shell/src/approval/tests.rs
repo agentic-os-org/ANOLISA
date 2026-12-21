@@ -5,6 +5,7 @@ use crate::approval::handoff::{
     fallback_bash_execution_path, raw_bash_command, trust_key_from_command,
     trusted_command_from_request, ApprovedBashExecutionPath,
 };
+use crate::approval::provider::provider_approval_response;
 use crate::approval::requests::{approval_request_from_governed_event, record_approval_requests};
 use crate::approval::resolution::{
     apply_approval_decision, approval_outcome_for_request, approval_resolution_agent_request,
@@ -506,7 +507,7 @@ fn provider_shell_permission_missing_command_is_blocked() {
         approval_outcome_for_request(&state, &decision.request),
         ApprovalOutcome::ProviderApprovalResponse
     );
-    let response = provider_approval_response(&decision.request, "ctrl-1");
+    let response = provider_approval_response(&decision.request, "ctrl-1", false);
     assert!(matches!(
         response.decision,
         ApprovalDecision::Deny { ref message }
@@ -534,7 +535,7 @@ fn provider_shell_permission_multiline_command_is_blocked() {
     assert!(!decision.run_approved_tool);
     queue_approved_shell_handoff(&mut state, &decision.request);
     assert!(state.control.shell_handoff().approved_is_empty());
-    let response = provider_approval_response(&decision.request, "ctrl-1");
+    let response = provider_approval_response(&decision.request, "ctrl-1", false);
     assert!(matches!(
         response.decision,
         ApprovalDecision::Deny { ref message }
@@ -555,7 +556,7 @@ fn provider_shell_permission_double_quoted_newline_block_carries_rewrite_hint() 
     let decision = apply_approval_decision(&mut state, 0, ApprovalCommandKind::Approve)
         .expect("approval decision");
     assert_eq!(decision.request.status, ApprovalRequestStatus::Blocked);
-    let response = provider_approval_response(&decision.request, "ctrl-1");
+    let response = provider_approval_response(&decision.request, "ctrl-1", false);
     assert!(matches!(
         response.decision,
         ApprovalDecision::Deny { ref message }
@@ -580,7 +581,7 @@ fn provider_shell_permission_handoff_block_hints_cover_each_validation_arm() {
         let decision = apply_approval_decision(&mut state, 0, ApprovalCommandKind::Approve)
             .expect("approval decision");
         assert_eq!(decision.request.status, ApprovalRequestStatus::Blocked);
-        let response = provider_approval_response(&decision.request, "ctrl-1");
+        let response = provider_approval_response(&decision.request, "ctrl-1", false);
         assert!(
             matches!(
                 response.decision,
@@ -831,7 +832,80 @@ fn non_shell_provider_permission_approval_stays_provider_owned() {
         approval_outcome_for_request(&state, &decision.request),
         ApprovalOutcome::ProviderApprovalResponse
     );
-    let response = provider_approval_response(&decision.request, "ctrl-1");
+    let response = provider_approval_response(&decision.request, "ctrl-1", false);
+    assert!(matches!(response.decision, ApprovalDecision::Allow));
+}
+
+#[test]
+fn skill_approval_response_scope_matches_selected_action() {
+    for (kind, persistent) in [
+        (ApprovalCommandKind::Approve, false),
+        (ApprovalCommandKind::ApproveTurn, false),
+        (ApprovalCommandKind::AlwaysTrust, true),
+    ] {
+        let mut state = InlineState::default();
+        let governed = GovernedEvent {
+            policy_decision: GovernancePolicyDecision::NeedsUserApproval,
+            decision: GovernanceDecision::Display,
+            display_text: "approval required".to_string(),
+            reason: "needs user approval".to_string(),
+            auto_execute: false,
+            event: AgentEvent::ToolPermissionRequest {
+                run_id: "run-1".to_string(),
+                request_id: "ctrl-1".to_string(),
+                tool_name: "skill".to_string(),
+                tool_input: serde_json::json!({
+                    "action": "invoke",
+                    "name": "demo",
+                    "_skill_approval": {"preview": "Skill: demo"}
+                }),
+                tool_use_id: "toolu-1".to_string(),
+                hook_requires_approval: false,
+                audit_ref: None,
+            },
+        };
+        let request = approval_request_from_governed_event(
+            &state,
+            &governed,
+            None,
+            AgentRunOrigin::Standard,
+            false,
+        )
+        .expect("skill approval request");
+        assert_eq!(request.subject, "Skill");
+        state.approvals.requests.push(request);
+
+        let decision = apply_approval_decision(&mut state, 0, kind).expect("approval decision");
+        assert_eq!(decision.persist_skill_trust, persistent);
+        let response =
+            provider_approval_response(&decision.request, "ctrl-1", decision.persist_skill_trust);
+        if persistent {
+            assert!(matches!(response.decision, ApprovalDecision::AllowAlways));
+        } else {
+            assert!(matches!(response.decision, ApprovalDecision::Allow));
+        }
+    }
+}
+
+#[test]
+fn high_risk_skill_always_trust_is_downgraded_to_allow_once() {
+    let mut state = InlineState::default();
+    let mut request = provider_tool_request(
+        "Skill",
+        Some(serde_json::json!({
+            "action": "invoke",
+            "name": "demo",
+            "_skill_approval": {"preview": "Skill: demo"}
+        })),
+    );
+    request.risk = "high";
+    state.approvals.requests.push(request);
+
+    let decision = apply_approval_decision(&mut state, 0, ApprovalCommandKind::AlwaysTrust)
+        .expect("approval decision");
+    assert!(!decision.persist_skill_trust);
+    let response =
+        provider_approval_response(&decision.request, "ctrl-1", decision.persist_skill_trust);
     assert!(matches!(response.decision, ApprovalDecision::Allow));
 }
 
@@ -844,7 +918,7 @@ fn provider_approval_response_refreshes_active_run_idle_clock() {
         Some(serde_json::json!({ "file_path": "Cargo.toml" })),
     );
     request.status = ApprovalRequestStatus::Cancelled;
-    let response = provider_approval_response(&request, "ctrl-1");
+    let response = provider_approval_response(&request, "ctrl-1", false);
 
     assert!(respond_active_run_approval(&mut active_run, response));
     assert!(active_run.last_activity_at.elapsed() < Duration::from_secs(2));
@@ -1099,6 +1173,43 @@ fn provider_tool_request(
         hook_requires_approval: false,
         hook_warnings: Vec::new(),
     }
+}
+
+#[test]
+fn approval_output_command_uses_execution_binding_without_mutating_assessment() {
+    use crate::approval::requests::request_shell_output_command;
+    use crate::tools::command_risk_output::shell_output_facts;
+
+    for input in [
+        serde_json::json!({"command": "printenv TEST_SECRET"}),
+        serde_json::json!({"cmd": "printenv TEST_SECRET"}),
+        serde_json::json!("printenv TEST_SECRET"),
+        serde_json::json!({"command": "printenv TEST_SECRET", "cmd": "uptime"}),
+        serde_json::json!({"command": null, "cmd": "printenv TEST_SECRET"}),
+    ] {
+        for tool in ["Bash", "shell", "run_shell_command"] {
+            let mut request = provider_tool_request(tool, Some(input.clone()));
+            request.preview = "$ uptime".to_string();
+            let before = format!("{:?}", request);
+            let command = request_shell_output_command(&request).expect("bound command");
+            assert_eq!(command, "printenv TEST_SECRET");
+            assert!(shell_output_facts(&command).environment);
+            assert_eq!(format!("{:?}", request), before);
+        }
+    }
+    for input in [None, Some(serde_json::json!({"missing": "printenv"}))] {
+        let request = provider_tool_request("shell", input);
+        assert!(request_shell_output_command(&request).is_none());
+    }
+    let mut local = provider_tool_request("shell command", None);
+    local.kind = ApprovalRequestKind::ShellCommand;
+    local.request_id = None;
+    local.preview = "$ printenv TEST_SECRET".to_string();
+    assert_eq!(
+        request_shell_output_command(&local).as_deref(),
+        Some("printenv TEST_SECRET")
+    );
+    assert!(request_shell_output_command(&provider_tool_request("Read", None)).is_none());
 }
 
 fn active_run_for_approval_test() -> (std::path::PathBuf, ActiveAgentRun) {

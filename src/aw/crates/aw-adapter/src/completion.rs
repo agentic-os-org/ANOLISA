@@ -73,16 +73,29 @@ pub fn result_status(adapter: &str, event: &Value) -> Option<&'static str> {
             Some("PostToolUse") if result["isError"] == true || result["is_error"] == true => {
                 Some("error")
             }
-            // Both SDKs and Qoder reserve this seam for a returned tool result.
+            // Normalized error flags can carry the outcome without a duplicate native result.
             Some("PostToolUse")
-                if event["native"]
-                    .get("tool_response")
-                    .is_some_and(|result| !result.is_null()) =>
+                if result["isError"] == false
+                    || result["is_error"] == false
+                    || event["native"]
+                        .get("tool_response")
+                        .is_some_and(|result| !result.is_null()) =>
             {
                 Some("success")
             }
             _ => None,
         },
+        "hermes"
+            if matches!(
+                event["native"]["hook_event_name"].as_str(),
+                Some("transform_tool_result" | "post_tool_call")
+            ) =>
+        {
+            hermes_result_status(&event["native"])
+        }
+        "codex" if event["native"]["hook_event_name"] == "PostToolUse" => {
+            codex_result_status(result, &event["native"])
+        }
         "openclaw" if event["native"]["hook"] == "after_tool_call" => {
             let native = &event["native"]["event"];
             if native["error"].is_string()
@@ -103,6 +116,81 @@ pub fn result_status(adapter: &str, event: &Value) -> Option<&'static str> {
         },
         _ => None,
     }
+}
+
+/// Public audit can identify a completed Codex callback even when its text has no exit status.
+pub fn audit_result_status(adapter: &str, event: &Value) -> Option<&'static str> {
+    result_status(adapter, event).or_else(|| {
+        (adapter == "codex"
+            && event["name"] == "tool.after"
+            && event["native"]["hook_event_name"] == "PostToolUse"
+            && event["native"]["tool_response"].is_string())
+        .then_some("unknown")
+    })
+}
+
+pub(crate) fn hermes_result_status(native: &Value) -> Option<&'static str> {
+    match native["extra"]["status"].as_str()? {
+        "ok" => Some("success"),
+        "error" => Some("error"),
+        "blocked" => Some("denied"),
+        "cancelled" | "interrupted" => Some("interrupted"),
+        _ => None,
+    }
+}
+
+/// Classify the original Codex response before decoding any text slot.
+pub(crate) fn codex_result_status(result: &Value, native: &Value) -> Option<&'static str> {
+    let response = &native["tool_response"];
+    let source = if response.is_null() { result } else { response };
+    let exit_code = source["exit_code"].as_i64();
+    let camel_exit_code = source["exitCode"].as_i64();
+    if source["interrupted"] == true {
+        Some("interrupted")
+    } else if source["isError"] == true
+        || source["is_error"] == true
+        || exit_code.is_some_and(|code| code != 0)
+        || camel_exit_code.is_some_and(|code| code != 0)
+    {
+        Some("error")
+    } else if source["isError"] == false
+        || source["is_error"] == false
+        || exit_code == Some(0)
+        || camel_exit_code == Some(0)
+        || codex_mcp_default_success(source, native)
+    {
+        Some("success")
+    } else {
+        None
+    }
+}
+
+fn codex_mcp_default_success(source: &Value, native: &Value) -> bool {
+    native["tool_name"]
+        .as_str()
+        .is_some_and(|name| name.starts_with("mcp__"))
+        && source["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().all(Value::is_object))
+        && source.get("isError").is_none()
+        && source.get("is_error").is_none()
+        && source.get("exit_code").is_none()
+        && source.get("exitCode").is_none()
+        && source.get("interrupted").is_none()
+}
+
+/// Outcome to compare with a manual completion report when a native callback is present.
+pub fn callback_result_status(adapter: &str, event: &Value) -> Option<&'static str> {
+    // These bridges identify the completion in the native envelope. The same
+    // result fields can carry unrelated business data in a framework-free RPC.
+    if matches!(
+        adapter,
+        "qwenpaw" | "agentscope" | "pi" | "deepseek-harness"
+    ) && event["native"]["event"] != event["name"]
+    {
+        return None;
+    }
+    result_status(adapter, event)
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -299,6 +387,181 @@ mod tests {
             assert_eq!(result_status("openclaw", &event), expected);
             event["name"] = json!("tool.before");
             assert_eq!(result_status("openclaw", &event), None);
+        }
+    }
+
+    #[test]
+    fn minimal_posttool_flags_preserve_failures_and_unknown_outcomes() {
+        for adapter in ["qoder", "qoder-sdk", "claude-sdk"] {
+            for (result, expected) in [
+                (json!({"isError":false}), Some("success")),
+                (json!({"is_error":false}), Some("success")),
+                (json!({"isError":true,"is_error":false}), Some("error")),
+                (json!({"isError":false,"is_error":true}), Some("error")),
+                (
+                    json!({"isError":false,"interrupted":true}),
+                    Some("interrupted"),
+                ),
+                (json!({"isError":"false"}), None),
+                (json!({"is_error":0}), None),
+                (json!({"isError":null}), None),
+                (json!({"status":"success"}), None),
+                (json!({}), None),
+                (Value::Null, None),
+            ] {
+                let mut event = json!({"name":"tool.after","tool":{"result":result},
+                    "native":{"hook_event_name":"PostToolUse"}});
+                assert_eq!(
+                    result_status(adapter, &event),
+                    expected,
+                    "{adapter}: {event}"
+                );
+                event["native"]["tool_response"] = Value::Null;
+                assert_eq!(
+                    result_status(adapter, &event),
+                    expected,
+                    "{adapter}: {event}"
+                );
+                event["native"]["hook_event_name"] = json!("unknown");
+                assert_eq!(result_status(adapter, &event), None);
+                event["native"]["hook_event_name"] = json!("PostToolUseFailure");
+                assert_eq!(result_status(adapter, &event), Some("error"));
+                event["tool"]["result"] = json!({"isError":false,"is_interrupt":true});
+                assert_eq!(result_status(adapter, &event), Some("interrupted"));
+                event["name"] = json!("tool.before");
+                assert_eq!(result_status(adapter, &event), None);
+            }
+        }
+        for (result, expected) in [
+            (json!({"isError":false,"exitCode":1}), "error"),
+            (json!({"isError":false,"signal":"SIGTERM"}), "interrupted"),
+        ] {
+            let event = json!({"name":"tool.after","tool":{"result":result},
+                "native":{"hook_event_name":"PostToolUse"}});
+            assert_eq!(result_status("qoder", &event), Some(expected));
+        }
+    }
+
+    #[test]
+    fn codex_posttool_uses_native_response_and_explicit_outcomes() {
+        for (response, expected) in [
+            (json!("hello"), None),
+            (json!(""), None),
+            (json!("OUTERR"), None),
+            (json!("Exit code: 0\n..."), None),
+            (json!({}), None),
+            (Value::Null, None),
+            (json!({"isError":false}), Some("success")),
+            (json!({"isError":true}), Some("error")),
+            (json!({"is_error":false}), Some("success")),
+            (json!({"is_error":true}), Some("error")),
+            (json!({"exit_code":0}), Some("success")),
+            (json!({"exit_code":7}), Some("error")),
+            (json!({"exitCode":0}), Some("success")),
+            (json!({"exitCode":7}), Some("error")),
+            (json!({"isError":false,"exit_code":1}), Some("error")),
+            (json!({"isError":true,"exitCode":0}), Some("error")),
+            (
+                json!({"interrupted":true,"exit_code":1}),
+                Some("interrupted"),
+            ),
+        ] {
+            let mut event = json!({"name":"tool.after","tool":{"result":response},
+                "native":{"hook_event_name":"PostToolUse"}});
+            assert_eq!(result_status("codex", &event), expected, "{event}");
+            event["native"]["tool_response"] = Value::Null;
+            assert_eq!(result_status("codex", &event), expected, "{event}");
+            if !response.is_null() {
+                event["native"]["tool_response"] = response;
+                event["tool"]["result"] = json!({"isError":expected == Some("success")});
+                assert_eq!(result_status("codex", &event), expected, "{event}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_status_requires_the_posttool_seam() {
+        let mut event = json!({"name":"tool.after","tool":{"result":{"isError":false}},
+            "native":{"tool_response":{"isError":false}}});
+        assert_eq!(callback_result_status("codex", &event), None);
+        for hook in ["PreToolUse", "PostToolUseFailure", "unknown"] {
+            event["native"]["hook_event_name"] = json!(hook);
+            assert_eq!(result_status("codex", &event), None, "{event}");
+            assert_eq!(callback_result_status("codex", &event), None, "{event}");
+        }
+        event["native"]["hook_event_name"] = json!("PostToolUse");
+        event["name"] = json!("tool.before");
+        assert_eq!(result_status("codex", &event), None);
+        event["name"] = json!("security.violation");
+        assert_eq!(result_status("codex", &event), Some("success"));
+    }
+
+    #[test]
+    fn codex_mcp_envelope_defaults_omitted_is_error_to_success() {
+        for (tool_name, response, expected) in [
+            (
+                "mcp__fixture__echo",
+                json!({"content":[{"type":"text","text":"ok"}]}),
+                Some("success"),
+            ),
+            (
+                "mcp__fixture__echo",
+                json!({"content":[],"structuredContent":{"ok":true}}),
+                Some("success"),
+            ),
+            (
+                "mcp__fixture__image",
+                json!({"content":[{"type":"image","data":"c2VjcmV0","mimeType":"image/png"}]}),
+                Some("success"),
+            ),
+            (
+                "mcp__fixture__echo",
+                json!({"content":[{"type":"text","text":"bad"}],"isError":true}),
+                Some("error"),
+            ),
+            (
+                "mcp__fixture__echo",
+                json!({"content":[{"type":"text","text":"bad"}],"isError":"false"}),
+                None,
+            ),
+            (
+                "mcp__fixture__echo",
+                json!({"content":[{"type":"text","text":"bad"}],"isError":null}),
+                None,
+            ),
+            (
+                "mcp__fixture__echo",
+                json!({"content":[{"type":"text","text":"bad"}],"is_error":0}),
+                None,
+            ),
+            (
+                "mcp__fixture__echo",
+                json!({"content":[{"type":"text","text":"bad"}],"exit_code":"0"}),
+                None,
+            ),
+            (
+                "mcp__fixture__echo",
+                json!({"content":[{"type":"text","text":"bad"}],"interrupted":"true"}),
+                None,
+            ),
+            ("mcp__fixture__echo", json!({"content":"plain"}), None),
+            ("mcp__fixture__echo", json!({"content":["plain"]}), None),
+            ("mcp__fixture__echo", json!({}), None),
+            ("mcp__fixture__echo", json!("plain"), None),
+            (
+                "Bash",
+                json!({"content":[{"type":"text","text":"ok"}]}),
+                None,
+            ),
+        ] {
+            let mut event = json!({
+                "name":"tool.after",
+                "tool":{"name":tool_name,"result":response},
+                "native":{"hook_event_name":"PostToolUse","tool_name":tool_name,"tool_response":response}
+            });
+            assert_eq!(result_status("codex", &event), expected, "{event}");
+            event["native"]["tool_response"] = Value::Null;
+            assert_eq!(result_status("codex", &event), expected, "{event}");
         }
     }
 

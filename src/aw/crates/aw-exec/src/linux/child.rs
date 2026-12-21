@@ -3,16 +3,34 @@
 use super::{io_error, POLL_INTERVAL};
 use crate::{CommandSpec, Error};
 use std::{
-    fs, io,
-    os::unix::process::CommandExt,
+    fs,
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
     path::Path,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-const CLEANUP_GRACE: Duration = Duration::from_secs(1);
 const MAX_SCAN_ENTRIES: usize = 65_536;
+
+// Runs after fork with a private socket and uses only async-signal-safe syscalls.
+fn admit_child(gate: RawFd) -> io::Result<()> {
+    let pid = (unsafe { libc::getpid() } as u32).to_ne_bytes();
+    let written = unsafe { libc::send(gate, pid.as_ptr().cast(), pid.len(), libc::MSG_NOSIGNAL) };
+    if written != pid.len() as isize {
+        return Err(io::Error::from_raw_os_error(libc::EPIPE));
+    }
+    let mut response: u8 = 0;
+    let count = unsafe { libc::read(gate, (&mut response as *mut u8).cast(), 1) };
+    if count != 1 || response != 1 {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok(())
+}
 
 pub(super) struct OwnedChild {
     child: Child,
@@ -21,14 +39,55 @@ pub(super) struct OwnedChild {
 
 impl OwnedChild {
     pub(super) fn spawn(spec: &CommandSpec) -> Result<Self, Error> {
-        Self::spawn_with_streams(spec, true)
+        Self::spawn_with_streams(spec, true, None)
     }
 
     pub(super) fn spawn_foreground(spec: &CommandSpec) -> Result<Self, Error> {
-        Self::spawn_with_streams(spec, false)
+        Self::spawn_with_streams(spec, false, None)
     }
 
-    fn spawn_with_streams(spec: &CommandSpec, piped: bool) -> Result<Self, Error> {
+    pub(super) fn spawn_gated(
+        spec: &CommandSpec,
+        admit: impl FnOnce(u32) -> bool + Send,
+    ) -> Result<Self, Error> {
+        let (gate, child_gate) =
+            UnixStream::pair().map_err(|error| io_error("launch gate", error))?;
+        gate.set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| io_error("launch gate", error))?;
+        child_gate
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .map_err(|error| io_error("launch gate", error))?;
+        let peer_fd = gate.as_raw_fd();
+        thread::scope(|scope| {
+            let mut gate = &gate;
+            let worker = thread::Builder::new()
+                .name("aw-launch-admission".into())
+                .spawn_scoped(scope, move || {
+                    let mut bytes = [0; 4];
+                    if gate.read_exact(&mut bytes).is_ok() && admit(u32::from_ne_bytes(bytes)) {
+                        let _ = gate.write_all(&[1]);
+                    }
+                    let _ = gate.shutdown(std::net::Shutdown::Write);
+                })
+                .map_err(|error| io_error("launch gate", error))?;
+            let result =
+                Self::spawn_with_streams(spec, false, Some((child_gate.as_raw_fd(), peer_fd)));
+            drop(child_gate);
+            worker.join().map_err(|_| {
+                io_error(
+                    "launch gate",
+                    io::Error::other("admission callback panicked"),
+                )
+            })?;
+            result
+        })
+    }
+
+    fn spawn_with_streams(
+        spec: &CommandSpec,
+        piped: bool,
+        gate: Option<(RawFd, RawFd)>,
+    ) -> Result<Self, Error> {
         let stream = || {
             if piped {
                 Stdio::piped()
@@ -50,6 +109,10 @@ impl OwnedChild {
                 // Close the race where the parent died before prctl.
                 if libc::getppid() as u32 != parent {
                     libc::_exit(127);
+                }
+                if let Some((gate, peer)) = gate {
+                    libc::close(peer);
+                    admit_child(gate)?;
                 }
                 Ok(())
             });
@@ -136,7 +199,7 @@ impl OwnedChild {
 
     pub(super) fn terminate(&self) -> io::Result<()> {
         self.signal(libc::SIGTERM)?;
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + crate::CHILD_TERMINATE_GRACE;
         while !self.observe_exit()? && Instant::now() < deadline {
             thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
         }
@@ -144,7 +207,7 @@ impl OwnedChild {
     }
 
     pub(super) fn cleanup(&mut self) -> io::Result<ExitStatus> {
-        let deadline = Instant::now() + CLEANUP_GRACE;
+        let deadline = Instant::now() + crate::CHILD_CLEANUP_GRACE;
         self.signal_group()?;
         loop {
             if Instant::now() >= deadline {
@@ -188,9 +251,10 @@ fn charge_scan(entries: &mut usize, deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
-fn group_state(path: &Path, group: u32) -> io::Result<Option<u8>> {
-    match fs::read(path) {
-        Ok(stat) => parse_group_state(&stat, group),
+// A process can be reaped between listing, opening and reading its procfs entries.
+fn pid_entry<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(entry) => Ok(Some(entry)),
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
                 || error.raw_os_error() == Some(libc::ESRCH) =>
@@ -199,6 +263,13 @@ fn group_state(path: &Path, group: u32) -> io::Result<Option<u8>> {
         }
         Err(error) => Err(error),
     }
+}
+
+fn group_state(path: &Path, group: u32) -> io::Result<Option<u8>> {
+    let Some(stat) = pid_entry(fs::read(path))? else {
+        return Ok(None);
+    };
+    parse_group_state(&stat, group)
 }
 
 fn parse_group_state(stat: &[u8], group: u32) -> io::Result<Option<u8>> {
@@ -225,9 +296,18 @@ fn parse_group_state(stat: &[u8], group: u32) -> io::Result<Option<u8>> {
 }
 
 fn group_stopped(group: u32, deadline: Instant) -> io::Result<bool> {
+    scan_group(fs::read_dir("/proc")?, group, deadline)
+}
+
+fn scan_group(
+    processes: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+    group: u32,
+    deadline: Instant,
+) -> io::Result<bool> {
     let mut scanned = 0;
-    for entry in fs::read_dir("/proc")? {
+    for entry in processes {
         charge_scan(&mut scanned, deadline)?;
+        // A failed root read can end the scan before we see any group members.
         let entry = entry?;
         if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
             continue;
@@ -238,15 +318,15 @@ fn group_stopped(group: u32, deadline: Instant) -> io::Result<bool> {
             Some(_) => return Ok(false),
         }
         // A zombie thread-group leader can still have running sibling threads.
-        let tasks = match fs::read_dir(entry.path().join("task")) {
-            Ok(tasks) => tasks,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(tasks) = pid_entry(fs::read_dir(entry.path().join("task")))? else {
+            continue;
         };
         for task in tasks {
-            charge_scan(&mut scanned, deadline)?;
+            let Some(task) = scan_task(task, &mut scanned, deadline)? else {
+                continue;
+            };
             if !matches!(
-                group_state(&task?.path().join("stat"), group)?,
+                group_state(&task.path().join("stat"), group)?,
                 None | Some(b'Z' | b'X')
             ) {
                 return Ok(false);
@@ -256,9 +336,60 @@ fn group_stopped(group: u32, deadline: Instant) -> io::Result<bool> {
     Ok(true)
 }
 
+fn scan_task(
+    task: io::Result<fs::DirEntry>,
+    scanned: &mut usize,
+    deadline: Instant,
+) -> io::Result<Option<fs::DirEntry>> {
+    charge_scan(scanned, deadline)?;
+    pid_entry(task)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_group_state;
+    use super::*;
+
+    #[test]
+    fn proc_root_read_errors_prevent_cleanup_verification() {
+        let deadline = Instant::now() + crate::CHILD_CLEANUP_GRACE;
+        for errno in [libc::ENOENT, libc::ESRCH, libc::EACCES] {
+            let entries = [Err(io::Error::from_raw_os_error(errno))];
+            let error = scan_group(entries, 123, deadline).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(errno));
+        }
+    }
+
+    #[test]
+    fn task_directory_open_and_iteration_skip_reaped_tasks() -> io::Result<()> {
+        let deadline = Instant::now() + crate::CHILD_CLEANUP_GRACE;
+        let mut scanned = MAX_SCAN_ENTRIES - 2;
+        for errno in [libc::ENOENT, libc::ESRCH] {
+            let error = || io::Error::from_raw_os_error(errno);
+            assert!(pid_entry::<fs::ReadDir>(Err(error()))?.is_none());
+            assert!(scan_task(Err(error()), &mut scanned, deadline)?.is_none());
+        }
+        let task = Err(io::Error::from_raw_os_error(libc::ESRCH));
+        let error = scan_task(task, &mut scanned, deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn task_directory_open_and_iteration_propagate_access_denial() {
+        let deadline = Instant::now() + crate::CHILD_CLEANUP_GRACE;
+        let mut scanned = 0;
+        let denied = || io::Error::from_raw_os_error(libc::EACCES);
+        assert_eq!(
+            pid_entry::<fs::ReadDir>(Err(denied())).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            scan_task(Err(denied()), &mut scanned, deadline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn proc_stat_accepts_retiring_tasks_and_non_utf8_names() {

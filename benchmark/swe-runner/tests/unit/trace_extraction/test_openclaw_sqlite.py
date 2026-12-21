@@ -23,10 +23,12 @@ is spelled ``total`` rather than ``totalTokens``.
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from swe_runner.trace_extraction import openclaw_sqlite
 from swe_runner.trace_extraction.openclaw_sqlite import (
     SqliteUsageError,
     build_usage_report,
@@ -121,6 +123,44 @@ def test_read_store_usage_sums_turns_and_defines_prompt_tokens_as_input_plus_cac
     assert usage.prompt_tokens == 4300
     assert usage.session_id == "session-1"
     assert usage.aggregate_agrees is True
+
+
+@pytest.mark.parametrize(("before", "after", "agrees"), [(11, 23, True), (23, 11, False)])
+def test_read_store_usage_compares_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: int, after: int, agrees: bool
+) -> None:
+    """A commit between queries must neither invent nor hide a disagreement."""
+    store = _write_store(
+        tmp_path / "store.sqlite",
+        turns=[{"input": 11, "output": 2, "cacheRead": 3}],
+        aggregate={"input": before, "output": 2, "cacheRead": 3, "total": before + 5},
+    )
+    read_turns = openclaw_sqlite._read_turns
+    with closing(sqlite3.connect(store)) as writer, monkeypatch.context() as patch:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+        def commit_after_turns(
+            connection: sqlite3.Connection, store_path: Path
+        ) -> tuple[str, list[openclaw_sqlite.TurnUsage]]:
+            result = read_turns(connection, store_path)
+            turn = _turn_event(input_tokens=23, output_tokens=2, cache_read=3)
+            aggregate = {"input": after, "output": 2, "cacheRead": 3, "total": after + 5}
+            event = json.dumps({"type": "model.completed", "data": {"usage": aggregate}})
+            with writer:
+                writer.execute("UPDATE transcript_events SET event_json = ? WHERE seq = 1", (turn,))
+                writer.execute("UPDATE trajectory_runtime_events SET event_json = ?", (event,))
+            return result
+
+        patch.setattr(openclaw_sqlite, "_read_turns", commit_after_turns)
+        usage = read_store_usage(store)
+
+    assert usage.input_tokens == 11
+    assert usage.aggregate_agrees is agrees
+    assert usage.reported is not None and usage.reported["input"] == before
+    latest = read_store_usage(store)
+    assert latest.input_tokens == 23
+    assert latest.aggregate_agrees is agrees
+    assert latest.reported is not None and latest.reported["input"] == after
 
 
 def test_read_store_usage_flags_a_disagreeing_aggregate_loudly(tmp_path: Path, caplog) -> None:
@@ -220,6 +260,26 @@ def test_read_profiles_usage_fails_when_a_profile_holds_several_stores(tmp_path:
         read_profiles_usage(tmp_path)
 
 
+@pytest.mark.parametrize("requested", ["run%20A", "run#A"])
+def test_build_usage_report_reads_the_literal_profile_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for root, input_tokens in [(Path(requested), 100), (Path("run A"), 9000)]:
+        usage = {"input": input_tokens, "output": 1, "cacheRead": 0}
+        _write_store(
+            _profile_store(root, "case"),
+            session_id=root.name,
+            turns=[usage],
+            aggregate=usage,
+        )
+
+    report = build_usage_report(arm="a", profiles_root=Path(requested))
+    assert report["instances"]["case"]["session_id"] == requested
+    assert report["totals"]["input_tokens"] == 100
+    assert report["instances"]["case"]["aggregate_agrees"] is True
+
+
 def test_build_usage_report_ships_the_metric_definition_with_the_totals(tmp_path: Path) -> None:
     """Prompt volume alone supports opposite readings; requests must ride along."""
     _write_store(
@@ -287,3 +347,23 @@ def test_required_billing_fields_never_become_fabricated_zeroes(
         connection.execute(f"UPDATE {table} SET event_json = ? WHERE event_json LIKE '%usage%'", (json.dumps(event),))
     with pytest.raises(SqliteUsageError, match="billing field"):
         read_store_usage(store)
+
+
+@pytest.mark.parametrize(("role", "session"), [("user", "session-1"), ("toolResult", "other")])
+def test_non_assistant_usage_is_not_a_billed_turn(tmp_path: Path, role: str, session: str) -> None:
+    store = _write_store(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 10, "output": 2, "cacheRead": 3}],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    message = {"role": role, "usage": {"input": 90, "output": 8, "cacheRead": 7}}
+    with sqlite3.connect(store) as connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+            (session, 2, json.dumps({"message": message}), "2026-07-28T00:00:02Z"),
+        )
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.prompt_tokens == 13
+    assert usage.aggregate_agrees is True

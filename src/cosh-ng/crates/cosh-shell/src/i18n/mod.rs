@@ -427,8 +427,61 @@ mod tests {
             MessageId::GuideWizardDetailHint as usize
         );
         assert_eq!(
-            MessageId::GuideWizardCleanupUnconfirmed as usize + 1,
-            MessageId::ALL.len()
+            MessageId::GuideWizardLoginPrivilegeDenied as usize + 1,
+            MessageId::AgentResponseTruncated as usize
+        );
+        assert_eq!(
+            MessageId::AgentResponseTruncated as usize + 1,
+            MessageId::HealthOomScopeCurrentCgroup as usize
+        );
+        assert_eq!(
+            MessageId::HealthEvidenceSoftLockup as usize + 1,
+            MessageId::HealthFindingExt4ReadonlyRemount as usize
+        );
+        assert_eq!(
+            MessageId::HealthPromptInspectFilesystemEvent as usize + 1,
+            MessageId::ApprovalRiskPhraseGitRepoConfigExecution as usize
+        );
+        assert_eq!(
+            MessageId::ApprovalRiskPhraseGitRepoConfigExecution as usize + 1,
+            MessageId::ApprovalCommandOutputUnredacted as usize
+        );
+        assert_eq!(
+            MessageId::GuideWizardLoginSummaryConflict as usize + 1,
+            MessageId::GuideWizardLoginSummaryRecoveryMissing as usize
+        );
+        assert_eq!(
+            MessageId::GuideAuthFieldKeys as usize + 1,
+            MessageId::GuideWizardLoginPrivilegeDenied as usize
+        );
+        assert_eq!(MessageId::ApprovalOutputScrollback as usize, 1191);
+        assert_eq!(
+            MessageId::ApprovalOutputScrollback as usize + 1,
+            MessageId::GuideWizardAskHint as usize
+        );
+        assert_eq!(
+            MessageId::GuideWizardAiSummaryFailed as usize + 1,
+            MessageId::GuideAuthPending as usize
+        );
+        assert_eq!(
+            MessageId::GuideAuthValidationUsage as usize + 1,
+            MessageId::ApprovalOutputEnvironment as usize
+        );
+        assert_eq!(
+            MessageId::ApprovalIrrecoverableWarningCompact as usize + 1,
+            MessageId::ApprovalHookNoticeSummary as usize
+        );
+        assert_eq!(
+            MessageId::ApprovalHookNoticeSummary as usize + 1,
+            MessageId::ApprovalHookNoticeCompact as usize
+        );
+        assert_eq!(
+            MessageId::ApprovalHookNoticeCompact as usize + 1,
+            MessageId::StartupLegacyBashNotice as usize
+        );
+        assert_eq!(
+            MessageId::StartupLegacyBashNotice as usize,
+            MessageId::ALL.len() - 1
         );
     }
 
@@ -459,6 +512,32 @@ mod tests {
             zh.t(MessageId::QuestionAnswerNotSentBody),
             "问题仍在等待回答，请重试或按 Ctrl+C 取消。"
         );
+        let zh_title = zh.t(MessageId::AuthProviderManagementQuestion);
+        assert!(zh_title.contains("服务管理"), "{zh_title}");
+        assert!(!zh_title.contains("Provider Management"), "{zh_title}");
+        assert!(
+            en.t(MessageId::AuthProviderManagementQuestion)
+                .contains("Provider Management"),
+            "{}",
+            en.t(MessageId::AuthProviderManagementQuestion)
+        );
+        let zh_delete = zh.t(MessageId::GuideAuthDeleteKeys);
+        assert!(zh_delete.contains("确认"), "{zh_delete}");
+        assert!(!zh_delete.contains("发送"), "{zh_delete}");
+        assert!(
+            en.t(MessageId::GuideAuthDeleteKeys)
+                .contains("Enter confirm"),
+            "{}",
+            en.t(MessageId::GuideAuthDeleteKeys)
+        );
+        let zh_field = zh.t(MessageId::GuideAuthFieldKeys);
+        assert!(zh_field.contains("输入"), "{zh_field}");
+        assert!(zh_field.contains("提交"), "{zh_field}");
+        assert!(!zh_field.contains("发送"), "{zh_field}");
+        let en_field = en.t(MessageId::GuideAuthFieldKeys);
+        assert!(en_field.starts_with("Type "), "{en_field}");
+        assert!(en_field.contains("Enter submit"), "{en_field}");
+        assert!(!en_field.contains("send"), "{en_field}");
     }
 
     #[test]

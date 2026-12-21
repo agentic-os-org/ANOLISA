@@ -43,7 +43,7 @@ original path that is missing after interrupted initialization. When recovery
 succeeds with migrated data or backups left for inspection, the JSON response
 remains `ok: true` and includes the daemon's message and locations in
 `meta.warning`; ordinary success omits that field. See the
-[ws-ckpt recovery guide](../../ws-ckpt/index.md#recovering-interrupted-initialization-and-stale-registrations)
+[ws-ckpt recovery guide](../../ws-ckpt/troubleshooting.md#recovering-interrupted-initialization-and-stale-registrations)
 for data sources and handling a missing live subvolume.
 
 ## Typical rollback flow

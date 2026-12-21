@@ -1,5 +1,5 @@
 use asc_foundation_types::{ResourceId, Revision};
-use asc_pap::{PapError, PapRepository};
+use asc_pap::{PapError, PapRepository, PolicySnapshotKind};
 use asc_policy_repository::*;
 use asc_policy_repository_sqlite::SqlitePolicyRepository;
 use asc_policy_types::{
@@ -213,7 +213,7 @@ fn credential_scope_release_responsibility_survives_restart_with_zero_or_last_bi
         let source = asc_policy_types::cedar::CedarPolicySource {
             schema: asc_policy_types::cedar::CedarSchemaReference {
                 schema_id: ResourceId::new("seccore.system").unwrap(),
-                revision: Revision::new(2).unwrap(),
+                revision: Revision::new(3).unwrap(),
             },
             text: r#"@modify("inject_credential")
 @real_token_file("/secure/github-real")
@@ -224,7 +224,7 @@ fn credential_scope_release_responsibility_survives_restart_with_zero_or_last_bi
 permit(principal, action == SecCore::Action::"network.send", resource is SecCore::HttpEndpoint)
 when { resource.host == "api.github.com" && context.input.method == "GET" && context.input.path like "/repos/*" };"#.into(),
         };
-        policy.credential_bindings = asc_policy_cedar::credential_rules(&source)
+        policy.credential_bindings = asc_policy_cedar::http::compile(&source)
             .unwrap()
             .into_iter()
             .map(|rule| asc_policy_types::policy::CredentialBinding {
@@ -408,6 +408,59 @@ fn strict_open_rejects_unknown_schema_and_preserves_files() {
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
         99
+    );
+}
+
+fn restore_v1_schema(db: &rusqlite::Connection) {
+    db.execute_batch(
+        "DROP TABLE cedar_source_history; DROP TABLE policy_generation; PRAGMA user_version=1",
+    )
+    .unwrap();
+}
+
+fn assert_v1_schema(db: &rusqlite::Connection) {
+    let state: (i64, bool) = db
+        .query_row(
+            "SELECT user_version, EXISTS(SELECT 1 FROM sqlite_schema WHERE name='policy_generation')
+             FROM pragma_user_version",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (1, false));
+}
+
+#[test]
+fn v1_schema_mismatch_rolls_back_until_the_database_is_repaired() {
+    use asc_policy_repository_sqlite::RepositoryError;
+
+    let dir = private_dir();
+    let path = dir.path().join("policy-state.db");
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    let saved = seed(&repo);
+    drop(repo);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    restore_v1_schema(&db);
+    db.execute_batch("CREATE TABLE extra AS SELECT 'kept' AS value")
+        .unwrap();
+    assert!(matches!(
+        SqlitePolicyRepository::open(&path),
+        Err(RepositoryError::Storage(StoreError::Incompatible))
+    ));
+    assert_v1_schema(&db);
+    let value: String = db
+        .query_row("SELECT value FROM extra", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(value, "kept");
+    db.execute("DROP TABLE extra", []).unwrap();
+    drop(db);
+
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    assert_eq!(repo.policy_generation().unwrap(), 0);
+    assert_eq!(
+        repo.get_binding_state(&saved.binding.spec.binding_id)
+            .unwrap(),
+        Some(saved)
     );
 }
 
@@ -1008,7 +1061,7 @@ fn cedar_snapshots_reload_after_update_delete_and_restart_using_their_saved_sche
     let pap = PapService::new(repo.clone());
     let source: PolicySource = serde_json::from_value(serde_json::json!({
         "language":"cedar", "content":{
-            "schema":{"schemaId":"seccore.system","revision":1},
+            "schema":{"schemaId":"seccore.system","revision":3},
             "text":"// Retain whitespace and original source.\nforbid(principal, action == SecCore::Action::\"file.write\", resource) when { resource.path == \"/protected\" };\n"
         }
     })).unwrap();
@@ -1058,7 +1111,7 @@ fn cedar_snapshots_reload_after_update_delete_and_restart_using_their_saved_sche
     let PolicySource::Cedar(saved) = &restored.binding.spec.policy.template else {
         panic!("saved Cedar policy must produce a PST");
     };
-    assert_eq!(saved.schema.revision.get(), 1);
+    assert_eq!(saved.schema.revision.get(), 3);
     assert_eq!(pst(saved).unwrap().policies.len(), 1);
     repo.delete_policy_revision(&current.policy_id, current.revision)
         .unwrap();
@@ -1068,7 +1121,7 @@ fn cedar_snapshots_reload_after_update_delete_and_restart_using_their_saved_sche
     assert_eq!(
         db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        1
+        3
     );
     let saved: String = db
         .query_row("SELECT spec_json FROM bindings", [], |r| r.get(0))
@@ -1089,10 +1142,10 @@ fn cedar_snapshots_reload_after_update_delete_and_restart_using_their_saved_sche
         unreachable!()
     };
     assert!(pst(&invalid).is_ok());
-    invalid.schema.revision = Revision::new(3).unwrap();
+    invalid.schema.revision = Revision::new(4).unwrap();
     assert!(matches!(
         pst(&invalid),
-        Err(asc_policy_cedar::CedarError::UnsupportedSchema { revision: 3, .. })
+        Err(asc_policy_cedar::CedarError::UnsupportedSchema { revision: 4, .. })
     ));
 }
 
@@ -1153,6 +1206,72 @@ fn legacy_policy_payloads_are_rejected_without_discarding_saved_responsibility()
 }
 
 #[test]
+fn upgrade_converts_legacy_subjects_and_preserves_pins_and_original_sources() {
+    use asc_policy_types::authoring::PolicySource;
+
+    let directory = private_dir();
+    let path = directory.path().join("policy-state.db");
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    let initial = seed(&repo);
+    let old = &initial.binding.spec.policy;
+    let current_revision = old.revision.checked_next().unwrap();
+    drop(repo);
+
+    let legacy = serde_json::json!({
+        "language": "cedar",
+        "content": {
+            "schema": {"schemaId": "seccore.system", "revision": 1},
+            "text": r#"forbid(principal, action == SecCore::Action::"file.read", resource)
+            when { principal has agent_type && principal.agent_type == "cosh" };"#,
+        },
+    })
+    .to_string();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    restore_v1_schema(&db);
+    db.execute(
+        "UPDATE policies SET last_allocated_revision=?2,
+         current_json=json_set(current_json, '$.revision', ?2, '$.template', json(?1))",
+        rusqlite::params![&legacy, current_revision.get()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE scopes SET assignment_json=json_set(assignment_json, '$.policySnapshots[0].template', json(?1))",
+        [&legacy],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE bindings SET spec_json=json_set(spec_json, '$.policy.template', json(?1))",
+        [&legacy],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let repo = SqlitePolicyRepository::open(&path).unwrap();
+        let current = repo
+            .get_policy(&old.policy_id, current_revision.checked_next().unwrap())
+            .unwrap();
+        let scope = repo
+            .get_scope(&initial.binding.spec.scope.scope_id)
+            .unwrap();
+        let binding = repo
+            .get_binding_state(&initial.binding.spec.binding_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding.binding.spec.policy, scope.policy_snapshots[0]);
+        assert_eq!(binding.binding.spec.policy.revision, old.revision);
+        for policy in [&current, &binding.binding.spec.policy] {
+            let PolicySource::Cedar(source) = &policy.template else {
+                panic!("expected Cedar")
+            };
+            assert_eq!(source.schema.revision.get(), 3);
+            assert!(source.text.contains("agentType"));
+            assert!(!source.text.contains("agent_type"));
+            assert_eq!(source.text.contains("ownerUid"), policy == &current);
+        }
+        assert_eq!(db.query_row("SELECT count(*) FROM cedar_source_history WHERE json_extract(source_json,'$.content.text') LIKE '%agent_type%'", [], |row| row.get::<_, u32>(0)).unwrap(), 2);
+    }
+}
+
+#[test]
 fn selected_current_policies_preserve_cedar_and_legacy_sources_across_reopen() {
     let dir = private_dir();
     let path = dir.path().join("policy-state.db");
@@ -1163,8 +1282,8 @@ fn selected_current_policies_preserve_cedar_and_legacy_sources_across_reopen() {
         let source: asc_policy_types::authoring::PolicySource =
             serde_json::from_value(serde_json::json!({
                 "language": "cedar", "content": {
-                    "schema": {"schemaId": "seccore.system", "revision": 1},
-                    "text": "permit(principal, action, resource);"
+                    "schema": {"schemaId": "seccore.system", "revision": 3},
+                    "text": "permit(principal is SecCore::Subject, action, resource);"
                 }
             }))
             .unwrap();
@@ -1208,5 +1327,340 @@ fn selected_current_policies_preserve_cedar_and_legacy_sources_across_reopen() {
     assert_eq!(
         repository.current_policies(&[native.policy_id, cedar.policy_id]),
         Err(PapError::NotFound)
+    );
+}
+
+fn principal_policy(id: &str) -> asc_policy_types::policy::PreparedPolicy {
+    serde_json::from_value(serde_json::json!({
+        "policyId":id, "revision":1, "policyName":"source",
+        "template":{"language":"cedar","content":{
+            "schema":{"schemaId":"seccore.system","revision":3},
+            "text":r#"forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource is SecCore::File) when {resource.path == "/secret"};"#
+        }}
+    })).unwrap()
+}
+
+#[test]
+fn committed_policy_set_generation_covers_both_snapshot_kinds_and_survives_reopen() {
+    let dir = private_dir();
+    let path = dir.path().join("policy-state.db");
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    assert_eq!(repo.policy_generation().unwrap(), 0);
+    let legacy = seed(&repo).binding.spec.policy;
+    assert_eq!(repo.policy_generation().unwrap(), 1);
+    let source = principal_policy("qoder");
+    repo.put_policy(&source).unwrap();
+    repo.put_policy(&source).unwrap();
+    let snapshot = repo.policy_snapshot(PolicySnapshotKind::Automatic).unwrap();
+    assert_eq!(snapshot.generation, 2);
+    assert_eq!(snapshot.policies.as_slice(), std::slice::from_ref(&source));
+    let snapshot = repo
+        .policy_snapshot(PolicySnapshotKind::AllCurrent)
+        .unwrap();
+    assert_eq!(snapshot.generation, 2);
+    assert_eq!(snapshot.policies.len(), 2);
+    assert!(snapshot.policies.contains(&legacy));
+    assert!(snapshot.policies.contains(&source));
+
+    let mut next = source.clone();
+    next.revision = source.revision.checked_next().unwrap();
+    repo.put_policy(&next).unwrap();
+    assert_eq!(repo.put_policy(&source), Err(PapError::Conflict));
+    assert!(
+        repo.delete_policy_revision(&source.policy_id, source.revision)
+            .is_err()
+    );
+    let snapshot = repo.policy_snapshot(PolicySnapshotKind::Automatic).unwrap();
+    assert_eq!(snapshot.generation, 3);
+    assert_eq!(snapshot.policies.as_slice(), std::slice::from_ref(&next));
+    repo.delete_policy_revision(&next.policy_id, next.revision)
+        .unwrap();
+    drop(repo);
+
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    assert_eq!(repo.policy_generation().unwrap(), 4);
+    let snapshot = repo.policy_snapshot(PolicySnapshotKind::Automatic).unwrap();
+    assert_eq!(snapshot.generation, 4);
+    assert!(snapshot.policies.is_empty());
+}
+
+#[test]
+fn generation_write_failure_rolls_back_policy_update_and_deletion() {
+    let dir = private_dir();
+    let path = dir.path().join("policy-state.db");
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    let source = repo.put_policy(&principal_policy("qoder")).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE policy_generation SET generation=?1", [i64::MAX])
+        .unwrap();
+    let mut next = source.clone();
+    next.revision = source.revision.checked_next().unwrap();
+    assert!(repo.put_policy(&next).is_err());
+    assert!(
+        repo.delete_policy_revision(&source.policy_id, source.revision)
+            .is_err()
+    );
+    let snapshot = repo
+        .policy_snapshot(PolicySnapshotKind::AllCurrent)
+        .unwrap();
+    assert_eq!(snapshot.generation, u64::try_from(i64::MAX).unwrap());
+    assert_eq!(snapshot.policies, [source]);
+}
+
+// Seed policy state that was valid before aggregate write admission. A single SQL statement
+// keeps the fixture independent of the new write gate and avoids parsing thousands of policies.
+fn insert_historical_sources(
+    path: &std::path::Path,
+    policy: &asc_policy_types::policy::PreparedPolicy,
+    count: usize,
+) {
+    rusqlite::Connection::open(path).unwrap().execute(
+        "WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM numbers WHERE i < ?1),
+         keys(id) AS (SELECT printf('%s-%04d',?2,i) FROM numbers)
+         INSERT INTO policies(policy_id,last_allocated_revision,current_json)
+         SELECT id,json_extract(?3,'$.revision'),json_set(?3,'$.policyId',id) FROM keys",
+        rusqlite::params![count,policy.policy_id.as_str(),serde_json::to_string(policy).unwrap()],
+    ).unwrap();
+}
+
+#[test]
+fn cedar_upgrade_rolls_back_when_converted_heads_exceed_either_quota() {
+    use asc_policy_repository_sqlite::RepositoryError;
+    use asc_policy_types::authoring::PolicySource;
+
+    const BYTE_LIMIT: usize = 16 * 1024 * 1024;
+    for count in [4097, 128] {
+        let dir = private_dir();
+        let path = dir.path().join("policy-state.db");
+        drop(SqlitePolicyRepository::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("DROP TABLE cedar_source_history; PRAGMA user_version=2")
+            .unwrap();
+
+        let mut policy = principal_policy("legacy");
+        policy.revision = Revision::new(9).unwrap();
+        let row_bytes = serde_json::to_vec(&policy).unwrap().len() + "-0001".len();
+        let PolicySource::Cedar(source) = &mut policy.template else {
+            unreachable!()
+        };
+        source.schema.revision = Revision::new(1).unwrap();
+        if count == 128 {
+            // Start at exactly 16 MiB. Converting content revision 9 to 10 adds one byte per row.
+            source
+                .text
+                .push_str(&" ".repeat(BYTE_LIMIT / count - row_bytes));
+        }
+        insert_historical_sources(&path, &policy, count);
+        let original_bytes: usize = db
+            .query_row(
+                "SELECT sum(length(CAST(current_json AS BLOB))) FROM policies",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if count == 128 {
+            assert_eq!(original_bytes, BYTE_LIMIT);
+        }
+
+        let error = SqlitePolicyRepository::open(&path).err().unwrap();
+        assert!(error.to_string().contains("Use the previous version"));
+        assert!(
+            matches!(error, RepositoryError::CedarUpgradeCapacity { count: records, bytes }
+            if records == count && bytes == original_bytes + count)
+        );
+        let state: (u32, u32, bool, usize) = db
+            .query_row(
+                "SELECT user_version, generation,
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE name='cedar_source_history'),
+                    (SELECT count(*) FROM policies WHERE last_allocated_revision=9
+                        AND json_extract(current_json,'$.template.content.schema.revision')=1)
+                 FROM pragma_user_version, policy_generation",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (2, 0, false, count));
+
+        db.execute(
+            "UPDATE policies SET current_json=NULL WHERE policy_id='legacy-0001'",
+            [],
+        )
+        .unwrap();
+        let repo = SqlitePolicyRepository::open(&path).unwrap();
+        assert_eq!(repo.automatic_source_revisions().unwrap().len(), count - 1);
+        assert_eq!(repo.policy_generation().unwrap(), 1);
+    }
+}
+
+#[test]
+fn v3_record_limit_is_transactional_and_source_revisions_ignore_legacy_policies() {
+    let dir = private_dir();
+    let path = dir.path().join("policy-state.db");
+    let native: PreparedBinding = serde_json::from_str(include_str!(
+        "../../asc-policy-types/tests/fixtures/prepared-binding.json"
+    ))
+    .unwrap();
+    drop(SqlitePolicyRepository::open(&path).unwrap());
+    insert_historical_sources(&path, &native.policy, 4097);
+    insert_historical_sources(&path, &principal_policy("historical"), 4095);
+    let repo = std::sync::Arc::new(SqlitePolicyRepository::open(&path).unwrap());
+    let results = std::thread::scope(|scope| {
+        ["first", "second"]
+            .map(|key| {
+                scope.spawn({
+                    let repo = &repo;
+                    move || repo.put_policy(&principal_policy(key))
+                })
+            })
+            .map(|thread| thread.join().unwrap())
+    });
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert!(results.contains(&Err(PapError::AutomaticPolicyCapacity)));
+    let revisions = repo.automatic_source_revisions().unwrap();
+    assert_eq!(revisions.len(), 4096);
+    let winner = results.into_iter().find_map(Result::ok).unwrap();
+    assert!(revisions.contains(&(winner.policy_id.clone(), winner.revision)));
+    repo.delete_policy_revision(&winner.policy_id, winner.revision)
+        .unwrap();
+    repo.put_policy(&principal_policy("replacement")).unwrap();
+}
+
+#[test]
+fn over_limit_v3_database_recovers_manual_work_and_can_be_shrunk() {
+    struct Discovery;
+    impl asc_pap::ScopeDiscovery for Discovery {
+        fn start(&self, _: &asc_pap::ScopeDiscoverySeed) -> Result<(), PapError> {
+            Ok(())
+        }
+        fn stop(&self, _: &ResourceId) -> Result<(), PapError> {
+            Ok(())
+        }
+    }
+    let dir = private_dir();
+    let path = dir.path().join("policy-state.db");
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    let binding: PreparedBinding = serde_json::from_str(include_str!(
+        "../../asc-policy-types/tests/fixtures/prepared-binding.json"
+    ))
+    .unwrap();
+    repo.put_policy(&binding.policy).unwrap();
+    let scope = PreparedScope {
+        scope_id: binding.scope.scope_id,
+        selector: binding.scope.selector,
+        policy_snapshots: vec![binding.policy],
+        owner_uid: None,
+        status: ScopeStatus::Active,
+    };
+    repo.put_scope(&scope).unwrap();
+    repo.begin_scope_delete(&scope.scope_id).unwrap();
+    drop(repo);
+
+    let mut large = principal_policy("stored");
+    let asc_policy_types::authoring::PolicySource::Cedar(source) = &mut large.template else {
+        unreachable!()
+    };
+    // Multibyte UTF-8 makes an accidental count of characters fall below the 16 MiB limit.
+    source.text.push_str("\n//");
+    source.text.push_str(&"文".repeat(65_536));
+    insert_historical_sources(&path, &large, 87);
+    let repo = std::sync::Arc::new(SqlitePolicyRepository::open(&path).unwrap());
+    assert_eq!(
+        repo.automatic_policies(),
+        Err(PapError::AutomaticPolicyCapacity)
+    );
+    let service = asc_pap::PapService::new(repo.clone())
+        .with_scope_discovery(std::sync::Arc::new(Discovery))
+        .with_automatic_scopes(Ok(std::collections::BTreeMap::new()), &[], || {});
+    service.recover_scopes().unwrap();
+    assert_eq!(repo.get_scope(&scope.scope_id), Err(PapError::NotFound));
+    service.sweep_deleting_scopes().unwrap();
+    assert_eq!(
+        repo.put_policy(&principal_policy("new")),
+        Err(PapError::AutomaticPolicyCapacity)
+    );
+    let mut smaller = principal_policy("stored-0001");
+    smaller.revision = Revision::new(2).unwrap();
+    repo.put_policy(&smaller).unwrap();
+    assert_eq!(
+        repo.automatic_policies(),
+        Err(PapError::AutomaticPolicyCapacity)
+    );
+    repo.delete_policy_revision(
+        &ResourceId::new("stored-0002").unwrap(),
+        Revision::new(1).unwrap(),
+    )
+    .unwrap();
+    repo.put_policy(&principal_policy("new")).unwrap();
+    large.policy_id = smaller.policy_id.clone();
+    large.revision = Revision::new(3).unwrap();
+    assert_eq!(
+        repo.put_policy(&large),
+        Err(PapError::AutomaticPolicyCapacity)
+    );
+    assert_eq!(
+        repo.get_policy(&smaller.policy_id, smaller.revision)
+            .unwrap(),
+        smaller
+    );
+}
+
+#[test]
+fn automatic_recovery_reports_corrupt_storage() {
+    let repo = SqlitePolicyRepository::temporary().unwrap();
+    // Opening validates every retained record. Inject the fault after a valid open
+    // to exercise the PAP recovery paths themselves, including the periodic sweep.
+    SqlitePolicyRepository::before_next_commit_for_test(|tx| {
+        let updated = tx
+            .execute(
+                "UPDATE policies SET last_allocated_revision=2 WHERE policy_id='bad-head'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    });
+    repo.put_policy(&principal_policy("bad-head")).unwrap();
+    let service = asc_pap::PapService::new(std::sync::Arc::new(repo)).with_automatic_scopes(
+        Ok(std::collections::BTreeMap::new()),
+        &[],
+        || {},
+    );
+    assert_eq!(service.recover_scopes(), Err(PapError::Persistence));
+    assert_eq!(service.sweep_deleting_scopes(), Err(PapError::Persistence));
+}
+
+#[test]
+fn v2_responsibilities_survive_upgrade_without_synthesized_stage_results() {
+    let dir = private_dir();
+    let path = dir.path().join("policy-state.db");
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    let initial = seed(&repo);
+    let id = &initial.binding.spec.binding_id;
+    let existing = Deployment {
+        target: target(),
+        revision: initial.binding.spec.binding_revision,
+        presence: Presence::Unknown,
+        last_confirmed: Some(Presence::Present),
+    };
+    drop(repo);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE cedar_source_history; PRAGMA user_version=2")
+        .unwrap();
+    let targets = vec![existing];
+    db.execute(
+        "UPDATE bindings SET deployments_json=?1",
+        [serde_json::to_string(&targets).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let repo = SqlitePolicyRepository::open(&path).unwrap();
+    let saved = repo.get_binding_state(id).unwrap().unwrap();
+    assert_eq!(saved.deployments, targets);
+    assert!(repo.get_binding(id).unwrap().status.deployments.is_empty());
+    drop(repo);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
     );
 }

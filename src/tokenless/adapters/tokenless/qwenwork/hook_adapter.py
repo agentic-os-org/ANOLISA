@@ -16,6 +16,7 @@ from hook_utils import (
     SHELL_TOOLS,
     _bare_retrieve_hash,
     is_skill_file,
+    is_tokenless_retrieve_command,
     resolve_data_directory,
     skip,
     tokenless_retrieve_command_available,
@@ -24,8 +25,10 @@ from hook_utils import (
 from result_utils import (
     ToolResult,
     content_origin,
+    extract_exit_code,
     process_result,
     result_status,
+    select_text_field,
 )
 
 AGENT_ID = "qwenwork"
@@ -38,26 +41,12 @@ _QWENWORK_WORKSPACE_SHELLS = frozenset(
         "mcp__qw-builtin__mcp__workspace__bash",
     }
 )
-_SHELL_ENVELOPE_KEYS = frozenset(
-    {
-        "kind",
-        "stdout",
-        "stderr",
-        "exitCode",
-        "exit_code",
-        "interrupted",
-        "duration_ms",
-        "durationMs",
-        "isImage",
-        "error",
-        "isError",
-    }
-)
+_EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode", "return_code")
 _MULTIMODAL_BLOCK_TYPES = frozenset(
     {"image", "audio", "resource", "resource_link", "embedded_resource"}
 )
-_QWENWORK_PRIVATE_RUNTIME = False
 _QWENWORK_RECOVERY: dict[str, str] | None = None
+_QWENWORK_SHELL_RECOVERY = False
 
 
 def _prepare_qwenwork_recovery(
@@ -169,21 +158,26 @@ def is_retrieve_result(tool_name: str, arguments: object) -> bool:
 
 def prepare_hook_input(input_data: dict) -> dict:
     """Map QwenWork workspace shell events to the shared Bash contract."""
-    global _QWENWORK_PRIVATE_RUNTIME, _QWENWORK_RECOVERY
-    _QWENWORK_RECOVERY = None
-
+    global _QWENWORK_RECOVERY, _QWENWORK_SHELL_RECOVERY
+    tool_name = input_data.get("tool_name")
+    workspace_shell = (
+        isinstance(tool_name, str) and tool_name in _QWENWORK_WORKSPACE_SHELLS
+    )
     plugin_root = os.environ.get("QODER_PLUGIN_ROOT", "")
     private_bin = os.path.join(plugin_root, "bin")
-    if os.path.isabs(plugin_root) and os.path.isdir(private_bin):
+    has_private_bin = os.path.isabs(plugin_root) and os.path.isdir(private_bin)
+    # Workspace shells and private runtimes need the bridge to reach this Stash.
+    _QWENWORK_SHELL_RECOVERY = (
+        not (workspace_shell or has_private_bin)
+        and tokenless_retrieve_command_available()
+    )
+    if has_private_bin:
         os.environ["PATH"] = private_bin + os.pathsep + os.environ.get("PATH", "")
         hook_utils._resolved_cache.clear()
-        # The hook's private PATH is not the model's shell PATH.
-        _QWENWORK_PRIVATE_RUNTIME = True
 
     _QWENWORK_RECOVERY = _prepare_qwenwork_recovery(plugin_root, input_data)
 
-    tool_name = input_data.get("tool_name")
-    if not isinstance(tool_name, str) or tool_name not in _QWENWORK_WORKSPACE_SHELLS:
+    if not workspace_shell:
         return input_data
 
     cwd = input_data.get("cwd")
@@ -198,9 +192,6 @@ def prepare_hook_input(input_data: dict) -> dict:
         warn(f"{error}. Passing through unchanged.")
         skip()
     hook_utils._OPTIMIZATION_STATE_DIR = os.path.join(data_dir, "hook-state")
-    # Bare retrieval commands do not inherit the hook's runtime environment.
-    _QWENWORK_PRIVATE_RUNTIME = True
-
     normalized = {**input_data, "tool_name": "Bash"}
     response = input_data.get("tool_response")
     if isinstance(response, list):
@@ -218,9 +209,11 @@ def prepare_hook_input(input_data: dict) -> dict:
 
 
 def recovery_available() -> bool:
-    return _QWENWORK_RECOVERY is not None or (
-        not _QWENWORK_PRIVATE_RUNTIME and tokenless_retrieve_command_available()
-    )
+    return _QWENWORK_SHELL_RECOVERY or _QWENWORK_RECOVERY is not None
+
+
+def post_tool_replacement_capability() -> str:
+    return "full_retrievable" if recovery_available() else "lossless_only"
 
 
 def prepare_input(data: dict) -> dict:
@@ -229,6 +222,23 @@ def prepare_input(data: dict) -> dict:
 
 def tool_call_id(data: dict) -> str:
     return data.get("tool_use_id") or data.get("toolCallId", "")
+
+
+def recovery_pre_tool_input(data: dict) -> dict | None:
+    tool_name = data.get("tool_name", "")
+    arguments = data.get("tool_input")
+    if not isinstance(tool_name, str):
+        return None
+    if tool_name in _QWENWORK_WORKSPACE_SHELLS:
+        tool_name = "Bash"
+    if not is_tokenless_retrieve_command(tool_name, arguments):
+        return None
+
+    global _QWENWORK_RECOVERY
+    _QWENWORK_RECOVERY = _prepare_qwenwork_recovery(
+        os.environ.get("QODER_PLUGIN_ROOT", ""), data
+    )
+    return rewrite_qwenwork_retrieve(tool_name, arguments)
 
 
 def pre_tool_input(data: dict) -> tuple[str, dict | None]:
@@ -266,32 +276,54 @@ def diagnostic_output(message: str) -> dict:
     }
 
 
-def _valid_zero_exit(value: object) -> bool:
-    return value is None or (
-        isinstance(value, int) and not isinstance(value, bool) and value == 0
+def _valid_exit_code(value: object) -> int | None:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool)
+        else None
     )
 
 
-def _replaceable_shell_stdout(envelope: dict, status: str) -> str | None:
-    """Return the shell stdout text slot when text replacement loses no execution facts."""
-    if status != "success" or not envelope.keys() <= _SHELL_ENVELOPE_KEYS:
+def _is_unset_or_false(value: object) -> bool:
+    return value is None or value is False
+
+
+def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | None:
+    """Return the replaceable shell text slot when replacement keeps execution facts."""
+    if status not in ("success", "error"):
         return None
     if envelope.get("kind") not in (None, "completed", "shell"):
         return None
-    if envelope.get("interrupted", False) is not False:
+    if not _is_unset_or_false(envelope.get("interrupted")):
         return None
-    if envelope.get("isImage", False) is not False:
+    if envelope.get("signal") is not None:
         return None
-    if envelope.get("error") is not None or envelope.get("isError", False) is not False:
+    if not _is_unset_or_false(envelope.get("isImage")):
         return None
-    if not _valid_zero_exit(envelope.get("exitCode")) or not _valid_zero_exit(
-        envelope.get("exit_code")
+    if envelope.get("error") is not None or not _is_unset_or_false(
+        envelope.get("isError")
     ):
         return None
-    if envelope.get("stderr") not in (None, ""):
+    if _contains_multimodal_blocks(envelope):
+        return None
+    for stream_key in ("stdout", "stderr"):
+        stream_val = envelope.get(stream_key)
+        if stream_val is not None and not isinstance(stream_val, str):
+            return None
+    codes = set()
+    for key in _EXIT_CODE_KEYS:
+        raw_code = envelope.get(key)
+        if raw_code is not None:
+            if _valid_exit_code(raw_code) is None:
+                return None
+            codes.add(raw_code)
+    # The replacement text can represent only one exit code.
+    if len(codes) > 1:
         return None
     stdout = envelope.get("stdout")
-    return stdout if isinstance(stdout, str) else None
+    if isinstance(stdout, str) and stdout.startswith("diff --git "):
+        return ("stdout", stdout)
+    return select_text_field(envelope, ("stdout", "stderr"), 200)
 
 
 def _is_multimodal_block(item: object) -> bool:
@@ -376,21 +408,31 @@ def response(data: dict) -> ToolResult:
     if isinstance(value, str) and is_skill_file(value):
         skip()
     envelope = value
+    is_shell = tool in SHELL_TOOLS
+    process = process_result(value) if is_shell else None
+    if not is_shell:
+        exit_code = None
+    elif isinstance(envelope, dict):
+        exit_code = extract_exit_code(envelope, data)
+    else:
+        exit_code = extract_exit_code(None, data)
+        if exit_code is None and process is not None:
+            exit_code = extract_exit_code(process, None)
     status = result_status(
         data.get("status", ""),
         data.get("is_error") is True
-        or (isinstance(raw, dict) and raw.get("isError") is True),
-        process_result(value) if tool in SHELL_TOOLS else None,
+        or (isinstance(raw, dict) and raw.get("isError") is True)
+        or (exit_code is not None and exit_code != 0),
+        process,
     )
     field = None
     can_replace = True
-    if tool in SHELL_TOOLS:
+    if is_shell:
         if isinstance(envelope, dict):
             # QwenWork's updatedToolOutput replaces the native text slot directly
-            # and JSON-stringifies returned objects; only single-stream stdout can
-            # be replaced faithfully as text.
-            stdout = _replaceable_shell_stdout(envelope, status)
-            field = ("stdout", stdout) if stdout is not None else None
+            # and JSON-stringifies returned objects; select the dominant shell
+            # stream and compose any sibling stream / non-zero exit code below.
+            field = _replaceable_shell_slot(envelope, status)
             can_replace = field is not None
         elif not isinstance(envelope, str):
             can_replace = False
@@ -412,7 +454,30 @@ def response(data: dict) -> ToolResult:
         status,
         can_replace,
         field is not None or not isinstance(raw, (dict, list)),
+        exit_code=exit_code,
     )
+
+
+def _compose_shell_text(result: ToolResult, body: str) -> str:
+    if result.field is None or not isinstance(result.envelope, dict):
+        return body
+    primary_key = result.field[0]
+    sibling_key = "stderr" if primary_key == "stdout" else "stdout"
+    sibling_raw = result.envelope.get(sibling_key)
+    sibling = sibling_raw if isinstance(sibling_raw, str) and sibling_raw else ""
+    exit_code = result.exit_code
+    non_zero = exit_code is not None and exit_code != 0
+    if not sibling and not non_zero:
+        return body
+    if primary_key == "stdout" and sibling:
+        parts = [body, f"[stderr]\n{sibling}"]
+    elif primary_key == "stderr" and sibling:
+        parts = [f"[stdout]\n{sibling}", body]
+    else:
+        parts = [body]
+    if non_zero:
+        parts.append(f"[exit code: {exit_code}]")
+    return "\n".join(parts)
 
 
 def response_output(data: dict, result: ToolResult, output: str, message: str) -> dict:
@@ -422,13 +487,15 @@ def response_output(data: dict, result: ToolResult, output: str, message: str) -
         )
         return diagnostic_output(message)
     if result.field is not None:
-        updated: object = output
+        original_text = _compose_shell_text(result, result.field[1])
+        updated: object = _compose_shell_text(result, output)
     else:
+        original_text = result.content()
         updated = result.replacement(output)
         if updated is None:
             warn("tokenless compress returned non-JSON for a structured slot.")
             return diagnostic_output(message)
-    if not _has_net_benefit(result.content(), _delivered_text(updated), message):
+    if not _has_net_benefit(original_text, _delivered_text(updated), message):
         return diagnostic_output(message)
     specific = {"hookEventName": "PostToolUse", "updatedToolOutput": updated}
     if message:

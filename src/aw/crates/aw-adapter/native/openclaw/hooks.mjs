@@ -6,18 +6,26 @@ import { renameSync, rmSync, writeFileSync } from 'node:fs';
 const MAX_OUTPUT_BYTES = 1024 * 1024 + 64 * 1024;
 
 function failure(api, handler, phase, error) {
-  api.logger?.warn?.(`AW ${phase} tool hook failed: ${error.message}`);
+  api.logger?.warn?.(`AW ${phase} hook failed: ${error.message}`);
   return phase !== 'after' && handler.onError === 'block'
     ? { block: true, blockReason: 'AW tool policy could not be evaluated' }
     : undefined;
 }
 
+const lifecycleHooks = {
+  'session.start': 'session_start',
+  'turn.stop': 'before_agent_finalize',
+  'session.end': 'session_end',
+};
+
 function invokeEvent(api, handler, phase, event, context, completion, signal, close = false) {
   const config = api.pluginConfig;
-  const awEvent = phase === 'final' ? 'security.violation' : `tool.${phase}`;
+  const envelopeHook = phase === 'compact.before' ? 'session_before_compact'
+    : phase === 'input.submit' ? 'before_agent_run' : lifecycleHooks[phase];
+  const awEvent = envelopeHook ? phase : phase === 'final' ? 'security.violation' : `tool.${phase}`;
   let input;
   try {
-    input = JSON.stringify({
+    input = JSON.stringify(envelopeHook ? { hook: envelopeHook, ...event } : {
       hook: phase === 'before' ? 'before_tool_call' : phase === 'after' ? 'after_tool_call' : 'final_tool_result',
       event, context,
     });
@@ -287,6 +295,69 @@ function registerFinalGate(api, handlers) {
   });
 }
 
+function prepareBeforeGuard(api, handlers, getRunner) {
+  if (!handlers.some(handler => handler.onError === 'block') || typeof getRunner !== 'function') return {};
+  // Gateway and embedded Agent registries share one native runner and binding.
+  const states = globalThis[Symbol.for('aw.openclaw.beforeInputGuard')] ??= new Map();
+  const binding = api.pluginConfig.binding;
+  if (!states.has(binding)) {
+    if (states.size >= 16) throw Error('AW OpenClaw tool guard binding capacity exceeded');
+    states.set(binding, { checks: new Map(), installations: new WeakMap() });
+  }
+  const { checks, installations } = states.get(binding);
+  const identity = (event, context) => {
+    const values = [context?.sessionId, context?.runId ?? event.runId,
+      event.toolCallId ?? context?.toolCallId, event.toolName];
+    return values.every(value => typeof value === 'string' && value && Buffer.byteLength(value) <= 512)
+      ? JSON.stringify(values) : undefined;
+  };
+  const checked = (event, context, reply) => {
+    const key = identity(event, context);
+    if (!key) throw Error('AW cannot bind the checked OpenClaw tool input');
+    if (!checks.has(key) && checks.size >= 1024) throw Error('AW OpenClaw tool guard capacity exceeded');
+    const params = reply?.params !== undefined ? reply.params : checks.get(key)?.params ?? event.params;
+    checks.set(key, { original: event.params, params });
+  };
+  const admit = async () => {
+    const runner = getRunner();
+    if (!runner || typeof runner.runBeforeToolCall !== 'function')
+      throw Error('AW OpenClaw final input guard requires the native hook runner');
+    if (installations.has(runner)) return;
+    const original = runner.runBeforeToolCall;
+    const wrapped = async function(event, context, ...rest) {
+      const key = identity(event, context);
+      try {
+        const result = await Reflect.apply(original, this, [event, context, ...rest]);
+        if (result?.block === true) return result;
+        const approved = key && checks.get(key);
+        const params = result?.params ?? event.params;
+        // An earlier native approval retains the original input; otherwise only
+        // the exact AW result is authorized for subsequent native dispatch.
+        if (!approved || ![approved.original, approved.params]
+          .some(candidate => JSON.stringify(params) === JSON.stringify(candidate))) return {
+          ...result, params, block: true,
+          blockReason: 'Tool input changed after AW policy checks',
+        };
+        return result;
+      } finally {
+        if (key) checks.delete(key);
+      }
+    };
+    runner.runBeforeToolCall = wrapped;
+    installations.set(runner, { original, wrapped });
+  };
+  api.on('gateway_stop', () => {
+    checks.clear();
+    const runner = getRunner();
+    const installed = runner && installations.get(runner);
+    if (installed && runner.runBeforeToolCall === installed.wrapped)
+      runner.runBeforeToolCall = installed.original;
+    if (runner) installations.delete(runner);
+    states.delete(binding);
+  });
+  return { checked, admit };
+}
+
 function ready(api, count, degraded, admit) {
   const receipt = api.pluginConfig.ready;
   const publish = () => {
@@ -304,14 +375,20 @@ function ready(api, count, degraded, admit) {
   api.on('gateway_start', admit ? async () => { await admit(); publish(); } : publish);
 }
 
-export function register(api, sanitizeToolResult) {
+export function register(api, sanitizeToolResult, getRunner) {
   const config = api.pluginConfig;
   if (!config?.binary || !config.binding || !config.ready?.path || !config.ready.token) {
     throw new Error('AW requires a callback binary, binding and readiness receipt');
   }
+  const beforeGuard = prepareBeforeGuard(api,
+    config.reloadable ? [{ onError: 'block' }] : config.hooks.before, getRunner);
   if (config.reloadable) {
     if (config.hooks.final?.length) throw Error('AW final result gate does not cover reloadable Gateway');
-    ready(api, 2, undefined, registerReload(api, invoke));
+    const admit = registerReload(api, invoke, beforeGuard.checked);
+    ready(api, 2, undefined, async () => {
+      await admit();
+      await beforeGuard.admit?.();
+    });
     return;
   }
   let count = 0;
@@ -374,11 +451,117 @@ export function register(api, sanitizeToolResult) {
       // Without replacement, each step retains native scheduling.
       // Before hooks also retain native terminal block short-circuiting.
       if (handler.replaceResult) throw new Error('AW result replacement requires an after hook');
-      api.on(hook, (event, context) => invoke(api, handler, group === 'before', event, context));
+      api.on(hook, async (event, context) => {
+        const reply = await invoke(api, handler, group === 'before', event, context);
+        if (group === 'before') beforeGuard.checked?.(event, context, reply);
+        return reply;
+      });
       count += 1;
     }
   }
+  const submissions = config.hooks['input.submit'] ?? [];
+  if (submissions.length) {
+    // The foreground Gateway has one fixed policy. Model fallbacks may replay
+    // the same user submission while its first check is still in flight.
+    const decisions = new Map();
+    const digestText = text => createHash('sha256').update(JSON.stringify(text)).digest('hex');
+    // OpenClaw 2026.9.6 resolveFallbackRetryPrompt adds this prelude when a
+    // different model retries the same input in a session with history.
+    const retryPrelude = '[Retry after the previous model attempt failed or timed out]\n\n';
+    const evaluate = async input => {
+      for (const handler of submissions) {
+        const reply = await invokeEvent(api, handler, 'input.submit', input);
+        if (reply?.block === true)
+          return { outcome: 'block', reason: reply.blockReason ?? 'Input blocked by AW policy' };
+      }
+      return { outcome: 'pass' };
+    };
+    api.on('before_agent_run', ({ prompt }, { sessionId, runId, trigger, inputProvenance, modelProviderId, modelId }) => {
+      if (trigger !== 'user' || (inputProvenance && inputProvenance.kind !== 'external_user')) return { outcome: 'pass' };
+      const input = { session_id: sessionId, run_id: runId, trigger, prompt };
+      if (![sessionId, runId].every(id => typeof id === 'string' && id.trim() && Buffer.byteLength(id) <= 512)
+          || typeof prompt !== 'string') return evaluate(input);
+      const key = JSON.stringify([sessionId, runId]);
+      const digest = digestText(prompt);
+      const previous = decisions.get(key);
+      if (previous) {
+        const switchedModel = modelId && modelProviderId &&
+          (previous.modelId !== modelId || previous.modelProviderId !== modelProviderId);
+        if (previous.digest === digest || (switchedModel && prompt.startsWith(retryPrelude) &&
+            previous.digest === digestText(prompt.slice(retryPrelude.length)))) return previous.decision;
+        return { outcome: 'block', reason: 'Input changed during the same OpenClaw run' };
+      }
+      const decision = evaluate(input);
+      // The Service admits at most 1,024 legacy event identities per binding.
+      // Leave additional requests to its configured error handling.
+      if (decisions.size < 1024) {
+        decisions.set(key, { digest, modelId, modelProviderId, decision });
+      }
+      return decision;
+    });
+    api.on('gateway_stop', () => decisions.clear());
+    count += submissions.length;
+  }
+  const compactions = config.hooks['compact.before'] ?? [];
+  if (compactions.length) {
+    // The direct coordinator allocates one prepared runtime per request.
+    // Thinking retries create new sessions and model fallbacks copy params,
+    // but both retain this same owner. Never group by a session or run ID.
+    const clients = new WeakMap();
+    const observed = new WeakSet();
+    const key = Symbol.for('aw.openclaw.compact');
+    const observer = {
+      bindClient(session, owner, sessionId, trigger, runId) {
+        if (!owner || typeof owner !== 'object' || typeof sessionId !== 'string' || !sessionId.trim()) return;
+        clients.set(session, { owner, sessionId, trigger, runId });
+      },
+      async selected(session, preparation) {
+        const client = clients.get(session);
+        if (!client || observed.has(client.owner)) return;
+        const { messagesToSummarize, turnPrefixMessages } = preparation;
+        if (!messagesToSummarize?.length && !turnPrefixMessages?.length) return;
+        observed.add(client.owner);
+        const trigger = client.trigger === 'manual' ? 'manual'
+          : ['budget', 'overflow', 'timeout_recovery'].includes(client.trigger) ? 'automatic' : 'unknown';
+        const report = { session_id: client.sessionId, compaction: { id: randomUUID(), trigger } };
+        if (trigger === 'automatic' && typeof client.runId === 'string' && client.runId.trim())
+          report.turn_id = client.runId;
+        for (const handler of compactions) {
+          try { await invokeEvent(api, handler, 'compact.before', report); }
+          catch (error) { failure(api, handler, 'compact.before', error); }
+        }
+      },
+    };
+    globalThis[key] = observer;
+    api.on('gateway_stop', () => {
+      if (globalThis[key] === observer) delete globalThis[key];
+    });
+    count += compactions.length;
+  }
+  for (const [event, native] of Object.entries(lifecycleHooks)) {
+    const handlers = config.hooks[event];
+    if (!handlers?.length) continue;
+    api.on(native, async (payload, context) => {
+      const sessionId = payload.sessionId ?? context.sessionId;
+      if (typeof sessionId !== 'string' || !sessionId ||
+          (payload.sessionId && context.sessionId && payload.sessionId !== context.sessionId)) {
+        return;
+      }
+      const report = { session_id: sessionId };
+      if (event === 'turn.stop') {
+        const turn = payload.turnId ?? payload.runId ?? context.runId;
+        if (typeof turn !== 'string' || !turn || payload.stopHookActive === true) return;
+        report.turn_id = turn;
+        report.reason = 'stop_requested';
+      } else if (event === 'session.end') {
+        report.reason = payload.reason ?? 'unknown';
+      }
+      for (const handler of handlers)
+        await invokeEvent(api, handler, event, report, undefined);
+    });
+    count += handlers.length;
+  }
   registerFinalGate(api, config.hooks.final ?? []);
   count += config.hooks.final?.length ?? 0;
-  ready(api, count, degraded);
+  ready(api, count, degraded, beforeGuard.admit);
 }

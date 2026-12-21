@@ -33,6 +33,9 @@ pub(crate) fn render_auth_card_actions<W: std::io::Write>(
         if !state.auth.handled_card_events.insert(dedup_key) {
             continue;
         }
+        if super::oauth_task::handle_card(state, event, output)? {
+            continue;
+        }
         match event.message.as_deref() {
             Some("focus") => {
                 if let Some((id, selected)) = parse_card_id_usize(event) {

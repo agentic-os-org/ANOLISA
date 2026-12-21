@@ -10,7 +10,7 @@ use std::{
     fs,
     sync::{
         atomic::{AtomicBool, AtomicU64},
-        mpsc, Mutex,
+        mpsc,
     },
 };
 
@@ -36,6 +36,7 @@ impl Fixture {
             .bind(
                 "qoder".into(),
                 crate::Capabilities {
+                    post_permission: false,
                     failure_actions: Default::default(),
                     adapter: "qoder".into(),
                     version: "fixture".into(),
@@ -101,6 +102,7 @@ fn legacy_hook_admission_atomically_excludes_protocol_enable() {
     thread::scope(|threads| {
         let opening = threads.spawn(|| {
             fixture.runtime.open_hook(
+                None,
                 fixture.id.clone(),
                 fixture.event(),
                 b"{}".to_vec(),
@@ -127,7 +129,7 @@ fn completed_uncorrelated_event_cannot_switch_protocol() {
         .open(
             fixture.id.clone(),
             fixture.event(),
-            None,
+            crate::runtime::EventInput::Reported(None),
             deadline(),
             Arc::new(AtomicBool::new(false)),
         )
@@ -247,6 +249,7 @@ fn release_timeout_keeps_instance_draining_until_cleanup_can_finish() {
         bytes,
         "qoder",
         AdapterCapabilities {
+            post_permission: false,
             failure_actions: Default::default(),
             adapter: "qoder".into(),
             version: "fixture".into(),
@@ -267,25 +270,15 @@ fn release_timeout_keeps_instance_draining_until_cleanup_can_finish() {
     .unwrap();
     runtime.instances.lock().unwrap().insert(
         "fixture".into(),
-        Some(Instance {
-            run: None,
-            native_facts: Arc::default(),
-            bytes: bytes.to_vec(),
-            context: ProcessContext {
+        Some(Instance::prepared(
+            bytes.to_vec(),
+            ProcessContext {
                 cwd: directory.clone(),
                 environment: BTreeMap::new(),
                 stderr_bytes: 1024,
             },
-            reload: None,
-            policy_update: Arc::new(Mutex::new(())),
-            release: Arc::new(Mutex::new(())),
-            host: Arc::new(host),
-            closing: false,
-            observation: None,
-            hooks: Arc::new(Mutex::new(BTreeMap::new())),
-            hook_open: Arc::new(Mutex::new(())),
-            invocations: Arc::default(),
-        }),
+            host,
+        )),
     );
     let hooks = Arc::clone(
         &runtime.instances.lock().unwrap()["fixture"]
@@ -295,6 +288,7 @@ fn release_timeout_keeps_instance_draining_until_cleanup_can_finish() {
     );
     let guard = hooks.lock().unwrap();
     let locked = runtime.open_hook(
+        None,
         "fixture".into(),
         json!({
             "name": "tool.before", "session_id": "session", "tool": {"call_id": "call"}
@@ -330,7 +324,7 @@ fn release_timeout_keeps_instance_draining_until_cleanup_can_finish() {
         .open(
             "fixture".into(),
             json!({}),
-            None,
+            crate::runtime::EventInput::Reported(None),
             Instant::now() + Duration::from_secs(1),
             Arc::new(AtomicBool::new(false)),
         )
@@ -343,4 +337,17 @@ fn release_timeout_keeps_instance_draining_until_cleanup_can_finish() {
         true
     );
     assert!(runtime.instances.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stop_delivery_correlation_is_stable_when_a_later_turn_is_active() {
+    let stop = |turn: &str, delivery: &str| {
+        json!({
+            "name":"turn.stop", "session_id":"session", "turn_id":turn,
+            "native":{"delivery_id":delivery,"attempt_id":delivery}
+        })
+    };
+    let first = event_correlation(&stop("one", "delivery")).unwrap();
+    assert_eq!(first, event_correlation(&stop("two", "delivery")).unwrap());
+    assert_ne!(first, event_correlation(&stop("two", "retry")).unwrap());
 }

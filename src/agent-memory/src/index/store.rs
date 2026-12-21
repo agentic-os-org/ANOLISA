@@ -227,6 +227,26 @@ impl BM25Store {
         Ok(())
     }
 
+    /// Restores can preserve both metadata fields even when the body changes.
+    pub(super) fn matches_scan_entry(
+        &self,
+        rel_path: &str,
+        mtime_ms: i64,
+        size: u64,
+        body: &str,
+    ) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM files_fts
+                WHERE rowid = (SELECT rowid FROM files
+                               WHERE path = ?1 AND mtime_ms = ?2 AND size = ?3)
+                  AND body = ?4
+             )",
+            params![rel_path, mtime_ms, size, body],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Insert or replace a file's index entry. `body` is the extracted
     /// text. All writes happen inside one transaction so a crash mid-
     /// upsert can't leave `files` and `files_fts` out of sync.
@@ -710,14 +730,15 @@ impl BM25Store {
                  AND mtime_ms < ?1 AND is_cold = 0",
             )?;
             let rows = stmt.query_map(params![cutoff_ms], |r| r.get::<_, String>(0))?;
-            rows.flatten().collect()
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        // Mark them as cold.
+        // A failed update must roll back earlier cold marks, otherwise the
+        // caller sees success and an inflated count after a partial compaction.
         {
             let mut stmt = tx.prepare("UPDATE files SET is_cold = 1 WHERE path = ?1")?;
             for path in &cold_paths {
-                let _ = stmt.execute(params![path]);
+                stmt.execute(params![path])?;
             }
         }
 
@@ -1493,10 +1514,8 @@ fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
 /// and a `---` separator inside the body must never be mistaken for a fence —
 /// splicing the marker there would corrupt the note.
 ///
-/// Fences are LF-only by design: `---\r\n` does not open frontmatter here,
-/// matching all four frontmatter readers, which share the same LF-only
-/// assumption (CRLF notes are a documented out-of-scope gap, consistent
-/// with the pre-fix behaviour).
+/// Superseding a note still requires an LF opening fence. The CRLF
+/// support in the task reader and task export does not apply to notes.
 fn add_superseded_frontmatter(path: &std::path::Path, new_id: &str) -> std::io::Result<()> {
     let content = std::fs::read_to_string(path)?;
     // Files without a leading frontmatter fence are left untouched: the
@@ -2675,6 +2694,54 @@ mod tests {
         let hits2 = s.search("python", 5, true).unwrap();
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].path, "new.md");
+    }
+
+    #[test]
+    fn compact_rolls_back_when_a_cold_mark_fails() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for path in ["first.md", "second.md"] {
+            s.upsert(path, 0, 20, "ancient wisdom", None).unwrap();
+        }
+        // Fail after one successful update, independently of SELECT order.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_cold_mark BEFORE UPDATE OF is_cold ON files
+                 WHEN NEW.is_cold = 1
+                   AND (SELECT COUNT(*) FROM files WHERE is_cold = 1) > 0
+                 BEGIN SELECT RAISE(ABORT, 'cold mark failed'); END;",
+            )
+            .unwrap();
+
+        let error = s.compact(30).unwrap_err();
+        assert!(matches!(error, MemoryError::Sqlite(_)));
+        assert_eq!(s.warm_cold_counts().unwrap(), (2, 0));
+        assert_eq!(s.search("ancient", 10, true).unwrap().len(), 2);
+
+        s.conn.execute_batch("DROP TRIGGER fail_cold_mark").unwrap();
+        assert_eq!(s.compact(30).unwrap(), 2);
+        assert_eq!(s.warm_cold_counts().unwrap(), (0, 2));
+        assert_eq!(s.compact(30).unwrap(), 0);
+        assert_eq!(s.search_deep("ancient", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn compact_reports_candidate_decode_errors() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        s.upsert("valid.md", 0, 20, "ancient wisdom", None).unwrap();
+        s.upsert("corrupt.md", 0, 20, "ancient wisdom", None)
+            .unwrap();
+        // SQLite permits BLOB values in this TEXT column. Compaction must
+        // report an unreadable candidate instead of silently skipping it.
+        s.conn
+            .execute(
+                "UPDATE files SET path = X'00' WHERE path = 'corrupt.md'",
+                [],
+            )
+            .unwrap();
+
+        let error = s.compact(30).unwrap_err();
+        assert!(matches!(error, MemoryError::Sqlite(_)));
+        assert_eq!(s.warm_cold_counts().unwrap(), (2, 0));
     }
 
     #[test]

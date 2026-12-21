@@ -17,7 +17,7 @@ crates/skillfs-fuse/src/
 ├── sync.rs                 SyncEvent + spawn_sync_worker
 │
 ├── attr.rs                 file_attr_from_stat / file_attr_from_metadata / dir_entry_file_type / filetype_from_mode / system_time_from_secs
-├── sys.rs                  errno + rename_noreplace + *at-family helpers (open_dir_path, openat_leaf, mkdirat_leaf, …)
+├── sys.rs                  errno + rename_noreplace + *at-family helpers (openat_leaf, mkdirat_leaf, …)
 ├── xattr.rs                XattrNamespace + namespace classifier + xattr_l{get,list,set,remove} libc wrappers + user-namespace filter
 ├── symlink_policy.rs       SymlinkTargetClass + classify_symlink_target + resolve_same_skill_relative + symlink_class_label
 │
@@ -28,7 +28,7 @@ crates/skillfs-fuse/src/
 └── fs/                     Helpers and callback implementations
     ├── discover.rs         get_skill_discover_content / simple_discover_md
     ├── events.rs           emit_event / emit_op_event / emit_xattr_event / demo_observe / inbox_observe_install_complete / send_sync
-    ├── paths.rs            source_base / skill_inode_path / skills_dir_ino / skill_physical_dir / inbox_skill_dir / is_inbox_skill_name_allowed / skill_source_path / primary_skill_names / skill_physical_path / build_fuse_path / resolve_physical_path / open_parent_dir_for
+    ├── paths.rs            source_base / skill_inode_path / skills_dir_ino / skill_physical_dir / inbox_skill_dir / is_inbox_skill_name_allowed / skill_source_path / primary_skill_names / skill_physical_path / build_fuse_path / resolve_physical_path / open_backing_parent
     ├── policy.rs           evaluate_trusted_writer / policy_check / enforce_skill_meta / lifecycle_reservation / enforce_lifecycle_reservation / check_physical_access_result
     ├── read_resolution.rs  ReadResolution enum + resolve_skill_read / snapshot_read_dir / compiled_skill_md / skill_read_dir
     ├── transform_cache.rs  Bounded reuse of exact transformed results

@@ -34,6 +34,12 @@ for line in sys.stdin:
             os.unlink(path)
         elif op == 'rename':
             os.rename(path, path + '.renamed')
+        elif op == 'renameparent':
+            parent = os.path.dirname(path)
+            os.rename(parent, parent + '.moved')
+        elif op == 'renameroot':
+            anc = os.path.dirname(os.path.dirname(path))
+            os.rename(anc, anc + '.moved')
         elif op == 'readfd':
             os.lseek(fd, 0, os.SEEK_SET)
             os.read(fd, 4096)
@@ -172,6 +178,7 @@ const TREE_WORKER: &str = r#"
 import ctypes, mmap, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
 openfds = {}
+heldmaps = []
 for line in sys.stdin:
     parts = line.rstrip('\n').split('\t')
     op = parts[0]
@@ -193,6 +200,8 @@ for line in sys.stdin:
             os.unlink(parts[1])
         elif op == 'openfd':
             openfds[parts[1]] = os.open(parts[1], os.O_RDWR)
+        elif op == 'closefd':
+            os.close(openfds.pop(parts[1]))
         elif op == 'writefd':
             os.write(openfds[parts[1]], b'-writefd')
         elif op == 'pwritefd':
@@ -211,6 +220,20 @@ for line in sys.stdin:
         elif op == 'read':
             with open(parts[1], 'rb') as f:
                 f.read()
+        elif op == 'mmap_read':
+            with open(parts[1], 'rb') as f:
+                with mmap.mmap(f.fileno(), 0, flags=mmap.MAP_PRIVATE,
+                               prot=mmap.PROT_READ) as mapped:
+                    mapped[0:1]
+        elif op == 'link':
+            os.link(parts[1], parts[2])
+        elif op == 'holdmap':
+            with open(parts[1], 'rb') as f:
+                heldmaps.append(mmap.mmap(f.fileno(), 0, flags=mmap.MAP_PRIVATE,
+                                          prot=mmap.PROT_READ))
+        elif op == 'dropmaps':
+            while heldmaps:
+                heldmaps.pop().close()
         elif op == 'truncate':
             os.truncate(parts[1], 1)
         elif op == 'ftruncatefd':
@@ -349,7 +372,14 @@ impl TreeWorker {
                 "unlink" | "rmdir" => assert!(after[0].is_none()),
                 "touch" | "create_empty" | "mkdir" => assert!(after[0].is_some()),
                 "bind" => assert!(after[1].is_some()),
-                "read" | "readfd" | "openfd" => assert_eq!(after, before),
+                "link" => assert_eq!(
+                    after[1].as_ref().map(|entry| (entry.0, entry.1)),
+                    before[0].as_ref().map(|entry| (entry.0, entry.1)),
+                    "link must name the source inode"
+                ),
+                "read" | "readfd" | "openfd" | "closefd" | "mmap_read" | "holdmap" | "dropmaps" => {
+                    assert_eq!(after, before)
+                }
                 "write" | "pwrite" | "writefd" | "pwritefd" | "truncate" | "ftruncatefd"
                 | "otrunc" | "mmap_write" => {
                     assert_eq!(
@@ -640,10 +670,10 @@ fn pre_start_boottime_pin_upgrade_restores_violation_delivery() {
     assert!(status.success(), "legacy pinned engine installation failed");
 
     let old_marker = files.pin_root.join(
-        "maps/agentsight_profile_agent_file_guard_v8_a62e5d9d96f91101cda019519053e950d532380a",
+        "maps/agentsight_profile_agent_file_guard_v9_a62e5d9d96f91101cda019519053e950d532380a",
     );
     let current_marker = files.pin_root.join(
-        "maps/agentsight_profile_agent_file_guard_v9_a62e5d9d96f91101cda019519053e950d532380a",
+        "maps/agentsight_profile_agent_file_guard_v10_a62e5d9d96f91101cda019519053e950d532380a",
     );
     assert!(old_marker.exists(), "legacy ABI marker must be present");
 
@@ -965,15 +995,11 @@ fn structured_policy_classifier() {
     let tree_entry = files.root.join("existing");
     let tree_hardlink = files.outside.join("tree-hardlink");
     fs::hard_link(&tree_entry, &tree_hardlink).expect("pre-existing outside tree hardlink");
-    assert_eq!(
-        worker.run("openfd", &[TreeFiles::text(&write_only)]),
-        "ok",
-        "the descriptor must predate policy activation"
-    );
-    assert_eq!(
-        worker.run("openfd", &[TreeFiles::text(&ordinary_out_of_scope)]),
-        "ok"
-    );
+    // Writable descriptors held before activation can later be mapped
+    // shared-writable without another open, so apply must reject them.
+    for path in [&write_only, &ordinary_out_of_scope] {
+        assert_eq!(worker.run("openfd", &[TreeFiles::text(path)]), "ok");
+    }
     assert_eq!(
         worker.run("ftruncatefd", &[TreeFiles::text(&ordinary_out_of_scope)]),
         "ok"
@@ -1031,119 +1057,136 @@ fn structured_policy_classifier() {
         assert!(backend.bindings().expect("no partial binding").is_empty());
         assert_eq!(worker.run("write", &[TreeFiles::text(&write_only)]), "ok");
     }
+    let request = ApplyPolicy {
+        binding_id,
+        agent_id: "structured-kernel-test".into(),
+        session_id: None,
+        root_pid: worker.pid(),
+        process_start_time: worker.start_time(),
+        policy_id: "structured-classifier-kernel".into(),
+        policy_revision: "1".into(),
+        policy_dsl: String::new(),
+        policy_mode: Some(PolicyMode::Enforce),
+        file_protection_policy: Some(FileProtectionPolicy {
+            version: FILE_PROTECTION_POLICY_VERSION,
+            topology_mode: FileProtectionTopologyMode::StaticAtApply,
+            targets: vec![
+                protected(
+                    &exact,
+                    FileProtectionTargetKind::ExactFile,
+                    true,
+                    false,
+                    vec![],
+                ),
+                protected(
+                    &files.root,
+                    FileProtectionTargetKind::DirectoryTree,
+                    true,
+                    true,
+                    vec![
+                        FileProtectionExclusion {
+                            path: TreeFiles::text(&exact_exclusion).into(),
+                            kind: FileProtectionExclusionKind::ExactEntry,
+                        },
+                        FileProtectionExclusion {
+                            path: TreeFiles::text(&excluded).into(),
+                            kind: FileProtectionExclusionKind::DirectorySubtree,
+                        },
+                        FileProtectionExclusion {
+                            path: TreeFiles::text(&future_excluded_dir).into(),
+                            kind: FileProtectionExclusionKind::DirectorySubtree,
+                        },
+                    ],
+                ),
+                protected(
+                    &authored_alias_tree,
+                    FileProtectionTargetKind::DirectoryTree,
+                    true,
+                    true,
+                    vec![],
+                ),
+                protected(
+                    &nested_direct,
+                    FileProtectionTargetKind::ExactFile,
+                    true,
+                    true,
+                    vec![],
+                ),
+                protected(
+                    &overlap,
+                    FileProtectionTargetKind::DirectoryTree,
+                    true,
+                    false,
+                    vec![],
+                ),
+                protected(
+                    &second_root,
+                    FileProtectionTargetKind::DirectoryTree,
+                    true,
+                    false,
+                    vec![],
+                ),
+                protected(
+                    &write_only,
+                    FileProtectionTargetKind::ExactFile,
+                    false,
+                    true,
+                    vec![],
+                ),
+                protected(
+                    &ordinary_out_of_scope,
+                    FileProtectionTargetKind::ExactFile,
+                    false,
+                    true,
+                    vec![],
+                ),
+                protected(
+                    &deep_exact,
+                    FileProtectionTargetKind::ExactFile,
+                    true,
+                    true,
+                    vec![],
+                ),
+                protected(
+                    &deep_root,
+                    FileProtectionTargetKind::DirectoryTree,
+                    true,
+                    true,
+                    vec![],
+                ),
+            ],
+        }),
+    };
+    let error = backend
+        .apply(request.clone())
+        .expect_err("held writable descriptors must reject apply");
+    assert!(
+        matches!(&error, BackendError::PreexistingWritableFd { path, .. }
+            if path == TreeFiles::text(&write_only)
+                || path == TreeFiles::text(&ordinary_out_of_scope)),
+        "{error:?}"
+    );
+    assert!(backend.bindings().expect("no partial binding").is_empty());
+    assert_eq!(
+        worker.run("write", &[TreeFiles::text(&write_only)]),
+        "ok",
+        "a rejected apply must not leave kernel state behind"
+    );
+    for path in [&write_only, &ordinary_out_of_scope] {
+        assert_eq!(worker.run("closefd", &[TreeFiles::text(path)]), "ok");
+    }
     let binding = backend
-        .apply(ApplyPolicy {
-            binding_id,
-            agent_id: "structured-kernel-test".into(),
-            session_id: None,
-            root_pid: worker.pid(),
-            process_start_time: worker.start_time(),
-            policy_id: "structured-classifier-kernel".into(),
-            policy_revision: "1".into(),
-            policy_dsl: String::new(),
-            policy_mode: Some(PolicyMode::Enforce),
-            file_protection_policy: Some(FileProtectionPolicy {
-                version: FILE_PROTECTION_POLICY_VERSION,
-                topology_mode: FileProtectionTopologyMode::StaticAtApply,
-                targets: vec![
-                    protected(
-                        &exact,
-                        FileProtectionTargetKind::ExactFile,
-                        true,
-                        false,
-                        vec![],
-                    ),
-                    protected(
-                        &files.root,
-                        FileProtectionTargetKind::DirectoryTree,
-                        true,
-                        true,
-                        vec![
-                            FileProtectionExclusion {
-                                path: TreeFiles::text(&exact_exclusion).into(),
-                                kind: FileProtectionExclusionKind::ExactEntry,
-                            },
-                            FileProtectionExclusion {
-                                path: TreeFiles::text(&excluded).into(),
-                                kind: FileProtectionExclusionKind::DirectorySubtree,
-                            },
-                            FileProtectionExclusion {
-                                path: TreeFiles::text(&future_excluded_dir).into(),
-                                kind: FileProtectionExclusionKind::DirectorySubtree,
-                            },
-                        ],
-                    ),
-                    protected(
-                        &authored_alias_tree,
-                        FileProtectionTargetKind::DirectoryTree,
-                        true,
-                        true,
-                        vec![],
-                    ),
-                    protected(
-                        &nested_direct,
-                        FileProtectionTargetKind::ExactFile,
-                        true,
-                        true,
-                        vec![],
-                    ),
-                    protected(
-                        &overlap,
-                        FileProtectionTargetKind::DirectoryTree,
-                        true,
-                        false,
-                        vec![],
-                    ),
-                    protected(
-                        &second_root,
-                        FileProtectionTargetKind::DirectoryTree,
-                        true,
-                        false,
-                        vec![],
-                    ),
-                    protected(
-                        &write_only,
-                        FileProtectionTargetKind::ExactFile,
-                        false,
-                        true,
-                        vec![],
-                    ),
-                    protected(
-                        &ordinary_out_of_scope,
-                        FileProtectionTargetKind::ExactFile,
-                        false,
-                        true,
-                        vec![],
-                    ),
-                    protected(
-                        &deep_exact,
-                        FileProtectionTargetKind::ExactFile,
-                        true,
-                        true,
-                        vec![],
-                    ),
-                    protected(
-                        &deep_root,
-                        FileProtectionTargetKind::DirectoryTree,
-                        true,
-                        true,
-                        vec![],
-                    ),
-                ],
-            }),
-        })
+        .apply(request)
         .expect("apply structured classifier policy");
     assert!(binding.domain_id.is_some());
 
     assert_eq!(worker.run("read", &[TreeFiles::text(&exact)]), "ok");
     assert_eq!(worker.run("write", &[TreeFiles::text(&exact)]), "ok");
-    assert_eq!(worker.run("readfd", &[TreeFiles::text(&write_only)]), "ok");
+    // Exact write targets carry an inode write guard, so a writable
+    // descriptor cannot be obtained after activation either. Writes through
+    // a descriptor are covered by the tree entry opened below.
     assert_eq!(
-        worker.run("writefd", &[TreeFiles::text(&write_only)]),
-        "errno=1"
-    );
-    assert_eq!(
-        worker.run("pwritefd", &[TreeFiles::text(&write_only)]),
+        worker.run("openfd", &[TreeFiles::text(&write_only)]),
         "errno=1"
     );
     assert_eq!(worker.run("read", &[TreeFiles::text(&write_only)]), "ok");
@@ -1155,9 +1198,11 @@ fn structured_policy_classifier() {
         worker.run("pwrite", &[TreeFiles::text(&write_only)]),
         "errno=1"
     );
-    for (protected_path, outside_link) in [
-        (&write_only, &write_hardlink),
-        (&tree_entry, &tree_hardlink),
+    // The exact target's inode write guard follows every name of the inode;
+    // a tree entry is classified by path, so its outside alias stays writable.
+    for (protected_path, outside_link, alias_writable) in [
+        (&write_only, &write_hardlink, false),
+        (&tree_entry, &tree_hardlink, true),
     ] {
         let identity = fs::metadata(protected_path)
             .expect("protected hardlink inode")
@@ -1166,7 +1211,9 @@ fn structured_policy_classifier() {
             let before = fs::read(protected_path).expect("protected content before alias write");
             assert_eq!(
                 worker.run(operation, &[TreeFiles::text(outside_link)]),
-                "ok"
+                if alias_writable { "ok" } else { "errno=1" },
+                "{operation} through {}",
+                outside_link.display()
             );
             assert_eq!(
                 fs::metadata(protected_path)
@@ -1174,9 +1221,9 @@ fn structured_policy_classifier() {
                     .ino(),
                 identity
             );
-            assert_ne!(
-                fs::read(protected_path).expect("protected content after alias write"),
-                before
+            assert_eq!(
+                fs::read(protected_path).expect("protected content after alias write") != before,
+                alias_writable
             );
             assert_eq!(
                 worker.run(operation, &[TreeFiles::text(protected_path)]),
@@ -1211,11 +1258,12 @@ fn structured_policy_classifier() {
         worker.run("write", &[TreeFiles::text(&ordinary_out_of_scope)]),
         "errno=1"
     );
-    for operation in ["truncate", "ftruncatefd", "otrunc", "mmap_write"] {
-        fs::write(&ordinary_out_of_scope, b"reset").expect("reset scope fixture");
+    // Content-loss entries beyond write(2) are mediated for exact targets.
+    for operation in ["truncate", "otrunc", "mmap_write", "openfd"] {
         assert_eq!(
             worker.run(operation, &[TreeFiles::text(&ordinary_out_of_scope)]),
-            "ok"
+            "errno=1",
+            "{operation} on an exact ordinary-write target"
         );
     }
     assert_eq!(
@@ -1604,11 +1652,13 @@ fn structured_policy_classifier() {
     backend
         .detach(binding_id)
         .expect("detach structured binding");
-    fs::write(&ordinary_out_of_scope, b"reset").expect("reset after detach");
-    assert_eq!(
-        worker.run("ftruncatefd", &[TreeFiles::text(&ordinary_out_of_scope)]),
-        "ok"
-    );
+    for operation in ["openfd", "ftruncatefd"] {
+        assert_eq!(
+            worker.run(operation, &[TreeFiles::text(&ordinary_out_of_scope)]),
+            "ok",
+            "{operation} after detach"
+        );
+    }
     assert_eq!(worker.run("write", &[TreeFiles::text(&write_only)]), "ok");
     assert_eq!(worker.run("unlink", &[TreeFiles::text(&exact)]), "ok");
 }
@@ -1785,10 +1835,69 @@ fn private_tmp_credential_binding_on_live_kernel() {
         .expect("detach credential policy");
 }
 
+fn private_tmp_file_guard() {
+    let files = Files::new("agent-file-guard");
+    let root = files.root.to_str().expect("ASCII fixture root");
+    let nested = format!("{root}/ns/keep");
+    assert!(nested.len() <= 63);
+    let mut worker = Worker::spawn_private_tmp(&nested);
+    // `files.root` exists in the enforcer's /tmp with a distinct host inode,
+    // while `files.root/ns` exists only inside the worker's private /tmp tmpfs.
+    assert!(files.root.exists());
+    assert!(!files.root.join("ns").exists());
+
+    let backend = ActPlaneBackend::open().expect("file guard runtime");
+    let health = backend.health().expect("health");
+    assert!(health.capabilities.file_delete_guard);
+    let events = backend.subscribe(Uuid::new_v4(), SubscriberClass::Required);
+    let binding_id = Uuid::new_v4();
+    let binding = backend
+        .apply(ApplyPolicy {
+            binding_id,
+            agent_id: "inode-test".into(),
+            session_id: None,
+            root_pid: worker.pid(),
+            process_start_time: worker.start_time(),
+            policy_id: "private-tmp-inode-guard".into(),
+            policy_revision: "1".into(),
+            policy_dsl: format!(
+                "source AGENT = exec \"**\"\nrule protected:\nblock unlink file \"{nested}\" if AGENT\nbecause \"keep private-tmp fixture\"\n"
+            ),
+            policy_mode: Some(PolicyMode::Enforce),
+            file_protection_policy: None,
+        })
+        .expect("apply file guard through target mount namespace");
+    assert_eq!(binding.state, BindingState::Enforced);
+
+    for operation in ["unlink", "rename"] {
+        assert_eq!(
+            worker.run(operation),
+            "errno=1",
+            "{operation} must be denied inside target private /tmp mount namespace"
+        );
+    }
+    if health.capabilities.file_delete_guard_mode.as_deref() == Some("inode") {
+        for operation in ["renameparent", "renameroot"] {
+            assert_eq!(
+                worker.run(operation),
+                "errno=1",
+                "{operation} must be denied on target mount namespace ancestor inode"
+            );
+        }
+    }
+
+    backend
+        .detach(binding_id)
+        .expect("detach private-tmp guard");
+    while events.try_recv().is_ok() {}
+    assert_eq!(worker.run("renameparent"), "ok");
+}
+
 #[test]
 #[ignore = "requires root, active BPF LSM, unlimited memlock, and --test-threads=1"]
 fn file_guard_on_live_kernel() {
     file_guard();
+    private_tmp_file_guard();
 }
 
 #[test]
@@ -1799,9 +1908,211 @@ fn credential_events_on_live_kernel() {
     }
 }
 
+fn tree_read_policy(
+    worker: &TreeWorker,
+    root: &std::path::Path,
+    public: &std::path::Path,
+) -> ApplyPolicy {
+    ApplyPolicy {
+        binding_id: Uuid::new_v4(),
+        agent_id: "tree-read-test".into(),
+        session_id: None,
+        root_pid: worker.pid(),
+        process_start_time: worker.start_time(),
+        policy_id: "tree-deny-read".into(),
+        policy_revision: "1".into(),
+        policy_dsl: String::new(),
+        policy_mode: Some(PolicyMode::Enforce),
+        file_protection_policy: Some(FileProtectionPolicy {
+            version: FILE_PROTECTION_POLICY_VERSION,
+            topology_mode: FileProtectionTopologyMode::StaticAtApply,
+            targets: vec![FileProtectionTarget {
+                path: TreeFiles::text(root).into(),
+                kind: FileProtectionTargetKind::DirectoryTree,
+                protections: FileProtections {
+                    delete: false,
+                    ordinary_write: false,
+                    read: true,
+                },
+                exclusions: vec![FileProtectionExclusion {
+                    path: TreeFiles::text(public).into(),
+                    kind: FileProtectionExclusionKind::DirectorySubtree,
+                }],
+            }],
+        }),
+    }
+}
+
+#[test]
+#[ignore = "requires root, active BPF LSM, unlimited memlock, and --test-threads=1"]
+fn directory_tree_read_protection_on_live_kernel() {
+    let files = TreeFiles::new();
+    let public = files.root.join("public");
+    fs::create_dir(&public).expect("excluded public subtree");
+    fs::write(public.join("readme"), b"public").expect("public entry");
+    let existing = files.root.join("existing");
+    let nested = files.root.join("nested/child");
+    let marker = files.outside.join("marker");
+    let mut worker = TreeWorker::spawn_private_mount();
+    let bind_alias = files.outside.join("bind-alias");
+    assert_eq!(
+        worker.run(
+            "bind",
+            &[TreeFiles::text(&files.root), TreeFiles::text(&bind_alias)]
+        ),
+        "ok"
+    );
+    let mount_source = files.outside.join("mount-source");
+    let submount = files.root.join("nested/mounted");
+    fs::create_dir(&mount_source).expect("submount source");
+    fs::write(mount_source.join("entry"), b"mounted").expect("submount entry");
+    assert_eq!(
+        worker.run(
+            "bind",
+            &[TreeFiles::text(&mount_source), TreeFiles::text(&submount)]
+        ),
+        "ok"
+    );
+    assert_eq!(
+        worker.run("openfd", &[TreeFiles::text(&existing)]),
+        "ok",
+        "the descriptor must predate policy activation"
+    );
+
+    let backend = ActPlaneBackend::open().expect("tree read runtime");
+    let capabilities = backend.health().expect("tree read health").capabilities;
+    assert!(capabilities.file_read_protection);
+    assert!(capabilities.directory_tree_read_protection);
+
+    // A second name outside the tree would bypass name-based classification.
+    let linked = files.root.join("linked");
+    let outside_alias = files.outside.join("linked-alias");
+    fs::write(&linked, b"linked").expect("linked fixture");
+    fs::hard_link(&linked, &outside_alias).expect("pre-existing outside hard link");
+    let error = backend
+        .apply(tree_read_policy(&worker, &files.root, &public))
+        .expect_err("hard-linked tree entry must reject apply");
+    assert!(error.to_string().contains("hard links"), "{error}");
+    assert!(backend.bindings().expect("bindings").is_empty());
+    fs::remove_file(&outside_alias).expect("drop the outside alias");
+
+    // A mapping made through a bind alias is invisible to prefix matching of
+    // /proc/<pid>/maps; the walked file identities must still reject it.
+    let alias_existing = bind_alias.join("existing");
+    assert_eq!(
+        worker.run("holdmap", &[TreeFiles::text(&alias_existing)]),
+        "ok"
+    );
+    let error = backend
+        .apply(tree_read_policy(&worker, &files.root, &public))
+        .expect_err("a mapping through a bind alias must reject apply");
+    assert!(
+        error.to_string().contains("pre-existing mapping"),
+        "{error}"
+    );
+    assert!(backend.bindings().expect("bindings").is_empty());
+    assert_eq!(
+        worker.run("dropmaps", &[TreeFiles::text(&alias_existing)]),
+        "ok"
+    );
+
+    let events = backend.subscribe(Uuid::new_v4(), SubscriberClass::Required);
+    let binding = backend
+        .apply(tree_read_policy(&worker, &files.root, &public))
+        .expect("apply directory-tree read policy");
+    assert_eq!(binding.state, BindingState::Enforced);
+
+    let created = files.root.join("nested/created-after-apply");
+    fs::write(&created, b"created").expect("unbound create after apply");
+    let moved_in = files.root.join("moved-in");
+    let incoming = files.outside.join("incoming");
+    fs::write(&incoming, b"incoming").expect("outside entry");
+    fs::rename(&incoming, &moved_in).expect("unbound move into the tree");
+    let alias_entry = bind_alias.join("existing");
+    let submount_entry = submount.join("entry");
+    for path in [
+        &existing,
+        &nested,
+        &created,
+        &moved_in,
+        &alias_entry,
+        &submount_entry,
+    ] {
+        for operation in ["read", "mmap_read"] {
+            assert_eq!(
+                worker.run(operation, &[TreeFiles::text(path)]),
+                "errno=1",
+                "{operation} {}",
+                path.display()
+            );
+        }
+    }
+    assert_eq!(
+        worker.run("readfd", &[TreeFiles::text(&existing)]),
+        "errno=1",
+        "descriptors held before apply are mediated per read"
+    );
+    let event = events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("read violation evidence");
+    assert_eq!(event.operation, "read");
+    assert!(event.blocked);
+    assert_eq!(event.binding_id, binding.request.binding_id);
+    assert_eq!(event.policy_revision, "1");
+    assert_eq!(event.rule_id.as_deref(), Some("file-protection-target-1"));
+    let reason = event.reason.expect("reason names the protected root");
+    assert!(reason.contains("directory_tree"), "{reason}");
+    assert!(reason.contains(TreeFiles::text(&files.root)), "{reason}");
+
+    for path in [public.join("readme"), marker.clone()] {
+        assert_eq!(
+            worker.run("read", &[TreeFiles::text(&path)]),
+            "ok",
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(
+        worker.run("write", &[TreeFiles::text(&existing)]),
+        "ok",
+        "read protection must not deny writes"
+    );
+    assert!(fs::read(&nested).is_ok(), "unbound processes keep access");
+    assert_eq!(
+        worker.run(
+            "link",
+            &[
+                TreeFiles::text(&existing),
+                TreeFiles::text(&files.outside.join("new-alias"))
+            ]
+        ),
+        "errno=1"
+    );
+    assert_eq!(
+        worker.run(
+            "rename",
+            &[
+                TreeFiles::text(&nested),
+                TreeFiles::text(&files.outside.join("escaped"))
+            ]
+        ),
+        "errno=1"
+    );
+
+    backend
+        .detach(binding.request.binding_id)
+        .expect("detach tree read binding");
+    assert_eq!(worker.run("read", &[TreeFiles::text(&existing)]), "ok");
+    assert_eq!(worker.run("readfd", &[TreeFiles::text(&existing)]), "ok");
+    backend.shutdown().expect("shutdown");
+}
+
 #[test]
 #[ignore = "requires root, active BPF LSM, unlimited memlock, and --test-threads=1"]
 fn structured_policy_classifier_on_live_kernel() {
     structured_policy_classifier();
     structured_write_only_policy_allows_deep_deletes();
 }
+
+#[path = "inode_runtime/namespace_coverage.rs"]
+mod namespace_coverage;

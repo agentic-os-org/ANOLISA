@@ -4,13 +4,17 @@
 //! detectors inspect only the first [`MAX_SCAN_BYTES`] bytes / [`MAX_SCAN_LINES`]
 //! lines; JSON and build-log detection also sample bounded trailing content.
 //! Path-list detection validates every complete record in the byte-bounded
-//! prefix, rather than the line limit, using the compressor's shape validator.
+//! prefix, while VCS status and VCS log detection validate their complete
+//! grammars in a single streaming pass up to a bounded 1 MiB ceiling
+//! (returning `false` above that cap so partial matches never preempt
+//! downstream domains).
 //! Full-input parsing belongs inside the selected compressor. When no cheap signal
 //! is decisive the detector prefers the more general class, and ultimately
 //! [`ContentType::PlainText`] or [`ContentType::Unknown`]; the Runtime routes
 //! unsupported domains to passthrough until their compressor is deliberately
 //! connected.
 
+mod browser_snapshot;
 mod build_log;
 mod diff;
 mod html;
@@ -19,6 +23,8 @@ mod search_results;
 mod source_code;
 mod stack_trace;
 mod tabular;
+mod vcs_log;
+mod vcs_status;
 
 use tokenless_compressors::SearchResultsCompressor;
 use tokenless_protocol::ContentType;
@@ -52,8 +58,20 @@ pub fn detect(content: &str) -> ContentType {
     if !mostly_text(scan) {
         return ContentType::Unknown;
     }
+    // Snapshots can embed diff/test/source markers that later detectors would
+    // claim; their ref/uid anchors are the most distinctive shape, so they run
+    // first. Real diffs keep ownership via the detector's diff guard.
+    if browser_snapshot::is_browser_snapshot(scan, scan.len() < content.len()) {
+        return ContentType::BrowserSnapshot;
+    }
     if diff::is_diff(scan) {
         return ContentType::Diff;
+    }
+    if vcs_status::is_vcs_status(content) {
+        return ContentType::VcsStatus;
+    }
+    if vcs_log::is_vcs_log(content) {
+        return ContentType::VcsLog;
     }
     if stack_trace::is_stack_trace(scan) {
         return ContentType::StackTrace;
@@ -130,7 +148,4 @@ fn mostly_text(scan: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    include!("tests/content_tests.rs");
-}
+mod tests;

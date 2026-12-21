@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use asc_agentsight_protocol::FileProtectionTarget;
+use asc_policy_cedar::file_protection::FileRule;
 use asc_policy_types::Validate;
 use asc_policy_types::authoring::{
     Action, Category, Comparison, Condition, Effect, PolicySource, Resource, Scalar, Value,
@@ -35,6 +37,28 @@ impl AgentSightTranslator {
     /// Returns an internal translation fault. A deterministic semantic mismatch is
     /// represented by [`TranslationOutcome::Rejected`].
     pub fn translate(&self, binding: &PreparedBinding) -> Result<TranslationOutcome, AdapterFault> {
+        Self::translate_binding(binding, None)
+    }
+
+    /// Translates a file PST view already validated and projected from this Binding's source.
+    ///
+    /// The composition caller must supply the view of this exact immutable snapshot.
+    /// This trusted in-process path does not parse or schema-validate source again.
+    ///
+    /// # Errors
+    /// Returns an internal fault; unsupported target semantics return a rejected outcome.
+    pub fn translate_cedar_pst(
+        &self,
+        binding: &PreparedBinding,
+        syntax: &cedar_policy::pst::PolicySet,
+    ) -> Result<TranslationOutcome, AdapterFault> {
+        Self::translate_binding(binding, Some(syntax))
+    }
+
+    fn translate_binding(
+        binding: &PreparedBinding,
+        syntax: Option<&cedar_policy::pst::PolicySet>,
+    ) -> Result<TranslationOutcome, AdapterFault> {
         if binding.validate().is_err() {
             return Ok(rejected("INVALID_BINDING"));
         }
@@ -43,7 +67,13 @@ impl AgentSightTranslator {
             Ok(scope) => scope,
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
         };
-        let policy = match compile_policy(binding) {
+        let mut skipped = binding
+            .policy
+            .deployment
+            .as_ref()
+            .map(|selection| selection.skipped.clone())
+            .unwrap_or_default();
+        let policy = match compile_policy(binding, syntax, &mut skipped) {
             Ok(policy_dsl) => policy_dsl,
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
         };
@@ -66,7 +96,11 @@ impl AgentSightTranslator {
             format: AGENTSIGHT_BINDING_PLAN_FORMAT.to_owned(),
             content,
         };
-        Ok(TranslationOutcome::Translated(plan))
+        Ok(if skipped.is_empty() {
+            TranslationOutcome::Translated(plan)
+        } else {
+            TranslationOutcome::Partial(plan, skipped)
+        })
     }
 }
 
@@ -82,10 +116,44 @@ fn translate_scope(scope: &BindingScope) -> Result<AgentSightScopePlan, Translat
     })
 }
 
-fn compile_policy(binding: &PreparedBinding) -> Result<AgentSightPolicyPlan, TranslationRejection> {
+fn compile_policy(
+    binding: &PreparedBinding,
+    syntax: Option<&cedar_policy::pst::PolicySet>,
+    skipped: &mut Vec<asc_policy_types::binding::SkippedStatement>,
+) -> Result<AgentSightPolicyPlan, TranslationRejection> {
     match &binding.policy.template {
         PolicySource::Cedar(source) => {
-            let policy = crate::cedar::translate(source)?;
+            let mut files = if let Some(syntax) = syntax {
+                syntax.clone()
+            } else if let Some(selected) = &binding.policy.deployment {
+                if selected.backend != asc_policy_types::policy::DeploymentBackend::ActPlane {
+                    return Err(rejection("INVALID_DEPLOYMENT_BACKEND"));
+                }
+                asc_policy_cedar::deployment::selected_pst(source, selected)
+                    .map_err(|_| rejection("INVALID_CEDAR_POLICY"))?
+            } else {
+                let syntax =
+                    asc_policy_cedar::pst(source).map_err(|_| rejection("INVALID_CEDAR_POLICY"))?;
+                asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File)
+                    .ok_or_else(|| rejection("CEDAR_EMPTY_EFFECTIVE_POLICY"))?
+            };
+            files.policies = files
+                .policies
+                .into_iter()
+                .filter(|(id, policy)| {
+                    if policy.body().effect == cedar_policy::pst::Effect::Permit {
+                        skipped.push(asc_policy_types::binding::SkippedStatement {
+                            statement_id: id.to_string(),
+                            code: crate::selection::UNSUPPORTED_EFFECT.into(),
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            let (policy, _) =
+                asc_policy_cedar::file_protection::translate_pst(&files, cedar_target)?;
             let content = serde_json::to_string(&policy)
                 .map_err(|_| rejection("POLICY_SERIALIZATION_FAILED"))?;
             Ok(AgentSightPolicyPlan {
@@ -93,11 +161,32 @@ fn compile_policy(binding: &PreparedBinding) -> Result<AgentSightPolicyPlan, Tra
                 content,
             })
         }
-        PolicySource::SecCore(template) => Ok(AgentSightPolicyPlan {
-            media_type: ACTPLANE_POLICY_MEDIA_TYPE.into(),
-            content: compile_native(template)?,
-        }),
+        PolicySource::SecCore(template) => {
+            if syntax.is_some() {
+                return Err(rejection("INVALID_CEDAR_POLICY"));
+            }
+            Ok(AgentSightPolicyPlan {
+                media_type: ACTPLANE_POLICY_MEDIA_TYPE.into(),
+                content: compile_native(template)?,
+            })
+        }
     }
+}
+
+pub(super) fn cedar_target(rule: &FileRule) -> Result<Option<FileProtectionTarget>, &'static str> {
+    if !rule.patterns.is_empty() {
+        return Err("UNSUPPORTED_CONDITION");
+    }
+    let range = rule.range.as_ref().ok_or("UNBOUNDED_PATH_SCOPE")?;
+    let target = rule.target(range)?;
+    if let Some(target) = &target
+        && std::iter::once(&target.path)
+            .chain(target.exclusions.iter().map(|e| &e.path))
+            .any(|path| path.contains(['*', '?', '[', ']', '{', '}', '\\']))
+    {
+        return Err("UNSUPPORTED_PATH");
+    }
+    Ok(target)
 }
 
 fn compile_native(

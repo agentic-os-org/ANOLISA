@@ -6,21 +6,24 @@
 
 use std::io::{self, Write};
 
-use nix::libc;
-use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-
 use crate::adapter::AdapterInstance;
 use crate::config::Language;
-use crate::raw_input::{AuthCardInput, RawInputEvent};
-use crate::runtime::guide::input::{Batch, GuideInput};
+use crate::raw_input::{AuthCardInput, AuthNavigation, RawInputEvent};
+use crate::runtime::guide::input::{Batch, GuideInput, Input};
 use crate::runtime::guide::result::{EndReason, TaskOutcome};
-use crate::runtime::prelude::{NoticePanelModel, RatatuiInlineRenderer, ShellEvent};
+use crate::runtime::prelude::{MessageId, NoticePanelModel, RatatuiInlineRenderer, ShellEvent};
 use crate::runtime::state::InlineState;
 use crate::types::ShellEventKind;
+use crate::ui::guide::Screen;
+use nix::libc;
+use ratatui::crossterm::event::KeyCode;
 
 use super::card_actions::render_auth_card_actions;
 use super::host::AuthHost;
 use super::runtime::{cancel_auth_panel, has_auth_operation, trigger_auth_from_slash};
+
+mod confirmation;
+use confirmation::Answer;
 
 pub(crate) struct TaskExit {
     pub(crate) outcome: TaskOutcome,
@@ -28,42 +31,33 @@ pub(crate) struct TaskExit {
     pub(crate) terminal_lost: bool,
     /// A termination signal arrived; the whole wizard exits after cleanup.
     pub(crate) terminate: Option<i32>,
-}
-
-struct RawModeGuard;
-
-impl RawModeGuard {
-    fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-    }
+    pub(crate) destination: AuthNavigation,
 }
 
 pub(crate) fn run(
     input: &mut GuideInput,
+    screen: &mut Screen,
     adapter: &AdapterInstance,
     language: Language,
     blocked_writes: std::collections::BTreeSet<crate::runtime::guide::result::ActionKind>,
+    pending_commit: super::oauth_task::PendingCommit,
 ) -> TaskExit {
     let stdout = io::stdout();
     let mut handle = stdout.lock();
     let mut output = crate::runtime::terminal::CrLfWriter::new(&mut handle);
-    let guard = match RawModeGuard::enter() {
-        Ok(guard) => guard,
-        Err(error) => return failed(format!("raw mode: {error}")),
-    };
-    // The wizard just left its alternate screen. Start the inline card on a
-    // clean screen so it never overlaps the page the user was reading.
+    // The wizard keeps its alternate screen and raw mode; clear only that screen so the card
+    // never overlaps the page the user was reading, and never touch the caller's Bash screen.
     let _ = output.write_all(b"\x1b[H\x1b[2J");
     let _ = output.flush();
-    let exit = run_loop(input, adapter, language, blocked_writes, &mut output);
-    drop(guard);
+    let exit = run_loop(
+        input,
+        screen,
+        adapter,
+        language,
+        blocked_writes,
+        pending_commit,
+        &mut output,
+    );
     let _ = output.flush();
     exit
 }
@@ -76,14 +70,25 @@ fn failed(message: String) -> TaskExit {
         outcome,
         terminal_lost: false,
         terminate: None,
+        destination: AuthNavigation::Overview,
+    }
+}
+
+pub(super) fn record_open_failure(state: &mut InlineState, message: &str) {
+    if state.auth.host.is_guide() {
+        state.auth.outcome.reason = EndReason::Failed;
+        state.auth.outcome.error = Some(message.to_string());
+        state.auth.exit_requested = true;
     }
 }
 
 fn run_loop<W: Write>(
     input: &mut GuideInput,
+    screen: &mut Screen,
     adapter: &AdapterInstance,
     language: Language,
     blocked_writes: std::collections::BTreeSet<crate::runtime::guide::result::ActionKind>,
+    pending_commit: super::oauth_task::PendingCommit,
     output: &mut W,
 ) -> TaskExit {
     let mut state = InlineState {
@@ -94,16 +99,67 @@ fn run_loop<W: Write>(
     // Inherited before any load or render, so a reopened management task never
     // offers a write whose earlier result is still unconfirmed.
     state.auth.blocked_writes = blocked_writes;
+    state.auth.outcome.oauth_pending_commit = pending_commit;
     let mut card = AuthCardInput::default();
     let mut event_index = 0usize;
     let mut terminal_lost = false;
     let mut terminate = None;
+    let mut destination = AuthNavigation::Overview;
+    let mut undersized = false;
 
     if let Err(error) = trigger_auth_from_slash(adapter, &mut state, output) {
-        return failed(format!("auth open: {error}"));
+        let mut exit = failed(format!("auth open: {error}"));
+        exit.outcome.oauth_pending_commit = state.auth.outcome.oauth_pending_commit.clone();
+        return exit;
     }
 
-    loop {
+    'task: loop {
+        let small = screen.too_small();
+        if small && !submission_pending(&state) {
+            if !undersized {
+                undersized = true;
+                let _ = write!(
+                    output,
+                    "\x1b[H\x1b[2J{}\n{}\n",
+                    state.i18n().t(MessageId::GuideWizardTooSmall),
+                    state.i18n().t(MessageId::GuideWizardTooSmallHint)
+                );
+                let _ = output.flush();
+                card.reset();
+            }
+            if let Some(signal) = crate::runtime::terminal::take_guide_signal() {
+                terminate = Some(signal);
+                state.auth.outcome.reason = EndReason::Interrupted;
+                break;
+            }
+            match input.next() {
+                Input::Lost => {
+                    terminal_lost = true;
+                    state.auth.outcome.reason = EndReason::Interrupted;
+                    break;
+                }
+                Input::Key(key) if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'Q')) => {
+                    destination = AuthNavigation::Quit;
+                    state.auth.exit_requested = true;
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        if (input.size_changed() || std::mem::take(&mut undersized)) && state.auth.state.is_some() {
+            // Geometry changed under us: the old panel height no longer describes the screen,
+            // so repaint the whole hosted screen instead of erasing rows at stale offsets.
+            let _ = output.write_all(b"\x1b[H\x1b[2J");
+            state.questions.active_panel_height = 0;
+            state.questions.active_panel_id = None;
+            state.questions.active_panel_cursor_row = None;
+            state.questions.active_panel_width = None;
+            if let Err(error) = super::prompt::render_current_auth_panel(&mut state, output) {
+                state.auth.outcome.reason = EndReason::Failed;
+                state.auth.outcome.error = Some(format!("auth resize: {error}"));
+                break;
+            }
+        }
         if let Some(signal) = crate::runtime::terminal::take_guide_signal() {
             if signal == libc::SIGINT {
                 state.auth.outcome.reason = EndReason::Cancelled;
@@ -154,6 +210,8 @@ fn run_loop<W: Write>(
             }
             state.auth.menu_reload = false;
             state.auth.state = None;
+            state.auth.guide_drafts.clear();
+            state.auth.guide_edited = false;
             state.auth.handled_card_events.clear();
             card.reset();
             if let Err(error) = trigger_auth_from_slash(adapter, &mut state, output) {
@@ -171,8 +229,10 @@ fn run_loop<W: Write>(
                 break;
             }
         }
+        let was_pending = submission_pending(&state);
         if let Err(error) = crate::auth::ecs_poll::poll(adapter, &mut state, output)
             .and_then(|()| crate::auth::trial::poll(adapter, &mut state, output))
+            .and_then(|()| crate::auth::oauth_task::poll(&mut state, output))
         {
             state.auth.outcome.reason = EndReason::Failed;
             state.auth.outcome.error = Some(format!("auth task: {error}"));
@@ -181,37 +241,81 @@ fn run_loop<W: Write>(
         if state.auth.exit_requested {
             break;
         }
-        match input.read_raw() {
-            Batch::Lost => {
-                terminal_lost = true;
-                state.auth.outcome.reason = EndReason::Interrupted;
+        if was_pending && !submission_pending(&state) {
+            card.reset();
+            if let Err(error) = input.discard_auth_submission_input() {
+                state.auth.outcome.reason = EndReason::Failed;
+                state.auth.outcome.error = Some(format!("auth input: {error}"));
                 break;
             }
-            Batch::Idle => {}
-            Batch::Bytes(bytes) => {
-                if bytes.contains(&0x03) || bytes.contains(&0x04) {
-                    handle_waiting_input(&mut state, &bytes);
-                    continue;
+        }
+        let batch = input.read_raw();
+        if matches!(batch, Batch::Lost) {
+            terminal_lost = true;
+            state.auth.outcome.reason = EndReason::Interrupted;
+            break;
+        }
+        if submission_pending(&state) {
+            card.reset();
+            continue;
+        }
+        let Some(capture) = crate::auth::runtime::pending_auth_capture(&state) else {
+            if let Batch::Bytes(bytes) = batch {
+                handle_waiting_input(&mut state, &bytes);
+            }
+            continue;
+        };
+        let events = match batch {
+            Batch::Lost => unreachable!(),
+            Batch::Idle => card.idle(&capture).into_iter().collect(),
+            Batch::Bytes(bytes) => card.consume(&capture, &bytes),
+        };
+        for event in events {
+            let result = confirmation::route(
+                &mut state,
+                adapter,
+                screen,
+                input,
+                output,
+                event,
+                &mut event_index,
+            );
+            match result {
+                Ok(Some(Answer::Home)) => {
+                    destination = AuthNavigation::Home;
+                    state.auth.exit_requested = true;
+                    break 'task;
                 }
-                let Some(capture) = crate::auth::runtime::pending_auth_capture(&state) else {
-                    // No card is armed (menu preparing, for example). Ctrl-C and
-                    // Ctrl-D are bytes in raw mode, so they must still work.
-                    handle_waiting_input(&mut state, &bytes);
-                    continue;
-                };
-                let events = card.consume(&capture, &bytes);
-                let shell_events = auth_events(&events, &mut event_index);
-                if shell_events.is_empty() {
-                    continue;
+                Ok(Some(Answer::Quit)) => {
+                    destination = AuthNavigation::Quit;
+                    state.auth.exit_requested = true;
+                    break 'task;
                 }
-                let base = event_index;
-                if let Err(error) =
-                    render_auth_card_actions(&shell_events, adapter, &mut state, output, base)
-                {
+                Ok(Some(Answer::Signal(signal))) => {
+                    terminate = Some(signal);
+                    state.auth.outcome.reason = EndReason::Interrupted;
+                    break 'task;
+                }
+                Ok(Some(Answer::Lost)) => {
+                    terminal_lost = true;
+                    state.auth.outcome.reason = EndReason::Interrupted;
+                    break 'task;
+                }
+                Err(error) => {
                     state.auth.outcome.reason = EndReason::Failed;
                     state.auth.outcome.error = Some(format!("auth action: {error}"));
-                    break;
+                    break 'task;
                 }
+                _ => {}
+            }
+            if std::mem::take(&mut state.auth.guide_submitted) {
+                card.reset();
+                if let Err(error) = input.discard_auth_submission_input() {
+                    state.auth.outcome.reason = EndReason::Failed;
+                    state.auth.outcome.error = Some(format!("auth input: {error}"));
+                    break 'task;
+                }
+                break;
             }
         }
     }
@@ -221,15 +325,45 @@ fn run_loop<W: Write>(
         outcome: std::mem::take(&mut state.auth.outcome),
         terminal_lost,
         terminate,
+        destination,
     }
 }
 
+fn submission_pending(state: &InlineState) -> bool {
+    state
+        .auth
+        .ecs
+        .as_ref()
+        .is_some_and(super::ecs_poll::EcsFlow::is_saving)
+        || state.auth.ecs_trial.preference_job.is_some()
+}
+
+pub(super) fn show_pending_result<W: Write>(
+    state: &mut InlineState,
+    output: &mut W,
+) -> io::Result<()> {
+    if state.auth.host.is_guide() {
+        state.auth.guide_submitted = true;
+        super::prompt::clear_active_auth_panel(state, output)?;
+        writeln!(output, "{}", state.i18n().t(MessageId::GuideAuthPending))?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
 pub(super) fn handle_waiting_input(state: &mut InlineState, bytes: &[u8]) {
-    if bytes.contains(&0x03) || bytes.contains(&0x04) {
+    if submission_pending(state) {
+        return;
+    }
+    if bytes == [0x03]
+        && state
+            .auth
+            .ecs
+            .as_ref()
+            .is_some_and(super::ecs_poll::EcsFlow::can_cancel)
+    {
         state.auth.outcome.reason = EndReason::Cancelled;
         state.auth.exit_requested = true;
-    } else if bytes == [0x1b] {
-        state.auth.menu_reload = true;
     }
 }
 
@@ -253,7 +387,9 @@ pub(super) fn retire_ecs_for_reload<W: Write>(
 /// Cancels what can still be cancelled and reaps what this task owns before
 /// the wizard takes the terminal back.
 fn converge<W: Write>(state: &mut InlineState, output: &mut W) {
-    let in_flight = state.auth.ecs.is_some() || state.auth.ecs_trial.preference_job.is_some();
+    let in_flight = state.auth.ecs.is_some()
+        || state.auth.ecs_trial.preference_job.is_some()
+        || state.auth.oauth_task.is_some();
     let reason = state.auth.outcome.reason;
     let error = state.auth.outcome.error.clone();
     // Only an abandoned task is cancelled. A user who chose "finish and return"
@@ -318,6 +454,20 @@ pub(crate) fn refuse_unconfirmed_write<W: Write>(
     kind: crate::runtime::guide::result::ActionKind,
     output: &mut W,
 ) -> io::Result<bool> {
+    let terminal_rows = ratatui::crossterm::terminal::size()
+        .ok()
+        .map(|(_, rows)| rows);
+    refuse_unconfirmed_write_with_rows(state, kind, output, terminal_rows)
+}
+
+/// Refuses a held write; `terminal_rows` bounds the guide repaint that keeps the
+/// notice and the active card inside one viewport.
+pub(crate) fn refuse_unconfirmed_write_with_rows<W: Write>(
+    state: &mut InlineState,
+    kind: crate::runtime::guide::result::ActionKind,
+    output: &mut W,
+    terminal_rows: Option<u16>,
+) -> io::Result<bool> {
     if !state.auth.write_blocked(kind) {
         return Ok(false);
     }
@@ -326,16 +476,31 @@ pub(crate) fn refuse_unconfirmed_write<W: Write>(
         crate::i18n::MessageId::GuideWizardAiWriteBlocked,
         &[("action", i18n.t(kind.label()))],
     );
-    RatatuiInlineRenderer::for_terminal()
-        .with_language(state.language)
-        .write_notice_panel(
-            output,
-            NoticePanelModel {
-                title: "Change unconfirmed",
-                body: vec![message],
-                footer: None,
-            },
-        )?;
+    let renderer = RatatuiInlineRenderer::for_terminal().with_language(state.language);
+    let model = NoticePanelModel {
+        title: "Change unconfirmed",
+        body: vec![message],
+        footer: None,
+    };
+    if !state.auth.host.is_guide() {
+        renderer.write_notice_panel(output, model)?;
+        return Ok(true);
+    }
+    // Repaint notice and card as one bounded unit: appending below the card would
+    // scroll its top off a short screen and leave the next erase offset stale.
+    let notice_lines = renderer.notice_panel_lines(model);
+    output.write_all(b"\x1b[H\x1b[2J")?;
+    for line in &notice_lines {
+        writeln!(output, "{line}")?;
+    }
+    let notice_rows = notice_lines.len();
+    state.questions.active_panel_height = 0;
+    state.questions.active_panel_id = None;
+    state.questions.active_panel_cursor_row = None;
+    state.questions.active_panel_width = None;
+    let card_rows = terminal_rows.map(|rows| rows.saturating_sub(notice_rows as u16));
+    super::prompt::render_current_auth_panel_with_rows(state, output, card_rows)?;
+    state.questions.active_panel_height += notice_rows;
     Ok(true)
 }
 

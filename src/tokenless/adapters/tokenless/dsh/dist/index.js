@@ -61,6 +61,7 @@ const COMMAND_TOOLS = new Set([
   'get_terminal_output',
   'execute_command',
   'process',
+  'run_command',
 ])
 
 const INTERRUPTED_CODES = new Set(['ABORTED', 'ABORTED_BEFORE_DISPATCH'])
@@ -70,6 +71,17 @@ function valueOr(config, key, fallback) {
   return config && Object.prototype.hasOwnProperty.call(config, key)
     ? config[key]
     : fallback
+}
+
+/** Return whether PreTool RTK retry suggestions are enabled by config. */
+function parseRtkEnabled(config) {
+  const raw = valueOr(config, 'rtkEnabled', false)
+  if (typeof raw === 'boolean') return raw
+  if (typeof raw === 'number') return raw === 1
+  if (typeof raw === 'string') {
+    return ['1', 'true', 'yes'].includes(raw.trim().toLowerCase())
+  }
+  return false
 }
 
 /** Resolve the executable without installing or mutating a DSH profile. */
@@ -203,6 +215,71 @@ function commandFailed(value) {
     || value.isError === true
     || value.success === false
     || value.ok === false
+}
+
+/** Match the host bash tool's `renderResult` framing for dual-stream output.
+ *
+ * Stdout comes first, then a marked stderr section behind a single newline,
+ * which stdout usually already ends with. Status markers such as
+ * `[exit code: N]` follow and are not part of this frame.
+ */
+function renderShellStreams(stdout, stderr) {
+  let body = stdout
+  if (stderr.length > 0) {
+    if (body.length > 0 && !body.endsWith('\n')) body += '\n'
+    body += `[stderr]\n${stderr}`
+  }
+  return body
+}
+
+/** Put a shortened stderr back between its section marker and the host tail.
+ *
+ * The host starts the status markers behind the stream on a new line, adding
+ * one only when the stderr text did not end with it. Keep exactly that break.
+ */
+function renderDominantStderr(head, stderr, hostTail) {
+  const tail = hostTail.startsWith('\n') ? hostTail.slice(1) : hostTail
+  const body = head + stderr
+  if (tail.length === 0 || body.endsWith('\n')) return body + tail
+  return `${body}\n${tail}`
+}
+
+/** Return the dominant stream of a foreground shell result and its host framing.
+ *
+ * A result beside a non-empty stderr is split only when the host text starts
+ * with the frame rebuilt from both streams. The longer stream, stdout on a tie,
+ * is the one offered to Core; the other stays verbatim in its own section. The
+ * host places a truncation notice behind the text of a truncated stream, so
+ * that stream is never offered: a truncated stdout keeps the rendered path, and
+ * so does a truncated stderr when stderr is the longer stream. When stdout is
+ * offered, a truncated stderr and its notice ride in the host tail. Anything
+ * else the host rendered, such as another framing or a
+ * placeholder, keeps the rendered-text path so no host output is dropped.
+ */
+function structuredShellStreams(value, rendered) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  if (value.kind !== 'foreground') return undefined
+  const stdout = value.stdout
+  const stderr = value.stderr
+  if (!stdout || typeof stdout !== 'object' || Array.isArray(stdout)
+    // A truncated stdout keeps its notice; never offer it without that notice.
+    || typeof stdout.text !== 'string' || stdout.truncated === true) return undefined
+  if (!stderr || typeof stderr !== 'object' || Array.isArray(stderr)
+    || typeof stderr.text !== 'string' || stderr.text.length === 0) return undefined
+  const stderrLeads = stderr.text.length > stdout.text.length
+  if (stderrLeads && stderr.truncated === true) return undefined
+  const frame = renderShellStreams(stdout.text, stderr.text)
+  if (!rendered.startsWith(frame)) return undefined
+  return {
+    stderrLeads,
+    // The stream offered to Core.
+    primary: stderrLeads ? stderr.text : stdout.text,
+    stderr: stderr.text,
+    // Host text ahead of a dominant stderr: stdout, the separating newline
+    // and the section marker.
+    head: stderrLeads ? frame.slice(0, frame.length - stderr.text.length) : '',
+    hostTail: rendered.slice(frame.length),
+  }
 }
 
 /** Extract the failure payload while leaving diagnostic classification to Core. */
@@ -351,6 +428,7 @@ function postToolRequest(
   replaceOutput,
   resultKind,
   retrievalAvailable,
+  extra = {},
 ) {
   const attribution = {
     agent_id: String(valueOr(config, 'agentId', DEFAULT_AGENT_ID)),
@@ -379,6 +457,9 @@ function postToolRequest(
   if (origin === 'command_output' && typeof exec.arguments?.command === 'string') {
     input.command = exec.arguments.command
   }
+  if (Number.isInteger(extra?.exitCode)) {
+    input.exit_code = extra.exitCode
+  }
   return {
     protocol_version: 2,
     operation: 'post_tool',
@@ -390,7 +471,7 @@ function postToolRequest(
 /** Register DSH's tool lifecycle seams with Tokenless Core. */
 export function apply(ctx, config = {}) {
   const compressionEnabled = valueOr(config, 'responseCompressionEnabled', true) !== false
-  const rtkEnabled = valueOr(config, 'rtkEnabled', true) !== false
+  const rtkEnabled = parseRtkEnabled(config)
   // Suggestions are scoped to the host's Agent object. The next call has a
   // new callId, but its exact suggested command still belongs to RTK.
   const suggestedCommands = new WeakMap()
@@ -418,6 +499,12 @@ export function apply(ctx, config = {}) {
       || typeof exec.arguments?.command !== 'string') return decision
     const command = exec.arguments.command
     if (suggestedCommands.get(exec.agent)?.has(command)) return decision
+    const capabilities = { replace_arguments: false, block_and_suggest: true }
+    if (!compressionEnabled) {
+      capabilities.post_tool_replacement = 'none'
+    } else if (!tokenlessRetrieveCommandAvailable(config)) {
+      capabilities.post_tool_replacement = 'lossless_only'
+    }
     const response = await runOperation({
       protocol_version: 2,
       operation: 'pre_tool',
@@ -430,7 +517,7 @@ export function apply(ctx, config = {}) {
         tool_name: exec.name.toLowerCase() === 'pwsh' ? 'PowerShell' : exec.name,
         arguments: exec.arguments,
         command_field: 'command',
-        capabilities: { replace_arguments: false, block_and_suggest: true },
+        capabilities,
       },
     }, exec, config)
     const rewritten = response?.arguments?.command
@@ -489,7 +576,12 @@ export function apply(ctx, config = {}) {
     if (status === 'success') {
       if (!compressionEnabled || exec.parent !== undefined) return decision
       const effectiveContent = decision.content ?? result.content
-      const content = singleText(effectiveContent)
+      const rendered = singleText(effectiveContent)
+      const streams = decision.content === undefined && isCommand
+        && rendered !== undefined
+        ? structuredShellStreams(effectiveValue, rendered)
+        : undefined
+      const content = streams ? streams.primary : rendered
       if (content === undefined) return decision
       const retrieveResult = isTokenlessRetrieveCommand(exec.name, exec.arguments)
       const request = postToolRequest(
@@ -510,10 +602,76 @@ export function apply(ctx, config = {}) {
       if (response?.disposition !== 'applied' || typeof response.output !== 'string') {
         return decision
       }
+      if (streams) {
+        // Keep the other stream and whatever the host rendered around the
+        // frame, such as its trailing exit-code line, and only shrink the
+        // model-visible UTF-8 payload relative to the rendered text.
+        const updated = (streams.stderrLeads
+          ? renderDominantStderr(streams.head, response.output, streams.hostTail)
+          : renderShellStreams(response.output, streams.stderr) + streams.hostTail)
+        if (Buffer.byteLength(updated, 'utf8') >= Buffer.byteLength(rendered, 'utf8')) return decision
+        return {
+          ...decision,
+          content: [{ type: 'text', text: updated }],
+        }
+      }
       return {
         ...decision,
         content: [{ type: 'text', text: response.output }],
       }
+    }
+
+    const effectiveContent = decision.content ?? result.content
+    const singleErrorText = singleText(effectiveContent)
+    const rawExit = effectiveValue && typeof effectiveValue === 'object' && !Array.isArray(effectiveValue)
+      ? (effectiveValue.exit_code ?? effectiveValue.exitCode)
+      : undefined
+    const parsedExit = Number.isInteger(rawExit)
+      ? rawExit
+      : (typeof rawExit === 'string' && /^-?\d+$/.test(rawExit.trim()) ? Number(rawExit) : undefined)
+    const retrieveCommand = isTokenlessRetrieveCommand(exec.name, exec.arguments)
+    const signaledOrTimedOut = (typeof effectiveValue?.signal === 'string' && effectiveValue.signal.length > 0)
+      || effectiveValue?.timedOut === true
+      || effectiveValue?.timed_out === true
+    if (
+      status === 'error'
+      && isCommand
+      && structuredFailure
+      && result?.isError !== true
+      && compressionEnabled
+      && exec.parent === undefined
+      && !retrieveCommand
+      && !signaledOrTimedOut
+      && parsedExit !== undefined
+      && singleErrorText !== undefined
+      && singleErrorText.length > 0
+    ) {
+      const request = postToolRequest(
+        exec,
+        config,
+        singleErrorText,
+        'error',
+        contentOrigin(exec.name),
+        true,
+        'tool',
+        !rtkOutput && tokenlessRetrieveCommandAvailable(config),
+        { exitCode: parsedExit },
+      )
+      if (rtkOutput) {
+        request.input.output_optimization = 'rtk'
+        request.input.capabilities.recovery = { kind: 'none' }
+      }
+      const response = await runOperation(request, exec, config)
+      if (response?.disposition === 'applied' && typeof response.output === 'string') {
+        return {
+          ...decision,
+          content: [{ type: 'text', text: response.output }],
+        }
+      }
+      const diagnostic = response?.disposition === 'tool_error'
+        ? response.additional_context
+        : undefined
+      return withDiagnostic(decision, diagnostic)
     }
 
     const effectiveResult = decision.content === undefined

@@ -1,5 +1,158 @@
 # Changelog
 
+## 0.19.0
+
+### Deployment
+- On Linux 7.0, the packaged service launcher skips the optional enforcer because of an eBPF verifier incompatibility. The main service still starts trace and Dashboard. The enforcer binary remains packaged; invoking it directly does not apply the launcher's kernel check.
+
+### Fixes
+- Detect structured SSE errors with numeric codes or statuses, and read nested `response.error` when the top-level `error` is null or empty.
+- Preserve image-only user turns and `input_text` blocks in batch ATIF exports. Merge sparse Claude usage snapshots without dropping prior input and cache counters; Claude requests sharing a message ID are counted separately when their request IDs differ.
+- In Dashboard, deduplicate same-PID resource samples within each one-second bucket and clear stale chart or trace data when filters change. Validate restored time ranges and use the last successful query's filters for Token Savings links.
+- Cancel outstanding reuse-label and LLM-judging requests when leaving the page, prevent duplicate actions from rapid clicks, and preserve active filters when refreshing a rejudged row.
+
+## 0.18.1
+
+### Security
+- Restart agents with their original UID, GID, supplementary groups, working directory and environment instead of inheriting a privileged server's root identity. Reject missing or inconsistent credentials and cross-user restarts from an unprivileged server.
+- Reject symlinked directories and metadata files during trajectory scans, preventing private files outside the intended roots from being read through symlinks.
+
+### Fixes
+- Reassemble split initial HTTP/1 request headers, including method-token fragments, and correlate them with their responses. Keep HTTP/2 continuations out of the HTTP/1 prefix gate.
+- Retain subsequent Content-Length-delimited pipelined HTTP/1 requests and replay them in response order within existing budgets; chunked pipelines and independently captured concurrent requests are not covered.
+- Retry failed plaintext-tap reattachments while retaining potentially valid old links, and use a verified inode descriptor for tap discovery and attachment when the original process exits.
+- Preserve Qoder wire session IDs and deliver explicitly resolved calls without waiting for PID fallback; decode wrapped SSE results, object tool arguments, model_config models, trace IDs and tool IDs on live and drained paths.
+- Classify inference paths without query parameters so token, audit and GenAI gates agree, while stored-operation subpaths remain excluded and raw HTTP paths are preserved.
+- Read local JSONL session headers as JSON instead of substring markers, supporting alternate spacing and Unicode escapes and preserving authoritative metadata session IDs.
+- Query historical pre-v10 GenAI session schemas read-only without requiring migrations, retaining cache-inclusive billing and excluding unmigrated auxiliary rows. Skill metrics exclude pending/auxiliary calls, normalize suite-prefixed names and compute hotness only across consecutive buckets.
+- Resolve grounding observations by call identity with exact IDs preferred, keeping parallel sibling calls isolated and rejecting ambiguous aliases or blank echoes.
+- Trust structured grader tool outcomes instead of treating successful results, assistant prose or tool arguments as failure text; preserve populated structured errors.
+- Treat blank accuracy tool-call IDs as unanchored so unrelated calls do not share evidence or deduplication keys. Requirement checks exclude failed writes and retain every Codex apply_patch file target.
+- Normalize preference categories and exclusive keys across case/whitespace variants, keep corroborated conflicts visible, and compare full values before display truncation.
+- Keep injected user steps out of idle-gap detection and unreplayed trailing prompts out of waste candidates; avoid false crash attribution across clean and crashed sibling PIDs.
+- Drain SQLite retry overflow during graceful shutdown when the database is writable or unlocks within the bounded shutdown window, instead of dropping completed captures immediately.
+- Clear stale agent-health results on errors and retire obsolete token-savings responses. Preserve containment dialog input and submission state across locale changes and stop timers for terminal actions.
+- Preserve the requested time cutoff in unprefixed streaming validation; harden metric socket scans, proc-stat parsing, h2load summaries and statistical calculations against races, unreadable inputs and non-finite values.
+
+### Compatibility
+- Configuration schema remains 6, C FFI signatures and event layouts are unchanged, and the three-RPM layout with optional plugin weak dependency is retained.
+- A restarted agent keeps its own identity rather than root privileges; restarts that cannot safely recover target credentials now fail instead of escalating privileges.
+
+## 0.18.0
+
+### Features
+- Navigate matching trajectory rounds with previous/next controls or Enter/Shift+Enter, reveal offscreen matches, and synchronize the flame-chart session selection without losing filter focus.
+- Filter collected trajectories and local sessions by activity windows, forward the selected range to session logs, and group sub-agents by their collected parent while keeping orphans visible.
+- Expose `Http2TrackingState` and parser tracking helpers to distinguish untracked connections, clean frame boundaries and incomplete frames; clear stale HTTP/2 state when a reused connection begins HTTP/1.
+
+### Security
+- Do not follow redirects in health probes: treat local 3xx responses as answered without making outbound requests or misclassifying redirecting agents as hung.
+- Scrub URL login tokens even when login fails, refresh authentication status after login, and redirect mutating Dashboard requests to login on 401.
+- Do not display negated or failed security verdicts as successful; retain nonblank fallback details and reject invalid timestamps instead of crashing timelines.
+
+### Fixes
+- Preserve streamed Gemini tool calls, tool definitions, sampling settings, model and response IDs, signatures and raw SSE endings; correlate response IDs even when encoded JSON contains spacing.
+- Recover truncated SSE usage and model fields, scope partial-usage recovery to the correct call, and complete SSE streams framed by Content-Length.
+- Recover terminal OpenAI Responses messages, reasoning and sibling tool calls on live, drained and non-streaming paths without duplicating previously streamed output.
+- Exclude stored Chat Completion reads, metadata updates and deletion from inference, pending-call, token, audit, GenAI and resource accounting while retaining POST inference creation.
+- Retain interleaved Claude usage exactly once, preserve Codex baselines across missing/null usage and rollout tails, and accumulate retried Cline step usage. Retry unreadable Cline sidecar files and handle null Hermes columns and usage.
+- Preserve answer/result completion timestamps and grouped activity, use Step end times for performance accounting, and keep tool-failure/retry ordering even when timestamps are absent.
+- Count ATIF tool-definition tokens separately from system prompts, normalize trace-detail totals, and preserve provider patch-call outcomes and nullable Tokenless statistics IDs.
+- Do not let auxiliary or failed calls corrupt prompt-cache comparison chains; support cache diagnosis on historical read-only GenAI schemas.
+- Persist optimization trajectories through a writable store, read legacy optimization, audit, AW-audit, interruption and trajectory schemas without migrations, and do not cache failed LLM preference queries.
+- Preserve independent collected-session results and search fallbacks when eBPF queries fail, open collected ATIF after capture-export errors, and distinguish duplicate sibling/session aliases correctly.
+- Classify Hermes children and converter-described sub-agents consistently, exclude Codex children from human preferences, scope tool-observation rounds correctly, and ignore injected user steps in rounds and triage.
+- Preserve snapshot time ordering, restart stale snapshot pagination, classify snapshot request errors, retarget causal analysis on sub-agent selection, and clear stale security/enforcement data on read errors.
+- Retire obsolete removal and preview reads, reload agents when ranges change, reset missing skill-metrics agents, and clear custom models on provider switches.
+- Preserve resolved interruption state and deduplicate crash exports; apply exit handling to all tracked agents, including DNS-tracked processes.
+- Cover existing descendants through verified namespace-local policy targets, retain active policy revisions and bind scans to the current protection draft. Verify held file identities and report identity gaps without deleting state owned by a reused PID.
+- Keep proc-map paths and non-UTF-8 proc entries readable, skip directories during session discovery, and preserve negative SSL detection caches across detach; retry unreadable plaintext-tap probes.
+- Preserve repeated HTTP/1 content codings and HTTP/2 split-frame routing, keep quoted probe separators intact, and treat probe invocation errors as failures.
+- Prevent stale asynchronous UI reads from restoring obsolete selections, previews or timelines; clipboard fallback restores focus and reports success only after a successful copy.
+- Strip injected system-context tags without consuming genuine content, and ignore prose brackets when extracting JSON.
+- Make resource reports robust to nullable fields, malformed CSV and manifest/config types, and decoder-limit failures in batch analysis; align capacity-search and soak QPS.
+
+### Build and compatibility
+- Repository builds install DSH plugin dependencies from the committed pnpm lockfile using frozen installs (pnpm 11.25.0), then explicitly compile the plugin.
+- Configuration schema remains 6; C FFI signatures and event layouts, the three-RPM split, and the plugin weak dependency are unchanged.
+- Namespace-aware protection still requires verifiable process/file identities and bounded preflight checks. Mounts created after binding do not automatically inherit protection; bind inner processes after their mounts exist.
+
+## 0.17.1
+
+### Features
+- Import public AW execution audit in the Linux `serve` process with `--aw-binary` and `--aw-audit-state-dir`, and query the private projection with `agentsight aw-audit`. Immutable execution objects and chain cursors are committed together; import reachability is reported separately from the last successful check.
+
+### Security
+- Create the configuration-encryption salt atomically with owner-only read permissions, reject symlinks and FIFOs on reads, and coordinate creation on filesystems without hard-link support.
+- Treat leading-dash fact-check symbols as literal grep patterns and constrain file/path checks to the repository, including symlink resolution; skip blank symbols and accept contained absolute paths.
+
+### Fixes
+- Pin shared SSL images through the observed process namespace and verify their mapping identity, so the original process exiting during attachment cannot invalidate the remaining probes. Keep startup warm-up probes across process exits and refresh replaced launchers.
+- Preserve Gemini `modelVersion` and `responseId` in drained SSE streams, fall back when primary fields are empty, clamp unindexed candidates to the merged length, and label non-streaming Responses usage as OpenAI.
+- Fold SSE usage before continuation buffers reach their cap, preserve authoritative Anthropic `message_delta` usage against stale prefixes, and propagate folded usage through delivery analysis. Recover unterminated or newline-terminated unframed tails and decode stacked SSE content codings.
+- Key Anthropic content blocks by stream index, bound block indices, preserve native tool calls on empty chunks, avoid duplicate tool enrichment, and normalize empty tool-call/result IDs.
+- Preserve request bodies across split HTTP/1 headers and interim 1xx responses, count pending body bytes in retention, and flush them on incomplete-header abandonment.
+- Defer HTTP/2 stream retirement until END_STREAM header/trailer continuations finish, and reset stale HPACK state when oversized continuations are dropped.
+- Apply late provider usage semantics and normalize exclusive cached prompt totals in ATIF final metrics; retain real cached usage and final-prompt hints in recorded optimization roots.
+- Keep newer activity polls and completed manual evaluations from being overwritten by older reads; treat non-object evaluation fields safely and use cached request JSON when a parsed request is absent.
+- Reapply reuse-review filters after decisions, retire reads started before a decision, clear failed audit-list snapshots, and reset selection mode when toggling pending rows.
+- Preserve confirmed storage saves when a follow-up usage refresh fails, preserve keys edited during a save, and report clipboard fallback success only when copying succeeds.
+- Resolve external sub-agent references with empty or explicit trajectory IDs, preserve marker-named project directories, and retire stale analysis runs on history navigation.
+- Restrict resource-timeline evidence to protocol tool responses and call IDs instead of matching result-shaped JSON inside unrelated payloads; retain legacy boolean and `[` commands.
+- Use all active bindings for global capacity checks, retain trusted targets from the activation preview, and keep structured directory-tree denials from poisoning runtime health.
+- Scope enforcer subscription cleanup by registration generation so an old unsubscribe cannot close a replacement stream; preserve containment compare-and-swap timestamps when recording blocked evidence and align clamped violation offsets to page boundaries.
+- Stop and join FFI worker threads before closing eventfd, and deliver drained `CleanExitPartial` LLM calls to FFI even without SQLite. C FFI signatures and event layouts are unchanged.
+- Deduplicate default and explicit logtail exporters by kernel file identity, drain pending handoffs, and retain exporter registration across reactivation.
+- Resolve relative configuration and PID-file paths before daemon chdir, and clamp out-of-range purge cutoffs consistently in token, HTTP and token-consumption stores.
+- Trim agent filters consistently in cache and GenAI queries, and make empty cache CLI filters match the API.
+- Isolate temporary-input and cleanup failures to individual batch-analysis sessions rather than aborting remaining work or discarding completed results.
+- Reject malformed campaign QPS/repetition values, skip malformed k6 metric names with diagnostics, group reports by recorded QPS, honor SVG point limits, and fit RSS trends from all samples.
+- Count benchmark losses across counter resets, attribute probe drops by phase, and report unavailable capacity attribution when a positive counter series disappears instead of treating it as zero loss.
+- Associate DateTimePicker labels with their inputs for accessible time selection.
+
+### Performance
+- Bound rolling RSS window lookups without changing the sample-based trend calculation.
+
+### Upgrade notes
+- AW audit import is optional, Linux-only, and must run as the owner of AW state using an absolute path to a trusted AW executable. The private `aw-audit/audit.db` projection has a 64 MiB main-file cap; regular retention does not prune it.
+- Preserve the existing `.secret_salt` with encrypted configuration when upgrading or rolling back; this release does not require a configuration-schema migration (schema remains 6).
+
+## 0.17.0
+
+### Breaking changes
+- The Rust library removes `AnalysisResult::Http(HttpRecord)`. Match `AnalysisResult::HttpContext` and read `.http` instead. `HttpContext::new` remains available and fields stay public; C FFI signatures and event layouts are unchanged.
+
+### Features
+- Add prompt-cache diagnosis through `agentsight cache`, `GET /api/metrics/cache`, and the Dashboard: report token-weighted hit rates, field coverage, low-hit causes and baseline comparisons. Cost estimates require all four caller-supplied prices; one window covers at most the newest 20,000 calls.
+- Add directory-tree read protection through `POST /api/enforcement/file-read-bindings` with `kind: directory_tree`, covering regular files created, replaced or moved into the tree after Apply.
+- Show workspace snapshots at ATIF Steps and round boundaries, compare file changes, and offer explicitly confirmed guarded restore through authenticated workspace snapshot APIs. AgentSight invokes the local ws-ckpt CLI; restore is disabled by default and trajectories remain available when snapshot support is unavailable.
+
+### Fixes
+- Self-verify scanned static SSL offsets before caching them and rotate response-only write candidates. Retain early request evidence across delayed process discovery without replaying it onto reused PIDs or new candidates, and reject changed or missing binaries before rotation.
+- Pre-attach Claude Code and Codex binaries found on `PATH` at startup to capture short-lived agents' first request. Preserve the shipped table's handshake probes, clear verification state when probes detach, and allow a late request to verify the final candidate after its warning.
+- Restore the RFC 7541 HPACK static table ordering, including `cookie`, so HTTP/2 captures that start mid-connection retain the encoded header names instead of shifting names such as `host` and `user-agent`.
+- Preserve command and file identities in cost-ledger action signatures for Codex `exec_command`, argv-form `local_shell_call`, `script` tools and `filePath` edits, avoiding false repeated-action reports for distinct operations.
+- Keep audit processes and their descendants visible when historical PID reuse creates parent cycles in the displayed process tree; raw audit evidence remains unchanged.
+- Treat copied request history as input rather than new agent executions in recorded analyses, so JSON-repair requests do not inflate call counts and independent requests do not accumulate each other's context.
+- Adopt existing host-visible descendants when installing enforcement bindings, retain surviving reparented children, and report `Degraded` when coverage is partial or cannot be confirmed.
+- Resolve child PID namespace targets, accept nsfs mount roots, and pin guarded ancestors through the target root for file guards such as systemd PrivateTmp.
+- Recover incomplete terminal Responses output and drained custom tool calls; preserve late tool results across conversation changes, declared batch outcomes, Gemini tool input and reasoning tokens, and null Anthropic SSE usage.
+- Deduplicate repeated Gemini function calls on live and drain paths, stop JSON at its document boundary, and honor chunked request framing even when a Content-Length is also present.
+- Restore token-burn and similarity loop detection without treating whitespace-only output as meaningful activity.
+- Keep preference turn cutoffs, complete system snapshots, nested optimization dimensions, cached usage and tool dispatch timing accurate; do not treat label decisions as fresh trajectory evidence.
+- Resolve trace IDs in the served database, return 413 for oversized JSON bodies, bound detail savings windows, and number turns past records without a call ID.
+- Accept BOM-marked ATIF input, validate embedded step IDs, follow changed ATIF URL targets, preserve settings changed during concurrent saves, and keep resolved interruptions hidden.
+- Tolerate unavailable causal history and report step-scan truncation only when another matching step exists.
+- Reduce repeated enforcer-absent diagnostics and stream calibration database rows instead of collecting them all in memory.
+
+### Performance
+- Reserve 1 KiB ring records for small TLS events without truncating larger records, and pace WAL checkpoints and capture scheduling while retaining capacity for deferred delivery and retries.
+
+### Upgrade notes
+- Directory-tree reads require `agent-file-guard`, BPF LSM and `directory_tree_read_protection: true`. Apply rejects existing file mappings, multiply-linked files and trees exceeding 100,000 entries. Directory listings, unbound processes' later hard links, and io_uring/AIO are outside the coverage guarantee.
+- Enforcer activation layout and pinned profile markers changed; upgrade the client and enforcer together and allow incompatible pinned engines to be reinstalled.
+- Workspace snapshots require a compatible local ws-ckpt CLI and daemon. Enable restore explicitly only when wanted; queries and restore require Dashboard authentication even over loopback.
+
 ## 0.16.2
 
 ### Fixes

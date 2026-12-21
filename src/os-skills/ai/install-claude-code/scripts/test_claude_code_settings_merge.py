@@ -138,6 +138,24 @@ class SettingsMergeTests(unittest.TestCase):
         self.assert_dashscope_env(document, "sk-plain")
         self.assertEqual(len(self.backups()), 1, "the previous file must be backed up")
 
+    def test_existing_settings_with_utf8_bom_are_merged(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        bom_payload = b"\xef\xbb\xbf" + json.dumps(EXISTING_SETTINGS).encode("utf-8")
+        self.settings.write_bytes(bom_payload)
+        result = self.run_installer("sk-bom")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        raw_after = self.settings.read_bytes()
+        self.assertFalse(raw_after.startswith(b"\xef\xbb\xbf"))
+        document = json.loads(raw_after.decode("utf-8"))
+        self.assertEqual(document["permissions"], EXISTING_SETTINGS["permissions"])
+        self.assertEqual(document["statusLine"], EXISTING_SETTINGS["statusLine"])
+        self.assertEqual(document["env"]["KEEP_ME"], "yes")
+        self.assert_dashscope_env(document, "sk-bom")
+        backups = self.backups()
+        self.assertEqual(len(backups), 1, "the previous file must be backed up")
+        self.assertEqual(backups[0].read_bytes(), bom_payload)
+
     def test_api_key_with_quotes_and_backslashes_stays_loadable(self):
         self.write_settings("{}")
         result = self.run_installer(WEIRD_KEY)
@@ -196,6 +214,19 @@ class SettingsMergeTests(unittest.TestCase):
         self.assertEqual(self.settings.read_text(encoding="utf-8"), broken,
                          "a document the merge cannot read must not be overwritten")
         self.assertIn("untouched", self.output_of(result))
+        self.assertEqual(self.backups(), [],
+                         "a refused merge changed nothing, so it must not back anything up")
+
+    def test_duplicate_json_keys_are_left_alone(self):
+        duplicate = '{"env": {"A": "1"}, "env": {"B": "2"}}\n'
+        self.write_settings(duplicate)
+        result = self.run_installer("sk-dup")
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), duplicate,
+                         "duplicate keys must not be silently dropped on merge")
+        self.assertIn("untouched", self.output_of(result))
+        self.assertIn("duplicate JSON key", self.output_of(result))
         self.assertEqual(self.backups(), [],
                          "a refused merge changed nothing, so it must not back anything up")
 

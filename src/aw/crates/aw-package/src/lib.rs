@@ -16,7 +16,7 @@ pub use crate::store::{
     digest, Error, MutationFailure, MutationNotice, MutationReport, MutationResult, NoticeCode,
     Payload, RecoveryState, Result,
 };
-pub use configuration::{configure, document, Policy, Settings};
+pub use configuration::{configure, configure_short, document, Policy, Settings};
 
 fn require_aw_database(paths: &database::DatabasePaths) -> Result<()> {
     require(

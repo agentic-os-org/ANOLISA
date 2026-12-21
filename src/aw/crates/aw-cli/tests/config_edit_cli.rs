@@ -16,9 +16,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit-cli");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        // Keep the generated socket path independent of the checkout length.
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let config = directory.path().join("aw.yaml");
         let document = aw_package::document(&Settings {
@@ -95,7 +94,7 @@ impl Fixture {
 
 fn provider(native: bool) -> Value {
     json!({
-        "protocol": if native {"native-hook/v1alpha1"} else {"aw-provider/v1alpha1"},
+        "protocol": if native {"native-hook/v1alpha1"} else {"aw-provider/v1alpha2"},
         "transport":{"type":"stdio","location":"agent","argv":["/unexecuted/provider"]},
         "timeout_ms":1000,"max_output_bytes":4096,
         "config": if native {json!({})} else {json!({"password":"private-value","未知":{"ratio":0.125}})}
@@ -354,7 +353,7 @@ fn json_definitions_are_supported_and_definition_files_are_never_executed() {
 fn strict_definition_parsing_rejects_ambiguous_unbounded_or_nonobject_documents() {
     let fixture = Fixture::new();
     let mut inputs = vec![
-        b"protocol: aw-provider/v1alpha1\nprotocol: native-hook/v1alpha1\n".to_vec(),
+        b"protocol: aw-provider/v1alpha2\nprotocol: native-hook/v1alpha1\n".to_vec(),
         br#"{"config":{"password":"private-value","password":"other"}}"#.to_vec(),
         b"1: private-value\n".to_vec(),
         b"x: .nan\n".to_vec(),

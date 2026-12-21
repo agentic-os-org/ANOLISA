@@ -284,7 +284,7 @@ sandbox 会话还有一层独立策略：默认 sandbox 不开放记忆工具，
 | `mem_write` | `path`、`content` | `overwrite` | `wrote N bytes to <path>` |
 | `mem_append` | `path`、`content` | — | `appended N bytes to <path>` |
 | `mem_edit` | `path`、`old_str`、`new_str` | — | `edited <path>`（`old_str` 须唯一命中） |
-| `mem_list` | — | `dir`、`recursive`、`glob` | `{name, type, size, mtime}` 数组，上限 5000 条（仅在省略额外匹配条目时写入日志告警；恰好 5000 条不告警） |
+| `mem_list` | — | `dir`、`recursive`、`glob` | `{path, kind, size}` 数组，上限 5000 条（仅在省略额外匹配条目时写入日志告警；恰好 5000 条不告警） |
 | `mem_grep` | `pattern` | `dir`、`type`、`max`、`case_insensitive` | `{path, line, text}` 数组 |
 | `mem_diff` | `path1`、`path2` | — | unified diff |
 | `mem_mkdir` | `path` | — | `created <path>` |
@@ -305,8 +305,9 @@ sandbox 会话还有一层独立策略：默认 sandbox 不开放记忆工具，
 新文件仍按普通独占创建方式写入，并继承目标父目录的默认 ACL 和组。
 
 替换需要目标目录和元数据目录可读、可写且位于同一文件系统，并需要 Linux
-procfs 和容纳完整新内容的空闲空间。临时文件位于 `.anolisa/` 内，不会进入
-普通列表、搜索、Git 历史和快照。文件权限模式、POSIX access ACL 和 `user.*`
+procfs 和容纳完整新内容的空闲空间。暂存在 `.anolisa/` 下的临时文件不会进入
+普通列表、搜索、Git 历史和快照。写入中断后的清理见[配置](#配置)中的挂载打开清扫。
+文件权限模式、POSIX access ACL 和 `user.*`
 属性必须保留；复制失败会在替换前报错。所有者和组在权限允许时保留，否则会
 记录警告，说明新文件保留了写入用户身份或暂存目录的组。身份变化也可能改变
 基于所有者或组的访问权限。主机管理的标签和
@@ -377,12 +378,16 @@ procfs 和容纳完整新内容的空闲空间。临时文件位于 `.anolisa/` 
 | `mem_export` | — | `category`、`source` | 导出记忆仓为 AMA JSON 字符串（不写文件） |
 | `mem_import` | `json_data` | `strategy`（skip-existing/overwrite，默认 skip-existing）、`dry_run`（默认 false） | 从 AMA JSON 字符串导入记忆 |
 | `memory_task_save` | `title` | `status`、`progress`、`next_steps`、`blockers`、`files_modified`、`decisions`、`context`、`id` | 保存/更新任务，返回 task id（传 `id` 更新已有任务） |
-| `memory_task_list` | — | `status`（in-progress/blocked/done/cancelled） | 任务摘要 JSON 数组 |
+| `memory_task_list` | — | `status`（in-progress/blocked/done/cancelled） | 任务摘要 JSON 数组，按实际更新时间从新到旧排列，缺失或无效的时间排在最后 |
 | `memory_task_resume` | `id` | — | 恢复任务上下文（格式化为新会话续作用） |
 | `memory_task_close` | `id` | `reason` | 关闭任务（标记 done） |
 | `memory_summary` | — | `recent_limit`（默认 10） | 记忆仓统计概览 JSON |
 | `memory_session_context` | — | `limit` | 会话启动上下文注入 |
 | `mem_dream` | — | — | 用户画像合成 JSON |
+
+在外部编辑器中修改 `tasks/<id>.md` 时，请让文件头两端的 `---` 各占一行。
+任务工具和 `mem_export` 都能识别使用 LF 或 CRLF 换行的任务文件头，
+文件开头可以带 UTF-8 BOM。读取任务时，正文保留原有换行符。
 
 使用 `memory_consent` 的 `{"action":"deny","scope":"capture"}`（或 scope `all`）
 可停止 OpenClaw 自动记录。钩子调用 `memory_capture`，每次都读取持久化授权设置，
@@ -394,8 +399,16 @@ procfs 和容纳完整新内容的空闲空间。临时文件位于 `.anolisa/` 
 被拒绝或失败的尝试可在后续钩子调用时重试；成功记录以及同时进行的相同调用仍会去重。
 
 来源字段标识自动记录；审计条目和 git 提交标签仍使用 `memory_observe`，以保持已有
-版本管理和整合行为。授权查询及整合读取器保留原有策略：格式错误的设置可能被查询
-报告为默认允许，而自动采集会拒绝它。对于格式错误的普通设置文件，可通过显式的
+版本管理和整合行为。授权在每次校验时重新读取、不做缓存，因此通过另一个客户端做的
+修改会在下一轮生效。`consent.toml` **不存在**时默认为允许；文件存在但省略了某个键时，该键同样按 `allow`
+处理（两个字段都是 `#[serde(default)]`）。只有文件存在却完全无法解释——零字节、只有
+空白，或 TOML 无法解析——才会同时拒绝自动采集与自动整合，此时 `memory_consent query`
+直接返回错误而不是设置视图。因此仅 `touch` 一个空文件就足以停掉自动写入，直到通过
+allow/deny 修复。所有在运行时读取授权的校验（采集与整合一致）都走同一条沙箱读取路径：
+文件无法读取或本身是符号链接时一律拒绝，把路径指向别处也无法撤销撤回。修复其中一个范围
+不会顺带放开另一个：对此类文件做单范围 allow/deny 时，调用方未点名的那个范围保持拒绝，
+与文件不可读期间各校验所执行的状态一致。授权更新以重命名发布，读取方只会看到改动前的设置
+或改动后的设置，绝不会读到写了一半的内容。对于格式错误的普通设置文件，可通过显式的
 `memory_consent` allow/deny 操作修复。若设置路径是符号链接，安全写入同样会拒绝：
 请先检查并删除链接本身（不要删除目标文件），再执行 allow/deny 操作以创建普通设置文件。
 服务端不会自动删除符号链接。
@@ -411,12 +424,29 @@ procfs 和容纳完整新内容的空闲空间。临时文件位于 `.anolisa/` 
 `files: ["src/a,b.rs"]` 包含一个文件引用。每个单行 JSON 字符串中的逗号、引号和反斜线
 仍属于该条目。
 
+`recent_memories`、`memory_auto_created` 和 `memory_sessions` 均按
+`created_at` 表示的实际时间从新到旧排列。未指定时区偏移的日期时间按 UTC 处理，
+日期和时间之间可用 `T` 或空格。只有日期的值按当天 UTC 零点处理。
+没有可用时间戳的条目排在最后。
+
+时间相同时，三个工具均按原始时间文本降序排列。若文本也相同，
+`recent_memories` 和 `memory_auto_created` 按源文件路径升序排列。
+`memory_sessions` 先按会话 ID 升序排列，会话 ID 相同时再按源文件路径升序排列。
+它在排序后才应用 `limit`。三个工具均返回原始的 `created_at` 文本。
+
 导入会先将换行等 ASCII 控制字符替换为空格，再存储 frontmatter。
 摘要排名反映这些规范化后的条目；AMA 导入往返不会保留控制字符。
+
+笔记开头的两条 Markdown `---` 分隔线之间可以是正文，而不是元数据。如果这段文字
+或重复字段无法完整放进 AMA 元数据表，`mem_export` 会把整篇笔记存入 `content`，
+并将 `frontmatter` 留空。已识别的字段仍可用于筛选导出。`overwrite` 自动创建的
+备份也遵循此规则。如果旧归档已经缺失正文，请从原笔记或其他完整副本重新导出。
 
 记忆仓根目录缺失时，导出返回错误，不会返回空归档。扫描和读取失败会包含相关的仓内相对路径，并尽力记录审计；记忆仓不可用时，审计记录也可能无法持久化。
 
 如果无法遍历目录，或无法将 Markdown 文件读取为 UTF-8 文本，`mem_export` 会返回包含相关路径的错误，不会将不完整的 AMA 归档作为成功结果返回。请检查文件权限或编码后重试。按类别或来源筛选时仍需读取元数据，因此读取失败也可能阻止筛选导出。元数据目录和非 Markdown 文件仍不参与导出。
+
+`category` 筛选条件匹配文件头中的 `category` 字段或 `facts/<category>/...` 下的类别目录。例如，存放在 `notes/lesson/` 下的笔记只有在文件头中标明 `category: lesson` 才会匹配 `lesson`。
 
 Rust API 调用者使用 `ExportFilter.include_tasks = false` 时，会在遍历或读取前排除 `tasks/` 子树，因此不可读的任务目录或文件不会阻止所请求的导出。MCP `mem_export` 工具包含任务，并继续报告这些任务的读取或遍历错误。
 
@@ -530,14 +560,14 @@ BM25 + 稠密向量混合检索，通过 RRF（Reciprocal Rank Fusion, k=60）�
 
 | Provider | 配置方式 | 说明 |
 |----------|---------|------|
-| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `OPENAI_API_KEY` | 调用 OpenAI Embeddings API |
+| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `MEMORY_OPENAI_API_KEY` | 调用 OpenAI Embeddings API |
 | Ollama | `MEMORY_EMBEDDING_BACKEND=ollama` + `MEMORY_OLLAMA_BASE_URL` | 本地 Ollama 实例 |
 
 `memory_search` 支持 `mode` 参数：`bm25`（默认）/ `vector`（余弦相似度）/ `hybrid`（RRF 融合）。未配置 embedding 时 `vector`/`hybrid` 自动降级为 BM25，不报错。
 
 ### 自动 Consolidation
 
-服务关闭时自动从会话审计日志中提取原子事实（`mem_consolidate`），使用 6 条启发式规则（零 LLM 调用）识别高频路径、搜索模式等行为特征并持久化为结构化记忆。也可通过 `mem_consolidate` 工具手动触发。含情景记忆提取与冲突检测（BM25 阈值）。
+服务关闭时自动从会话审计日志中提取原子事实（`mem_consolidate`），使用 6 条启发式规则（零 LLM 调用）识别高频路径、搜索模式等行为特征并持久化为结构化记忆。也可通过 `mem_consolidate` 工具手动触发。含情景记忆提取与冲突检测（BM25 阈值）。 编辑验证情景只有在搜索、首次读取、编辑和验证读取全部成功时才记为成功；任一步失败，即使最后读取成功，仍记为部分完成。
 
 ### 审计与可观测性
 
@@ -550,7 +580,8 @@ BM25 + 稠密向量混合检索，通过 RRF（Reciprocal Rank Fusion, k=60）�
 ### 配置文件
 
 默认位置：`~/.anolisa/memory.toml`。该文件可选；文件不存在时，Agent Memory
-使用内置默认值。所有 struct 启用 `serde(deny_unknown_fields)`，配置项拼写错误
+使用内置默认值。通过 `--config` 指定的文件必须存在：显式路径不存在时启动直接
+失败，不会改用默认值。所有 struct 启用 `serde(deny_unknown_fields)`，配置项拼写错误
 会直接导致加载失败；排序参数越界同样加载失败：`[memory.index].time_decay_lambda`
 必须是有限且 ≥ 0 的数值，`[memory.index].time_decay_alpha` 必须是 0.0–1.0 之间的
 有限数值，与 `MEMORY_INDEX_TIME_DECAY_*` 环境变量的校验范围一致。启动时会直接报出
@@ -613,6 +644,13 @@ min_artifact_age_secs = 86400
 
 启用 reclaim 后，挂载打开时的清扫还会删除 `.anolisa/snapshots/` 下超过保留时长的崩溃残留：不完整的 `*.partial` 归档、缺 sidecar 的归档、缺归档的 sidecar，以及 restore 中断遗留的隐藏 `.<id>.staging` 目录。崩溃 restore 的 staging 目录包含整棵挂载树拷贝，因此 reclaim 也是防止该故障模式吃满磁盘的机制。
 
+同一次清扫还会删除 `.anolisa/` 根目录下残留的普通 `.memory-write-*.tmp`
+文件，即使 `.anolisa/snapshots/` 尚不存在。文件的最后修改时间距今至少达到
+`min_artifact_age_secs`（默认为 24 小时）才会被删除。此门槛也保护进行中的前台写入。
+若写入在最后一次修改暂存文件后停滞超过该时限，另一个进程打开同一挂载时可能清扫该暂存文件。
+写入会在提交时失败，原文件仍然保留。在 `[memory.snapshot_reclaim]` 中设置
+`enabled = false` 可禁用整个挂载打开清扫，包括这项临时文件清理。
+
 清扫还会修复损坏的 sidecar：当其归档结构完整（gzip 流完整，且所有条目均通过 restore 提取前运行的同一套检查：仅含普通文件与目录条目、无 `..` 路径穿越、无重名文件条目、无文件落在已提取路径上的冲突）时，从归档自身的元数据重新生成 sidecar。即使 sidecar 可以正常解析，归档超过保留时长后也会接受这些检查。无效归档会被删除，并在清扫汇总中单独计数；其 sidecar 超过自身保留时长后也会被删除。有效的快照对会被保留，元数据不会被重写。这项校验会在挂载打开时完整读取每个符合年龄条件的归档。
 
 如果归档打开或读取失败，清扫会保留归档及其 sidecar，记录警告并计入校验失败次数。权限或存储访问失败不能证明归档损坏；恢复访问后，可重新打开挂载以重试校验。
@@ -661,7 +699,7 @@ min_artifact_age_secs = 86400
 | `MEMORY_MAX_EPISODES` | 每会话最多情景数 | 10 |
 | `MEMORY_CONFLICT_DETECTION` | 冲突检测 | true |
 | `MEMORY_CONFLICT_THRESHOLD` | BM25 冲突阈值 | -2.0 |
-| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | 挂载打开时回收孤儿快照产物 | true |
+| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | 挂载打开时清理快照残留和原子写入遗留的临时文件 | true |
 | `MEMORY_SNAPSHOT_RECLAIM_MIN_AGE` | 产物删除前的最短保留时长（秒）；低于 60 秒下限的值 warn 后忽略（TOML 配置低于 60 则启动失败） | 86400 |
 
 数据存储：`~/.anolisa/memory/<namespace>/`。
@@ -811,8 +849,14 @@ CI 跑 `fmt --check` + `clippy -D warnings` + `cargo test`，Rust 锁定 1.89。
 
 ### 交互式 `mcp-harness`
 
+在 Linux 上先构建服务端，再让测试工具使用刚构建的二进制文件。如果不指定
+`--binary`，测试工具会从 `PATH` 查找 `agent-memory`，可能启动的是另一个版本。
+
 ```bash
-cargo run --example mcp-harness -- /tmp/mem-test
+cd src/agent-memory
+cargo build --locked --bin agent-memory --target-dir target
+data_dir=$(mktemp -d)
+cargo run --locked --example mcp-harness -- "$data_dir" --binary ./target/debug/agent-memory
 ```
 
 | 命令 | 说明 |
@@ -822,7 +866,9 @@ cargo run --example mcp-harness -- /tmp/mem-test
 | `help` | 帮助 |
 | `quit` | 退出 |
 
-预置场景：`--scenario full` / `git --git` / `promote` / `--verbose`（打印 JSON-RPC）。
+若要运行预置场景而不是进入交互模式，在最后一条命令后加上 `--scenario full`、
+`--scenario git` 或 `--scenario promote`。`git` 场景会自动启用 Git 版本管理。
+加上 `--verbose` 可打印原始 JSON-RPC 消息。
 
 ### 直发 JSON-RPC（协议级调试）
 
@@ -881,7 +927,8 @@ RUST_LOG=agent_memory=debug agent-memory
 | macOS / Windows `cargo build` 报 `libsystemd`/`nix` 错 | 宿主非 Linux | `make remote-build` / `remote-test` |
 | `tools/call memory_search` 返 `METHOD_NOT_FOUND` | `MEMORY_PROFILE=expert` 隐藏 Tier B | 切回 `advanced`，或直接用 Tier A |
 | 配置项 typo 被悄悄忽略 | — | 现已硬失败，看启动 stderr 报错并修正 |
-| `mem_log` 返回 `[]` 即使有写入 | git 版本控制未启用 | `MEMORY_GIT_ENABLED=true MEMORY_GIT_AUTO_COMMIT=true` |
+| `mem_log` 报告 Git 版本控制已禁用 | Git 版本控制已禁用 | 设置 `MEMORY_GIT_ENABLED=true` |
+| 写入后 `mem_log` 返回 `[]` | 没有符合查询条件的提交 | 检查路径过滤条件，以及写入内容是否已提交 |
 | 索引检索对刚写入的内容查不到 | 还在 200 ms debounce 窗口内 | 重试，或用 `mem_grep`（直接走文件系统正则，不依赖索引） |
 | 启动警告 `index unavailable` 并包含 `duplicate column name`，之后检索一直不可用 | 旧版在多个客户端同时打开同一索引时可能重复执行数据库迁移 | 更新 agent-memory，等待其他客户端启动完成后重启受影响的 MCP 客户端，并保留记忆文件。若仍有同样警告，检查索引的 schema；旧竞态已经造成的不一致索引可能需要修复 |
 | `mem_promote` 报 `session not found` | `MEMORY_SESSION_ID`/`MEMORY_SESSION_DIR` 未设或 scratch 不存在 | 见 Promote 工作流 |

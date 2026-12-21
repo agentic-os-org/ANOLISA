@@ -43,7 +43,7 @@ def extract_text(content, *, include_tool_results: bool = True) -> str:
         parts = []
         for block in content:
             if isinstance(block, dict):
-                if block.get("type") == "text":
+                if block.get("type") in ("text", "input_text"):
                     text = block.get("text", "")
                     if isinstance(text, str):
                         parts.append(text)
@@ -53,6 +53,17 @@ def extract_text(content, *, include_tool_results: bool = True) -> str:
                 parts.append(block)
         return "\n".join(parts)
     return ""
+
+
+def _user_image_types(content: object) -> list[str]:
+    """Only top-level image blocks belong to the user, including in mixed replies."""
+    if not isinstance(content, list):
+        return []
+    return [
+        block["type"]
+        for block in content
+        if isinstance(block, dict) and block.get("type") in ("image", "image_url", "input_image")
+    ]
 
 
 def extract_tool_calls(content) -> list:
@@ -70,6 +81,21 @@ def extract_tool_calls(content) -> list:
                 }
             )
     return calls
+
+
+def declared_tool_failure(envelope: object) -> Optional[bool]:
+    """Match agentsight_atif's outcome precedence, including explicit success."""
+    if not isinstance(envelope, dict):
+        return None
+    status = envelope.get("status")
+    status_error = isinstance(status, str) and status.lower() == "error"
+    flag = envelope.get("is_error", envelope.get("isError"))
+    if isinstance(flag, bool):
+        return flag or status_error
+    success = envelope.get("success")
+    if isinstance(success, bool):
+        return not success or status_error
+    return True if status_error else None
 
 
 def extract_tool_results(content) -> list:
@@ -90,8 +116,14 @@ def extract_tool_results(content) -> list:
                 "source_call_id": block.get("tool_use_id"),
                 "content": str(result_content)[:2000],  # truncate
             }
-            if isinstance(block.get("is_error"), bool):
-                result["extra"] = {"is_error": block["is_error"]}
+            outcome = declared_tool_failure(block)
+            if outcome is None and isinstance(result_content, str):
+                try:
+                    outcome = declared_tool_failure(json.loads(result_content))
+                except (json.JSONDecodeError, RecursionError):
+                    pass
+            if outcome is not None:
+                result["extra"] = {"is_error": outcome}
             results.append(result)
     return results
 
@@ -117,11 +149,22 @@ def _call_id_keys(identifier: str) -> tuple[tuple[str, str], tuple[str, str]]:
     return case_key, (kind, normalized)
 
 
-def usage_to_metrics(usage) -> dict:
-    """Map a provider usage object onto ATIF metric names."""
+def _usage_counters(usage: object) -> dict[str, int]:
+    """Retain measured Anthropic counters, including explicit zeros."""
     if not isinstance(usage, dict):
         return {}
-    counters = {key: value for key, value in usage.items() if type(value) is int and value >= 0}
+    return {
+        key: value
+        for key in (
+            "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"
+        )
+        if type(value := usage.get(key)) is int and value >= 0
+    }
+
+
+def usage_to_metrics(usage) -> dict:
+    """Map a provider usage object onto ATIF metric names."""
+    counters = _usage_counters(usage)
     metrics = {}
     for source, target in (
         ("input_tokens", "prompt_tokens"),
@@ -146,7 +189,7 @@ def _read_entries(filepath: Path) -> Iterator[dict]:
                 continue
             try:
                 parsed = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError, ValueError):
                 continue
             if isinstance(parsed, dict):
                 yield parsed
@@ -185,12 +228,11 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
     # retain the existing snapshot convention for backward compatibility.
     partial_usage = ".qoder" in filepath.parts or ".qoderwork" in filepath.parts
 
-    steps = []
+    pending_steps = []
     unmatched_tool_results = []
     tool_call_steps = {}
     tool_call_aliases = {}
-    usage_records = []
-    step_id = 0
+    usage_groups = {}
 
     for entry in entries:
         entry_type = entry.get("type", "")
@@ -206,8 +248,6 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
             entrypoint = entry.get("entrypoint")
             if not agent_name:
                 agent_name = _nonempty_str(entrypoint)
-            if entrypoint in ("qoder", "qoderwork", "claude-code"):
-                partial_usage = entrypoint != "claude-code"
             continue
 
         # Message-level identity (Claude transcripts tag user/assistant
@@ -261,19 +301,19 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
                 else:
                     unmatched_results.append(result)
 
-            # Preserve the existing user step for a mixed reply.
             text = extract_text(content, include_tool_results=False)
-            if text.strip():
-                step_id += 1
+            image_types = _user_image_types(content)
+            if text.strip() or image_types:
                 step = {
-                    "step_id": step_id,
                     "timestamp": timestamp,
                     "source": "user",
-                    "message": text[:5000],
+                    "message": text[:5000] if text.strip() else "[Image attachment]",
                 }
+                if image_types:
+                    step["extra"] = {"image_count": len(image_types), "image_types": image_types}
                 if unmatched_results:
                     step["observation"] = {"results": unmatched_results}
-                steps.append(step)
+                pending_steps.append((step, True))
             elif unmatched_results:
                 # Without a real turn to attach to, retain evidence in metadata.
                 # A synthetic step would change replay costs and timing windows.
@@ -291,13 +331,12 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
             # and dropping the step also dropped the reasoning_content.
             # A measured empty response must survive as well: its usage can
             # advance independently of visible content.
-            metrics = usage_to_metrics(msg.get("usage"))
-            if not text.strip() and not tool_calls and not thinking and not metrics:
+            usage = _usage_counters(msg.get("usage"))
+            has_content = bool(text.strip() or tool_calls or thinking)
+            if not has_content and not usage:
                 continue
 
-            step_id += 1
             step = {
-                "step_id": step_id,
                 "timestamp": timestamp,
                 "source": "agent",
                 "message": text[:5000] if text else None,
@@ -318,25 +357,37 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
             # message into several assistant records that repeat (or
             # cumulatively advance) the same usage, so counting each record
             # doubles the cost input.
+            if usage:
+                # A message ID can recur in a different request. Anonymous
+                # records use a numeric position, distinct from provider IDs.
+                message_id = _nonempty_str(msg.get("id")) or len(pending_steps)
+                key = (message_id, _nonempty_str(entry.get("requestId")))
+                usage_groups.setdefault(key, []).append((step, usage))
+            # Cache creation contributes to a prompt total only with a measured
+            # input count. Defer an otherwise empty step until accounting is known.
+            standalone = has_content or bool(usage.keys() - {"cache_creation_input_tokens"})
+            pending_steps.append((step, standalone))
+
+    # Use the same first nonempty declaration as the exported agent identity.
+    # Unknown sources retain path-based accounting; later conflicting metadata
+    # must not select a different accounting mode from the exported identity.
+    if agent_name in ("qoder", "qoderwork", "claude-code"):
+        partial_usage = agent_name != "claude-code"
+
+    for records in usage_groups.values():
+        if not partial_usage and len(records) > 1:
+            merged = {}
+            for _, usage in records:
+                merged.update(usage)
+            records = [(records[-1][0], merged)]
+        for step, usage in records:
+            metrics = usage_to_metrics(usage)
             if metrics:
-                message_id = msg.get("id")
-                if partial_usage or not isinstance(message_id, str) or not message_id:
-                    message_id = None
-                usage_records.append((step, message_id, metrics))
+                step["metrics"] = metrics
 
-            steps.append(step)
-
-    # One message id may span several records; the last snapshot is the most
-    # complete usable measurement. Empty/invalid tails must not erase it.
-    # Records without an id keep their own usage, as before.
-    last_usage_index = {}
-    for index, (_, message_id, _) in enumerate(usage_records):
-        if message_id is not None:
-            last_usage_index[message_id] = index
-    for index, (step, message_id, metrics) in enumerate(usage_records):
-        if message_id is not None and last_usage_index[message_id] != index:
-            continue
-        step["metrics"] = metrics
+    steps = [step for step, standalone in pending_steps if standalone or "metrics" in step]
+    for step_id, step in enumerate(steps, start=1):
+        step["step_id"] = step_id
 
     if not steps and not unmatched_tool_results:
         return None
@@ -483,27 +534,26 @@ def analyze_file(
         f"  Session: {atif['session_id']} | Agent: {atif['agent']['name']} | Steps: {n_steps}",
         file=diagnostics,
     )
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", suffix=".json", prefix="atif-", delete=False
-    ) as tmp:
-        json.dump(atif, tmp, ensure_ascii=False)
-        temporary = tmp.name
+    temporary = None
     output = None
     status = "failed"
+    operation = "prepare temporary input"
     try:
-        try:
-            result = subprocess.run(
-                command + [temporary, "--dim", dim],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
-            )
-        except OSError as error:
-            print(f"  FAIL: cannot run analyzer: {error}", file=diagnostics)
-            return status, None, diagnostics.getvalue()
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".json", prefix="atif-", delete=False
+        ) as tmp:
+            temporary = tmp.name
+            json.dump(atif, tmp, ensure_ascii=False)
+        operation = "run analyzer"
+        result = subprocess.run(
+            command + [temporary, "--dim", dim],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+        )
         if result.returncode != 0:
             print(f"  FAIL: {result.stderr.strip()[:200]}", file=diagnostics)
         else:
@@ -513,16 +563,28 @@ def analyze_file(
             else:
                 output = decoded
                 output.update(
-                    _source_file=str(filepath), _session_id=atif["session_id"], _steps=n_steps
+                    _source_file=str(filepath),
+                    _session_id=atif["session_id"],
+                    _steps=n_steps,
                 )
                 print(f"  OK ({dim})", file=diagnostics)
                 status = "analyzed"
+    except OSError as error:
+        print(f"  FAIL: cannot {operation}: {error}", file=diagnostics)
     except subprocess.TimeoutExpired:
         print("  TIMEOUT (300s)", file=diagnostics)
     except json.JSONDecodeError:
         print("  FAIL: invalid JSON output", file=diagnostics)
     finally:
-        os.unlink(temporary)
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                print(
+                    f"  WARN: cannot remove temporary input: {error}", file=diagnostics
+                )
     return status, output, diagnostics.getvalue()
 
 

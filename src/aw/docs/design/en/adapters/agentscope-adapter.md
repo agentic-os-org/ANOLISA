@@ -49,6 +49,12 @@ No native permission gate is replaced or relaxed.
 
 ## Submission and turn ownership
 
+The factory observes `session.start` on the first admitted native `on_reply`
+with a configured observer for that session ID. Factory objects sharing one
+worker and binding share the session claim, including when an Agent is rebuilt
+from its saved state. The claim precedes callback dispatch and lasts until
+worker exit. A cancelled or unconfirmed observation is not replayed.
+
 The resident factory constructs `AwSubmissionAgent`, a public `Agent` subclass. Its `reply` and `reply_stream` wrap the native entry in
 one turn lifetime; when `input.submit` is configured,
 `AwSubmissionMiddleware.on_reply` checks the effective user text after existing middleware and before native memory/model work. The Adapter

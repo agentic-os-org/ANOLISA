@@ -2,14 +2,15 @@
 
 use crate::{
     adapter::{
-        self, Adapter, HookEvent, HookOutput, LaunchContext, LaunchInput, LaunchPlan,
-        NativeContext, PreparedLaunch, Readiness,
+        self, Adapter, HookOutput, LaunchContext, LaunchInput, LaunchPlan, NativeContext,
+        PreparedLaunch, Readiness,
     },
     Exit, Result,
 };
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
+use aw_core::routes::PreparedRoutes;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf, time::Duration};
+use std::{ffi::OsString, fs, path::PathBuf, time::Duration};
 
 use super::sdk_tools::invocation_uuid;
 
@@ -23,6 +24,31 @@ struct Prepared {
 }
 
 impl Adapter for Pi {
+    fn validate_approval_scope(
+        &self,
+        requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        // Native permission must see the original arguments before AW asks.
+        for req in requirements.iter().filter(|req| req.event == "tool.before") {
+            if let Some(ask) = req
+                .steps
+                .iter()
+                .position(|step| step.effects.contains(&"ask"))
+            {
+                if req.steps[..ask]
+                    .iter()
+                    .any(|step| step.effects.contains(&"replace_input"))
+                {
+                    return Err("Pi input replacement must follow approval".into());
+                }
+            }
+        }
+        crate::deployment::require_approval_tool("pi", "bash", requirements)
+    }
+
+    fn post_permission(&self, entrypoint: &str) -> bool {
+        entrypoint == "sdk"
+    }
     fn prepare(
         &self,
         mut input: LaunchInput,
@@ -82,6 +108,9 @@ impl Adapter for Pi {
         if native["event"] != event {
             return Err("Pi event does not match binding".into());
         }
+        if crate::callback::lifecycle(event) {
+            return super::lifecycle::normalize(binding, "pi", event, native);
+        }
         if event == "input.submit" {
             return super::submission::normalize(binding, native, "pi", "text");
         }
@@ -115,10 +144,21 @@ impl Adapter for Pi {
         {
             return Err("Pi tool.after requires a result and isError".into());
         }
-        Ok(
-            json!({"name":event,"agent":{"adapter":"pi","binding_id":binding.target,"instance_id":binding.instance_id},
-            "session_id":session,"tool":{"name":tool,"native_name":tool,"call_id":call,"input":native["tool_call"]["input"],"result":native.get("tool_response").cloned().unwrap_or(Value::Null)},"native":native}),
-        )
+        let mut normalized = json!({"name":event,"agent":{"adapter":"pi","binding_id":binding.target,"instance_id":binding.instance_id},
+            "session_id":session,"tool":{"name":tool,"native_name":tool,"call_id":call,"input":native["tool_call"]["input"],"result":native.get("tool_response").cloned().unwrap_or(Value::Null)},"native":native});
+        if let Some(raw) = native.get("raw_input_json") {
+            if event != "tool.before"
+                || tool != "bash"
+                || native["tool_call"]["id"] != call
+                || !binding.cwd.is_absolute()
+                || native["cwd"] != json!(binding.cwd)
+            {
+                return Err("Pi approval does not match the admitted Bash call".into());
+            }
+            normalized["tool"]["raw_input_json"] = raw.clone();
+            normalized["tool"]["cwd"] = json!(binding.cwd);
+        }
+        Ok(normalized)
     }
     fn reply(&self, blocked: bool) -> HookOutput {
         HookOutput {
@@ -133,6 +173,31 @@ impl Adapter for Pi {
     }
 }
 
+pub(crate) const TEXT_PATHS: [&str; 2] = ["/content/0/text", "/structuredContent/output"];
+
+pub(crate) fn paired_output(result: &Value) -> bool {
+    let Some([block]) = result["content"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    result["isError"] == false
+        && block["type"] == "text"
+        && block["text"].is_string()
+        && block["text"] == result["structuredContent"]["output"]
+}
+
+pub(super) fn validate_approvals(caps: &Capabilities) -> Result<()> {
+    if caps.events.contains_key("permission.request")
+        || caps.events.iter().any(|(event, effects)| {
+            effects.iter().any(|effect| effect == "ask")
+                && (event != "tool.before"
+                    || caps.version != crate::deployment::PI_APPROVAL_VERSION)
+        })
+    {
+        return Err("unsupported Pi approval profile".into());
+    }
+    Ok(())
+}
+
 fn strict_output_release(sdk: &str, core: &str) -> bool {
     if sdk != core {
         return false;
@@ -143,8 +208,22 @@ fn strict_output_release(sdk: &str, core: &str) -> bool {
     if !version.pre.is_empty() || !version.build.is_empty() {
         return false;
     }
-    // Bound admission to published releases covered by native acceptance.
-    version >= semver::Version::new(0, 84, 2) && version <= semver::Version::new(1, 5, 2)
+    // Bound admission to published releases covered by native acceptance. Managed
+    // launch and the SDK worker read the same range; extending it is a data change.
+    let Ok(range) =
+        serde_json::from_str::<Value>(include_str!("../../native/pi/capabilities.json"))
+    else {
+        return false;
+    };
+    let bound = |name: &str| {
+        range["strict_output_releases"][name]
+            .as_str()
+            .and_then(|value| semver::Version::parse(value).ok())
+    };
+    let (Some(minimum), Some(maximum)) = (bound("minimum"), bound("maximum")) else {
+        return false;
+    };
+    version >= minimum && version <= maximum
 }
 
 impl PreparedLaunch for Prepared {
@@ -162,13 +241,27 @@ impl PreparedLaunch for Prepared {
         routes(&self.input.document, steps).map(|_| ())
     }
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
-        let (events, hooks) = routes(&self.input.document, context.steps)?;
+        let prepared = routes(&self.input.document, context.steps)?;
+        let (events, hooks) = super::sdk_tools::convert_routes(&prepared);
         let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
             .to_owned();
         let ready = context.files.directory().join("pi-ready.json");
         let observe = adapter::observation_enabled(&self.input.document, &self.input.target);
-        let config=context.files.write("pi-hooks.json",&serde_json::to_vec(&json!({"executable":context.executable,"binding":context.binding_path,"ready_path":ready,"ready_token":token,"observation_enabled":observe,"resident_policy_reload":self.input.options.resident_policy_reload,"sdk_version":self.version,"core_version":self.core_version,"strict_output_supported":self.strict_output,"replacement_step":events.get("tool.after").and_then(|route|route.replacement_step.as_ref()),"hooks":hooks}))?)?;
+        let config = context.files.write("pi-hooks.json", &serde_json::to_vec(&json!({
+            "executable": context.executable,
+            "binding": context.binding_path,
+            "ready_path": ready,
+            "ready_token": token,
+            "observation_enabled": observe,
+            "explicit_hooks": prepared.explicit_hooks(),
+            "resident_policy_reload": self.input.options.resident_policy_reload,
+            "sdk_version": self.version,
+            "core_version": self.core_version,
+            "strict_output_supported": self.strict_output,
+            "replacement_step": events.get("tool.after").and_then(|route| route.replacement_step.as_ref()),
+            "hooks": hooks,
+        }))?)?;
         let entrypoint = context.files.write(
             "pi-entrypoint.mjs",
             include_bytes!("../../native/pi/entrypoint.mjs"),
@@ -186,8 +279,20 @@ impl PreparedLaunch for Prepared {
                 include_bytes!("../../native/pi/submission.mjs").as_slice(),
             ),
             (
+                "tool-hooks.mjs",
+                include_bytes!("../../native/shared/tool-hooks.mjs").as_slice(),
+            ),
+            (
                 "transport.mjs",
                 include_bytes!("../../native/shared/transport.mjs").as_slice(),
+            ),
+            (
+                "routes.mjs",
+                include_bytes!("../../native/pi/routes.mjs").as_slice(),
+            ),
+            (
+                "compaction.mjs",
+                include_bytes!("../../native/pi/compaction.mjs").as_slice(),
             ),
             (
                 "producer.mjs",
@@ -227,55 +332,37 @@ impl PreparedLaunch for Prepared {
         })
     }
 }
-pub(crate) fn routes(
-    document: &Value,
-    steps: &[AdmittedStep],
-) -> Result<(BTreeMap<String, HookEvent>, Vec<Value>)> {
-    let mut events = BTreeMap::new();
-    let mut hooks = Vec::new();
-    for event in ["input.submit", "tool.before", "tool.after"] {
-        let selected: Vec<_> = steps.iter().filter(|step| step.event == event).collect();
-        if selected.is_empty() {
-            continue;
-        }
-        let budget = document["spec"]["events"][event]
-            .get("budget_ms")
-            .unwrap_or(&document["spec"]["execution"]["default_event_budget_ms"])
-            .as_f64()
-            .map(|v| v as u64)
-            .ok_or("invalid Pi event budget")?;
-        if !(1..=55000).contains(&budget) {
-            return Err("Pi event budget must be 1..55000 ms".into());
-        }
-        for step in &selected {
-            let mut hook = json!({"event":event,"step":step.step_id,"on_error":step.on_error,"budget_ms":budget});
-            if matches!(&step.execution, aw_core::admission::StepExecution::Provider { effects, .. } if effects.iter().any(|effect| effect == "replace_input"))
-            {
-                hook["replace_input"] = json!(true);
-            }
-            if event == "input.submit"
-                && matches!(&step.execution, aw_core::admission::StepExecution::Provider { operation, .. } if operation == "check_skill")
-            {
-                hook["skill_check"] = json!(true);
-            }
-            hooks.push(hook);
-        }
-        events.insert(
-            event.into(),
-            HookEvent {
-                budget_ms: budget,
-                replacement_step: selected
-                    .iter()
-                    .find(|step| step.execution.replaces_result())
-                    .map(|step| step.step_id.clone()),
-                steps: selected
-                    .into_iter()
-                    .map(|s| (s.step_id.clone(), s.on_error.clone()))
-                    .collect(),
-            },
-        );
+pub(crate) const fn route_options() -> aw_core::routes::RouteOptions<'static> {
+    aw_core::routes::RouteOptions {
+        events: &[
+            "compact.before",
+            "session.start",
+            "input.submit",
+            "tool.before",
+            "tool.after",
+            "turn.stop",
+            "session.end",
+        ],
+        observe_events: &[],
+        event_filter: aw_core::routes::EventFilter::All,
+        max_budget_ms: aw_core::routes::DEFAULT_MAX_BUDGET_MS,
+        reverse_on_result_replacement: false,
+        include_replace_result: true,
+        include_replace_input: true,
+        include_tool_selectors: true,
+        skill_check: aw_core::routes::SkillCheck::InputSubmit,
     }
-    Ok((events, hooks))
+}
+
+fn routes(document: &Value, steps: &[AdmittedStep]) -> Result<PreparedRoutes> {
+    aw_core::routes::compile(document, steps, &route_options()).map_err(|error| {
+        super::sdk_tools::format_route_error(
+            error,
+            "invalid Pi event budget",
+            "Pi event budget must be 1..55000 ms",
+            "Pi event budget must be integer milliseconds in 1..55000 ms",
+        )
+    })
 }
 
 // Model-issued tool IDs may recur in later turns; only this per-preparation UUID
@@ -284,6 +371,122 @@ pub(crate) fn routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_binds_the_opt_in_profile_and_original_bash_call() {
+        let profile = crate::deployment::profile("pi-worker-approvals", true).unwrap();
+        let mut caps = profile.capabilities;
+        assert!(caps.post_permission && caps.events["tool.before"].iter().any(|e| e == "ask"));
+        assert!(validate_approvals(&caps).is_ok());
+        caps.version = "worker-hooks/v1".into();
+        assert!(validate_approvals(&caps).is_err());
+
+        let binding = NativeContext {
+            target: "pi".into(),
+            instance_id: "task".into(),
+            cwd: "/work".into(),
+        };
+        let call = "1fc3478f-a4bd-4ab3-9a3e-738542873ada";
+        let raw = r#"{ "command":"pwd" }"#;
+        let input = json!({"event":"tool.before", "session_id":"s", "invocation_id":call,
+            "tool_call":{"id":call,"name":"bash","input":{"command":"pwd"}}, "raw_input_json":raw,"cwd":"/work"});
+        let event = Pi.normalize(&binding, "tool.before", &input).unwrap();
+        assert_eq!(event["tool"]["raw_input_json"], raw);
+        for (pointer, changed) in [
+            ("/cwd", "/other"),
+            ("/tool_call/id", "other"),
+            ("/tool_call/name", "read"),
+        ] {
+            let mut native = input.clone();
+            *native.pointer_mut(pointer).unwrap() = json!(changed);
+            assert!(Pi.normalize(&binding, "tool.before", &native).is_err());
+        }
+    }
+
+    #[test]
+    fn lifecycle_observes_the_native_turn_reason_without_a_tool() {
+        let binding = NativeContext {
+            target: "pi".into(),
+            instance_id: "instance".into(),
+            cwd: "/work".into(),
+        };
+        let compact = json!({"event":"compact.before","session_id":"session",
+            "compaction":{"id":"operation","trigger":"automatic"}});
+        let value = Pi.normalize(&binding, "compact.before", &compact).unwrap();
+        assert_eq!(value["compaction"], compact["compaction"]);
+        assert_eq!(value["native"], json!({}));
+        for (event, reason) in [
+            ("session.start", Value::Null),
+            ("turn.stop", json!("aborted")),
+            ("session.end", json!("disposed")),
+        ] {
+            let native =
+                json!({"event":event,"session_id":"session","turn_id":"turn","reason":reason});
+            let value = Pi.normalize(&binding, event, &native).unwrap();
+            assert_eq!(value["native"]["reason"], reason);
+            assert!(value.get("tool").is_none());
+        }
+    }
+
+    #[test]
+    fn replacement_tracks_matching_text_in_successful_structured_output() {
+        use crate::projection::{project, reply};
+
+        let result = json!({"content":[{"type":"text","text":"hello"}], "details":{},
+            "structuredContent":{"output":"hello","count":1}, "isError":false});
+        let native = json!({"tool_call":{"name":"bash", "input":{"command":"echo hello"}},
+            "tool_response":result});
+        assert_eq!(
+            project("pi", &native).unwrap(),
+            json!({"text":"hello", "status":"success",
+            "content_origin":"command_output", "command":"echo hello",
+            "text_paths":["/content/0/text","/structuredContent/output"]})
+        );
+        let decoded: Value =
+            serde_json::from_slice(&reply("pi", &native, "masked").unwrap().stdout).unwrap();
+        let mut expected = result.clone();
+        expected["content"][0]["text"] = json!("masked");
+        expected["structuredContent"]["output"] = json!("masked");
+        assert_eq!(decoded["aw_replacement"], expected);
+
+        for (field, value) in [
+            ("structuredContent", json!(null)),
+            ("structuredContent", json!({"output":"other"})),
+            ("structuredContent", json!({"output":1})),
+            ("isError", json!(true)),
+            ("content", json!([{"type":"image","text":"hello"}])),
+            (
+                "content",
+                json!([{"type":"text","text":"hello"}, {"type":"text","text":"more"}]),
+            ),
+        ] {
+            let mut native = native.clone();
+            native["tool_response"][field] = value;
+            let projection = project("pi", &native);
+            if field == "content" {
+                assert!(projection.is_none());
+            } else {
+                let projection = projection.unwrap();
+                assert_eq!(projection["text"], "hello");
+                assert!(projection.get("text_paths").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn strict_output_uses_the_shared_release_declaration() {
+        for (sdk, core, admitted) in [
+            ("0.84.2", "0.84.2", true),
+            ("1.3.0", "1.3.0", true),
+            ("1.5.2", "1.5.2", true),
+            ("0.84.1", "0.84.1", false),
+            ("1.5.3", "1.5.3", false),
+            ("1.5.2", "1.5.1", false),
+            ("1.5.2-rc.1", "1.5.2-rc.1", false),
+        ] {
+            assert_eq!(strict_output_release(sdk, core), admitted, "{sdk}:{core}");
+        }
+    }
 
     #[test]
     fn correlation_requires_canonical_per_invocation_uuid() {

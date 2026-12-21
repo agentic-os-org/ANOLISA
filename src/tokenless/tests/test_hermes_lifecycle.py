@@ -4,11 +4,16 @@
 import importlib.util
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _PLUGIN_SRC = os.path.join(_REPO_ROOT, "adapters", "tokenless", "hermes", "__init__.py")
+_DEBUG_TOKENLESS_BIN = os.path.join(_REPO_ROOT, "target", "debug", "tokenless")
 
 
 def _load_plugin(path: str, name: str):
@@ -56,6 +61,45 @@ class HermesLifecycleTest(unittest.TestCase):
         self.plugin.run_compress = self.original_run
         self.plugin.tokenless_retrieve_command_available = self.original_retrieve_available
 
+    def test_pre_tool_is_disabled_by_default_and_registers_only_on_opt_in(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TOKENLESS_HERMES_PRETOOL_RTK", None)
+            self.assertIsNone(
+                self.plugin.on_pre_tool_call(
+                    tool_name="terminal",
+                    args={"command": "git status"},
+                    session_id="session-1",
+                    tool_call_id="call-1",
+                )
+            )
+            self.assertEqual(self.requests, [])
+
+            registered = []
+
+            class _Ctx:
+                def register_hook(self, name, fn):
+                    del fn
+                    registered.append(name)
+
+            self.plugin.register(_Ctx())
+            self.assertEqual(
+                registered, ["on_session_start", "transform_tool_result"]
+            )
+
+        with patch.dict(os.environ, {"TOKENLESS_HERMES_PRETOOL_RTK": "1"}):
+            registered_opt_in = []
+
+            class _CtxOptIn:
+                def register_hook(self, name, fn):
+                    del fn
+                    registered_opt_in.append(name)
+
+            self.plugin.register(_CtxOptIn())
+            self.assertEqual(
+                registered_opt_in,
+                ["on_session_start", "pre_tool_call", "transform_tool_result"],
+            )
+
     def test_pre_tool_blocks_with_core_rewrite(self):
         rewritten = (
             "env TOKENLESS_AGENT_ID=hermes-agent TOKENLESS_SESSION_ID=session-1 "
@@ -68,12 +112,13 @@ class HermesLifecycleTest(unittest.TestCase):
             "output_optimization": "rtk",
         }
 
-        result = self.plugin.on_pre_tool_call(
-            tool_name="terminal",
-            args={"command": "git status"},
-            session_id="session-1",
-            tool_call_id="call-1",
-        )
+        with patch.dict(os.environ, {"TOKENLESS_HERMES_PRETOOL_RTK": "1"}):
+            result = self.plugin.on_pre_tool_call(
+                tool_name="terminal",
+                args={"command": "git status"},
+                session_id="session-1",
+                tool_call_id="call-1",
+            )
 
         self.assertEqual(
             result,
@@ -131,16 +176,20 @@ class HermesLifecycleTest(unittest.TestCase):
         for response in cases:
             with self.subTest(response=response):
                 self.response = response
-                self.assertIsNone(
-                    self.plugin.on_pre_tool_call(
-                        tool_name="terminal", args={"command": "git status"}
+                with patch.dict(os.environ, {"TOKENLESS_HERMES_PRETOOL_RTK": "1"}):
+                    self.assertIsNone(
+                        self.plugin.on_pre_tool_call(
+                            tool_name="terminal", args={"command": "git status"}
+                        )
                     )
-                )
 
         self.requests.clear()
-        self.assertIsNone(
-            self.plugin.on_pre_tool_call(tool_name="web_search", args={"query": "tokenless"})
-        )
+        with patch.dict(os.environ, {"TOKENLESS_HERMES_PRETOOL_RTK": "1"}):
+            self.assertIsNone(
+                self.plugin.on_pre_tool_call(
+                    tool_name="web_search", args={"query": "tokenless"}
+                )
+            )
         self.assertEqual(self.requests, [])
 
     def test_post_tool_applies_core_output(self):
@@ -496,6 +545,203 @@ class HermesLifecycleTest(unittest.TestCase):
             )
         )
         self.assertEqual(self.requests, [])
+
+    def test_post_tool_compresses_failing_terminal_output_when_error_field_absent(self):
+        self.response = {
+            "output": "compressed failing log",
+            "disposition": "applied",
+            "recoverability": "retrievable",
+        }
+        original = json.dumps(
+            {
+                "output": "Compiling pkg v0.1.0\n" * 40 + "error[E0308]: mismatched types\n",
+                "exit_code": 101,
+                "stderr": "command not found",
+                "error": None,
+            }
+        )
+        self.assertEqual(self.plugin._protocol_status("", original), "error")
+        result = self.plugin.on_transform_tool_result(
+            tool_name="terminal",
+            args={"command": "cargo test", "workdir": "/repo"},
+            result=original,
+            status="error",
+            session_id="session-1",
+            tool_call_id="call-2",
+        )
+        decoded = json.loads(result)
+        self.assertEqual(decoded["output"], "compressed failing log")
+        req = self.requests[-1][1]["input"]
+        self.assertEqual(req["status"], "error")
+        self.assertEqual(req["exit_code"], 101)
+        self.assertNotIn("stderr", req)
+        self.assertNotIn("cwd", req)
+        self.assertNotIn("original_command", req)
+        self.assertEqual(req["capabilities"]["replace_output"], True)
+        self.assertEqual(req["capabilities"]["recovery"], {"kind": "shell"})
+
+    def test_post_tool_reads_only_integer_hermes_exit_code(self):
+        self.response = {
+            "output": "compressed failing log",
+            "disposition": "applied",
+            "recoverability": "retrievable",
+        }
+        for payload, expected_status, expected_exit in (
+            ({"output": "log\n", "exit_code": 2}, "error", 2),
+            ({"output": "log\n", "exit_code": 0}, "success", 0),
+            ({"output": "log\n", "exit_code": True}, "success", None),
+            ({"output": "log\n", "exit_code": None, "exitCode": 2}, "success", None),
+            ({"output": "log\n", "returncode": 3}, "success", None),
+            ({"output": "log\n", "process": {"exit_code": 7}}, "success", None),
+        ):
+            with self.subTest(payload=payload):
+                self.requests.clear()
+                encoded = json.dumps(payload)
+                self.assertEqual(self.plugin._protocol_status("", encoded), expected_status)
+                self.plugin.on_transform_tool_result(
+                    tool_name="terminal",
+                    args={"command": "cargo test"},
+                    result=encoded,
+                    status="",
+                    session_id="session-1",
+                    tool_call_id="call-4",
+                )
+                req = self.requests[-1][1]["input"]
+                self.assertEqual(req["status"], expected_status)
+                self.assertEqual(req.get("exit_code"), expected_exit)
+
+    def test_post_tool_ignores_exit_code_for_non_shell_tools_when_status_omitted(self):
+        self.response = {
+            "output": "compact job json",
+            "disposition": "applied",
+            "recoverability": "lossless",
+        }
+        payload = json.dumps({"exit_code": 1, "items": [{"id": 1}]})
+        self.assertEqual(
+            self.plugin._protocol_status("", payload, is_shell=False), "success"
+        )
+        result = self.plugin.on_transform_tool_result(
+            tool_name="web_search",
+            args={"query": "ci jobs"},
+            result=payload,
+            status="",
+            session_id="session-1",
+            tool_call_id="call-non-shell",
+        )
+        self.assertEqual(result, "compact job json")
+        req = self.requests[-1][1]["input"]
+        self.assertEqual(req["status"], "success")
+        self.assertNotIn("exit_code", req)
+
+        error_payload = json.dumps({"error": "rate limited", "items": []})
+        self.assertEqual(
+            self.plugin._protocol_status("", error_payload, is_shell=False), "error"
+        )
+
+
+@unittest.skipUnless(os.path.exists(_DEBUG_TOKENLESS_BIN), "tokenless debug binary not built")
+class HermesRealBinaryTest(unittest.TestCase):
+    """Exercise Hermes PostTool failure compression against the real Core binary."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plugin = _load_plugin(_PLUGIN_SRC, "hermes_plugin_real_binary")
+
+    def test_failing_build_log_compresses_and_restores_exact_original(self):
+        cargo_error = (
+            "$ cargo build\n"
+            + "".join(
+                f"   Compiling package-{idx:03} v0.1.{idx} (/workspace/crates/pkg-{idx:03})\n"
+                for idx in range(30)
+            )
+            + "error[E0308]: mismatched types\n"
+            + "error: could not compile `pkg-029` (lib) due to 1 previous error\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="tokenless-hermes-real-") as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            data_dir = os.path.join(tmp, "state")
+            os.makedirs(bin_dir)
+            os.symlink(_DEBUG_TOKENLESS_BIN, os.path.join(bin_dir, "tokenless"))
+            env = {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "TOKENLESS_DATA_DIR": data_dir,
+                "TOKENLESS_COMPRESSION_ENABLED": "1",
+                "TOKENLESS_EXCLUDE_COMMANDS": "[]",
+                "TOKENLESS_STATS_ENABLED": "0",
+                "TOKENLESS_SLS_ENABLED": "0",
+            }
+            original_envelope = {
+                "output": cargo_error,
+                "exit_code": 1,
+                "error": None,
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(
+                    self.plugin,
+                    "_resolve_binary",
+                    side_effect=lambda name, fallback: (
+                        _DEBUG_TOKENLESS_BIN if name == "tokenless" else None
+                    ),
+                ),
+            ):
+                os.environ.pop("TOKENLESS_STASH_DB", None)
+                os.environ.pop("TOKENLESS_STATS_DB", None)
+                transformed = self.plugin.on_transform_tool_result(
+                    tool_name="terminal",
+                    args={"command": "cargo build"},
+                    result=json.dumps(original_envelope),
+                    status="",
+                    session_id="hermes-real-session",
+                    tool_call_id="hermes-real-call-1",
+                )
+                self.assertIsNotNone(transformed)
+                decoded = json.loads(transformed)
+                self.assertEqual(decoded["exit_code"], 1)
+                self.assertIsNone(decoded["error"])
+                compressed = decoded["output"]
+                self.assertLess(len(compressed), len(cargo_error))
+                self.assertIn("error[E0308]: mismatched types", compressed)
+                self.assertIn("could not compile", compressed)
+                self.assertNotIn("[tokenless:env]", compressed)
+                match = re.search(r"tokenless retrieve ([0-9a-f]{24})", compressed)
+                self.assertIsNotNone(match, compressed)
+                recovered = subprocess.run(
+                    [_DEBUG_TOKENLESS_BIN, "retrieve", match.group(1)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    env={**os.environ, **env},
+                )
+                self.assertIn("Compiling package-010", recovered.stdout)
+                reconstructed = re.sub(
+                    r"^\d+ compilation progress lines omitted\.[^\n]*\n",
+                    lambda _: recovered.stdout,
+                    compressed,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
+                self.assertEqual(reconstructed, cargo_error)
+
+                # Reuse the same compressible cargo log with exit_code 127 so the
+                # assertion specifically verifies the hard-exit passthrough guard.
+                hard_failure = json.dumps(
+                    {
+                        "output": cargo_error,
+                        "exit_code": 127,
+                        "error": None,
+                    }
+                )
+                self.assertIsNone(
+                    self.plugin.on_transform_tool_result(
+                        tool_name="terminal",
+                        args={"command": "cargo build"},
+                        result=hard_failure,
+                        status="error",
+                        session_id="hermes-real-session",
+                        tool_call_id="hermes-real-call-2",
+                    )
+                )
 
 
 if __name__ == "__main__":

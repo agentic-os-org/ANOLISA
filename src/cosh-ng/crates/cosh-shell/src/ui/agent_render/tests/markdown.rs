@@ -479,6 +479,7 @@ fn markdown_render_model_projects_plain_rich_and_styled_outputs() {
 fn markdown_agent_response_styles_inline_bold_and_code_for_terminal_output() {
     let renderer = RatatuiInlineRenderer {
         column_limit: None,
+        row_limit: None,
         width: 80,
         plain: false,
         styled: true,
@@ -517,6 +518,7 @@ fn markdown_agent_response_uses_zh_catalog_title() {
 fn markdown_agent_response_keeps_styled_cjk_list_card_aligned() {
     let renderer = RatatuiInlineRenderer {
         column_limit: None,
+        row_limit: None,
         width: 118,
         plain: false,
         styled: true,
@@ -564,6 +566,7 @@ fn markdown_agent_response_keeps_styled_cjk_list_card_aligned() {
 fn markdown_agent_response_keeps_styled_inline_code_and_table_borders_aligned() {
     let renderer = RatatuiInlineRenderer {
         column_limit: None,
+        row_limit: None,
         width: 96,
         plain: false,
         styled: true,
@@ -599,6 +602,7 @@ fn markdown_agent_response_keeps_styled_inline_code_and_table_borders_aligned() 
 fn markdown_stream_styles_inline_bold_and_code_for_terminal_output() {
     let renderer = RatatuiInlineRenderer {
         column_limit: None,
+        row_limit: None,
         width: 90,
         plain: false,
         styled: true,
@@ -774,6 +778,7 @@ fn markdown_styled_code_block_keeps_border_geometry_aligned() {
 fn markdown_agent_response_emits_ansi_colors_inside_code_block() {
     let renderer = RatatuiInlineRenderer {
         column_limit: None,
+        row_limit: None,
         width: 80,
         plain: false,
         styled: true,
@@ -866,6 +871,7 @@ fn markdown_styled_code_block_truncates_over_long_language_label() {
     // inner borders.
     let renderer = RatatuiInlineRenderer {
         column_limit: None,
+        row_limit: None,
         width: 40,
         plain: false,
         styled: true,
@@ -938,6 +944,53 @@ fn markdown_body_evidence_survives_panel_finish_and_ignores_unwritten_text() {
         assert!(failed.finish(&mut FailedWriter, None).is_err());
         assert!(!failed.has_rendered_body());
     }
+}
+
+#[test]
+fn markdown_stream_reports_truncated_oversized_styled_line() {
+    for (language, notice) in [
+        (crate::Language::EnUs, "Response truncated"),
+        (crate::Language::ZhCn, "回答已截断"),
+    ] {
+        let mut renderer = RatatuiInlineRenderer::with_width(100).with_language(language);
+        renderer.styled = true;
+        let content_width = renderer.content_width();
+        let mut stream = renderer.stream_markdown_agent();
+        let mut output = Vec::new();
+        let response = format!("{}BIGTAIL", "A".repeat(1_000_000));
+
+        stream.write_delta(&mut output, &response).unwrap();
+        assert!(stream.finish(&mut output, None).unwrap());
+        let text = strip_ansi_escape(&String::from_utf8(output).unwrap());
+
+        assert!(
+            text.contains(notice),
+            "missing truncation notice for {language:?}"
+        );
+        assert!(!text.contains("BIGTAIL"));
+        assert!(text.contains(&"A".repeat(content_width)));
+        assert_eq!(text.matches(notice).count(), 1);
+    }
+}
+
+#[test]
+fn markdown_stream_preserves_shorter_styled_fragments_after_word_wrap() {
+    let mut renderer = RatatuiInlineRenderer::with_width(100);
+    renderer.styled = true;
+    let word_len = renderer.content_width() + 3;
+    let chunk = format!("{}\n", "B".repeat(word_len));
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    for _ in 0..100 {
+        stream.write_delta(&mut output, &chunk).unwrap();
+    }
+    stream.write_delta(&mut output, "MANYTAIL").unwrap();
+    assert!(stream.finish(&mut output, None).unwrap());
+
+    let text = strip_ansi_escape(&String::from_utf8(output).unwrap());
+    assert_eq!(text.matches('B').count(), word_len * 100);
+    assert!(text.contains("MANYTAIL"));
+    assert!(!text.contains("Response truncated"));
 }
 
 #[test]

@@ -1075,11 +1075,11 @@ fn ws_error_to_cosh(code: WsCkptErrorCode, message: String) -> CoshError {
     let (error_code, hint) = match code {
         WsCkptErrorCode::WorkspaceNotFound => (
             ErrorCode::CheckpointNotFound,
-            Some("Workspace not initialized. Run: cosh checkpoint init --workspace <path>"),
+            Some("Workspace not initialized. Run: cosh-cli checkpoint init --workspace <path>"),
         ),
         WsCkptErrorCode::SnapshotNotFound => (
             ErrorCode::CheckpointNotFound,
-            Some("Use 'cosh checkpoint list' to see available snapshots"),
+            Some("Use 'cosh-cli checkpoint list' to see available snapshots"),
         ),
         WsCkptErrorCode::AlreadyInitialized => (
             ErrorCode::CheckpointCreateFailed,
@@ -1109,7 +1109,7 @@ fn ws_error_to_cosh(code: WsCkptErrorCode, message: String) -> CoshError {
         ),
         WsCkptErrorCode::DiskSpaceInsufficient => (
             ErrorCode::CheckpointCreateFailed,
-            Some("Not enough disk space. Run 'cosh checkpoint cleanup' to free space"),
+            Some("Not enough disk space. Run 'cosh-cli checkpoint cleanup --workspace <path>' to free space"),
         ),
         WsCkptErrorCode::CwdOccupied => (
             ErrorCode::CheckpointRestoreFailed,
@@ -1405,6 +1405,27 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn ws_error_hints_name_the_cosh_cli_binary() {
+        let hint = |code| {
+            ws_error_to_cosh(code, String::new())
+                .hint
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            hint(WsCkptErrorCode::WorkspaceNotFound),
+            "Workspace not initialized. Run: cosh-cli checkpoint init --workspace <path>"
+        );
+        assert_eq!(
+            hint(WsCkptErrorCode::SnapshotNotFound),
+            "Use 'cosh-cli checkpoint list' to see available snapshots"
+        );
+        assert_eq!(
+            hint(WsCkptErrorCode::DiskSpaceInsufficient),
+            "Not enough disk space. Run 'cosh-cli checkpoint cleanup --workspace <path>' to free space"
+        );
+    }
 
     const GUARDED_ROLLBACK_OPERATION_ID: &str = "ckp_00000000-0000-0000-0000-000000000009";
 

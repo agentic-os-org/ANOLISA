@@ -66,6 +66,17 @@ pub(super) fn format(
     lines.join("\n")
 }
 
+pub(super) fn reviewed(decision: &Decision) -> String {
+    let mut lines = vec![
+        format!("Final command: {}", command(decision)),
+        format!("Directory: {}", display_text(&decision.launch.cwd)),
+    ];
+    for warning in &decision.warnings {
+        lines.push(format!("Warning: {}", display_text(warning)));
+    }
+    lines.join("\n")
+}
+
 fn command(decision: &Decision) -> String {
     std::iter::once(&decision.launch.resolved_program)
         .chain(&decision.launch.args)
@@ -74,16 +85,25 @@ fn command(decision: &Decision) -> String {
         .join(" ")
 }
 
-fn approval(decision: &Decision, facts: &[PathFact]) -> String {
+pub(crate) fn approval_items<'a>(
+    decision: &'a Decision,
+    default_message: &'a str,
+) -> BTreeMap<&'a ApprovalTarget, BTreeSet<&'a str>> {
     let mut items: BTreeMap<&ApprovalTarget, BTreeSet<&str>> = BTreeMap::new();
     for item in &decision.approval_requirements {
         items.entry(&item.target).or_default().insert(
             item.message
                 .as_deref()
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or("策略要求人工确认。"),
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .unwrap_or(default_message),
         );
     }
+    items
+}
+
+fn approval(decision: &Decision, facts: &[PathFact]) -> String {
+    let items = approval_items(decision, "策略要求人工确认。");
     let execution_only = items
         .keys()
         .all(|target| matches!(target, ApprovalTarget::Execution { .. }));
@@ -121,6 +141,7 @@ fn approval(decision: &Decision, facts: &[PathFact]) -> String {
                 path,
                 right,
                 excluded_paths,
+                ..
             } => {
                 let action = match right {
                     FileRight::Read => "读",
@@ -182,6 +203,16 @@ fn file_access(lines: &mut Vec<String>, filesystem: &FilesystemPermissions) {
             };
             if label == category {
                 lines.push(format!("  {label}: {}", display_text(&rule.path)));
+                if !rule.excluded_paths.is_empty() {
+                    lines.push(format!(
+                        "    Except subtrees: {}",
+                        rule.excluded_paths
+                            .iter()
+                            .map(|path| display_text(path))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
             }
         }
     }
@@ -242,7 +273,7 @@ mod tests {
             "request".into(),
             serde_json::from_value(json!({
                 "execution_id": "execution",
-                "agent": {"agent_type": "cosh"},
+                "agent": {"agentType": "cosh"},
                 "launch": {"program": "/bin/bash", "resolved_program": "/usr/bin/bash",
                     "args": ["-c", "rm -rf cache"], "cwd": "/work"},
                 "requested_permissions": {"version": 1,
@@ -265,6 +296,7 @@ mod tests {
             verdict,
             effective_permissions: Some(request.context.requested_permissions.clone()),
             reason: "Review file removal".into(),
+            permission_removals: vec![],
             approval_requirements: vec![],
             warnings: vec![],
             require_files: vec![],
@@ -393,6 +425,7 @@ mod tests {
             target: ApprovalTarget::Filesystem {
                 path: path.into(),
                 right,
+                scope: None,
                 excluded_paths: vec![],
             },
             message: Some(message.into()),

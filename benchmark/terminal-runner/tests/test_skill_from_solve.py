@@ -87,3 +87,32 @@ def test_auto_skill_preserves_hash_after_non_breaking_space(tmp_path):
         hint = agent._auto_skill_from_solve(str(solve_path))
 
     assert f"`{command}`" in hint
+
+
+def test_manual_skill_uses_utf8_even_with_an_ascii_default(runner, tmp_path, monkeypatch):
+    monkeypatch.setenv("DATASET_DIR", str(tmp_path))
+    task = tmp_path / "sample-task"
+    task.mkdir()
+    hint = "Run the caf\u00e9 test \u2192 check logs"
+    (task / "skill.md").write_text(hint, encoding="utf-8")
+    agent = runner.OpenClawExternalAgent()
+    agent._task_name = task.name
+
+    def ascii_open(path, mode="r", encoding="ascii"):
+        return Path(path).open(mode, encoding=encoding)
+
+    with patch.object(runner, "open", ascii_open, create=True):
+        assert agent._load_skill_hint() == hint
+
+
+def test_unusable_manual_hint_does_not_abort_or_use_solution(runner, tmp_path, monkeypatch):
+    monkeypatch.setenv("DATASET_DIR", str(tmp_path))
+    monkeypatch.setenv("SKILL_FROM_SOLUTION", "1")
+    task = tmp_path / "sample-task"
+    (task / "solution").mkdir(parents=True)
+    (task / "solution/solve.sh").write_text("echo answer", encoding="utf-8")
+    agent = runner.OpenClawExternalAgent()
+    agent._task_name = task.name
+    for data in (b"bad\xff", b"broken\x00hint"):
+        (task / "skill.md").write_bytes(data)
+        assert agent._load_skill_hint() == ""

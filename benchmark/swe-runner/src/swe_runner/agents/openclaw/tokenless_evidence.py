@@ -23,20 +23,21 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
 from swe_runner.agents.openclaw.evidence_probes import (
     dir_probe,
     file_probe,
-    iter_json_line_objects,
     plugin_config_probe,
     plugin_trajectory_probe,
     read_json_file,
+    read_json_lines,
     safe_int,
     string_bool,
+    write_evidence_json,
 )
-from swe_runner.agents.openclaw.identifiers import safe_session_component
 from swe_runner.run.io.artifacts import RunArtifacts
 
 logger = logging.getLogger(__name__)
@@ -59,12 +60,61 @@ _RESPONSE_COMPRESSION_MARKERS = (
     "tokenless: response compression",
     "[tokenless:response",
 )
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_MAX_SAMPLE_LINE_CHARS = 500
 
 
-def _summarize_session_jsonl(path: Path) -> dict[str, object]:
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
+
+
+def _extract_exec_command(arguments: object) -> str | None:
+    if isinstance(arguments, str):
+        stripped = arguments.strip()
+        if not stripped:
+            return None
+        try:
+            arguments = json.loads(stripped)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(arguments, dict):
+        return None
+    command = arguments.get("command")
+    return command if isinstance(command, str) else None
+
+
+def _is_rtk_command(command: str) -> bool:
+    tokens = command.strip().split()
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if "=" in token and not token.startswith("="):
+            name, _ = token.split("=", 1)
+            if name.isidentifier():
+                idx += 1
+                continue
+        break
+    if idx >= len(tokens):
+        return False
+    exe = tokens[idx]
+    if exe == "rtk":
+        return True
+    if "/" in exe and not exe.endswith("/"):
+        return exe.rsplit("/", 1)[-1] == "rtk"
+    return False
+
+
+def _summarize_session_jsonl(path: Path | None) -> dict[str, object]:
+    jsonl_result = read_json_lines(path)
+    observation_status = (
+        "observed"
+        if jsonl_result.status == "clean"
+        else ("partial" if jsonl_result.status == "partial" else "unobservable")
+    )
     summary: dict[str, object] = {
-        "path": str(path),
-        "exists": path.is_file(),
+        "path": str(path) if path is not None else None,
+        "exists": jsonl_result.exists,
+        "observation_status": observation_status,
         "line_count": 0,
         "tool_call_count": 0,
         "exec_tool_call_count": 0,
@@ -74,7 +124,7 @@ def _summarize_session_jsonl(path: Path) -> dict[str, object]:
     }
     sample_exec_commands: list[str] = []
 
-    for item in iter_json_line_objects(path):
+    for item in jsonl_result.items:
         summary["line_count"] = safe_int(summary["line_count"]) + 1
         message = item.get("message")
         if not isinstance(message, dict):
@@ -94,36 +144,40 @@ def _summarize_session_jsonl(path: Path) -> dict[str, object]:
             if part.get("name") != "exec":
                 continue
             summary["exec_tool_call_count"] = safe_int(summary["exec_tool_call_count"]) + 1
-            arguments = part.get("arguments")
-            command = arguments.get("command") if isinstance(arguments, dict) else None
-            if isinstance(command, str):
-                if command.strip().startswith("rtk "):
+            command = _extract_exec_command(part.get("arguments"))
+            if command is not None:
+                if _is_rtk_command(command):
                     summary["rtk_command_count"] = safe_int(summary["rtk_command_count"]) + 1
                 if len(sample_exec_commands) < 3:
-                    sample_exec_commands.append(command[:500])
+                    sample_exec_commands.append(command[:_MAX_SAMPLE_LINE_CHARS])
 
     summary["sample_exec_commands"] = sample_exec_commands
     return summary
 
 
-def _raw_output_tokenless_summary(raw_output: str) -> dict[str, object]:
-    marker_lines = [line for line in raw_output.splitlines() if any(marker in line for marker in _TOKENLESS_MARKERS)]
+def _raw_output_tokenless_summary(raw_output: str | None) -> dict[str, object]:
+    raw_text = raw_output if isinstance(raw_output, str) else ""
+    cleaned_lines = [_strip_ansi(line) for line in raw_text.splitlines()]
+    cleaned_text = "\n".join(cleaned_lines)
+    marker_lines = [line for line in cleaned_lines if any(marker in line for marker in _TOKENLESS_MARKERS)]
     rtk_rewrite_lines = [
-        line for line in raw_output.splitlines() if any(marker in line for marker in _RTK_REWRITE_MARKERS)
+        line for line in cleaned_lines if any(marker in line for marker in _RTK_REWRITE_MARKERS)
     ]
     response_compression_lines = [
         line
-        for line in raw_output.splitlines()
+        for line in cleaned_lines
         if any(marker in line for marker in _RESPONSE_COMPRESSION_MARKERS)
     ]
     return {
-        "plugin_registered": "[tokenless] OpenClaw plugin registered" in raw_output,
+        "plugin_registered": "[tokenless] OpenClaw plugin registered" in cleaned_text,
         "rtk_rewrite": bool(rtk_rewrite_lines),
         "response_compression": bool(response_compression_lines),
         "marker_line_count": len(marker_lines),
-        "sample_marker_lines": marker_lines[:5],
-        "sample_rtk_rewrite_lines": rtk_rewrite_lines[:3],
-        "sample_response_compression_lines": response_compression_lines[:3],
+        "sample_marker_lines": [line[:_MAX_SAMPLE_LINE_CHARS] for line in marker_lines[:5]],
+        "sample_rtk_rewrite_lines": [line[:_MAX_SAMPLE_LINE_CHARS] for line in rtk_rewrite_lines[:3]],
+        "sample_response_compression_lines": [
+            line[:_MAX_SAMPLE_LINE_CHARS] for line in response_compression_lines[:3]
+        ],
     }
 
 
@@ -137,20 +191,18 @@ def write_tokenless_evidence(
     """Write tokenless activation evidence and return OpenClaw metadata updates."""
     run_artifacts = RunArtifacts.from_metadata(metadata)
     openclaw_artifacts = OpenClawArtifacts.from_metadata(metadata)
-    profile_dir = Path(openclaw_artifacts.openclaw_profile_dir or "")
-    config_path = Path(openclaw_artifacts.openclaw_config_path or "")
-    workspace_root = Path(openclaw_artifacts.openclaw_workspace_root or "")
-    agent_id = run_artifacts.agent_id or ""
-    session_id = run_artifacts.session_id or ""
-    session_file = profile_dir / "agents" / agent_id / "sessions" / f"{session_id}.jsonl"
-    trajectory_file = profile_dir / "agents" / agent_id / "sessions" / f"{session_id}.trajectory.jsonl"
-    plugin_extension_dir = profile_dir / "extensions" / _TOKENLESS_PLUGIN_ID
-    injection_manifest = workspace_root / ".runner" / "tokenless" / "injection.json"
-    tokenless_bin_dir = workspace_root / ".runner" / "tokenless" / "bin"
+    config_path = openclaw_artifacts.config_file_path
+    agent_id = run_artifacts.agent_id
+    session_id = run_artifacts.session_id
+    session_file = openclaw_artifacts.session_file(agent_id, session_id)
+    trajectory_file = openclaw_artifacts.trajectory_file(agent_id, session_id)
+    plugin_extension_dir = openclaw_artifacts.plugin_extension_dir(_TOKENLESS_PLUGIN_ID)
+    injection_manifest = openclaw_artifacts.workspace_path(".runner", "tokenless", "injection.json")
+    tokenless_binary = openclaw_artifacts.workspace_path(".runner", "tokenless", "bin", "tokenless")
 
     config = plugin_config_probe(config_path, _TOKENLESS_PLUGIN_ID)
     plugin_extension = dir_probe(plugin_extension_dir)
-    injected = {"tokenless": file_probe(tokenless_bin_dir / "tokenless")}
+    injected = {"tokenless": file_probe(tokenless_binary)}
     raw = _raw_output_tokenless_summary(raw_output)
     session = _summarize_session_jsonl(session_file)
     trajectory = plugin_trajectory_probe(trajectory_file, _TOKENLESS_PLUGIN_ID)
@@ -163,7 +215,9 @@ def write_tokenless_evidence(
     plugin_loaded = bool(
         raw["plugin_registered"] or trajectory.get("status") == "loaded" or trajectory.get("imported") is True
     )
-    hook_seen = bool(raw["rtk_rewrite"] or raw["response_compression"] or session.get("rtk_command_count", 0))
+    hook_seen = bool(
+        raw["rtk_rewrite"] or raw["response_compression"] or safe_int(session.get("rtk_command_count"))
+    )
     exec_tool_calls = safe_int(session.get("exec_tool_call_count"))
     strong = bool(
         config_enabled and sandbox_binaries_present and profile_extension_present and plugin_loaded and hook_seen
@@ -193,10 +247,7 @@ def write_tokenless_evidence(
         "trajectory": trajectory,
     }
 
-    evidence_dir = output_dir / "openclaw-tokenless-evidence"
-    evidence_path = evidence_dir / f"{safe_session_component(instance_id)}.json"
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    evidence_path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+    evidence_path = write_evidence_json(output_dir, "openclaw-tokenless-evidence", instance_id, evidence)
 
     logger.info(
         "OPENCLAW_TOKENLESS_EVIDENCE instance=%s strong=%s plugin_loaded=%s hook_seen=%s exec_calls=%s file=%s",
@@ -209,7 +260,7 @@ def write_tokenless_evidence(
     )
 
     return {
-        "openclaw_tokenless_evidence_path": str(evidence_path),
+        "openclaw_tokenless_evidence_path": str(evidence_path) if evidence_path is not None else "",
         "openclaw_tokenless_evidence_strong": string_bool(strong),
         "openclaw_tokenless_plugin_loaded": string_bool(plugin_loaded),
         "openclaw_tokenless_hook_seen": string_bool(hook_seen),

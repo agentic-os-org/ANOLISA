@@ -7,6 +7,8 @@ mod templates;
 
 use serde_json::Value;
 use std::{
+    fs,
+    io::ErrorKind,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
 };
@@ -55,13 +57,176 @@ pub enum Policy<'a> {
 /// No template executes user commands or starts a Provider during generation.
 /// Native compatibility is checked by `aw run`; configuration creation never invokes a model.
 pub fn configure(settings: &Settings<'_>) -> Result<()> {
-    configure_using(settings, paths::write_private)
+    configure_using(settings, paths::write_private, false)
+}
+
+/// Create a short user policy and its generated deployment binding.
+///
+/// The existing template still supplies target argv, Provider programs and backend
+/// locations. Only versioned capabilities declared by that template are enabled.
+pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
+    let policy_file = settings
+        .config
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| crate::Error::Invalid("short policy requires a UTF-8 filename".into()))?;
+    let binding_path = aw_config::default_binding(settings.config);
+    let capabilities = match &settings.policy {
+        Policy::None => Value::Object(Default::default()),
+        Policy::Template { definition, .. } => definition
+            .get("capabilities")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default())),
+        Policy::Command { .. } => Value::Object(Default::default()),
+    };
+    configure_using(
+        settings,
+        |config, yaml| {
+            let mut bound = aw_config::parse_value(yaml)
+                .map_err(|error| crate::Error::Invalid(error.to_string()))?;
+            let command = if let Policy::Command {
+                argv,
+                effect,
+                reason_code,
+            } = &settings.policy
+            {
+                bound["spec"]["providers"]
+                    .as_object_mut()
+                    .ok_or(aw_config::Error::InvalidSchema)
+                    .map_err(|e| crate::Error::Invalid(e.to_string()))?
+                    .remove("command");
+                Some(
+                    serde_json::json!({"id":"check-command","command":argv,"effect":effect,
+                    "reason_code":reason_code,"mode":"enforce"}),
+                )
+            } else {
+                None
+            };
+            require(
+                capabilities.as_object().is_some_and(|capabilities| {
+                    command.is_some()
+                        || !capabilities.is_empty()
+                        || bound["spec"]["events"] == serde_json::json!({})
+                }),
+                "short policy templates must declare their enabled capabilities",
+            )?;
+            bound["spec"]["events"] = Value::Object(Default::default());
+            let default_dir = settings.prefix.join("share/aw/providers");
+            let manifest_dir = match &settings.policy {
+                Policy::Template { variables, .. } => variables
+                    .get("CAPABILITIES_DIR")
+                    .map(Path::new)
+                    .unwrap_or(&default_dir),
+                _ => &default_dir,
+            };
+            paths::absolute(manifest_dir)?;
+            let mut manifests = serde_json::Map::new();
+            let mut providers = serde_json::Map::new();
+            for (id, selection) in capabilities
+                .as_object()
+                .ok_or_else(|| crate::Error::Invalid("invalid capability selection".into()))?
+            {
+                require(
+                    !id.is_empty()
+                        && id != "."
+                        && id != ".."
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')),
+                    "invalid manifest package name",
+                )?;
+                let binding = selection["provider"].as_str().unwrap_or(id);
+                let declarations = bound["spec"]["providers"]
+                    .as_object_mut()
+                    .ok_or_else(|| crate::Error::Invalid("missing Provider bindings".into()))?;
+                if binding != id {
+                    require(!declarations.contains_key(id), "ambiguous Provider binding")?;
+                    let provider = declarations.remove(binding).ok_or_else(|| {
+                        crate::Error::Invalid("unknown template Provider binding".into())
+                    })?;
+                    declarations.insert(id.clone(), provider);
+                }
+                let path = manifest_dir.join(id).join("capabilities.json");
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                std::fs::File::open(&path)
+                    .map_err(|e| crate::Error::Invalid(format!("read {}: {e}", path.display())))?
+                    .take(aw_config::MAX_DOCUMENT_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                let manifest = aw_config::parse_value(&bytes)
+                    .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+                let enabled = selection["select"]
+                    .as_object()
+                    .ok_or_else(|| crate::Error::Invalid("expected capability selection".into()))?;
+                for (key, mode) in enabled {
+                    require(
+                        manifest["capabilities"][key]["modes"]
+                            .as_array()
+                            .is_some_and(|modes| modes.contains(mode)),
+                        format!("unsupported capability or mode: {id}.{key}"),
+                    )?;
+                }
+                manifests.insert(id.clone(), manifest);
+                providers.insert(id.clone(), selection["select"].clone());
+            }
+            let deployment = serde_json::json!({
+                "policy_file":policy_file,
+                "apiVersion":"aw-deployment/v1alpha1","configuration":bound,"capabilities":manifests
+            });
+            let mut deployment_bytes = serde_json::to_vec_pretty(&deployment)?;
+            deployment_bytes.push(b'\n');
+            aw_config::Deployment::parse(&deployment_bytes)
+                .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+            let mut policy = serde_json::json!({"apiVersion":"aw/v1alpha2","providers":providers});
+            if let Some(command) = command {
+                policy["hooks"] = serde_json::json!({"tool.before":[command]});
+            }
+            let policy = serde_yaml_ng::to_string(&policy)
+                .map_err(|e| crate::Error::Invalid(e.to_string()))?
+                .into_bytes();
+            aw_config::ShortPolicy::parse(&policy)
+                .map_err(|error| crate::Error::Invalid(error.to_string()))?;
+            publish_short(config, &policy, &binding_path, || {
+                paths::write_private(&binding_path, &deployment_bytes)
+            })
+        },
+        true,
+    )
+}
+
+fn publish_short(
+    config: &Path,
+    policy: &[u8],
+    binding: &Path,
+    write_binding: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match fs::symlink_metadata(binding) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(crate::Error::Invalid(format!(
+                "deployment binding already exists at {}. Review it before retrying or select another configuration path",
+                binding.display()
+            )))
+        }
+    }
+
+    paths::write_private(config, policy)?;
+    // Another writer can edit or replace the policy as soon as it becomes visible.
+    write_binding().map_err(|error| {
+        crate::Error::Invalid(format!(
+            "cannot publish {}: {error}. Configuration was written to {}. Review it and move it aside before retrying",
+            binding.display(),
+            config.display()
+        ))
+    })
 }
 
 /// Hold package read ownership through configuration validation and publication.
 pub(crate) fn configure_using(
     settings: &Settings<'_>,
     publish: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    short_policy: bool,
 ) -> Result<()> {
     let Settings {
         prefix,
@@ -121,17 +286,29 @@ pub(crate) fn configure_using(
         (*openclaw, libc::R_OK, "readable"),
     ] {
         let Some(path) = path else { continue };
-        entrypoint(path, access, permission)?;
+        entrypoint(path, access, "Agent entrypoint", permission)?;
     }
     if let Policy::Command { argv, .. } = policy {
         if let Some(program) = argv.first() {
-            entrypoint(Path::new(program), libc::X_OK, "executable")?;
+            entrypoint(
+                Path::new(program),
+                libc::X_OK,
+                "Check program",
+                "executable",
+            )?;
         }
     }
     let value = templates::document(settings, Some(&selection.packages))?;
     let yaml = serde_yaml_ng::to_string(&value)?;
+    let checked = if short_policy {
+        let mut binding = value.clone();
+        binding["spec"]["events"] = Value::Object(Default::default());
+        serde_yaml_ng::to_string(&binding)?.into_bytes()
+    } else {
+        yaml.clone().into_bytes()
+    };
     aw_config::Validator::new()
-        .and_then(|validator| validator.parse(yaml.as_bytes()))
+        .and_then(|validator| validator.parse(&checked))
         .map_err(|error| crate::Error::Invalid(error.to_string()))?;
     selection.verify(prefix)?;
     publish(config, yaml.as_bytes())
@@ -181,11 +358,11 @@ pub fn document(settings: &Settings<'_>) -> Result<Value> {
     templates::document(settings, None)
 }
 
-fn entrypoint(path: &Path, access: i32, permission: &str) -> Result<()> {
+fn entrypoint(path: &Path, access: i32, label: &str, permission: &str) -> Result<()> {
     require(
         path.is_absolute() && path.is_file(),
         format!(
-            "Agent entrypoint must be an existing absolute file: {}",
+            "{label} must be an existing absolute file: {}",
             path.display()
         ),
     )?;
@@ -195,11 +372,121 @@ fn entrypoint(path: &Path, access: i32, permission: &str) -> Result<()> {
     require(
         unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), access, libc::AT_EACCESS) } == 0,
         format!(
-            "Agent entrypoint must be {permission} by the current user: {}",
+            "{label} must be {permission} by the current user: {}",
             path.display()
         ),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn config_conflict_prevents_any_binding_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("aw.yaml");
+        let binding = config.with_extension("deployment.json");
+        fs::write(&config, b"existing").unwrap();
+        let mut attempted = false;
+        let result = publish_short(&config, b"policy", &binding, || {
+            attempted = true;
+            Ok(())
+        });
+        assert!(!attempted);
+        assert!(
+            matches!(result, Err(crate::Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(&config).unwrap(), b"existing");
+        assert!(!binding.exists());
+    }
+
+    #[test]
+    fn competing_short_policies_keep_the_winning_binding_and_both_policies() {
+        let directory = tempfile::tempdir().unwrap();
+        let loser = directory.path().join("aw.yml");
+        let winner = directory.path().join("aw.yaml");
+        let binding = aw_config::default_binding(&loser);
+        assert_eq!(binding, aw_config::default_binding(&winner));
+        let result = publish_short(&loser, b"first", &binding, || {
+            publish_short(&winner, b"second", &binding, || {
+                paths::write_private(&binding, br#"{"policy_file":"aw.yaml"}"#)
+            })?;
+            paths::write_private(&binding, br#"{"policy_file":"aw.yml"}"#)
+        });
+        assert!(result.unwrap_err().to_string().contains("cannot publish"));
+        assert_eq!(fs::read(loser).unwrap(), b"first");
+        assert_eq!(fs::read(winner).unwrap(), b"second");
+        assert_eq!(fs::read(binding).unwrap(), br#"{"policy_file":"aw.yaml"}"#);
+    }
+
+    #[test]
+    fn binding_failure_keeps_the_published_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("aw.yaml");
+        let binding = config.with_extension("deployment.json");
+        let error = publish_short(&config, b"policy", &binding, || {
+            Err(std::io::Error::other("binding write failed").into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(fs::read(&config).unwrap(), b"policy");
+        assert!(!binding.exists());
+        assert!(error.contains(&format!(
+            "cannot publish {}: binding write failed",
+            binding.display()
+        )));
+        assert!(error.contains(&format!(
+            "Configuration was written to {}",
+            config.display()
+        )));
+        assert!(error.contains("move it aside before retrying"));
+    }
+
+    fn check_binding_race(edit: impl FnOnce(&Path) -> std::io::Result<()>) {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("aw.yaml");
+        let binding = config.with_extension("deployment.json");
+        let error = publish_short(&config, b"policy", &binding, || {
+            assert_eq!(fs::read(&config)?, b"policy");
+            edit(&config)?;
+            fs::write(&binding, b"existing")?;
+            paths::write_private(&binding, b"deployment")
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(fs::read(&config).unwrap(), b"edited");
+        assert_eq!(fs::read(&binding).unwrap(), b"existing");
+        assert!(error.contains(binding.to_str().unwrap()));
+        assert!(error.contains(config.to_str().unwrap()));
+        assert!(error.contains("move it aside before retrying"));
+    }
+
+    #[test]
+    fn binding_failure_preserves_a_renamed_replacement() {
+        check_binding_race(|config| {
+            let replacement = config.with_extension("new");
+            fs::write(&replacement, b"edited")?;
+            fs::rename(replacement, config)
+        });
+    }
+
+    #[test]
+    fn binding_failure_preserves_same_length_edits_with_restored_mtime() {
+        check_binding_race(|config| {
+            let mut file = fs::File::options().write(true).open(config)?;
+            let before = file.metadata()?;
+            file.write_all(b"edited")?;
+            file.set_modified(before.modified()?)?;
+            let after = fs::metadata(config)?;
+            assert_eq!(after.ino(), before.ino());
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified()?, before.modified()?);
+            Ok(())
+        });
+    }
 }
 
 #[cfg(test)]

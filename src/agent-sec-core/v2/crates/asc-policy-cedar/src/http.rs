@@ -1,9 +1,13 @@
 //! Pure, bounded lowering of credential-annotated Cedar into HTTP request rules.
 
+mod selection;
+pub use selection::{select_methods, select_restriction};
+
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use asc_policy_types::authoring::HttpMethod;
-use cedar_policy::PolicySet;
+use asc_policy_types::cedar::{CedarPolicySource, CedarSchemaReference};
 use cedar_policy::pst::{
     ActionConstraint, BinaryOp, Clause, Effect, Expr, Literal, PatternElem, PrincipalConstraint,
     ResourceConstraint, Var,
@@ -24,6 +28,20 @@ const MAX_RULES: usize = 256;
 const MAX_NODES: usize = 4096;
 const MAX_DEPTH: usize = 16;
 
+/// Credential files associated with one authored rule before Gateway admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRegistration {
+    /// Explicit annotation identity, or the rule's original SDK identity.
+    pub rule_id: String,
+    /// Canonical path to the real token file.
+    pub real_token_file: String,
+    /// Canonical path to the fake token file.
+    pub fake_token_file: String,
+    header: String,
+    format: String,
+    response_rewrite: bool,
+}
+
 /// Credential use authorized by one static Cedar statement; contains no secret values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialRule {
@@ -42,7 +60,7 @@ pub struct CredentialRule {
     pub response_rewrite: bool,
     /// Exact lowercase DNS host.
     pub host: String,
-    /// Canonically sorted supported methods; omission expands to all six.
+    /// Sorted supported methods. An empty intersection authorizes no Gateway route.
     pub methods: Vec<HttpMethod>,
     /// Omission leaves the request path unrestricted.
     pub path: Option<CredentialPath>,
@@ -62,106 +80,225 @@ pub(crate) fn is_annotation(name: &str) -> bool {
     ANNOTATIONS.contains(&name)
 }
 
-pub(crate) fn lower(
-    policies: &PolicySet,
-    revision: u32,
-) -> Result<Vec<CredentialRule>, CedarError> {
-    if !policies
-        .policies()
-        .any(|policy| policy.annotations().any(|(name, _)| is_annotation(name)))
-    {
-        return Ok(Vec::new());
-    }
-    let reject = |id: &str, reason| CedarError::Unsupported {
-        policy_id: id.into(),
-        reason,
-    };
-    if revision != 2 {
-        return Err(reject(
-            "policy-set",
-            "credential HTTP policies require schema revision 2",
-        ));
-    }
-    if policies.policies().count() > MAX_RULES {
-        return Err(reject(
-            "policy-set",
-            "credential policy set exceeds 256 rules",
-        ));
-    }
-    let syntax = policies.to_pst().map_err(Box::new)?;
-    let mut nodes = 0;
+fn annotated(policy: &cedar_policy::pst::StaticPolicy) -> bool {
+    policy
+        .body()
+        .annotations
+        .keys()
+        .any(|name| is_annotation(name))
+}
+
+/// Validate credential registration metadata independently of route selection.
+///
+/// # Errors
+/// Rejects invalid Cedar, invalid credential annotations, or ambiguous rule identities.
+pub fn registrations(
+    source: &CedarPolicySource,
+) -> Result<Vec<CredentialRegistration>, CedarError> {
+    let syntax = crate::pst(source)?;
     let mut ids = BTreeSet::new();
     let mut rules = Vec::new();
-    // PST and SDK iterators have different orders. Resolve annotations by identity,
-    // then sort effective rule IDs instead of pairing unrelated iterator positions.
-    for policy in policies.policies() {
-        rules.push(lower_rule(policy, &syntax, &mut ids, &mut nodes)?);
+    for (id, policy) in syntax
+        .policies
+        .iter()
+        .filter(|(_, policy)| annotated(policy))
+    {
+        if rules.len() == MAX_RULES {
+            return Err(CedarError::Unsupported {
+                policy_id: id.to_string(),
+                reason: "credential policy set exceeds 256 rules",
+            });
+        }
+        rules.push(registration(&id.to_string(), policy.body(), &mut ids)?);
     }
     rules.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
     Ok(rules)
 }
 
-fn lower_rule(
-    policy: &cedar_policy::Policy,
+/// Compile complete annotated HTTP rules for source editing and export.
+///
+/// # Errors
+/// Rejects invalid source, misplaced annotations and unsupported network semantics.
+pub fn compile(source: &CedarPolicySource) -> Result<Vec<CredentialRule>, CedarError> {
+    let mut syntax = crate::pst(source)?;
+    syntax.policies = syntax
+        .policies
+        .into_iter()
+        .filter(|(_, policy)| annotated(policy))
+        .map(|(id, policy)| Ok((id, http_statement(&policy)?)))
+        .collect::<Result<_, CedarError>>()?;
+    lower_rules(&syntax, &source.schema, MethodCoverage::Complete)
+}
+
+// Local source utilities inspect the HTTP part independently of process placement.
+fn http_statement(
+    policy: &cedar_policy::pst::StaticPolicy,
+) -> Result<cedar_policy::pst::StaticPolicy, CedarError> {
+    let mut body = policy.body().clone();
+    body.principal = PrincipalConstraint::Any;
+    let clauses = body
+        .clauses()
+        .iter()
+        .filter_map(|clause| match clause {
+            Clause::When(expr) => http_predicate(expr).map(Clause::When),
+            Clause::Unless(expr) if principal_only(expr) => None,
+            clause @ Clause::Unless(_) => Some(clause.clone()),
+        })
+        .collect::<Vec<_>>();
+    body.try_with_clauses(clauses)
+        .and_then(|body| cedar_policy::pst::StaticPolicy::try_from(body).map_err(Into::into))
+        .map_err(|_| CedarError::Unsupported {
+            policy_id: policy.id().to_string(),
+            reason: "invalid credential HTTP statement",
+        })
+}
+
+fn principal_only(expr: &Expr) -> bool {
+    // A constant expression has no subject dependency. Keep it for HTTP validation.
+    let vars = expr.reduce(
+        &|node| match node {
+            Expr::Var(Var::Principal) => Some((true, false)),
+            Expr::Var(_) => Some((false, true)),
+            _ => None,
+        },
+        &|(p, other), (q, rest)| (p || q, other || rest),
+        (false, false),
+    );
+    vars == (true, false)
+}
+
+fn http_predicate(expr: &Arc<Expr>) -> Option<Arc<Expr>> {
+    if let Expr::BinaryOp {
+        op: BinaryOp::And,
+        left,
+        right,
+    } = expr.as_ref()
+    {
+        return match (http_predicate(left), http_predicate(right)) {
+            (Some(left), Some(right)) => Some(Arc::new(Expr::BinaryOp {
+                op: BinaryOp::And,
+                left,
+                right,
+            })),
+            (left, right) => left.or(right),
+        };
+    }
+    (!principal_only(expr)).then(|| Arc::clone(expr))
+}
+
+/// Lowers a complete network PST view to the supported HTTP credential instructions.
+///
+/// Consumes validated PST from [`crate::project_pst`] without repeating common admission.
+/// A nonempty view is never treated as irrelevant merely because it lacks credential
+/// annotations. Fixed method constraints intersect the Gateway's supported methods.
+/// Unsupported actions, forbids and unconsumed conditions reject the whole view.
+///
+/// # Errors
+/// Rejects an unsupported schema or any statement outside the bounded HTTP subset.
+pub fn lower(
     syntax: &cedar_policy::pst::PolicySet,
-    ids: &mut BTreeSet<String>,
-    nodes: &mut usize,
-) -> Result<CredentialRule, CedarError> {
+    schema: &CedarSchemaReference,
+) -> Result<Vec<CredentialRule>, CedarError> {
+    lower_rules(syntax, schema, MethodCoverage::Gateway)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MethodCoverage {
+    Complete,
+    Gateway,
+}
+
+fn lower_rules(
+    syntax: &cedar_policy::pst::PolicySet,
+    schema: &CedarSchemaReference,
+    coverage: MethodCoverage,
+) -> Result<Vec<CredentialRule>, CedarError> {
     let reject = |id: &str, reason| CedarError::Unsupported {
         policy_id: id.into(),
         reason,
     };
-    let sdk_id = policy.id().to_string();
-    let body = syntax
-        .policies
-        .iter()
-        .find(|(id, _)| id.to_string() == sdk_id)
-        .map(|(_, policy)| policy.body())
-        .ok_or_else(|| reject(&sdk_id, "missing SDK policy identity in PST"))?;
+    if schema.schema_id.as_str() != crate::schema::SCHEMA_ID
+        || schema.revision.get() != crate::schema::SCHEMA_REVISION
+    {
+        return Err(reject(
+            "policy-set",
+            "credential HTTP policies require schema revision 3",
+        ));
+    }
+    if syntax.policies.len() > MAX_RULES {
+        return Err(reject(
+            "policy-set",
+            "credential policy set exceeds 256 rules",
+        ));
+    }
+    let mut nodes = 0;
+    let mut ids = BTreeSet::new();
+    let mut rules = Vec::new();
+    for (id, policy) in &syntax.policies {
+        if coverage == MethodCoverage::Gateway && selection::disjoint_restriction(policy) {
+            continue;
+        }
+        rules.push(lower_rule(
+            &id.to_string(),
+            policy.body(),
+            &mut ids,
+            &mut nodes,
+            coverage,
+        )?);
+    }
+    rules.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
+    Ok(rules)
+}
+
+fn registration(
+    sdk_id: &str,
+    body: &cedar_policy::pst::Template,
+    ids: &mut BTreeSet<String>,
+) -> Result<CredentialRegistration, CedarError> {
+    let reject = |id: &str, reason| CedarError::Unsupported {
+        policy_id: id.into(),
+        reason,
+    };
     let annotation = |name: &str| {
-        policy
-            .annotations()
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value)
+        body.annotations
+            .get(name)
+            .map(cedar_policy::pst::SmolStr::as_str)
     };
     let required = |name: &str| {
         annotation(name)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 reject(
-                    &sdk_id,
+                    sdk_id,
                     "credential annotations must all be present and non-empty",
                 )
             })
     };
-    let rule_id = annotation("id").unwrap_or(&sdk_id).to_owned();
+    let rule_id = annotation("id").unwrap_or(sdk_id).to_owned();
     if asc_policy_types::identifiers::ResourceId::new(&rule_id).is_err()
         || !ids.insert(rule_id.clone())
     {
         return Err(reject(
-            &sdk_id,
+            sdk_id,
             "credential rule identities must be bounded and unique",
         ));
     }
-    if body.effect != Effect::Permit
-        || body.principal != PrincipalConstraint::Any
-        || annotation("advice").is_some()
-    {
+    if body.effect != Effect::Permit || annotation("advice").is_some() {
         return Err(reject(
-            &sdk_id,
-            "credential rules require permit without principal constraints or advice",
+            sdk_id,
+            "credential rules require permit without advice",
         ));
     }
     if !matches!(&body.action, ActionConstraint::Eq(id) if id.ty.to_string() == "SecCore::Action" && id.eid == "network.send")
         || !matches!(&body.resource, ResourceConstraint::Is(ty) if ty.to_string() == "SecCore::HttpEndpoint")
     {
         return Err(reject(
-            &sdk_id,
+            sdk_id,
             "credential rules require network.send and resource is SecCore::HttpEndpoint",
         ));
     }
     if required("modify")? != "inject_credential" {
-        return Err(reject(&sdk_id, "modify must be inject_credential"));
+        return Err(reject(sdk_id, "modify must be inject_credential"));
     }
     let real_token_file = required("real_token_file")?;
     let fake_token_file = required("fake_token_file")?;
@@ -170,27 +307,52 @@ fn lower_rule(
         || real_token_file == fake_token_file
     {
         return Err(reject(
-            &sdk_id,
+            sdk_id,
             "token files must be distinct canonical absolute file paths without expansion",
         ));
     }
     let header = required("inject_header")?;
     let format = required("inject_format")?;
-    validate_injection(header, format).map_err(|reason| reject(&sdk_id, reason))?;
+    validate_injection(header, format).map_err(|reason| reject(sdk_id, reason))?;
     let response_rewrite = match required("response_rewrite")? {
         "true" => true,
         "false" => false,
-        _ => return Err(reject(&sdk_id, "response_rewrite must be true or false")),
+        _ => return Err(reject(sdk_id, "response_rewrite must be true or false")),
     };
-    let (host, methods, path) =
-        lower_predicates(body.clauses(), nodes).map_err(|reason| reject(&sdk_id, reason))?;
-    Ok(CredentialRule {
+    Ok(CredentialRegistration {
         rule_id,
         real_token_file: real_token_file.into(),
         fake_token_file: fake_token_file.into(),
         header: header.into(),
         format: format.into(),
         response_rewrite,
+    })
+}
+
+fn lower_rule(
+    sdk_id: &str,
+    body: &cedar_policy::pst::Template,
+    ids: &mut BTreeSet<String>,
+    nodes: &mut usize,
+    coverage: MethodCoverage,
+) -> Result<CredentialRule, CedarError> {
+    let reject = |reason| CedarError::Unsupported {
+        policy_id: sdk_id.into(),
+        reason,
+    };
+    if body.principal != PrincipalConstraint::Any {
+        return Err(reject("credential rules require a verified principal"));
+    }
+    let registration = registration(sdk_id, body, ids)?;
+    let (host, methods, path) =
+        lower_predicates(body.clauses(), nodes, coverage).map_err(reject)?;
+    Ok(CredentialRule {
+        rule_id: registration.rule_id,
+        real_token_file: registration.real_token_file,
+        fake_token_file: registration.fake_token_file,
+        header: registration.header,
+        format: registration.format,
+        response_rewrite: registration.response_rewrite,
         host,
         methods,
         path,
@@ -200,6 +362,7 @@ fn lower_rule(
 fn lower_predicates<'a>(
     clauses: impl IntoIterator<Item = &'a Clause>,
     nodes: &mut usize,
+    coverage: MethodCoverage,
 ) -> Result<(String, Vec<HttpMethod>, Option<CredentialPath>), &'static str> {
     let mut predicates = Predicates::default();
     for clause in clauses {
@@ -207,7 +370,7 @@ fn lower_predicates<'a>(
             return Err("credential rules do not support unless");
         };
         check_budget(expr, 1, nodes)?;
-        predicates.consume(expr)?;
+        predicates.consume(expr, coverage)?;
     }
     let host = predicates
         .host
@@ -385,15 +548,15 @@ struct Predicates {
 }
 
 impl Predicates {
-    fn consume(&mut self, expr: &Expr) -> Result<(), &'static str> {
+    fn consume(&mut self, expr: &Expr, coverage: MethodCoverage) -> Result<(), &'static str> {
         match expr {
             Expr::BinaryOp {
                 op: BinaryOp::And,
                 left,
                 right,
             } => {
-                self.consume(left)?;
-                self.consume(right)
+                self.consume(left, coverage)?;
+                self.consume(right, coverage)
             }
             Expr::BinaryOp {
                 op: BinaryOp::Eq,
@@ -418,7 +581,7 @@ impl Predicates {
                     }
                     self.https = true;
                 } else if input_field(field, "method") {
-                    self.set_methods(vec![method(value)?])?;
+                    self.set_methods(std::iter::once(value.as_str()), coverage)?;
                 } else if input_field(field, "path") {
                     self.set_path(CredentialPath {
                         kind: "eq".into(),
@@ -440,11 +603,11 @@ impl Predicates {
                 let methods = values
                     .iter()
                     .map(|value| match value.as_ref() {
-                        Expr::Literal(Literal::String(value)) => method(value),
+                        Expr::Literal(Literal::String(value)) => Ok(value.as_str()),
                         _ => Err("method set must contain only fixed strings"),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                self.set_methods(methods)
+                self.set_methods(methods, coverage)
             }
             Expr::Like { expr, pattern } if input_field(expr, "path") => {
                 let mut value = String::new();
@@ -471,16 +634,25 @@ impl Predicates {
         }
     }
 
-    fn set_methods(&mut self, mut methods: Vec<HttpMethod>) -> Result<(), &'static str> {
-        let count = methods.len();
-        methods.sort_unstable();
-        methods.dedup();
-        if count == 0
-            || count > 6
-            || count != methods.len()
-            || self.methods.replace(methods).is_some()
-        {
-            return Err("methods require one constraint containing 1..6 unique supported values");
+    fn set_methods<'a>(
+        &mut self,
+        values: impl IntoIterator<Item = &'a str>,
+        coverage: MethodCoverage,
+    ) -> Result<(), &'static str> {
+        let mut seen = BTreeSet::new();
+        let mut supported = Vec::new();
+        for value in values {
+            if !seen.insert(value) {
+                return Err("duplicate HTTP method");
+            }
+            match method(value) {
+                Ok(method) => supported.push(method),
+                Err(error) if coverage == MethodCoverage::Complete => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if seen.is_empty() || self.methods.replace(supported).is_some() {
+            return Err("methods require one nonempty fixed constraint");
         }
         Ok(())
     }

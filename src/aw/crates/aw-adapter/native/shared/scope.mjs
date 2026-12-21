@@ -1,6 +1,6 @@
 /** Acknowledged task handles remain private to one managed session. */
 import { readFileSync, realpathSync } from "node:fs";
-import { run } from "./transport.mjs";
+import { NativeInputLimit, run } from "./transport.mjs";
 import { randomUUID } from "node:crypto";
 
 export class Scope {
@@ -183,9 +183,17 @@ export class Scope {
       if (this.invocations.size >= this.invocationLimit || this.sequence >= Number.MAX_SAFE_INTEGER)
         throw new Error("AW invocation admission capacity exceeded");
       const sequence = ++this.sequence;
-      const reply = await this.command("register", {
-        scope: this.handle, sequence, call_id: callId, tool_name: name, input,
-      }, 6000);
+      let reply;
+      try {
+        reply = await this.command("register", {
+          scope: this.handle, sequence, call_id: callId, tool_name: name, input,
+        }, 6000);
+      } catch (error) {
+        // Registration is serialized. Only a locally rejected envelope can
+        // safely return its sequence number to the next caller.
+        if (error instanceof NativeInputLimit) this.sequence--;
+        throw error;
+      }
       if (reply.code !== 0) throw new Error("AW invocation registration rejected");
       this.invocations.set(callId, sequence);
     });

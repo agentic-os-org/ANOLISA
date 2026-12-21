@@ -144,6 +144,10 @@ impl HttpConnectionAggregator {
         if let Some(stream) = stream {
             retained.sse_bytes = stream.payload_retained_bytes();
         }
+        retained.pending_bytes += self
+            .pipelined
+            .get(id)
+            .map_or(0, super::pipelined::retained_bytes);
         retained.bytes = retained.pending_bytes
             + continuation
             + retained.metadata_bytes()
@@ -355,6 +359,7 @@ impl ConnectionState {
         let mut counter = Counter::new(size_of::<Self>());
         match self {
             Self::Idle => return 0,
+            Self::RequestHeadersPending { event } => counter.source(event),
             Self::RequestPending { request } => counter.request(request),
             Self::RequestBodyPending {
                 request,
@@ -369,8 +374,14 @@ impl ConnectionState {
                     counter.request(request);
                 }
                 match assembly {
-                    super::pending_response::PendingResponse::Headers(source) => {
-                        counter.source(source)
+                    super::pending_response::PendingResponse::Headers {
+                        event,
+                        pending_body,
+                    } => {
+                        counter.source(event);
+                        if let Some((_, body_buffer)) = pending_body {
+                            counter.bytes += body_buffer.capacity();
+                        }
                     }
                     super::pending_response::PendingResponse::Body { response, .. } => {
                         counter.response(response)

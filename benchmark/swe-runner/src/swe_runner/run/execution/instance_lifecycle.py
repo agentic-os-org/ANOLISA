@@ -45,7 +45,7 @@ class InstanceRunLifecycle:
         self._agent = agent
         self._settings = settings
         self._output_dir = output_dir
-        self._output_store = output_store or RunOutputStore(output_dir)
+        self._output_store = output_store if output_store is not None else RunOutputStore(output_dir)
 
     def run(self, instance: SWEInstance) -> InstanceResult:
         """Execute the full lifecycle for one instance."""
@@ -61,6 +61,14 @@ class InstanceRunLifecycle:
         if prepared is None:
             return self._finish_failed_prepare(instance, prepare_error)
 
+        try:
+            return self._run_prepared(prepared, thread_name)
+        except BaseException:
+            # Preparation has transferred ownership, including until the finalizer starts.
+            prepared.cleanup_after_abort()
+            raise
+
+    def _run_prepared(self, prepared: PreparedAgentRun, thread_name: str) -> InstanceResult:
         manifest_error = self._write_input_manifest(prepared)
         if manifest_error is not None:
             return self._finish_failed_manifest(prepared, manifest_error)
@@ -72,6 +80,7 @@ class InstanceRunLifecycle:
             prepared=prepared,
             agent_result=agent_result,
             output_dir=self._output_dir,
+            output_store=self._output_store,
         )
         self._log_end(result, thread_name)
         return result
@@ -153,8 +162,8 @@ class InstanceRunLifecycle:
         return result
 
     def _finish_failed_manifest(self, prepared: PreparedAgentRun, error: str) -> InstanceResult:
+        result = _failed_result(prepared.instance, error, metadata=prepared.metadata)
         prepared.cleanup()
-        result = _failed_result(prepared.instance, error)
         self._output_store.save_instance_result(result)
         return result
 
@@ -169,7 +178,14 @@ class InstanceRunLifecycle:
         )
 
 
-def _failed_result(instance: SWEInstance, error: str, *, raw_output: str = "", duration: float = 0.0) -> InstanceResult:
+def _failed_result(
+    instance: SWEInstance,
+    error: str,
+    *,
+    raw_output: str = "",
+    duration: float = 0.0,
+    metadata: dict[str, str] | None = None,
+) -> InstanceResult:
     return InstanceResult(
         instance=instance,
         prediction=None,
@@ -179,6 +195,7 @@ def _failed_result(instance: SWEInstance, error: str, *, raw_output: str = "", d
             success=False,
             duration_seconds=duration,
             error=error,
+            metadata=metadata if metadata is not None else {},
         ),
         success=False,
     )

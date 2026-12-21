@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from agent_sec_cli.observability.correlation import (
+    ObservabilityRecordFields,
+    SecurityCorrelationService,
+)
 from agent_sec_cli.security_events.schema import SecurityEvent, extract_verdict
 from agent_sec_cli.security_events.sqlite_reader import SqliteEventReader
 from agent_sec_cli.security_events.sqlite_writer import SqliteEventWriter
@@ -380,6 +384,45 @@ class TestSqliteEventReader:
         assert summary.by_session == {"session-1": 1, "session-2": 1}
         assert summary.by_run == {"run-1": 1, "run-2": 1}
         assert [event.event_id for event in summary.latest_events] == ["newer-deny"]
+
+    def test_equal_timestamps_use_event_id_for_stable_order(
+        self, writer: SqliteEventWriter, reader: SqliteEventReader
+    ) -> None:
+        # Insert in an order where the incidental storage order (rowid) is the
+        # reverse of event_id, so a timestamp-only ORDER BY would page through
+        # equal-timestamp rows differently from an event_id tie-break.
+        for event_id, event_type in (
+            ("event-z", "type-z"),
+            ("event-m", "type-m"),
+            ("event-a", "type-a"),
+        ):
+            writer.write(
+                SecurityEvent(
+                    event_id=event_id,
+                    event_type=event_type,
+                    category="code_scan",
+                    timestamp="2026-05-19T00:00:00+00:00",
+                    details={},
+                )
+            )
+
+        assert [event.event_id for event in reader.query()] == [
+            "event-z",
+            "event-m",
+            "event-a",
+        ]
+        assert [event.event_id for event in reader.query(offset=1)] == [
+            "event-m",
+            "event-a",
+        ]
+        assert reader.count(offset=1) == 2
+        assert reader.count_by("event_type", offset=1) == {"type-a": 1, "type-m": 1}
+        summary = reader.summary(latest_limit=3)
+        assert [event.event_id for event in summary.latest_events] == [
+            "event-z",
+            "event-m",
+            "event-a",
+        ]
 
     def test_query_rejects_naive_time_range_at_repository_boundary(
         self, writer: SqliteEventWriter, reader: SqliteEventReader
@@ -920,6 +963,175 @@ class TestCorrelationCandidateQuery:
                 categories=("code_scan",),
             )
             == []
+        )
+
+    def test_full_page_with_undecodable_row_keeps_batch_parity(
+        self, db_path: str, writer: SqliteEventWriter, reader: SqliteEventReader
+    ) -> None:
+        # A full raw page that decodes to <1000 candidates must still read as
+        # saturated, or the batch path skips the retry and silently drops the
+        # tail record's match that find_correlated() returns.
+        for index in range(1000):
+            writer.write(
+                _make_correlated_event(
+                    event_id=f"early-{index:04d}",
+                    category="code_scan",
+                    timestamp_epoch=CORRELATION_BASE_EPOCH + index,
+                    session_id="session-1",
+                    run_id="run-1",
+                    tool_call_id="tool-early",
+                )
+            )
+        writer.write(
+            _make_correlated_event(
+                event_id="late",
+                category="skill_ledger",
+                timestamp_epoch=CORRELATION_BASE_EPOCH + 5000.0,
+                session_id="session-1",
+                run_id="run-1",
+                tool_call_id="tool-late",
+            )
+        )
+        writer.close()
+
+        # Corrupt one row inside the first raw page so it decodes away.
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE security_events SET details = ? WHERE event_id = ?",
+                ("not-json", "early-0500"),
+            )
+
+        records = [
+            ObservabilityRecordFields(
+                hook="before_tool_call",
+                session_id="session-1",
+                run_id="run-1",
+                tool_call_id="tool-early",
+                observed_at_epoch=CORRELATION_BASE_EPOCH,
+            ),
+            ObservabilityRecordFields(
+                hook="before_tool_call",
+                session_id="session-1",
+                run_id="run-1",
+                tool_call_id="tool-late",
+                observed_at_epoch=CORRELATION_BASE_EPOCH + 5000.0,
+            ),
+        ]
+        service = SecurityCorrelationService(reader)
+        single = [service.find_correlated(record) for record in records]
+        batch = service.find_correlated_many(records)
+
+        def _ids(result: list[Any]) -> list[str]:
+            return [item.event.event_id for item in result]
+
+        assert [_ids(result) for result in batch] == [_ids(result) for result in single]
+        assert _ids(batch[1]) == ["late"]
+
+
+def _make_session_event(
+    *,
+    event_id: str,
+    category: str,
+    result: str,
+    session_id: str,
+) -> SecurityEvent:
+    return SecurityEvent(
+        event_id=event_id,
+        event_type=f"{category}_event",
+        category=category,
+        result=result,
+        session_id=session_id,
+        details={"event_id": event_id},
+    )
+
+
+class TestCountByCategoryAndResult:
+    """Tests for the session-wide category/result aggregation."""
+
+    def test_groups_and_scopes_to_session_and_categories(
+        self, writer: SqliteEventWriter, reader: SqliteEventReader
+    ) -> None:
+        for event in (
+            _make_session_event(
+                event_id="cs-ok-1",
+                category="code_scan",
+                result="succeeded",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="cs-ok-2",
+                category="code_scan",
+                result="succeeded",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="cs-fail",
+                category="code_scan",
+                result="failed",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="ps-ok",
+                category="prompt_scan",
+                result="succeeded",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="sandbox-ok",
+                category="sandbox",
+                result="succeeded",
+                session_id="session-1",
+            ),
+            _make_session_event(
+                event_id="other-session",
+                category="code_scan",
+                result="failed",
+                session_id="session-2",
+            ),
+        ):
+            writer.write(event)
+        writer.close()
+
+        verdicts = reader.count_by_category_and_result(
+            session_id="session-1",
+            categories=("code_scan", "prompt_scan"),
+        )
+
+        assert verdicts == {
+            "code_scan": {"failed": 1, "succeeded": 2},
+            "prompt_scan": {"succeeded": 1},
+        }
+
+    def test_returns_empty_for_no_categories(
+        self, writer: SqliteEventWriter, reader: SqliteEventReader
+    ) -> None:
+        writer.write(
+            _make_session_event(
+                event_id="cs-ok",
+                category="code_scan",
+                result="succeeded",
+                session_id="session-1",
+            )
+        )
+        writer.close()
+
+        assert (
+            reader.count_by_category_and_result(
+                session_id="session-1",
+                categories=(),
+            )
+            == {}
+        )
+
+    def test_returns_empty_when_schema_unavailable(self, tmp_path: Path) -> None:
+        reader = SqliteEventReader(path=str(tmp_path / "missing.db"))
+
+        assert (
+            reader.count_by_category_and_result(
+                session_id="session-1",
+                categories=("code_scan",),
+            )
+            == {}
         )
 
 

@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
+
 from ce_runner import batch_runner
 
 
@@ -146,3 +150,260 @@ def test_directory_aliases_do_not_bypass_identity_check(
         _run_selected(tmp_path, "T001,T001-alias", monkeypatch)
     assert error.value.code == 1
     assert "Duplicate task selection" in capsys.readouterr().out
+
+
+
+@pytest.mark.parametrize(
+    "failure", ["message", "future", "reset", "grade", "blank", "convert", "inner_grade"]
+)
+def test_worker_failures_keep_each_task_and_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from ce_runner import sandbox_helpers
+
+    first = _task(tmp_path, "first", "task_id: T001\ntask_name: First\n")
+    second = _task(tmp_path, "second", "task_id: T002\ntask_name: Second\n")
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path), tag=None, parallel=2, config=None,
+        timeout=60, trials=2, skip_preflight=True,
+    )
+
+    real_load = batch_runner.load_task_yaml
+
+    def load_task_yaml(path):
+        if threading.current_thread() is not threading.main_thread():
+            if failure == "future":
+                raise TimeoutError()
+            if failure == "message":
+                raise OSError(f"unable to open {Path(path).parent.name}")
+        return real_load(path)
+
+    monkeypatch.setattr(batch_runner, "load_task_yaml", load_task_yaml)
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(traces))
+    monkeypatch.setattr(batch_runner, "check_gateway", lambda _: 18789)
+    monkeypatch.setattr(batch_runner, "restart_gateway", lambda *_: True)
+    monkeypatch.setattr(batch_runner, "find_missing_fixtures", lambda _: {})
+    slots = {
+        str(path / "task.yaml"): dict(
+            task_id=tid, agent_id="fixture", port_offset=0, sandbox_host_port=0,
+            sandbox_runner=Mock(), task_def=SimpleNamespace(), sandbox_url="unused",
+        )
+        for path, tid in [(first, "T001"), (second, "T002")]
+    }
+    monkeypatch.setattr(batch_runner, "setup_parallel_workers", lambda *a, **kw: {"task_slots": slots})
+    monkeypatch.setattr(batch_runner, "start_mock_services_with_offset", Mock())
+    reset = Mock(side_effect=TimeoutError() if failure == "reset" else None)
+    monkeypatch.setattr(batch_runner, "reset_services_with_offset", reset)
+    monkeypatch.setattr("ce_runner._common._agent_sessions_dir", lambda _: str(tmp_path / "absent"))
+    monkeypatch.setattr(sandbox_helpers, "start_sandbox_container", Mock())
+    monkeypatch.setattr(sandbox_helpers, "stop_sandbox_container", Mock())
+    session = tmp_path / "fixture.jsonl"
+    session.write_text("{}")
+    monkeypatch.setattr(batch_runner, "run_agent", Mock(return_value=str(session)))
+    monkeypatch.setattr(batch_runner, "fetch_audit_data", Mock(return_value={}))
+    monkeypatch.setattr(batch_runner, "collect_env_snapshot", Mock(return_value={}))
+    monkeypatch.setattr(batch_runner, "save_env_snapshot", Mock(return_value=None))
+    grade = Mock(side_effect=TimeoutError("  " if failure == "blank" else ""))
+    if failure in ("convert", "inner_grade"):
+        # Exercise the real wrapper, which returns errors before the future sees them.
+        convert = Mock(return_value=True)
+        if failure == "convert":
+            convert.side_effect = TimeoutError("  ")
+        monkeypatch.setattr("ce_runner.pipeline.phase_convert", convert)
+        monkeypatch.setattr("ce_runner.pipeline.archive_session_alongside_trace", Mock(return_value=""))
+        monkeypatch.setattr("ce_runner.pipeline.phase_grade", grade)
+    else:
+        monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", grade)
+    monkeypatch.setattr(batch_runner, "atexit", Mock())
+    for name in (
+        "require_valid_config", "ensure_user_session_persistent", "stop_gateway",
+        "cleanup_mock_services", "kill_mcp_bridges", "cleanup_parallel_workers",
+        "reap_orphan_agent_processes",
+    ):
+        monkeypatch.setattr(batch_runner, name, Mock())
+    monkeypatch.setattr(batch_runner.time, "sleep", lambda _: None)
+
+    batch_runner.run_batch(
+        args,
+        lambda _: {"model": "judge", "base_url": "https://example.invalid"},
+        lambda _: {"model_id": "agent", "base_url": "https://example.invalid"},
+        lambda _: {},
+        lambda *a, **kw: [str(first), str(second)],
+    )
+
+    results = json.loads((traces / "batch_results.json").read_text(encoding="utf-8"))
+    by_id = {result["task_id"]: result for result in results}
+    assert set(by_id) == {"T001", "T002"}
+    for task_id, directory in [("T001", "first"), ("T002", "second")]:
+        result = by_id[task_id]
+        assert result["task_name"] == directory.title()
+        assert [trial["trial"] for trial in result["trials"]] == [1, 2]
+        expected = f"unable to open {directory}" if failure == "message" else "TimeoutError"
+        assert {trial["error"] for trial in result["trials"]} == {expected}
+    assert grade.call_count == (4 if failure in ("grade", "blank", "inner_grade") else 0)
+
+    summary = json.loads((traces / "batch_summary.json").read_text(encoding="utf-8"))
+    assert summary["tasks"] == 2
+    assert summary["errored"] == 2
+
+
+def _run_service_trials(tmp_path, monkeypatch, task, trials):
+    from ce_runner import sandbox_helpers
+
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    source = tmp_path / "original.jsonl"
+    source.write_text('{"type":"session"}\n', encoding="utf-8")
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=1,
+        config=None,
+        timeout=60,
+        trials=trials,
+        skip_preflight=True,
+    )
+    slot = dict(
+        task_id="T001",
+        agent_id="fixture",
+        port_offset=0,
+        sandbox_host_port=0,
+        sandbox_runner=Mock(),
+        task_def=SimpleNamespace(),
+        sandbox_url="unused",
+    )
+    monkeypatch.setattr(
+        batch_runner,
+        "setup_parallel_workers",
+        lambda *a, **kw: {"task_slots": {str(task / "task.yaml"): slot}},
+    )
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(traces))
+    monkeypatch.setattr(batch_runner, "check_gateway", lambda _: 18789)
+    monkeypatch.setattr(batch_runner, "restart_gateway", lambda *_: True)
+    monkeypatch.setattr(batch_runner, "find_missing_fixtures", lambda _: {})
+    monkeypatch.setattr(batch_runner, "run_agent", Mock(return_value=str(source)))
+    monkeypatch.setattr(batch_runner, "collect_env_snapshot", lambda *a: {})
+    monkeypatch.setattr(batch_runner, "save_env_snapshot", lambda *a: None)
+    monkeypatch.setattr(
+        "ce_runner._common._agent_sessions_dir", lambda _: str(tmp_path / "absent")
+    )
+    for name in (
+        "require_valid_config",
+        "ensure_user_session_persistent",
+        "stop_gateway",
+        "cleanup_mock_services",
+        "kill_mcp_bridges",
+        "cleanup_parallel_workers",
+        "reap_orphan_agent_processes",
+        "start_mock_services_with_offset",
+    ):
+        monkeypatch.setattr(batch_runner, name, Mock())
+    monkeypatch.setattr(sandbox_helpers, "start_sandbox_container", Mock())
+    monkeypatch.setattr(sandbox_helpers, "stop_sandbox_container", Mock())
+    monkeypatch.setattr(
+        "ce_runner.pipeline.phase_grade", lambda *a, **kw: {"passed": True}
+    )
+    batch_runner.run_batch(
+        args,
+        lambda _: {"model": "judge", "base_url": "unused"},
+        lambda _: {"model_id": "agent", "base_url": "unused"},
+        lambda _: {},
+        lambda *a, **kw: [str(task)],
+    )
+    return traces
+
+
+@pytest.mark.parametrize("capture", [{}, {"service": {"trial": "captured"}}])
+def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Service(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"trial":"later"}')
+
+    server = HTTPServer(("127.0.0.1", 0), Service)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    endpoint = f"http://127.0.0.1:{server.server_port}/service/reset"
+    task = _task(
+        tmp_path,
+        "first",
+        f"task_id: T001\nservices:\n  - name: service\n    reset_endpoint: {endpoint}\n",
+    )
+    monkeypatch.setattr(batch_runner, "fetch_audit_data", lambda *a, **kw: capture)
+    worker.start()
+    try:
+        traces = _run_service_trials(tmp_path, monkeypatch, task, trials=1)
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
+    (trace,) = traces.glob("T001_*.jsonl")
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert {
+        e["service_name"]: e["audit_data"]
+        for e in events
+        if e["type"] == "audit_snapshot"
+    } == capture
+
+
+def test_failed_resets_do_not_grade_previous_trial_state(tmp_path, monkeypatch):
+    from ce_runner import parallel, sandbox_helpers
+
+    task = _task(
+        tmp_path,
+        "first",
+        "task_id: T001\nservices:\n  - name: no_reset\n  - name: calendar\n"
+        "    reset_endpoint: http://localhost:9101/calendar/reset\n",
+    )
+    post = Mock(
+        side_effect=[
+            httpx.Response(204),
+            httpx.Response(302),
+            httpx.Response(503),
+            httpx.ReadTimeout(""),
+            httpx.ConnectError(""),
+            httpx.Response(200),
+        ]
+    )
+    monkeypatch.setattr(parallel.httpx, "post", post)
+    capture = Mock(return_value={"calendar": {"created_events": []}})
+    monkeypatch.setattr(batch_runner, "fetch_audit_data", capture)
+
+    traces = _run_service_trials(tmp_path, monkeypatch, task, trials=6)
+
+    (result,) = json.loads((traces / "batch_results.json").read_text(encoding="utf-8"))
+    trials = result["trials"]
+    assert [t["trial"] for t in trials] == [1, 2, 3, 4, 5, 6]
+    assert [t["passed"] for t in trials] == [True, False, False, False, False, True]
+    for trial, reason in zip(
+        trials[1:5], ("302", "503", "ReadTimeout", "ConnectError"), strict=True
+    ):
+        assert "calendar" in trial["error"] and reason in trial["error"]
+        assert not trial.get("trace_file")
+    assert post.call_count == 6
+    assert sandbox_helpers.start_sandbox_container.call_count == 2
+    assert batch_runner.run_agent.call_count == capture.call_count == 2
+    assert len(list(traces.glob("T001_*.jsonl"))) == 2
+
+
+def test_single_task_reset_still_allows_a_cold_start(tmp_path, monkeypatch):
+    from ce_runner import infra, parallel
+
+    task = _task(
+        tmp_path,
+        "cold",
+        "services:\n  - name: calendar\n"
+        "    reset_endpoint: http://localhost:9101/calendar/reset\n",
+    )
+    post = Mock(side_effect=httpx.ConnectError("not started"))
+    monkeypatch.setattr(parallel.httpx, "post", post)
+    infra.reset_services(str(task / "task.yaml"))
+    post.assert_called_once()

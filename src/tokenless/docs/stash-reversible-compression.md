@@ -219,9 +219,11 @@ to prevent recovered output from being compressed again.
 
 ## Fail-open policy
 
-- **Direct compression commands**: `compress-response --no-stash` may emit an
-  explicitly unrecoverable truncation. The low-level API retains the same
-  opt-in behavior.
+- **Direct compression commands**: `compress-response` and `compress-schema`
+  preserve complete data if Stash cannot open or store a removed payload. They
+  report the Stash error and return smaller lossless JSON when it saves tokens,
+  otherwise the original input. Pass `--no-stash` to opt in to truncation
+  without retrieval. The low-level API retains its own opt-in behavior.
 - **Protocol v2 lifecycle path**: no truncation is applied unless every removed
   payload is recoverable. Missing state produces
   `recoverability_unavailable`; an actual Stash write error fails the

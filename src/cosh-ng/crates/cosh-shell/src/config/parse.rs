@@ -20,52 +20,126 @@ pub(super) fn parse_simple_config(content: &str, config: &mut CoshConfig) {
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            let value = value.trim().trim_matches('"');
-            match key {
-                "shell.default" => config.shell_default = value.into(),
-                "shell.integration" => config.shell_integration = value.into(),
-                "shell.status_symbols" => config.status_symbols = parse_bool_value(value),
-                "shell.login_identity" => config.login_identity = parse_bool_value(value),
-                "shell.analysis_mode" => config.analysis_mode = value.into(),
-                "shell.approval_mode" => {
-                    config.approval_mode = CoshApprovalMode::from_config(value)
-                }
-                "shell.adapter_default" => config.adapter_default = value.into(),
-                // #2161: invalid values fall back to the built-in default
-                // (treat-as-unset), never to 0/disabled.
-                "shell.input_wait_timeout_secs" => {
-                    if let Ok(secs) = value.trim().parse::<u64>() {
-                        config.input_wait_timeout_secs = secs;
-                    }
-                }
-                "shell.trusted_command" if !value.is_empty() => {
-                    config.trusted_commands.push(value.into());
-                }
-                "shell.trusted_project_root" if !value.is_empty() => {
-                    config.trusted_project_roots.push(PathBuf::from(value));
-                }
-                "ui.language" => apply_language_value(config, value),
-                "ui.startup_banner" => config.startup_banner = parse_bool_value(value),
-                "ui.startup_hooks" => config.startup_hooks = parse_bool_value(value),
-                "ui.debug" => config.debug = parse_bool_value(value),
-                "ui.log_level" if logging_level.is_none() => config.log_level = value.to_string(),
-                "logging.level" => logging_level = Some(value.to_string()),
-                "health.enabled" => config.health.enabled = parse_bool_value(value),
-                "health.role" => {
-                    config.health.role = non_empty_string(value);
-                }
-                "health.memory_sensitive" => {
-                    config.health.memory_sensitive = parse_bool_value(value);
-                }
-                "health.verbose" => config.health.verbose = parse_bool_value(value),
-                _ => {}
-            }
+            apply_simple_config_line(
+                key.trim(),
+                value.trim().trim_matches('"'),
+                config,
+                &mut logging_level,
+            );
         }
     }
     if let Some(level) = logging_level {
         config.log_level = level;
     }
+}
+
+/// Applies one legacy `key = value` line to `config`. Returns `false` when
+/// the key is not recognized; the doctor probes this return value, so the
+/// consumable verdict and the parser share one key list and cannot drift.
+fn apply_simple_config_line(
+    key: &str,
+    value: &str,
+    config: &mut CoshConfig,
+    logging_level: &mut Option<String>,
+) -> bool {
+    match key {
+        "shell.default" => config.shell_default = value.into(),
+        "shell.integration" => config.shell_integration = value.into(),
+        "shell.status_symbols" => config.status_symbols = parse_bool_value(value),
+        "shell.login_identity" => config.login_identity = parse_bool_value(value),
+        "shell.analysis_mode" => config.analysis_mode = value.into(),
+        "shell.approval_mode" => {
+            config.approval_mode = CoshApprovalMode::from_config(value);
+        }
+        "shell.adapter_default" => config.adapter_default = value.into(),
+        // #2161: invalid values fall back to the built-in default
+        // (treat-as-unset), never to 0/disabled.
+        "shell.input_wait_timeout_secs" => {
+            if let Ok(secs) = value.trim().parse::<u64>() {
+                config.input_wait_timeout_secs = secs;
+            }
+        }
+        "shell.trusted_command" => {
+            if !value.is_empty() {
+                config.trusted_commands.push(value.into());
+            }
+        }
+        "shell.trusted_project_root" => {
+            if !value.is_empty() {
+                config.trusted_project_roots.push(PathBuf::from(value));
+            }
+        }
+        "ui.language" => apply_language_value(config, value),
+        "ui.startup_banner" => config.startup_banner = parse_bool_value(value),
+        "ui.startup_hooks" => config.startup_hooks = parse_bool_value(value),
+        "ui.debug" => config.debug = parse_bool_value(value),
+        "ui.log_level" => {
+            if logging_level.is_none() {
+                config.log_level = value.to_string();
+            }
+        }
+        "logging.level" => *logging_level = Some(value.to_string()),
+        "health.enabled" => config.health.enabled = parse_bool_value(value),
+        "health.role" => {
+            config.health.role = non_empty_string(value);
+        }
+        "health.memory_sensitive" => {
+            config.health.memory_sensitive = parse_bool_value(value);
+        }
+        "health.pressure_notices" => {
+            config.health.pressure_notices = parse_bool_value(value);
+        }
+        "health.network_capacity_notices" => {
+            config.health.network_capacity_notices = parse_bool_value(value);
+        }
+        "health.fs_event_notices" => {
+            config.health.fs_event_notices = parse_bool_value(value);
+        }
+        "health.host_event_notices" => {
+            config.health.host_event_notices = parse_bool_value(value);
+        }
+        "health.maintenance.enabled" => {
+            config.health.maintenance.enabled = parse_bool_value(value);
+        }
+        "health.maintenance.reason" => {
+            config.health.maintenance.reason = value.to_string();
+        }
+        "health.maintenance.until_epoch_seconds" => {
+            config.health.maintenance.until_epoch_seconds = value.parse().ok();
+        }
+        "health.verbose" => config.health.verbose = parse_bool_value(value),
+        _ => return false,
+    }
+    true
+}
+
+/// Whether `parse_simple_config` would consume any key in `content`: at
+/// least one recognized `key = value` line, or no meaningful lines at all.
+/// The doctor's config check delegates here so it never flags legacy
+/// configs the shell still loads.
+pub(crate) fn simple_config_content_consumable(content: &str) -> bool {
+    let mut scratch = CoshConfig::default();
+    let mut logging_level: Option<String> = None;
+    let mut has_meaningful_line = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        has_meaningful_line = true;
+        if let Some((key, value)) = line.split_once('=') {
+            if apply_simple_config_line(
+                key.trim(),
+                value.trim().trim_matches('"'),
+                &mut scratch,
+                &mut logging_level,
+            ) {
+                return true;
+            }
+        }
+    }
+    // Only comments/blank lines is fine; genuinely unusable content is not.
+    !has_meaningful_line
 }
 
 pub(super) fn parse_toml_config(content: &str, config: &mut CoshConfig) {
@@ -246,6 +320,30 @@ pub(super) fn parse_health_toml_config(value: &toml::Value, config: &mut CoshCon
     {
         config.health.memory_sensitive = memory_sensitive;
     }
+    if let Some(pressure_notices) = health
+        .get("pressure_notices")
+        .and_then(toml::Value::as_bool)
+    {
+        config.health.pressure_notices = pressure_notices;
+    }
+    if let Some(network_capacity_notices) = health
+        .get("network_capacity_notices")
+        .and_then(toml::Value::as_bool)
+    {
+        config.health.network_capacity_notices = network_capacity_notices;
+    }
+    if let Some(fs_event_notices) = health
+        .get("fs_event_notices")
+        .and_then(toml::Value::as_bool)
+    {
+        config.health.fs_event_notices = fs_event_notices;
+    }
+    if let Some(host_event_notices) = health
+        .get("host_event_notices")
+        .and_then(toml::Value::as_bool)
+    {
+        config.health.host_event_notices = host_event_notices;
+    }
     if let Some(verbose) = health.get("verbose").and_then(toml::Value::as_bool) {
         config.health.verbose = verbose;
     }
@@ -270,6 +368,14 @@ pub(super) fn parse_health_toml_config(value: &toml::Value, config: &mut CoshCon
             );
         }
     }
+    if let Some(mounts) = health.get("expected_writable_mounts") {
+        if let Ok(mounts) = string_array(mounts, "health.expected_writable_mounts") {
+            config.health.expected_writable_mounts = mounts
+                .into_iter()
+                .filter(|mount| !mount.trim().is_empty())
+                .collect();
+        }
+    }
     if let Some(checks) = health.get("checks").and_then(toml::Value::as_table) {
         for (id, enabled) in checks {
             if let Some(enabled) = enabled.as_bool() {
@@ -292,6 +398,20 @@ pub(super) fn parse_health_toml_config(value: &toml::Value, config: &mut CoshCon
             .filter_map(parse_health_service)
             .collect::<Vec<_>>();
     }
+    if let Some(maintenance) = health.get("maintenance").and_then(toml::Value::as_table) {
+        if let Some(enabled) = maintenance.get("enabled").and_then(toml::Value::as_bool) {
+            config.health.maintenance.enabled = enabled;
+        }
+        if let Some(reason) = maintenance.get("reason").and_then(toml::Value::as_str) {
+            config.health.maintenance.reason = reason.to_string();
+        }
+        if let Some(until) = maintenance
+            .get("until_epoch_seconds")
+            .and_then(toml::Value::as_integer)
+        {
+            config.health.maintenance.until_epoch_seconds = u64::try_from(until).ok();
+        }
+    }
 }
 
 fn parse_health_service(value: &toml::Value) -> Option<HealthServiceConfig> {
@@ -308,6 +428,11 @@ fn parse_health_service(value: &toml::Value) -> Option<HealthServiceConfig> {
     Some(HealthServiceConfig {
         name: name.to_string(),
         expected,
+        activation: table
+            .get("activation")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("persistent")
+            .to_string(),
     })
 }
 

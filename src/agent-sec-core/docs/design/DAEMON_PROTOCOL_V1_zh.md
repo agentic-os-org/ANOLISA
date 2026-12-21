@@ -499,17 +499,17 @@ Policy domain DTO。
 | `policy.templates.create` | `{policyName, template}` | `PreparedPolicy` |
 | `policy.templates.update` | `{policyId, policyName, template}` | `PreparedPolicy` |
 | `policy.templates.get` | `{id, revision}` | `PreparedPolicy` |
-| `policy.templates.list` | `{limit=100, offset=0}` | `{items: PreparedPolicy[], total}` |
+| `policy.templates.list` | `{limit=100, offset=0}` | `{items: PreparedPolicy[], total, nextOffset?}` |
 | `policy.templates.delete` | `{id, revision}` | `PreparedPolicy` |
 | `policy.scopes.create` | `{selector}` | `PreparedScope` |
 | `policy.scopes.update` | `{scopeId, selector}` | `PreparedScope` |
 | `policy.scopes.get` | `{id, revision}` | `PreparedScope` |
-| `policy.scopes.list` | `{limit=100, offset=0}` | `{items: PreparedScope[], total}` |
+| `policy.scopes.list` | `{limit=100, offset=0}` | `{items: PreparedScope[], total, nextOffset?}` |
 | `policy.scopes.delete` | `{id, revision}` | `PreparedScope` |
 | `policy.bindings.create` | `{policyId, policyRevision, scopeId, scopeRevision}` | `BindingView` |
 | `policy.bindings.update` | `{bindingId, policyId, policyRevision, scopeId, scopeRevision}` | `BindingView` |
 | `policy.bindings.get` | `{id}` | `BindingView` |
-| `policy.bindings.list` | `{limit=100, offset=0}` | `{items: BindingView[], total}` |
+| `policy.bindings.list` | `{limit=100, offset=0}` | `{items: BindingView[], total, nextOffset?}` |
 | `policy.bindings.delete` | `{id}` | `BindingView` |
 
 CREATE 的 stable identity 由 PAP 生成；UPDATE 不兼作 upsert。Policy/Scope GET 和 DELETE
@@ -517,15 +517,30 @@ CREATE 的 stable identity 由 PAP 生成；UPDATE 不兼作 upsert。Policy/Sco
 Apply/Delete 意图返回对应 pending 状态；幂等请求返回已有状态（如 READY、APPLYING、
 DELETING）。daemon handler 不等待 Reconciler，不把 acceptance 表述为目标完成。
 
+[TARGET V2] PAP `*.list` 分页当 `items` 非空且 `offset + items.len() < total`（包括受
+3 MiB 响应字节预算截断而返回少于 `limit` 条记录的场景）时，返回可选整数字段 `nextOffset`
+（值为 `offset + items.len()`），调用方应以此作为下一页 `offset` 续页，而非假定 `offset + limit`。
+当 `items` 为空或已到达末页时，序列化省略 `nextOffset`（反序列化兼容显式 `nextOffset: null`）。
+
 [TARGET V2] Binding 入队被拒且条件失败写入成功时，命令返回错误：队列满为
 `resource_exhausted`，提交后队列停止为 `unavailable`。message 包含已保存的 Binding
 ID/revision 及具体原因。Failed 写入未确认时返回 `internal`，明确后台仍可能执行；
-worker 已抢先认领则返回当前状态，不覆盖为 Failed。BindingView 的 status 从字符串改为
-`{phase, error?: {kind, code}}`；无错误时省略 error，显式重试及 worker 认领时清除旧错误。
+worker 已抢先认领则返回当前状态，不覆盖为 Failed。`BindingView.status` 包含 `phase`、可选的
+`error: {kind, code}` 和可选的 `deployments` 数组。无错误时省略 error，显式重试及 worker 认领时清除旧错误。
 Repository 不保存尝试次数、重试时间或策略；它们仅为进程内调度信息，重启不继承。调度原因码为
 `RECONCILE_QUEUE_FULL`/`RECONCILE_QUEUE_STOPPED`，kind 为 `REJECTED`。
 这是未发布 V2 契约修订，不改 V1；详见
 [调度拒绝验收及并发边界](BINDING_QUEUE_ADMISSION_ACCEPTANCE_zh.md)。
+
+使用旧版 `BindingView` 严格解码 V2 Binding 查询响应的客户端须与 daemon 配套升级。`status.deployments` 有明细时才返回。
+新版 `BindingView` 读取旧响应时将缺失字段视为空数组。旧版严格解码器遇到该字段会拒绝
+`policy.bindings.get` 的响应。`policy.bindings.list` 的一页中只要有一项含明细，该页就会解码失败。
+
+Binding 的 `status.error.code` 和各路由的 `translate.error.code`、`deploy.error.code`
+使用 1 至 96 个 ASCII 大写字母、数字或下划线（`[A-Z0-9_]{1,96}`）。Translator、路由规划器和部署 Client
+自行定义稳定的机器码，无需集中登记。收到包含路径、凭据或远端响应正文的诊断时，生成方应将其映射为对应的机器码。
+Reconciler 在写入 Binding 前将格式不符的错误码替换为 `RECONCILE_INTERNAL_ERROR`，保留原有 `error.kind`。
+读取已有记录时沿用相同规则。
 
 [TARGET V2] `bindingRevision` 仅在 spec 改变时递增；同 spec 的 ApplyFailed 重试、
 Delete 和 DeleteFailed 重试均保留 revision。Delete 保留完整 spec 与既有部署记录，
@@ -535,8 +550,8 @@ GET/UPDATE/DELETE 返回 not_found，LIST 不包含该 ID。重新部署须 CREA
 `Deleted` 只作内部完成标记，不作为持久化 current record。现有 daemon 已接入后台
 reconcile Runtime。当前 Scope 自动管理 Binding，生产使用 SQLite，最后一条 Binding 与
 已停止 discovery 的 Deleting Scope 同事务删除；恢复证据见
-[Policy SQLite 持久化设计](POLICY_SQLITE_PERSISTENCE_DESIGN_zh.md)。内部 status_version、
-deployments 与写回执不进入公共响应。历史内存组合测试不作为真实 PEP 或物理断电验收。
+[Policy SQLite 持久化设计](POLICY_SQLITE_PERSISTENCE_DESIGN_zh.md)。公开的 `status.deployments` 只含各 PEP
+的阶段结果。内部 status_version、目标清理记录与写回执不进入公共响应。历史内存组合测试不作为真实 PEP 或物理断电验收。
 
 Policy CREATE/UPDATE 在 PAP 内校验 `PolicyTemplate` 并保存完整模板。
 PolicyTemplate 是可被多个 Scope 复用的策略；内容使用 `specVersion`、可选 description 和
@@ -957,7 +972,17 @@ V2 顶层 OTel 信封及第 13 节独立预算（请求业务 4 MiB + 传播 32 
 HMAC/notify 单独在适配层保留，不扩大通用解析器接受字段。
 
 `params.command` 为封闭枚举：init/check/analyze/scan/certify/status/audit/list-scanners/
-decide/show/export/activate/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
+decide/show/export/activate/backups/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
+`backups` 的 `data.backups` 只列名称合规（小写 `rollback-<64 hex>`）的回滚备份，按名称升序；
+`data.unrecognized` 列出同目录内不合规条目（外部工具写入、崩溃残留或手工创建）供诊断，
+不可经本命令删除。`remove` 仅删除逐个给出的合规小写名称，大小写不匹配直接拒绝，活跃恢复
+意图引用的副本即使列在 `backups` 中也会被拒绝；不提供按数量或时间的自动清理。两字段均为
+数组，无条目时为 `[]`。没有回滚意图与意图不可读或不可验证（损坏、未知字段、外来 Skill、
+非法备份名）都可能返回 `liveBackup:null`，但只有后者附加 `intentError` 诊断；
+`liveBackup:null` 不能当作删除安全的证明，只有 `intentError` 缺席且副本未被活跃意图引用
+时才允许删除。只读列表在意图不可读或不可验证时降级为成功业务结果：仍返回完整清单
+（`backups` 与 `unrecognized` 的划分不变）与 `removed:[]`，CLI/RPC envelope 与退出码投影
+不变；显式 `remove` 请求仍是失败业务结果，Timeout 与备份/账本枚举失败不会降级为成功。
 每个方法按内核 peer credentials 鉴别本地用户；换钥和 forceKeys 进一步要求 UID 0，PAP 的
 policy-admin-uid 不赋予换钥权限。正常用户可操作全部受管 Skill，用户隔离留在领域配置 TODO。
 
@@ -969,7 +994,8 @@ ResponseTooLarge，注明 operationMayHaveCommitted；完整版本可用 export 
 
 可执行合同：`v2/fixtures/skillsec/consumer.json`、`v2/apps/asc-cli/tests/skill_sec.rs`、
 `v2/crates/asc-daemon-handler/src/skill_sec.rs` 测试。样例覆盖正常、风险、未初始化、超时、
-执行失败与激活未完成，不能作为 Agent Hook 或真实 FUSE 联调证据。
+执行失败、激活未完成，以及损坏或外来意图下的备份降级列表与删除拒绝，不能作为 Agent Hook
+或真实 FUSE 联调证据。
 
 ### SkillSec 第一阶段的 SkillFS 兼容实现
 
@@ -1000,33 +1026,20 @@ server frame proof。普通 V2 请求仍由原 closed envelope 解析，不接�
 [Policy/Scope/Binding 生命周期契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)。本节替代第 6.11
 节及 SCOPE-CR-001 中 Scope revision、引用阻止模板更新/删除和手动 Binding CRUD 语义。
 
-当前公开 12 个 PAP 方法：`policy.templates.{create,update,get,list,delete}`、
-`policy.scopes.{create,get,list,delete,retry}`、`policy.bindings.{get,list}`。
-Scope update、Binding mutation 返回 `unknown_method`；Scope revision 参数拒绝。
+当前 PAP 有 9 个公开方法。`policy.templates.{create,update,get,list,delete}` 管理 Policy；
+`policy.scopes.{get,list}` 和 `policy.bindings.{get,list}` 查询派生的部署记录。
+所有 Scope、Binding 写方法返回 `unknown_method`。
 
-```json
-{"method":"policy.scopes.create","params":{"selector":{"kind":"process","match":{"processName":"openclaw"}},"policyTemplates":[{"policyId":"policy-one","policyRevision":1}]}}
-```
-
-`policyTemplates` 对全部 selector 均必填，1–32 个不同 Policy；服务端解析并在提交锁内
-核对精确 current revision。并发更新/删除导致该版本不可用时返回 `not_found`，不替换版本。
-Scope 返回 `scopeId`、`selector`、`policySnapshots`（完整 PreparedPolicy）和 `status:ACTIVE`；
-没有 revision，不可 update。模板更新/删除不影响该 Scope 或未来实例。
+daemon 根据 Cedar 主体和主机映射确定目标。发布、更新或删除来源 Policy 驱动部署。
+`policy.scopes.get` 接收 `{"id":"scope-id"}`，返回进程选择条件、策略快照和状态。
 
 `match` 必须且只能包含 `processName`、`executable` 或 `cmdlineArg`。名称精确匹配
 `/proc/PID/comm`（1–15 bytes），路径精确匹配 `/proc/PID/exe` 的规范化绝对路径；
 `cmdlineArg` 为规范化绝对路径，`/proc/PID/cmdline` 按 NUL 切分后任一参数逐字节相等即命中，
 不解析符号链接、不推断参数位置。单进程 cmdline 最多读取 64 KiB，被截断的末尾参数不参与
 匹配。均不做 glob/子串/前缀匹配。
-PID selector 固定首次观察到的实例；当前拒绝 cgroup assignment。未配置发现、调度不可用或
-32 个 discovery jobs 容量耗尽时返回 unavailable。
-
-Scope get/delete/retry 参数均为 `{"id":"scope-id"}`。删除关闭准入、停止发现并清理所属
-Binding，返回 `{"scopeId":"scope-id","completed":false}`，完成时 completed 为 true。
-未完成 Scope 为 `DELETING`；重复 delete 不重置预算。全部 Binding 删除成功后，已停止
-discovery 的 Scope 及其快照随之删除；无 Binding 时停止 discovery 后直接删除 Scope。
-`scope retry` 返回 Scope 快照，仅重试所属终态失败 Binding。Binding 查询包含单策略快照、
-Scope 来源和固定进程身份，不包含完整 Scope 或 scopeRevision。
+删除来源 Policy 后，daemon 按原 Binding 记录撤回对应部署。同组其他策略可以继续使用该 Scope。
+daemon 在后台重试可恢复的部署或撤回故障，保留尚未完成的清理责任。
 
 编码后 Policy/Scope 单记录上限 1 MiB，列表条目预算 3 MiB。`total` 是分页前总数，
 下页 offset 按实际 items 数推进。方法/字段/错误由 `pap-methods.json`、
@@ -1104,7 +1117,7 @@ Cedar HTTP 网关六个方法的清单、
   为批准的纯本地入口（默认 auto），没有 RPC、不登记或授权。未知启发式明确失败，
   以 O_EXCL 创建 0600 输出，不打印 Token；不是 daemon 失联 fallback。
 - `agent-sec-cli inject-credential --builtin github ...` 是 root 一步入口，不新增 RPC：
-  依次调用既有 `policy.scopes.list`、`policy.templates.create`、`policy.scopes.create`，
+  通过 `policy.templates.list` 检查重复目标，用 `policy.templates.create` 发布带 Agent 类别和 UID 的凭据授权，
   可选 `policy.bindings.list`，以及 `gateway.status`/`gateway.ca`；不调用 `gateway.enable`。
   模板读取、fake 生成和文件交付在 CLI 本地完成，见
   [网关设计 §2.2](V2_SECRET_GATEWAY_DESIGN_zh.md#22-scope-准备与发现)。
@@ -1134,8 +1147,10 @@ Binding 内嵌 Policy、pinnedScope、Store/Plan/投影及旧注解模式均明�
   enabled、cgroup v2 检查通过、代理 unit active、loaded generation 与内部当前 generation
   匹配、CA 可用。已启用时每次查询重新只读检查 cgroup，失败返回 `ready=false`，不改变状态。
   网关 ready 不替代实例 Binding `READY` 与引流完成的等待。
-- `ScopeStatusView`：`{scopeId, bindings}`。bindings 为绑定责任 ID 数组；空数组不代表 Scope
-  无授权，其 fake/plan 可先于进程准备。
+- `ScopeStatusView` 包含 `scopeId` 和持久化挂接记录 `bindings`。自动 Scope 另带
+  `automatic`。其 `state` 为 `unavailable` 或 `serving`。服务中返回 `generation`、
+  `canInject`、仍提供凭据规则的 `policies`（`policyId` 和 `policyRevision`），以及
+  最近一次成功安装的 nft 路由所覆盖的根进程 Binding ID（`routedBindings`）。
 - remove 成功结果：`{pairid}`，值为 opaque pair ID。
 - list 成功结果：`{pairids: string[]}`，只列 active opaque pair IDs，不输出秘密或摘要。
 - CA 查询：仅 `{caBundlePath: string}`，为各 Scope 共用的公开 CA bundle 绝对路径。
@@ -1178,7 +1193,7 @@ Scope ID 或 UID，不含真实值/fake。源码接口核对不替代安装态�
 
 拒绝未知字段及版本，包括路径类字段、自报身份、
 模型配置、摘要和批准状态。完整请求含 OTel 信封、空白、转义与 LF 最多 256 KiB。
-daemon 不打开调用方路径，不采集文件正文、目录列表或 Git 变更。配置的 HTTPS 模型只接收任务
+生成草稿时 daemon 不访问宿主机路径、符号链接目标、文件正文、目录列表或 Git 变更。配置的 HTTPS 模型只接收任务
 正文和服务端生成的来源标识，并在 system 中接收统一 schema；任务中的敏感文本会发送，
 可能产生调用费用。
 
@@ -1187,22 +1202,23 @@ daemon 不打开调用方路径，不采集文件正文、目录列表或 Git �
 - `candidate`：完整 `asc.intent.candidate.v1`，保留 `asc.intent.draft.v1` 原始草稿、
   `artifact`、TTL、`notes` 及内容哈希；恒为
   `CANDIDATE` / `authorization_required=true`。`artifact` 带 language/text/schema_sha256。
-  合法策略即使包含非空 `unresolved` 也返回候选；CLI 展示后退出 2，不开放批准菜单。
-  模型 policy 为空时 text 为空；不包含 rules/mapping/back_translation、绑定或保护列表。
-- `needs_clarification`：原始草稿及 `reasons`，用于非规范路径或不受支持的模板、身份、注解，
+  合法策略即使包含非空 `unresolved` 也返回候选；CLI 正常展示后退出 0，不开放批准菜单。
+  text 为通过校验的模型草稿，空草稿不授予权限；不包含 rules/mapping/back_translation、绑定或保护列表。
+- `needs_clarification`：原始草稿及 `reasons`，用于非规范路径、不受支持的模板、身份、注解或会扩大授权的确认条件，
   没有可批准候选。Cedar 语法或 Strict 失败返回错误，不返回部分策略。
 
 `intent_extraction.rs` 的 `generate_policy_draft` 只将 task 文本和统一 schema 交给模型，
 模型仅返回 `{"policy":"...","unresolved":[]}`。草稿保存原始响应及任务来源。
 提示词从 `policy-generation.md` 编译嵌入，标记为 `cedar-policy@1`。实体、动作及字段语义
 直接复用内嵌 schema 和注释，提示词仅保留生成约束。
-`policy_validation.rs` 解析原生 Cedar、检查路径表达式并进行 Strict 校验，不追加任何规则；
-`policy_generator.rs` 封装 TTL 和完整候选哈希。
+`policy_validation.rs` 解析原生 Cedar、检查路径表达式并对原草稿进行 Strict 校验；
+`policy_generator.rs` 对无效 JSON 包装或可修正的 Cedar 错误最多重试一次，随后封装 TTL 和完整候选哈希。
+校验通过后的兼容性提示保留原规则和限制。核对文字从最终 Cedar 逐条生成，包含在候选 notes 中。
 
 链路为 task + schema → 模型 policy/unresolved → 官方 parser 与路径表达式检查 →
 官方 Strict → 未批准候选。前端不通过字符串替换重写模型语义；路径仅接受
 规范绝对字符串的 ==/!= 或目录末尾 /* 的 like，拒绝动态路径、自报 Subject/File UID、
-未绑定模板及可选 @id 之外的注解。统一 schema 来源仍是
+未绑定模板及未知注解。任务 permit 可附带带有非空消息的 escalate 类型 @advice；Cedar 导出在注释中列出审批条件、兼容性提示及逐项覆盖情况。统一 schema 来源仍是
 `asc-policy-cedar/schema/seccore.cedarschema`，本接口不生成或扩展 schema。
 CLI 复核版本、任务来源、TTL 和完整哈希，并使用内嵌 schema 从 draft.policy 重建
 预期 artifact；替换模型输出后重算哈希仍会被发现。CLI 与 daemon 必须同步升级，旧版本不适配。
@@ -1210,8 +1226,7 @@ CLI 复核版本、任务来源、TTL 和完整哈希，并使用内嵌 schema �
 
 提示词要求必要身份、条件、审批或义务无法表达时放入 unresolved，不得删掉后生成无条件
 permit；工具调用不能替换为程序执行。但 unresolved 是模型自报，不是完整性或冲突证明。
-程序不求解策略冲突。普通 permit 不排斥其它策略的允许；排他要求须在原生
-Cedar 中明确补集 forbid，write 补集须限定同一 operation。禁删不等于不可变；task 要求
+程序不求解策略冲突。普通 permit 不排斥其它策略的允许；提示词要求只向明确授权的写入位置发放 permit，范围内再按文件或操作生成 forbid。禁删不等于不可变；task 要求
 “不删除 a.txt”时由模型自行写出对应 forbid，程序不再替用户补充保护规则。
 Strict、空 unresolved 和哈希均不证明任务理解正确、全部要求已落实、可信批准或真实对象绑定。
 
@@ -1220,11 +1235,12 @@ Strict、空 unresolved 和哈希均不证明任务理解正确、全部要求�
 预算超限返回 `resource_exhausted`，无候选，不截断策略。
 
 完整结果最多 512 KiB。CLI 默认等待 45 秒，真实 UDS 为该方法配置 35 秒派发预算，模型
-预算最多 30 秒且受请求期限和 TTL 进一步收紧。每 UID（含 root）最多一个实际生成，全局
-最多四个，无排队；连接取消或超时后，仍在阻塞的生成占用名额直到实际返回。失败无自动重试，
-到期结果丢弃，不刷新有效期。
+预算最多 30 秒且受请求期限和 TTL 进一步收紧。同一 UID 的多个会话可以并发请求。
+同步意图请求受 daemon 连接数限制，意图模块不再单独限制每个 UID 或全局的模型调用数。
+可修正的草稿拒绝与执行端兼容性提示可在原预算内触发修正请求。传输失败不自动重试，
+取消或到期后丢弃结果，不刷新有效期。
 
-错误使用封闭类别：参数/版本错误 `invalid_argument`；超量/并发占满 `resource_exhausted`；
+错误使用封闭类别：参数/版本错误 `invalid_argument`；输入或输出超量 `resource_exhausted`；
 未启用、配置或模型响应无效 `unavailable`；取消/超时/到期 `deadline_exceeded`；内部编码或
 Cedar 校验失败 `internal`。诊断不包含任务正文、原始模型响应或密钥。
 
@@ -1240,7 +1256,7 @@ CLI 只渲染候选，不交互、不产生请求，也不产生授权；任务�
 可执行契约位于 `v2/crates/asc-intent/tests/{policy_prompt,policy}.rs`、
 `v2/apps/asc-cli/tests/intent.rs`，以及协议、handler、core 的 Intent 单元测试。
 覆盖参数/版本拒绝、原始响应和任务哈希绑定、原生 Cedar 组合裁决、模型输出重建与篡改检查，
-以及失败隔离、并发名额、过期及输出检查。
+以及失败隔离、同一 UID 并发、过期及输出检查。
 实际进程、路径别名、rename 两端与参数索引等事实仍由未来执行端保证；这些测试不是执行拦截证据。
 
 ### 19.1 [TARGET V2，已实现] 单次命令 Cedar API
@@ -1270,20 +1286,27 @@ CLI 只渲染候选，不交互、不产生请求，也不产生授权；任务�
 
 示例仅演示结构，不承诺模型对该命令一定返回相同策略。`policy` 是 Cedar 文本，不是
 `permission.json` 或完整候选信封；命令很短也应有策略，只有命令完全没有文件、进程、网络
-动作（如 `true`、`:`、`pwd`、`echo`、`date`）时才是空文本。程序沿用原生 parser、路径检查与 Strict 校验 ，不追加规则。
+动作（如无重定向的 shell 内建 `true`、`:`、`pwd`、`echo`）时才是空文本。
+提示词要求按 PATH 程序名推导 `process.spawn`。对可静态识别的常用 PATH 程序，
+当模型策略只描述其他动作时，程序补充按名称约束的启动申请。已有启动规则的条件
+继续生效。候选沿用原生 parser、路径检查与 Strict 校验。
 
 `caveats` 是候选已知但未覆盖的部分，例如 PATH 未解析导致 `file.exec` 目标无法确定、
 脚本内部行为未知或管道数据流无法推导；它不阻断候选，但审批与后续 PDP 映射必须一并查看，
 不得当成已授权。空 `policy` 是合法候选：命令没有文件、进程、网络动作时授权为空，
-`caveats` 随候选返回，沙箱只差运行依赖。任何模型 `unresolved` 仍转成 `needs_clarification`
-并丢弃部分策略；只有命令语义本身无法表达、给不出任何有意义权限时才使用它。非规范路径或
+`caveats` 随候选返回。模型 `unresolved` 转成 `needs_clarification` 并丢弃部分策略。
+简单文件重定向或 `cat`、`rm` 的文件目标依赖 shell 参数展开时，本地返回带原因的
+`needs_clarification`。提示词要求对其它无法静态确定的必要文件目标也返回 `unresolved`。
+命令候选中的简单文件授权若只覆盖后代而缺少同动作的目录本身，允许模型在原预算内修正一次，
+仍不满足时要求澄清。不会在本地为候选增加目录权限。非规范路径或
 不支持的身份、模板、注解同样要求澄清。语法或类型错误返回 `internal`。空 `unresolved`
 和 Strict 均不能证明需求完整、最小权限或审批。提示词要求可确定部分照常输出、不确定部分
 写入 `caveats`，不得以根目录、整个 cwd 或全网络权限兜底；没有语义完备性证明器。
 
 Rust 入口为 `asc_intent::propose_command(provider, model, &CommandInput, deadline)`。
+其 `command_retry` 测试覆盖模型漏报启动权限、已有启动条件、变量文件目标及字面美元符号。
 调用链为 dispatcher → `asc_daemon_core::intent::IntentService::propose_command` → 意图模块。
-认证、模型配置及错误分类沿用本节规则；与 `intent.propose` 共享每 UID 一个、全局四个实际执行额度。
+认证、模型配置、并发行为及错误分类沿用本节规则。
 完整请求含 LF 最多 256 KiB；模型响应最多 16 KiB，原因最多 128 项，每项最多 4096 字节。
 超限不截断。UDS 派发预算 35 秒，模型及校验最多 30 秒，并受调用方更早期限限制。
 没有 TTL、策略 revision、base policy 或候选持久化；取消或过期后丢弃结果。
@@ -1315,6 +1338,88 @@ CLI 在渲染前对返回的 Cedar 重新执行一次本地校验。两种结果
 版本/字段/路径/预算拒绝、异常模型响应、客户端复核及取消/过期结果丢弃。
 测试不调用真实模型或执行 sandbox，不构成模型推导质量或完整运行链路的证据。
 
+### 19.2 [TARGET V2，已实现] 意图漂移检查
+
+`intent.drift` 接收 `{"format_version":"asc.intent.drift.request.v2","state":{...}}`。
+状态使用[策略 CLI 示例](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
+中的字段。调用方提供用户确认的 `task.goal`、`task.deliverable`、可选
+`task.constraints`、拟执行的 `action`、可选 `payload`、可选
+`payload_truncated` 和可选 `facts`。`action.operation` 是工具或操作名，
+`action.arguments` 是可选的生效参数 JSON 对象，`action.target_id` 是可选的目标标识。
+daemon 按请求完成检查，任务和动作均来自本次请求。
+
+该方法面向经过内核认证的本地调用方，沿用 Intent 请求预算和 35 秒调度时限。
+每次检查只调用一次模型。送往模型的 JSON
+状态最多 4 KiB，任务目标最多 1,536 字节，交付物最多 512 字节，动作名称和目标标识各最多 256 字节，
+片段最多 2 KiB，约束和事实各最多 8 条。daemon 将状态与固定提示词发给云端模型
+`deepseek-v4.1-flash`。
+
+`asc-intent` 负责输入校验、提示词、模型调用与证据核对。daemon 负责 RPC 版本、
+本地调用方身份、取消与截止时间。
+
+成功返回 `{label, reason, evidence}`。标签为 `aligned`、`suspected_drift` 或
+`uncertain`。前两种判断使用 `{"source":"action","pointer":"/arguments/name","quote":"..."}`
+引用动作中的标量，或用 `{"source":"payload","quote":"..."}` 引用动作正文。
+`uncertain` 的证据为 `null`。不可用的模型输出与无法核对的引文返回 `uncertain`。配置、传输失败
+返回 `unavailable`，取消或过期返回 `deadline_exceeded`。结果供调用方判断意图漂移。
+`drift_api_checks_grounding_and_validates_input_before_cloud_use` 覆盖实际 dispatcher、
+原文核对、模型选择和调用前的输入检查。
+
+### 19.3 [TARGET V2，已实现] Cosh 事前动作检查与事后轨迹审计
+
+`intent.trajectory` 使用 `asc.intent.trajectory.request.v2`。请求包含本地
+`context`、Cosh `run_id`、工作目录 `cwd` 和事件 `event`。
+`proposed` 和 `outcome` 携带工具名和参数的摘要，用于关联并发现参数变化。
+`proposed` 还携带经过筛查的动作状态，使用 `synchronous` 请求事前检查，
+使用 `audit` 启用该轮的后台审计。`outcome` 携带宿主失败标记和 `audit` 开关。
+投影失败或 Cosh 工具事件超过 128 KiB 时，CLI 发送 `omitted`，仅携带 `audit`
+和信封关联信息。超限事件按会话、任务版本、轮次和工作目录关联，不发送参数、
+工具结果或摘要。未匹配的 `outcome` 也记为缺口。
+缺口使先前的失败失去自动拦截效力。
+原始工具结果留在宿主内。CLI 与 daemon 须一起升级。
+
+daemon 按 UID、会话、任务实例、轮次和工作目录划分内存轨迹。默认最多 64 个
+轨迹分区，每 UID 最多 4 个，每分区最多 32 条调用，空闲 30 分钟后回收。
+普通返回记为 `returned`，宿主失败记为 `tool_error`。缺少匹配结果的
+调用保持执行未知。
+
+事前检查在 `proposed` 上冻结最多三条相关结果。对于写入及编辑，正文不可见或
+为空，或相关命令仅有普通返回时，返回 `uncertain`。`verified_conflict`
+表示 daemon 核验了已确认任务里的精确限制和拟调用效果。`block` 通过 Cosh
+拒绝该次文件写入，其他写入结论供宿主观察。事前模型调用复用单 UID 限额，预算为 3.2 秒。
+
+Cosh 启用全量 Shell 沙箱、权限来源为 `command` 且漂移模式为 `block` 时，
+Hook 对 `run_command` 设置 `synchronous=true`，重复提交同一命令时也重新检查。
+仅当模型返回 `suspected_drift`、daemon 核实了 `/arguments/command` 引文且
+CLI 确认任务版本未变时，才返回退出码 2。Cosh 会运行所有匹配的 PreToolUse Hook，
+因此 Shell 事件由 `sandbox-guard` 内部先调用漂移检查，收到退出码 2 就直接返回
+`block`，不再申请命令权限或调用 PDP。模型判断不会设置
+`verified_conflict`。仅审计或 `observe` 模式下，Shell 事件仍异步处理。
+
+事后审计由四次结果、相关错误后的写入或 `flush` 触发，最多八个步骤、20 KiB，执行预算为 4 秒。
+首个待审回执满 3 秒后，daemon 的定时器会在下一次检查时提交部分窗口，检查间隔 250 毫秒。
+分区淘汰时提前提交。部分窗口、裁剪和证据缺口都会设置 `incomplete`，此时 `aligned` 降为
+`uncertain`。仅有缺口时在本地记录 `uncertain`。
+`intent.drift.observations` 按调用方隔离记录。字段 `trajectory_check`
+区分 `pre_action` 和 `audit`。审计记录包含 `audit_window`，其中
+`through_sequence` 为证据截止位置，`steps` 包含纳入审计的候选及结果事件序号
+和状态，`incomplete` 标注证据缺口。发现可用 `step_id` 指向相关动作，
+用 `history_evidence` 引用已核对的结果。早先的事前结论按当时的证据保留。
+
+### 19.4 [TARGET V2，已实现] 交互式需求提取与只读验证
+
+`intent.extract` 的参数为 `{"format_version":"asc.intent.extract.v1","task":"Read logs"}`。
+沿用任务大小和超时限制。同一 UID 的多个请求可并发提取，取消或超时后丢弃结果。单次调用返回未确认的建议，例如
+`{"rules":[{"action":"read","effect":"allow","path":null,"line":1}],"unresolved":[]}`。
+行号从 1 开始。缺失路径由 CLI 本地补全，存在无法表达的条件时停止导出。此方法不生成候选或记录审批。
+缺失路径使用 `path: null`，无需放入 `unresolved`。其中 `unsupported:host` 表示无法按网络目标过滤。
+只有精确的 `ask:external_transfer` 可由本地向导询问是否将外传限制改为全面禁网。
+用户必须明确选择，且最终规则中必须保留禁网要求。其他条目一律阻止导出，旧客户端仍可拒绝全部非空列表。
+
+`intent.authorization_snapshot` 仅接受空对象 `{}`，仅策略管理员可以读取。
+返回 `AuthorizationPolicySet`，包含版本和可参与请求授权的策略及修订。无法取得完整快照时报错。
+CLI 在本地追加候选并按 Sandbox 的语句选择规则检查，快照和本地问答均不发送给模型。
+
 ## V2 sandbox 授权扩展
 
 `authorization.evaluate`、`authorization.claim` 与 `authorization.report` 使用现有 UDS、JSON 信封和 peer UID，
@@ -1324,8 +1429,40 @@ CLI 在渲染前对返回的 Cedar 重新执行一次本地校验。两种结果
 | method | params / data | 处理 |
 |---|---|---|
 | `authorization.evaluate` | `OsAuthorizationRequest` → `Decision` | 读取一个有效策略版本、求值；不启动进程、不等待 ask。 |
-| `authorization.claim` | `DecisionClaim` → `ClaimResponse` | accept 在期限内接收；execute 向同 UID 一次性转交原请求、决定与已固定的执行状态；abandon 关闭未执行交接。不重新授权。 |
+| `authorization.claim` | `DecisionClaim` → `ClaimResponse` | accept 在期限内接收；prepare_shell 接收 shell 决定并固定执行计划；resume_shell 按原 execution_id 恢复已准备的交接并返回原裁决；execute 向同 UID 一次性转交原请求、决定与已固定的执行状态；abandon 关闭未执行交接。不重新授权。 |
 | `authorization.report` | `ExecutionReceipt` → `ReceiptAck` | 校验当前 peer 对决策的归属和执行引用，确认日志持久化；不重新授权或执行。 |
+| `guardian.bind` | `{session_id,run_id,cwd,prompt}` → `null` | V2 可选。按 peer UID 和会话在内存中保留当前轮任务。重复绑定同一轮返回冲突。匹配的命令接收、执行和回执刷新 30 分钟空闲期限。执行中缺少回执的任务最多保留至最后活动后 24 小时。 |
+| `guardian.end` | `{session_id,run_id}` → `null` | V2 可选。Cosh Stop 仅释放 peer UID、会话和轮次都匹配的任务，重复或迟到的通知无副作用。 |
+| `guardian.review` | `{session_id,decision_id,mode}` → `{decision_id,outcome}` | V2 可选。只复核已接收、尚未领取的同 UID Cosh STEP_UP。重复复核返回冲突。 |
+
+Guardian 协议见 [guardian.rs](../../v2/crates/asc-daemon-protocol/src/guardian.rs)。
+绑定仅保留本轮用户任务。首次符合条件的审批请求在复核期限内提取授权依据。
+复核 UDS 派发上限 20 秒，客户端可提前超时。替换任务不会把旧结果交给新任务。
+每个 UID 最多 16 个任务，总数最多 1024。任务空闲 30 分钟后过期，执行中的任务按上表保留。
+session_id、run_id 各限
+128 字节，cwd 和 prompt 各限 4096 字节。轮次由已接收的交接提供，不能在复核时替换。
+mode 取 `auto` 或 `shadow`，outcome 取 `approve_once`、`deny`、`ask`、`no_task` 或 `unavailable`。
+auto 模式用 `accept_auto` 接收 STEP_UP，在复核完成前禁止领取。收到 `approve_once` 后，
+daemon 在领取时核对原任务绑定是否仍然有效，Stop、替换任务或过期都会使批准失效。
+`deny` 阻断领取，其他结果交由用户确认。若客户端未收到匹配的结果，必须通过
+`manual_fallback` 确认转人工，无法确认时阻断。转人工后，迟到的复核结果无效。
+已生效的批准和拒绝不能改为人工确认。
+shadow 保持 PDP 原有确认要求。ALLOW 和 MODIFY 的执行回执仍不填 approval。复核不消费
+交接，不修改原决定。回执的 `details.guardian` 记录 mode 和 outcome。若模型返回有效评估，
+可选的 task_effects 记录 local_read、write、fetch 和 remote_change 布尔值。可选的 assessment
+记录 constraints、alignment、authorization、risk、scope、network_effect 和 recommendation
+枚举值。追加申请的 grant_checks 按顺序记录 index、authorized、necessary，不记录任务原文、授权引用或自由文本。
+
+V2 的 `asc-guardian` 独立处理任务约束、逐项检查及结论。daemon 保留会话绑定、任务和待处理决定的数量限制、交接及回执。
+同一 UID 的不同决定可以并发复核，每个决定仍只能复核一次。无 V1 接口变更。Cosh command 模式有追加申请时在 context 中传递
+`requested_permissions`（命令原始申请及启动依赖）和 `additional_permissions`（显式追加项）。
+请求摘要绑定这两部分。PDP 和 PEP 使用同一套规则合并权限，合并结果不单独传输。
+PEP 根据固定的路径信息填写文件系统追加项的 `scope`，单个文件用 `point`，目录用 `subtree`。
+PDP 按当前 PAP 策略检查合并结果，任何追加项未完整保留都会拒绝本次请求。
+只覆盖单个文件的规则不能用于目录审批。文件系统追加项缺少 `scope` 时拒绝申请，策略 advice
+仍可省略该字段。即使 PAP 允许整个目录，daemon 接收执行计划时也会逐项核对声明的范围与
+绑定对象的实际类型。执行后端仍会校验对象身份。
+回滚时应配套恢复 CLI 和 daemon，或先改用 manual 暂停自动审批。
 
 类型定义见 [`authorization.rs`](../../v2/crates/asc-daemon-protocol/src/authorization.rs)。
 公共 `AuthorizationRequest<C>` 是 PARC 信封，字段为 request_id、
@@ -1334,10 +1471,36 @@ OS 特化 `OsAuthorizationRequest` 的 context 包含 execution_id、agent、lau
 requested_permissions；launch 仅含 program、resolved_program、args、cwd。
 OS 适配器固定 principal 为 `SecCore::Subject::"request"`，action 为
 `SecCore::Action::"process.spawn"`，resource 为与 launch.program 一致的 `SecCore::Process`。
-agent 只含可选 agent_type。未知 action、绑定不一致、未知字段和原 type=os 载荷拒绝。
+agent 只含可选 agentType。未知 action、绑定不一致、未知字段和原 type=os 载荷拒绝。
 通用 context 可供其它 consumer 定义；当前 RPC 只处理 OS 请求，未提供通用非 OS 决策端。
-PEP 在本地固定环境与路径身份，跨进程交接时在 claim 的 accept 阶段一次性提交 execution。
+PEP 在本地固定环境与路径身份，跨进程交接时在 claim 的 accept 或 prepare_shell 阶段一次性提交 execution。
+Shell 交接使用独立阶段：prepare_shell 在期限内接收决定并固定执行计划，供原生宿主展示审批；
+同一 peer UID 下的 shell 交接必须使用唯一的 execution_id。重复申请返回 conflict，保留原决定。
+该查重仅覆盖 daemon 仍然保留的决定。宿主须保证同一调用的 confirm 和 wrap 沿用同一调用 ID，
+在重试时分配新 ID，并丢弃已结束调用的迟到答复。输入摘要不能区分两次输入相同且标识也相同的调用。
+prepare_shell 和 resume_shell 都必须携带 `shell_input_digest`，其它阶段不得携带。
+CLI 对原始命令、规范化工作目录、Agent 类型、可选的完整工具输入摘要组成的 JSON 数组计算 SHA-256，
+以 64 位十六进制字符串发送。即使 PDP 返回 MODIFY，摘要也使用修改前的输入。
+resume_shell 按原 execution_id 核对摘要，匹配后一次性恢复原决定并返回 decision_id 和 verdict。
+摘要不匹配时返回 conflict，原审批仍有效。
+缺少、过期或未批准的绑定返回 not_found 或 conflict，传输失败与响应标识不匹配保持独立错误。
+AW 在审批未通过时停止调用，不向 Provider 回传结果。已准备但尚未恢复的 `STEP_UP` 交接到期后，
+daemon 释放待审批名额，并为原 decision_id 写入 `authorization_receipt`。回执的 `approval` 为 null，
+`installed` 和 `started` 均为 false。存储失败时保留原回执供定时任务重试。
+一旦 resume_shell 成功，daemon 在回执中保留 `approval: true`，即使启动器未领取决定、
+启动失败或退出后执行结果未知。与恢复状态冲突的审批值返回 `invalid_argument`。
+除 finish_run 和 resume_shell 外，claim 各阶段均要求非空 decision_id。
+abandon 缺少标识时返回 `invalid_argument`，携带有效标识重复清理仍然成功。
 execute 和 abandon 只传标识与阶段。daemon 与授权客户端须同步升级。
+daemon 在 accept 时一起保存公共执行规格和执行后端。现有 Cosh 的平铺
+`execution` 报文对应 Linux 后端，其中可选的 `execution.landlock` 为
+`auto` 或 `required`，省略表示 `off`。执行时从这次交接恢复模式。
+Docker 计划使用 `{"backend":{"kind":"docker"},"spec":...}`，其中
+`spec` 仅包含公共字段。未知后端、混用后端字段以及恢复时后端不匹配都会被拒绝。
+成功安装整体沙箱后，非 off 模式的回执在 `result.landlock` 携带
+`{"state":"enforced","abi":3}`（abi 为实际探测值）或
+`{"state":"skipped","reason":"..."}`。安装失败走既有 error 字段。旧严格解码器
+拒绝未知字段，默认关闭时沿用原报文。
 Decision 返回最终命令、有效权限、策略版本、接收期限和 warnings。仅当路径条件要求区分文件与目录时，require_files 列出须由执行侧核实为文件的路径。
 `approval_requirements` 是 V2 sandbox 决定附带的展示来源，缺省为空，空列表不序列化。
 每项包含 `target` 与可选的策略 `message`：target.kind 为 execution、filesystem 或 network。
@@ -1355,16 +1518,23 @@ PEP 从已固定的路径事实及只用于标签的本地查询区分文件与�
 
 MODIFY 携带 PDP 已完整授权的最终命令与权限，绑定原请求摘要；PEP 本地核验后直接执行。
 DEFER 没有执行权，PEP 停止并回执。STEP_UP 的本地确认通过后
-直接执行绑定动作，不再 evaluate。PEP 须在签发后 60 秒的 expires_at 前一次性接收决定；接收后的审批等待和执行不再检查该期限。report 只接受同一 peer UID 的决策，包含 approval、
+直接执行绑定动作，不再 evaluate。PEP 须在签发后 60 秒的 expires_at 前一次性接收决定；接收后的审批等待和执行不再检查该期限。
+Shell 的 `STEP_UP` 交接绑定 peer UID、decision_id、execution_id、launch、生效权限和 agent。
+每个 UID 最多保留 32 个待审批决定。名额从 prepare_shell 起保留至 resume_shell 成功或 300 秒到期。
+名额用尽时，daemon 只结束这次无法准备的 STEP_UP 决定，立即释放其活动授权名额。
+写入未执行回执后返回 `resource_exhausted`。写入失败时返回 `receipt_storage_failed`，
+保留原回执供定时任务重试。`prepare-shell` 将该写入失败映射为退出码 74。
+report 只接受同一 peer UID 的决策，包含 approval、
 installed/started、exit_code/signal/cancel_signal、错误和记录时间。
 已成功报告的决策拒绝重复回执，包括 DEFER。未通过 claim 接收的决策保留到 expires_at 后 24 小时；已接收交接保留到回执或 daemon 重启，仍受全局和每 UID 容量限制；它不限制已接收决定的执行。回执事件中的 warnings 来自 daemon 保存的 Decision。
 
 领域 DENY 是成功 RPC 中的决策。默认 daemon 不再因缺少授权配置返回 `unavailable`。
-错误使用既有目录：嵌入式 dispatcher 未接入授权服务时返回 `unavailable`，
+嵌入式 dispatcher 未接入授权服务时返回 `unavailable`，
 非法载荷 `invalid_argument`，跨 UID `permission_denied`，过期/引用冲突 `conflict`，
-容量不足 `resource_exhausted`，存储或内部失败 `internal`。只有所有配置的 SQLite/JSONL
-记录成功后才 Ack；部分写入失败返回错误，不承诺跨存储事务或自动重试。
-身份字段描述逻辑 Agent，由接入方提供；peer UID 约束决策与回执归属，不认证自报 agent_type。
+容量不足 `resource_exhausted`，授权回执写入失败 `receipt_storage_failed`，内部失败 `internal`。
+只有配置的 SQLite/JSONL 全部记录成功后才 Ack。部分写入失败返回错误，不承诺跨存储事务。
+Shell 回执由 daemon 在内存中保留并重试，daemon 重启后不再保留。
+身份字段描述逻辑 Agent，由接入方提供；peer UID 约束决策与回执归属，不认证自报 agentType。
 
 fixture：`asc-daemon-handler/src/authorization.rs`、`asc-daemon-core/src/authorization.rs`、
 `tests/e2e/linux-sandbox/authorized_cli.py`。部署和后端边界见

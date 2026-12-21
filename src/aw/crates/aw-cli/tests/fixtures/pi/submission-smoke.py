@@ -6,26 +6,34 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
-import subprocess
+import sys
 import tempfile
 import threading
 import time
 
+from sdk_attach import call, run_application
 
-def call(argv, cwd, env, timeout=45):
-    with subprocess.Popen(list(map(str, argv)), cwd=cwd, env=env, text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          start_new_session=True) as process:
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "scripts"))
+from native_cleanup import own_children, reap_children
+
+
+def assert_scanner_exited(scanner):
+    pid = scanner["pid"]
+    stat = Path(f"/proc/{pid}/stat")
+    deadline = time.monotonic() + 2
+    while True:
         try:
-            out, err = process.communicate(timeout=timeout)
-            return process.returncode, out, err
-        finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except FileNotFoundError:
+            return
+        if fields[19] != scanner["start"]:
+            return
+        # A timed-out Provider can exit before its scanner. Reap only our adopted child.
+        if fields[0] == "Z" and int(fields[1]) == os.getpid():
+            os.waitpid(pid, 0)
+            return
+        assert time.monotonic() < deadline, (scanner, fields[:2])
+        time.sleep(0.01)
 
 
 def main():
@@ -34,6 +42,8 @@ def main():
     parser.add_argument('--root', type=Path, required=True, help='locked npm installation')
     parser.add_argument('--sec-core-provider', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--sdk-bridge', type=Path,
+                        help='SDK pi.mjs module to exercise cooperative attach')
     parser.add_argument('--capacity', action='store_true', help='check 1024 denials and recovery in one session')
     args = parser.parse_args()
     output = args.output.resolve()
@@ -98,13 +108,13 @@ def main():
                 'execution': {'guarantee': 'native_hook', 'default_event_budget_ms': 8000},
                 'audit': {'enabled': True, 'payload': 'metadata_only'},
                 'agents': {'pi': {'adapter': 'pi', 'argv': [shutil.which('node'), str(root / 'submission-native.mjs')]}},
-                'providers': {'security': {'protocol': 'aw-provider/v1alpha1',
+                'providers': {'security': {'protocol': 'aw-provider/v1alpha2',
                     'transport': {'type': 'stdio', 'location': 'agent', 'argv': [str(args.sec_core_provider.resolve()), '--cli', str(root / 'submission-scanner.py'), '--socket', str(root / 'scanner.sock')]},
                     'timeout_ms': 5000 if scenario in ('abort', 'dispose') else 1500,
                     'max_output_bytes': 65536, 'config': {'version': 1, 'mode': 'block',
                         'prompt': {'mode': 'block', 'scan_mode': 'fast'},
                         'pii': {'input_mode': 'block', 'output_mode': 'observe'}}},
-                    'record': {'protocol': 'aw-provider/v1alpha1',
+                    'record': {'protocol': 'aw-provider/v1alpha2',
                         'transport': {'type': 'stdio', 'location': 'agent',
                             'argv': [shutil.which('python3'), str(fixture / 'submission-policy.py'), str(root)]},
                         'timeout_ms': 500, 'max_output_bytes': 4096, 'config': {}}},
@@ -132,9 +142,13 @@ def main():
                     {'id': 'after', 'provider': 'after', 'effects': ['observe'], 'on_error': 'report'}]}
             path = root / 'aw.json'
             path.write_text(json.dumps(config))
+            path.chmod(0o600)
             aw = str(args.aw.resolve())
             try:
-                code, out, err = call([aw, 'run', '--config', path, '--agent', 'pi'], root, env, timeout=900 if args.capacity else 45)
+                code, out, err = run_application(
+                    aw, root / 'submission-native.mjs', path, root, env,
+                    bridge=args.sdk_bridge, timeout=900 if args.capacity else 45,
+                )
                 (output / (name + '.stderr')).write_text(err)
                 (output / (name + '-model.json')).write_text(json.dumps(requests, ensure_ascii=False, indent=2))
                 for filename in ['scanner.jsonl', 'submissions.jsonl']:
@@ -147,7 +161,7 @@ def main():
                 if scenario == 'transforms':
                     assert row['rejected_transforms'] == ['transformContext', 'convertToLlm', 'onPayload'], row
                     assert len(requests) == 1, ('rewritten input reached HTTP transport', requests)
-                status = json.loads(call([aw, 'status', '--config', path], root, env)[1])['result']
+                status = json.loads(call([aw, 'service', 'status', '--config', path], root, env)[1])['result']
                 assert status['bindings'] == 0 and status['events'] == 0, status
                 assert status['resources']['usage']['invocations'] == 0, status
                 scanner_rows = [json.loads(line) for line in (root / 'scanner.jsonl').read_text().splitlines()]
@@ -156,13 +170,12 @@ def main():
                     assert sum('scan-code' in item['argv'] for item in scanner_rows) == 2, scanner_rows
                 for line in (root / 'scanner.jsonl').read_text().splitlines():
                     scanner = json.loads(line)
-                    proc = Path(f"/proc/{scanner['pid']}/stat")
-                    assert not proc.exists() or proc.read_text().rsplit(')', 1)[1].split()[19] != scanner['start'], scanner
+                    assert_scanner_exited(scanner)
                 results.append({'case': name, **row, 'http_requests': len(requests), 'bindings': status['bindings'], 'events': status['events'],
                                 'invocations': status['resources']['usage']['invocations'], 'status': status})
             finally:
                 try:
-                    stopped = call([aw, 'stop', '--config', path], root, env, timeout=15)
+                    stopped = call([aw, 'service', 'stop', '--config', path], root, env, timeout=15)
                     assert stopped[0] == 0, stopped
                     # Stop acknowledges shutdown before the listener is dropped.
                     deadline = time.monotonic() + 5
@@ -179,4 +192,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    own_children()
+    try:
+        main()
+    finally:
+        reap_children()

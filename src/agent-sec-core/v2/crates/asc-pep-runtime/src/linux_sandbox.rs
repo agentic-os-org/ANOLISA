@@ -2,8 +2,8 @@
 
 use crate::PepError;
 use asc_sandbox_types::{
-    BackendCapabilities, ExecutionResult, ExecutionSpec, LaunchSpec, OsPermissionSet, PathFact,
-    Validate, ValidationError,
+    BackendCapabilities, BackendSelection, ExecutionResult, ExecutionSpec, LaunchSpec,
+    LinuxSandboxOptions, OsPermissionSet, PathFact, Validate, ValidationError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -12,14 +12,56 @@ use std::path::{Path, PathBuf};
 
 /// Explicit trusted helper location, chosen by the embedding application.
 #[derive(Debug, Clone)]
-pub struct SandboxBackend {
+pub struct LinuxSandboxBackend {
     helper: PathBuf,
+    options: LinuxSandboxOptions,
+    bridge_socket_stdio: bool,
 }
 
-impl SandboxBackend {
+impl LinuxSandboxBackend {
+    fn check_landlock(&self, mode: asc_sandbox_types::LandlockMode) -> Result<(), PepError> {
+        use asc_sandbox_types::LandlockMode;
+        let mode = match mode {
+            LandlockMode::Off => return Ok(()),
+            LandlockMode::Auto => "auto",
+            LandlockMode::Required => "required",
+        };
+        let reply = std::process::Command::new(&self.helper)
+            .args(["--check-landlock", mode])
+            .env_clear()
+            .output()?;
+        if !reply.status.success() || reply.stdout != b"landlock-write-v1\n" {
+            return Err(PepError::Unsupported(format!(
+                "Landlock {mode} preflight failed: {}",
+                String::from_utf8_lossy(&reply.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
     /// Uses a specific installed helper, never the target's PATH or environment.
     pub fn new(helper: PathBuf) -> Self {
-        Self { helper }
+        Self {
+            helper,
+            options: LinuxSandboxOptions::default(),
+            bridge_socket_stdio: false,
+        }
+    }
+
+    /// Pin the deployment settings for both preflight and execution.
+    #[must_use]
+    pub fn with_options(mut self, options: LinuxSandboxOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Keeps tool-host standard I/O Unix socket pairs outside the sandbox.
+    ///
+    /// Output is relayed through anonymous pipes. Socket stdin becomes EOF.
+    #[must_use]
+    pub fn with_socket_stdio_bridge(mut self) -> Self {
+        self.bridge_socket_stdio = true;
+        self
     }
 
     /// Resolves the sibling helper installed with the CLI.
@@ -84,6 +126,7 @@ impl SandboxBackend {
     /// Rejects malformed input, changed paths, and unsupported helpers.
     pub fn execute_bound(&self, spec: &ExecutionSpec) -> Result<ExecutionResult, PepError> {
         spec.validate()?;
+        self.check_landlock(self.options.landlock)?;
         for fact in &spec.path_facts {
             if path_fact(Path::new(&fact.path))? != *fact {
                 return Err(ValidationError::new(
@@ -93,7 +136,42 @@ impl SandboxBackend {
                 .into());
             }
         }
-        crate::supervisor::run(&self.helper, spec)
+        crate::supervisor::run_with_options(
+            &self.helper,
+            spec,
+            self.options,
+            self.bridge_socket_stdio,
+        )
+    }
+}
+
+impl crate::SandboxBackend for LinuxSandboxBackend {
+    fn selection(&self) -> BackendSelection {
+        BackendSelection::LinuxSandbox(self.options)
+    }
+
+    fn capabilities(&self) -> Result<BackendCapabilities, PepError> {
+        Self::capabilities(self)
+    }
+
+    fn execute_bound(&self, spec: &ExecutionSpec) -> Result<ExecutionResult, PepError> {
+        Self::execute_bound(self, spec)
+    }
+
+    fn preflight(&self, spec: &ExecutionSpec) -> Result<(), PepError> {
+        self.check_landlock(self.options.landlock)?;
+        #[cfg(target_os = "linux")]
+        if self.options.landlock == asc_sandbox_types::LandlockMode::Required {
+            return crate::supervisor::preflight_landlock(&self.helper, spec, self.options);
+        }
+        // The bwrap mount plan is backend-specific; other backends validate
+        // their own placement inside execute_bound.
+        #[cfg(target_os = "linux")]
+        linux_sandbox::runtime::check_mount_plan(spec)
+            .map_err(|e| PepError::Unsupported(e.to_string()))?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = spec;
+        Ok(())
     }
 }
 
@@ -105,7 +183,7 @@ pub fn execute(
     launch: LaunchSpec,
     permissions: OsPermissionSet,
 ) -> Result<ExecutionResult, PepError> {
-    SandboxBackend::installed()?.execute(launch, permissions)
+    LinuxSandboxBackend::installed()?.execute(launch, permissions)
 }
 
 /// Resolves a command using the target's PATH and cwd, preserving original argv.
@@ -118,13 +196,13 @@ pub fn prepare_launch(
     cwd: &Path,
     env: BTreeMap<String, String>,
 ) -> Result<LaunchSpec, PepError> {
-    let cwd = fs::canonicalize(cwd)?;
+    let cwd = canonicalize(cwd)?;
     if !cwd.is_dir() {
         return Err(PepError::Unsupported("cwd is not a directory".into()));
     }
     let resolved = if program.contains('/') {
         let path = Path::new(program);
-        fs::canonicalize(if path.is_absolute() {
+        canonicalize(&if path.is_absolute() {
             path.to_owned()
         } else {
             cwd.join(path)
@@ -188,7 +266,8 @@ pub fn prepare_path_facts(
             .filesystem
             .rules
             .iter()
-            .map(|rule| rule.path.clone()),
+            .flat_map(|rule| std::iter::once(&rule.path).chain(&rule.excluded_paths))
+            .cloned(),
     );
     paths.extend(permissions.execution.deny_paths.iter().cloned());
     paths.extend(additional.iter().cloned());
@@ -216,18 +295,39 @@ pub fn prepare_path_facts(
             }
         }
     }
+    for rule in &permissions.filesystem.rules {
+        if rule.excluded_paths.is_empty() {
+            continue;
+        }
+        for path in std::iter::once(&rule.path).chain(&rule.excluded_paths) {
+            let fact = &facts[path];
+            if !fact.is_directory || fact.path != fact.canonical_path {
+                return Err(PepError::Unsupported(format!(
+                    "subtree exclusion boundaries must be canonical directories: {path}"
+                )));
+            }
+        }
+    }
     Ok(facts.into_values().collect())
 }
 
 fn path_fact(path: &Path) -> Result<PathFact, PepError> {
-    let canonical = fs::canonicalize(path)?;
-    let metadata = fs::metadata(&canonical)?;
+    let canonical = canonicalize(path)?;
+    let metadata = fs::metadata(&canonical).map_err(|error| {
+        PepError::Unsupported(format!("cannot inspect {}: {error}", canonical.display()))
+    })?;
     Ok(PathFact {
         path: path_string(path)?,
         canonical_path: path_string(&canonical)?,
         is_directory: metadata.is_dir(),
         device: metadata.dev(),
         inode: metadata.ino(),
+    })
+}
+
+fn canonicalize(path: &Path) -> Result<PathBuf, PepError> {
+    fs::canonicalize(path).map_err(|error| {
+        PepError::Unsupported(format!("cannot resolve {}: {error}", path.display()))
     })
 }
 

@@ -204,6 +204,34 @@ fn region_id_strips_single_zone_suffix() {
 }
 
 #[test]
+fn region_id_strips_zone_letter_after_numeric_region() {
+    assert_eq!(
+        region_id_from_zone_id("ap-southeast-1a").as_deref(),
+        Some("ap-southeast-1")
+    );
+    assert_eq!(
+        region_id_from_zone_id("us-east-1b").as_deref(),
+        Some("us-east-1")
+    );
+    assert_eq!(
+        region_id_from_zone_id("ap-southeast-1").as_deref(),
+        Some("ap-southeast-1")
+    );
+    assert_eq!(
+        region_id_from_zone_id("ap-southeast-1ab").as_deref(),
+        Some("ap-southeast-1ab")
+    );
+    assert_eq!(
+        region_id_from_zone_id("ap-southeast-1A").as_deref(),
+        Some("ap-southeast-1A")
+    );
+    assert_eq!(
+        region_id_from_zone_id("1a").as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
 fn generate_console_url_uses_region_and_instance_id() {
     assert_eq!(
         generate_console_url("i-test123", "cn-hangzhou"),
@@ -223,6 +251,7 @@ fn build_request_preserves_user_provided_secrets() {
         source: CredentialSource::Static,
         cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         instance_id: OnceCell::new(),
+        test_copilot_endpoint: None,
     };
     let secret = "short-provider-secret";
     let messages = vec![Message::user(&format!("api_key={secret}"))];
@@ -247,6 +276,7 @@ fn test_provider() -> SysomProvider {
         source: CredentialSource::Static,
         cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         instance_id: OnceCell::new(),
+        test_copilot_endpoint: None,
     }
 }
 

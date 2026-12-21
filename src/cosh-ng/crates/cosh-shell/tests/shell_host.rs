@@ -83,6 +83,9 @@ mod input_intent;
 mod marker;
 #[path = "shell_host/native.rs"]
 mod native;
+
+#[path = "shell_host/bash_legacy.rs"]
+mod bash_legacy;
 #[path = "shell_host/parity.rs"]
 mod parity;
 #[path = "shell_host/relay.rs"]
@@ -278,6 +281,9 @@ where
 
 #[path = "shell_host/redaction.rs"]
 mod redaction;
+
+#[path = "shell_host/pressure_boundaries.rs"]
+mod pressure_boundaries;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "shell_host/replay_interrupt.rs"]

@@ -9,6 +9,22 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 
+def _require_object_body(data: Any, base_url: str) -> dict[str, Any]:
+    """Reject a non-object JSON body instead of returning it as a typed result.
+
+    Ollama endpoints always answer with a JSON object; a 200 carrying an array,
+    string, number, or ``null`` more likely comes from a proxy or greeting page.
+    Callers index the result as a dict, so let it fail here as the documented
+    RuntimeError path rather than later with ``AttributeError``.
+    """
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"Ollama returned non-object JSON body (url={base_url}): "
+            f"{type(data).__name__}"
+        )
+    return data
+
+
 class OllamaClient:
     """Ollama HTTP backend for model inference.
 
@@ -60,7 +76,8 @@ class OllamaClient:
         """POST /api/generate — send a generation request to Ollama.
 
         Returns the parsed JSON response body.
-        Raises RuntimeError if Ollama is unreachable or returns an HTTP error.
+        Raises RuntimeError if Ollama is unreachable, returns an HTTP error, or
+        returns a non-object JSON body.
         """
         payload_dict: dict[str, Any] = {
             "model": model,
@@ -85,13 +102,15 @@ class OllamaClient:
 
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                return json.loads(resp.read())
+                data = json.loads(resp.read())
         except urllib.error.URLError as exc:
             raise RuntimeError(
                 f"Ollama request failed (url={self._base_url}): {exc}"
             ) from exc
         except Exception as exc:
             raise RuntimeError(f"Ollama request error: {exc}") from exc
+
+        return _require_object_body(data, self._base_url)
 
     def chat(
         self,
@@ -104,7 +123,8 @@ class OllamaClient:
         """POST /api/chat — send a chat request with structured messages.
 
         Returns the parsed JSON response body.
-        Raises RuntimeError if Ollama is unreachable or returns an HTTP error.
+        Raises RuntimeError if Ollama is unreachable, returns an HTTP error, or
+        returns a non-object JSON body.
         """
         payload_dict: dict[str, Any] = {
             "model": model,
@@ -127,10 +147,12 @@ class OllamaClient:
 
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                return json.loads(resp.read())
+                data = json.loads(resp.read())
         except urllib.error.URLError as exc:
             raise RuntimeError(
                 f"Ollama chat request failed (url={self._base_url}): {exc}"
             ) from exc
         except Exception as exc:
             raise RuntimeError(f"Ollama chat request error: {exc}") from exc
+
+        return _require_object_body(data, self._base_url)

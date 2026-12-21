@@ -7,6 +7,7 @@ use agent_memory::mount::MountStrategyKind;
 use agent_memory::service::MemoryService;
 use agent_memory::tools::memory_export::{AmaArchive, ExportFilter, memory_export};
 use agent_memory::tools::memory_import::{ImportStrategy, memory_import};
+use agent_memory::tools::memory_sovereignty::memory_auto_created;
 use agent_memory::tools::memory_summary_tool::{MemorySummary, memory_summary};
 use tempfile::{TempDir, tempdir};
 
@@ -58,6 +59,130 @@ fn ama_roundtrip_keeps_summary_rankings() {
         assert_eq!(after.recent_memories[0].title, "Imported lesson");
         assert_eq!(rankings(&after), expected);
         archive = memory_export(&destination, &ExportFilter::default()).unwrap();
+    }
+}
+
+#[test]
+fn recent_and_auto_created_memories_use_chronological_order_after_ama_import() {
+    let (_source_dir, source) = service();
+    let entries = [
+        ("facts/lesson/offset.md", "2026-12-06T23:55:00+09:00"),
+        ("facts/lesson/whole.md", "2026-12-06T15:00:00Z"),
+        ("facts/lesson/fraction.md", "2026-12-06T15:00:00.250Z"),
+        ("facts/lesson/date-only.md", "2026-12-07"),
+        ("facts/lesson/undated.md", ""),
+        ("facts/lesson/offsetless.md", "2026-12-31T23:59:59.125"),
+        ("facts/lesson/space-separated.md", "2026-12-30 08:00:00"),
+        (
+            "facts/lesson/z-writer.md",
+            "2026-12-07T14:19:03.292201267+00:00",
+        ),
+        (
+            "facts/lesson/a-writer.md",
+            "2026-12-07T14:19:03.292201267+00:00",
+        ),
+        ("facts/lesson/unknown-date.md", "unknown"),
+    ];
+    for (path, created_at) in entries {
+        source
+            .write(
+                path,
+                &format!(
+                    "---\nsource: auto-capture\ncreated_at: \"{created_at}\"\n---\nA lesson.\n"
+                ),
+                false,
+            )
+            .unwrap();
+    }
+
+    let manual = ("facts/lesson/manual.md", "2026-12-31T23:59:59.500Z");
+    source
+        .write(
+            manual.0,
+            &format!(
+                "---\nsource: manual-write\ncreated_at: \"{}\"\n---\nA lesson.\n",
+                manual.1
+            ),
+            false,
+        )
+        .unwrap();
+
+    let archive = memory_export(&source, &ExportFilter::default()).unwrap();
+    let (_destination_dir, destination) = service();
+    let result = memory_import(&destination, &archive, ImportStrategy::Merge, false).unwrap();
+    assert!(result.contains("0 errors"), "{result}");
+
+    let expected = [
+        entries[5], entries[6], entries[8], entries[7], entries[3], entries[2], entries[1],
+    ];
+    let summary = memory_summary(&destination, expected.len() + 1).unwrap();
+    assert_eq!(summary.total_memories, entries.len() + 1);
+    assert_eq!(summary.recent_memories[0].path, manual.0);
+    assert_eq!(summary.recent_memories[0].created_at, manual.1);
+    let recent: Vec<_> = summary.recent_memories[1..]
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.created_at.as_str()))
+        .collect();
+    assert_eq!(recent, expected);
+
+    let response = memory_auto_created(&destination, expected.len()).unwrap();
+    let auto_created: Vec<serde_json::Value> = serde_json::from_str(&response).unwrap();
+    let selected: Vec<_> = auto_created
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["source"], "auto-capture");
+            (
+                entry["path"].as_str().unwrap(),
+                entry["created_at"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(selected, expected);
+}
+
+#[test]
+fn recent_limit_preserves_the_ordered_prefix_and_all_aggregates() {
+    let (_root, svc) = service();
+    // Newest first. Equal instants use the original timestamp, then the path.
+    let notes = [
+        ("new", "2026-04-01T23:00:00-02:00"),
+        ("a", "2026-04-02T09:00:00+09:00"),
+        ("b", "2026-04-02T09:00:00+09:00"),
+        ("utc", "2026-04-02T00:00:00Z"),
+        ("date", "2026-04-02"),
+        ("invalid", "unknown"),
+        ("undated", ""),
+    ];
+    for (name, stamp) in notes.iter().rev() {
+        let mut text = format!("---\ntitle: {name}\nsource: manual-write\n");
+        if !stamp.is_empty() {
+            text.push_str(&format!("created_at: {stamp}\n"));
+        }
+        text.push_str("concepts: [time]\nfiles: [clock.rs]\n---\nNote.\n");
+        svc.write(&format!("facts/test/{name}.md"), &text, false)
+            .unwrap();
+    }
+
+    let mut expected = memory_summary(&svc, usize::MAX).unwrap();
+    assert_eq!(expected.total_memories, notes.len());
+    assert!(expected.total_bytes > 0);
+    assert_eq!(expected.top_concepts, [("time".into(), notes.len())]);
+    assert_eq!(expected.top_files, [("clock.rs".into(), notes.len())]);
+    let titles: Vec<_> = expected
+        .recent_memories
+        .iter()
+        .map(|entry| entry.title.as_str())
+        .collect();
+    assert_eq!(titles, notes.map(|(name, _)| name));
+
+    for limit in (0..=notes.len() + 1).rev() {
+        expected.recent_memories.truncate(limit);
+        let actual = memory_summary(&svc, limit).unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "recent_limit={limit}"
+        );
     }
 }
 
@@ -117,14 +242,24 @@ fn block_lists_count_each_literal_item_without_reading_body_lists() {
     let (_dir, svc) = service();
     svc.write(
         "notes/block.md",
-        "---\nconcepts:\n  - parser, writer\n  - rust\nfiles:\n  - src/a,b.rs\n  - notes\\memory.md\n---\nconcepts:\n  - body-only\n",
+        concat!(
+            "---\ntitle: \"Block list\"\nconcepts:\n  - parser, writer\n  - rust\n  - \"rust\"\n",
+            "files:\n  - src/a,b.rs\n  - notes\\memory.md\n",
+            "---\nconcepts:\n  - body-only\n",
+        ),
         false,
-    ).unwrap();
+    )
+    .unwrap();
     let summary = memory_summary(&svc, 10).unwrap();
+    assert_eq!(summary.recent_memories[0].title, "Block list");
     assert_eq!(
         rankings(&summary),
         (
-            BTreeMap::from([("parser, writer".into(), 1), ("rust".into(), 1)]),
+            BTreeMap::from([
+                ("parser, writer".into(), 1),
+                ("rust".into(), 1),
+                ("\"rust\"".into(), 1),
+            ]),
             BTreeMap::from([("src/a,b.rs".into(), 1), (r"notes\memory.md".into(), 1)]),
         )
     );
@@ -190,4 +325,67 @@ fn import_normalized_control_characters_remain_single_summary_entries() {
         );
         archive = memory_export(&destination, &ExportFilter::default()).unwrap();
     }
+}
+
+#[test]
+fn memory_sessions_select_recent_sessions_by_time_after_ama_import() {
+    use agent_memory::tools::session_history::memory_sessions;
+
+    let (_source_dir, source) = service();
+    let entries = [
+        ("older", "older", "2026-12-11T10:30:00+08:00"),
+        ("whole", "whole", "2026-12-11T02:40:00Z"),
+        ("fraction", "fraction", "2026-12-11T02:40:00.250Z"),
+        ("tie-z", "paired", "2026-12-11T02:40:00.250Z"),
+        ("tie-a", "paired", "2026-12-11T02:40:00.250Z"),
+        ("date-only", "date-only", "2026-12-11"),
+        ("undated", "undated", "unknown"),
+    ];
+    for (file, session_id, timestamp) in entries {
+        source
+            .write(
+                &format!("facts/summary/{file}.md"),
+                &format!(
+                    "---\ncategory: summary\nsource: session\nsession_id: {session_id}\ncreated_at: \"{timestamp}\"\n---\nNotes for {file}.\n"
+                ),
+                false,
+            )
+            .unwrap();
+    }
+    let archive = memory_export(&source, &ExportFilter::default()).unwrap();
+    let (_destination_dir, destination) = service();
+    let result = memory_import(&destination, &archive, ImportStrategy::Merge, false).unwrap();
+    assert!(result.contains("0 errors"), "{result}");
+
+    let latest: serde_json::Value =
+        serde_json::from_str(&memory_sessions(&destination, 1).unwrap()).unwrap();
+    assert_eq!(latest[0]["session_id"], "fraction");
+    assert_eq!(latest[0]["created_at"], "2026-12-11T02:40:00.250Z");
+    assert_eq!(latest.as_array().unwrap().len(), 1);
+
+    let all: Vec<serde_json::Value> =
+        serde_json::from_str(&memory_sessions(&destination, entries.len()).unwrap()).unwrap();
+    let sessions: Vec<_> = all
+        .iter()
+        .map(|entry| {
+            (
+                entry["session_id"].as_str().unwrap(),
+                entry["created_at"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            ("fraction", "2026-12-11T02:40:00.250Z"),
+            ("paired", "2026-12-11T02:40:00.250Z"),
+            ("paired", "2026-12-11T02:40:00.250Z"),
+            ("whole", "2026-12-11T02:40:00Z"),
+            ("older", "2026-12-11T10:30:00+08:00"),
+            ("date-only", "2026-12-11"),
+            ("undated", "unknown"),
+        ]
+    );
+    assert_eq!(all[1]["description"], "Notes for tie-a.");
+    assert_eq!(all[2]["description"], "Notes for tie-z.");
 }

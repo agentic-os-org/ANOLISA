@@ -100,7 +100,12 @@ fn main() -> Result<()> {
 fn early_enter_userns(config: &AppConfig) {
     use agent_memory::mount::linux_userns::LinuxUserNsMount;
     match config.memory.mount.strategy {
-        MountStrategyKind::Auto | MountStrategyKind::Userns => {
+        MountStrategyKind::Auto => {
+            if let Err(e) = LinuxUserNsMount::enter_auto() {
+                tracing::debug!("early unshare failed: {e}");
+            }
+        }
+        MountStrategyKind::Userns => {
             if let Err(e) = LinuxUserNsMount::enter() {
                 tracing::debug!("early unshare failed: {e}");
             }

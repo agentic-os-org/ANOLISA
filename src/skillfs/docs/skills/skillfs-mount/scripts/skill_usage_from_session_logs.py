@@ -19,7 +19,7 @@ import argparse
 import json
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -28,12 +28,16 @@ def load_config_workspaces(config_file: Path) -> dict:
     workspaces = {}
     if config_file.exists():
         try:
-            with open(config_file) as f:
+            with open(config_file, encoding="utf-8") as f:
                 config = json.load(f)
             agents = config.get("agents", {})
             for agent in agents.get("list", []):
+                if not isinstance(agent, dict):
+                    continue
                 agent_id = agent.get("id", "")
                 workspace = agent.get("workspace", "")
+                if not isinstance(agent_id, str) or not isinstance(workspace, str):
+                    continue
                 if agent_id and workspace:
                     workspaces[agent_id] = workspace
         except Exception as e:
@@ -97,8 +101,13 @@ _SHELL_WORD_DELIMITERS = " \t\n\r&|;()<>'\"`"
 _NAVIGATION = (".", "..")
 _GLOB_CHARS = "*?[]{}"
 
-_FALLBACK_SKILL = re.compile(r'skills/([^/\s&|;()<>"\x27`]+)')
-_DIRECT_SKILL = re.compile(r'/skills/([^/\s&|;()<>"\x27`]+)')
+_SKILL_PATH = r'skills/([^/\s&|;()<>"\x27`]+)'
+# A relative path starts a shell word or its assignment/option value
+# (e.g. --file=skills/web/patterns); elsewhere it needs a preceding slash.
+_FALLBACK_SKILL = re.compile(
+    rf"(?:/|(?:^|[{re.escape(_SHELL_WORD_DELIMITERS)}])(?:[\w.-]+=)?)" + _SKILL_PATH
+)
+_DIRECT_SKILL = re.compile("/" + _SKILL_PATH)
 
 
 def _is_named_skill(name: str, known: dict | None) -> bool:
@@ -211,25 +220,55 @@ def extract_skill_from_command_direct(command: str,
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 
+def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
+    args = item.get("arguments")
+    if not isinstance(args, dict):
+        return None
+
+    if item.get("name") == "read":
+        # A native read names one literal file, not a shell command. Only
+        # the entry file is evidence of loading a skill from this path.
+        path = args.get("path", args.get("file_path"))
+        if not isinstance(path, str) or "\0" in path:
+            return None
+        parts = path.rsplit("/", 3)
+        if len(parts) < 3 or parts[-3] != "skills" or parts[-1] != "SKILL.md":
+            return None
+        name = parts[-2]
+        if not name or name in _NAVIGATION or any(c in name for c in _GLOB_CHARS):
+            return None
+        return name
+
+    command = args.get("command")
+    if not isinstance(command, str):
+        return None
+    skill = find_skill_in_command(command, skill_paths)
+    return skill or extract_skill_from_command_direct(command, skill_paths)
+
+
 def parse_timestamp(ts) -> str:
+    if isinstance(ts, bool):
+        return "unknown"
     try:
         if isinstance(ts, str):
             dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
             return dt.strftime('%Y-%m-%d')
         elif isinstance(ts, (int, float)):
-            dt = datetime.fromtimestamp(ts / 1000)
+            dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
             return dt.strftime('%Y-%m-%d')
     except Exception:
         pass
     return "unknown"
 
 
-def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
+def analyze_session_file(
+    session_file: Path, configured_workspace: str | None = None
+) -> tuple[str, dict, dict]:
     by_skill = defaultdict(int)
     by_date = defaultdict(lambda: defaultdict(int))
     session_date = "unknown"
 
-    workspace = get_workspace_from_session(session_file)
+    workspace = get_workspace_from_session(session_file) or configured_workspace
     # ``None`` means "discovery could not answer"; an empty dict means it
     # answered and there are no skill directories.  The difference decides
     # whether a bare ``skills/<name>`` may be taken on shape alone.
@@ -249,7 +288,9 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                     continue
                 try:
                     data = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except (ValueError, RecursionError):
+                    # ValueError covers invalid UTF-8, JSON syntax and oversized
+                    # integers. Excessive nesting can raise RecursionError.
                     continue
 
                 # A non-object line (array/scalar) has no event fields; skip it
@@ -258,7 +299,8 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                     continue
 
                 ts = data.get("timestamp", "")
-                if ts:
+                # Unix timestamp zero is a date, even though it is falsy; ignore booleans.
+                if not isinstance(ts, bool) and (ts or ts == 0):
                     session_date = parse_timestamp(ts)
 
                 message = data.get("message", {})
@@ -271,24 +313,7 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                         if not isinstance(item, dict):
                             continue
                         if item.get("type") == "toolCall":
-                            args = item.get("arguments", {})
-                            if not isinstance(args, dict):
-                                continue
-                            command = args.get("command", "")
-
-                            # Only strings can be matched against skill paths;
-                            # a list/number/object command must not reach
-                            # re.search, which would abort the whole file and
-                            # drop every later valid skill call.
-                            if not isinstance(command, str):
-                                continue
-
-                            skill_name = find_skill_in_command(command, skill_paths)
-                            if not skill_name:
-                                skill_name = extract_skill_from_command_direct(
-                                    command, skill_paths
-                                )
-
+                            skill_name = _skill_from_tool_call(item, skill_paths)
                             if skill_name:
                                 by_skill[skill_name] += 1
                                 by_date[session_date][skill_name] += 1
@@ -304,11 +329,12 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
     agents_dir = logs_dir / "agents"
     config_file = logs_dir / "openclaw.json"
 
+    configured = load_config_workspaces(config_file)
     results = {
         "by_agent": defaultdict(lambda: defaultdict(int)),
         "by_date": defaultdict(lambda: defaultdict(int)),
         "by_session": [],
-        "workspaces": load_config_workspaces(config_file),
+        "workspaces": configured.copy(),
     }
 
     if not agents_dir.exists():
@@ -325,11 +351,13 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
         if not sessions_dir.exists():
             continue
 
-        session_files = list(sessions_dir.glob("*.jsonl"))
+        session_files = [path for path in sessions_dir.glob("*.jsonl") if path.is_file()]
         print(f"Analyzing agent '{agent_id}': {len(session_files)} session files")
 
         for session_file in session_files:
-            workspace, by_skill, by_date = analyze_session_file(session_file)
+            workspace, by_skill, by_date = analyze_session_file(
+                session_file, configured.get(agent_id)
+            )
 
             if workspace != "unknown" and agent_id not in results["workspaces"]:
                 results["workspaces"][agent_id] = workspace
@@ -438,7 +466,7 @@ def main():
             "by_date": {k: dict(v) for k, v in results["by_date"].items()},
             "by_session": results["by_session"],
         }
-        with open(args.output, "w") as f:
+        with open(args.output, "w", encoding="utf-8") as f:
             json.dump(output, f, indent=2, ensure_ascii=False)
         print(f"Report saved to: {args.output}")
 
@@ -447,4 +475,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

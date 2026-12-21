@@ -1,5 +1,6 @@
 //! Native callback normalization and response adoption, independent of service RPCs.
 
+use crate::adapter::catalog::{profile, ResultDelivery};
 use crate::{
     adapter::{self, Adapter, HookOutput},
     Exit, Result,
@@ -15,12 +16,63 @@ pub fn correlation_source(event: &Value) -> Option<&'static str> {
         .then_some(crate::adapters::claude_mcp::SOURCE)
 }
 
+/// Whether the public SDK can continue after an audited report-only observer fault.
+pub fn supports_sdk_observer_report(adapter: &str, event: &str) -> bool {
+    profile(adapter).is_some_and(|p| p.owns_result_failure(event))
+}
+
+/// Preserve command failure when the native bridge owns the final decision.
+pub fn propagate_failure(adapter: &str, event: &str) -> bool {
+    profile(adapter).is_some_and(|p| {
+        p.owns_result_failure(event) || p.additional_failure_events.contains(&event)
+    })
+}
+
 /// Whether the native bridge explicitly closes an abandoned event.
 pub fn supports_event_close(adapter: &str) -> bool {
     matches!(
         adapter,
         "sdk" | "agentscope" | "claude-sdk" | "hermes" | "openclaw" | "pi" | "qoder-sdk"
     )
+}
+
+/// Lifecycle callbacks use durable session, turn or operation receipts.
+pub fn lifecycle(event: &str) -> bool {
+    matches!(
+        event,
+        "compact.before" | "session.start" | "turn.stop" | "session.end"
+    )
+}
+
+/// Snapshot one native PreCompact command for every step in its observation chain.
+///
+/// Only command metadata crosses the Service boundary. A fresh operation ID
+/// distinguishes repeated compactions within the same native turn.
+pub fn pre_compact(input: &[u8]) -> Result<Value> {
+    let native: Value = serde_json::from_slice(input)?;
+    let trigger = match native["trigger"].as_str() {
+        Some("manual") => "manual",
+        Some("auto") => "automatic",
+        _ => "unknown",
+    };
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let mut snapshot = serde_json::json!({
+        "hook_event_name": native["hook_event_name"],
+        "cwd": native["cwd"],
+        "session_id": native["session_id"],
+        "compaction": {"id": id.trim(), "trigger": trigger},
+    });
+    for field in ["turn_id", "request_set_id"] {
+        if let Some(value) = native.get(field).filter(|value| !value.is_null()) {
+            snapshot[field] = value.clone();
+        }
+    }
+    Ok(snapshot)
+}
+
+/// These callbacks use durable receipts independent of the tool invocation ledger.
+pub fn uses_receipt(event: &str) -> bool {
+    lifecycle(event) || event == "model.before_request"
 }
 
 /// Normalize the callback and its optional completion frame without service state.
@@ -49,7 +101,7 @@ pub fn normalize(
     let mut normalized = adapter.normalize(context, event, &value)?;
     if event == "tool.after" && replacement {
         if let Some(projection) = crate::projection::project(adapter_id, &value) {
-            project_within_limit(&mut normalized, projection)?;
+            crate::projection::project_within_limit(&mut normalized, projection)?;
         }
     }
     if let Some(completion) = completion {
@@ -62,7 +114,7 @@ pub fn normalize(
         let snapshot: Value = serde_json::from_str(snapshot_input)?;
         let mut bound = adapter.normalize(context, event, &snapshot)?;
         if let Some(projection) = crate::projection::project(adapter_id, &snapshot) {
-            project_within_limit(&mut bound, projection)?;
+            crate::projection::project_within_limit(&mut bound, projection)?;
         }
         if completion["phase"] == "observation" {
             // Native completion uses policy aliases. Retain the original name
@@ -118,15 +170,169 @@ pub fn stops_before(adapter: &str, output: Option<&HookOutput>, on_error: &str) 
     }
 }
 
-fn project_within_limit(event: &mut Value, projection: Value) -> Result<()> {
-    event["tool"]["result_projection"] = projection;
-    if serde_json::to_vec(event)?.len() > aw_provider::MAX_MESSAGE_BYTES {
-        event["tool"]
-            .as_object_mut()
-            .ok_or("missing tool")?
-            .remove("result_projection");
+/// A selected strict replacement must withhold even if its Provider returns observe
+/// when normalization could not retain a complete result projection.
+pub fn unprojected_result(
+    adapter: &str,
+    on_error: &str,
+    replacement_step: bool,
+    has_projection: bool,
+    step_result: &Value,
+) -> Option<HookOutput> {
+    (adapter == "codex"
+        && on_error == "withhold_result"
+        && replacement_step
+        && !has_projection
+        && step_result["kind"] == "provider")
+        .then(codex_withheld)
+}
+
+/// Native PostToolUse decision for an unavailable Codex result.
+pub fn codex_withheld() -> HookOutput {
+    HookOutput {
+        exit: Exit::Code(0),
+        stdout: br#"{"continue":false,"reason":"AW result withheld"}"#.to_vec(),
+        stderr: Vec::new(),
     }
-    Ok(())
+}
+
+fn withheld_result() -> HookOutput {
+    HookOutput {
+        exit: Exit::Code(0),
+        stdout: br#"{"aw_withheld":true}"#.to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
+/// Adopt an audited failed replacement without returning any part of the unchecked result.
+/// A missing native disposition leaves the existing failure contract in force.
+fn replacement_failure(
+    adapter_id: &str,
+    native: &Value,
+    replacement_step: bool,
+    on_error: &str,
+    output: &Value,
+) -> Option<HookOutput> {
+    if !replacement_step
+        || on_error != "report"
+        || output["failure_action"] != on_error
+        || !recoverable_provider_fault(output)
+    {
+        return None;
+    }
+    match profile(adapter_id)?.result {
+        ResultDelivery::Withheld => Some(withheld_result()),
+        ResultDelivery::Codex => Some(codex_withheld()),
+        // Replace the whole envelope. Failure callbacks have no such native channel.
+        ResultDelivery::Qoder if native["hook_event_name"] == "PostToolUse" => Some(HookOutput {
+            exit: Exit::Code(0),
+            stdout: serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": "AW could not check the tool output. The tool already ran. Its result was withheld."
+            }})
+            .to_string()
+            .into_bytes(),
+            stderr: Vec::new(),
+        }),
+        _ => None,
+    }
+}
+
+fn transport_deadline(output: &Value) -> bool {
+    output["failure"] == "transport" && output["failure_detail"] == "deadline_exceeded"
+}
+
+/// Identifies completed Provider faults eligible for the configured failure action.
+pub fn recoverable_provider_fault(output: &Value) -> bool {
+    output["status"] == "error"
+        && output["kind"] == "provider"
+        && output["effects"] == serde_json::json!([])
+        && (matches!(
+            output["failure"].as_str(),
+            Some("exit" | "incomplete_input" | "provider" | "protocol")
+        ) || transport_deadline(output))
+}
+
+/// Delivery facts from the admitted route and the normalized event.
+pub struct StepDelivery<'a> {
+    /// Configured failure action.
+    pub on_error: &'a str,
+    /// Whether this step owns the result replacement.
+    pub replaces_result: bool,
+    /// Whether normalization retained the result projection.
+    pub has_projection: bool,
+    /// Whether this caller can continue after an audited observation fault.
+    pub report_observer: bool,
+}
+
+const STEP_FAILED: &str = "step execution failed; query the instance audit for metadata";
+
+impl StepDelivery<'_> {
+    /// Adopt a completed step consistently across bound, SDK and reloaded callbacks.
+    /// Transport failures stay with the caller that owns the native delivery boundary.
+    pub fn reply(
+        self,
+        adapter: &dyn Adapter,
+        adapter_id: &str,
+        event: &str,
+        native: &Value,
+        output: Value,
+        diagnostics: &mut dyn std::io::Write,
+    ) -> Result<HookOutput> {
+        if output["assurance"] == "best_effort"
+            && self.on_error == "report"
+            && output["status"] == "error"
+            && output["failure_action"] == "report"
+        {
+            // Stop before adapter-specific report handling can turn a failure into success.
+            // Native timeouts carry a null command result instead of Provider effects.
+            let native_timeout = output["kind"] == "native"
+                && output.get("native") == Some(&Value::Null)
+                && output.get("effects").is_none()
+                && transport_deadline(&output);
+            if !native_timeout && !recoverable_provider_fault(&output) {
+                return Err(STEP_FAILED.into());
+            }
+            writeln!(
+                diagnostics,
+                "AW optional step failed; see the instance audit"
+            )?;
+            return Ok(adapter.reply(false));
+        }
+        let replaces = event == "tool.after" && self.replaces_result;
+        if let Some(reply) =
+            replacement_failure(adapter_id, native, replaces, self.on_error, &output)
+        {
+            writeln!(diagnostics, "AW result withheld after replacement failure")?;
+            return Ok(reply);
+        }
+        if !replaces
+            && self.report_observer
+            && self.on_error == "report"
+            && output["failure_action"] == "report"
+            && recoverable_provider_fault(&output)
+        {
+            writeln!(diagnostics, "AW observer failed; see the instance audit")?;
+            return Ok(adapter.reply(false));
+        }
+        let withheld = unprojected_result(
+            adapter_id,
+            self.on_error,
+            replaces,
+            self.has_projection,
+            &output,
+        );
+        let reply = response(
+            adapter,
+            event,
+            self.on_error,
+            output,
+            adapter_id,
+            native,
+            diagnostics,
+        )?;
+        Ok(withheld.unwrap_or(reply))
+    }
 }
 
 /// Adopt a native or Provider response using the selected Agent dialect.
@@ -164,27 +370,41 @@ pub fn response(
     if output["status"] != "ok" {
         // Recoverable native dispositions require a completed, audited Provider fault. Scope/RPC,
         // native directive, cancellation and cleanup errors remain failures.
-        let provider_fault = output["status"] == "error"
-            && output["kind"] == "provider"
-            && output["effects"] == serde_json::json!([])
-            && (matches!(
-                output["failure"].as_str(),
-                Some("exit" | "incomplete_input" | "provider" | "protocol")
-            ) || (output["failure"] == "transport"
-                && output["failure_detail"] == "deadline_exceeded"));
-        if matches!(adapter_id, "pi" | "deepseek-harness")
+        let provider_fault = recoverable_provider_fault(&output);
+        if matches!(adapter_id, "pi" | "deepseek-harness" | "hermes" | "sdk")
             && provider_fault
             && event == "tool.after"
             && on_error == "withhold_result"
             && output["failure_action"] == on_error
         {
-            return Ok(HookOutput {
-                exit: Exit::Code(0),
-                stdout: serde_json::to_vec(&serde_json::json!({"aw_withheld": true}))?,
-                stderr: Vec::new(),
-            });
+            return Ok(withheld_result());
+        }
+        if uses_receipt(event) && provider_fault && output["failure_action"] == on_error {
+            writeln!(
+                diagnostics,
+                "AW {event} check failed; see the instance audit"
+            )?;
+            return Ok(adapter.reply(on_error == "block"));
+        }
+        if adapter_id == "codex" && provider_fault && output["failure_action"] == on_error {
+            writeln!(
+                diagnostics,
+                "aw hook failed: see the instance audit for the Codex Provider fault"
+            )?;
+            if event == "tool.after" && on_error == "withhold_result" {
+                return Ok(codex_withheld());
+            }
+            return Ok(adapter.reply(on_error == "block"));
         }
         let claude_fault = adapter_id == "claude-sdk" && provider_fault;
+        if claude_fault
+            && event == "tool.before"
+            && on_error == "block"
+            && output["failure_action"] == "block"
+            && output["execution_failed"] == true
+        {
+            return Err(crate::Error::ProviderCheckFailed);
+        }
         if claude_fault && event == "input.submit" && output["failure_action"] == on_error {
             writeln!(
                 diagnostics,
@@ -192,7 +412,8 @@ pub fn response(
             )?;
             return Ok(adapter.reply(on_error == "block"));
         }
-        if (adapter_id == "pi" || claude_fault)
+        let sdk_fault = adapter_id == "sdk" && provider_fault;
+        if (adapter_id == "pi" || claude_fault || sdk_fault)
             && on_error == "report"
             && output["failure_action"] == "report"
             && event == "tool.after"
@@ -206,7 +427,16 @@ pub fn response(
             .ok();
             return Ok(adapter.reply(false));
         }
-        return Err("step execution failed; query the instance audit for metadata".into());
+        return Err(STEP_FAILED.into());
+    }
+    if adapter_id == "hermes"
+        && event == "tool.after"
+        && on_error == "withhold_result"
+        && native["tool_name"] == "tool_call"
+    {
+        // Hermes unwraps individual calls. A remaining connector batch exposes
+        // one history entry and cannot prove per-tool result selection.
+        return Ok(withheld_result());
     }
     if output["kind"] == "skipped" {
         if output["effects"] != serde_json::json!([])
@@ -236,6 +466,19 @@ pub fn response(
         {
             return Err("native callback cannot attest checked input".into());
         }
+        if adapter_id == "hermes" && event == "tool.after" {
+            if serde_json::from_slice::<Value>(&stdout).is_ok_and(|value| {
+                value.get("aw_replacement").is_some() || value.get("aw_withheld").is_some()
+            }) {
+                return Err("native callback cannot attest a Hermes result directive".into());
+            }
+            // Hermes post observers have no native result mutation contract.
+            return Ok(HookOutput {
+                exit,
+                stdout: b"{}".to_vec(),
+                stderr,
+            });
+        }
         let sdk_before = matches!(adapter_id, "claude-sdk" | "qoder-sdk") && event == "tool.before";
         // Validate before success so fail-closed vetoes use the existing event closure.
         if sdk_before {
@@ -261,6 +504,17 @@ pub fn response(
             let specific = &value["hookSpecificOutput"];
             if specific["hookEventName"] == "PreToolUse" && specific["permissionDecision"] == "deny"
             {
+                if adapter_id == "claude-sdk"
+                    && (specific
+                        .get("permissionDecisionReason")
+                        .is_some_and(|v| !v.is_string())
+                        || specific
+                            .get("additionalContext")
+                            .is_some_and(|v| !v.is_string())
+                        || specific.get("updatedInput").is_some_and(|v| !v.is_object()))
+                {
+                    return Err("invalid_native_response".into());
+                }
                 let mut reply = adapter.reply(true);
                 if let Some(reason) = specific["permissionDecisionReason"]
                     .as_str()
@@ -309,9 +563,20 @@ pub fn response(
             effect["text"].as_str().ok_or("missing replacement text")?,
         );
     }
+    if effects.iter().any(|effect| effect["type"] == "ask") {
+        return Err("unresolved approval".into());
+    }
     let blocked = effects.iter().any(|effect| effect["type"] == "block");
     if blocked {
-        if !matches!(event, "input.submit" | "tool.before" | "security.violation") {
+        if !matches!(
+            event,
+            "permission.request"
+                | "input.submit"
+                | "tool.before"
+                | "security.violation"
+                | "model.before_request"
+                | "turn.stop"
+        ) {
             return Err("block requires an admitted blocking event".into());
         }
         let mut reply = adapter.reply(true);
@@ -360,337 +625,29 @@ pub fn readiness_degraded(adapter: &str, reason: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn withholding_allows_success_and_propagates_execution_failure() {
-        let adapter = adapter::select("qwenpaw").unwrap();
-        let success = json!({"kind":"skipped", "status":"ok", "effects":[],
-            "failure":null, "failure_action":null, "call":{"process":null}});
-        let response_for = |event, output| {
-            response(
-                adapter,
-                event,
-                "withhold_result",
-                output,
-                "qwenpaw",
-                &json!({}),
-                &mut Vec::new(),
-            )
-        };
-        assert!(matches!(
-            response_for("tool.after", success.clone()).unwrap().exit,
-            Exit::Code(0)
-        ));
-        assert!(response_for("tool.before", success).is_err());
-        assert!(response_for(
-            "tool.after",
-            json!({"status":"error",
-            "failure":"provider", "failure_action":"withhold_result"})
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn report_faults_return_a_neutral_reply_for_pi_and_claude() {
-        let adapter = adapter::select("pi").unwrap();
-        let fault = json!({"kind":"provider", "status":"error",
-            "failure":"provider", "failure_action":"report",
-            "effects":[], "call":{"process":null}});
-        let mut diagnostics = Vec::new();
-        let output = response(
-            adapter,
-            "tool.after",
-            "report",
-            fault,
-            "pi",
-            &json!({"tool_call":{"name":"read_file","input":"{}"},
-                "tool_response":{"content":[{"type":"text","text":"original"}]}}),
-            &mut diagnostics,
-        )
-        .unwrap();
-        assert!(matches!(output.exit, Exit::Code(0)));
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
-        let claude = adapter::select("claude-sdk").unwrap();
-        for failure in [
-            "exit",
-            "incomplete_input",
-            "provider",
-            "protocol",
-            "transport",
-        ] {
-            let fault = json!({"kind":"provider", "status":"error",
-                "failure":failure, "failure_action":"report", "effects":[],
-                "failure_detail":"deadline_exceeded"});
-            let output = response(
-                claude,
-                "tool.after",
-                "report",
-                fault.clone(),
-                "claude-sdk",
-                &json!({}),
-                &mut Vec::new(),
-            )
-            .unwrap();
-            assert!(matches!(output.exit, Exit::Code(0)));
-            assert!(output.stdout.is_empty());
-            for (key, value) in [
-                ("failure_action", json!("block")),
-                ("failure_action", json!("withhold_result")),
-                ("status", json!("unknown")),
-                ("kind", json!("native")),
-                ("effects", json!([{"type":"block"}])),
-                ("failure", json!("native_environment")),
-                ("failure", json!("unknown")),
-            ] {
-                let mut invalid = fault.clone();
-                invalid[key] = value;
-                assert!(response(
-                    claude,
-                    "tool.after",
-                    "report",
-                    invalid,
-                    "claude-sdk",
-                    &json!({}),
-                    &mut Vec::new()
-                )
-                .is_err());
-            }
-            for (event, action) in [("tool.before", "report"), ("tool.after", "block")] {
-                assert!(response(
-                    claude,
-                    event,
-                    action,
-                    fault.clone(),
-                    "claude-sdk",
-                    &json!({}),
-                    &mut Vec::new()
-                )
-                .is_err());
-            }
-        }
-        for detail in [
-            Value::Null,
-            json!("cancelled"),
-            json!("cleanup"),
-            json!("other"),
-        ] {
-            assert!(response(
-                claude,
-                "tool.after",
-                "report",
-                json!({
-                    "kind":"provider", "status":"error", "failure":"transport",
-                    "failure_detail":detail, "failure_action":"report", "effects":[]
-                }),
-                "claude-sdk",
-                &json!({}),
-                &mut Vec::new()
-            )
-            .is_err());
-        }
-        // Before-tool and block/withhold faults stay fail-closed.
-        let mut diagnostics = Vec::new();
-        assert!(response(
-            adapter,
-            "tool.before",
-            "report",
-            json!({"status":"error", "failure":"provider", "failure_action":"report"}),
-            "pi",
-            &json!({}),
-            &mut diagnostics,
-        )
-        .is_err());
-        for (event, on_error) in [("tool.after", "block"), ("tool.after", "withhold_result")] {
-            let mut diagnostics = Vec::new();
-            assert!(response(
-                adapter,
-                event,
-                on_error,
-                json!({"status":"error", "failure":"provider", "failure_action":on_error}),
-                "pi",
-                &json!({}),
-                &mut diagnostics,
-            )
-            .is_err());
-        }
-    }
-
-    #[test]
-    fn skipped_steps_are_neutral_for_every_adapter_and_both_tool_events() {
-        let skipped = json!({"kind":"skipped", "status":"ok", "effects":[],
-            "failure":null, "failure_action":null, "call":{"process":null}});
-        for profile in adapter::catalog::PROFILES {
-            for event in ["tool.before", "tool.after"] {
-                let native = json!({"tool_result":{"text":"original", "isError":true},
-                    "permissionDecision":"deny"});
-                let mut diagnostics = Vec::new();
-                let output = response(
-                    profile.adapter,
-                    event,
-                    "block",
-                    skipped.clone(),
-                    profile.name,
-                    &native,
-                    &mut diagnostics,
-                )
-                .unwrap();
-                let neutral = profile.adapter.reply(false);
-                assert_eq!(output.stdout, neutral.stdout, "{} {event}", profile.name);
-                assert_eq!(output.stderr, neutral.stderr);
-                assert!(matches!(output.exit, Exit::Code(0)));
-                assert!(!stops_before(profile.name, Some(&output), "block"));
-                assert!(diagnostics.is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn malformed_skip_responses_cannot_hide_effects_failures_or_processes() {
-        let skipped = json!({"kind":"skipped", "status":"ok", "effects":[],
-            "failure":null, "failure_action":null, "call":{"process":null}});
-        for (pointer, value) in [
-            ("/effects", json!([{"type":"block"}])),
-            ("/effects", json!(null)),
-            ("/status", json!("error")),
-            ("/failure", json!("transport")),
-            ("/failure_action", json!("block")),
-            ("/call/process", json!({"exit_code":0})),
-            ("/call", json!({})),
-        ] {
-            let mut invalid = skipped.clone();
-            *invalid.pointer_mut(pointer).unwrap() = value;
-            assert!(
-                response(
-                    adapter::select("qoder").unwrap(),
-                    "tool.before",
-                    "report",
-                    invalid,
-                    "qoder",
-                    &Value::Null,
-                    &mut Vec::new()
-                )
-                .is_err(),
-                "{pointer}"
-            );
-        }
-        let mut invalid = skipped;
-        invalid["native"] = Value::Null;
-        assert!(response(
-            adapter::select("qoder").unwrap(),
-            "tool.before",
-            "report",
-            invalid,
-            "qoder",
-            &Value::Null,
-            &mut Vec::new()
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn pi_early_close_uses_json_denial_even_with_report_errors() {
-        let adapter = adapter::select("pi").unwrap();
-        assert!(stops_before("pi", Some(&adapter.reply(true)), "report"));
-        assert!(!stops_before("pi", Some(&adapter.reply(false)), "block"));
-        assert!(stops_before("pi", None, "block"));
-        assert!(!stops_before("pi", None, "report"));
-    }
-
-    #[test]
-    fn openclaw_early_close_matches_native_terminal_and_failure_results() {
-        for on_error in ["block", "report"] {
-            for (stdout, expected) in [
-                ("", false),
-                (" \u{feff} ", false),
-                ("{}", false),
-                (r#"{"block":false}"#, false),
-                (r#"{"block":true}"#, true),
-                (r#"{"block":0}"#, false),
-                (r#"{"block":""}"#, false),
-                (r#"{"block":"native veto"}"#, true),
-                (r#"{"block":[]}"#, true),
-                ("invalid", on_error == "block"),
-                ("null", on_error == "block"),
-                ("[]", on_error == "block"),
-            ] {
-                let output = HookOutput {
-                    exit: Exit::Code(0),
-                    stdout: stdout.as_bytes().to_vec(),
-                    stderr: Vec::new(),
-                };
-                assert_eq!(stops_before("openclaw", Some(&output), on_error), expected);
-            }
-            for exit in [Exit::Code(1), Exit::Code(2), Exit::Signal(15)] {
-                let output = HookOutput {
-                    exit,
-                    stdout: br#"{"block":true}"#.to_vec(),
-                    stderr: Vec::new(),
-                };
-                assert_eq!(
-                    stops_before("openclaw", Some(&output), on_error),
-                    on_error == "block"
-                );
-            }
-            assert_eq!(
-                stops_before("openclaw", None, on_error),
-                on_error == "block"
-            );
-        }
-    }
-
-    #[test]
-    fn sdk_early_close_preserves_denial_exit_and_failure_policy() {
-        for adapter in ["agentscope", "claude-sdk", "qwenpaw", "qoder-sdk"] {
-            for (exit, on_error, expected) in [
-                (Exit::Code(0), "block", false),
-                (Exit::Code(0), "report", false),
-                (Exit::Code(2), "block", true),
-                (Exit::Code(2), "report", true),
-                (Exit::Code(1), "block", true),
-                (Exit::Code(1), "report", false),
-                (Exit::Signal(15), "block", true),
-                (Exit::Signal(15), "report", false),
-            ] {
-                let result = HookOutput {
-                    exit,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                };
-                assert_eq!(stops_before(adapter, Some(&result), on_error), expected);
-            }
-            assert!(stops_before(adapter, None, "block"));
-            assert!(!stops_before(adapter, None, "report"));
-        }
-    }
-
-    #[test]
-    fn agentscope_native_output_reaches_the_bridge_without_decoding() {
-        let adapter = adapter::select("agentscope").unwrap();
-        for stdout in [
-            b"{\"action\":\"ask\"}".to_vec(),
-            b"\xef\xbb\xbf{\"action\":\"approve\"}".to_vec(),
-            b"\xff\xfe{\x00}\x00".to_vec(),
-        ] {
-            let output = json!({"status": "ok", "kind": "native", "native": {
-                "stdout": stdout, "stderr": [], "exit_code": 0, "signal": null}});
-            let reply = response(
-                adapter,
-                "tool.before",
-                "block",
-                output,
-                "agentscope",
-                &Value::Null,
-                &mut Vec::new(),
-            )
-            .unwrap();
-            assert_eq!(reply.stdout, stdout);
-            assert!(matches!(reply.exit, Exit::Code(0)));
-        }
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod strict_tests;
+
+#[cfg(test)]
+mod compact_tests {
+    use super::pre_compact;
+    use serde_json::json;
+
+    #[test]
+    fn command_attempts_have_distinct_ids_and_only_forward_metadata() {
+        let input = br#"{"hook_event_name":"PreCompact","cwd":"/work","session_id":"s",
+            "trigger":"auto","turn_id":"t","custom_instructions":"private",
+            "transcript_path":"/private","compaction":{"id":"supplied"}}"#;
+        let first = pre_compact(input).unwrap();
+        let second = pre_compact(input).unwrap();
+        let id = &first["compaction"]["id"];
+        assert_ne!(id, &second["compaction"]["id"]);
+        assert_eq!(
+            first,
+            json!({"hook_event_name":"PreCompact","cwd":"/work",
+            "session_id":"s","turn_id":"t","compaction":{"id":id,"trigger":"automatic"}})
+        );
+    }
+}

@@ -13,6 +13,9 @@ readonly _COSH_MARKER_TOKEN="$COSH_MARKER_TOKEN"
 unset COSH_MARKER_TOKEN 2>/dev/null || true
 export COSH_SESSION_ID="${COSH_SESSION_ID:-cosh-osc-$$}"
 export COSH_POC_PS1="${COSH_POC_PS1:-cosh-osc$ }"
+# Oversized lines bypass marker routing/scrub scans (#10317): bash-level
+# classification and secret regexes grow superlinearly and freeze input.
+_COSH_MAX_ROUTE_LINE_CHARS=16384
 # Login replay order: the system profile runs before the baseline handler
 # capture, the user's own login files after it. A real-login-identity session
 # starts Bash in posix mode, where the shell itself reads no startup files, so
@@ -87,6 +90,7 @@ _COSH_USER_HISTORY_ENABLED=0
 [[ -o history ]] && _COSH_USER_HISTORY_ENABLED=1
 set +o history
 _COSH_AT_PROMPT=0
+_COSH_LEGACY_BASH_READLINE=$(( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2 && BASH_VERSINFO[1] < 4 ))
 _COSH_ATTEMPT_GENERATION=0
 _COSH_ATTEMPT_ACTIVE=0
 _COSH_ATTEMPT_INPUT=
@@ -109,7 +113,7 @@ _cosh_apply_internal_recovery() {
   stty echo icanon isig iexten opost 2>/dev/null || true
 }
 # Shell variables cannot represent NUL; escape every representable C0 byte and DEL.
-_cosh_json_escape() {
+_cosh_json_escape_var() {
   local value="$1"
   value=${value//\\/\\\\}
   value=${value//\"/\\\"}
@@ -144,7 +148,44 @@ _cosh_json_escape() {
   value=${value//$'\037'/\\u001f}
   value=${value//$'\t'/\\t}
   value=${value//$'\177'/\\u007f}
-  printf '%s' "$value"
+  _COSH_JSON_ESCAPE_RESULT="$value"
+}
+_cosh_json_escape() {
+  _cosh_json_escape_var "$1"
+  printf '%s' "$_COSH_JSON_ESCAPE_RESULT"
+}
+_cosh_memory_overage() {
+  # Membership can change while the session runs (systemd applying MemoryHigh to
+  # a live scope, systemd-run --scope, supervisors migrating pids), so resolve it
+  # on every probe instead of caching the first answer for the process lifetime.
+  local dir="${_COSH_CGROUP_DIR:-}"
+  if [[ -z "$dir" ]]; then
+    local line="" rel=""
+    if [[ -r /proc/self/cgroup ]]; then
+      { IFS= read -r line < /proc/self/cgroup; } 2>/dev/null || true
+    fi
+    rel="${line#0::}"
+    if [[ "$rel" == /* && "$rel" != "/" && -r "/sys/fs/cgroup${rel}/memory.high" ]]; then
+      dir="/sys/fs/cgroup${rel}"
+    else
+      return 1
+    fi
+  fi
+  [[ "$dir" != none ]] || return 1
+  local current="" high=""
+  IFS= read -r current < "$dir/memory.current" 2>/dev/null || return 1
+  IFS= read -r high < "$dir/memory.high" 2>/dev/null || return 1
+  [[ "$high" != max ]] || return 1
+  (( current > high ))
+}
+_cosh_emit_throttled_precmd() {
+  local exit_status="${1:-0}"
+  _cosh_json_escape_var "${_COSH_MARKER_TOKEN}"
+  local token="$_COSH_JSON_ESCAPE_RESULT"
+  _cosh_json_escape_var "$PWD"
+  local cwd="$_COSH_JSON_ESCAPE_RESULT"
+  printf '\033]1337;COSH;{"e":"p","t":"%s","c":"%s","pc":"%s","s":%s%s}\a' \
+    "$token" "$cwd" "$cwd" "$exit_status" "${2-}"
 }
 _cosh_native_history_file_path() {
   if [[ -n "${COSH_SHELL_ISOLATED:-}" || -z "${HISTFILE:-}" ]]; then
@@ -160,7 +201,8 @@ _cosh_native_history_file_path() {
   if [[ "$history_file" != /* ]]; then
     return 1
   fi
-  if printf '%s' "$history_file" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  local LC_ALL=C
+  if [[ "$history_file" =~ [[:cntrl:]] ]]; then
     return 1
   fi
   printf '%s' "$history_file"
@@ -205,26 +247,63 @@ _cosh_native_history_file_fragment() {
   printf ',\"h\":\"%s\"' "$(_cosh_json_escape "$history_file")"
 }
 _cosh_now_ms() {
-  date +%s000
+  if [[ -n "${EPOCHREALTIME-}" ]]; then
+    local digits=${EPOCHREALTIME/./}
+    printf '%s' "${digits:0:13}"
+  else
+    date +%s000
+  fi
 }
 _cosh_history_entry() {
+  _cosh_capture_history_entry
+  printf '%s' "$_COSH_HISTORY_ENTRY_RESULT"
+}
+_cosh_capture_history_entry() {
   local saved_fmt="${HISTTIMEFORMAT-}"
   HISTTIMEFORMAT=
-  local entry
-  entry="$(builtin history 1 2>/dev/null)"
+  local scratch="${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.scrub"
+  local line entry=""
+  if builtin history 1 > "$scratch" 2>/dev/null; then
+    while IFS= read -r line; do
+      entry+="$line"$'\n'
+    done < "$scratch"
+    entry="${entry%$'\n'}"
+  fi
   HISTTIMEFORMAT="$saved_fmt"
-  printf '%s' "$entry"
+  _COSH_HISTORY_ENTRY_RESULT="$entry"
 }
 _cosh_history_no() {
-  printf '%s' "$1" | sed -E 's/^[[:space:]]*([0-9]+).*/\1/'
+  _cosh_history_no_var "$1"
+  printf '%s' "$_COSH_HISTORY_NO_RESULT"
+}
+_cosh_history_no_var() {
+  # The history number is the leading integer of the entry; read it from a
+  # bounded metadata prefix. Preserve a multi-line continuation, but avoid the
+  # superlinear quoted-literal prefix removal (${1#"$first_line"}) that froze
+  # giant single-line entries (#10317): an unquoted glob to the first newline
+  # is linear, and a single-line entry skips the continuation entirely.
+  local prefix="${1:0:64}"
+  if [[ "$prefix" =~ ^[[:space:]]*([0-9]+) ]]; then
+    if [[ "$1" == *$'\n'* ]]; then
+      _COSH_HISTORY_NO_RESULT="${BASH_REMATCH[1]}"$'\n'"${1#*$'\n'}"
+    else
+      _COSH_HISTORY_NO_RESULT="${BASH_REMATCH[1]}"
+    fi
+  else
+    _COSH_HISTORY_NO_RESULT=""
+  fi
 }
 _cosh_history_command_from_entry() {
-  local saved_fmt="${HISTTIMEFORMAT-}"
-  HISTTIMEFORMAT=
-  local entry
-  entry="$(builtin history 1 2>/dev/null)"
-  HISTTIMEFORMAT="$saved_fmt"
-  printf '%s' "$entry" | sed -E 's/^[[:space:]]*[0-9]+[[:space:]]*//'
+  _cosh_capture_history_entry
+  _cosh_history_command_var "$_COSH_HISTORY_ENTRY_RESULT"
+  printf '%s' "$_COSH_HISTORY_COMMAND_RESULT"
+}
+_cosh_history_command_var() {
+  local entry="$1"
+  if [[ "$entry" =~ ^[[:space:]]*[0-9]+[[:space:]]* ]]; then
+    entry="${entry:${#BASH_REMATCH[0]}}"
+  fi
+  _COSH_HISTORY_COMMAND_RESULT="$entry"
 }
 _cosh_last_preexec_history_no() {
   local history_no="${_COSH_LAST_PREEXEC_HISTORY_NO:-}"
@@ -246,12 +325,46 @@ _cosh_remember_preexec_history_no() {
   printf '%s\n' "$history_no" > "$state_file" 2>/dev/null || true
 }
 _cosh_command_has_secret() {
+  local input="$1"
+  # `complete` scans the whole line (used by the history scrub on non-current
+  # oversized entries, where a mid-gap credential must still be caught); the
+  # default bounded head+tail window keeps the interactive input path cheap.
+  if [[ "${2:-bounded}" != complete ]]; then
+    local secret_scan_limit=${_COSH_MAX_ROUTE_LINE_CHARS:-16384}
+    if (( ${#input} > secret_scan_limit )); then
+      local secret_tail_offset=$(( ${#input} - 8192 ))
+      input="${input:0:8192}${input:$secret_tail_offset:8192}"
+    fi
+  fi
+  local _COSH_SECRET_PREFILTER_INPUT="$input"
+  if [[ "$input" == *[\'\"\\]* ]]; then
+    _COSH_SECRET_PREFILTER_INPUT="${_COSH_SECRET_PREFILTER_INPUT//\\/}"
+    _COSH_SECRET_PREFILTER_INPUT="${_COSH_SECRET_PREFILTER_INPUT//\'/}"
+    _COSH_SECRET_PREFILTER_INPUT="${_COSH_SECRET_PREFILTER_INPUT//\"/}"
+  fi
+  local _COSH_SECRET_CANDIDATE=0
+  local _COSH_NOCASEMATCH_RESTORE=0
+  if ! shopt -q nocasematch; then
+    shopt -s nocasematch
+    _COSH_NOCASEMATCH_RESTORE=1
+  fi
+  case "$_COSH_SECRET_PREFILTER_INPUT" in
+    *eyj*|*"://"*|*bearer*|*gh*|*sk*|*glpat*|*npm_*|*hf_*|*aiza*|*xox*|*ltai*|*akia*|*asia*|*key*|*secret*|*token*|*pass*|*cookie*|*auth*)
+      _COSH_SECRET_CANDIDATE=1
+      ;;
+  esac
+  (( _COSH_NOCASEMATCH_RESTORE == 1 )) && shopt -u nocasematch
+  (( _COSH_SECRET_CANDIDATE == 1 )) || return 1
+  local lower
+  if (( BASH_VERSINFO[0] >= 4 )); then
+    lower="${input,,}"
+  else
+    lower="$(printf '%s' "$input" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  fi
   local jwt_pattern='(^|[^A-Za-z0-9_])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}([^A-Za-z0-9_]|$)'
-  if [[ "$1" =~ $jwt_pattern ]]; then
+  if [[ "$input" =~ $jwt_pattern ]]; then
     return 0
   fi
-  local lower
-  lower="$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
   case "$lower" in
     *"-----begin "*"private key-----"*)
       return 0
@@ -269,11 +382,17 @@ _cosh_command_has_secret() {
   local alibaba_pattern='(^|[^a-z0-9_])ltai[a-z0-9]{12,32}([^a-z0-9_]|$)'
   local aws_pattern='(^|[^a-z0-9_])(akia|asia)[a-z0-9]{16}([^a-z0-9_]|$)'
   if [[ "$lower" =~ $bearer_pattern
-     || "$lower" =~ $url_password_pattern
      || "$lower" =~ $github_pattern
      || "$lower" =~ $opaque_pattern
      || "$lower" =~ $alibaba_pattern
      || "$lower" =~ $aws_pattern ]]; then
+    return 0
+  fi
+  # The URL-credential regex is near-quadratic on long letter runs: every
+  # letter is a candidate scheme start and the matcher walks the rest before
+  # finding no "://" (#10317). Gate it on a linear glob precheck so benign
+  # giant pastes without a scheme separator never enter it.
+  if [[ "$lower" == *"://"* && "$lower" =~ $url_password_pattern ]]; then
     return 0
   fi
 
@@ -288,8 +407,9 @@ _cosh_command_has_secret() {
   canonical_assignment_key+='password|passphrase|passwd|api[_-]?key|apikey|token|secret|'
   canonical_assignment_key+='authorization)'
   local assignment_value="['\"]?[^[:space:]]"
-  # Match canonical suffixes across complete shell assignment identifiers.
-  local canonical_assignment_pattern="(^|[^a-z0-9_-])['\"]?([a-z_][a-z0-9_]*)?${canonical_assignment_key}['\"]?[[:space:]]*(=|:)[[:space:]]*${assignment_value}"
+  # Match canonical suffixes across complete shell assignment identifiers,
+  # including the append operator (KEY+=value).
+  local canonical_assignment_pattern="(^|[^a-z0-9_-])['\"]?([a-z_][a-z0-9_]*)?${canonical_assignment_key}['\"]?[[:space:]]*\+?(=|:)[[:space:]]*${assignment_value}"
   local canonical_flag_pattern="(^|[^a-z0-9_-])--${canonical_assignment_key}([[:space:]]+|=)[[:space:]]*${assignment_value}"
   local cookie_key='(cookie|set[_-]?cookie)'
   local cookie_flag_pattern="(^|[^a-z0-9_-])--${cookie_key}([[:space:]]+|=)[[:space:]]*[^[:space:]]"
@@ -320,15 +440,55 @@ _cosh_command_has_secret() {
   fi
   return 1
 }
+_cosh_detect_secret_bounded() {
+  # Uniform bounded tri-state secret detection (#10317). The rule set and byte
+  # budget are identical for every record; size and source never select a
+  # different rule set or trigger an unbounded scan. Sets _COSH_SECRET_RESULT:
+  #   match      - a credential was found (definitive).
+  #   negative   - the whole record fit the budget and no credential matched.
+  #   incomplete - the record exceeded the budget; the bounded window matched
+  #                nothing, but the unexamined remainder may still hold a
+  #                credential. Such a negative must NOT authorize exposing the
+  #                original text.
+  local input="$1"
+  local budget=${_COSH_MAX_ROUTE_LINE_CHARS:-16384}
+  if (( ${#input} <= budget )); then
+    if _cosh_command_has_secret "$input" complete; then
+      _COSH_SECRET_RESULT=match
+    else
+      _COSH_SECRET_RESULT=negative
+    fi
+  else
+    if _cosh_command_has_secret "$input" bounded; then
+      _COSH_SECRET_RESULT=match
+    else
+      _COSH_SECRET_RESULT=incomplete
+    fi
+  fi
+}
 _cosh_scrub_sensitive_native_history() {
   [[ -o history ]] || return 0
-  local history_entry history_no command
-  history_entry="$(_cosh_history_entry)"
-  history_no="$(_cosh_history_no "$history_entry")"
-  command="$(_cosh_history_command_from_entry "$history_entry")"
+  _cosh_capture_history_entry
+  local history_entry="$_COSH_HISTORY_ENTRY_RESULT"
+  _cosh_history_no_var "$history_entry"
+  local history_no="$_COSH_HISTORY_NO_RESULT"
+  _cosh_history_command_var "$history_entry"
+  local command="$_COSH_HISTORY_COMMAND_RESULT"
   [[ -n "$history_no" && -n "$command" ]] || return 0
-  if _cosh_command_has_secret "$command"; then
-    builtin history -d "$history_no" 2>/dev/null || true
+  # Uniform bounded tri-state detection (#10317): every entry gets the same
+  # rules and byte budget; neither size nor source selects a slower scan or a
+  # length-based deletion. A detected credential is removed. A complete
+  # negative or an over-budget (incomplete) record is preserved — Cosh does not
+  # delete benign history it cannot fully verify, including under memory
+  # overage. Prompt-level cleanup is best-effort: a credential beyond the
+  # budget in an arbitrary-long record is not guaranteed to be caught here
+  # (Rust evidence redaction still covers marker/journal publication).
+  _cosh_detect_secret_bounded "$command"
+  if [[ "$_COSH_SECRET_RESULT" == match ]]; then
+    # `history -d` takes a position, not the multi-line identifier the number
+    # helper preserves for callers; use the leading number only so a
+    # within-budget multi-line secret entry is removable too.
+    builtin history -d "${history_no%%$'\n'*}" 2>/dev/null || true
   fi
 }
 _cosh_emit_marker() {
@@ -389,13 +549,14 @@ _cosh_emit_boundary_marker() {
   # The authenticated compact event is equivalent to precmd + prompt_ready;
   # omitted time and generation default in the parser. It is written directly
   # to the controlling terminal and never participates in Readline's PS1 width.
-  printf '\033]1337;COSH;{"e":"p","t":"%s","c":"%s","pc":"%s","s":%s%s%s}\a' \
+  printf '\033]1337;COSH;{"e":"p","t":"%s","c":"%s","pc":"%s","s":%s%s%s%s}\a' \
     "$(_cosh_json_escape "$_COSH_MARKER_TOKEN")" \
     "$(_cosh_json_escape "$PWD")" \
     "$(_cosh_json_escape "$physical_cwd")" \
     "$exit_status" \
     "$history_fragment" \
-    "$handoff_fragment"
+    "$handoff_fragment" \
+    "${2-}"
   local marker_status=$?
   (( restore_xtrace == 1 )) && set -x
   return "$marker_status"
@@ -404,6 +565,9 @@ _cosh_emit_intercept_marker() {
   local input="$1"
   local reason="$2"
   local top_level_missing="${3:-false}"
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    top_level_missing=false
+  fi
   local sensitive="${4:-false}"
   local restore_xtrace=0
   if [[ $- == *x* ]]; then
@@ -478,7 +642,20 @@ _cosh_guard_slash_submission() {
     restore_xtrace=1
     set +x
   fi
+  _cosh_refresh_ps0_for_memory_pressure true
   local input="$READLINE_LINE"
+  # Remember the accepted line so PS0 can prove which history entry belongs
+  # to this submission (Bash may exclude the real command via HISTIGNORE).
+  _COSH_SUBMITTED_LINE="$input"
+  # Oversized lines bypass the superlinear first-word/secret scans (#10317).
+  # The guard itself neither scans nor re-adds them. The prompt scrub applies
+  # the uniform bounded tri-state contract: it preserves an over-budget record
+  # unless the bounded window matches a credential (no length-based deletion),
+  # and Cosh only re-adds a recovered record on a complete negative.
+  if (( ${#input} > _COSH_MAX_ROUTE_LINE_CHARS )); then
+    (( restore_xtrace == 1 )) && set -x
+    return 0
+  fi
   if [[ "${1:-false}" == true && "$input" == ' '* ]]; then
     input="${input# }"
   fi
@@ -527,6 +704,11 @@ _cosh_guard_slash_submission() {
     "$_COSH_MARKER_TOKEN" > /dev/tty || true
   # The static no-op makes one replaceable native-history entry.
   READLINE_LINE='case $- in *x*) builtin set +x; builtin true __cosh_slash_guard__; builtin set -x ;; *) : ;; esac'
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    # A blank line leaves Bash's last-history-entry flag set. An ignorespace
+    # no-op clears it without displacing history before history -s.
+    READLINE_LINE=" $READLINE_LINE"
+  fi
   READLINE_POINT=${#READLINE_LINE}
   (( restore_xtrace == 1 )) && set -x
   return 0
@@ -545,6 +727,14 @@ _cosh_commit_pending_slash() {
   local sensitive="${_COSH_PENDING_SLASH_SENSITIVE:-false}"
   local history_entry history_no history_command
   unset _COSH_PENDING_SLASH_INPUT _COSH_PENDING_SLASH_SENSITIVE
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    if [[ "$sensitive" != true && -o history ]]; then
+      builtin history -s "$input" 2>/dev/null || true
+    fi
+    _COSH_ATTEMPT_GENERATION=$((_COSH_ATTEMPT_GENERATION + 1))
+    _cosh_emit_intercept_marker "$input" "slash" false "$sensitive" > /dev/tty
+    return $?
+  fi
   history_entry="$(_cosh_history_entry)"
   history_no="$(_cosh_history_no "$history_entry")"
   history_command="$(_cosh_history_command_from_entry "$history_entry")"
@@ -575,7 +765,12 @@ _cosh_commit_pending_recovery_history() {
   case "$input" in
     ' '*|$'\t'*) return 0 ;;
   esac
-  _cosh_command_has_secret "$input" && return 0
+  # Cosh only writes a recovered record into native history on a COMPLETE
+  # negative (#10317). A match is a credential; an incomplete (over-budget)
+  # result cannot establish the record is safe to keep, so fail closed and let
+  # Bash's own acceptance stand without a Cosh re-add.
+  _cosh_detect_secret_bounded "$input"
+  [[ "$_COSH_SECRET_RESULT" == negative ]] || return 0
 
   local history_entry history_no history_command
   history_entry="$(_cosh_history_entry)"
@@ -624,7 +819,9 @@ _cosh_is_pending_handoff_command() {
   if [[ -z "${COSH_HANDOFF_REQUEST_FILE:-}" || ! -f "$COSH_HANDOFF_REQUEST_FILE" ]]; then
     return 1
   fi
-  [[ "$(cat -- "$COSH_HANDOFF_REQUEST_FILE" 2>/dev/null)" == "$command" ]]
+  local handoff_request
+  handoff_request="$(<"$COSH_HANDOFF_REQUEST_FILE")"
+  [[ "$handoff_request" == "$command" ]]
 }
 _cosh_clear_handoff_request() {
   if [[ -n "${COSH_HANDOFF_REQUEST_FILE:-}" && -f "$COSH_HANDOFF_REQUEST_FILE" ]]; then
@@ -648,7 +845,7 @@ _cosh_load_handoff_token() {
   _COSH_HANDOFF_TOKEN=""
   if [[ -n "${COSH_HANDOFF_REQUEST_FILE:-}"
      && -f "${COSH_HANDOFF_REQUEST_FILE}.token" ]]; then
-    _COSH_HANDOFF_TOKEN="$(cat -- "${COSH_HANDOFF_REQUEST_FILE}.token" 2>/dev/null)" || _COSH_HANDOFF_TOKEN=""
+    _COSH_HANDOFF_TOKEN="$(<"${COSH_HANDOFF_REQUEST_FILE}.token")" || _COSH_HANDOFF_TOKEN=""
   fi
 }
 # Implicit-pager policy for one approved handoff. The sidecar file is written by
@@ -787,7 +984,12 @@ _cosh_prepare_staged_handoff() {
     builtin history -d "$history_no" 2>/dev/null || true
   fi
   display_command="$command"
-  if _cosh_command_has_secret "$command"; then
+  # Cosh publishes a handoff command's original text only on a COMPLETE
+  # negative (#10317). A match or an incomplete (over-budget) result fails
+  # closed to the redacted placeholder — the emitted preexec marker cannot be
+  # retracted by the later history scrub. The handoff token is loaded above.
+  _cosh_detect_secret_bounded "$command"
+  if [[ "$_COSH_SECRET_RESULT" != negative ]]; then
     display_command="<redacted sensitive command>"
   elif [[ -o history ]]; then
     builtin history -s "$command" 2>/dev/null || true

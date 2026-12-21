@@ -2,20 +2,29 @@
 //!
 //! Preserve diagnostics and unknown content while compacting recognized layout and retrievable progress.
 
+mod build_steps;
 mod classify;
+mod ctest;
 mod gradle;
 mod maven;
 mod pnpm;
+mod scope;
 mod template;
 mod trace;
+mod vitest;
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use tokenless_ccr::{RecoveryMethod, StashStore, StashWrite, compute_key, recovery_instruction};
 use tokenless_protocol::estimate_tokens;
 
 use crate::terminal_cleanup::clean_terminal;
-use classify::{BuildLogFormat, Evidence, LineRole, RoutineFamily, classify, format_evidence};
+use classify::{
+    BuildLogFormat, Evidence, LineRole, RoutineFamily, classify, format_evidence,
+    is_failure_mode_anchor,
+};
 use template::generic_progress_template;
 use trace::trace_regions;
 
@@ -23,8 +32,21 @@ const SAMPLE_LINES_PER_END: usize = 100;
 const SAMPLE_BYTES_PER_END: usize = 32 * 1024;
 const MIN_ROUTINE_RUN_LINES: usize = 9;
 const ROUTINE_EDGE_LINES: usize = 2;
-const MAX_OMISSION_BLOCKS: usize = 8;
+// Allow up to 24 omission blocks sorted by net savings rather than aborting at 8;
+// keeping top-24 bounds worst-case stash writes and recovery markers in one output.
+const MAX_OMISSION_BLOCKS: usize = 24;
 const GENERIC_TEMPLATE_MIN_LINES: usize = 9;
+
+/// Execution outcome context guiding build-log omission strictness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BuildLogMode {
+    /// Normal successful build or test output.
+    #[default]
+    Success,
+    /// Non-zero exit output carrying failure diagnostics; restricts omissions to
+    /// whitelisted routine families and preserves error, assertion, and caret anchors.
+    DiagnosticFailure,
+}
 
 struct LayoutEdit {
     start: usize,
@@ -84,15 +106,19 @@ pub struct BuildLogCompressor;
 
 impl BuildLogCompressor {
     /// Detects a supported build/test log using a bounded head-and-tail sample.
+    ///
+    /// Note that detection is mode-unaware (evaluates as `BuildLogMode::Success`);
+    /// generic-only logs may return `true` here yet yield a lossless-only or unchanged
+    /// outcome under `BuildLogMode::DiagnosticFailure`, where generic templates are disabled.
     #[must_use]
     pub fn detect(input: &str) -> bool {
-        detect_format(input).0.is_some()
+        detect_log(input).route.is_some()
     }
 
     /// Builds the smallest valid build-log candidate under the recovery policy.
     #[must_use]
     pub fn compress(&self, input: &str, stash: Option<&dyn StashStore>) -> BuildLogOutcome {
-        self.compress_with_recovery(input, stash, &RecoveryMethod::Shell)
+        self.compress_with_options(input, stash, &RecoveryMethod::Shell, BuildLogMode::Success)
     }
 
     /// Measures and renders omissions using the caller's actual recovery entry point.
@@ -103,6 +129,18 @@ impl BuildLogCompressor {
         stash: Option<&dyn StashStore>,
         recovery: &RecoveryMethod,
     ) -> BuildLogOutcome {
+        self.compress_with_options(input, stash, recovery, BuildLogMode::Success)
+    }
+
+    /// Measures and renders omissions using the caller's recovery entry point and execution mode.
+    #[must_use]
+    pub fn compress_with_options(
+        &self,
+        input: &str,
+        stash: Option<&dyn StashStore>,
+        recovery: &RecoveryMethod,
+        mode: BuildLogMode,
+    ) -> BuildLogOutcome {
         let cleaned = clean_terminal(input);
         let cleanup_changed = cleaned != input;
         let mut lossless_operations = cleanup_changed
@@ -110,103 +148,62 @@ impl BuildLogCompressor {
             .into_iter()
             .collect::<Vec<_>>();
         let store = stash.filter(|_| recovery.is_available());
-        let (Some(mut format), sample) = detect_format(&cleaned) else {
+        let detected = detect_log_with_mode(&cleaned, mode);
+        let Some(route) = detected.route else {
             return lossless_outcome(cleaned, lossless_operations, Vec::new(), 0);
         };
-        if !matches!(
-            format,
-            BuildLogFormat::Pnpm | BuildLogFormat::Maven | BuildLogFormat::Gradle
-        ) && store.is_none()
-        {
+        if matches!(route, DetectedRoute::Scored(_)) && store.is_none() {
             return lossless_outcome(cleaned, lossless_operations, Vec::new(), 0);
         }
 
         let lines = cleaned.split_inclusive('\n').collect::<Vec<_>>();
-        // Preserve already-compacted Gradle results as terminal even when an
-        // oversized preamble pushes the template header out of the sample window.
-        if !matches!(
-            format,
-            BuildLogFormat::Pnpm | BuildLogFormat::Maven | BuildLogFormat::Gradle
-        ) && gradle::is_compacted(&lines)
-        {
-            format = BuildLogFormat::Gradle;
+        // Stage 0: preserve already-compacted scoped results as terminal on scored routes even
+        // when an oversized preamble pushes the template header out of the sample window.
+        // Stage 1 routes enforce their own same-dialect compacted guards without cross-dialect vetoes.
+        if matches!(route, DetectedRoute::Scored(_)) && has_scoped_compacted_header(&lines) {
+            return lossless_outcome(cleaned, lossless_operations, Vec::new(), 0);
         }
-        let (maven_layouts, gradle_layouts) = match format {
-            BuildLogFormat::Maven => (maven::plan(&lines), Vec::new()),
-            BuildLogFormat::Gradle => (Vec::new(), gradle::plan(&lines)),
-            _ => (Vec::new(), Vec::new()),
-        };
-        let mut maven_transfers = Vec::new();
-        if format == BuildLogFormat::Maven
-            && maven_layouts.is_empty()
-            && !maven::is_compacted(&lines)
-            && store.is_some()
-        {
-            // No-edit Maven results retain anchored Generic recovery, plus verified
-            // transfers that remain inside an active Maven scope.
-            if is_anchored(&sample) {
-                maven_transfers = maven::scoped_transfers(&lines);
-            }
-            if let Some(generic) = detect_generic(&sample) {
-                format = generic;
-            } else if maven_transfers.iter().filter(|&&ok| ok).count() >= GENERIC_TEMPLATE_MIN_LINES
-            {
-                format = BuildLogFormat::Generic;
-            }
-        } else if format == BuildLogFormat::Gradle
-            && gradle_layouts.is_empty()
-            && !gradle::is_compacted(&lines)
-            && store.is_some()
-            && let Some(generic) = detect_generic(&sample)
-        {
-            format = generic;
-        }
+
         let stripped = lines
             .iter()
             .map(|line| line.trim_end_matches('\n').to_owned())
             .collect::<Vec<_>>();
-        let (mut roles, run_starts, mut layouts) = if format == BuildLogFormat::Pnpm {
-            let plan = pnpm::plan(&lines);
-            (plan.roles, plan.run_starts, plan.layouts)
-        } else if format == BuildLogFormat::Maven {
-            (
-                vec![LineRole::Summary; lines.len()],
-                HashSet::new(),
-                maven_layouts,
-            )
-        } else if format == BuildLogFormat::Gradle {
-            (
-                vec![LineRole::Summary; lines.len()],
-                HashSet::new(),
-                gradle_layouts,
-            )
-        } else {
-            let templates = dominant_generic_templates(format, &stripped);
-            (
-                stripped
-                    .iter()
-                    .enumerate()
-                    .map(|(index, line)| {
-                        let role = classify(line, format, &templates);
-                        if role == LineRole::Unknown
-                            && maven_transfers.get(index).copied().unwrap_or(false)
-                        {
-                            LineRole::Routine(RoutineFamily::Generic)
-                        } else {
-                            role
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-                HashSet::new(),
-                Vec::new(),
-            )
-        };
+        let mut diagnostic_mask = vec![false; lines.len()];
         for region in trace_regions(&stripped) {
-            for role in &mut roles[region] {
+            diagnostic_mask[region].fill(true);
+        }
+        if mode == BuildLogMode::DiagnosticFailure {
+            for (mask, line) in diagnostic_mask.iter_mut().zip(&stripped) {
+                if is_failure_mode_anchor(line.trim()) {
+                    *mask = true;
+                }
+            }
+        }
+
+        // Stage 1: lossless structural layout planning (independent of Stash availability).
+        let stage1 = plan_stage1(route, &lines, &diagnostic_mask, mode);
+        let mut layouts = stage1.layouts;
+
+        // Stage 2: residual line-role classification for optional Stash omission.
+        let (mut roles, run_starts) = build_stage2_roles(
+            stage1.residual,
+            &detected.sample,
+            &lines,
+            &stripped,
+            store,
+            mode,
+        );
+        for (role, &is_diag) in roles.iter_mut().zip(&diagnostic_mask) {
+            if is_diag {
                 *role = LineRole::Diagnostic;
             }
         }
-        layouts.retain(|edit| !roles[edit.start..edit.end].contains(&LineRole::Diagnostic));
+        debug_assert!(
+            layouts
+                .iter()
+                .all(|edit| !roles[edit.start..edit.end].contains(&LineRole::Diagnostic))
+        );
+
         let layout_output = render_reduced(&lines, &[], &[], recovery, &layouts);
         let lossless = if saves_both(&cleaned, &layout_output) {
             lossless_operations.push(BuildLogOperation::Reduction);
@@ -218,9 +215,7 @@ impl BuildLogCompressor {
         let Some(store) = store else {
             return lossless_outcome(lossless, lossless_operations, Vec::new(), 0);
         };
-        let Some(plans) = omission_plans(&lines, &roles, &run_starts, recovery) else {
-            return lossless_outcome(lossless, lossless_operations, Vec::new(), 0);
-        };
+        let plans = omission_plans(&lines, &roles, &run_starts, recovery);
         if plans.is_empty() {
             return lossless_outcome(lossless, lossless_operations, Vec::new(), 0);
         }
@@ -298,13 +293,19 @@ fn saves_both(original: &str, candidate: &str) -> bool {
         && estimate_tokens(candidate) < estimate_tokens(original)
 }
 
+struct ScoredOmissionPlan {
+    plan: OmissionPlan,
+    saved_tokens: usize,
+    saved_bytes: usize,
+}
+
 fn omission_plans(
     lines: &[&str],
     roles: &[LineRole],
     run_starts: &HashSet<usize>,
     recovery: &RecoveryMethod,
-) -> Option<Vec<OmissionPlan>> {
-    let mut plans = Vec::new();
+) -> Vec<OmissionPlan> {
+    let mut scored = Vec::new();
     let mut index = 0;
     while index < roles.len() {
         let LineRole::Routine(family) = roles[index] else {
@@ -329,20 +330,36 @@ fn omission_plans(
                 recovery,
             );
             if saves_both(&payload, &marker) {
-                plans.push(OmissionPlan {
-                    start,
-                    end: omitted_end,
-                    family,
-                    payload,
+                let saved_tokens =
+                    estimate_tokens(&payload).saturating_sub(estimate_tokens(&marker));
+                let saved_bytes = payload.len().saturating_sub(marker.len());
+                scored.push(ScoredOmissionPlan {
+                    plan: OmissionPlan {
+                        start,
+                        end: omitted_end,
+                        family,
+                        payload,
+                    },
+                    saved_tokens,
+                    saved_bytes,
                 });
-                if plans.len() > MAX_OMISSION_BLOCKS {
-                    return None;
-                }
             }
         }
         index = end;
     }
-    Some(plans)
+    if scored.len() > MAX_OMISSION_BLOCKS {
+        // Keep the highest-net-savings omission intervals and restore ascending
+        // source order so render_reduced's single-pass cursor remains valid.
+        scored.sort_by_key(|entry| {
+            (
+                Reverse((entry.saved_tokens, entry.saved_bytes)),
+                entry.plan.start,
+            )
+        });
+        scored.truncate(MAX_OMISSION_BLOCKS);
+        scored.sort_by_key(|entry| entry.plan.start);
+    }
+    scored.into_iter().map(|entry| entry.plan).collect()
 }
 
 fn render_reduced(
@@ -395,26 +412,332 @@ fn render_marker(
     )
 }
 
-fn detect_format(input: &str) -> (Option<BuildLogFormat>, Vec<String>) {
+#[derive(Debug, Clone, Copy)]
+enum Stage1Selection {
+    Pnpm,
+    Maven,
+    Gradle,
+    Ctest,
+    BuildSteps,
+    Vitest,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DetectedRoute {
+    Stage1(Stage1Selection),
+    Scored(BuildLogFormat),
+}
+
+struct DetectedLog {
+    route: Option<DetectedRoute>,
+    sample: Vec<String>,
+}
+
+enum ResidualPolicy {
+    Provided {
+        roles: Vec<LineRole>,
+        run_starts: HashSet<usize>,
+    },
+    KeepResidual,
+    MavenTransfersOrGeneric,
+    AnchoredGeneric,
+    ScopedMixed {
+        is_protected_step: fn(&str) -> bool,
+        protected_ranges: Vec<Range<usize>>,
+    },
+    Scored(BuildLogFormat),
+}
+
+struct Stage1Plan {
+    layouts: Vec<LayoutEdit>,
+    residual: ResidualPolicy,
+}
+
+fn has_scoped_compacted_header(lines: &[&str]) -> bool {
+    scope::is_any_compacted(
+        lines,
+        &[
+            gradle::HEADER,
+            ctest::HEADER,
+            build_steps::CMAKE_HEADER,
+            build_steps::COMPILE_HEADER,
+        ],
+    )
+}
+
+fn overlaps_diagnostic(diagnostic_mask: &[bool], range: Range<usize>) -> bool {
+    diagnostic_mask[range].iter().any(|&is_diag| is_diag)
+}
+
+fn plan_stage1(
+    route: DetectedRoute,
+    lines: &[&str],
+    diagnostic_mask: &[bool],
+    mode: BuildLogMode,
+) -> Stage1Plan {
+    match route {
+        DetectedRoute::Stage1(Stage1Selection::Pnpm) => {
+            let plan = pnpm::plan(lines);
+            let mut layouts = plan.layouts;
+            layouts.retain(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end));
+            Stage1Plan {
+                layouts,
+                residual: ResidualPolicy::Provided {
+                    roles: plan.roles,
+                    run_starts: plan.run_starts,
+                },
+            }
+        }
+        DetectedRoute::Stage1(Stage1Selection::Maven) => {
+            let mut layouts = maven::plan(lines);
+            // Preserve pre-trace empty-fallback parity before filtering diagnostic overlaps.
+            let residual = if layouts.is_empty() {
+                ResidualPolicy::MavenTransfersOrGeneric
+            } else {
+                ResidualPolicy::KeepResidual
+            };
+            layouts.retain(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end));
+            Stage1Plan { layouts, residual }
+        }
+        DetectedRoute::Stage1(Stage1Selection::Gradle | Stage1Selection::Ctest) => {
+            let is_gradle = matches!(route, DetectedRoute::Stage1(Stage1Selection::Gradle));
+            let mut layouts = if is_gradle {
+                gradle::plan(lines)
+            } else {
+                ctest::plan(lines)
+            };
+            // Preserve pre-trace empty-fallback parity before filtering diagnostic overlaps,
+            // keeping same-dialect headers conservative so clipped blocks stay out of Stash.
+            let is_same_dialect_compacted = layouts.is_empty()
+                && if is_gradle {
+                    gradle::is_compacted(lines)
+                } else {
+                    ctest::is_compacted(lines)
+                };
+            let residual = if !layouts.is_empty() || is_same_dialect_compacted {
+                ResidualPolicy::KeepResidual
+            } else {
+                ResidualPolicy::AnchoredGeneric
+            };
+            layouts.retain(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end));
+            Stage1Plan { layouts, residual }
+        }
+        DetectedRoute::Stage1(Stage1Selection::BuildSteps) => {
+            let raw_layouts = build_steps::plan(lines);
+            let protected_ranges = raw_layouts
+                .iter()
+                .map(|edit| edit.start..edit.end)
+                .collect::<Vec<_>>();
+            let layouts = raw_layouts
+                .into_iter()
+                .filter(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end))
+                .collect::<Vec<_>>();
+            let residual = if layouts.is_empty() && build_steps::is_compacted(lines) {
+                ResidualPolicy::KeepResidual
+            } else {
+                ResidualPolicy::ScopedMixed {
+                    is_protected_step: build_steps::is_protected_step,
+                    protected_ranges,
+                }
+            };
+            Stage1Plan { layouts, residual }
+        }
+        DetectedRoute::Stage1(Stage1Selection::Vitest) => {
+            let plan = vitest::plan(lines, mode);
+            Stage1Plan {
+                layouts: Vec::new(),
+                residual: ResidualPolicy::Provided {
+                    roles: plan.roles,
+                    run_starts: plan.run_starts,
+                },
+            }
+        }
+        DetectedRoute::Scored(format) => Stage1Plan {
+            layouts: Vec::new(),
+            residual: ResidualPolicy::Scored(format),
+        },
+    }
+}
+
+fn classify_scored_lines(
+    format: BuildLogFormat,
+    stripped: &[String],
+    maven_transfers: &[bool],
+    mode: BuildLogMode,
+) -> Vec<LineRole> {
+    let templates = dominant_generic_templates(format, stripped);
+    let mut open_fence = None;
+    stripped
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if scope::step_fence(&mut open_fence, line) {
+                return LineRole::Summary;
+            }
+            let role = classify(line, format, &templates, mode);
+            if role == LineRole::Unknown && maven_transfers.get(index).copied().unwrap_or(false) {
+                LineRole::Routine(RoutineFamily::Generic)
+            } else {
+                role
+            }
+        })
+        .collect()
+}
+
+fn scoped_fallback_roles(
+    stripped: &[String],
+    sample: &[String],
+    protected_ranges: &[Range<usize>],
+    store: Option<&dyn StashStore>,
+    is_protected_step: fn(&str) -> bool,
+    mode: BuildLogMode,
+) -> Vec<LineRole> {
+    let sub_format = if store.is_some() {
+        detect_scored_format(sample).or_else(|| {
+            (mode == BuildLogMode::Success)
+                .then(|| detect_generic(sample))
+                .flatten()
+        })
+    } else {
+        None
+    };
+    let Some(sub_format) = sub_format else {
+        return vec![LineRole::Summary; stripped.len()];
+    };
+    let templates = dominant_generic_templates(sub_format, stripped);
+    let mut open_fence = None;
+    // Mirror scope::enter_line's fence and non-TAB control boundaries (including
+    // mixed-ending '\r') plus protected counter steps that Stage 1 cannot compact.
+    let mut roles = stripped
+        .iter()
+        .map(|line| {
+            if scope::step_fence(&mut open_fence, line)
+                || line.chars().any(|ch| ch != '\t' && ch.is_control())
+                || is_protected_step(line)
+            {
+                LineRole::Summary
+            } else {
+                classify(line, sub_format, &templates, mode)
+            }
+        })
+        .collect::<Vec<_>>();
+    for range in protected_ranges {
+        roles[range.clone()].fill(LineRole::Summary);
+    }
+    roles
+}
+
+fn build_stage2_roles(
+    residual: ResidualPolicy,
+    sample: &[String],
+    lines: &[&str],
+    stripped: &[String],
+    store: Option<&dyn StashStore>,
+    mode: BuildLogMode,
+) -> (Vec<LineRole>, HashSet<usize>) {
+    match residual {
+        ResidualPolicy::Provided { roles, run_starts } => (roles, run_starts),
+        ResidualPolicy::KeepResidual => (vec![LineRole::Summary; lines.len()], HashSet::new()),
+        ResidualPolicy::MavenTransfersOrGeneric => {
+            if maven::is_compacted(lines)
+                || store.is_none()
+                || mode == BuildLogMode::DiagnosticFailure
+            {
+                return (vec![LineRole::Summary; lines.len()], HashSet::new());
+            }
+            // No-edit Maven results retain anchored Generic recovery, plus verified
+            // transfers that remain inside an active Maven scope.
+            let maven_transfers = if is_anchored(sample) {
+                maven::scoped_transfers(lines)
+            } else {
+                Vec::new()
+            };
+            let generic = detect_generic(sample).or_else(|| {
+                (maven_transfers.iter().filter(|&&ok| ok).count() >= GENERIC_TEMPLATE_MIN_LINES)
+                    .then_some(BuildLogFormat::Generic)
+            });
+            let roles = match generic {
+                Some(format) => classify_scored_lines(format, stripped, &maven_transfers, mode),
+                None => vec![LineRole::Summary; lines.len()],
+            };
+            (roles, HashSet::new())
+        }
+        ResidualPolicy::AnchoredGeneric => {
+            if mode == BuildLogMode::Success
+                && store.is_some()
+                && let Some(generic) = detect_generic(sample)
+            {
+                return (
+                    classify_scored_lines(generic, stripped, &[], mode),
+                    HashSet::new(),
+                );
+            }
+            (vec![LineRole::Summary; lines.len()], HashSet::new())
+        }
+        ResidualPolicy::ScopedMixed {
+            is_protected_step,
+            protected_ranges,
+        } => (
+            scoped_fallback_roles(
+                stripped,
+                sample,
+                &protected_ranges,
+                store,
+                is_protected_step,
+                mode,
+            ),
+            HashSet::new(),
+        ),
+        ResidualPolicy::Scored(format) => (
+            classify_scored_lines(format, stripped, &[], mode),
+            HashSet::new(),
+        ),
+    }
+}
+
+fn detect_log(input: &str) -> DetectedLog {
+    detect_log_with_mode(input, BuildLogMode::Success)
+}
+
+fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
     let mut sample = sample_lines(input);
     let maven = maven::detect(&sample);
     let gradle = gradle::detect(&sample);
-    // Keep CR visible to Maven and Gradle, whose layout grammars only handle LF records.
+    let ctest = ctest::detect(&sample);
+    let build_steps = build_steps::detect(&sample);
+    let vitest = vitest::detect(&sample);
+    // Keep CR visible to Maven, Gradle, CTest, BuildSteps, and Vitest, whose grammars only handle LF records.
     // Existing detectors retain the CRLF normalization previously done by lines().
     for line in &mut sample {
         if line.ends_with('\r') {
             line.pop();
         }
     }
-    if pnpm::detect(&sample) {
-        return (Some(BuildLogFormat::Pnpm), sample);
-    }
-    if maven {
-        return (Some(BuildLogFormat::Maven), sample);
-    }
-    if gradle {
-        return (Some(BuildLogFormat::Gradle), sample);
-    }
+    let route = if pnpm::detect(&sample) {
+        Some(DetectedRoute::Stage1(Stage1Selection::Pnpm))
+    } else if maven {
+        Some(DetectedRoute::Stage1(Stage1Selection::Maven))
+    } else if gradle {
+        Some(DetectedRoute::Stage1(Stage1Selection::Gradle))
+    } else if ctest {
+        Some(DetectedRoute::Stage1(Stage1Selection::Ctest))
+    } else if build_steps {
+        Some(DetectedRoute::Stage1(Stage1Selection::BuildSteps))
+    } else if vitest {
+        Some(DetectedRoute::Stage1(Stage1Selection::Vitest))
+    } else {
+        detect_scored_format(&sample)
+            .or_else(|| {
+                (mode == BuildLogMode::Success)
+                    .then(|| detect_generic(&sample))
+                    .flatten()
+            })
+            .map(DetectedRoute::Scored)
+    };
+    DetectedLog { route, sample }
+}
+
+fn detect_scored_format(sample: &[String]) -> Option<BuildLogFormat> {
     let formats = [
         BuildLogFormat::Cargo,
         BuildLogFormat::Pytest,
@@ -424,15 +747,17 @@ fn detect_format(input: &str) -> (Option<BuildLogFormat>, Vec<String>) {
         BuildLogFormat::Go,
         BuildLogFormat::Make,
     ];
+    let unfenced = scope::unfenced_sample_lines(sample);
     let mut winner = None;
     let mut winner_score = 0;
     for format in formats {
-        let Evidence { strong, weak } = sample.iter().fold(Evidence::default(), |mut sum, line| {
-            let evidence = format_evidence(format, line);
-            sum.strong += evidence.strong;
-            sum.weak += evidence.weak;
-            sum
-        });
+        let Evidence { strong, weak } =
+            unfenced.iter().fold(Evidence::default(), |mut sum, line| {
+                let evidence = format_evidence(format, line);
+                sum.strong += evidence.strong;
+                sum.weak += evidence.weak;
+                sum
+            });
         if strong == 0 && weak < 3 {
             continue;
         }
@@ -442,17 +767,18 @@ fn detect_format(input: &str) -> (Option<BuildLogFormat>, Vec<String>) {
             winner_score = score;
         }
     }
-    let format = winner.or_else(|| detect_generic(&sample));
-    (format, sample)
+    winner
 }
 
 fn is_anchored(sample: &[String]) -> bool {
-    sample.iter().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("$ ")
-            || trimmed.to_ascii_lowercase().starts_with("exit code:")
-            || trimmed.to_ascii_lowercase().starts_with("exit status:")
-    })
+    scope::unfenced_sample_lines(sample)
+        .into_iter()
+        .any(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("$ ")
+                || trimmed.to_ascii_lowercase().starts_with("exit code:")
+                || trimmed.to_ascii_lowercase().starts_with("exit status:")
+        })
 }
 
 fn detect_generic(sample: &[String]) -> Option<BuildLogFormat> {
@@ -460,7 +786,7 @@ fn detect_generic(sample: &[String]) -> Option<BuildLogFormat> {
         return None;
     }
     let mut counts = HashMap::new();
-    for line in sample {
+    for line in scope::unfenced_sample_lines(sample) {
         if let Some(template) = generic_progress_template(line) {
             *counts.entry(template).or_insert(0usize) += 1;
         }
@@ -476,7 +802,11 @@ fn dominant_generic_templates(format: BuildLogFormat, lines: &[String]) -> HashS
         return HashSet::new();
     }
     let mut counts = HashMap::new();
+    let mut open_fence = None;
     for line in lines {
+        if scope::step_fence(&mut open_fence, line) {
+            continue;
+        }
         if let Some(template) = generic_progress_template(line) {
             *counts.entry(template).or_insert(0usize) += 1;
         }
@@ -530,13 +860,8 @@ fn sample_lines(input: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    include!("tests/build_log_tests.rs");
-}
+#[path = "../tests/common/literal_oracle.rs"]
+mod oracle;
 
 #[cfg(test)]
-mod pnpm_tests {
-    use super::*;
-    include!("tests/pnpm_tests.rs");
-}
+mod tests;

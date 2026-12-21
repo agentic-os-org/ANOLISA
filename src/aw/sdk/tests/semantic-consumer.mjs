@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { Instance } from "@anolisa/aw-sdk";
+import { LanguageSource } from "@anolisa/aw-sdk/sources";
 const capabilities = {
   adapter: "sdk",
   version: "aw-hook-source/v1",
   entrypoint: "application",
   events: {
+    "model.before_request": ["observe", "block"],
+    "compact.before": ["observe"],
+    "session.start": ["observe"],
+    "turn.stop": ["observe", "block"],
+    "session.end": ["observe"],
     "input.submit": ["observe", "block"],
     "tool.before": ["observe", "block"],
     "tool.after": ["observe"],
@@ -52,7 +58,36 @@ async function main() {
   let task;
   try {
     assert.equal(await instance.connect(), true);
+    const source = new LanguageSource(instance);
+    await source.withSession({ sessionId: "restored" }, async (session) => {
+      for (const sessionEpoch of ["first-open", "resumed"]) {
+        await session.sessionStart({ sessionEpoch });
+        await session.compactBefore("manual", {
+          id: sessionEpoch,
+          context: { scope: "history", messages: [{text: "private-" + sessionEpoch}] },
+        });
+        await session.sessionEnd("owner_closed", { sessionEpoch });
+        await assert.rejects(session.sessionEnd("owner_closed", { sessionEpoch }),
+          error => ["native_event_closed", "step_unknown_or_claimed"].includes(error.code));
+      }
+    });
+    await source.withSession({ sessionId: "model" }, async (session) => {
+      for (const [index, model] of ["allowed", "fault", "denied", "allowed"].entries()) {
+        const body = '{"model": "' + model + '", "input": "测试"}';
+        const result = await session.beforeModelRequest({
+          requestId: "logical", attempt: index + 1, api: "responses", model, body,
+        });
+        assert.equal(result.coverage, "checked");
+        if (result.decision === "continue") {
+          const response = await fetch(process.argv[3], { method: "POST", body });
+          assert.equal(response.status, 204);
+        } else assert.equal(result.decision, "block");
+      }
+    });
+    await source.close();
     task = await instance.task();
+    assert.deepEqual(await task.emit("session.start", { session_id: "session" }),
+      { decision: "continue", coverage: "checked" });
     assert.deepEqual(
       await task.emit("input.submit", {
         session_id: "session",
@@ -93,6 +128,12 @@ async function main() {
     await assert.rejects(task.emit("agent.end", {}), {
       code: "semantic_event_unavailable",
     });
+    assert.deepEqual(await task.emit("turn.stop", {
+      session_id: "session", turn_id: "turn", reason: "timeout",
+    }), { decision: "block", coverage: "checked" });
+    assert.deepEqual(await task.emit("session.end", {
+      session_id: "session", reason: "cancelled",
+    }), { decision: "continue", coverage: "checked" });
   } finally {
     await task?.close();
     await instance.close();
@@ -106,7 +147,7 @@ async function main() {
       ...capabilities,
       events: {
         ...capabilities.events,
-        "tool.after": ["observe", "replace_result"],
+        "tool.after": ["observe", "block"],
       },
     },
   });

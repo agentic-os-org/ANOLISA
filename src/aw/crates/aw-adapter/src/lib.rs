@@ -10,6 +10,7 @@ pub mod attachment;
 pub mod callback;
 pub mod completion;
 pub mod configuration;
+pub mod deployment;
 pub mod projection;
 mod qoder;
 pub mod reload;
@@ -17,10 +18,12 @@ pub mod startup;
 mod version;
 
 pub use adapter::{
-    block_reason, select, Adapter, HookEvent, HookOutput, InstallOptions, LaunchContext,
-    LaunchFiles, LaunchInput, LaunchPlan, NativeContext, NativeOptions, PreparedLaunch, Readiness,
-    OBSERVE_STEP,
+    block_reason, coverage_cells, policies, select, Adapter, HookEvent, HookOutput, InstallOptions,
+    LaunchContext, LaunchFiles, LaunchInput, LaunchPlan, NativeContext, NativeOptions,
+    PreparedLaunch, Readiness, OBSERVE_STEP,
 };
+
+pub use adapters::hermes::prepare_gateway as prepare_hermes_gateway;
 
 /// Native callback status; only the CLI delivers signals or exits its process.
 pub enum NativeExit {
@@ -41,6 +44,15 @@ pub enum Error {
     /// Native input or configuration violates the selected integration contract.
     #[error("{0}")]
     Invalid(String),
+    /// The native settings already contain the requested attachment.
+    #[error("native attachment already installed")]
+    AlreadyInstalled,
+    /// Native settings were published, but a subsequent check or sync failed.
+    #[error(transparent)]
+    AfterPublication(Box<Error>),
+    /// An audited Provider execution failed under a blocking pre-tool policy.
+    #[error("step execution failed; query the instance audit for metadata")]
+    ProviderCheckFailed,
     /// Reading or writing native files failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),

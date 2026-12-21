@@ -259,6 +259,42 @@ mod tests {
         }
     }
 
+    /// The same evidence-free legacy object under a kind no lifecycle verb
+    /// models. Migration quarantines it identically (rule R4h).
+    fn unclassifiable_legacy_object(kind: ObjectKind, name: &str) -> InstalledObject {
+        InstalledObject {
+            kind,
+            name: name.to_string(),
+            ..unclassifiable_object(name)
+        }
+    }
+
+    /// A legacy adapter object under the `{component}/{framework}` identity
+    /// historical `adapter install` wrote; it migrates to an active record.
+    fn adapter_object(name: &str) -> InstalledObject {
+        InstalledObject {
+            kind: ObjectKind::Adapter,
+            name: name.to_string(),
+            ..rpm_observed_object(name, "tokenless", "1.0.0-1.al8")
+        }
+    }
+
+    /// How many records the migrated store holds under `name`, whatever the
+    /// kind and whether active or quarantined.
+    fn records_named(ctx: &CliContext, name: &str) -> usize {
+        let store = load_store(ctx);
+        store
+            .installations
+            .iter()
+            .filter(|installation| installation.name == name)
+            .count()
+            + store
+                .quarantined
+                .iter()
+                .filter(|entry| entry.record.name == name)
+                .count()
+    }
+
     fn sample_claim(component: &str, framework: &str) -> AdapterClaim {
         AdapterClaim {
             claim_schema: 1,
@@ -633,6 +669,207 @@ mod tests {
                 .iter()
                 .any(|o| o.command == "forget mystery"),
             "an operation record must be appended",
+        );
+    }
+
+    /// `status` offers `forget` as the exit for every quarantined record,
+    /// whatever its kind — a legacy osbase record must be droppable too
+    /// (issue #11852).
+    #[test]
+    fn forget_drops_quarantined_legacy_osbase_record() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let c = ctx(tmp.path().to_path_buf(), InstallMode::System, false);
+        seed(
+            &c,
+            vec![unclassifiable_legacy_object(
+                ObjectKind::Osbase,
+                "sandbox-gvisor",
+            )],
+            Vec::new(),
+        );
+        assert!(
+            load_store(&c)
+                .quarantined
+                .iter()
+                .any(|q| q.record.name == "sandbox-gvisor"),
+            "seed must migrate into quarantine",
+        );
+
+        handle(
+            ForgetArgs {
+                component: "sandbox-gvisor".to_string(),
+            },
+            &c,
+        )
+        .expect("forget of a quarantined osbase record ok");
+
+        let after = load_store(&c);
+        assert!(
+            after
+                .quarantined
+                .iter()
+                .all(|q| q.record.name != "sandbox-gvisor"),
+            "quarantined osbase record must be dropped",
+        );
+        assert!(
+            after
+                .operations
+                .iter()
+                .any(|o| o.command == "forget sandbox-gvisor"),
+            "an operation record must be appended",
+        );
+    }
+
+    /// The preview `status` points at must be reachable and effect-free for a
+    /// legacy kind, exactly as it is for a component.
+    #[test]
+    fn forget_dry_run_previews_quarantined_legacy_osbase_record() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let c = ctx(tmp.path().to_path_buf(), InstallMode::System, true);
+        seed(
+            &c,
+            vec![unclassifiable_legacy_object(
+                ObjectKind::Osbase,
+                "sandbox-gvisor",
+            )],
+            Vec::new(),
+        );
+
+        let outcome = application::run(
+            ForgetRequest {
+                component: "sandbox-gvisor",
+                intent: ExecutionIntent::Plan,
+            },
+            &c,
+        )
+        .expect("quarantined osbase preview");
+
+        let ForgetApplicationOutcome::Preview { subject } = outcome else {
+            panic!("plan intent must return a preview");
+        };
+        assert_eq!(subject.component, "sandbox-gvisor");
+        assert_eq!(subject.provenance, "quarantined");
+        assert!(
+            load_store(&c)
+                .quarantined
+                .iter()
+                .any(|q| q.record.name == "sandbox-gvisor"),
+            "preview must keep the quarantined record",
+        );
+    }
+
+    /// Historical `adapter install` wrote `{component}/{framework}` identities.
+    /// Such a name is not a path segment, so manifest cleanup must follow the
+    /// component record rather than the name — preview and apply both have to
+    /// reach the record.
+    #[test]
+    fn forget_drops_legacy_adapter_records_with_slashed_names() {
+        for object in [
+            adapter_object("tokenless/openclaw"),
+            unclassifiable_legacy_object(ObjectKind::Adapter, "tokenless/openclaw"),
+        ] {
+            let tmp = tempfile::tempdir().expect("tmpdir");
+            let prefix = tmp.path().to_path_buf();
+            let preview = ctx(prefix.clone(), InstallMode::System, true);
+            seed(&preview, vec![object], Vec::new());
+            assert_eq!(records_named(&preview, "tokenless/openclaw"), 1);
+
+            application::run(
+                ForgetRequest {
+                    component: "tokenless/openclaw",
+                    intent: ExecutionIntent::Plan,
+                },
+                &preview,
+            )
+            .expect("preview must reach the adapter record");
+            assert_eq!(
+                records_named(&preview, "tokenless/openclaw"),
+                1,
+                "preview must keep the record"
+            );
+
+            let apply = ctx(prefix, InstallMode::System, false);
+            handle(
+                ForgetArgs {
+                    component: "tokenless/openclaw".to_string(),
+                },
+                &apply,
+            )
+            .expect("apply must drop the adapter record");
+            assert_eq!(
+                records_named(&apply, "tokenless/openclaw"),
+                0,
+                "apply must drop the record"
+            );
+        }
+    }
+
+    /// forget stops tracking a name: every record under it goes, whatever the
+    /// kind and whether active or quarantined.
+    #[test]
+    fn forget_drops_same_name_records_across_kinds() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let c = ctx(tmp.path().to_path_buf(), InstallMode::System, false);
+        seed(
+            &c,
+            vec![
+                rpm_observed_object("dual", "dual", "1.0.0-1.al8"),
+                unclassifiable_legacy_object(ObjectKind::Osbase, "dual"),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(records_named(&c, "dual"), 2, "both kinds must be seeded");
+
+        handle(
+            ForgetArgs {
+                component: "dual".to_string(),
+            },
+            &c,
+        )
+        .expect("forget of a two-kind name");
+
+        assert_eq!(records_named(&c, "dual"), 0, "both records must be gone");
+    }
+
+    /// A component the legacy migration moved to quarantine still owns its
+    /// canonical manifest snapshot, so forgetting the record must drop both.
+    #[test]
+    fn forget_drops_snapshot_of_quarantined_component_record() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let prefix = tmp.path().to_path_buf();
+        let preview = ctx(prefix.clone(), InstallMode::System, true);
+        seed(&preview, vec![unclassifiable_object("mystery")], Vec::new());
+        let snapshot_dir = seed_manifest_snapshot(&preview, "mystery");
+        assert_eq!(
+            records_named(&preview, "mystery"),
+            1,
+            "seed must migrate into quarantine"
+        );
+
+        application::run(
+            ForgetRequest {
+                component: "mystery",
+                intent: ExecutionIntent::Plan,
+            },
+            &preview,
+        )
+        .expect("preview must reach the quarantined component record");
+        assert_eq!(records_named(&preview, "mystery"), 1);
+        assert!(snapshot_dir.exists(), "preview must keep the snapshot");
+
+        let apply = ctx(prefix, InstallMode::System, false);
+        handle(
+            ForgetArgs {
+                component: "mystery".to_string(),
+            },
+            &apply,
+        )
+        .expect("apply must drop the quarantined component record");
+
+        assert_eq!(records_named(&apply, "mystery"), 0);
+        assert!(
+            !snapshot_dir.exists(),
+            "a quarantined component snapshot must not survive forget",
         );
     }
 

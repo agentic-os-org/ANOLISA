@@ -13,9 +13,23 @@ from check_resource_limits import LIMITS
 from collect_metrics import read_internal_metrics
 
 
+def _read_json_object(path: Path) -> tuple[dict[str, Any], bool]:
+    """Read an optional JSON object; flag existing unreadable, corrupt, or non-object files."""
+    if not path.exists():
+        return {}, False
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return {}, True
+    if not isinstance(value, dict):
+        return {}, True
+    return value, False
+
+
 def read_json(path: Path) -> dict[str, Any]:
-    """Read an optional completed artifact; absent artifacts remain unverified."""
-    return json.loads(path.read_text()) if path.exists() else {}
+    """Read an optional completed artifact; absent or invalid artifacts return {}."""
+    data, _ = _read_json_object(path)
+    return data
 
 
 def resource_stats(rows: list[dict[str, str]], start: float, end: float) -> dict[str, Any]:
@@ -84,14 +98,80 @@ def resource_stats(rows: list[dict[str, str]], start: float, end: float) -> dict
     }
 
 
+DROP_PHASES = ("before_load", "load", "tail", "unattributed")
+
+
+def counter_phase_deltas(
+    rows: list[dict[str, str]],
+    key: str,
+    start: float | None,
+    end: float | None,
+    final: float | None,
+    baseline: float | None,
+    baseline_timestamp: float | None,
+) -> dict[str, float]:
+    """Split cumulative counters by sample phase; resets stay gated as unattributed."""
+    phases = {phase: 0.0 for phase in DROP_PHASES}
+    previous = baseline if baseline is not None and baseline >= 0 else 0.0
+    if previous > 0:
+        if (
+            baseline_timestamp is not None
+            and start is not None
+            and baseline_timestamp < start
+        ):
+            phases["before_load"] = previous
+        else:
+            phases["unattributed"] = previous
+    for row in rows:
+        value = numeric(row.get(key))
+        if value is None or value < 0:
+            continue
+        timestamp = numeric(
+            row.get("counter_timestamp", row.get("monotonic_timestamp"))
+        )
+        if timestamp is None or start is None or end is None:
+            phase = "unattributed"
+        elif timestamp < start:
+            phase = "before_load"
+        elif timestamp < end:
+            phase = "load"
+        else:
+            phase = "tail"
+        if value < previous:
+            phases["unattributed"] = max(1.0, phases["unattributed"] + value)
+        else:
+            phases[phase] += value - previous
+        previous = value
+    if final is not None and final >= 0:
+        if final < previous:
+            phases["unattributed"] = max(1.0, phases["unattributed"] + final)
+        else:
+            phases["tail"] += final - previous
+    return phases
+
+
+def drops_require_failure(probe_drop_phases: dict[str, dict[str, float]]) -> bool:
+    """Only pre-load drops are informational; every other attribution remains fatal."""
+    return any(
+        phases[phase] > 0
+        for phases in probe_drop_phases.values()
+        for phase in ("load", "tail", "unattributed")
+    )
+
+
 def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
     """Gate load-window resources on both capture correctness and usable CPU samples."""
+    source = source if isinstance(source, dict) else {}
     worker = read_json(directory / "worker-result.json")
-    load = read_json(directory / "agent-summary.json")
-    capture = read_json(directory / "report.json")
-    if not isinstance(capture, dict):
+    load, load_invalid = _read_json_object(directory / "agent-summary.json")
+    if load_invalid:
+        load = {"invalid": True}
+    capture, capture_invalid = _read_json_object(directory / "report.json")
+    if capture_invalid:
         capture = {"invalid": True}
-    safety_stop = read_json(directory / "safety-stop.json")
+    safety_stop, safety_stop_invalid = _read_json_object(directory / "safety-stop.json")
+    if safety_stop_invalid:
+        safety_stop = {"reason": "invalid safety-stop artifact"}
     rows: list[dict[str, str]] = []
     evictions: list[float] = []
     alive: list[bool] = []
@@ -100,12 +180,18 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         "channel_dropped": [],
     }
     final_metrics = read_internal_metrics(directory / "internal-metrics.prom")
-    invalid_counters: set[str] = set()
+    baseline_metrics, baseline_invalid = _read_json_object(directory / "metrics-baseline.json")
+    invalid_counters: set[str] = set(drop_samples) if baseline_invalid else set()
     for key in drop_samples:
         value = numeric(final_metrics.get(key))
         if value is not None and value >= 0:
             drop_samples[key].append(value)
         elif key in final_metrics:
+            invalid_counters.add(key)
+        baseline = numeric(baseline_metrics.get(key))
+        if baseline is not None and baseline >= 0:
+            drop_samples[key].append(baseline)
+        elif baseline_metrics.get(key) not in (None, ""):
             invalid_counters.add(key)
     counter_samples = {"eviction_count": evictions, **drop_samples}
     metrics = directory / "metrics.csv"
@@ -124,6 +210,18 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
     window = read_json(directory / "agents/start.json")
     start, end = numeric(window.get("start")), numeric(window.get("end"))
     window_valid = start is not None and end is not None and end > start
+    probe_drop_phases = {
+        key: counter_phase_deltas(
+            rows,
+            key,
+            start,
+            end,
+            numeric(final_metrics.get(key)),
+            numeric(baseline_metrics.get(key)),
+            numeric(baseline_metrics.get("counter_timestamp")),
+        )
+        for key in drop_samples
+    }
     resources = resource_stats(rows, start, end) if window_valid else resource_stats([], 0, 0)
     tail = resource_stats(rows, end, math.inf) if window_valid else None
     average, peak = resources["rss_average_mib"], resources["rss_peak_mib"]
@@ -136,10 +234,14 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         resource_error = "missing or invalid RSS/CPU samples in the load window"
     elif resources["cpu_measurement_seconds"] < (end - start) * 0.95:
         resource_error = "CPU samples cover less than 95% of the load window"
-    total = worker.get("host_memory_mib")
+    raw_total = worker.get("host_memory_mib")
+    total_mib = numeric(raw_total)
+    total = raw_total if total_mib is not None and total_mib >= 0 else None
     load_status = "PASS" if load.get("passed") is True else "FAIL" if load else "UNVERIFIED"
-    probe_drops = {key: max(values) if values else None for key, values in drop_samples.items()}
-    events_dropped = any(value is not None and value > 0 for value in probe_drops.values())
+    probe_drops = {
+        key: max(values) if values else None for key, values in drop_samples.items()
+    }
+    events_dropped = drops_require_failure(probe_drop_phases)
     sent = capture.get("sent")
     conflicts = capture.get("conflicts")
     quality = {}
@@ -163,13 +265,18 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
     ffi = read_json(directory / "ffi-consumer.json") if source.get("mode") == "ffi" else None
     ffi_error = None
     if ffi is not None:
-        expected = (sent if type(sent) is int and sent > 0 else 0) + len(
-            read_json(directory / "clients-ready.json").get("request_ids", [])
-        )
-        if not ffi.get("completed") or worker.get("trace_returncode") != 0:
+        clients_ready, clients_ready_invalid = _read_json_object(directory / "clients-ready.json")
+        request_ids = clients_ready.get("request_ids", [])
+        clients_ready_bad = clients_ready_invalid or not isinstance(request_ids, list)
+        preflight_count = 0 if clients_ready_bad else len(request_ids)
+        expected = (sent if type(sent) is int and sent > 0 else 0) + preflight_count
+        llm_events = ffi.get("llm_events", 0)
+        if ffi.get("completed") is not True or worker.get("trace_returncode") != 0:
             ffi_error = "FFI consumer did not finish successfully"
-        elif ffi.get("llm_events", 0) < expected or expected == 0:
-            ffi_error = f"FFI consumer received {ffi.get('llm_events', 0)}/{expected} LLM events (including preflight)"
+        elif clients_ready_bad:
+            ffi_error = "invalid clients-ready artifact"
+        elif type(llm_events) is not int or llm_events < expected or expected == 0:
+            ffi_error = f"FFI consumer received {llm_events}/{expected} LLM events (including preflight)"
         elif not final_metrics:
             ffi_error = "missing final FFI pipeline metrics"
         elif numeric(final_metrics.get("ffi_dropped", "0")) != 0:
@@ -207,9 +314,10 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         capture_counts[key] = value if field_valid else None
     if capture_counts["missing_count"] is None and isinstance(capture.get("missing_ids"), list):
         capture_counts["missing_count"] = len(capture["missing_ids"])
+    status = worker.get("status", "not-run")
     return {
         "source": source,
-        "status": worker.get("status", "not-run"),
+        "status": status if isinstance(status, str) else "not-run",
         "error": worker.get("error"),
         "valid": bool(valid),
         **resources,
@@ -218,8 +326,16 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         "resource_error": resource_error,
         "logical_cpus": worker.get("logical_cpus"),
         "host_memory_mib": total,
-        "rss_average_host_pct": average / total * 100 if average is not None and total else None,
-        "rss_peak_host_pct": peak / total * 100 if peak is not None and total else None,
+        "rss_average_host_pct": (
+            average / total_mib * 100
+            if average is not None and total_mib is not None and total_mib > 0
+            else None
+        ),
+        "rss_peak_host_pct": (
+            peak / total_mib * 100
+            if peak is not None and total_mib is not None and total_mib > 0
+            else None
+        ),
         "load": load_status,
         "capture": capture_status,
         "capture_source": capture.get("capture_source"),
@@ -228,6 +344,7 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         "capture_counts": capture_counts,
         "connection_evictions": max(evictions) if evictions else None,
         "probe_drops": probe_drops,
+        "probe_drop_phases": probe_drop_phases,
         "ffi_consumer": ffi,
         "ffi_error": ffi_error,
         "ffi_dropped": numeric(final_metrics.get("ffi_dropped", "0")) if ffi is not None else None,
@@ -237,6 +354,8 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
 
 def safety_message(record: dict[str, Any]) -> str:
     """Describe each guard with the units used by its command-line threshold."""
+    if not isinstance(record, dict):
+        return str(record)
     reason = record.get("reason", "unknown")
     dimensions = {
         "available_memory": ("host available RAM", "<", 1024**2, "MiB"),
@@ -268,7 +387,12 @@ def report(output: Path, sources: dict[str, dict[str, Any]]) -> bool:
         for key in ("rss_average_mib", "rss_peak_mib"):
             comparison[key] = reduction(runs["before"][key], runs["after"][key])
         for key in ("rss_average_host_pct", "rss_peak_host_pct"):
-            comparison[key] = {"percentage_points": runs["before"][key] - runs["after"][key]}
+            before, after = runs["before"][key], runs["after"][key]
+            comparison[key] = {
+                "percentage_points": (
+                    before - after if before is not None and after is not None else None
+                )
+            }
         for key in ("cpu_average_pct", "cpu_p95_pct", "cpu_peak_pct"):
             before, after = runs["before"][key], runs["after"][key]
             comparison[key] = {
@@ -298,17 +422,27 @@ def report(output: Path, sources: dict[str, dict[str, Any]]) -> bool:
     if settings:
         if settings.get("mode") == "ffi":
             lines.append(
-                f"Scope: minimal C FFI host, {settings['ffi_api']} callbacks; includes library threads, "
+                f"Scope: minimal C FFI host, {settings.get('ffi_api', 'unknown')} callbacks; includes library threads, "
                 "conversion, receipt forwarding and the small C host baseline; excludes application callback work."
             )
             lines.append(
                 "Capture validation: FFI callback receipts; independent of AgentSight SQLite storage."
             )
-        lines.append(
-            f"Load target: {settings['agents']} agents x {settings['tokens_per_second']:g} output tok/s, "
-            f"{settings['duration']:g}s; {settings['tokens_per_response']} tokens/response, "
-            f"{settings['payload_kb']} KiB request padding"
-        )
+        tps = numeric(settings.get("tokens_per_second"))
+        duration = numeric(settings.get("duration"))
+        if (
+            tps is not None
+            and duration is not None
+            and all(
+                settings.get(key) is not None
+                for key in ("agents", "tokens_per_response", "payload_kb")
+            )
+        ):
+            lines.append(
+                f"Load target: {settings['agents']} agents x {tps:g} output tok/s, "
+                f"{duration:g}s; {settings['tokens_per_response']} tokens/response, "
+                f"{settings['payload_kb']} KiB request padding"
+            )
         if "connection_capacity" in settings:
             lines.append(f"Configured connection capacity: {settings['connection_capacity']}")
         if settings.get("cpu_budget_percent"):
@@ -318,10 +452,10 @@ def report(output: Path, sources: dict[str, dict[str, Any]]) -> bool:
         if "ring_buffer_mb" in settings:
             lines.append(f"Configured ring buffer: {settings['ring_buffer_mb']} MiB")
     for label, run in runs.items():
-        source = run["source"]
-        version = source.get("commit", source.get("path", "unknown"))
+        source = run["source"] if isinstance(run.get("source"), dict) else {}
+        version = str(source.get("commit", source.get("path", "unknown")))
         if source.get("ref") == "working-tree":
-            version += f" + working-tree (tree {source['tree']})"
+            version += f" + working-tree (tree {source.get('tree', 'unknown')})"
         lines.append(f"{label}: {version}")
     ab = len(runs) == 2
     lines.append(
@@ -388,8 +522,20 @@ def report(output: Path, sources: dict[str, dict[str, Any]]) -> bool:
             f"ring={drop_count(drops['ring_buffer_dropped'])}; "
             f"channel={drop_count(drops['channel_dropped'])}"
         )
-        if any(value is not None and value > 0 for value in drops.values()):
-            lines.append(f"{label} capture failed: probe events were dropped")
+        for counter, phases in run["probe_drop_phases"].items():
+            lines.append(
+                f"{label} {counter} phases: before_load={drop_count(phases['before_load'])}; "
+                f"load={drop_count(phases['load'])}; drain={drop_count(phases['tail'])}; "
+                f"unattributed={drop_count(phases['unattributed'])}"
+            )
+        if drops_require_failure(run["probe_drop_phases"]):
+            lines.append(
+                f"{label} capture failed: probe events were dropped during load/drain or were unattributed"
+            )
+        elif any(value is not None and value > 0 for value in drops.values()):
+            lines.append(
+                f"{label} probe drops were confined to pre-load and did not fail the load/drain capture gate"
+            )
         if run["capture"] == "FAIL":
             counts = {
                 key: str(value) if value is not None else "N/A"
@@ -404,14 +550,15 @@ def report(output: Path, sources: dict[str, dict[str, Any]]) -> bool:
                 lines.append(f"{label} connection evictions: {run['connection_evictions']:.0f}")
     lines.append(f"Result: {'VALID' if valid else 'INVALID; do not infer a resource improvement'}")
     if error_file.exists():
-        lines.append(f"Error: {error_file.read_text().strip()}")
+        lines.append(f"Error: {error_file.read_text(errors='replace').strip()}")
     for label, run in runs.items():
         if run["error"]:
             lines.append(f"{label} error: {run['error']}")
-            for name in ("trace.log", "runner.log", "worker.log"):
-                log = output / label / name
-                if name in run["error"] and log.exists():
-                    lines.extend(log.read_text(errors="replace").splitlines()[-4:])
+            if isinstance(run["error"], str):
+                for name in ("trace.log", "runner.log", "worker.log"):
+                    log = output / label / name
+                    if name in run["error"] and log.exists():
+                        lines.extend(log.read_text(errors="replace").splitlines()[-4:])
     lines.append(f"Artifacts: {output}")
     text = "\n".join(lines) + "\n"
     (output / "resource-report.txt").write_text(text)

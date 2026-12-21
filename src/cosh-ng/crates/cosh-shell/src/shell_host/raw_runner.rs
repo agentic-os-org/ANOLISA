@@ -26,6 +26,7 @@ use super::model::{ShellEventView, ShellHostConfig, ShellHostOutput};
 use super::prompt_presentation::PromptPresentation;
 use super::raw_relay::{read_raw_until_exit, DriverCompletion, RawActionWatchdog};
 
+mod input_capabilities;
 mod interactive;
 pub(super) mod raw_mode_guard;
 mod startup_gate;
@@ -423,16 +424,16 @@ where
         input_master,
         session.child.id(),
         input_event_sender,
-        input_classifier
-            .with_shell_passthrough(!config.integration.uses_markers())
-            .with_bash_readline_history_privacy(
-                bounded_bash_handoff && config.integration.uses_markers(),
-            )
-            .with_bash_slash_submission_guard(slash_route_enabled),
+        input_capabilities::configure(
+            input_classifier.with_bash_readline_state(session.parser.bash_readline_state()),
+            config,
+            bounded_bash_handoff,
+            slash_route_enabled,
+        ),
         Arc::clone(&input_mode),
         input_generation.clone(),
         RawInputShellRoute::new(
-            main_prompt_gate,
+            main_prompt_gate.clone(),
             slash_route_enabled,
             session.zsh_path_prompt_buffering.take(),
         )
@@ -471,6 +472,7 @@ where
         &mut resize_reader,
         &input_mode,
         &input_generation,
+        &main_prompt_gate,
         &mut last_winsize,
         relay_prompt,
         &session.recovery_request_file,

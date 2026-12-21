@@ -22,7 +22,9 @@ import {
 } from "../handlers.js";
 import { pluginState, UNAVAILABLE_MSG, takeRollbackWorkspaces } from "../state.js";
 import { CrontabManager } from "../cron.js";
+import { registerTools } from "../tool-registry.js";
 import type { BtrfsManager } from "../btrfs-manager.js";
+import type { OpenClawPluginApi } from "../../types-shim.js";
 
 const promisifiedMock = (execFile as any)[
   Symbol.for("nodejs.util.promisify.custom")
@@ -246,6 +248,25 @@ describe("handlers — validation", () => {
     expect(r.text).toContain("page two failed");
   });
 
+  it.each(["full", "summary"])("shows snapshot state in %s rows", async (detail) => {
+    const base = { createdAt: "today", detail, omittedFields: ["message"] };
+    mockManager.listCheckpoints.mockResolvedValue([
+      { ...base, snapshot: "plain", missing: false, pinned: false },
+      { ...base, snapshot: "lost", missing: true, pinned: false },
+      { ...base, snapshot: "keep", missing: false, pinned: true },
+      { ...base, snapshot: "both", missing: true, pinned: true },
+      { ...base, snapshot: "old" },
+    ]);
+    const { text } = await handleListCheckpoints();
+    expect(text).toMatch(/Missing +Pinned/);
+    expect(text).toMatch(/^plain +today +no +no/m);
+    expect(text).toMatch(/^lost +today +yes +no/m);
+    expect(text).toMatch(/^keep +today +no +yes/m);
+    expect(text).toMatch(/^both +today +yes +yes/m);
+    expect(text).toMatch(/^old +today +\? +\?/m);
+    if (detail === "summary") expect(text).toContain("summary (omitted: message)");
+  });
+
   it("handleListCheckpoints with data", async () => {
     mockManager.listCheckpoints.mockResolvedValue([
       { snapshot: "s1", createdAt: "2024-01-01T00:00:00Z", message: "first" },
@@ -255,6 +276,40 @@ describe("handlers — validation", () => {
     expect(r.isError).toBe(false);
     expect(r.text).toContain("s1");
     expect(r.text).toContain("s2");
+  });
+
+  it("renders a list larger than the argument limit of a single function call", async () => {
+    const count = 140_000;
+    const row = { snapshot: "middle", createdAt: "2024-01-01T00:00:00Z" };
+    const rows = Array(count).fill(row);
+    rows[0] = { ...row, snapshot: "first" };
+    rows[count - 1] = { ...row, snapshot: "last" };
+    mockManager.listCheckpoints.mockResolvedValue(rows);
+
+    const result = await handleListCheckpoints();
+    expect(result.isError).toBe(false);
+    expect(result.text.split("\n")).toHaveLength(count + 4);
+    expect(result.text).toContain("\nfirst  ");
+    expect(result.text).toMatch(/\nlast  [^\n]+$/);
+  });
+
+  it("keeps wide metadata intact without widening every short row to match", async () => {
+    const metadata = { note: "x".repeat(4096) };
+    const createdAt = "2024-01-01T00:00:00Z";
+    mockManager.listCheckpoints.mockResolvedValue([
+      { snapshot: "wide", createdAt, metadata },
+      { snapshot: "short", createdAt, message: "next" },
+    ]);
+
+    const result = await handleListCheckpoints();
+    expect(result.isError).toBe(false);
+    const lines = result.text.split("\n");
+    expect(lines[4]).toContain(JSON.stringify(metadata));
+    expect(lines[4]).toContain("  full");
+    expect(lines[5]).toContain("next");
+    for (const index of [2, 3, 5]) {
+      expect(lines[index].length).toBeLessThan(512);
+    }
   });
 
   it("handleDelete requires snapshot", async () => {
@@ -300,6 +355,30 @@ describe("handlers — validation", () => {
     expect(r.isError).toBe(true);
     expect(r.text).toContain("daemon down");
   });
+
+  it.each([
+    ["unbound after failed switch", null],
+    ["bound to stale previous workspace", "/ws-old"],
+  ])("guards list, diff, and status when default workspace is %s", async (_label, boundPath) => {
+    pluginState.resolvedConfig = { workspace: "/ws-new", autoCheckpoint: false };
+    mockManager.getWorkspacePath.mockReturnValue(boundPath);
+
+    const listRes = await handleListCheckpoints();
+    expect(listRes.isError).toBe(true);
+    expect(listRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(listRes.text).not.toContain("workspace is active");
+    expect(mockManager.listCheckpoints).not.toHaveBeenCalled();
+
+    const diffRes = await handleDiff("snap-1", "snap-2");
+    expect(diffRes.isError).toBe(true);
+    expect(diffRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(mockManager.execDiffRaw).not.toHaveBeenCalled();
+
+    const statusRes = await handleStatus();
+    expect(statusRes.isError).toBe(true);
+    expect(statusRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(mockManager.getStatus).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -313,7 +392,7 @@ describe("handlers — explicit workspace", () => {
   let origCwd: () => string;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    promisifiedMock.mockReset();
     origManager = pluginState.manager;
     origReady = pluginState.environmentReady;
     origConfig = pluginState.resolvedConfig;
@@ -485,6 +564,74 @@ describe("handlers — explicit workspace", () => {
     expect(r.isError).toBe(true);
     expect(r.text).toContain("No workspace");
   });
+
+  it.each([
+    { workspace: "/ws", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "active-id", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "/ws", active: "active-id", deletedId: "active-id", evicts: true },
+    { workspace: "/alias", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "other-id", active: "/ws", deletedId: "other-id", evicts: false },
+    { workspace: "/other-ws", active: "/ws", deletedId: "other-id", evicts: false },
+  ])("delete in $workspace evicts only from the matching active workspace $active", async ({ workspace, active, deletedId, evicts }) => {
+    const manager = pluginState.manager!;
+    vi.mocked(manager.getWorkspacePath).mockReturnValue(active);
+    const remove = manager.getStore().remove;
+    const registration = (id: string) => ({ stdout: JSON.stringify({ workspaces: [{ ws_id: id }] }), stderr: "" });
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "deleted", stderr: "" })
+      .mockResolvedValueOnce(registration(deletedId))
+      .mockResolvedValueOnce(registration("active-id"));
+
+    expect(await handleDelete("daily", workspace)).toEqual({ text: "Snapshot daily deleted", isError: false });
+    expect(promisifiedMock).toHaveBeenNthCalledWith(
+      1, "ws-ckpt", ["delete", "--workspace", workspace, "--snapshot", "daily", "--force"], expect.any(Object),
+    );
+    expect(promisifiedMock).toHaveBeenCalledTimes(workspace === active ? 1 : 3);
+    if (workspace !== active) {
+      expect(promisifiedMock).toHaveBeenNthCalledWith(
+        2, "ws-ckpt", ["status", "--workspace", workspace, "--format", "json"], expect.any(Object),
+      );
+      expect(promisifiedMock).toHaveBeenNthCalledWith(
+        3, "ws-ckpt", ["status", "--workspace", active, "--format", "json"], expect.any(Object),
+      );
+    }
+    if (evicts) {
+      expect(remove).toHaveBeenCalledExactlyOnceWith("daily");
+    } else {
+      expect(remove).not.toHaveBeenCalled();
+    }
+  });
+
+  it("reports a successful delete when the cache target lookup fails", async () => {
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "Completed in 2ms", stderr: "" })
+      .mockRejectedValue(new Error("daemon disconnected"));
+
+    expect(await handleDelete("daily", "active-id")).toEqual({
+      text: "Snapshot daily deleted (Completed in 2ms)",
+      isError: false,
+    });
+    expect(promisifiedMock).toHaveBeenNthCalledWith(
+      2, "ws-ckpt", ["status", "--workspace", "active-id", "--format", "json"], expect.any(Object),
+    );
+    expect(pluginState.manager!.getStore().remove).not.toHaveBeenCalled();
+  });
+
+  it("leaves the active cache alone when the workspace switches during lookup", async () => {
+    const manager = pluginState.manager!;
+    const remove = manager.getStore().remove;
+    const report = { stdout: '{"workspaces":[{"ws_id":"active-id"}]}', stderr: "" };
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "deleted", stderr: "" })
+      .mockImplementationOnce(async () => {
+        vi.mocked(manager.getWorkspacePath).mockReturnValue("/other-ws");
+        return report;
+      })
+      .mockResolvedValueOnce(report);
+
+    expect((await handleDelete("daily", "active-id")).isError).toBe(false);
+    expect(remove).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -594,11 +741,14 @@ describe("handleConfig", () => {
     persistSpy.mockRestore();
   });
 
-  it("update workspace warns when setup of the new workspace fails", async () => {
+  it.each(["returns false", "throws"])("saves the workspace and allows a retry when setup %s", async (failure) => {
     const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
     const origManager = pluginState.manager;
-    pluginState.manager = { ensureWorkspace: vi.fn().mockResolvedValue(false) } as any;
+    const ensureWorkspace = vi.fn().mockResolvedValue(true);
+    if (failure === "throws") ensureWorkspace.mockRejectedValueOnce(new Error("daemon unavailable"));
+    else ensureWorkspace.mockResolvedValueOnce(false);
+    pluginState.manager = { ensureWorkspace } as unknown as BtrfsManager;
     try {
       const r = await handleConfig("update", "workspace", "/new/path");
       expect(r.isError).toBe(false);
@@ -606,6 +756,14 @@ describe("handleConfig", () => {
       expect(r.text).toContain("WARNING");
       expect(r.text).toContain("setup failed");
       expect(pluginState.resolvedConfig!.workspace).toBe("/new/path");
+      expect(persistSpy).toHaveBeenCalledWith({ workspace: "/new/path" });
+      if (failure === "throws") expect(r.text).toContain("daemon unavailable");
+
+      const retry = await handleConfig("update", "workspace", "/new/path");
+      expect(retry.isError).toBe(false);
+      expect(retry.text).not.toContain("WARNING");
+      expect(ensureWorkspace.mock.calls).toEqual([["/new/path"], ["/new/path"]]);
+      expect(migrateSpy).toHaveBeenLastCalledWith("/new/path", "/new/path", []);
     } finally {
       pluginState.manager = origManager;
       migrateSpy.mockRestore();
@@ -643,9 +801,11 @@ describe("handleConfig", () => {
 
   it("update maxSnapshotsNum success", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
-    const r = await handleConfig("update", "maxSnapshotsNum", "10");
+    const r = await handleConfig("update", "maxSnapshotsNum", "7");
     expect(r.isError).toBe(false);
-    expect(r.text).toContain("10");
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", "7",
+    ]);
   });
 
   it("update maxSnapshotsNum CLI failure", async () => {
@@ -675,22 +835,74 @@ describe("handleConfig", () => {
     expect(r.isError).toBe(true);
   });
 
+  it.each(["", "   "])("update maxSnapshotsNum blank value %j returns error", async (value) => {
+    const r = await handleConfig("update", "maxSnapshotsNum", value);
+    expect(r.isError).toBe(true);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("update maxSnapshotsNum padded unset resets", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsNum", "  unset  ");
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
+  });
+
+  it.each(["", "   "])("update maxSnapshotsDuration blank value %j returns error", async (value) => {
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(true);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("update maxSnapshotsDuration padded unset resets", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsDuration", "  unset  ");
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
+  });
+
   it("update maxSnapshotsDuration without value returns error", async () => {
     const r = await handleConfig("update", "maxSnapshotsDuration");
     expect(r.isError).toBe(true);
   });
 
-  it("update maxSnapshotsDuration success", async () => {
+  it.each(["7", "+7", "0", " 7 ", "07"])("rejects unitless retention %j", async (value) => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
-    const r = await handleConfig("update", "maxSnapshotsDuration", "7d");
-    expect(r.isError).toBe(false);
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("maxSnapshotsDuration");
+    expect(r.text).toContain("s/m/h/d/w");
     expect(r.text).toContain("7d");
+    expect(r.text).toContain("maxSnapshotsNum");
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a numeric retention value from the registered config tool", async () => {
+    const registerTool = vi.fn<OpenClawPluginApi["registerTool"]>();
+    registerTools({ registerTool } as unknown as OpenClawPluginApi);
+    const tool = registerTool.mock.calls.find(([, options]) => options?.name === "ws-ckpt-config")?.[0];
+    if (typeof tool !== "object") throw new Error("Expected a registered ws-ckpt-config tool");
+
+    const result = await tool.execute("config-call", { action: "update", key: "maxSnapshotsDuration", value: 7 });
+    expect(result.details).toEqual({ status: "failed" });
+    expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("requires a duration unit") }]);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["7d", "24h", "1s", "5m", "2w", "7D", " 7d "])("forwards retention duration %j", async (value) => {
+    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", value.trim(),
+    ]);
   });
 
   it("update maxSnapshotsDuration unset", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
     const r = await handleConfig("update", "maxSnapshotsDuration", "unset");
     expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
   });
 
   it("update maxSnapshotsDuration unset failure", async () => {

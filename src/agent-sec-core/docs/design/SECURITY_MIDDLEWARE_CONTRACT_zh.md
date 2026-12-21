@@ -375,11 +375,24 @@ scanner 仍是 `succeeded`。
 }
 ```
 
-这意味着除有专用 sanitizer 的 action 外，当前本地 SecurityEvent 可能保存 code、prompt、
+这意味着除有专用 sanitizer 的 action 外，当前本地 SecurityEvent 可能保存 code、
 command、path 等原始 request。兼容迁移不得无意改变；进一步数据最小化应作为单独产品
 变更，配套 reader/UI/审计兼容评审。
 
 ### 6.3 强制 sanitizer
+
+#### `prompt_scan`
+
+Python 和 V2 都从结构化字段构建审计事件。直接返回给调用方的扫描结果仍可包含命中片段。
+
+- `details.request` 只保留扫描文本的 UTF-8 SHA-256 十六进制摘要 `text_sha256`
+  和请求中提供的 `mode`、`source`、`model`。事件不保存提示词原文、对话历史或助手回复。
+- `details.result` 可保留判定、风险等级、威胁类型、置信度、版本、耗时、截断和分层扫描状态。
+  `findings` 只保留 `rule_id`，`summary` 由判定和命中数量生成，不复制原始摘要、证据或模型解释。
+- 失败时使用固定错误消息 `Prompt scan failed`，保留错误类型，不记录底层异常消息。
+- Qwen 的 `before_agent_run` 在脱敏前计算 `prompt_scan_input_sha256`，与
+  `scan-prompt` 的标准输入一样去除首尾空白，保留内部空白。零 run ID 的记录用该摘要和
+  时间窗口关联事件。`pii_scan_input_sha256` 仍按原始输入计算，两种摘要分别匹配。
 
 #### `pii_scan`
 

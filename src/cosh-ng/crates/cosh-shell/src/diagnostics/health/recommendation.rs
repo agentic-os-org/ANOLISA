@@ -171,7 +171,10 @@ fn candidates_for_finding(
                     ));
                 }
             }
-            AdviceKind::DiskUsage | AdviceKind::ServiceStatus => items.push(try_item(
+            AdviceKind::DiskUsage
+            | AdviceKind::ServiceStatus
+            | AdviceKind::SystemCapacity
+            | AdviceKind::FilesystemEvent => items.push(try_item(
                 definition.legacy_id,
                 finding,
                 definition.label_id,
@@ -182,6 +185,8 @@ fn candidates_for_finding(
             AdviceKind::HighLoad => {
                 if finding.id == "J03"
                     || (finding.id == "J04" && (config.verbose || has_service_failure(finding_ids)))
+                    || finding.id == "J30"
+                    || finding.id == "J31"
                 {
                     items.push(try_item(
                         definition.legacy_id,
@@ -278,6 +283,12 @@ fn prompt_id_for_label(label_id: HealthMessageId) -> Option<HealthMessageId> {
         }
         HealthMessageId::HealthTryReviewUnavailableChecks => {
             Some(HealthMessageId::HealthPromptReviewUnavailableChecks)
+        }
+        HealthMessageId::HealthTryInspectSystemCapacity => {
+            Some(HealthMessageId::HealthPromptInspectSystemCapacity)
+        }
+        HealthMessageId::HealthTryInspectFilesystemEvent => {
+            Some(HealthMessageId::HealthPromptInspectFilesystemEvent)
         }
         _ => None,
     }

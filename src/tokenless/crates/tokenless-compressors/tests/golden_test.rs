@@ -13,8 +13,9 @@ use tokenless_ccr::{
     InMemoryStore, RecoveryMethod, StashStore, compute_key, is_valid_hash, recovery_instruction,
 };
 use tokenless_compressors::{
-    BuildLogCompressor, BuildLogOperation, BuildLogOutcome, HtmlExtractor, JsonCompressionContext,
-    JsonCompressor, JsonOperation, SearchResultsCompressor, TabularCompressor, TabularOperation,
+    BrowserSnapshotCompressor, BuildLogCompressor, BuildLogOperation, BuildLogOutcome,
+    HtmlExtractor, JsonCompressionContext, JsonCompressor, JsonOperation, SearchResultsCompressor,
+    TabularCompressor, TabularOperation,
 };
 
 const FIXTURES: &[&str] = &[
@@ -230,6 +231,8 @@ fn reassemble(output: &str, store: &InMemoryStore) -> String {
     result
 }
 
+// Deliberately `;`-only: this test helper mirrors the diff path's narrower
+// grammar, not production `clean_terminal`.
 fn strip_sgr_for_expected_reassembly(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
@@ -459,6 +462,35 @@ fn tabular_goldens() {
             check(name, &source, &output);
         }
     }
+}
+
+#[test]
+fn browser_snapshot_goldens() {
+    for (name, retained) in [
+        ("browser_pw_basic", "\te3\t"),
+        ("browser_pw_edges", "f2e38"),
+        ("browser_find_multi_block", "\te5\t"),
+    ] {
+        let source = input(&format!("{name}.txt"));
+        let output = BrowserSnapshotCompressor.compress(&source).unwrap();
+        assert_eq!(
+            output,
+            BrowserSnapshotCompressor.compress(&source).unwrap(),
+            "{name}: non-deterministic output"
+        );
+        assert!(output.contains(retained), "{name}: reference lost");
+        check(name, &source, &output);
+    }
+}
+
+#[test]
+fn browser_snapshot_malformed_input_fails_open() {
+    let name = "browser_pw_malformed";
+    let source = input(&format!("{name}.txt"));
+    assert!(
+        BrowserSnapshotCompressor.compress(&source).is_none(),
+        "{name}: malformed snapshot must pass through"
+    );
 }
 
 #[test]

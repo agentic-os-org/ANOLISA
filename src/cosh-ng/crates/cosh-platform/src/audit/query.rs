@@ -175,6 +175,44 @@ pub fn query_events(
     })
 }
 
+/// Returns every matching event from one read of the store, oldest first,
+/// keeping only the newest `newest` of them when set.
+///
+/// Unlike [`query_events`] there is no page size or cursor: the result comes
+/// from one reader pass, so every event stored before the call is included
+/// (within the reader's limits) and none appears twice; events written while
+/// it runs may or may not appear. Memory and I/O are those of one
+/// [`query_events`] page, which already reads every event the reader's fixed
+/// record, byte and file limits admit; `safety_truncated` reports when those
+/// limits cut the source set.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read safely.
+pub fn query_newest_events(
+    root: &Path,
+    mut filter: AuditEventFilter,
+    newest: Option<usize>,
+) -> Result<AuditEventPage, CoshError> {
+    filter.normalize();
+    let read = read_all(root, true)?;
+    let mut matching = read
+        .events
+        .into_iter()
+        .filter(|event| matches_filter(event, &filter))
+        .collect::<Vec<_>>();
+    if let Some(newest) = newest {
+        let older = matching.len().saturating_sub(newest);
+        matching.drain(..older);
+    }
+    Ok(AuditEventPage {
+        events: matching,
+        diagnostics: read.diagnostics,
+        next_cursor: None,
+        safety_truncated: read.truncated,
+    })
+}
+
 /// Matched identity kind for a trace result.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,6 +350,19 @@ fn stabilize_relative_since(
     Ok(())
 }
 
+/// Fixed local-integrity boundary reported by `audit status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditIntegrityBoundary {
+    /// Whether events carry cryptographic tamper evidence.
+    pub cryptographic_tamper_evidence: bool,
+    /// Whether readers verify per-segment sequence continuity.
+    pub sequence_continuity_check: bool,
+    /// Whether local audit files qualify as non-repudiation evidence.
+    pub non_repudiation: bool,
+    /// Operator guidance shared with the audit design contract.
+    pub note: &'static str,
+}
+
 /// Audit store health and effective policy summary.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditStatus {
@@ -344,6 +395,8 @@ pub struct AuditStatus {
     pub diagnostics: Vec<AuditReadDiagnostic>,
     /// Whether reader safety limits truncated evaluation.
     pub safety_truncated: bool,
+    /// Local tamper-evidence boundary; local files are not non-repudiation evidence.
+    pub integrity_boundary: AuditIntegrityBoundary,
 }
 
 /// Evaluates store health without requiring live UI state.
@@ -378,6 +431,14 @@ pub fn audit_status(
         legacy_files: read.legacy_files,
         diagnostics: read.diagnostics,
         safety_truncated: read.truncated,
+        integrity_boundary: AuditIntegrityBoundary {
+            cryptographic_tamper_evidence: false,
+            sequence_continuity_check: true,
+            non_repudiation: false,
+            note: "Local audit files are not tamper-proof against a same-uid or privileged \
+attacker; do not use them as non-repudiation evidence. Compliance-grade immutability requires an \
+externally managed sink correlated by local trace IDs.",
+        },
     })
 }
 

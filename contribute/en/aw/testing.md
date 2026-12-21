@@ -14,8 +14,30 @@ Start daily development with the [AW gate](../../../src/aw/CONTRIBUTING.md). Use
 | Real backend compatibility | Four Tokenless/RTK and AW Provider contracts | `check_tokenless.py` |
 | Release integration | Packages, backends, native manifest and resident containers | AW Integration workflow |
 
+For a failed nightly run, open **AW / Integration result** in the run summary.
+Find the first failed case in its Agent row, then open that Agent's evidence
+artifact for the command log. A missing report points to the producer job.
+Use **Re-run failed jobs** for a transient failure while the build artifacts
+are available. If an intermediate artifact has expired, rerun all jobs for
+that commit.
+
 OpenClaw automation covers the official loader/Hook runner; validate complete Gateway model flow separately.
 Qoder SDK hosted MCP still requires manual container evidence. Report the actual boundary recorded in the manifest.
+
+## Check a tool policy against two deployments
+
+On Linux with the AW development prerequisites, run this from `src/aw`.
+The test uses local Python and Node applications and a synthetic Provider.
+
+```bash
+cargo test -p aw-cli --test profile_launcher profile_launch_uses_explicit_short_policy_binding
+```
+
+For each explicit binding, the test checks the `tool.before` owner and effects
+in `aw plan`, then launches the application with the same short policy.
+It checks the returned value, denial before execution and one Provider call per
+attempt. A Python binding with an observe-only profile must fail admission.
+Static coverage alone leaves live readiness unknown.
 
 ## Qoder execution-asset coverage
 
@@ -134,17 +156,52 @@ The test pauses the real daemon, observes the active scanner process, closes the
 native Query or stops the App turn, and verifies a cancelled service record,
 scanner exit and zero model requests. The nightly matrix requires both reports.
 
+## Python tool callback latency
+
+On Linux with Python 3.11+ and the AW build dependencies, run this optional
+comparison from the repository root with Cargo's default target directory.
+
+```bash
+cd src/aw
+cargo build --locked --release -p aw-cli --bin aw
+AW_TEST_BINARY="$PWD/target/release/aw" PYTHONPATH=sdk/python/src \
+  python3 -B sdk/python/tests/tool_latency.py --warmup 5 --samples 50
+```
+
+Keep `--warmup` plus `--samples` at or below 64 rounds. During observation,
+the two SDK paths each emit a before and an after callback per round.
+At 64 rounds the shared Scope reaches its limit of 256 recorded callbacks.
+Run the command again for more samples so every round includes audit work.
+
+Each round rotates the order of the same async tool called directly, through
+`SourceSession.wrap_tool` and through `ProfileSource`. The two SDK paths use
+one prepared session and a local Service. The tool is an in-memory test fixture.
+The timer covers invocation through result delivery, including the SDK event
+counter, local RPC and audit work. Startup, activation and log verification
+are outside the timer.
+
+The JSON output separates observation without Providers (`observe`) from
+`mutation`, which also runs three Python stdio operations per allowed call.
+The check verifies each tool execution, both callbacks, the effective input
+and the delivered result. It checks one denied call per SDK path under
+`mutation`. Counts include warm-ups. `rounds_ns` excludes warm-ups.
+`summary` reports nearest-rank p50 and p95 in nanoseconds for elapsed time
+and each SDK path's same-round difference from the direct call. Compare
+like configurations on the same machine. These results cover the fixture
+only and include the cost of its selected policy.
+
 ## Application-owned SDK package
 
 The default gate runs the shared protocol consumer, Node lifecycle/transport tests,
-and an offline out-of-tree npm install. Build the tarball from the repository root:
+and an offline out-of-tree npm install. Build the core and Qoder tarballs from the repository root:
 
 ```bash
 mkdir -p src/aw/target/sdk-package
 npm pack ./src/aw/sdk/typescript --pack-destination src/aw/target/sdk-package
+npm pack ./src/aw/sdk/typescript-adapters/qoder --pack-destination src/aw/target/sdk-package
 ```
 
-For real Qoder acceptance, install that tarball and the selected native Qoder SDK
+For real Qoder acceptance, install both tarballs and the selected native Qoder SDK
 in a separate application directory. Copy `src/aw/sdk/tests/native-qoder.mjs` and
 `src/aw/sdk/tests/fixtures/sdk-deny.py` there. Set `AW_TEST_BINARY` to the absolute
 candidate executable and provide native `QODER_PERSONAL_ACCESS_TOKEN` through the
@@ -154,10 +211,11 @@ service loss, recovery, AW denial and native denial with actual Bash side effect
 The application retains daemon/Query cleanup. Credentialed acceptance is separate
 from the required offline package gate.
 
-The default gate also builds and installs the Python wheel offline and runs its six
-contract tests. For a real QwenPaw App, install the wheel outside the checkout and
-set `AW_TEST_BINARY`, `AW_QWENPAW_BINARY`, `AW_SDK_PYTHONPATH` (the installed package
-directory) and `AW_TEST_OUTPUT` (an existing private evidence directory). Run
+The default gate also builds the Python wheels offline and tests installed consumers.
+For a real QwenPaw App, install the matching `anolisa-aw-sdk` and
+`anolisa-aw-sdk-qwenpaw` wheels into the same directory outside the checkout.
+Set `AW_SDK_PYTHONPATH` to that directory, `AW_TEST_BINARY` and `AW_QWENPAW_BINARY`
+to the candidate executables, and `AW_TEST_OUTPUT` to a private evidence directory. Run
 `timeout --kill-after=10s 180s python3 src/aw/sdk/tests/native_qwenpaw.py` from the
 repository root. It uses the stock App, a controlled model and native observer
 plugin, and verifies AW loss while a tool is entering, recovery and denial.

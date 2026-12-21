@@ -6,8 +6,9 @@ desc_en: >-
 desc_zh: >-
   命令从远程源下载内容并立即执行，可能导致从不受信任的来源执行远程代码。
 regex: |-
-  \b(curl|wget)\b[^;\n]*\|\s*(?:sudo\s+)?(?:env\s+)?\b(sh|bash|zsh|dash|ksh|python[23]?|perl|ruby|node(js)?|php)\b
+  \b(curl|wget)\b[^;\n]*\|\s*(?:(?:(?:/[\w.@+-]+)+/)?(?:sudo|env)\s+(?:(?:-(?:u|g|h|p|C|D|r|t|T|U|R)\s+[^\s|;&]+\s+|--(?:user|group|host|prompt|close-from|chdir|role|type|command-timeout|other-user|chroot)(?:=|\s+)[^\s|;&]+\s+|--preserve-env(?:=[^\s|;&]+)?\s+|--(?:ignore-environment|null|debug|login|shell|set-home|stdin|non-interactive|background|askpass|edit|list|version|help|list-signal-handling)\s+|-[i0vnEHKksbsAPe]+\s+|--\s+|[A-Za-z_][A-Za-z0-9_]*=[^\s|;&]*\s+){0,4})){0,3}(?:(?:/[\w.@+-]+)+/)?\b(?:sh|bash|zsh|dash|ksh|python[23]?|perl|ruby|node(?:js)?|php)(?=[\s|;&<>()]|$)
   |(\b(sh|bash|zsh|dash|ksh|python[23]?|perl|ruby|node(js)?|php|source)\b|\.\s)[^;\n&]*<\([^)]*\b(curl|wget)\b
+  |\b(sh|bash|zsh|dash|ksh|python[23]?|perl|php)\b[^;\n&]*\s-[A-Za-bd-z]*c[A-Za-z]*[ \t]*["']?[ \t]*\$\([^)]*\b(curl|wget)\b
   |\beval\b[^;\n&]*\$\([^)]*\b(curl|wget)\b
   |\beval\b[^;\n&]*`[^`]*\b(curl|wget)\b
 severity: warn

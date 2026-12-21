@@ -5,6 +5,31 @@
 AgentSight 观测 Agent 时不需要被嵌进 Agent 里；同样，当机器上恰好装了其他 ANOLISA 组件时，它会把这些
 组件的数据一并展示出来。本页内容都不是使用 AgentSight 的必要条件。
 
+## AW 执行审计
+
+在 Linux 上，以 AW 状态目录的所有者身份运行 AgentSight，并使用已安装 AW
+可执行文件的绝对路径。将 `AW_STATE` 设为 AW 服务私有状态目录，将
+`SIGHT_DATA` 设为 AgentSight 数据目录。`SOURCE_ID` 取自 AW 审计导出
+清单响应的 `source_id`。在一个终端随 `serve` 启动导入：
+
+```bash
+agentsight serve --db "$SIGHT_DATA/genai_events.db" \
+  --aw-binary "$(command -v aw)" --aw-audit-state-dir "$AW_STATE"
+```
+
+在另一个终端使用相同的数据目录，以及覆盖本次运行的 UTC 时间范围：
+
+```bash
+agentsight aw-audit --storage-base "$SIGHT_DATA" --source-id "$SOURCE_ID" \
+  --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z
+```
+
+JSON 时间线包含公共执行对象、可用的原生关联和各审计链的历史缺口。
+`pending` 统计尚无已确认终态游标的链。重启 `serve` 后，待处理的链从持久化游标
+继续读取。对于已发现的来源，`ingestion.state` 表示本次检查状态，来源不可用时
+仍可通过 `ingestion.last_success_at_ms` 查看上次成功时间。eBPF 停用时仍可导入。
+停止 `serve` 即停止导入，重新启动时也可省略两个导入参数。
+
 ## 支持的 Agent
 
 只要被发现规则命中的进程都会被追踪。随包发布的规则集（36 条）覆盖：
@@ -120,12 +145,32 @@ sudo agentsight audit --last 1 --exclude agent-sec-cli --exclude observability_h
 AgentSight enforcement unavailable: enforcer I/O failed: No such file or directory (os error 2)
 ```
 
-采集与分析不受影响，只是风险拦截页面和 `/api/enforcement/*` 端点会消失。需要单独启动 enforcer 守护进程。
-源码运行见[源码构建](deployment.md#源码构建)。
+采集与分析不受影响；风险拦截页面和 `/api/enforcement/*` 端点不可用。在 Linux 7.0.x 上，即使单独启动
+systemd unit，随包安装的启动脚本也会跳过 enforcer。兼容性限制见[安装包 + systemd](deployment.md#安装包--systemd推荐)，
+源码安装见[源码构建](deployment.md#源码构建)。
 
 ActPlane 策略下发支持宿主的初始 PID namespace，也支持容器的默认 PID namespace。
 当 enforcer 与目标进程共享容器 PID namespace 时，无需设置 `hostPID: true` / `--pid=host`，
 这些 host PID 部署方式仍然受支持。策略下发错误不影响采集与分析。
+
+安装 Binding 时会尝试收养 Apply 前已存在的后代，最多扫描四轮，最后只读核验覆盖。
+核验保留已见 PID/启动时间身份，包括被接管到进程树外的存活后代。
+map 写入失败时保留未激活的部分状态，不删除可能被并发 fork 激活的 key；
+重试只复用相同状态，冲突状态仍明确报告覆盖缺口。
+普通文件 Binding 遇到漏覆盖、map/procfs 错误或 PID namespace 不匹配时返回 `Degraded`。
+HTTP API 会脱敏 `message`；具体 PID/map/procfs 诊断需查看 enforcer 守护进程日志。
+凭据策略下发会拒绝部分覆盖并清理部分 Binding；清理失败时持久化为 `Detaching`，便于重试解除，
+被拒绝的凭据意图不会自动重新 Apply。
+清理只在该意图成功保存后开始；SQLite 写入失败时，后端可能保留部分保护，需要恢复数据库可用性，
+由 reconciliation 重试。存储错误不表示清理已经完成。
+同一存活孩子被 subreaper（接管孤儿进程的祖先进程）接管后保留保护。包含命名空间收养修复的构建
+也会从已验证的容器 procfs 视图收养既有后代，将每个进程转换为经过核验的内核身份后检查和更新策略。
+原生 Host 仍直接使用 PID。无法核验的存活后代仍明确报告覆盖缺口；更新后进程身份变化时，enforcer
+报告缺口，不按旧 PID 删除可能已经属于另一进程的状态。
+包括 0.17.1 在内的旧构建支持容器内根进程绑定，但会报告既有后代覆盖未完成。
+子进程在绑定后建立不同文件系统挂载时，新对象不会自动受到外层绑定保护；应在挂载建立后绑定内层进程。
+Apply 期间需暂停进程树变化，不提供原子隔离保证。
+`Degraded` 表示保护不完整；暂停或重启进程树后，解除并重新 Apply。解除期间保护暂时失效。
 
 守护进程自身会向 journal 写日志——引擎启动、socket 监听、策略注入结果（内核步骤失败时含回滚细节）
 以及 poller 错误：
@@ -175,15 +220,63 @@ block feature bit 的规则仍保留降级报告行为：例如 `block recv` 规
   `O_PATH` 只持有文件身份，允许使用。未绑定进程不受影响，解除策略后恢复读取。
 - 下发前已有的私有或共享文件映射会导致下发被拒绝，需重启相关进程；已经读取到内存中的内容无法撤回。
   Apply 期间需暂停目标进程的文件访问及进程树变化，不提供并发下发的原子隔离保证。
-- 禁读按 Apply 时的普通文件身份生效，不保护整个目录树；外部程序替换文件或轮换密钥后需重新 Apply。
+- 禁读按 Apply 时的普通文件身份生效；需要覆盖整个目录时使用[目录树禁读](#禁止读取目录树)。
+  外部程序替换文件或轮换密钥后需重新 Apply。
   禁读不自动禁止写入或删除，需要时可独立组合 `ordinary_write` 和 `delete`。
 - 这不是完整沙箱：io_uring/AIO、进程内存访问及动态挂载不在覆盖保证内。
+
+### 禁止读取目录树
+
+密钥存放在内容会变化的目录中（例如挂载的密钥卷）时使用。一个 Binding 即可覆盖已有文件、
+深层子目录，以及 Apply 之后新建、替换或移入的文件，无需重新 Apply。
+
+向 `POST /api/enforcement/file-read-bindings` 发送相同请求，并加上 `"kind": "directory_tree"`
+和目录绝对路径。生成的策略为只设置 `protections.read: true` 的结构化 `directory_tree` 目标：
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"agent_id":"demo-agent","root_pid":<PID>,"path":"/run/asc-demo/secrets","kind":"directory_tree"}' \
+  http://127.0.0.1:7396/api/enforcement/file-read-bindings
+```
+
+需要排除项，或要把禁读与 `delete`、`ordinary_write` 组合时，通过
+`POST /api/enforcement/bindings` 提交结构化目标：
+
+```json
+{
+  "path": "/run/asc-demo/secrets",
+  "kind": "directory_tree",
+  "protections": { "delete": false, "ordinary_write": false, "read": true },
+  "exclusions": []
+}
+```
+
+- 健康接口必须报告 `directory_tree_read_protection: true`，即 `agent-file-guard` profile 已挂载
+  文件读取相关钩子和硬链接钩子。旧 enforcer 会拒绝目录树禁读目标；旧版 `agentsight serve` 会忽略
+  `kind`，并因目录不是普通文件而拒绝请求，二者都不会静默下发范围更小的策略。文件拦截接口收到
+  `directory_tree` 时返回 `file_read_route_required`。
+- 绑定进程树无法读取、映射通过目录树内路径访问到的任何普通文件，也无法通过已打开的 FD 读取；
+  目录树的 bind mount 别名及其下层挂载同样受保护。列目录、`stat` 和写入不受影响。未绑定进程不受
+  影响，解除策略后恢复读取。拒绝事件记录为 `read`，事件原因包含受保护的目录树根路径。
+- 覆盖范围以实际打开的文件位置为准：目录树内指向外部的软链接不受保护，从外部指向目录树内的
+  软链接受保护。排除项的行为与删除、写入保护一致。
+- 受保护文件若在目录树外另有硬链接，就能通过外部名称读取，因此目录树中存在链接数大于 1 的普通
+  文件时 Apply 会被拒绝；请删除多余链接或排除该目录项。需要检查的目录项超过 100,000 个时 Apply
+  也会被拒绝。
+- 绑定期间，进程树不能把受保护文件硬链接到保护范围外的名称（记录为 `link`），不能把受保护目录项
+  移出目录树或移入被排除的子树，也不能重命名、替换或交换目录树根及其祖先目录（记录为 `rename`）。
+  未绑定进程之后创建的硬链接不在覆盖范围内。未绑定进程替换目录树根目录本身后，需要重新 Apply。
+- 与精确文件相同，目录树下已有文件映射会导致下发被拒绝，通过 bind mount 别名或其他路径映射同一文件
+  也会被识别；生效前已读入内存的数据无法撤回。
+- 在 256 步祖先遍历预算内无法确定文件位置时允许读取。与目录树相交的 overlay 文件系统会导致 Apply
+  被拒绝。io_uring/AIO 和进程内存访问仍不在覆盖范围内。
 
 ### 结构化文件保护：一期边界
 
 `file_protection_policy` 支持保护精确文件目录项或整个目录树（含未来子项），并按目标排除精确目录项
-或子目录树。`delete` 与 `ordinary_write` 独立选择。下发前通过 `/api/enforcement/health` 检查
-`file_entry_delete_protection`、`directory_tree_delete_protection`、`ordinary_write_protection`
+或子目录树。`delete` 与 `ordinary_write` 独立选择；`read` 见上文两节禁读说明。下发前通过
+`/api/enforcement/health` 检查 `file_entry_delete_protection`、`directory_tree_delete_protection`、
+`ordinary_write_protection`、`file_read_protection`、`directory_tree_read_protection`
 和 `static_mount_topology` 是否支持相应能力。ActPlane 后端要求结构化策略显式设置
 `policy_mode: "enforce"`；省略模式或设置 `audit/observe` 会在拓扑准备和内核修改前被拒绝，
 不改变旧 DSL 的处理方式。
@@ -198,6 +291,10 @@ block feature bit 的规则仍保留降级报告行为：例如 `block recv` 规
 - 即使文件受保护，`truncate/ftruncate`、`O_TRUNC`、共享可写 `mmap/mprotect` 和 `fallocate` 打洞
   也不在该保护契约内。io_uring/AIO 与 chmod/chown 同样不在一期覆盖保证内；
   `complete_content_protection` 保持 false。
+- 包含目标挂载视图预检修复的构建中，精确文件写入预检与策略激活复用同一目标身份，
+  无需在 enforcer 中再次挂载工作负载的数据卷。目录树的既有可写 FD 和共享映射按目标视图中的文件身份
+  检查，因此通过 bind 别名访问仍可发现，排除子树保持可写。预检遍历最多 100,000 个目录项，
+  超限或无法读取时拒绝 Apply；请缩小保护范围或排除大型子树。
 - 挂载拓扑固定在 Apply 时；已有受支持的 bind 别名与子挂载会被解析，生效后的
   mount/bind/unmount 及动态 overlay 变化不支持。
 - 准备结束和激活前会重新解析路径身份，但不会原子锁定路径直到激活完成。Apply 返回前需保持

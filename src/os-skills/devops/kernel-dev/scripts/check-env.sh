@@ -26,7 +26,8 @@ echo ""
 # Check OS
 echo "Operating System:"
 if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -i 'PRETTY_NAME' /etc/os-release | cut -d'"' -f2)
+    OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
+    OS_NAME="${OS_NAME:-Alinux4}"
     echo -e "  ${GREEN}✓${NC} $OS_NAME"
 else
     echo -e "  ${YELLOW}⚠${NC} Warning: Not Alinux4 system (may still work)"
@@ -73,11 +74,17 @@ echo ""
 echo "Kernel Build Directory:"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 BUILD_DIR_MISSING=false
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} $BUILD_DIR -> $REAL_PATH"
 else
-    echo -e "  ${RED}✗${NC} $BUILD_DIR (not found)"
+    if [ -d "$BUILD_DIR" ]; then
+        echo -e "  ${RED}✗${NC} $BUILD_DIR (incomplete: missing Makefile)"
+    elif [ -L "$BUILD_DIR" ]; then
+        echo -e "  ${RED}✗${NC} $BUILD_DIR (broken or non-directory link)"
+    else
+        echo -e "  ${RED}✗${NC} $BUILD_DIR (not found)"
+    fi
     # The directory is not a package: it is what installing the kernel-devel
     # package for this kernel creates. Listing a pseudo-package in MISSING made
     # the suggested `yum install` fail as a whole ("No match for argument:

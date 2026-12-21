@@ -73,7 +73,7 @@ rust-lint-legacy: ## Run Clippy for the legacy Rust workspace
 test-python: ## Run Python unit and integration tests
 	@echo "🧪 Running Python tests..."
 	cd agent-sec-cli && uv sync
-	uv run --project agent-sec-cli pytest tests/ --ignore=tests/e2e/ --ignore=tests/v2 -v
+	uv run --project agent-sec-cli pytest -o "pythonpath=$(CURDIR)/skill-score-runtime/src" tests/ --ignore=tests/e2e/ --ignore=tests/v2 -v
 	uv run --project agent-sec-cli pytest tests/e2e/cli -v
 	uv run --project agent-sec-cli pytest tests/e2e/daemon -v
 	uv run --project agent-sec-cli pytest tests/e2e/prompt-scanner -v
@@ -119,7 +119,7 @@ test-e2e-rpm-v2: ## Run E2E tests against V2 RPM-installed binaries
 	@# The shared code-scanner E2E imports rule metadata before it can decide
 	@# whether source-only inventory assertions apply to this installed V2 RPM.
 	@python3 -c 'import yaml' >/dev/null 2>&1 || pip3 install --quiet pyyaml
-	CODE_SCANNER_E2E_SKIP_TELEMETRY=1 PII_E2E_RUNTIME=v2 OBS_E2E_RUNTIME=v2 SEC_EVENTS_E2E_RUNTIME=v2 PROMPT_SCANNER_E2E_RUNTIME=v2 PII_HOOK_LAYOUT=$(PII_HOOK_LAYOUT) SKILLSEC_HOOK_LAYOUT=$(SKILLSEC_HOOK_LAYOUT) python3 -m pytest tests/e2e/ tests/v2/ \
+	CODE_SCANNER_E2E_SKIP_TELEMETRY=1 CODE_SCANNER_E2E_RUNTIME=v2 PII_E2E_RUNTIME=v2 OBS_E2E_RUNTIME=v2 SEC_EVENTS_E2E_RUNTIME=v2 PROMPT_SCANNER_E2E_RUNTIME=v2 PII_HOOK_LAYOUT=$(PII_HOOK_LAYOUT) SKILLSEC_HOOK_LAYOUT=$(SKILLSEC_HOOK_LAYOUT) python3 -m pytest tests/e2e/ tests/v2/ \
 		--import-mode=importlib -ra \
 		--ignore=tests/v2/systemd/test_gateway.py \
 		--ignore=tests/v2/gateway/test_addon_blackbox.py \
@@ -161,11 +161,12 @@ test-e2e-source-build: test-e2e-source-build-v2 ## Run V2 E2E tests against sour
 test-python-coverage: ## Run Python tests with coverage report
 	@echo "🧪 Running Python tests with coverage..."
 	cd agent-sec-cli && uv sync
-	uv run --project agent-sec-cli pytest tests/ \
+	uv run --project agent-sec-cli pytest -o "pythonpath=$(CURDIR)/skill-score-runtime/src" tests/ \
 		--ignore=tests/e2e/linux-sandbox \
 		--ignore=tests/e2e/skill-ledger \
 		--ignore=tests/e2e/skill-signing \
 		--ignore=tests/v2 \
+		-n auto --dist loadgroup \
 		-v --cov --cov-config=agent-sec-cli/pyproject.toml --cov-report=xml --cov-report=term-missing
 
 .PHONY: test-gateway-addon
@@ -204,16 +205,9 @@ endif
 .PHONY: test-rust-v2-coverage
 test-rust-v2-coverage: ## Cover every V2 crate; VM-only cases run in the Linux E2E job
 	cd v2 && cargo llvm-cov clean --workspace
-	cd v2 && AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK=1 cargo llvm-cov --workspace --locked --no-fail-fast \
+	cd v2 && AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK=1 cargo llvm-cov nextest --workspace --locked --no-fail-fast \
 		--no-report --features asc-daemon-client/testing \
-		-- --skip untrusted_server_is_rejected_before_request_bytes_are_sent \
-		--skip sandbox_terminal_and_nonterminal_lifecycle \
-		--skip cedar_permissions_are_enforced_by_the_real_linux_helper \
-		--skip hook_rereads_cedar_for_each_authorization_request \
-		--skip scope_snapshot_survives_members_exiting_mid_enumeration \
-		--skip token_file_reads_private_bounded_values_trims_one_line_ending_and_never_echoes_errors \
-		--skip token_helpers_refuse_untrusted_paths_permissions_links_and_nonregular_files \
-		--skip fake_file_is_create_new_private_and_validation_or_generation_failure_creates_nothing
+		-E 'not test(/untrusted_server_is_rejected_before_request_bytes_are_sent|sandbox_terminal_and_nonterminal_lifecycle|cedar_permissions_are_enforced_by_the_real_linux_helper|hook_rereads_cedar_for_each_authorization_request|scope_snapshot_survives_members_exiting_mid_enumeration|token_file_reads_private_bounded_values_trims_one_line_ending_and_never_echoes_errors|token_helpers_refuse_untrusted_paths_permissions_links_and_nonregular_files|fake_file_is_create_new_private_and_validation_or_generation_failure_creates_nothing/)'
 
 .PHONY: test-sandbox-cli-coverage
 test-sandbox-cli-coverage: ## Run the VM-only CLI cases, including the root Hook case
@@ -231,9 +225,30 @@ test-sandbox-cli-coverage: ## Run the VM-only CLI cases, including the root Hook
 			jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'); \
 		test -n "$$binary"; \
 		sudo env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" --exact hook_rereads_cedar_for_each_authorization_request; \
+		sudo env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" --ignored --exact shell_denial::blocked_shell_reports_unconfirmed_receipt_and_never_returns_a_launcher; \
 		sudo chown "$$(id -u):$$(id -g)" "$$CARGO_LLVM_COV_TARGET_DIR"/*.profraw; \
 		cp "$(abspath $(ASC_SANDBOX_HELPER))" "$$CARGO_LLVM_COV_TARGET_DIR/debug/linux-sandbox"; \
 		python3 ../tests/e2e/linux-sandbox/strict_cli.py "$$CARGO_LLVM_COV_TARGET_DIR/debug/agent-sec-cli"
+	$(MAKE) test-landlock-coverage
+
+.PHONY: test-landlock-coverage
+test-landlock-coverage: ## Add standalone Landlock kernel samples to the V2 profiles
+	@if [ "$(ASC_TASK_LANDLOCK_INTEGRATION)" = 1 ] || sudo -n grep -qw landlock /sys/kernel/security/lsm; then \
+		cd v2 && export ASC_TASK_LANDLOCK_INTEGRATION=1 && \
+		cargo llvm-cov --locked --no-report -p asc-landlock --lib && \
+		cargo llvm-cov --locked --no-report -p asc-cli --test landlock_task && \
+		if sudo -n true; then \
+			set -eu; \
+			eval "$$(CARGO_TARGET_DIR="$$PWD/target/llvm-cov-target" cargo llvm-cov show-env --sh)"; \
+			binary=$$(cargo test --locked -p asc-cli --target-dir "$$CARGO_LLVM_COV_TARGET_DIR" \
+				--test landlock_task --no-run --message-format=json | \
+				jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'); \
+			test -n "$$binary"; \
+			sudo -n env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" \
+				--ignored --exact reports::launch_reports_to_a_cross_uid_supervisor; \
+			sudo -n chown "$$(id -u):$$(id -g)" "$$CARGO_LLVM_COV_TARGET_DIR"/*.profraw; \
+		fi; \
+	fi
 
 .PHONY: test-authorized-sandbox-coverage
 test-authorized-sandbox-coverage: ## Add real authorization and Cosh samples to the V2 profiles

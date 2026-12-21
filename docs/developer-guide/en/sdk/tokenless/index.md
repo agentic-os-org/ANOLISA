@@ -232,13 +232,20 @@ call = await sdk.pre_tool(
         capabilities=PreToolCapabilities(
             replace_arguments=True,
             block_and_suggest=False,
+            # Default: PostToolReplacementCapability.FULL_RETRIEVABLE (omitted on wire).
+            # Set LOSSLESS_ONLY or NONE when PostTool cannot store/replace stash-backed output.
         ),
         attribution=Attribution("my-agent", "session-42", "tool-8"),
     )
 )
 ```
 
-Core considers only the explicitly named `command_field`. If RTK has a rewrite, the response uses
+Core considers only the explicitly named `command_field`. Hosts that do not replace PostTool
+output should set `post_tool_replacement=PostToolReplacementCapability.NONE` (or `LOSSLESS_ONLY`
+when only lossless transformations are supported) so PreTool stops bypassing RTK for those domains;
+omitting it preserves the default `FULL_RETRIEVABLE` behavior. Because Protocol v2 request structs
+reject unknown fields (`deny_unknown_fields`), upgrade Core before or together with any SDK/adapter
+that passes non-default capabilities. If RTK has a rewrite, the response uses
 `replace_arguments`, runs through the packaged `tokenless` path as `tokenless rtk`, and reports
 `output_optimization=rtk`. Execute
 the returned arguments and carry that optimization value into PostTool. A disabled RTK is an
@@ -265,6 +272,10 @@ result = await sdk.post_tool(
         capabilities=PostToolCapabilities(True, RecoveryMethod.tool("tokenless_retrieve"), True),
         attribution=attribution,
         command=None,  # the executed command line for a shell tool
+        exit_code=None,  # process exit status; opts ERROR results into Level E1/E2 error pipeline
+        stderr=None,  # reserved Protocol v2 field; currently unconsumed by Core
+        original_command=None,  # pre-rewrite command, if tracked; checked alongside command against exclude_commands
+        cwd=None,  # reserved Protocol v2 field; currently unconsumed by Core
     )
 )
 ```
@@ -273,11 +284,18 @@ Set `content_origin` from the tool's registered contract; do not infer it from r
 shell tool, pass the command line that actually ran (the PreTool result when RTK rewrote it) as
 `command`: Core reports a plain print of local files as `file_read`, so a printed HTML page, and
 HTML inside printed JSON values, stays verbatim while data in that output still compresses. Leave
-`command` unset for other tools. Core routes Retrieve output, errors, interrupted or denied calls,
-RTK-optimized output, and ordinary successful output. It returns the final output plus
-disposition, operations, recoverability, token counts, Stash keys, and optional diagnostic
-context. Adapters should pass intermediate streaming chunks through and call PostTool only for
-final model-visible text.
+`command` unset for other tools. Optional v2 error metadata (`exit_code`, `stderr`,
+`original_command`, `cwd`) are omitted on the wire when `None`. Passing `exit_code` on
+`ToolResultStatus.ERROR` opts the call into Level E1/E2 error-log handling (with fact-guard
+verification) instead of unconditional `tool_error` passthrough, and `original_command` is checked
+alongside `command` against `exclude_commands` so rewritten calls still honor exclusions. `stderr`
+and `cwd` are reserved Protocol v2 fields accepted by Core for forward compatibility and are
+currently unconsumed; leave them `None` to avoid serializing no-op fields. Because Protocol v2
+denies unknown fields, upgrade Core before or together with callers that populate these fields. Core routes
+Retrieve output, errors, interrupted or denied calls, RTK-optimized output, and ordinary successful
+output. It returns the final output plus disposition, operations, recoverability, token counts,
+Stash keys, and the reserved `additional_context` field (currently `None`). Adapters should pass
+intermediate streaming chunks through and call PostTool only for final model-visible text.
 
 #### Marker-scoped retrieval
 
@@ -320,15 +338,27 @@ The lifecycle SDK reads these environment defaults when constructing `TokenlessC
 | `search_path_sharing_enabled` | `TOKENLESS_SEARCH_PATH_SHARING_ENABLED` | `True` |
 | `html_extraction_enabled` | `TOKENLESS_HTML_EXTRACTION_ENABLED` | `True` |
 | `diff_compression_enabled` | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | `True` |
+| `vcs_status_enabled` | `TOKENLESS_VCS_STATUS_ENABLED` | `True` |
+| `vcs_log_enabled` | `TOKENLESS_VCS_LOG_ENABLED` | `True` |
 | `mixed_content_enabled` | `TOKENLESS_MIXED_CONTENT_ENABLED` | `False` |
+| `browser_snapshot_enabled` | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | `True` |
+| `rtk_rollout` *(since `0.9.8`)* | `~/.tokenless/config.json` / `TOKENLESS_RTK_ROLLOUT` | `RtkRolloutConfig()` (`search`/`build_test`: `posttool_native`; `vcs`/`lint`/`cloud_net`: `pretool_rtk`) |
+| `exclude_commands` *(since `0.9.8`)* | `~/.tokenless/config.json` / `TOKENLESS_EXCLUDE_COMMANDS` | `()` |
 
-Explicit constructor arguments override the environment. Unset or empty values use the default;
-`1`, `true`, and `yes` enable the flag case-insensitively, and other values disable it.
-`compression_enabled=False` retains original output while recording eligible compression
-candidates (dry-run); it does not disable RTK. `mixed_content_enabled` enables the optional
-mixed-region route; when false, that route produces no candidates, including in dry-run mode.
-AgentScope and QwenPaw use these same defaults.
-The direct `TokenlessRuntime` API retains its explicit constructor configuration.
+Explicit constructor arguments override file and environment defaults. The SDK trims surrounding
+whitespace from Boolean environment variables. Unset or blank values use the default. The values
+`1`, `true`, and `yes` enable the flag regardless of case, and other nonblank values disable it.
+`rtk_rollout` (`RtkRolloutConfig` /
+`DomainRolloutMode`) and `exclude_commands` (command names or word prefixes excluded from both
+`pre_tool` RTK rewriting and `post_tool` command-output compression) require Tokenless `0.9.8`
+or later. `TokenlessSdk` forwards both to the `pre_tool` child process and
+passes `exclude_commands` to the in-process `TokenlessRuntime`. `compression_enabled=False`
+retains original output while recording eligible compression candidates (dry-run); it does not
+disable RTK. `mixed_content_enabled` enables the optional mixed-region route; when false, that
+route produces no candidates, including in dry-run mode. AgentScope and QwenPaw use these same
+defaults. The direct `TokenlessRuntime` API retains its explicit constructor configuration
+(accepting `exclude_commands` for `post_tool`; `rtk_rollout` applies only to `TokenlessSdk` and
+the CLI `PreTool` path).
 
 ### Direct Runtime examples
 
@@ -430,10 +460,30 @@ summary = stats.summary()
 recent = stats.list(limit=20)
 
 print(status.database_path, summary.total.tokens_saved)
+scope = summary.summary_scope
+if scope is not None:
+    print(scope.records_selected, scope.records_total, scope.complete)
 if recent:
     record = stats.show(recent[0].id)
     change = stats.diff(record_id=record.id)
 ```
+
+`stats.summary()` reads at most the newest 10,000 records by default.
+Pass `limit` to choose a different window. The `summary_scope` object reports
+coverage before dry-run rows are excluded from savings.
+
+- `records_selected` counts the decoded rows in the window.
+- `records_total` counts all stored compression rows in the same snapshot.
+- `complete` is true when the window includes every retained compression row.
+
+The coverage fields describe the compression rows retained in the database.
+During automatic pruning, compression rows and retrieval events can be
+removed at different rates.
+
+When coverage is incomplete, `summary.attribution.retrieved_tokens` and
+`summary.attribution.net_savings_tokens` are `None`. Gross savings still cover
+the selected active records. Retrieval totals can also be unavailable when the
+retrieval query fails. Older native backends may return `summary_scope=None`.
 
 Use `stats.diff(session_id="...")` for a session overview,
 `stats.diff(session_id="...", tool_use_id="...")` for one tool lifecycle, and

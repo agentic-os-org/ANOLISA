@@ -146,6 +146,20 @@ pub trait Host: Send + Sync {
     /// Returns exited processes, unavailable pidfds, or a snapshot over 4096 processes.
     fn process_tree(&self, root: u32) -> Result<Vec<ProcessIdentity>, GatewayError>;
 
+    /// Verifies ancestry independently of the descendant enumeration.
+    ///
+    /// # Errors
+    /// Returns an error if the live parent chain cannot be established.
+    fn has_ancestor(
+        &self,
+        _member: &ProcessIdentity,
+        _root: &ProcessIdentity,
+    ) -> Result<bool, GatewayError> {
+        Err(GatewayError::unavailable(
+            "process ancestry evidence is unavailable",
+        ))
+    }
+
     /// Snapshots existing members of a cgroup and its children, or an empty absent scope.
     ///
     /// # Errors
@@ -373,6 +387,14 @@ impl Host for SystemHost {
 
     fn process_tree(&self, root: u32) -> Result<Vec<ProcessIdentity>, GatewayError> {
         crate::processes::snapshot(root)
+    }
+
+    fn has_ancestor(
+        &self,
+        member: &ProcessIdentity,
+        root: &ProcessIdentity,
+    ) -> Result<bool, GatewayError> {
+        crate::processes::has_ancestor(member, root)
     }
 
     fn scope_processes(&self, path: &str) -> Result<Vec<ProcessIdentity>, GatewayError> {

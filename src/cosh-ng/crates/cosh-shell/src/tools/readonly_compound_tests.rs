@@ -39,7 +39,7 @@ use SegmentConnector::{And, Or, Seq};
 
 #[test]
 fn build_plan_keeps_connector_sequence() {
-    let plan = plan("pwd && df -h; git status --short || pwd");
+    let plan = plan("pwd && df -h; uptime || pwd");
     assert_eq!(plan.steps.len(), 4);
     let connectors: Vec<SegmentConnector> = plan.steps.iter().map(|step| step.connector).collect();
     assert_eq!(
@@ -263,6 +263,11 @@ fn executor_ignores_path_shadowing_of_allowlisted_names() {
     // only, so the step reports 127, the marker never appears, and
     // list evaluation continues.
     use std::os::unix::fs::PermissionsExt;
+    // PATH is process-global: hold the project-level shared lock (the
+    // same instance the pipeline shadow test takes) and restore via the
+    // RAII guard, so this test cannot race other PATH-mutating tests
+    // and a panic cannot leak the shadowed value.
+    let _path_guard = super::test_support::path_env_guard();
     let dir = std::env::temp_dir().join(format!(
         "cosh-compound-shadow-{}-{}",
         std::process::id(),

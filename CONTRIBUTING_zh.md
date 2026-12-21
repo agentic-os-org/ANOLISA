@@ -12,10 +12,11 @@
 
 ## 推荐的贡献方向
 
-如果希望寻找贡献方向，推荐优先参考 [Community Roadmap](https://github.com/agentic-os-org/ANOLISA/discussions/categories/community-roadmap) 中的组件专题。
+如果希望寻找适合自身背景与本地环境的切入点，建议先阅读[贡献方向与类目](contribute/zh/tracks.md)，或浏览 [Community Roadmap](https://github.com/agentic-os-org/ANOLISA/discussions/categories/community-roadmap) 中的组件专题。
+关于社区角色梯队、分级决策与组件生命周期，请参阅[社区治理](GOVERNANCE_zh.md)。
 也欢迎提交 bug 报告、bug 修复，以及其他 Issue 和 PR。
 
-Roadmap 中的专题是候选方向，不代表排期承诺，也不代表任务已可认领。实现这些方向时，按以下 Issue 流程推进：
+Roadmap 中的专题为候选方向，实际排期与认领以对应 Issue 为准。完整的标签含义与 `/claim` 说明见 [Roadmap、Issue 与认领流程](contribute/zh/workflow.md)，推进步骤如下：
 
 1. 检索是否已有覆盖该方向的 Issue。如果没有，创建 Issue，链接原 Discussion 并说明拟实现的范围。
 2. 开始实现前，与组件 owner 确认当前版本、范围和验收标准。
@@ -31,15 +32,18 @@ ANOLISA 是一个 monorepo。下表列出组件支持的开发平台与入口。
 | 组件 | 路径 | 平台 | 构建名称 | Scope | 开发入口和最低本地门禁 |
 | --- | --- | --- | --- | --- | --- |
 | cosh-ng | `src/cosh-ng/` | Linux 完整功能；macOS 功能受限 | `cosh-ng` | `cosh-ng` | `cd src/cosh-ng`; `cargo build --workspace`、`cargo fmt --all -- --check`，随后按 `src/cosh-ng/CONTRIBUTING_zh.md` 选择最接近改动的测试 |
-| agent-sec-core | `src/agent-sec-core/` | 仅 Linux | `sec-core` | `sec-core` | Python 3.11.6 和 `uv`; `make build-all`、`make test` |
-| agentsight | `src/agentsight/` | Linux 完整 eBPF；macOS 仅 `trace`/`serve` | `sight` | `sight` | Linux 使用 `make build-all`；macOS 使用 `make build-mac`；Linux 运行 `make lint`、`make test` |
+| agent-sec-core | `src/agent-sec-core/` | 仅 Linux | `agent-sec-core`（`sec-core`） | `sec-core` | V2 Rust CLI/daemon 与沙箱：`make build`、`make test-rust-v2`（无需 `uv` 或固定 Python 运行时）；Python 专属测试使用 Python 3.11.6 和 `uv` |
+| agentsight | `src/agentsight/` | Linux 完整 eBPF；macOS 仅 `trace`/`serve` | `agentsight`（`sight`） | `sight` | Linux 使用 `make build-all`；macOS 使用 `make build-mac`；Linux 运行 `make lint`、`make test` |
 | tokenless | `src/tokenless/` | 完整开发在 Linux；发布的 CLI 二进制和 npm adapter 支持 macOS x64/arm64 | `tokenless` | `tokenless` | `make build`、`make lint`、`make test` |
-| agent-memory | `src/agent-memory/` | 仅 Linux | `memory` | `memory` | `make build`、`make fmt-check`、`make lint`、`make test`；MCP 改动追加 `make smoke` |
-| os-skills | `src/os-skills/` | 资源跨平台；单个脚本自行声明限制 | `skills` | `skill` | 源码安装需要 Python 3.6+；无需编译；使用 Python 3.11 运行[组件回归测试](#skill-回归测试与路径归属) |
+| agent-memory | `src/agent-memory/` | 仅 Linux | `agent-memory`（`memory`） | `memory` | `make build`、`make fmt-check`、`make lint`、`make test`；MCP 改动追加 `make smoke` |
+| os-skills | `src/os-skills/` | 资源跨平台；单个脚本自行声明限制 | `os-skills`（`skills`） | `skill` | 源码安装需要 Python 3.6+；无需编译；使用 Python 3.11 运行[组件回归测试](#skill-回归测试与路径归属) |
 | anolisa | `distribution/anolisa/` | Linux 和 macOS arm64 | 不适用 | `anolisa` | `cargo fmt --all --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked` |
-| SkillFS | `src/skillfs/` | 仅 Linux | 不适用 | `skillfs` | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；修改 FUSE 时运行 `scripts/test.sh` |
+| SkillFS | `src/skillfs/` | 仅 Linux | `skillfs` | `skillfs` | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；修改 FUSE 时运行 `scripts/test.sh` |
 | ws-ckpt | `src/ws-ckpt/` | 仅 Linux | `ws-ckpt` | `ckpt` | `make build`、`make test` |
 | ktuner | `src/ktuner/` | 仅 Linux | 不适用 | `ktuner` | `cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` |
+| aw | `src/aw/` | 仅 Linux | `aw` | `aw` | 在仓库根目录执行 `python3 src/aw/scripts/check.py`（工具链由 `src/aw/rust-toolchain.toml` 固定） |
+
+具体的 AW Provider 实现位于 [`providers/`](providers/README_zh.md)（各自拥有独立工作区与契约测试，也支持通过 `--component aw-provider-<name>` 单独构建）。跨组件评测运行器位于 [`benchmark/`](benchmark/README_zh.md)（scope 为 `benchmark`）。
 
 `tokenless` 可以发布 macOS 产物，但其二进制需要从 Linux 交叉编译。不要把 macOS checkout 当作 tokenless 的构建环境。标为 Linux 的组件都必须在 Linux 上构建和测试。`cosh-ng` 和 `agentsight` 的 macOS 受限路径见上表。
 
@@ -47,7 +51,7 @@ ANOLISA 是一个 monorepo。下表列出组件支持的开发平台与入口。
 
 - TypeScript 插件、adapter 和网站需要 Node.js 与 npm，版本要求以各包的 `package.json` 和构建说明为准。
 - Rust 组件需要 stable Rust 工具链。若组件固定了工具链版本或增加了原生库，请遵循对应的 `AGENTS.md`。
-- `agent-sec-core` 使用 Python **3.11.6** 和 [uv](https://docs.astral.sh/uv/)。`os-skills` 的源码安装和发布清单工具需要 Python **3.6+** 及标准库，源码安装可通过 `PYTHON3=/path/to/python3` 选择解释器。组件回归测试在独立虚拟环境中使用 Python **3.11**。
+- `agent-sec-core` 的 Python 专属测试与工具链使用 Python **3.11.6** 和 [uv](https://docs.astral.sh/uv/)（其 V2 Rust 构建与 `make test-rust-v2` 不需要 `uv` 或固定 Python 运行时）。`os-skills` 的源码安装和发布清单工具需要 Python **3.6+** 及标准库，源码安装可通过 `PYTHON3=/path/to/python3` 选择解释器。组件回归测试在独立虚拟环境中使用 Python **3.11**。
 - 修改 `agentsight` eBPF probe 时需要 `clang` 和 `libbpf` 头文件。
 
 ## Fork 并创建分支
@@ -89,37 +93,40 @@ Fork 贡献者可以使用其他分支名，分支检查只会给出非阻塞警
 
 ### 统一构建
 
-`scripts/build-all.sh` 是 Linux 便捷构建入口。重复使用 `--component`，选择需要的
-维护中组件：`skills`、`sec-core`、`tokenless`、`ws-ckpt`、`memory`、`cosh-ng` 和 `sight`。
+`scripts/build-all.sh` 是原生 Linux 构建与文件安装入口（需要 Bash 4.4+）。默认组件栈（`--all` 或不传 `--component`）构建 `cosh-ng`、`skillfs`、`ws-ckpt`、`tokenless`、`agentsight`、`agent-sec-core`（V2）和 `aw`，并自动附带匹配的 `providers/<component>/`（`aw-provider-*`）包。额外可选组件包括 `agent-memory` 与 `os-skills`，支持别名 `sec-core`、`sight`、`memory`、`skills`（也支持显式指定 `--component aw-provider-<name>`）。
 
-脚本不会构建 `anolisa`、`skillfs` 或 `ktuner`，这些组件请使用上方矩阵中的组件门禁。
+脚本不会构建 `anolisa` 或 `ktuner`，这些组件请使用上方矩阵中的组件门禁。
 
-不指定安装模式时，各组件按自己的安装规则选择用户主目录内的路径，这一步不需要提权。
-依赖引导仍可能为了安装系统包请求 `sudo`。使用 `--system` 或 `--usr` 会采用系统
-安装模式，通常需要 `sudo`。开发时建议指定组件并关闭安装。
+`build-all.sh` 默认采用**系统安装**配置（`PREFIX=/usr/local`），安装系统依赖或执行直接系统安装时可能使用 `sudo`。使用 `--user` 可安装到 `$HOME/.local` 下且默认不执行提权命令（配合 `--supported-only` 自动跳过仅支持系统模式的组件；仅当显式传入 `--install-system-deps` 时才允许在用户模式下安装系统构建包）。使用 `--prefix /usr --destdir "$PWD/target/pkgroot"` 可在不需 `sudo` 的前提下暂存打包目录。开发时建议显式指定组件并加上 `--no-install`。
 
 ```bash
 ./scripts/build-all.sh --help
+./scripts/build-all.sh --all --check-deps
 ./scripts/build-all.sh --no-install --component cosh-ng
-./scripts/build-all.sh --no-install --component sec-core
-./scripts/build-all.sh --no-install --component sec-core --component tokenless
+./scripts/build-all.sh --no-install --component agent-sec-core --component tokenless
+./scripts/build-all.sh --all --user --supported-only
 ```
 
 主要选项如下。
 
 | 选项 | 作用 |
 | --- | --- |
-| `--no-install` | 安装依赖并构建，随后跳过安装。 |
-| `--install-mode <mode>` | 选择 `user` 或 `system`，默认是 `user`。 |
-| `--usr`、`--system` | 选择系统安装模式。 |
+| `--all` | 选择默认组件栈及匹配的 AW Provider。 |
+| `--component <name>` | 构建一个受支持的组件（或 `aw-provider-<name>`），可以重复指定。 |
+| `--no-install` | 准备依赖并构建，但不安装文件。 |
+| `--install` | 准备依赖、构建并安装文件（默认）。 |
+| `--system`、`--user` | 选择系统安装（`/usr/local`，默认）或用户安装（`$HOME/.local`）配置。 |
+| `--supported-only` | 配合 `--user` 仅构建/安装支持用户模式的组件，并报告跳过的目标。 |
+| `--install-mode <mode>` | 显式指定 `system` 或 `user` 模式。 |
+| `--prefix <path>`、`--destdir <path>` | 指定安装前缀，或在无需 `sudo` 的情况下暂存到绝对打包根目录。 |
+| `--deps-only`、`--check-deps` | 仅准备构建依赖而不编译，或只读检查依赖而不修改主机。 |
 | `--ignore-deps` | 跳过依赖准备和运行时校验；仅用于已配好依赖的主机。 |
-| `--deps-only` | 只安装依赖，不构建。 |
-| `--uninstall` | 删除已安装文件；与 `--component` 一起使用可限定组件。 |
-| `--dry-run` | 只打印动作，不修改文件或 systemd 状态。 |
-| `--interactive`、`--non-interactive` | 打开引导流程，或明确选择自动化模式。 |
-| `--component <name>` | 构建或卸载一个受支持的组件，可以重复指定。 |
+| `--install-system-deps` | 在 `--user` 模式下显式允许安装原生系统构建包。 |
+| `--jobs <N>` | 限制每个组件的最大 Cargo 并行编译任务数。 |
+| `--dry-run` | 仅打印执行计划，不下载也不修改文件系统。 |
+| `--interactive`、`--non-interactive` | 打开引导流程，或明确选择自动化模式（默认）。 |
 
-开发时请明确选择组件，完整脚本接口见 `./scripts/build-all.sh --help`。
+旧版 `--uninstall` 选项会被 `build-all.sh` 直接拒绝；如需卸载已安装的文件与服务，请按对应组件的移除步骤操作。开发时请明确选择组件，完整脚本接口见 `./scripts/build-all.sh --help`。
 
 `sight` 选项使用 Linux eBPF 构建。macOS 应在组件目录运行 `make build-mac`。
 
@@ -236,6 +243,66 @@ PR title 使用 `type(scope): description`。prelint workflow 会把标题、分
 - 新行为或变更行为有测试，或者 PR 解释了无法测试的原因。
 - PR 模板记录了风险、兼容性和回滚考虑。
 - 需要同步的文档和双语对应文件都已更新。
+
+### Draft PR 与认领规则
+
+在早期探索或未完成自检时可使用 **Draft PR**（`isDraft=true`），完成准备后再点击 **Ready for review**（`isDraft=false`）进入正式评审与合入门禁：
+
+- 仅创建 Draft PR **不会**自动认领或锁定对应 Issue。如需在开发期间占锁，请先在可认领 Issue 中评论 `/claim`（见 [`.github/TRIAGE.md`](.github/TRIAGE.md#claiming-community-work)）。
+- 除非作者在评论中明确请求早期反馈，否则 Draft PR 不会进入正式代码评审。
+- 认领 Issue 后如需更多时间，请在 Issue 中简短回复进展；无法继续时请及时评论 `/unclaim`。连续 7 天无可见进展时维护者可能礼貌跟进，满 14 天无进展（仅静置 Draft PR 不计为正式提交）时维护者可评论 `/unclaim` 释放认领。
+- 当关联 Issue 已由其他正式 PR 合入解决或关闭时，未合入的正式撞车 PR 会由维护者致谢、说明结论并关闭；尚未转为 Ready for review 的 Draft PR 不阻塞原 Issue 结案。
+
+### 评审意见无人处理
+
+作者未处理评审意见时，PR 不会被当作放弃，按以下节奏推进：
+
+- **提醒**：满 7 个自然日，维护者或协作 Agent 可发一条提醒，列出未完成项，说明纯口头保活上限，并预告仍无使窗口重新起算的作者活动时，分支可写时从第 14 个自然日起可接管，分支不可写时从第 28 个自然日起可转入接力 PR。
+- **接管**：满 14 个自然日且分支可写时，维护者可在你的分支上追加一个修复 commit，不在你的分支上改写、squash 或 force-push 已有 commit，不改变实现方案；接管后由维护者保证 CI。
+- **你的选择**：你的评论、新提交或 Draft 切换按下述生命周期规则使窗口重新起算并解除接管。评审意见仍未解决且没有新提交时，纯口头保活最多 2 次重置窗口并解除接管，第 3 次起两者均不触发；实质回应评审意见不受该次数限制。已推送的修复 commit 保留在分支上；随时可以自己关闭 PR，不需要解释。分支不接受维护者编辑时（组织拥有的 fork 无法开启该选项），请自行推送修复；自沉默基准起满 28 个自然日仍无使窗口重新起算的作者活动时，剩余工作可能在接力 PR 中继续，优先保留你的 commit，确需在接力分支上重写时以 `Co-authored-by` 注明署名；明确表示无法继续并同意交接时，接力直接开始，无需等待。
+
+完整规则（何时算沉默、接管边界、生命周期矩阵与自动化规则）见 [`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr)。
+
+### 维护者协助处理
+
+有些问题与 PR 的实现无关，却会阻塞合入。为避免作者为此返工，维护者可能直接处理
+以下问题，不改变 PR 的实现。
+
+- 因已知不稳定用例或临时故障失败的 CI，在同一 PR 版本中每个失败的 workflow
+  重跑一次。
+- PR 标题格式错误或模板章节缺失，修正格式或补回章节标题与占位；验证结果、风险判断
+  和关联 Issue 仍由作者填写。
+- 无需在行为、顺序或优先级之间做选择即可保留双方意图的合并冲突（如内容相同、
+  仅格式不同，或在同一位置各自新增互不依赖的内容），rebase PR 分支解决。
+
+修改 PR 分支需要该分支的写权限；个人 fork 的作者可勾选
+**Allow edits from maintainers** 授予。如果 fork 中包含 GitHub Actions
+workflows，GitHub 会把该选项显示为 **Allow edits and access to secrets by
+maintainers**，因为维护者随后可修改 fork 的 workflows。如果不希望他人修改
+分支，可以不勾选，或随时在 PR 页面取消。
+rebase 会改变提交 hash，原有的加密签名也会失效，但不改变提交作者、提交说明和
+`Signed-off-by`。若要求加密签名，改写后的提交须重新签名。维护者会在 PR 中记录
+更新前后的分支 head。继续修改前，请先切换到本地 PR 分支，另行保存未提交的工作
+（包括未跟踪文件），再备份本地分支；备份分支只保留已有提交。以下命令作用于当前
+检出的分支。切换并备份后，请确认旧 head 是本地 `HEAD` 的祖先。若检查失败，说明
+本地历史已分叉：命令链会在 rebase 前停止，请保留备份，并参考
+[Git 的上游 rebase 恢复说明](https://git-scm.com/docs/git-rebase#_recovering_from_upstream_rebase)
+先确认要重放哪些提交。检查通过后，将旧 head 之后的本地提交（如有）重放到
+新 head：
+
+```bash
+git checkout <PR 分支> &&
+git fetch origin &&
+git branch <备份分支名> &&
+git merge-base --is-ancestor <旧 head> HEAD &&
+git -c rebase.updateRefs=false rebase --onto <新 head> <旧 head>
+```
+
+`rebase.updateRefs=false` 保证备份分支仍指向原提交。
+
+维护者会在 PR 中说明处理内容。CI 重跑后仍失败、冲突涉及实现选择，或无法修改 PR
+分支时，由作者处理。作者长期不响应时适用另一条授权：维护者可推送针对未处理意见的
+修复 commit；窗口、边界与作者的退出方式见上文「评审意见无人处理」。
 
 ## 文档同步
 

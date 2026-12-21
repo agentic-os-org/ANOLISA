@@ -47,7 +47,8 @@ case "$ARCH" in
 esac
 
 if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -i 'PRETTY_NAME' /etc/os-release | cut -d'"' -f2)
+    OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
+    OS_NAME="${OS_NAME:-Alinux4}"
     check_pass "OS: $OS_NAME"
 else
     check_warn "Not Alinux4 system (may still work)"
@@ -89,7 +90,7 @@ echo ""
 # Step 4: Kernel Build Directory
 echo -e "${BLUE}Step 4: Kernel Build Directory${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     check_pass "Build directory exists: $REAL_PATH"
     
@@ -106,16 +107,34 @@ if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
     else
         check_warn "Module.symvers missing (may affect some modules)"
     fi
+elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
+    check_fail "Build directory symlink is broken: $BUILD_DIR"
+elif [ -e "$BUILD_DIR" ]; then
+    check_fail "Build directory is not a directory: $BUILD_DIR"
 else
     check_fail "Build directory not found: $BUILD_DIR"
 fi
 echo ""
 
+# Keep the probe's exit status; piping through head would mask failures.
+version_line() {
+    local output
+    output=$(LC_ALL=C "$1" --version) || return 1
+    printf '%s\n' "${output%%$'\n'*}"
+}
+
 # Step 5: Compiler
 echo -e "${BLUE}Step 5: Compiler${NC}"
 if command -v gcc &>/dev/null; then
-    GCC_VERSION=$(gcc --version | head -1)
-    check_pass "GCC: $GCC_VERSION"
+    # Ignore distribution versions in e.g. gcc (Ubuntu 9.5.0-1~22.04) 9.5.0.
+    gcc_banner='^([^[:space:]]+-)?gcc(-[0-9.]+)?[[:space:]]+(\([^)]*\)[[:space:]]+)?([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
+    if ! GCC_VERSION=$(version_line gcc); then
+        check_fail "gcc --version failed"
+    elif [[ $GCC_VERSION =~ $gcc_banner ]] && [ "${BASH_REMATCH[4]}" -ge 10 ]; then
+        check_pass "GCC: $GCC_VERSION"
+    else
+        check_fail "GCC >= 10.0 required: $GCC_VERSION"
+    fi
     
     # Check GCC plugin support (optional)
     if [ -d "$(gcc -print-file-name=plugin)" ]; then
@@ -137,29 +156,44 @@ echo ""
 # Step 6: Build Tools
 echo -e "${BLUE}Step 6: Build Tools${NC}"
 if command -v make &>/dev/null; then
-    MAKE_VERSION=$(make --version | head -1)
-    check_pass "Make: $MAKE_VERSION"
+    make_banner='^(GNU )?Make[[:space:]]+([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
+    if ! MAKE_VERSION=$(version_line make); then
+        check_fail "make --version failed"
+    elif [[ $MAKE_VERSION =~ $make_banner ]] && [ "${BASH_REMATCH[2]}" -ge 4 ]; then
+        check_pass "Make: $MAKE_VERSION"
+    else
+        check_fail "Make >= 4.0 required: $MAKE_VERSION"
+    fi
 else
     check_fail "Make not found"
 fi
 
 if command -v kmod &>/dev/null; then
-    KMOD_VERSION=$(kmod --version 2>&1 | head -1)
-    check_pass "Kmod: $KMOD_VERSION"
+    if KMOD_VERSION=$(LC_ALL=C kmod --version 2>&1) && [[ -n $KMOD_VERSION ]]; then
+        check_pass "Kmod: ${KMOD_VERSION%%$'\n'*}"
+    else
+        check_fail "kmod --version failed"
+    fi
 else
     check_fail "Kmod not found"
 fi
 
 if command -v git &>/dev/null; then
-    GIT_VERSION=$(git --version)
-    check_pass "$GIT_VERSION"
+    if GIT_VERSION=$(version_line git) && [[ -n $GIT_VERSION ]]; then
+        check_pass "$GIT_VERSION"
+    else
+        check_warn "git --version failed (optional)"
+    fi
 else
     check_warn "Git not found (optional)"
 fi
 
 if command -v ccache &>/dev/null; then
-    CCACHE_VERSION=$(ccache --version | head -1)
-    check_pass "$CCACHE_VERSION"
+    if CCACHE_VERSION=$(version_line ccache) && [[ -n $CCACHE_VERSION ]]; then
+        check_pass "$CCACHE_VERSION"
+    else
+        check_warn "ccache --version failed (optional)"
+    fi
 else
     check_warn "Ccache not found (optional, for faster builds)"
 fi
@@ -183,10 +217,13 @@ echo ""
 
 # Step 8: Test Compilation
 echo -e "${BLUE}Step 8: Test Compilation${NC}"
-TEST_DIR=$(mktemp -d)
-cd "$TEST_DIR"
-
-cat > test_module.c << 'EOF'
+if ! TEST_DIR=$(mktemp -d) || [ -z "$TEST_DIR" ] || [ ! -d "$TEST_DIR" ]; then
+    check_fail "Cannot create temporary compilation directory"
+else
+    # Keep the caller's directory intact, including when cd or fixture writes fail.
+    if (
+        cd "$TEST_DIR" || exit 1
+        cat > test_module.c << 'EOF' || exit 1
 #include <linux/init.h>
 #include <linux/module.h>
 MODULE_LICENSE("GPL");
@@ -196,7 +233,7 @@ module_init(test_init);
 module_exit(test_exit);
 EOF
 
-cat > Makefile << 'EOF'
+        cat > Makefile << 'EOF' || exit 1
 obj-m += test_module.o
 KERNEL_DIR := /lib/modules/$(shell uname -r)/build
 PWD := $(shell pwd)
@@ -206,19 +243,19 @@ clean:
 	make -C $(KERNEL_DIR) M=$(PWD) clean
 EOF
 
-if make -s > /dev/null 2>&1; then
-    if [ -f "test_module.ko" ]; then
+        make -s > /dev/null 2>&1 || exit 2
+        [ -f "test_module.ko" ] || exit 3
+    ); then
         check_pass "Test module compiled successfully"
-        rm -f test_module.ko
     else
-        check_fail "Test module compilation produced no output"
+        case $? in
+            2) check_fail "Test module compilation failed" ;;
+            3) check_fail "Test module compilation produced no output" ;;
+            *) check_fail "Cannot prepare temporary compilation directory" ;;
+        esac
     fi
-else
-    check_fail "Test module compilation failed"
+    rm -rf -- "$TEST_DIR"
 fi
-
-cd - > /dev/null
-rm -rf "$TEST_DIR"
 echo ""
 
 # Summary

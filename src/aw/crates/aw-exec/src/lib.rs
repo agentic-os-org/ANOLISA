@@ -9,7 +9,7 @@ use std::{
     io,
     path::PathBuf,
     process::ExitStatus,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -57,6 +57,8 @@ pub enum Stream {
     Stdout,
     /// Command diagnostic bytes.
     Stderr,
+    /// Dedicated command result, separate from diagnostics.
+    Result,
 }
 
 /// Native result, available only after verifying owned process-group cleanup.
@@ -122,6 +124,27 @@ pub enum Error {
     UnsupportedPlatform,
 }
 
+const CHILD_TERMINATE_GRACE: Duration = Duration::from_millis(250);
+const CHILD_CLEANUP_GRACE: Duration = Duration::from_secs(1);
+
+/// Maximum cooperative termination and group verification budget.
+pub const COOPERATIVE_CHILD_CLEANUP_GRACE: Duration =
+    CHILD_TERMINATE_GRACE.saturating_add(CHILD_CLEANUP_GRACE);
+
+/// Checks the shared execution limit before doing work or accepting a result.
+///
+/// # Errors
+/// Returns cancellation first, then deadline expiry.
+pub fn check_active(deadline: Instant, cancelled: &AtomicBool) -> Result<(), Error> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(Error::Cancelled)
+    } else if Instant::now() >= deadline {
+        Err(Error::DeadlineExceeded)
+    } else {
+        Ok(())
+    }
+}
+
 /// Run one command with nonblocking pipes and a caller-owned absolute deadline.
 ///
 /// The deadline covers spawning and all three pipes; cleanup has a separate,
@@ -152,15 +175,15 @@ pub fn run(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<Output, Error> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::run(command, input, limits, deadline, cancelled, false)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (command, input, limits, deadline, cancelled);
-        Err(Error::UnsupportedPlatform)
-    }
+    run_observed(
+        command,
+        input,
+        limits,
+        deadline,
+        cancelled,
+        CleanupMode::Immediate,
+        || {},
+    )
 }
 
 /// Run a cooperative wrapper, notifying it before forced cleanup on transport failure.
@@ -182,13 +205,91 @@ pub fn run_cooperative(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<Output, Error> {
+    run_observed(
+        command,
+        input,
+        limits,
+        deadline,
+        cancelled,
+        CleanupMode::Cooperative,
+        || {},
+    )
+}
+
+/// Run a bounded command and notify the caller once its process has spawned.
+///
+/// The notification runs on the calling thread before pipe exchange. It must
+/// return promptly. The executor retains ownership of the child and cleanup.
+///
+/// # Errors
+/// Returns the same errors as [`run`]. Pre-spawn failures skip the notification.
+pub fn run_observed(
+    command: &CommandSpec,
+    input: &[u8],
+    limits: Limits,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    cleanup: CleanupMode,
+    started: impl FnOnce(),
+) -> Result<Output, Error> {
     #[cfg(target_os = "linux")]
     {
-        linux::run(command, input, limits, deadline, cancelled, true)
+        linux::run(
+            command, input, limits, deadline, cancelled, cleanup, None, started,
+        )
+        .map(|(output, _)| output)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (command, input, limits, deadline, cancelled);
+        let _ = (
+            command, input, limits, deadline, cancelled, cleanup, started,
+        );
+        Err(Error::UnsupportedPlatform)
+    }
+}
+
+/// Process-group cleanup after a transport failure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CleanupMode {
+    /// Stop the group immediately, as in [`run`].
+    Immediate,
+    /// Allow the wrapper to cancel its children first, as in [`run_cooperative`].
+    Cooperative,
+}
+
+/// Capture a dedicated result FIFO alongside stdin, stdout and stderr.
+///
+/// The caller supplies a fresh path in its private temporary directory, passes
+/// that path to the writer, and removes the directory after the call. The FIFO
+/// is created before spawn. The result and stdout each get `limits.stdout_bytes`.
+///
+/// # Errors
+/// Returns the same errors as [`run`], including [`Stream::Result`] overflow.
+pub fn run_with_result_pipe(
+    command: &CommandSpec,
+    input: &[u8],
+    limits: Limits,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    cleanup: CleanupMode,
+    path: &std::path::Path,
+) -> Result<(Output, Vec<u8>), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(
+            command,
+            input,
+            limits,
+            deadline,
+            cancelled,
+            cleanup,
+            Some(path),
+            || {},
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (command, input, limits, deadline, cancelled, cleanup, path);
         Err(Error::UnsupportedPlatform)
     }
 }
@@ -254,7 +355,15 @@ pub fn run_foreground_with_grace(
     shutdown_grace: Duration,
     started: impl FnOnce(u32),
 ) -> Result<ExitStatus, Error> {
-    run_foreground_mode(command, signal, failed, shutdown_grace, false, started)
+    run_foreground_mode(
+        command,
+        signal,
+        failed,
+        shutdown_grace,
+        false,
+        None,
+        started,
+    )
 }
 
 /// Run a worker that owns the graceful shutdown of its subprocesses.
@@ -274,7 +383,35 @@ pub fn run_foreground_worker_with_grace(
     shutdown_grace: Duration,
     started: impl FnOnce(u32),
 ) -> Result<ExitStatus, Error> {
-    run_foreground_mode(command, signal, failed, shutdown_grace, true, started)
+    run_foreground_mode(command, signal, failed, shutdown_grace, true, None, started)
+}
+
+/// Run a managed child after the caller admits its live PID.
+///
+/// The child waits before executing the Agent. A rejected admission closes
+/// the gate and returns a spawn error. The caller must bound the admission
+/// callback, which runs on a separate thread before terminal handoff.
+///
+/// # Errors
+/// Returns admission, spawn, terminal and cleanup failures.
+pub fn run_managed_foreground(
+    command: &CommandSpec,
+    signal: &std::sync::atomic::AtomicI32,
+    failed: &AtomicBool,
+    shutdown_grace: Duration,
+    leader_signals: bool,
+    admit: impl FnOnce(u32) -> bool + Send,
+    started: impl FnOnce(u32),
+) -> Result<ExitStatus, Error> {
+    run_foreground_mode(
+        command,
+        signal,
+        failed,
+        shutdown_grace,
+        leader_signals,
+        Some(Box::new(admit)),
+        started,
+    )
 }
 
 fn run_foreground_mode(
@@ -283,6 +420,7 @@ fn run_foreground_mode(
     failed: &AtomicBool,
     shutdown_grace: Duration,
     leader_signals: bool,
+    admit: Option<Box<dyn FnOnce(u32) -> bool + Send + '_>>,
     started: impl FnOnce(u32),
 ) -> Result<ExitStatus, Error> {
     if shutdown_grace < Duration::from_millis(1) || shutdown_grace > Duration::from_secs(120) {
@@ -299,6 +437,7 @@ fn run_foreground_mode(
             failed,
             shutdown_grace,
             leader_signals,
+            admit,
             started,
         )
     }
@@ -310,6 +449,7 @@ fn run_foreground_mode(
             failed,
             shutdown_grace,
             leader_signals,
+            admit,
             started,
         );
         Err(Error::UnsupportedPlatform)

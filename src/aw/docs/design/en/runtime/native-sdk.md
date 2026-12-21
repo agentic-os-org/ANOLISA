@@ -7,6 +7,8 @@ Service and Adapter directly. Applications own their native process, install
 callbacks and acknowledge Ready. The Service owns policy preparation, Scope
 isolation, Provider execution and durable metadata.
 
+See [lifecycle ownership](../architecture-boundaries.md#lifecycle-ownership) for attachment authority and recovery requirements.
+
 ## Negotiation and ownership
 
 Read `status` over `aw-service/v1alpha7` and require `sdk_protocol: aw-sdk/v1`
@@ -23,9 +25,17 @@ key after a lost registration response; inspect terminal failure inside a
 successful response. The replay limit, owner-loss cleanup and generation checks
 remain those of [independent registration](local-service.md#independent-registration).
 
-For `native_fallback`, every enabled event in the supplied policy must have
-`required: false`. This conservative check also applies to policy updates,
-including events excluded by selectors. Providers may still explicitly deny,
+When a target includes custom instrumentation, `register_sdk` must carry
+`profile_digests`, the complete map of verified profile IDs to SHA-256 digests
+from the deployment binding, including any builtins. Other registrations omit
+this field. The Service compares it with the current admission snapshot before
+preparing the instance. A missing, unexpected or different map fails with
+`source_profile_binding_mismatch`. Matching capabilities alone cannot identify
+the wrapped functions.
+
+For `native_fallback`, each enabled event applicable to the registering target must have
+`required: false`. Policy updates apply the same check to the candidate revision
+and the registered target. A conflicting update leaves the active policy intact. Providers may still explicitly deny,
 and `on_error: block` retains its online behavior. Neither a policy error nor a
 Provider failure establishes transport unavailability.
 
@@ -51,7 +61,17 @@ and effect adoption require native acceptance evidence.
 selects the Adapter and step error policy from the immutable Scope. Adapter
 normalization and response adoption are shared with the existing CLI path.
 The result is `{code, stdout, stderr}` with byte arrays; code 2 preserves a native
-deny. Provider failures return `sdk_step_failed`, and must not become fallback.
+deny. For an attached Claude blocking pre-tool check, `sdk_provider_check_failed`
+identifies a completed, audited Provider fault. Other response errors return
+`sdk_step_failed`. Neither error permits native fallback.
+For Qoder SDK, an audited Provider fault in an observe-only `tool.after` step
+with `on_error: report` emits a diagnostic and continues to the next step.
+On a completed, recoverable replacement Provider fault, a successful
+`PostToolUse` callback returns fixed text in `updatedToolOutput`. This replaces
+the entire unchecked result and lets the Query continue. For an unchecked protected
+`PostToolUseFailure`, AW returns a native block. Worker 1.1.78 applies that
+block to returned failures and rethrows direct exceptions unchanged. Tools
+must sanitize exceptions before throwing.
 The callback records native metadata through the existing Hook path, without
 claiming that the application adopted a returned effect.
 
@@ -68,7 +88,8 @@ connection limit, so saturated Providers cannot consume the cleanup channel.
 
 Applications with installed callbacks can select `adapter: sdk`,
 `version: aw-hook-source/v1`, `entrypoint: application`. This profile accepts a
-subset of `input.submit: [observe, block]`, `tool.before: [observe, block]`, and
+subset of `input.submit: [observe, block]`, `model.before_request: [observe, block]`,
+`tool.before: [observe, block]`, and
 `tool.after: [observe]`. Unsupported events, effects, failure actions and protocol
 versions fail admission. It has no managed launcher: the application owns startup.
 
@@ -80,6 +101,7 @@ Host, Providers, budgets and audit retain their existing path. Payload fields ar
 | Event | Required fields |
 | --- | --- |
 | `input.submit` | `session_id`, `turn_id`, `text` |
+| `model.before_request` | `session_id`, `model_request` with `request_id`, `attempt`, `model`, `api`, `body_sha256`. Optional `turn_id`. |
 | `tool.before` | `session_id`, `call_id`, `name`, object `input` |
 | `tool.after` | Before fields plus JSON `result` |
 
@@ -91,29 +113,38 @@ name; duplicate or uncertain invocations must not be retried as new native work.
 `emit` returns `decision: continue | block` and
 `coverage: checked | unavailable | not_configured`. `checked` means configured
 steps or observation completed; it does not attest native adoption. The caller
-must stop before submission/tool execution on `block`. Observation alone grants
+must stop before submission, model dispatch or tool execution on `block`. Observation alone grants
 no blocking or final-delivery guarantee. Missing policy and transport fallback
 remain distinguishable. The application must confirm installed boundaries in
 `install(routes)` and verify adoption before declaring control effects.
 
-The shared vocabulary still has 16 Hooks. This initial ingress implements the
-three boundaries above. Native Hook sources and language instrumentation can
-feed it when their event semantics and adoption have been verified. Existing
-Qoder and QwenPaw integrations keep canonical native mapping where they support
-richer effects. Automatic source discovery, per-Hook source resolution, generic
-Python/JavaScript instrumentation backends and ptrace are planned. No mandatory
-dowhen dependency or second execution engine is introduced.
+The shared vocabulary has 16 Hooks. The Python `aw_sdk.sources` and TypeScript
+`@anolisa/aw-sdk/sources` modules implement the three boundaries above through
+explicit function wrapping or object instrumentation. They use one Admission and
+Task per session. Qoder and QwenPaw keep their native mapping for richer effects.
+Native Hook sources can use the same ingress once their event semantics and adoption
+are verified. The explicit wrappers use the existing execution engine and require
+no dowhen dependency. Automatic discovery, per-Hook source selection and ptrace
+remain planned.
 
 ## Client availability contract
 
 Clients must bound first transport-loss detection. Once a fallback task loses
-its connection, its remaining callbacks return the native neutral result
-immediately. Ignore late responses and retain already adopted effects. Reconnect
+its connection, low-level callbacks return a neutral result immediately.
+An attached adapter must still enforce the task's disclosure and approval
+boundaries. A neutral callback cannot authorize release of unverified output.
+Ignore late responses and retain already adopted effects. Reconnect
 through one bounded background path, rediscover the generation, register and
 confirm real Ready; only new tasks use that registration. Cancellation, explicit
 denial, configuration/protocol errors and Provider failures remain distinguishable.
 The language clients implement this state machine; the Service records the
 selected mode and enforces its policy compatibility.
+
+During cooperative TypeScript attachment, the CLI can observe the Service
+acknowledgement before the SDK publishes its connection. A task entering that
+interval waits for the pending confirmation before choosing its availability
+mode. The caller can cancel this wait. Optional tasks outside this interval
+retain their existing fallback behavior.
 
 ## Cooperative control
 
@@ -170,7 +201,7 @@ back at its admitted deadline, while explicit errors and cancellation propagate.
 
 Qoder public Hooks reuse Admission for readiness, cancellation and one Task.
 The bridge defaults to explicit `native_fallback` availability and rejects an
-enabled required policy before installing its listener. Callers select `required`
+applicable enabled required event before installing its listener. Callers select `required`
 availability explicitly; Service repeats the policy compatibility check on registration and updates.
 QwenPaw's configured native plugin does the same through DeferredScope, extending
 it only with resident invocation ledger activation, Coordinator streams, native
@@ -191,8 +222,9 @@ individual waiter cancellation from the shared operation and internal close.
 Configuration loaders reuse AW's canonical offline parser. Service retains
 capability admission, Ready, Scope revisions and the common Hook execution path
 through Host/executor/Provider. Adapter bindings retain native field mapping and
-effect adoption; they do not implement another policy engine. Deployment
-Descriptor generation and a general Source resolver remain unimplemented.
+effect adoption; they do not implement another policy engine.
+The CLI can compile the target settings into a deployment Descriptor before
+SDK startup. A general Source resolver remains a development target.
 
 `--sdk-pid` is a cooperative application selector. The CLI pins the existing
 ProcessIdentity before service startup, ensures AW through launch_service, waits
@@ -205,11 +237,14 @@ introduced.
 
 The configuration-driven bridge preinstalls public native callbacks before Query
 creation. With input.submit disabled, model dispatch does not open a Scope. The
-first tool-before callback waits for cooperative Ready and creates one immutable
+first tool-before callback attempts admission and creates one immutable
 Task with that Query's directory and copied environment. Ordered callbacks reuse
 canonical Adapter normalization and effect handling; the after callback consumes
-the same Scope. Required admission times out before tool dispatch; optional mode fixes native
-fallback immediately when attachment is absent. Input policies instead
-require admission at native UserPromptSubmit. Registration rejects added input
+the same Scope. Required admission waits for readiness. Without a confirmed snapshot,
+either availability mode denies the current tool. After attachment loss, only
+that Query can use its pinned selectors to leave unrelated tools alone. Protected
+successes already in flight receive a whole-result replacement. Reconnection
+admits new Queries. AW cleanup failures preserve native iteration and cancellation.
+Input policies require admission at native UserPromptSubmit. Registration rejects added input
 routes when the bridge was initialized without that source. Native Query close
 and callback cancellation precede Scope release. No runtime patch is installed.

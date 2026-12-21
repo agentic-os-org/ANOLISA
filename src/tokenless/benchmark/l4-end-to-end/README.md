@@ -115,6 +115,12 @@ For a fleet, set `L4_HOSTS` in shard order and evaluate on each host before
 collection. Inspect every exit code, the solve report's `evaluation_complete`,
 and the economics report's validity/provenance gates before citing results.
 
+If the machine assigned to a fleet slot changes, keep the two collections in
+separate run roots. The solve-rate, economics, and reproducibility reports
+use the slot (for example, `host1`) to identify a shard. If both `host1-east`
+and `host1-west` contributed data, point `--runs` and, for the solve-rate
+report, `--evals` at the intended collection before generating the report.
+
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
 fingerprint recreates its venv. The resolved dependency freeze is recorded.
@@ -440,6 +446,12 @@ isolate them, and the runner's stale-container cleanup will `docker rm -f` a
 concurrently running peer. Parallelism therefore has to come from `--workers`
 inside a single run, not from concurrent runs.
 
+The L4 analysis report marks a host's sweep as contiguous when its consecutive
+arms do not overlap and each gap rounds to at most 30 minutes. Any overlap
+sets `contiguous` to `false`, even when the displayed gap in
+`inter_arm_gap_seconds` rounds to zero. With fewer than two recorded arms,
+`contiguous` is `null`.
+
 **At `temperature=0` the seed is inert.** The runner pins greedy decoding for
 byte-comparable regression runs. Under greedy decoding a seed changes nothing, so
 N repeats are not N independent samples — they only detect server-side
@@ -481,6 +493,10 @@ commands; they do not connect to a host, invoke Docker or call a model.
 
 An arm-level token-report refusal excludes the whole cell from the clean pool;
 a current report naming aggregate mismatches excludes only those instances.
+In `totals_by_arm`, the token counts, request counts and cache shares cover
+the retained billing instances. `excluded_billing_instances` counts instances
+omitted for contradictory evidence. Wall-clock durations still cover all timed
+results. The raw per-arm `report.json` keeps disputed measurements for inspection.
 Each report attempt uses a unique candidate file, so an older report cannot
 supply evidence for a failed retry. Provisioning always invokes incremental
 Cargo builds and records the Tokenless executable SHA-256 rather than trusting
@@ -497,6 +513,9 @@ separate directories. Unbound historical reports require explicit
 denominator they can be inspected but cannot yield a solve rate. The denominator
 comes from `selection.json` or run metadata, not just submitted patches, so
 preparation failures, timeouts and patch-extraction failures remain unresolved.
+Shards with only `run/run_metadata.json` stay in the pool before an evaluation
+arrives. Its `ended_at` records completion when there is no selection manifest.
+When both files exist, the selection manifest describes the current attempt.
 A completed attempt with no predictions contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
 and suppress the pooled rate. Every retry archives the old run tree before
@@ -504,6 +523,13 @@ creating new predictions, results and profiles. A newly started but unfinished
 sweep invalidates its prior clean verdict, report and scoring marker.
 
 ## Inputs this repository does not contain
+
+The disclosure audit checks the selected instance list against both the prompt
+directory and the local gold dataset. If either input is missing for a selected
+instance, `measured_shard` is null. Inspect `summary.shard_coverage` in the
+host audit or `fix_disclosure.shard_coverage_by_host` in the campaign's prompt
+guidance to find the missing IDs. The all-corpus summary still describes the
+prompts with available gold patches.
 
 The per-instance prompt corpus lives in a separate internal `swe-runner` clone,
 not here, and `swe-runner`'s own default prompt directory

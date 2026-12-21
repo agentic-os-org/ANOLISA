@@ -49,6 +49,30 @@ fn launch(f: &Fixture) -> Command {
 }
 
 #[test]
+fn pre_compact_reaches_the_provider_without_instructions_or_tool_state() {
+    let f = Fixture::new();
+    let mut document = setup(&f);
+    f.compact_observers(&mut document);
+    let service = Service::start(&f, &document);
+    assert_eq!(f.successful(launch(&f))["denied"], false);
+    let mut events = f.compact_events();
+    events.sort_by_key(|event| event["compaction"]["trigger"].to_string());
+    assert_eq!(events.len(), 4);
+    events.dedup();
+    assert_eq!(events.len(), 2);
+    for (event, trigger) in events.iter().zip(["automatic", "manual"]) {
+        assert_eq!(event["name"], "compact.before");
+        assert_eq!(event["session_id"], "session-1");
+        assert_eq!(event["compaction"]["trigger"], trigger);
+        assert_eq!(event["native"], json!({}));
+        assert!(event.get("compaction_context").is_none());
+        assert!(!event.to_string().contains("private"));
+    }
+    assert_ne!(events[0]["compaction"]["id"], events[1]["compaction"]["id"]);
+    service.released(&f);
+}
+
+#[test]
 fn query_hooks_preserve_first_call_identity_and_cleanup() {
     for failure in [false, true] {
         let f = Fixture::new();
@@ -364,12 +388,12 @@ fn final_legacy_gate_binds_plaintext_and_foreground_readiness() {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/qoder_sdk/post-evidence.test.mjs"),
     );
-    let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(15));
+    let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(45));
     let evidence = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "{evidence}");
-    assert!(evidence.contains("# pass 3"), "{evidence}");
+    assert!(evidence.contains("# pass 10"), "{evidence}");
 }

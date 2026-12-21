@@ -170,17 +170,29 @@ fn data_dir_env_routes_stats_and_stash_databases() {
         );
     }
 
-    let stash_output = fixture
+    let stash_db = fixture.data_dir.join("stash.db");
+    let missing_output = fixture
         .command()
         .args(["retrieve", "abcdef0123456789abcdef01"])
         .output()
         .unwrap();
-    assert!(!stash_output.status.success());
-    assert!(
-        fixture.data_dir.join("stash.db").is_file(),
-        "retrieve stderr: {}",
-        String::from_utf8_lossy(&stash_output.stderr)
-    );
+    assert_eq!(missing_output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&missing_output.stderr);
+    assert!(error.contains("stash database not found at"), "{error}");
+    assert!(error.contains(&*stash_db.to_string_lossy()), "{error}");
+    assert!(!stash_db.exists());
+
+    let payload = "payload from the data directory";
+    let store = SqliteStore::new(&stash_db).unwrap();
+    let hash = store.stash(payload).unwrap().key;
+    drop(store);
+    let output = fixture
+        .command()
+        .args(["retrieve", &hash])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout.as_slice(), payload.as_bytes());
 }
 
 #[test]
@@ -217,15 +229,19 @@ fn stash_db_env_takes_precedence_over_data_dir() {
     let explicit_dir = fixture.data_dir.join("explicit");
     std::fs::create_dir_all(&explicit_dir).unwrap();
     let explicit_db = explicit_dir.join("stash.db");
+    let payload = "payload from the explicit stash";
+    let store = SqliteStore::new(&explicit_db).unwrap();
+    let hash = store.stash(payload).unwrap().key;
+    drop(store);
 
     let output = fixture
         .command()
         .env("TOKENLESS_STASH_DB", &explicit_db)
-        .args(["retrieve", "abcdef0123456789abcdef01"])
+        .args(["retrieve", &hash])
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(explicit_db.is_file());
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout.as_slice(), payload.as_bytes());
     assert!(!fixture.data_dir.join("stash.db").exists());
 }
 
@@ -431,6 +447,174 @@ fn compress_schema_stdout_is_byte_exact() {
         expected,
         "compress-schema stdout must equal the emitted candidate byte-for-byte"
     );
+}
+
+fn schema_with_numeric_constraint(number: &str) -> String {
+    let description =
+        serde_json::to_string(&"Numeric schema parameter contract details. ".repeat(40)).unwrap();
+    let numeric_text = serde_json::to_string(
+        r#"Literal "1e-400", 18446744073709551617 and 1.234567890123456789 after \\ escaped text"#,
+    )
+    .unwrap();
+    format!(
+        r#"{{"function":{{"name":"numeric_schema","description":{description},"parameters":{{"type":"object","properties":{{"amount":{{"type":"number","minimum":{number}}},"label":{{"type":"string","enum":[{numeric_text}]}}}}}}}}}}"#
+    )
+}
+
+#[test]
+fn compress_schema_inexact_numbers_pass_through_without_state_or_stats() {
+    for number in ["18446744073709551617", "1.234567890123456789", "1e-400"] {
+        let input = schema_with_numeric_constraint(number);
+        for compression_enabled in ["1", "0"] {
+            for no_stash in [false, true] {
+                let fixture = TempDataDir::new().expect("create isolated data directory");
+                let mut command = fixture.command();
+                command
+                    .env("TOKENLESS_COMPRESSION_ENABLED", compression_enabled)
+                    .env("TOKENLESS_STATS_ENABLED", "1")
+                    .env("TOKENLESS_SLS_ENABLED", "0");
+                let args: &[&str] = if no_stash {
+                    &["compress-schema", "--no-stash"]
+                } else {
+                    &["compress-schema"]
+                };
+                let output = spawn_with_stdin(&mut command, args, &input);
+                assert!(
+                    output.status.success(),
+                    "number={number}, compression={compression_enabled}, no_stash={no_stash}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    output.stdout,
+                    input.as_bytes(),
+                    "number={number}, compression={compression_enabled}, no_stash={no_stash}"
+                );
+                assert!(
+                    !fixture.data_dir.join("stash.db").exists(),
+                    "an inexact schema must not open the stash"
+                );
+                assert!(
+                    !fixture.data_dir.join("stats.db").exists(),
+                    "an inexact schema must not record actual or predicted savings"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compress_schema_inexact_batch_only_compacts_formatting_without_stash() {
+    let first = schema_with_numeric_constraint("1.25");
+    let second = schema_with_numeric_constraint("1e-400");
+    let input = format!("[\n    {first},\n    {second}\n]\n");
+    let compact = format!("[{first},{second}]");
+    assert!(estimate_tokens(&compact) < estimate_tokens(&input));
+    for compression_enabled in ["1", "0"] {
+        for no_stash in [false, true] {
+            let fixture = TempDataDir::new().expect("create isolated data directory");
+            let mut command = fixture.command();
+            command
+                .env("TOKENLESS_COMPRESSION_ENABLED", compression_enabled)
+                .env("TOKENLESS_STATS_ENABLED", "1")
+                .env("TOKENLESS_SLS_ENABLED", "0")
+                .args([
+                    "compress-schema",
+                    "--batch",
+                    "--session-id",
+                    "schema-numeric-formatting",
+                ]);
+            if no_stash {
+                command.arg("--no-stash");
+            }
+            let output = spawn_with_stdin(&mut command, &[], &input);
+            assert!(
+                output.status.success(),
+                "compression={compression_enabled}, no_stash={no_stash}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected = if compression_enabled == "1" {
+                &compact
+            } else {
+                &input
+            };
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert!(!fixture.data_dir.join("stash.db").exists());
+            let stats = fixture.data_dir.join("stats.db");
+            assert!(stats.is_file());
+            let records = StatsRecorder::new(stats)
+                .unwrap()
+                .records_by_session("schema-numeric-formatting", None)
+                .unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].before_text.as_deref(), Some(input.as_str()));
+            assert_eq!(records[0].after_text.as_deref(), Some(compact.as_str()));
+            assert_eq!(records[0].after_tokens, estimate_tokens(&compact));
+            assert_eq!(
+                records[0].mode,
+                if compression_enabled == "1" {
+                    CompressionMode::Active
+                } else {
+                    CompressionMode::DryRun
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn compress_schema_validates_json_and_batch_shape_before_numeric_passthrough() {
+    let input = schema_with_numeric_constraint("1e-400");
+    for (payload, code, message) in [
+        (input.clone(), 1, "Expected a JSON array for --batch mode"),
+        (format!("{input} trailing"), 2, "JSON parse error"),
+    ] {
+        let fixture = TempDataDir::new().expect("create isolated data directory");
+        let output = run_stdin_command(&fixture, "1", &["compress-schema", "--batch"], &payload);
+        assert_eq!(output.status.code(), Some(code));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!fixture.data_dir.join("stash.db").exists());
+    }
+}
+
+#[test]
+fn compress_schema_exact_numbers_and_quoted_numeric_text_still_compress() {
+    for number in [
+        "1.25",
+        "1.2500",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
+        let fixture = TempDataDir::new().expect("create isolated data directory");
+        let input = schema_with_numeric_constraint(number);
+        let original: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let output = run_stdin_command(&fixture, "1", &["compress-schema"], &input);
+        assert!(
+            output.status.success(),
+            "number={number}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.len() < input.len(), "number={number}");
+        let compressed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            compressed["function"]["parameters"], original["function"]["parameters"],
+            "number={number}"
+        );
+        let description = compressed["function"]["description"].as_str().unwrap();
+        let hash = extract_hash(description).expect("compressed description has a recovery marker");
+        let stash = fixture.data_dir.join("stash.db");
+        assert!(stash.is_file());
+        let store = SqliteStore::new(stash).unwrap();
+        assert_eq!(
+            store.retrieve(hash).unwrap().as_deref(),
+            original["function"]["description"].as_str(),
+            "number={number}"
+        );
+    }
 }
 
 #[test]
@@ -979,21 +1163,33 @@ fn write_only_compression_reclaims_expired_stash_payloads() {
 
 #[test]
 fn retrieve_missing_hash() {
-    let output = tokenless_bin()
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    drop(SqliteStore::new(fixture.data_dir.join("stash.db")).unwrap());
+    let output = fixture
+        .command()
         .args(["retrieve", "000000000000000000000000"])
         .output()
         .unwrap();
-    // Should fail gracefully (hash not found), not panic
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no stashed payload for hash"));
 }
 
 #[test]
 fn retrieve_invalid_hash() {
-    let output = tokenless_bin()
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    let output = fixture
+        .command()
         .args(["retrieve", "not-a-valid-hash"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid stash hash"));
+    assert!(!fixture.data_dir.exists());
 }
 
 #[test]
@@ -2003,7 +2199,7 @@ fn spawn_with_stdin(
 }
 
 #[test]
-fn locked_stats_warn_without_changing_compression_or_retrieval() {
+fn locked_stats_do_not_change_compression_or_retrieval() {
     let fixture = TempDataDir::new().expect("create isolated data directory");
     std::fs::create_dir_all(&fixture.data_dir).unwrap();
     let stats_db = fixture.data_dir.join("stats.db");
@@ -2062,14 +2258,15 @@ fn locked_stats_warn_without_changing_compression_or_retrieval() {
                     .command()
                     .env("TOKENLESS_COMPRESSION_ENABLED", "1")
                     .env("TOKENLESS_STATS_ENABLED", enabled)
-                    .env("TOKENLESS_SLS_ENABLED", "0"),
+                    .env("TOKENLESS_SLS_ENABLED", "0")
+                    .env("TOKENLESS_STATS_BUSY_TIMEOUT_MS", "200"),
                 &args,
                 &input,
             );
             assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
             assert_eq!(output.stdout, baseline.stdout, "{args:?}");
             let stderr = String::from_utf8(output.stderr).unwrap();
-            if enabled == "1" {
+            if enabled == "1" && args[0] != "retrieve" {
                 assert_eq!(
                     stderr.matches("[tokenless-stats] WARNING:").count(),
                     1,
@@ -2268,7 +2465,7 @@ fn diff_defaults_on_and_round_trips_git_patch_and_original() {
         git(&["init", "-q"]);
         git(&["config", "core.autocrlf", "false"]);
         git(&["config", "core.quotePath", quote_path]);
-        let mut paths: Vec<std::path::PathBuf> = [
+        let paths: Vec<std::path::PathBuf> = [
             "f",
             "user settings.py",
             "trailing ",
@@ -2284,22 +2481,28 @@ fn diff_defaults_on_and_round_trips_git_patch_and_original() {
         .map(Into::into)
         .collect();
         #[cfg(windows)]
-        paths.retain(|path| {
-            !path.to_string_lossy().ends_with(' ')
-                && !path
-                    .to_string_lossy()
-                    .chars()
-                    .any(|ch| ch.is_control() || ch == '"' || ch == '\\')
-        });
+        let paths: Vec<std::path::PathBuf> = paths
+            .into_iter()
+            .filter(|path| {
+                !path.to_string_lossy().ends_with(' ')
+                    && !path
+                        .to_string_lossy()
+                        .chars()
+                        .any(|ch| ch.is_control() || ch == '"' || ch == '\\')
+            })
+            .collect();
         // With quotePath=false these bytes are emitted raw, outside the
-        // text input accepted by the compression API.
-        #[cfg(unix)]
-        {
+        // text input accepted by the compression API. macOS APFS/HFS+ rejects
+        // invalid UTF-8 filenames at the VFS layer (EPERM/EILSEQ).
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let paths = {
             use std::os::unix::ffi::OsStringExt;
+            let mut paths = paths;
             if quote_path == "true" {
                 paths.push(std::ffi::OsString::from_vec(b"non-utf8-\xff.py".to_vec()).into());
             }
-        }
+            paths
+        };
         let original: String = (0..24)
             .map(|i| format!("line {i:02}: {}{ending}", "unchanged context ".repeat(4)))
             .collect();
@@ -2721,7 +2924,7 @@ fn compress_post_tool_unittest_logs_preserve_summary_and_recover_original() {
 }
 
 #[test]
-fn compress_post_tool_error_build_log_stays_original_with_diagnosis() {
+fn compress_post_tool_error_build_log_without_exit_code_stays_original() {
     let fixture = match TempDataDir::new() {
         Some(fixture) => fixture,
         None => return,
@@ -2755,12 +2958,7 @@ fn compress_post_tool_error_build_log_stays_original_with_diagnosis() {
         response["result"]["applied_operations"],
         serde_json::json!([])
     );
-    assert!(
-        response["result"]["additional_context"]
-            .as_str()
-            .unwrap()
-            .contains("ENV_DEPENDENCY_MISSING")
-    );
+    assert!(response["result"].get("additional_context").is_none());
 }
 
 #[test]
@@ -3096,6 +3294,7 @@ fn assert_stalled_rewrite_ends_with_git(caller: StalledCaller) {
     use std::time::{Duration, Instant};
 
     let (_fixture, mut compress, pid_file) = compress_behind_stalled_git();
+    compress.env("TOKENLESS_REWRITE_TIMEOUT_MS", "1500");
     if caller == StalledCaller::ChildBehindFullStderr {
         compress.arg("--rewrite-child");
     }
@@ -3160,7 +3359,7 @@ fn assert_stalled_rewrite_ends_with_git(caller: StalledCaller) {
     // A workspace below a `.claude` directory would pass without RTK running git.
     assert!(pid_file.exists(), "RTK never ran git: {stderr}");
     assert!(
-        (Duration::from_secs(5)..Duration::from_secs(8)).contains(&elapsed),
+        (Duration::from_millis(1500)..Duration::from_secs(5)).contains(&elapsed),
         "{elapsed:?}: {stderr}"
     );
     if caller == StalledCaller::ChildBehindFullStderr {
@@ -3175,7 +3374,7 @@ fn assert_stalled_rewrite_ends_with_git(caller: StalledCaller) {
         StalledCaller::FullStderr | StalledCaller::ChildBehindFullStderr
     ) {
         assert!(
-            stderr.contains("Error: RTK rewrite timed out after 5 seconds"),
+            stderr.contains("Error: RTK rewrite timed out after 1500 ms"),
             "{stderr}"
         );
     }
@@ -3354,6 +3553,7 @@ fn killing_compress_leaves_no_rewrite_child_waiting_on_a_locked_stats_database()
         .unwrap();
     compress
         .env("TOKENLESS_STATS_ENABLED", "1")
+        .env("TOKENLESS_REWRITE_TIMEOUT_MS", "1500")
         .process_group(0);
     let started = Instant::now();
     let mut outer = compress.spawn().unwrap();
@@ -3365,12 +3565,12 @@ fn killing_compress_leaves_no_rewrite_child_waiting_on_a_locked_stats_database()
         .unwrap();
     let child = rewrite_child_of(outer.id());
     // Past reading its request, the child waits on the lock.
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(300));
     // As the SDK and AW do at their limits, end only the group of `compress`.
     // SAFETY: `compress` leads its own group, which holds nothing of the test's.
     unsafe { libc::killpg(outer.id() as libc::pid_t, libc::SIGKILL) };
     outer.wait().unwrap();
-    let deadline = started + Duration::from_secs(7);
+    let deadline = started + Duration::from_secs(4);
     while !process_gone(child) {
         if Instant::now() > deadline {
             // SAFETY: the child leads its own group, which the test started.
@@ -3404,6 +3604,7 @@ fn rewrite_child_ends_at_its_deadline_while_its_response_cannot_be_written() {
     let (_stdout_reader, writer) = full_pipe();
     compress
         .arg("--rewrite-child")
+        .env("TOKENLESS_REWRITE_TIMEOUT_MS", "1500")
         .process_group(0)
         .stdout(writer);
     let started = Instant::now();
@@ -3435,11 +3636,11 @@ fn rewrite_child_ends_at_its_deadline_while_its_response_cannot_be_written() {
         .unwrap();
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}: {stderr}");
     assert!(
-        (Duration::from_secs(5)..Duration::from_secs(8)).contains(&elapsed),
+        (Duration::from_millis(1500)..Duration::from_secs(5)).contains(&elapsed),
         "{elapsed:?}: {stderr}"
     );
     assert!(
-        stderr.contains("Error: RTK rewrite timed out after 5 seconds"),
+        stderr.contains("Error: RTK rewrite timed out after 1500 ms"),
         "{stderr}"
     );
 }
@@ -3760,6 +3961,78 @@ fn compress_toon_keeps_original_json_when_numbers_would_not_survive() {
             .unwrap();
         assert!(records.is_empty());
     }
+}
+
+/// Regression for GH-13451: `serde_json` can format an out-of-range integer's
+/// f64 approximation with the same decimal value (`10^39` becomes `1e39`).
+/// That spelling match must not allow the integer-to-float coercion through.
+#[test]
+fn compress_toon_rejects_out_of_range_integer_approximations() {
+    let fixture = match TempDataDir::new() {
+        Some(fixture) => fixture,
+        None => return,
+    };
+    for literal in [
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
+        "18446744073709551616",
+        "-9223372036854775809",
+    ] {
+        let input = format!("{{\"n\":{literal},\"pad\":\"{}\"}}\n", "q".repeat(600));
+        let output = run_compress_toon(
+            &fixture,
+            &input,
+            "1",
+            "toon-large-integer-float-roundtrip",
+            &["--min-toon-chars", "0"],
+        );
+        assert!(
+            output.status.success(),
+            "compress-toon failed for {literal}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            input,
+            "out-of-range integer {literal} must pass through byte-for-byte"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("TOON cannot retain this JSON payload exactly")
+                && stderr.contains("skipping encoding"),
+            "expected the fidelity diagnostic for {literal}, got {stderr:?}"
+        );
+    }
+
+    // GH-13451 control: integers inside `u64` must still be encoded and decode
+    // exactly, including values that need more than f64's 53-bit precision.
+    let control_literal = "9007199254740993";
+    let control_input = format!(
+        "{{\"n\":{control_literal},\"pad\":\"{}\"}}\n",
+        "q".repeat(600)
+    );
+    let output = run_compress_toon(
+        &fixture,
+        &control_input,
+        "1",
+        "toon-large-integer-control",
+        &["--min-toon-chars", "0"],
+    );
+    assert!(
+        output.status.success(),
+        "compress-toon control failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let encoded = String::from_utf8(output.stdout).unwrap();
+    assert_ne!(encoded, control_input, "control must exercise TOON");
+    let output = spawn_with_stdin(&mut fixture.command(), &["decompress-toon"], &encoded);
+    assert!(
+        output.status.success(),
+        "decompress-toon control failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let decoded: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(decoded["n"].as_u64(), Some(9_007_199_254_740_993));
 }
 
 /// Every advisory note on the `compress-toon` path is emitted after the payload
@@ -4283,57 +4556,184 @@ fn corrupt_stats_warnings_survive_an_unwritable_stderr() {
     );
 }
 
+#[cfg(unix)]
 #[test]
-#[cfg(target_os = "linux")]
-fn stash_purge_warning_survives_an_unwritable_stderr() {
+fn retrieve_from_nonwritable_directory_after_last_writer_closes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid only reads the process's effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let Some(fixture) = TempDataDir::new() else {
         return;
     };
-    let stash_db = fixture.data_dir.join("stash-no-purge.db");
     std::fs::create_dir_all(&fixture.data_dir).unwrap();
-    // A real stash table whose rows cannot be deleted (a BEFORE DELETE
-    // trigger that aborts): the store opens cleanly — none of its
-    // open-time statements delete — but the lazy-purge sweep on every
-    // retrieve fails, while the retrieve SELECT keeps working.
-    let payload = "stash-purge-payload";
-    let hash = tokenless_ccr::compute_key(payload.as_bytes());
+    let stash = fixture.data_dir.join("stash.db");
+    let writer = SqliteStore::new(&stash).unwrap();
+    let payload = "read-only directory stash payload";
+    let hash = writer.stash(payload).unwrap().key;
+    drop(writer);
+
+    let entries = || {
+        let mut names: Vec<_> = std::fs::read_dir(&fixture.data_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let retrieve = || {
+        std::fs::set_permissions(&fixture.data_dir, std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        let output = fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .args(["retrieve", &hash])
+            .output();
+        std::fs::set_permissions(&fixture.data_dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        output.unwrap()
+    };
+
+    // An older writer or an external SQLite connection leaves only the main DB.
+    let legacy = rusqlite::Connection::open(&stash).unwrap();
+    legacy
+        .execute(
+            "UPDATE stash SET payload = ? WHERE hash = ?",
+            [payload, &hash],
+        )
+        .unwrap();
+    drop(legacy);
+    assert_eq!(entries(), ["stash.db"]);
+    let output = retrieve();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(entries(), ["stash.db"]);
+
+    // The updated writer retains the sidecars even for existing entries.
+    drop(SqliteStore::new(&stash).unwrap());
+    let original_entries = entries();
+    assert_eq!(
+        original_entries,
+        ["stash.db", "stash.db-shm", "stash.db-wal"]
+    );
+    let original_stash = std::fs::read(&stash).unwrap();
+    let output = retrieve();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, payload.as_bytes());
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(entries(), original_entries);
+    assert_eq!(std::fs::read(&stash).unwrap(), original_stash);
+}
+
+#[cfg(unix)]
+#[test]
+fn protocol_retrieve_reads_only_visible_unexpired_entries_from_read_only_stash() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = TempDataDir::new().expect("create isolated data directory");
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let path = fixture.data_dir.join("stash.db");
+    let payload = "read-only protocol payload";
+    let store = SqliteStore::new(&path).unwrap();
+    let hash = store.stash(payload).unwrap().key;
+    let expired = "bbbbbbbbbbbbbbbbbbbbbbbb";
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO stash(hash, payload, expires_at) VALUES (?, 'expired', 0)",
+            [expired],
+        )
+        .unwrap();
+    drop(store);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    let retrieve = |key: &str, visible: &[&str]| {
+        let request = serde_json::json!({
+            "protocol_version": 2,
+            "operation": "retrieve",
+            "attribution": {"agent_id": "integration-agent"},
+            "input": {"hash_or_marker": key, "visible_markers": visible}
+        });
+        spawn_with_stdin(
+            fixture.command().env("TOKENLESS_STATS_ENABLED", "0"),
+            &["compress"],
+            &request.to_string(),
+        )
+    };
+    let output = retrieve(&hash, &[&hash]);
+    assert!(output.status.success(), "{output:?}");
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["result"]["payload"], payload);
+    for (output, message) in [
+        (retrieve(&hash, &[]), "not authorized by a visible marker"),
+        (retrieve(expired, &[expired]), "no stashed payload"),
+    ] {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+}
+
+#[test]
+fn retrieve_leaves_the_stash_unchanged_when_stats_are_unavailable() {
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    let stash_db = fixture.data_dir.join("stash.db");
+    let stats_db = fixture.data_dir.join("stats.db");
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    std::fs::write(&stats_db, b"invalid SQLite file").unwrap();
+    let payload = "read-only stash payload";
+    let store = SqliteStore::new(&stash_db).unwrap();
+    let hash = store.stash(payload).unwrap().key;
     let conn = rusqlite::Connection::open(&stash_db).unwrap();
-    conn.execute_batch(&format!(
-        "CREATE TABLE stash (
-             hash TEXT PRIMARY KEY,
-             payload TEXT NOT NULL,
-             expires_at INTEGER NOT NULL,
-             generation INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE stash_metadata(
-             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-             last_generation INTEGER NOT NULL CHECK(last_generation >= 0));
-         CREATE TRIGGER block_lazy_purge BEFORE DELETE ON stash
-         BEGIN SELECT RAISE(ABORT, 'lazy purge blocked'); END;
-         INSERT INTO stash(hash, payload, expires_at, generation)
-         VALUES ('{hash}', '{payload}', 9999999999, 0);
-         INSERT INTO stash(hash, payload, expires_at, generation)
-         VALUES ('bbbbbbbbbbbbbbbbbbbbbbbb', 'expired-payload', 0, 0);"
-    ))
+    conn.execute(
+        "INSERT INTO stash(hash, payload, expires_at)
+         VALUES ('bbbbbbbbbbbbbbbbbbbbbbbb', 'expired-payload', 0)",
+        [],
+    )
     .unwrap();
     drop(conn);
+    drop(store);
+    let original_stash = std::fs::read(&stash_db).unwrap();
 
-    let mut command = fixture.command();
-    command
-        .env("TOKENLESS_STATS_ENABLED", "0")
-        .env("TOKENLESS_SLS_ENABLED", "0")
+    let output = fixture
+        .command()
+        .env("TOKENLESS_STATS_ENABLED", "1")
         .args(["retrieve", &hash])
-        .arg("--stash-db")
-        .arg(&stash_db)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::from(dev_full()));
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "the stash lazy-purge warning must not kill the retrieval (exit {})",
-        output.status.code().unwrap_or(-1)
-    );
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout.as_slice(), payload.as_bytes());
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(std::fs::read(&stash_db).unwrap(), original_stash);
+}
+
+#[test]
+fn retrieve_with_rejected_stats_override_keeps_captured_output_clean() {
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let writer = SqliteStore::new(fixture.data_dir.join("stash.db")).unwrap();
+    let payload = "payload despite a rejected stats override";
+    let hash = writer.stash(payload).unwrap().key;
+    drop(writer);
+
+    let output = fixture
+        .command()
+        .env("TOKENLESS_STATS_ENABLED", "1")
+        .env("TOKENLESS_STATS_DB", "relative-stats.db")
+        .args(["retrieve", &hash])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, payload.as_bytes());
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(fixture.data_dir.join("stats.db").is_file());
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -4632,6 +5032,45 @@ fn stats_clear_prompt_fails_without_clearing_when_the_consumer_stopped_reading()
     );
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn stats_clear_requires_explicit_yes_when_stdout_is_closed_at_startup() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let fixture = TempStatsDb::new().expect("seed a private statistics database");
+    let mut child = Command::new("sh")
+        .args(["-c", r#"exec "$1" stats clear 1>&-"#, "sh"])
+        .arg(fixture.command().get_program())
+        .env("TOKENLESS_STATS_DB", &fixture.path)
+        .env("TOKENLESS_SLS_ENABLED", "0")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(b"y\n");
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let recorder = StatsRecorder::new(&fixture.path).unwrap();
+    assert!(
+        recorder.record_by_id(fixture.record_id).unwrap().is_some(),
+        "an unseen prompt must preserve the seeded record (status: {}, stderr: {stderr})",
+        output.status
+    );
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("use --yes for automation"), "{stderr}");
+
+    let forced = fixture
+        .command()
+        .args(["stats", "clear", "--yes"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(forced.status.success(), "{forced:?}");
+    assert_eq!(recorder.count().unwrap(), 0);
+}
+
 /// A response above the 500-character TOON minimum, so `compress-toon`
 /// actually encodes it instead of taking the passthrough branch.
 #[cfg(target_os = "linux")]
@@ -4917,6 +5356,15 @@ fn clean_json_object(keys: usize) -> String {
 /// schema compressor and the CLI only warn about.
 #[cfg(target_os = "linux")]
 fn create_stash_db_blocking(path: &std::path::Path, event: &str) {
+    create_stash_db_with_trigger(
+        path,
+        event,
+        &format!("RAISE(ABORT, 'stash {event} blocked')"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn create_stash_db_with_trigger(path: &std::path::Path, event: &str, action: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
@@ -4933,9 +5381,233 @@ fn create_stash_db_blocking(path: &std::path::Path, event: &str) {
              singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
              last_generation INTEGER NOT NULL CHECK(last_generation >= 0));
          CREATE TRIGGER {trigger} BEFORE {event} ON stash
-         BEGIN SELECT RAISE(ABORT, 'stash {event} blocked'); END;"
+         BEGIN SELECT {action}; END;"
     ))
     .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn standalone_stash_input(command: &str) -> String {
+    if command == "compress-response" {
+        let records: Vec<String> = (0..3500).map(|index| format!("k{index:06}")).collect();
+        return serde_json::to_string(&records).unwrap();
+    }
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Ordinary service response details. ".repeat(35) + "FINAL_SENTINEL",
+            "parameters": {"properties": {}, "type": "object"}
+        }
+    })
+    .to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn run_standalone_stash_command(
+    fixture: &TempDataDir,
+    command: &str,
+    database: &std::path::Path,
+    input: &str,
+    flags: &[&str],
+) -> String {
+    String::from_utf8(run_standalone_stash_output(fixture, command, database, input, flags).stdout)
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn run_standalone_stash_output(
+    fixture: &TempDataDir,
+    command: &str,
+    database: &std::path::Path,
+    input: &str,
+    flags: &[&str],
+) -> std::process::Output {
+    let input_path = fixture.data_dir.join("standalone-input.json");
+    std::fs::write(&input_path, input).unwrap();
+    let mut child = tokenless_bin();
+    let output = fixture
+        .configure(&mut child)
+        .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+        .env("TOKENLESS_STATS_ENABLED", "0")
+        .env("TOKENLESS_SLS_ENABLED", "0")
+        .args([command, "--stash-db"])
+        .arg(database)
+        .arg("--file")
+        .arg(input_path)
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    output
+}
+
+#[cfg(target_os = "linux")]
+fn assert_standalone_stash_failure_keeps_data(command: &str, reject_inserts: bool) {
+    let fixture = TempDataDir::new().unwrap();
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let database = fixture.data_dir.join("standalone-stash.db");
+    if reject_inserts {
+        create_stash_db_blocking(&database, "INSERT");
+    } else {
+        std::fs::write(&database, b"not a SQLite database").unwrap();
+    }
+    let input = standalone_stash_input(command);
+    let output = run_standalone_stash_command(&fixture, command, &database, &input, &[]);
+    assert_eq!(output.len(), input.len(), "{command} changed compact data");
+    assert_eq!(output, input);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_response_preserves_data_on_open_failure() {
+    assert_standalone_stash_failure_keeps_data("compress-response", false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_response_preserves_data_on_insert_failure() {
+    assert_standalone_stash_failure_keeps_data("compress-response", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_schema_preserves_data_on_open_failure() {
+    assert_standalone_stash_failure_keeps_data("compress-schema", false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_schema_preserves_data_on_insert_failure() {
+    assert_standalone_stash_failure_keeps_data("compress-schema", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_preserves_data_on_ignored_insert() {
+    for command in ["compress-response", "compress-schema"] {
+        let fixture = TempDataDir::new().unwrap();
+        let database = fixture.data_dir.join("standalone-stash.db");
+        create_stash_db_with_trigger(&database, "INSERT", "RAISE(IGNORE)");
+        let input = standalone_stash_input(command);
+        let output = run_standalone_stash_output(&fixture, command, &database, &input, &[]);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            input,
+            "{command} lost data after an ignored insert"
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("stash operation(s) failed"), "{stderr}");
+
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stash", [], |row| row.get(0))
+            .unwrap();
+        let generation: i64 = conn
+            .query_row("SELECT last_generation FROM stash_metadata", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            (count, generation),
+            (0, 0),
+            "{command} committed stale state"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_schema_compacts_without_rounding_on_open_failure() {
+    let fixture = TempDataDir::new().unwrap();
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let database = fixture.data_dir.join("standalone-stash.db");
+    std::fs::write(&database, b"not a SQLite database").unwrap();
+    let schema = standalone_stash_input("compress-schema");
+    let compact = format!(r#"{{"example":0.123456789012345678901,"schema":{schema}}}"#);
+    let pretty =
+        format!("{{\n  \"example\": 0.123456789012345678901,\n  \"schema\": {schema}\n}}\n");
+    let output = run_standalone_stash_command(&fixture, "compress-schema", &database, &pretty, &[]);
+    assert_eq!(output, compact);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_schema_discards_partial_batch_and_rolls_back_owned_rows() {
+    let fixture = TempDataDir::new().unwrap();
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let database = fixture.data_dir.join("standalone-stash.db");
+    let store = SqliteStore::new(&database).unwrap();
+    let preexisting = store.stash("preexisting value").unwrap();
+    drop(store);
+
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_second_payload BEFORE INSERT ON stash
+             WHEN instr(NEW.payload, 'REJECT_SECOND_PAYLOAD') > 0
+             BEGIN SELECT RAISE(ABORT, 'fixture rejected second payload'); END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let first = standalone_stash_input("compress-schema");
+    let second = first.replace("FINAL_SENTINEL", "REJECT_SECOND_PAYLOAD");
+    let input = format!("[{first},{second}]");
+    let output =
+        run_standalone_stash_command(&fixture, "compress-schema", &database, &input, &["--batch"]);
+    assert_eq!(
+        output.len(),
+        input.len(),
+        "the entire batch must be lossless"
+    );
+    assert_eq!(output, input);
+
+    let store = SqliteStore::new(&database).unwrap();
+    assert_eq!(store.len(), 1, "discarded schema rows must be rolled back");
+    assert_eq!(
+        store.retrieve(&preexisting.key).unwrap().as_deref(),
+        Some("preexisting value")
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_stash_controls_keep_retrieval_and_intentional_loss() {
+    let fixture = TempDataDir::new().unwrap();
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    for command in ["compress-response", "compress-schema"] {
+        let database = fixture.data_dir.join(format!("{command}.db"));
+        let input = standalone_stash_input(command);
+        let output = run_standalone_stash_command(&fixture, command, &database, &input, &[]);
+        assert!(output.len() < input.len(), "{command} did not compress");
+        let hash = extract_hash(&output).expect("working Stash should produce a recovery command");
+        let mut child = tokenless_bin();
+        let recovered = fixture
+            .configure(&mut child)
+            .args(["retrieve", "--stash-db"])
+            .arg(&database)
+            .arg(hash)
+            .output()
+            .unwrap();
+        assert!(recovered.status.success(), "{:?}", recovered);
+        let payload = String::from_utf8(recovered.stdout).unwrap();
+        let sentinel = if command == "compress-response" {
+            "k001000"
+        } else {
+            "FINAL_SENTINEL"
+        };
+        assert!(
+            payload.contains(sentinel),
+            "{command} retrieved incomplete data"
+        );
+
+        let no_stash =
+            run_standalone_stash_command(&fixture, command, &database, &input, &["--no-stash"]);
+        assert!(no_stash.len() < input.len());
+        assert!(!no_stash.contains(sentinel));
+        assert!(extract_hash(&no_stash).is_none());
+    }
 }
 
 /// `compress-schema` emits the original input on the no-savings path.
@@ -5536,4 +6208,3106 @@ fn gradle_post_tool_retains_generic_recovery_when_no_task_layout_saves_tokens() 
         .unwrap()
         .unwrap();
     assert_eq!(compressed.replacen(marker, &payload, 1), input);
+}
+
+#[test]
+fn ctest_post_tool_preserves_v2_lossless_contract_without_stash() {
+    let input = include_str!(
+        "../../tokenless-compressors/tests/fixtures/build_logs/ctest/brotli_serial.txt"
+    );
+    for recovery in [
+        serde_json::json!({"kind":"none"}),
+        serde_json::json!({"kind":"shell"}),
+        serde_json::json!({"kind":"tool", "name":"tokenless_retrieve"}),
+    ] {
+        let fixture = TempDataDir::new().unwrap();
+        let mut request: serde_json::Value =
+            serde_json::from_str(&build_log_request(input, "success", "ctest")).unwrap();
+        request["input"]["capabilities"]["recovery"] = recovery;
+        let output = spawn_with_stdin(
+            fixture
+                .command()
+                .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                .env("TOKENLESS_STATS_ENABLED", "0")
+                .env("TOKENLESS_SLS_ENABLED", "0"),
+            &["compress"],
+            &request.to_string(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["protocol_version"], 2);
+        let result = &response["result"];
+        assert_eq!(result["disposition"], "applied");
+        assert_eq!(result["content_type"], "build_log");
+        assert_eq!(result["recoverability"], "lossless");
+        assert_eq!(
+            result["applied_operations"],
+            serde_json::json!(["build_log_reduction"])
+        );
+        assert_eq!(result["stash_keys"], serde_json::json!([]));
+        assert!(
+            !result["output"]
+                .as_str()
+                .unwrap()
+                .contains("tokenless retrieve")
+        );
+        assert!(
+            result["after_tokens"].as_u64().unwrap() < result["before_tokens"].as_u64().unwrap()
+        );
+        let database = fixture.data_dir.join("stash.db");
+        if database.exists() {
+            assert_eq!(SqliteStore::new(database).unwrap().len(), 0);
+        }
+    }
+
+    let failed = include_str!(
+        "../../tokenless-compressors/tests/fixtures/build_logs/ctest/libgit2_offline_failure.txt"
+    );
+    let fixture = TempDataDir::new().unwrap();
+    let request = build_log_request(failed, "error", "ctest-error");
+    let output = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &request,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["protocol_version"], 2);
+    let result = &response["result"];
+    assert_eq!(result["disposition"], "tool_error");
+    assert_eq!(result["output"], failed);
+    assert_eq!(result["applied_operations"], serde_json::json!([]));
+    assert_eq!(result["stash_keys"], serde_json::json!([]));
+
+    // Parallel interleaving with `|| true`: slow failing test's Start stays verbatim.
+    let mut masked_parallel_fail =
+        String::from("Test project /work/build\n      Start  1: suite/slow_fail\n");
+    for id in 2..=13 {
+        let ord = id - 1;
+        let tag = format!("#{id}");
+        let name = format!("suite/fast_{ord:02}");
+        masked_parallel_fail.push_str(&format!("      Start {id:2}: {name}\n"));
+        masked_parallel_fail.push_str(&format!(
+            "{ord:2}/13 Test {tag:>3}: {name} .................................   Passed    0.01 sec\n"
+        ));
+    }
+    masked_parallel_fail.push_str(
+        "13/13 Test  #1: suite/slow_fail ................................***Failed    1.25 sec\n\
+         assertion failed: expected ok\n",
+    );
+    let fixture = TempDataDir::new().unwrap();
+    let request = build_log_request(
+        &masked_parallel_fail,
+        "success",
+        "ctest -j 2 --output-on-failure || true",
+    );
+    let output = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &request,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["protocol_version"], 2);
+    let result = &response["result"];
+    assert_eq!(result["disposition"], "applied");
+    assert_eq!(result["recoverability"], "lossless");
+    assert_eq!(result["stash_keys"], serde_json::json!([]));
+    let compressed = result["output"].as_str().unwrap();
+    assert!(compressed.contains("      Start  1: suite/slow_fail\n"));
+    assert!(compressed.contains("***Failed"));
+    assert!(!compressed.lines().any(|line| {
+        line == "s\t1" || (line.starts_with("S\t") && line.contains("suite/slow_fail"))
+    }));
+
+    // Multi-block parallel `-j 2` passing run across MAX_ROWS stays >65% compacted end-to-end.
+    let mut parallel_400 =
+        String::from("Test project /work/build\n      Start   1: pkg/sub/case_0001\n");
+    for id in 2..=400 {
+        let ord = id - 1;
+        let tag = format!("#{}", ord);
+        let prev = format!("pkg/sub/case_{ord:04}");
+        let curr = format!("pkg/sub/case_{id:04}");
+        parallel_400.push_str(&format!("      Start {id:>3}: {curr}\n"));
+        parallel_400.push_str(&format!(
+            "{ord:>3}/400 Test {tag:>4}: {prev} ...............................   Passed    0.01 sec\n"
+        ));
+    }
+    parallel_400.push_str(
+        "400/400 Test #400: pkg/sub/case_0400 ...............................   Passed    0.01 sec\n\
+         \n100% tests passed, 0 tests failed out of 400\n",
+    );
+    let large_fixture = TempDataDir::new().unwrap();
+    let large_request =
+        build_log_request(&parallel_400, "success", "ctest -j 2 --output-on-failure");
+    let large_output = spawn_with_stdin(
+        large_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &large_request,
+    );
+    assert!(
+        large_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&large_output.stderr)
+    );
+    let large_response: serde_json::Value = serde_json::from_slice(&large_output.stdout).unwrap();
+    assert_eq!(large_response["protocol_version"], 2);
+    let large_result = &large_response["result"];
+    assert_eq!(large_result["disposition"], "applied");
+    assert_eq!(large_result["recoverability"], "lossless");
+    assert_eq!(large_result["stash_keys"], serde_json::json!([]));
+    let large_compressed = large_result["output"].as_str().unwrap();
+    assert!(
+        !large_compressed
+            .lines()
+            .any(|line| line.trim_start().starts_with("Start "))
+    );
+    let before_tokens = large_result["before_tokens"].as_u64().unwrap();
+    let after_tokens = large_result["after_tokens"].as_u64().unwrap();
+    assert!(
+        after_tokens * 100 < before_tokens * 35,
+        "expected >65% savings, got {before_tokens} -> {after_tokens}"
+    );
+}
+
+#[test]
+fn ctest_post_tool_retains_generic_recovery_when_no_test_layout_saves_tokens() {
+    let progress = (1..=20)
+        .map(|index| {
+            format!("processing generated ctest fixture file {index} of 20 in sample suite\n")
+        })
+        .collect::<String>();
+    let input = format!(
+        "$ ctest --test-dir /work/build\n\
+         Test project /work/build\n\
+               Start  1: runningCustomHarness\n\
+         {progress}\
+          1/1 Test  #1: runningCustomHarness .............   Passed    0.10 sec\n\
+         \n\
+         100% tests passed, 0 tests failed out of 1\n\
+         exit code: 0\n"
+    );
+    let fixture = TempDataDir::new().unwrap();
+    let request = build_log_request(&input, "success", "ctest-recovery");
+    let output = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &request,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["protocol_version"], 2);
+    let result = &response["result"];
+    assert_eq!(result["disposition"], "applied");
+    assert_eq!(result["content_type"], "build_log");
+    assert_eq!(result["recoverability"], "retrievable");
+    assert_eq!(
+        result["applied_operations"],
+        serde_json::json!(["build_log_reduction"])
+    );
+    assert_eq!(result["stash_keys"].as_array().unwrap().len(), 1);
+    let compressed = result["output"].as_str().unwrap();
+    let marker = compressed
+        .split_inclusive('\n')
+        .find(|line| line.contains("lines omitted."))
+        .unwrap();
+    let store = SqliteStore::new(fixture.data_dir.join("stash.db")).unwrap();
+    let payload = store
+        .retrieve(result["stash_keys"][0].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(compressed.replacen(marker, &payload, 1), input);
+}
+
+// Reuses tokenless-compressors' shared test decoder directly to avoid a duplicate copy;
+// #[allow(dead_code)] silences strip_sgr, which only the compressor suites call.
+#[allow(dead_code)]
+#[path = "../../tokenless-compressors/tests/common/literal_oracle.rs"]
+mod literal_oracle;
+
+#[test]
+fn cmake_build_post_tool_preserves_v2_lossless_contract_without_stash() {
+    for (fixture_tag, input) in [
+        (
+            "cmake --build /work/build-ninja",
+            include_str!(
+                "../../tokenless-compressors/tests/fixtures/build_logs/cmake_build/brotli_ninja_cold.txt"
+            ),
+        ),
+        (
+            "cmake --build /work/build-make -j 2",
+            include_str!(
+                "../../tokenless-compressors/tests/fixtures/build_logs/cmake_build/brotli_make_cold.txt"
+            ),
+        ),
+    ] {
+        for recovery in [
+            serde_json::json!({"kind":"none"}),
+            serde_json::json!({"kind":"shell"}),
+            serde_json::json!({"kind":"tool", "name":"tokenless_retrieve"}),
+        ] {
+            let fixture = TempDataDir::new().unwrap();
+            let mut request: serde_json::Value =
+                serde_json::from_str(&build_log_request(input, "success", fixture_tag)).unwrap();
+            request["input"]["capabilities"]["recovery"] = recovery;
+            let output = spawn_with_stdin(
+                fixture
+                    .command()
+                    .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                    .env("TOKENLESS_STATS_ENABLED", "0")
+                    .env("TOKENLESS_SLS_ENABLED", "0"),
+                &["compress"],
+                &request.to_string(),
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(response["protocol_version"], 2);
+            let result = &response["result"];
+            assert_eq!(result["disposition"], "applied");
+            assert_eq!(result["content_type"], "build_log");
+            assert_eq!(result["recoverability"], "lossless");
+            assert_eq!(
+                result["applied_operations"],
+                serde_json::json!(["build_log_reduction"])
+            );
+            assert_eq!(result["stash_keys"], serde_json::json!([]));
+            assert!(
+                !result["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tokenless retrieve")
+            );
+            assert!(
+                result["after_tokens"].as_u64().unwrap()
+                    < result["before_tokens"].as_u64().unwrap()
+            );
+            let database = fixture.data_dir.join("stash.db");
+            if database.exists() {
+                assert_eq!(SqliteStore::new(database).unwrap().len(), 0);
+            }
+        }
+    }
+
+    let failed = include_str!(
+        "../../tokenless-compressors/tests/fixtures/build_logs/cmake_build/brotli_unknown_target_failure.txt"
+    );
+    let fixture = TempDataDir::new().unwrap();
+    let request = build_log_request(
+        failed,
+        "error",
+        "cmake --build /work/build-ninja --target bad",
+    );
+    let output = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &request,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["protocol_version"], 2);
+    let result = &response["result"];
+    assert_eq!(result["disposition"], "tool_error");
+    assert_eq!(result["output"], failed);
+    assert_eq!(result["applied_operations"], serde_json::json!([]));
+    assert_eq!(result["stash_keys"], serde_json::json!([]));
+
+    let mut partial_fail = String::new();
+    for step in 1..=10 {
+        partial_fail.push_str(&format!(
+            "[{step}/12] Building CXX object src/CMakeFiles/app.dir/mod_{step:02}.cpp.o\n"
+        ));
+    }
+    partial_fail.push_str(concat!(
+        "[11/12] Building CXX object src/CMakeFiles/app.dir/broken.cpp.o\n",
+        "FAILED: src/CMakeFiles/app.dir/broken.cpp.o \n",
+        "src/broken.cpp:12:5: error: use of undeclared identifier 'missing'\n",
+        "ninja: build stopped: subcommand failed.\n",
+    ));
+    let fixture = TempDataDir::new().unwrap();
+    let request = build_log_request(
+        &partial_fail,
+        "success",
+        "cmake --build /work/build-ninja || true",
+    );
+    let output = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &request,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["protocol_version"], 2);
+    let result = &response["result"];
+    assert_eq!(result["disposition"], "applied");
+    assert_eq!(result["recoverability"], "lossless");
+    assert_eq!(result["stash_keys"], serde_json::json!([]));
+    let compressed = result["output"].as_str().unwrap();
+    assert!(compressed.contains("CMake/Ninja templates"));
+    assert!(compressed.contains("FAILED: src/CMakeFiles/app.dir/broken.cpp.o \n"));
+    assert!(
+        compressed.contains("src/broken.cpp:12:5: error: use of undeclared identifier 'missing'\n")
+    );
+    assert!(compressed.contains("ninja: build stopped: subcommand failed.\n"));
+}
+
+#[test]
+fn cmake_build_post_tool_retains_generic_recovery_when_no_build_layout_saves_tokens() {
+    let progress = (1..=20)
+        .map(|index| {
+            format!("processing generated codegen fixture file {index} of 20 in sample target\n")
+        })
+        .collect::<String>();
+    let input = format!(
+        "$ cmake --build /work/build-ninja\n\
+         [1/2] Building CXX object src/CMakeFiles/app.dir/main.cpp.o\n\
+         {progress}\
+         [2/2] Linking CXX executable bin/app\n\
+         exit code: 0\n"
+    );
+    let fixture = TempDataDir::new().unwrap();
+    let request = build_log_request(&input, "success", "cmake-build-recovery");
+    let output = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &request,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["protocol_version"], 2);
+    let result = &response["result"];
+    assert_eq!(result["disposition"], "applied");
+    assert_eq!(result["content_type"], "build_log");
+    assert_eq!(result["recoverability"], "retrievable");
+    assert_eq!(
+        result["applied_operations"],
+        serde_json::json!(["build_log_reduction"])
+    );
+    assert_eq!(result["stash_keys"].as_array().unwrap().len(), 1);
+    let compressed = result["output"].as_str().unwrap();
+    let marker = compressed
+        .split_inclusive('\n')
+        .find(|line| line.contains("lines omitted."))
+        .unwrap();
+    let store = SqliteStore::new(fixture.data_dir.join("stash.db")).unwrap();
+    let payload = store
+        .retrieve(result["stash_keys"][0].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(compressed.replacen(marker, &payload, 1), input);
+}
+
+#[test]
+fn cmake_build_post_tool_handles_custom_head_and_scored_or_generic_fallbacks() {
+    let custom_comment = format!(
+        "[  5%] Preparing build metadata\n{}",
+        (1..=16)
+            .map(|i| {
+                let pct = (i * 95) / 16 + 5;
+                format!("[{pct:3}%] Building CXX object CMakeFiles/lib.dir/module_{i:02}.cpp.o\n")
+            })
+            .collect::<String>()
+    );
+    let custom_fixture = TempDataDir::new().unwrap();
+    let custom_request = build_log_request(&custom_comment, "success", "cmake --build build");
+    let custom_output = spawn_with_stdin(
+        custom_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &custom_request,
+    );
+    assert!(custom_output.status.success());
+    let custom_json: serde_json::Value = serde_json::from_slice(&custom_output.stdout).unwrap();
+    assert_eq!(custom_json["result"]["disposition"], "applied");
+    assert_eq!(custom_json["result"]["recoverability"], "lossless");
+    assert_eq!(custom_json["result"]["stash_keys"], serde_json::json!([]));
+    assert!(
+        custom_json["result"]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("[  5%] Preparing build metadata\nCMake/Ninja templates")
+    );
+
+    let ninja_then_cargo = format!(
+        "ninja: no work to do.\n{}",
+        (1..=30)
+            .map(|i| format!("   Compiling pkg_{i:02} v0.1.{i}\n"))
+            .collect::<String>()
+    );
+    let cargo_fixture = TempDataDir::new().unwrap();
+    let cargo_request = build_log_request(&ninja_then_cargo, "success", "ninja && cargo build");
+    let cargo_output = spawn_with_stdin(
+        cargo_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &cargo_request,
+    );
+    assert!(cargo_output.status.success());
+    let cargo_json: serde_json::Value = serde_json::from_slice(&cargo_output.stdout).unwrap();
+    assert_eq!(cargo_json["result"]["disposition"], "applied");
+    assert_eq!(cargo_json["result"]["content_type"], "build_log");
+    assert_eq!(cargo_json["result"]["recoverability"], "retrievable");
+    assert_eq!(
+        cargo_json["result"]["stash_keys"].as_array().unwrap().len(),
+        1
+    );
+
+    let configure_then_build = format!(
+        "$ cmake -S src -B build -G Ninja && cmake --build build --parallel 1\n\
+         -- The CXX compiler identification is GNU 13.3.0\n\
+         -- Configuring done (0.1s)\n\
+         {}\
+         exit code: 0\n",
+        (1..=24)
+            .map(|i| format!("[{i}/24] Building CXX object CMakeFiles/app.dir/unit_{i:02}.cpp.o\n"))
+            .collect::<String>()
+    );
+    let generic_fixture = TempDataDir::new().unwrap();
+    let generic_request =
+        build_log_request(&configure_then_build, "success", "cmake-configure-build");
+    let generic_output = spawn_with_stdin(
+        generic_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &generic_request,
+    );
+    assert!(generic_output.status.success());
+    let generic_json: serde_json::Value = serde_json::from_slice(&generic_output.stdout).unwrap();
+    assert_eq!(generic_json["result"]["disposition"], "applied");
+    assert_eq!(generic_json["result"]["content_type"], "build_log");
+    assert_eq!(generic_json["result"]["recoverability"], "retrievable");
+    assert_eq!(
+        generic_json["result"]["stash_keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    const CMAKE_BUILD_HEADER: &str =
+        "CMake/Ninja templates (id<TAB>fields; interleave with literals): ";
+
+    let ninja_then_make = format!(
+        "{}\
+         make: Entering directory '/work/make'\n\
+         {}\
+         make: Leaving directory '/work/make'\n",
+        (1..=9)
+            .map(|i| format!(
+                "[{i}/9] Building CXX object CMakeFiles/app.dir/src/mod_{i:02}.cpp.o\n"
+            ))
+            .collect::<String>(),
+        (1..=24)
+            .map(|i| {
+                format!("cc -O2 -Wall -Iinclude -c src/unit_{i:02}.c -o build/unit_{i:02}.o\n")
+            })
+            .collect::<String>()
+    );
+    let lossless_mixed_fixture = TempDataDir::new().unwrap();
+    let mut lossless_mixed_request: serde_json::Value = serde_json::from_str(&build_log_request(
+        &ninja_then_make,
+        "success",
+        "cmake --build build && make -C make",
+    ))
+    .unwrap();
+    lossless_mixed_request["input"]["capabilities"]["recovery"] =
+        serde_json::json!({"kind":"none"});
+    let lossless_mixed_output = spawn_with_stdin(
+        lossless_mixed_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &lossless_mixed_request.to_string(),
+    );
+    assert!(lossless_mixed_output.status.success());
+    let lossless_mixed_json: serde_json::Value =
+        serde_json::from_slice(&lossless_mixed_output.stdout).unwrap();
+    let lossless_after_tokens = lossless_mixed_json["result"]["after_tokens"]
+        .as_u64()
+        .unwrap();
+
+    let mixed_fixture = TempDataDir::new().unwrap();
+    let mixed_request = build_log_request(
+        &ninja_then_make,
+        "success",
+        "cmake --build build && make -C make",
+    );
+    let mixed_output = spawn_with_stdin(
+        mixed_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &mixed_request,
+    );
+    assert!(mixed_output.status.success());
+    let mixed_json: serde_json::Value = serde_json::from_slice(&mixed_output.stdout).unwrap();
+    let mixed_result = &mixed_json["result"];
+    assert_eq!(mixed_result["disposition"], "applied");
+    assert_eq!(mixed_result["content_type"], "build_log");
+    assert_eq!(mixed_result["recoverability"], "retrievable");
+    assert_eq!(mixed_result["stash_keys"].as_array().unwrap().len(), 1);
+    let mixed_out = mixed_result["output"].as_str().unwrap();
+    assert!(mixed_out.contains("CMake/Ninja templates"));
+    assert!(mixed_out.contains("lines omitted."));
+    let mixed_after_tokens = mixed_result["after_tokens"].as_u64().unwrap();
+    assert!(mixed_after_tokens < lossless_after_tokens);
+    assert!(mixed_after_tokens < mixed_result["before_tokens"].as_u64().unwrap());
+    let mixed_marker = mixed_out
+        .split_inclusive('\n')
+        .find(|line| line.contains("lines omitted."))
+        .unwrap();
+    let mixed_store = SqliteStore::new(mixed_fixture.data_dir.join("stash.db")).unwrap();
+    let mixed_payload = mixed_store
+        .retrieve(mixed_result["stash_keys"][0].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let stash_restored = mixed_out.replacen(mixed_marker, &mixed_payload, 1);
+    assert_eq!(
+        literal_oracle::decode(&stash_restored, CMAKE_BUILD_HEADER),
+        ninja_then_make
+    );
+
+    let fmt_inc = include_str!(
+        "../../tokenless-compressors/tests/fixtures/build_logs/cmake_build/fmt_make_incremental.txt"
+    );
+    let fmt_wheels = format!(
+        "$ cmake --build /work/fmt-build && python wheel.py\n\
+         {fmt_inc}\
+         {}\
+         exit code: 0\n",
+        (1..=60)
+            .map(|i| format!("Processing wheel {i} of 60\n"))
+            .collect::<String>()
+    );
+    let fmt_lossless_fixture = TempDataDir::new().unwrap();
+    let mut fmt_lossless_req: serde_json::Value = serde_json::from_str(&build_log_request(
+        &fmt_wheels,
+        "success",
+        "cmake --build /work/fmt-build && python wheel.py",
+    ))
+    .unwrap();
+    fmt_lossless_req["input"]["capabilities"]["recovery"] = serde_json::json!({"kind":"none"});
+    let fmt_lossless_out = spawn_with_stdin(
+        fmt_lossless_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &fmt_lossless_req.to_string(),
+    );
+    assert!(fmt_lossless_out.status.success());
+    let fmt_lossless_json: serde_json::Value =
+        serde_json::from_slice(&fmt_lossless_out.stdout).unwrap();
+    let fmt_lossless_tokens = fmt_lossless_json["result"]["after_tokens"]
+        .as_u64()
+        .unwrap();
+
+    let fmt_wheel_fixture = TempDataDir::new().unwrap();
+    let fmt_wheel_req = build_log_request(
+        &fmt_wheels,
+        "success",
+        "cmake --build /work/fmt-build && python wheel.py",
+    );
+    let fmt_wheel_out = spawn_with_stdin(
+        fmt_wheel_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &fmt_wheel_req,
+    );
+    assert!(fmt_wheel_out.status.success());
+    let fmt_wheel_json: serde_json::Value = serde_json::from_slice(&fmt_wheel_out.stdout).unwrap();
+    let fmt_wheel_result = &fmt_wheel_json["result"];
+    assert_eq!(fmt_wheel_result["disposition"], "applied");
+    assert_eq!(fmt_wheel_result["content_type"], "build_log");
+    assert_eq!(fmt_wheel_result["recoverability"], "retrievable");
+    assert_eq!(fmt_wheel_result["stash_keys"].as_array().unwrap().len(), 1);
+    let fmt_wheel_text = fmt_wheel_result["output"].as_str().unwrap();
+    assert!(fmt_wheel_text.contains(CMAKE_BUILD_HEADER));
+    assert!(fmt_wheel_text.contains("lines omitted."));
+    assert!(fmt_wheel_result["after_tokens"].as_u64().unwrap() < fmt_lossless_tokens);
+    let fmt_marker = fmt_wheel_text
+        .split_inclusive('\n')
+        .find(|line| line.contains("lines omitted."))
+        .unwrap();
+    let fmt_store = SqliteStore::new(fmt_wheel_fixture.data_dir.join("stash.db")).unwrap();
+    let fmt_payload = fmt_store
+        .retrieve(fmt_wheel_result["stash_keys"][0].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        literal_oracle::decode(
+            &fmt_wheel_text.replacen(fmt_marker, &fmt_payload, 1),
+            CMAKE_BUILD_HEADER,
+        ),
+        fmt_wheels
+    );
+
+    let custom_steps_input = format!(
+        "$ cmake --build /work/build\n\
+         {}\
+         [21/22] Building C object CMakeFiles/app.dir/main.c.o\n\
+         [22/22] Linking C static library libapp.a\n\
+         exit code: 0\n",
+        (1..=20)
+            .map(|i| format!(
+                "[{i}/22] Building generated review artifact {i:02} for the project metadata index\n"
+            ))
+            .collect::<String>()
+    );
+    let custom_steps_fixture = TempDataDir::new().unwrap();
+    let custom_steps_req =
+        build_log_request(&custom_steps_input, "success", "cmake --build /work/build");
+    let custom_steps_out = spawn_with_stdin(
+        custom_steps_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &custom_steps_req,
+    );
+    assert!(custom_steps_out.status.success());
+    let custom_steps_json: serde_json::Value =
+        serde_json::from_slice(&custom_steps_out.stdout).unwrap();
+    assert_eq!(custom_steps_json["result"]["disposition"], "no_savings");
+    assert_eq!(
+        custom_steps_json["result"]["applied_operations"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        custom_steps_json["result"]["stash_keys"],
+        serde_json::json!([])
+    );
+    assert_eq!(custom_steps_json["result"]["output"], custom_steps_input);
+
+    let ctrl_cc = "cc -O2 -Wall -Iinclude -c src/unit_12.c\x1b[0K -o build/unit_12.o\n";
+    let ninja_then_ctrl_make = format!(
+        "{}\
+         make: Entering directory '/work/make'\n\
+         {}\
+         make: Leaving directory '/work/make'\n",
+        (1..=9)
+            .map(|i| format!(
+                "[{i}/9] Building CXX object CMakeFiles/app.dir/src/mod_{i:02}.cpp.o\n"
+            ))
+            .collect::<String>(),
+        (1..=24)
+            .map(|i| {
+                if i == 12 {
+                    ctrl_cc.to_owned()
+                } else {
+                    format!("cc -O2 -Wall -Iinclude -c src/unit_{i:02}.c -o build/unit_{i:02}.o\n")
+                }
+            })
+            .collect::<String>()
+    );
+    let ctrl_fixture = TempDataDir::new().unwrap();
+    let ctrl_req = build_log_request(
+        &ninja_then_ctrl_make,
+        "success",
+        "cmake --build build && make -C make",
+    );
+    let ctrl_cli_out = spawn_with_stdin(
+        ctrl_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &ctrl_req,
+    );
+    assert!(ctrl_cli_out.status.success());
+    let ctrl_json: serde_json::Value = serde_json::from_slice(&ctrl_cli_out.stdout).unwrap();
+    let ctrl_result = &ctrl_json["result"];
+    assert_eq!(ctrl_result["disposition"], "applied");
+    assert_eq!(ctrl_result["recoverability"], "retrievable");
+    // Keeping row 12 verbatim splits the 24-row Make run into 11- and 12-row Stash blocks.
+    assert_eq!(ctrl_result["stash_keys"].as_array().unwrap().len(), 2);
+    let ctrl_text = ctrl_result["output"].as_str().unwrap();
+    assert!(ctrl_text.contains(ctrl_cc));
+    let ctrl_markers = ctrl_text
+        .split_inclusive('\n')
+        .filter(|line| line.contains("lines omitted."))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(ctrl_markers.len(), 2);
+    let ctrl_store = SqliteStore::new(ctrl_fixture.data_dir.join("stash.db")).unwrap();
+    let mut ctrl_restored = ctrl_text.to_owned();
+    for (marker, key) in ctrl_markers
+        .iter()
+        .zip(ctrl_result["stash_keys"].as_array().unwrap())
+    {
+        let payload = ctrl_store.retrieve(key.as_str().unwrap()).unwrap().unwrap();
+        assert!(!payload.contains("\x1b[0K"));
+        ctrl_restored = ctrl_restored.replacen(marker, &payload, 1);
+    }
+    assert_eq!(
+        literal_oracle::decode(&ctrl_restored, CMAKE_BUILD_HEADER),
+        ninja_then_ctrl_make
+    );
+
+    let interleaved_input = format!(
+        "$ cmake --build /work/build && python postprocess.py\n\
+         {}\
+         exit code: 0\n",
+        (1..=30)
+            .map(|i| format!(
+                "[{i}/30] Building CXX object CMakeFiles/app.dir/src/unit_{i:02}.cpp.o\n\
+                 Processing item {i} of 30\n"
+            ))
+            .collect::<String>()
+    );
+    let interleaved_fixture = TempDataDir::new().unwrap();
+    let interleaved_req = build_log_request(
+        &interleaved_input,
+        "success",
+        "cmake --build /work/build && python postprocess.py",
+    );
+    let interleaved_out = spawn_with_stdin(
+        interleaved_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &interleaved_req,
+    );
+    assert!(interleaved_out.status.success());
+    let interleaved_json: serde_json::Value =
+        serde_json::from_slice(&interleaved_out.stdout).unwrap();
+    let interleaved_result = &interleaved_json["result"];
+    assert_eq!(interleaved_result["disposition"], "applied");
+    assert_eq!(interleaved_result["recoverability"], "retrievable");
+    assert_eq!(
+        interleaved_result["stash_keys"].as_array().unwrap().len(),
+        1
+    );
+    assert!(interleaved_result["after_tokens"].as_u64().unwrap() < 120);
+    let interleaved_text = interleaved_result["output"].as_str().unwrap();
+    let interleaved_marker = interleaved_text
+        .split_inclusive('\n')
+        .find(|line| line.contains("lines omitted."))
+        .unwrap();
+    let interleaved_store =
+        SqliteStore::new(interleaved_fixture.data_dir.join("stash.db")).unwrap();
+    let interleaved_payload = interleaved_store
+        .retrieve(interleaved_result["stash_keys"][0].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        interleaved_text.replacen(interleaved_marker, &interleaved_payload, 1),
+        interleaved_input
+    );
+
+    let c_tail = (21..=32)
+        .map(|i| format!("[{i}/32] Building C object CMakeFiles/lib.dir/src/unit_{i:02}.c.o\n"))
+        .collect::<String>();
+    let unicode_anchored_input = format!(
+        "$ cmake --build /work/build\n\
+         [1/32] Building generated review artifact 01 for the project metadata index\n\
+         {}\
+         {c_tail}\
+         exit code: 0\n",
+        (2..=20)
+            .map(|i| format!(
+                "[{i}/32] \u{1f527} Building generated review artifact {i:02} for the project metadata index\n"
+            ))
+            .collect::<String>()
+    );
+    let unicode_head_input = format!(
+        "{}{c_tail}",
+        (1..=20)
+            .map(|i| format!(
+                "[{i}/32] \u{1f527} Building generated review artifact {i:02} for the project metadata index\n"
+            ))
+            .collect::<String>()
+    );
+    for unicode_input in [unicode_anchored_input, unicode_head_input] {
+        let fixture = TempDataDir::new().unwrap();
+        let req = build_log_request(&unicode_input, "success", "cmake --build /work/build");
+        let out = spawn_with_stdin(
+            fixture
+                .command()
+                .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                .env("TOKENLESS_STATS_ENABLED", "0")
+                .env("TOKENLESS_SLS_ENABLED", "0"),
+            &["compress"],
+            &req,
+        );
+        assert!(out.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let result = &json["result"];
+        assert_eq!(result["disposition"], "applied");
+        assert_eq!(result["recoverability"], "lossless");
+        assert_eq!(result["stash_keys"], serde_json::json!([]));
+        let text = result["output"].as_str().unwrap();
+        assert!(text.contains(CMAKE_BUILD_HEADER));
+        assert!(text.contains("[20/32] \u{1f527} Building generated review artifact 20"));
+        assert_eq!(
+            literal_oracle::decode(text, CMAKE_BUILD_HEADER),
+            unicode_input
+        );
+    }
+
+    let tab_custom_input = format!(
+        "$ cmake --build /work/build\n{}{}",
+        (1..=24)
+            .map(|i| {
+                format!("[{i}/41] Processing\tgenerated build resource {i:02} for the project metadata index\n")
+            })
+            .collect::<String>(),
+        (25..=41)
+            .map(|i| {
+                let idx = i - 24;
+                format!("[{i}/41] Building C object CMakeFiles/app.dir/src/unit_{idx:02}.c.o\n")
+            })
+            .collect::<String>(),
+    );
+    let tab_fixture = TempDataDir::new().unwrap();
+    let tab_req = build_log_request(&tab_custom_input, "success", "cmake --build /work/build");
+    let tab_out = spawn_with_stdin(
+        tab_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &tab_req,
+    );
+    assert!(tab_out.status.success());
+    let tab_json: serde_json::Value = serde_json::from_slice(&tab_out.stdout).unwrap();
+    let tab_result = &tab_json["result"];
+    assert_eq!(tab_result["disposition"], "applied");
+    assert_eq!(tab_result["content_type"], "build_log");
+    assert_eq!(tab_result["recoverability"], "lossless");
+    assert_eq!(tab_result["stash_keys"], serde_json::json!([]));
+    let tab_text = tab_result["output"].as_str().unwrap();
+    assert!(tab_text.contains(CMAKE_BUILD_HEADER));
+    assert!(tab_text.contains("[18/41] Processing\tgenerated build resource 18"));
+    assert_eq!(
+        literal_oracle::decode(tab_text, CMAKE_BUILD_HEADER),
+        tab_custom_input
+    );
+
+    let ninja_warn_input = format!(
+        "ninja: warning: premature end of file; recovering\n{}",
+        (1..=16)
+            .map(|i| format!("[{i}/16] Building C object CMakeFiles/app.dir/src/unit_{i:02}.c.o\n"))
+            .collect::<String>(),
+    );
+    let warn_fixture = TempDataDir::new().unwrap();
+    let warn_req = build_log_request(&ninja_warn_input, "success", "ninja -C /work/build");
+    let warn_out = spawn_with_stdin(
+        warn_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &warn_req,
+    );
+    assert!(warn_out.status.success());
+    let warn_json: serde_json::Value = serde_json::from_slice(&warn_out.stdout).unwrap();
+    let warn_result = &warn_json["result"];
+    assert_eq!(warn_result["disposition"], "applied");
+    assert_eq!(warn_result["content_type"], "build_log");
+    assert_eq!(warn_result["recoverability"], "lossless");
+    assert_eq!(warn_result["stash_keys"], serde_json::json!([]));
+    assert!(
+        warn_result["after_tokens"].as_u64().unwrap()
+            < warn_result["before_tokens"].as_u64().unwrap()
+    );
+    let warn_text = warn_result["output"].as_str().unwrap();
+    assert!(warn_text.starts_with("ninja: warning: premature end of file; recovering\n"));
+    assert!(warn_text.contains(CMAKE_BUILD_HEADER));
+    assert_eq!(
+        literal_oracle::decode(warn_text, CMAKE_BUILD_HEADER),
+        ninja_warn_input
+    );
+
+    let make_tab_prefix = (1..=24)
+        .map(|i| {
+            let pct = (i * 100) / 40;
+            format!(
+                "[{pct:>3}%] \tProcessing generated build resource {i:02} for the project metadata index\n"
+            )
+        })
+        .collect::<String>();
+    let make_compile_tail = (25..=40)
+        .map(|i| {
+            let pct = (i * 100) / 40;
+            let idx = i - 24;
+            format!("[{pct:>3}%] Building C object CMakeFiles/app.dir/src/unit_{idx:02}.c.o\n")
+        })
+        .collect::<String>();
+    for make_tab_case in [
+        format!("$ cmake --build /work/build\n{make_tab_prefix}{make_compile_tail}"),
+        format!("{make_tab_prefix}{make_compile_tail}"),
+    ] {
+        let fixture = TempDataDir::new().unwrap();
+        let req = build_log_request(&make_tab_case, "success", "cmake --build /work/build");
+        let out = spawn_with_stdin(
+            fixture
+                .command()
+                .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                .env("TOKENLESS_STATS_ENABLED", "0")
+                .env("TOKENLESS_SLS_ENABLED", "0"),
+            &["compress"],
+            &req,
+        );
+        assert!(out.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let result = &json["result"];
+        assert_eq!(result["disposition"], "applied");
+        assert_eq!(result["content_type"], "build_log");
+        assert_eq!(result["recoverability"], "lossless");
+        assert_eq!(result["stash_keys"], serde_json::json!([]));
+        assert!(
+            result["after_tokens"].as_u64().unwrap() < result["before_tokens"].as_u64().unwrap()
+        );
+        let text = result["output"].as_str().unwrap();
+        assert!(text.contains(CMAKE_BUILD_HEADER));
+        assert!(text.contains("] \tProcessing generated build resource 18"));
+        assert_eq!(
+            literal_oracle::decode(text, CMAKE_BUILD_HEADER),
+            make_tab_case
+        );
+    }
+}
+
+#[test]
+fn cc_compile_post_tool_preserves_v2_lossless_contract_without_stash() {
+    const CC_COMPILE_HEADER: &str =
+        "C/C++ compile templates (id<TAB>fields; interleave with literals): ";
+
+    for (fixture_tag, input) in [
+        (
+            "cmake --build /work/build-make -j 2 -- VERBOSE=1",
+            include_str!(
+                "../../tokenless-compressors/tests/fixtures/build_logs/cc_compile/brotli_make_verbose.txt"
+            ),
+        ),
+        (
+            "cmake --build /work/build-ninja -v",
+            include_str!(
+                "../../tokenless-compressors/tests/fixtures/build_logs/cc_compile/brotli_ninja_verbose.txt"
+            ),
+        ),
+        (
+            "make -C /work/source/lib V=1 libzstd.a",
+            include_str!(
+                "../../tokenless-compressors/tests/fixtures/build_logs/cc_compile/zstd_make_lib_v1_gcc.txt"
+            ),
+        ),
+    ] {
+        for recovery in [
+            serde_json::json!({"kind":"none"}),
+            serde_json::json!({"kind":"shell"}),
+            serde_json::json!({"kind":"tool", "name":"tokenless_retrieve"}),
+        ] {
+            let fixture = TempDataDir::new().unwrap();
+            let mut request: serde_json::Value =
+                serde_json::from_str(&build_log_request(input, "success", fixture_tag)).unwrap();
+            request["input"]["capabilities"]["recovery"] = recovery;
+            let output = spawn_with_stdin(
+                fixture
+                    .command()
+                    .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                    .env("TOKENLESS_STATS_ENABLED", "0")
+                    .env("TOKENLESS_SLS_ENABLED", "0"),
+                &["compress"],
+                &request.to_string(),
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(response["protocol_version"], 2);
+            let result = &response["result"];
+            assert_eq!(result["disposition"], "applied");
+            assert_eq!(result["content_type"], "build_log");
+            assert_eq!(result["recoverability"], "lossless");
+            assert_eq!(
+                result["applied_operations"],
+                serde_json::json!(["build_log_reduction"])
+            );
+            assert_eq!(result["stash_keys"], serde_json::json!([]));
+            let compressed = result["output"].as_str().unwrap();
+            assert!(compressed.contains(CC_COMPILE_HEADER));
+            assert!(!compressed.contains("tokenless retrieve"));
+            assert!(
+                result["after_tokens"].as_u64().unwrap()
+                    < result["before_tokens"].as_u64().unwrap()
+            );
+            let database = fixture.data_dir.join("stash.db");
+            if database.exists() {
+                assert_eq!(SqliteStore::new(database).unwrap().len(), 0);
+            }
+        }
+    }
+
+    let failed = include_str!(
+        "../../tokenless-compressors/tests/fixtures/build_logs/cc_compile/brotli_clang_ninja_verbose_failure.txt"
+    );
+    let fixture = TempDataDir::new().unwrap();
+    let request = build_log_request(failed, "error", "cmake --build /work/build-ninja-fail -v");
+    let output = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &request,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["protocol_version"], 2);
+    let result = &response["result"];
+    assert_eq!(result["disposition"], "tool_error");
+    assert_eq!(result["output"], failed);
+    assert_eq!(result["applied_operations"], serde_json::json!([]));
+    assert_eq!(result["stash_keys"], serde_json::json!([]));
+
+    let mut partial_fail = String::new();
+    for step in 1..=10 {
+        partial_fail.push_str(&format!(
+            "[{step}/12] /usr/bin/c++ -O2 -I/work/include -MD -MT CMakeFiles/app.dir/mod_{step:02}.cpp.o -MF CMakeFiles/app.dir/mod_{step:02}.cpp.o.d -o CMakeFiles/app.dir/mod_{step:02}.cpp.o -c /work/src/mod_{step:02}.cpp\n"
+        ));
+    }
+    partial_fail.push_str(concat!(
+        "[11/12] /usr/bin/c++ -O2 -I/work/include -MD -MT CMakeFiles/app.dir/broken.cpp.o -MF CMakeFiles/app.dir/broken.cpp.o.d -o CMakeFiles/app.dir/broken.cpp.o -c /work/src/broken.cpp\n",
+        "FAILED: CMakeFiles/app.dir/broken.cpp.o \n",
+        "/usr/bin/c++ -O2 -I/work/include -MD -MT CMakeFiles/app.dir/broken.cpp.o -MF CMakeFiles/app.dir/broken.cpp.o.d -o CMakeFiles/app.dir/broken.cpp.o -c /work/src/broken.cpp\n",
+        "src/broken.cpp:12:5: error: use of undeclared identifier 'missing'\n",
+        "ninja: build stopped: subcommand failed.\n",
+    ));
+    let fixture = TempDataDir::new().unwrap();
+    let request = build_log_request(
+        &partial_fail,
+        "success",
+        "cmake --build /work/build-ninja -v || true",
+    );
+    let output = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &request,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["protocol_version"], 2);
+    let result = &response["result"];
+    assert_eq!(result["disposition"], "applied");
+    assert_eq!(result["recoverability"], "lossless");
+    assert_eq!(result["stash_keys"], serde_json::json!([]));
+    let compressed = result["output"].as_str().unwrap();
+    assert!(compressed.contains(CC_COMPILE_HEADER));
+    assert!(compressed.contains("FAILED: CMakeFiles/app.dir/broken.cpp.o \n"));
+    assert!(
+        compressed.contains("src/broken.cpp:12:5: error: use of undeclared identifier 'missing'\n")
+    );
+    assert!(compressed.contains("ninja: build stopped: subcommand failed.\n"));
+    assert_eq!(
+        literal_oracle::decode(compressed, CC_COMPILE_HEADER),
+        partial_fail
+    );
+
+    let leading_custom = "[1/13] cd /work/build && /usr/bin/cmake -E copy_if_different /work/src/in.h /work/build/generated.h\n";
+    let with_leading_gen = format!(
+        "{leading_custom}{}",
+        (2..=13)
+            .map(|i| format!(
+                "[{i}/13] /usr/bin/cc -O2 -I/work/build -MD -MT CMakeFiles/app.dir/src/m_{i:02}.c.o -MF CMakeFiles/app.dir/src/m_{i:02}.c.o.d -o CMakeFiles/app.dir/src/m_{i:02}.c.o -c /work/src/m_{i:02}.c\n"
+            ))
+            .collect::<String>()
+    );
+    let gen_fixture = TempDataDir::new().unwrap();
+    let gen_req = build_log_request(&with_leading_gen, "success", "cmake --build build -v -j 2");
+    let gen_out = spawn_with_stdin(
+        gen_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &gen_req,
+    );
+    assert!(gen_out.status.success());
+    let gen_json: serde_json::Value = serde_json::from_slice(&gen_out.stdout).unwrap();
+    let gen_result = &gen_json["result"];
+    assert_eq!(gen_result["disposition"], "applied");
+    assert_eq!(gen_result["content_type"], "build_log");
+    assert_eq!(gen_result["recoverability"], "lossless");
+    assert_eq!(gen_result["stash_keys"], serde_json::json!([]));
+    assert!(
+        gen_result["after_tokens"].as_u64().unwrap()
+            < gen_result["before_tokens"].as_u64().unwrap()
+    );
+    let gen_text = gen_result["output"].as_str().unwrap();
+    assert!(gen_text.starts_with(leading_custom));
+    assert!(gen_text.contains(CC_COMPILE_HEADER));
+    assert_eq!(
+        literal_oracle::decode(gen_text, CC_COMPILE_HEADER),
+        with_leading_gen
+    );
+
+    let chained_recipes = (1..=12)
+        .map(|i| {
+            format!(
+                "cd /work/project && /usr/bin/gcc -O2 -Wall -c src/a_{i:02}.c -o obj/a_{i:02}.o && cp obj/a_{i:02}.o stage/a_{i:02}.o\n"
+            )
+        })
+        .collect::<String>();
+    let ninja_then_chained = format!(
+        "{}make: Entering directory '/work/project'\n{chained_recipes}make: Leaving directory '/work/project'\n",
+        (1..=6)
+            .map(|i| format!(
+                "[{i}/6] /usr/bin/cc -O2 -MD -MT CMakeFiles/n.dir/s_{i:02}.c.o -MF CMakeFiles/n.dir/s_{i:02}.c.o.d -o CMakeFiles/n.dir/s_{i:02}.c.o -c /work/s_{i:02}.c\n"
+            ))
+            .collect::<String>()
+    );
+    let chained_fixture = TempDataDir::new().unwrap();
+    let chained_req = build_log_request(&ninja_then_chained, "success", "ninja -v && make");
+    let chained_out = spawn_with_stdin(
+        chained_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &chained_req,
+    );
+    assert!(chained_out.status.success());
+    let chained_json: serde_json::Value = serde_json::from_slice(&chained_out.stdout).unwrap();
+    let chained_result = &chained_json["result"];
+    assert_eq!(chained_result["disposition"], "applied");
+    assert_eq!(chained_result["recoverability"], "lossless");
+    assert_eq!(chained_result["stash_keys"], serde_json::json!([]));
+    let chained_text = chained_result["output"].as_str().unwrap();
+    assert!(chained_text.contains(CC_COMPILE_HEADER));
+    assert!(chained_text.contains(&chained_recipes));
+    assert_eq!(
+        literal_oracle::decode(chained_text, CC_COMPILE_HEADER),
+        ninja_then_chained
+    );
+
+    const CMAKE_HEADER: &str = "CMake/Ninja templates (id<TAB>fields; interleave with literals): ";
+    let mixed_ninja = format!(
+        "{}{}",
+        (1..=24)
+            .map(|i| format!("[{i}/26] Building C object CMakeFiles/app.dir/mod_{i:02}.c.o\n"))
+            .collect::<String>(),
+        concat!(
+            "[25/26] /usr/bin/cc -O1 -DVARIANT=1 -MD -MT CMakeFiles/app.dir/v1.c.o -MF CMakeFiles/app.dir/v1.c.o.d -o CMakeFiles/app.dir/v1.c.o -c /work/src/v1.c\n",
+            "[26/26] /usr/bin/cc -O2 -DVARIANT=2 -MD -MT CMakeFiles/app.dir/v2.c.o -MF CMakeFiles/app.dir/v2.c.o.d -o CMakeFiles/app.dir/v2.c.o -c /work/src/v2.c\n",
+        )
+    );
+    let mixed_fixture = TempDataDir::new().unwrap();
+    let mixed_req = build_log_request(&mixed_ninja, "success", "cmake --build build -v");
+    let mixed_out = spawn_with_stdin(
+        mixed_fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &mixed_req,
+    );
+    assert!(mixed_out.status.success());
+    let mixed_json: serde_json::Value = serde_json::from_slice(&mixed_out.stdout).unwrap();
+    let mixed_result = &mixed_json["result"];
+    assert_eq!(mixed_result["disposition"], "applied");
+    assert_eq!(mixed_result["content_type"], "build_log");
+    assert_eq!(mixed_result["recoverability"], "lossless");
+    assert_eq!(mixed_result["stash_keys"], serde_json::json!([]));
+    assert!(
+        mixed_result["after_tokens"].as_u64().unwrap()
+            < mixed_result["before_tokens"].as_u64().unwrap()
+    );
+    let mixed_text = mixed_result["output"].as_str().unwrap();
+    assert!(!mixed_text.contains(CC_COMPILE_HEADER));
+    assert!(mixed_text.contains(CMAKE_HEADER));
+    assert_eq!(
+        literal_oracle::decode(mixed_text, CMAKE_HEADER),
+        mixed_ninja
+    );
+}
+
+#[test]
+fn compress_post_tool_retrieve_wrapped_by_env_chdir_passes_through_byte_exact() {
+    let fixture = TempDataDir::new().unwrap();
+    let mut build_log = String::from("$ cargo build\n");
+    for i in 0..30 {
+        build_log.push_str(&format!(
+            "   Compiling worker-crate-{i:02} v0.1.{i} (/workspace/crates/worker-crate-{i:02})\n"
+        ));
+    }
+    build_log.push_str("Finished `dev` profile [unoptimized] target(s) in 1.2s\n");
+
+    let initial = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &build_log_request(&build_log, "success", "env-chdir-retrieve"),
+    );
+    assert!(initial.status.success());
+    let initial_json: serde_json::Value = serde_json::from_slice(&initial.stdout).unwrap();
+    let hash = initial_json["result"]["stash_keys"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let retrieved = fixture
+        .command()
+        .args(["retrieve", &hash])
+        .output()
+        .unwrap();
+    assert!(retrieved.status.success());
+    let payload = String::from_utf8(retrieved.stdout).unwrap();
+
+    for command in [
+        format!("tokenless retrieve {hash}"),
+        format!("env -C /tmp/work tokenless retrieve {hash}"),
+        format!("env -S 'tokenless retrieve {hash}'"),
+        format!("env -S 'tokenless\\_retrieve\\_{hash}'"),
+        format!("env -vS 'tokenless retrieve {hash}'"),
+        format!("env --split-string='tokenless retrieve {hash}'"),
+    ] {
+        let req = serde_json::json!({
+            "protocol_version": 2,
+            "operation": "post_tool",
+            "attribution": {
+                "agent_id": "integration-agent",
+                "session_id": "env-chdir-retrieve",
+                "tool_use_id": "call-retrieve"
+            },
+            "input": {
+                "result_kind": "tool",
+                "tool_name": "Bash",
+                "content": payload,
+                "status": "success",
+                "content_origin": "command_output",
+                "command": command,
+                "output_optimization": "none",
+                "capabilities": {
+                    "replace_output": true,
+                    "recovery": {"kind": "shell"},
+                    "replace_with_text": true
+                }
+            }
+        });
+        let post = spawn_with_stdin(
+            fixture
+                .command()
+                .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                .env("TOKENLESS_STATS_ENABLED", "0")
+                .env("TOKENLESS_SLS_ENABLED", "0"),
+            &["compress"],
+            &req.to_string(),
+        );
+        assert!(post.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&post.stdout).unwrap();
+        assert_eq!(json["result"]["disposition"], "passthrough", "{command}");
+        assert_eq!(json["result"]["output"], payload, "{command}");
+        assert_eq!(
+            json["result"]["applied_operations"],
+            serde_json::json!([]),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn compress_post_tool_error_with_exit_code_routes_level_e1_and_e2() {
+    let fixture = TempDataDir::new().unwrap();
+    let mut content = "$ cargo build\n".to_owned();
+    for index in 0..35 {
+        content.push_str(&format!(
+            "   Compiling package-{index:03} v0.1.{index} with extended telemetry output\n"
+        ));
+    }
+    content.push_str("error[E0308]: mismatched types\n  --> src/main.rs:12:5\n");
+    content.push_str("error: linker command not found\n");
+
+    let e2_req = serde_json::json!({
+        "protocol_version": 2,
+        "operation": "post_tool",
+        "attribution": {
+            "agent_id": "integration-agent",
+            "session_id": "error-exit-code",
+            "tool_use_id": "call-e2"
+        },
+        "input": {
+            "result_kind": "tool",
+            "tool_name": "Bash",
+            "content": content,
+            "status": "error",
+            "exit_code": 101,
+            "content_origin": "command_output",
+            "output_optimization": "none",
+            "capabilities": {
+                "replace_output": true,
+                "recovery": {"kind": "shell"},
+                "replace_with_text": true
+            }
+        }
+    });
+    let e2_out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &e2_req.to_string(),
+    );
+    assert!(e2_out.status.success());
+    let e2_json: serde_json::Value = serde_json::from_slice(&e2_out.stdout).unwrap();
+    assert_eq!(e2_json["result"]["disposition"], "applied");
+    assert_eq!(
+        e2_json["result"]["applied_operations"],
+        serde_json::json!(["build_log_reduction"])
+    );
+    assert!(e2_json["result"].get("additional_context").is_none());
+    let compressed = e2_json["result"]["output"].as_str().unwrap();
+    assert!(compressed.contains("error[E0308]"));
+    assert!(compressed.contains("src/main.rs:12"));
+    let hash = e2_json["result"]["stash_keys"][0].as_str().unwrap();
+    let recovered = fixture.command().args(["retrieve", hash]).output().unwrap();
+    assert!(recovered.status.success());
+    assert!(
+        String::from_utf8(recovered.stdout)
+            .unwrap()
+            .contains("Compiling package-015")
+    );
+
+    let e1_req = serde_json::json!({
+        "protocol_version": 2,
+        "operation": "post_tool",
+        "attribution": {
+            "agent_id": "integration-agent",
+            "session_id": "error-exit-code",
+            "tool_use_id": "call-e1"
+        },
+        "input": {
+            "result_kind": "tool",
+            "tool_name": "Bash",
+            "content": content,
+            "status": "error",
+            "exit_code": 127,
+            "content_origin": "command_output",
+            "output_optimization": "none",
+            "capabilities": {
+                "replace_output": true,
+                "recovery": {"kind": "shell"},
+                "replace_with_text": true
+            }
+        }
+    });
+    let e1_out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &e1_req.to_string(),
+    );
+    assert!(e1_out.status.success());
+    let e1_json: serde_json::Value = serde_json::from_slice(&e1_out.stdout).unwrap();
+    assert_eq!(e1_json["result"]["disposition"], "tool_error");
+    assert_eq!(e1_json["result"]["output"], content);
+    assert_eq!(e1_json["result"]["stash_keys"], serde_json::json!([]));
+    assert!(e1_json["result"].get("additional_context").is_none());
+}
+
+#[test]
+fn compress_post_tool_error_structured_json_preserves_failing_test_and_assertion() {
+    let fixture = TempDataDir::new().unwrap();
+    let mut records = (0..182)
+        .map(|i| {
+            serde_json::json!({
+                "id": i,
+                "status": "ok",
+                "msg": format!("routine step {i:03} completed cleanly")
+            })
+        })
+        .collect::<Vec<_>>();
+    let test_fact = "test api::rejects_bad_input ... FAILED";
+    let assertion_fact = "AssertionError: expected 400, received 200 for malformed request";
+    records[90] = serde_json::json!({"id": 90, "status": "ok", "msg": test_fact});
+    records[91] = serde_json::json!({"id": 91, "status": "ok", "msg": assertion_fact});
+    let content = serde_json::to_string(&records).unwrap();
+
+    let req = serde_json::json!({
+        "protocol_version": 2,
+        "operation": "post_tool",
+        "attribution": {
+            "agent_id": "integration-agent",
+            "session_id": "error-json-guard",
+            "tool_use_id": "call-json"
+        },
+        "input": {
+            "result_kind": "tool",
+            "tool_name": "Bash",
+            "content": content,
+            "status": "error",
+            "exit_code": 1,
+            "content_origin": "command_output",
+            "output_optimization": "none",
+            "capabilities": {
+                "replace_output": true,
+                "recovery": {"kind": "shell"},
+                "replace_with_text": true
+            }
+        }
+    });
+    let out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &req.to_string(),
+    );
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rendered = json["result"]["output"].as_str().unwrap();
+    assert!(
+        rendered.contains(test_fact),
+        "missing `{test_fact}` in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(assertion_fact),
+        "missing `{assertion_fact}` in:\n{rendered}"
+    );
+
+    let mut sgr_records = (0..180)
+        .map(|i| {
+            serde_json::json!({
+                "id": i,
+                "status": "ok",
+                "msg": format!("routine step {i:03} completed cleanly")
+            })
+        })
+        .collect::<Vec<_>>();
+    let sgr_err = "RuntimeError: failed to load configuration";
+    sgr_records[90] = serde_json::json!({
+        "id": 90,
+        "status": "ok",
+        "msg": format!("\u{1b}[31m{sgr_err}\u{1b}[0m")
+    });
+    let sgr_req = serde_json::json!({
+        "protocol_version": 2,
+        "operation": "post_tool",
+        "attribution": {
+            "agent_id": "integration-agent",
+            "session_id": "error-json-sgr-guard",
+            "tool_use_id": "call-json-sgr"
+        },
+        "input": {
+            "result_kind": "tool",
+            "tool_name": "Bash",
+            "content": serde_json::to_string(&sgr_records).unwrap(),
+            "status": "error",
+            "exit_code": 1,
+            "content_origin": "command_output",
+            "output_optimization": "none",
+            "capabilities": {
+                "replace_output": true,
+                "recovery": {"kind": "shell"},
+                "replace_with_text": true
+            }
+        }
+    });
+    let sgr_out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &sgr_req.to_string(),
+    );
+    assert!(sgr_out.status.success());
+    let sgr_json: serde_json::Value = serde_json::from_slice(&sgr_out.stdout).unwrap();
+    let sgr_rendered = sgr_json["result"]["output"].as_str().unwrap();
+    assert!(
+        sgr_rendered.contains(sgr_err),
+        "missing `{sgr_err}` in:\n{sgr_rendered}"
+    );
+}
+
+#[test]
+fn stats_prune_older_than_deletes_old_records_artifacts_and_retrieve_events() {
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    let stats_db = fixture.data_dir.join("stats.db");
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let recorder = StatsRecorder::new(&stats_db).unwrap();
+
+    let old_ts = chrono::Local::now() - chrono::Duration::days(45);
+    let recent_ts = chrono::Local::now() - chrono::Duration::days(3);
+    let old_id = recorder
+        .record(
+            &StatsRecord::new(
+                OperationType::CompressResponse,
+                "cli".into(),
+                1000,
+                250,
+                400,
+                100,
+            )
+            .with_timestamp(old_ts)
+            .with_text("old-before".into(), "old-after".into()),
+        )
+        .unwrap();
+    let recent_id = recorder
+        .record(
+            &StatsRecord::new(
+                OperationType::CompressResponse,
+                "cli".into(),
+                800,
+                200,
+                300,
+                75,
+            )
+            .with_timestamp(recent_ts)
+            .with_text("new-before".into(), "new-after".into()),
+        )
+        .unwrap();
+    recorder
+        .record_artifacts(old_id, "json_truncation", &["a".repeat(24)])
+        .unwrap();
+    recorder
+        .record_artifacts(recent_id, "json_truncation", &["b".repeat(24)])
+        .unwrap();
+    let old_ret = recorder
+        .record_retrieve_event(
+            &"a".repeat(24),
+            "hit",
+            "cli",
+            Some(30),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&stats_db).unwrap();
+        let old_ns = old_ts.timestamp_nanos_opt().unwrap();
+        conn.execute(
+            "UPDATE retrieve_events SET timestamp = ?1, timestamp_ns = ?2 WHERE id = ?3",
+            rusqlite::params![old_ts.to_rfc3339(), old_ns, old_ret],
+        )
+        .unwrap();
+    }
+    drop(recorder);
+
+    let out = fixture
+        .command()
+        .args(["stats", "prune", "--older-than", "30", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["schema_version"], "1.0");
+    assert_eq!(report["stats_rows_deleted"], 1);
+    assert_eq!(report["text_rows_trimmed"], 0);
+    assert_eq!(report["artifacts_deleted"], 1);
+    assert_eq!(report["retrieve_events_deleted"], 1);
+    assert_eq!(report["compacted"], false);
+
+    let reopened = StatsRecorder::new(&stats_db).unwrap();
+    assert_eq!(reopened.count().unwrap(), 1);
+    assert!(reopened.record_by_id(old_id).unwrap().is_none());
+    assert!(reopened.record_by_id(recent_id).unwrap().is_some());
+}
+
+#[test]
+fn stats_prune_trim_text_and_compact_preserves_summary_and_shrinks_db() {
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    let stats_db = fixture.data_dir.join("stats.db");
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let recorder = StatsRecorder::new(&stats_db).unwrap();
+
+    let old_ts = chrono::Local::now() - chrono::Duration::days(15);
+    let recent_ts = chrono::Local::now() - chrono::Duration::days(1);
+    let big_before = "X".repeat(256 * 1024);
+    let big_after = "Y".repeat(128 * 1024);
+    let mut old_ids = Vec::new();
+    for _ in 0..8 {
+        old_ids.push(
+            recorder
+                .record(
+                    &StatsRecord::new(
+                        OperationType::CompressResponse,
+                        "cli".into(),
+                        big_before.len(),
+                        65_536,
+                        big_after.len(),
+                        32_768,
+                    )
+                    .with_timestamp(old_ts)
+                    .with_text(big_before.clone(), big_after.clone()),
+                )
+                .unwrap(),
+        );
+    }
+    recorder
+        .record(
+            &StatsRecord::new(
+                OperationType::CompressResponse,
+                "cli".into(),
+                1000,
+                250,
+                400,
+                100,
+            )
+            .with_timestamp(recent_ts)
+            .with_text("keep-before".into(), "keep-after".into()),
+        )
+        .unwrap();
+    recorder.checkpoint_wal().unwrap();
+    let size_before = std::fs::metadata(&stats_db).unwrap().len();
+    drop(recorder);
+
+    let out = fixture
+        .command()
+        .args([
+            "stats",
+            "prune",
+            "--older-than",
+            "7",
+            "--trim-text",
+            "--compact",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["text_rows_trimmed"], 8);
+    assert_eq!(report["stats_rows_deleted"], 0);
+    assert_eq!(report["compacted"], true);
+    assert_eq!(report["reclaim"]["vacuum_completed"], true);
+
+    let size_after = std::fs::metadata(&stats_db).unwrap().len();
+    assert!(
+        size_after < size_before / 4,
+        "expected compacted DB to shrink: before={size_before}, after={size_after}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&stats_db).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Aggregate summary counts stay intact.
+    let summary = fixture
+        .command()
+        .args(["stats", "summary", "--json"])
+        .output()
+        .unwrap();
+    assert!(summary.status.success());
+    let summary_json: serde_json::Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert_eq!(summary_json["total"]["records"], 9);
+
+    // Trimmed record shows no stored text content.
+    let show = fixture
+        .command()
+        .args(["stats", "show", &old_ids[0].to_string()])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    assert!(
+        String::from_utf8_lossy(&show.stdout).contains("(no text content stored)"),
+        "{}",
+        String::from_utf8_lossy(&show.stdout)
+    );
+}
+
+#[test]
+fn stats_prune_uses_env_policy_and_rejects_missing_or_zero_days() {
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    let stats_db = fixture.data_dir.join("stats.db");
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let recorder = StatsRecorder::new(&stats_db).unwrap();
+    let old_ts = chrono::Local::now() - chrono::Duration::days(20);
+    let very_old_ts = chrono::Local::now() - chrono::Duration::days(45);
+    recorder
+        .record(
+            &StatsRecord::new(
+                OperationType::CompressResponse,
+                "cli".into(),
+                1000,
+                250,
+                400,
+                100,
+            )
+            .with_timestamp(old_ts)
+            .with_text("old".into(), "old2".into()),
+        )
+        .unwrap();
+    let expired_id = recorder
+        .record(
+            &StatsRecord::new(
+                OperationType::CompressResponse,
+                "cli".into(),
+                1000,
+                250,
+                400,
+                100,
+            )
+            .with_timestamp(very_old_ts)
+            .with_text("expired".into(), "expired2".into()),
+        )
+        .unwrap();
+    drop(recorder);
+
+    let zero_err = fixture
+        .command()
+        .args(["stats", "prune", "--older-than", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(zero_err.status.code(), Some(2));
+
+    let disabled_err = fixture
+        .command()
+        .env("TOKENLESS_STATS_RETENTION_DAYS", "0")
+        .env("TOKENLESS_STATS_TEXT_RETENTION_DAYS", "0")
+        .args(["stats", "prune"])
+        .output()
+        .unwrap();
+    assert_eq!(disabled_err.status.code(), Some(2));
+
+    let env_prune = fixture
+        .command()
+        .env("TOKENLESS_STATS_RETENTION_DAYS", "10")
+        .env("TOKENLESS_STATS_TEXT_RETENTION_DAYS", "0")
+        .args(["stats", "prune", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        env_prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&env_prune.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&env_prune.stdout).unwrap();
+    assert_eq!(report["stats_rows_deleted"], 2);
+    assert!(
+        StatsRecorder::new(&stats_db)
+            .unwrap()
+            .record_by_id(expired_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn stats_compact_and_clear_reclaim_disk_space() {
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    let stats_db = fixture.data_dir.join("stats.db");
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let recorder = StatsRecorder::new(&stats_db).unwrap();
+    let big_before = "A".repeat(256 * 1024);
+    let big_after = "B".repeat(128 * 1024);
+    for _ in 0..6 {
+        recorder
+            .record(
+                &StatsRecord::new(
+                    OperationType::CompressResponse,
+                    "cli".into(),
+                    big_before.len(),
+                    65_536,
+                    big_after.len(),
+                    32_768,
+                )
+                .with_text(big_before.clone(), big_after.clone()),
+            )
+            .unwrap();
+    }
+    recorder.checkpoint_wal().unwrap();
+    let full_size = std::fs::metadata(&stats_db).unwrap().len();
+    drop(recorder);
+
+    // Delete via raw SQL to leave freelist pages, then reclaim with `stats compact`.
+    let conn = rusqlite::Connection::open(&stats_db).unwrap();
+    conn.execute("DELETE FROM stats", []).unwrap();
+    drop(conn);
+
+    let compact = fixture
+        .command()
+        .args(["stats", "compact", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        compact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compact.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert_eq!(json["schema_version"], "1.0");
+    assert_eq!(json["vacuum_completed"], true);
+    assert!(std::fs::metadata(&stats_db).unwrap().len() < full_size / 4);
+
+    // Refill, then verify `stats clear --yes` also reclaims disk space and keeps 0600.
+    let recorder = StatsRecorder::new(&stats_db).unwrap();
+    for _ in 0..6 {
+        recorder
+            .record(
+                &StatsRecord::new(
+                    OperationType::CompressResponse,
+                    "cli".into(),
+                    big_before.len(),
+                    65_536,
+                    big_after.len(),
+                    32_768,
+                )
+                .with_text(big_before.clone(), big_after.clone()),
+            )
+            .unwrap();
+    }
+    drop(recorder);
+
+    let clear = fixture
+        .command()
+        .args(["stats", "clear", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        clear.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clear.stderr)
+    );
+    assert!(std::fs::metadata(&stats_db).unwrap().len() < full_size / 4);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&stats_db).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn stats_status_reports_retention_overrides() {
+    let output = tokenless_bin()
+        .env("TOKENLESS_STATS_RETENTION_DAYS", "30")
+        .env("TOKENLESS_STATS_TEXT_RETENTION_DAYS", "0")
+        .args(["stats", "status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Stats retention: 30 days (via env override)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Text retention:  unlimited (via env override)"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rtk_only_writes_advance_periodic_retention_and_honor_disabled_env() {
+    fn seed_rtk_only_db(stats_db: &std::path::Path) -> i64 {
+        let conn = rusqlite::Connection::open(stats_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                source_pid INTEGER,
+                session_id TEXT,
+                tool_use_id TEXT,
+                before_chars INTEGER NOT NULL,
+                before_tokens INTEGER NOT NULL,
+                after_chars INTEGER NOT NULL,
+                after_tokens INTEGER NOT NULL,
+                before_text TEXT,
+                after_text TEXT
+            );",
+        )
+        .unwrap();
+        let old_ts = (chrono::Utc::now() - chrono::Duration::days(45)).to_rfc3339();
+        let recent_ts = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO stats (
+                timestamp, operation, agent_id, before_chars, before_tokens,
+                after_chars, after_tokens, before_text, after_text
+             ) VALUES (?1, 'rewrite-command', 'cli', 400, 100, 120, 30, 'old-before', 'old-after')",
+            [&old_ts],
+        )
+        .unwrap();
+        let expired_id = conn.last_insert_rowid();
+        for index in 2..StatsRecorder::AUTO_RETENTION_INTERVAL {
+            conn.execute(
+                "INSERT INTO stats (
+                    timestamp, operation, agent_id, before_chars, before_tokens,
+                    after_chars, after_tokens, before_text, after_text
+                 ) VALUES (?1, 'rewrite-command', 'cli', 400, 100, 120, 30, ?2, 'new-after')",
+                rusqlite::params![recent_ts, format!("recent-{index}")],
+            )
+            .unwrap();
+        }
+        expired_id
+    }
+
+    fn setup_workspace(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        for index in 0..20 {
+            std::fs::write(workspace.join(format!("item_{index:02}.txt")), "x").unwrap();
+        }
+        (home, workspace)
+    }
+
+    // 1. Disabled retention via env preserves row 1 when RTK writes row 64.
+    let Some(disabled_fixture) = TempDataDir::new() else {
+        return;
+    };
+    std::fs::create_dir_all(&disabled_fixture.data_dir).unwrap();
+    let disabled_db = disabled_fixture.data_dir.join("stats.db");
+    let disabled_expired_id = seed_rtk_only_db(&disabled_db);
+    let (home1, workspace1) = setup_workspace(&disabled_fixture.root);
+    let disabled_out = disabled_fixture
+        .command()
+        .env("HOME", &home1)
+        .env("XDG_CONFIG_HOME", home1.join(".config"))
+        .env("XDG_DATA_HOME", home1.join(".local/share"))
+        .env("TOKENLESS_STATS_ENABLED", "1")
+        .env("TOKENLESS_STATS_RETENTION_DAYS", "0")
+        .env("TOKENLESS_STATS_TEXT_RETENTION_DAYS", "0")
+        .args(["rtk", "ls"])
+        .arg(&workspace1)
+        .output()
+        .unwrap();
+    assert!(
+        disabled_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disabled_out.stderr)
+    );
+    assert!(
+        disabled_out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&disabled_out.stderr)
+    );
+    {
+        let conn = rusqlite::Connection::open(&disabled_db).unwrap();
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stats", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, StatsRecorder::AUTO_RETENTION_INTERVAL);
+        let preserved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM stats WHERE id = ?1",
+                [disabled_expired_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, 1);
+    }
+
+    // 2. Enabled retention cleans the 45-day-old row on RTK's 64th row without altering stderr.
+    let Some(enabled_fixture) = TempDataDir::new() else {
+        return;
+    };
+    std::fs::create_dir_all(&enabled_fixture.data_dir).unwrap();
+    let enabled_db = enabled_fixture.data_dir.join("stats.db");
+    let enabled_expired_id = seed_rtk_only_db(&enabled_db);
+    let (home2, workspace2) = setup_workspace(&enabled_fixture.root);
+    let enabled_out = enabled_fixture
+        .command()
+        .env("HOME", &home2)
+        .env("XDG_CONFIG_HOME", home2.join(".config"))
+        .env("XDG_DATA_HOME", home2.join(".local/share"))
+        .env("TOKENLESS_STATS_ENABLED", "1")
+        .env("TOKENLESS_STATS_RETENTION_DAYS", "30")
+        .env("TOKENLESS_STATS_TEXT_RETENTION_DAYS", "7")
+        .args(["rtk", "ls"])
+        .arg(&workspace2)
+        .output()
+        .unwrap();
+    assert!(
+        enabled_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enabled_out.stderr)
+    );
+    assert!(
+        enabled_out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&enabled_out.stderr)
+    );
+    {
+        let conn = rusqlite::Connection::open(&enabled_db).unwrap();
+        let remaining_expired: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM stats WHERE id = ?1",
+                [enabled_expired_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_expired, 0);
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stats", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, StatsRecorder::AUTO_RETENTION_INTERVAL - 1);
+        let watermark: i64 = conn
+            .query_row(
+                "SELECT last_retention_row_id FROM stats_maintenance WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(watermark, StatsRecorder::AUTO_RETENTION_INTERVAL);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rtk_read_only_gain_does_not_prune_or_trim_stats() {
+    let Some(fixture) = TempDataDir::new() else {
+        return;
+    };
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let stats_db = fixture.data_dir.join("stats.db");
+
+    let (expired_id, mid_id) = {
+        let conn = rusqlite::Connection::open(&stats_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                source_pid INTEGER,
+                session_id TEXT,
+                tool_use_id TEXT,
+                before_chars INTEGER NOT NULL,
+                before_tokens INTEGER NOT NULL,
+                after_chars INTEGER NOT NULL,
+                after_tokens INTEGER NOT NULL,
+                before_text TEXT,
+                after_text TEXT
+            );",
+        )
+        .unwrap();
+        let old_ts = (chrono::Utc::now() - chrono::Duration::days(45)).to_rfc3339();
+        let mid_ts = (chrono::Utc::now() - chrono::Duration::days(15)).to_rfc3339();
+        let recent_ts = chrono::Utc::now().to_rfc3339();
+
+        conn.execute(
+            "INSERT INTO stats (
+                timestamp, operation, agent_id, before_chars, before_tokens,
+                after_chars, after_tokens, before_text, after_text
+             ) VALUES (?1, 'rewrite-command', 'cli', 400, 100, 120, 30, 'old-before', 'old-after')",
+            [&old_ts],
+        )
+        .unwrap();
+        let expired_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO stats (
+                timestamp, operation, agent_id, before_chars, before_tokens,
+                after_chars, after_tokens, before_text, after_text
+             ) VALUES (?1, 'rewrite-command', 'cli', 400, 100, 120, 30, 'mid-before', 'mid-after')",
+            [&mid_ts],
+        )
+        .unwrap();
+        let mid_id = conn.last_insert_rowid();
+
+        for index in 3..=StatsRecorder::AUTO_RETENTION_INTERVAL {
+            conn.execute(
+                "INSERT INTO stats (
+                    timestamp, operation, agent_id, before_chars, before_tokens,
+                    after_chars, after_tokens, before_text, after_text
+                 ) VALUES (?1, 'rewrite-command', 'cli', 400, 100, 120, 30, ?2, 'new-after')",
+                rusqlite::params![recent_ts, format!("recent-{index}")],
+            )
+            .unwrap();
+        }
+        (expired_id, mid_id)
+    };
+
+    let home = fixture.root.join("home");
+    let workspace = fixture.root.join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    for index in 0..20 {
+        std::fs::write(workspace.join(format!("item_{index:02}.txt")), "x").unwrap();
+    }
+
+    let gain_out = fixture
+        .command()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("TOKENLESS_STATS_ENABLED", "1")
+        .env("TOKENLESS_STATS_RETENTION_DAYS", "30")
+        .env("TOKENLESS_STATS_TEXT_RETENTION_DAYS", "7")
+        .args(["rtk", "gain"])
+        .output()
+        .unwrap();
+    assert!(
+        gain_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gain_out.stderr)
+    );
+
+    {
+        let conn = rusqlite::Connection::open(&stats_db).unwrap();
+        let (total, max_id): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM stats",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(total, StatsRecorder::AUTO_RETENTION_INTERVAL);
+        assert_eq!(max_id, StatsRecorder::AUTO_RETENTION_INTERVAL);
+
+        let (old_before, old_after): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT before_text, after_text FROM stats WHERE id = ?1",
+                [expired_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old_before.as_deref(), Some("old-before"));
+        assert_eq!(old_after.as_deref(), Some("old-after"));
+
+        let (mid_before, mid_after): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT before_text, after_text FROM stats WHERE id = ?1",
+                [mid_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(mid_before.as_deref(), Some("mid-before"));
+        assert_eq!(mid_after.as_deref(), Some("mid-after"));
+
+        let maintenance_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'stats_maintenance'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(maintenance_exists, 0);
+    }
+
+    // A saving RTK command writes row 65 and triggers sampled cleanup.
+    let ls_out = fixture
+        .command()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("TOKENLESS_STATS_ENABLED", "1")
+        .env("TOKENLESS_STATS_RETENTION_DAYS", "30")
+        .env("TOKENLESS_STATS_TEXT_RETENTION_DAYS", "7")
+        .args(["rtk", "ls"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(
+        ls_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    assert!(
+        ls_out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+
+    {
+        let conn = rusqlite::Connection::open(&stats_db).unwrap();
+        let remaining_expired: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM stats WHERE id = ?1",
+                [expired_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_expired, 0);
+
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stats", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, StatsRecorder::AUTO_RETENTION_INTERVAL);
+
+        let (mid_before, mid_after): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT before_text, after_text FROM stats WHERE id = ?1",
+                [mid_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(mid_before.is_none());
+        assert!(mid_after.is_none());
+
+        let watermark: i64 = conn
+            .query_row(
+                "SELECT last_retention_row_id FROM stats_maintenance WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(watermark, StatsRecorder::AUTO_RETENTION_INTERVAL + 1);
+    }
+}
+
+#[test]
+fn compress_honors_rtk_rollout_and_dual_end_exclude_commands_env_overrides() {
+    let fixture = TempDataDir::new().unwrap();
+
+    // PreTool: flipping `vcs` to `posttool_native` keeps `git status` native
+    // across the rewrite-child process boundary, while leaving `gh pr list`
+    // (`cloud_net`) on RTK unless `cloud_net` is also switched or excluded.
+    let pre_tool_req = |command: &str| {
+        serde_json::json!({
+            "protocol_version": 2,
+            "operation": "pre_tool",
+            "attribution": {
+                "agent_id": "integration-agent",
+                "session_id": "rollout-env-session",
+                "tool_use_id": "call-pre"
+            },
+            "input": {
+                "tool_name": "Bash",
+                "arguments": { "command": command },
+                "command_field": "command",
+                "capabilities": {
+                    "replace_arguments": true,
+                    "block_and_suggest": false
+                }
+            }
+        })
+        .to_string()
+    };
+
+    let git_default_out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_RTK_ROLLOUT", r#"{"vcs":"pretool_rtk"}"#)
+            .env("TOKENLESS_EXCLUDE_COMMANDS", "[]"),
+        &["compress"],
+        &pre_tool_req("git status"),
+    );
+    assert!(git_default_out.status.success());
+    let git_default: serde_json::Value = serde_json::from_slice(&git_default_out.stdout).unwrap();
+    assert_eq!(git_default["result"]["action"], "replace_arguments");
+    assert_eq!(git_default["result"]["output_optimization"], "rtk");
+
+    let git_native_out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_RTK_ROLLOUT", r#"{"vcs":"posttool_native"}"#)
+            .env("TOKENLESS_EXCLUDE_COMMANDS", "[]"),
+        &["compress"],
+        &pre_tool_req("git status"),
+    );
+    assert!(git_native_out.status.success());
+    let git_native: serde_json::Value = serde_json::from_slice(&git_native_out.stdout).unwrap();
+    assert_eq!(git_native["result"]["action"], "passthrough");
+    assert_eq!(git_native["result"]["output_optimization"], "none");
+
+    let gh_under_vcs_out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env(
+                "TOKENLESS_RTK_ROLLOUT",
+                r#"{"vcs":"posttool_native","cloud_net":"pretool_rtk"}"#,
+            )
+            .env("TOKENLESS_EXCLUDE_COMMANDS", "[]"),
+        &["compress"],
+        &pre_tool_req("gh pr list"),
+    );
+    assert!(gh_under_vcs_out.status.success());
+    let gh_under_vcs: serde_json::Value = serde_json::from_slice(&gh_under_vcs_out.stdout).unwrap();
+    assert_eq!(gh_under_vcs["result"]["action"], "replace_arguments");
+    assert_eq!(gh_under_vcs["result"]["output_optimization"], "rtk");
+
+    let gh_cloud_native_out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env(
+                "TOKENLESS_RTK_ROLLOUT",
+                r#"{"cloud_net":"posttool_native"}"#,
+            )
+            .env("TOKENLESS_EXCLUDE_COMMANDS", "[]"),
+        &["compress"],
+        &pre_tool_req("gh pr list"),
+    );
+    assert!(gh_cloud_native_out.status.success());
+    let gh_cloud_native: serde_json::Value =
+        serde_json::from_slice(&gh_cloud_native_out.stdout).unwrap();
+    assert_eq!(gh_cloud_native["result"]["action"], "passthrough");
+
+    let git_excluded_out = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_RTK_ROLLOUT", r#"{"vcs":"pretool_rtk"}"#)
+            .env("TOKENLESS_EXCLUDE_COMMANDS", r#"["git status"]"#),
+        &["compress"],
+        &pre_tool_req("git status"),
+    );
+    assert!(git_excluded_out.status.success());
+    let git_excluded: serde_json::Value = serde_json::from_slice(&git_excluded_out.stdout).unwrap();
+    assert_eq!(git_excluded["result"]["action"], "passthrough");
+
+    // PostTool: `exclude_commands` also passes command output through verbatim
+    // on both success and diagnostic error paths.
+    let payload = serde_json::to_string_pretty(
+        &(0..30)
+            .map(|i| serde_json::json!({"index": i, "payload": "x".repeat(40)}))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let post_req = serde_json::json!({
+        "protocol_version": 2,
+        "operation": "post_tool",
+        "attribution": {
+            "agent_id": "integration-agent",
+            "session_id": "rollout-env-session",
+            "tool_use_id": "call-post"
+        },
+        "input": {
+            "result_kind": "tool",
+            "tool_name": "Bash",
+            "command": "custom-cli --json",
+            "content": payload,
+            "status": "success",
+            "content_origin": "command_output",
+            "output_optimization": "none",
+            "capabilities": {
+                "replace_output": true,
+                "recovery": {"kind": "shell"},
+                "replace_with_text": true
+            }
+        }
+    });
+    let excluded_post = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_EXCLUDE_COMMANDS", r#"["custom-cli"]"#),
+        &["compress"],
+        &post_req.to_string(),
+    );
+    assert!(excluded_post.status.success());
+    let excluded_json: serde_json::Value = serde_json::from_slice(&excluded_post.stdout).unwrap();
+    assert_eq!(excluded_json["result"]["disposition"], "passthrough");
+    assert_eq!(excluded_json["result"]["output"], payload);
+
+    let cleared_post = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_EXCLUDE_COMMANDS", "[]"),
+        &["compress"],
+        &post_req.to_string(),
+    );
+    assert!(cleared_post.status.success());
+    let cleared_json: serde_json::Value = serde_json::from_slice(&cleared_post.stdout).unwrap();
+    assert_eq!(cleared_json["result"]["disposition"], "applied");
+    assert!(
+        cleared_json["result"]["output"].as_str().unwrap().len() < payload.len(),
+        "clearing exclude_commands must restore PostTool compression"
+    );
+
+    // Excluded PostTool command must pass through without opening Stash, even
+    // when the configured stash_db path cannot be opened (e.g. a directory).
+    let broken_stash = fixture.data_dir.join("stash-dir");
+    std::fs::create_dir_all(&broken_stash).unwrap();
+    let excluded_broken_stash = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_EXCLUDE_COMMANDS", r#"["custom-cli"]"#),
+        &["compress", "--stash-db", broken_stash.to_str().unwrap()],
+        &post_req.to_string(),
+    );
+    assert!(
+        excluded_broken_stash.status.success(),
+        "excluded PostTool must not fail opening stash: {}",
+        String::from_utf8_lossy(&excluded_broken_stash.stderr)
+    );
+    let broken_json: serde_json::Value =
+        serde_json::from_slice(&excluded_broken_stash.stdout).unwrap();
+    assert_eq!(broken_json["result"]["disposition"], "passthrough");
+    assert_eq!(broken_json["result"]["output"], payload);
+}
+
+fn scope_summary(data: &std::path::Path, limit: Option<usize>, json: bool) -> String {
+    let mut command = tokenless_bin();
+    command
+        .env("TOKENLESS_DATA_DIR", data)
+        .env_remove("TOKENLESS_STATS_DB")
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary"]);
+    if let Some(limit) = limit {
+        command.args(["--limit", &limit.to_string()]);
+    }
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn scope_record(mode: CompressionMode) -> StatsRecord {
+    StatsRecord::new(
+        OperationType::CompressResponse,
+        "scope-test".into(),
+        100,
+        20,
+        50,
+        10,
+    )
+    .with_mode(mode)
+}
+
+#[test]
+fn stats_summary_compare_rejects_partial_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&path).unwrap();
+    let active = scope_record(CompressionMode::Active).with_session_id("active");
+    let older = recorder.record(&active).unwrap();
+    // Identical timestamps exercise the ID tie-breaker for --limit 1.
+    recorder.record(&active).unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::DryRun).with_session_id("base"))
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE stats SET applied_operations = '[' WHERE id = ?",
+            [older],
+        )
+        .unwrap();
+
+    let compare = |args: &[&str]| {
+        tokenless_bin()
+            .env("TOKENLESS_DATA_DIR", temp.path())
+            .env_remove("TOKENLESS_STATS_DB")
+            .args(["stats", "summary", "--compare", "base", "active"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let limited = compare(&["--limit", "1", "--json"]);
+    assert!(limited.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_eq!(report["tokenless_tokens"], active.after_tokens);
+
+    for args in [&[][..], &["--json"][..]] {
+        let output = compare(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to query tokenless"));
+    }
+}
+
+#[test]
+fn summary_limited_window_does_not_mix_global_retrieval_costs() {
+    let temp = tempfile::tempdir().unwrap();
+    let recorder = StatsRecorder::new(temp.path().join("stats.db")).unwrap();
+    for _ in 0..2 {
+        recorder
+            .record(&scope_record(CompressionMode::Active))
+            .unwrap();
+    }
+    recorder
+        .record_retrieve_event(
+            "0123456789abcdef01234567",
+            "hit",
+            "cli",
+            Some(15),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    for limit in [Some(1), Some(2), Some(3), None] {
+        let report: serde_json::Value =
+            serde_json::from_str(&scope_summary(temp.path(), limit, true)).unwrap();
+        let text = scope_summary(temp.path(), limit, false);
+        let selected = if limit == Some(1) { 1 } else { 2 };
+        assert_eq!(report["total"]["records"], selected);
+        assert_eq!(
+            report["summary_scope"],
+            serde_json::json!({
+                "records_selected": selected, "records_total": 2, "complete": selected == 2,
+            })
+        );
+        assert_eq!(report["attribution"]["gross_savings_tokens"], selected * 10);
+        if selected == 1 {
+            for key in [
+                "retrieved_tokens",
+                "net_savings_tokens",
+                "retrieve_hits",
+                "retrieve_misses",
+                "retrieve_errors",
+            ] {
+                assert!(report["attribution"].get(key).is_none(), "{key}: {report}");
+            }
+            assert!(text.contains("1 of 2 stored records"));
+            assert!(text.contains("Retrieval and net savings omitted"));
+            assert!(!text.contains("Net Savings:"));
+        } else {
+            assert_eq!(report["attribution"]["net_savings_tokens"], 5);
+            assert_eq!(report["attribution"]["retrieved_tokens"], 15);
+            assert!(text.contains("Net Savings:    5 tokens"));
+        }
+    }
+}
+
+#[test]
+fn summary_scope_counts_dry_run_rows_before_filtering() {
+    let temp = tempfile::tempdir().unwrap();
+    let recorder = StatsRecorder::new(temp.path().join("stats.db")).unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::Active))
+        .unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::DryRun))
+        .unwrap();
+    for (limit, complete, active) in [(Some(1), false, 0), (Some(2), true, 1)] {
+        let report: serde_json::Value =
+            serde_json::from_str(&scope_summary(temp.path(), limit, true)).unwrap();
+        assert_eq!(report["total"]["records"], active);
+        assert_eq!(report["dry_run_records_excluded"], 1);
+        assert_eq!(report["summary_scope"]["records_total"], 2);
+        assert_eq!(report["summary_scope"]["complete"], complete);
+        assert_eq!(
+            report["attribution"].get("net_savings_tokens").is_some(),
+            complete
+        );
+    }
+}
+
+#[test]
+fn summary_default_cap_discloses_incomplete_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&path).unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::Active))
+        .unwrap();
+    // Populate the large fixture in one SQL statement without 10,000 fsyncs.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+        INSERT INTO stats (timestamp,timestamp_ns,operation,agent_id,before_chars,before_tokens,after_chars,after_tokens,mode)
+        SELECT timestamp,timestamp_ns,operation,agent_id,before_chars,before_tokens,after_chars,after_tokens,mode
+        FROM stats,n WHERE stats.id=1;").unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&scope_summary(temp.path(), None, true)).unwrap();
+    assert_eq!(
+        report["summary_scope"],
+        serde_json::json!({
+            "records_selected": 10000, "records_total": 10001, "complete": false,
+        })
+    );
+    assert_eq!(report["total"]["records"], 10000);
+    assert!(report["attribution"].get("net_savings_tokens").is_none());
+    assert!(scope_summary(temp.path(), None, false).contains("10000 of 10001 stored records"));
+}
+
+#[test]
+fn summary_empty_history_keeps_complete_zero_attribution() {
+    let temp = tempfile::tempdir().unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&scope_summary(temp.path(), Some(1), true)).unwrap();
+    assert_eq!(
+        report["summary_scope"],
+        serde_json::json!({
+            "records_selected": 0, "records_total": 0, "complete": true,
+        })
+    );
+    assert_eq!(report["attribution"]["net_savings_tokens"], 0);
+}
+
+#[test]
+fn summary_preserves_strict_retrieve_errors_for_complete_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let recorder = StatsRecorder::new(temp.path().join("stats.db")).unwrap();
+    for _ in 0..2 {
+        recorder
+            .record(&scope_record(CompressionMode::Active))
+            .unwrap();
+    }
+    // A synthetic aggregate overflow exercises the existing strict CLI policy.
+    for cost in [i64::MAX, 1] {
+        recorder
+            .record_retrieve_event(
+                "0123456789abcdef01234567",
+                "hit",
+                "cli",
+                Some(cost),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let partial: serde_json::Value =
+        serde_json::from_str(&scope_summary(temp.path(), Some(1), true)).unwrap();
+    assert!(partial["attribution"].get("net_savings_tokens").is_none());
+    let complete = tokenless_bin()
+        .env("TOKENLESS_DATA_DIR", temp.path())
+        .env_remove("TOKENLESS_STATS_DB")
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary", "--limit", "2", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(complete.status.code(), Some(1));
+    assert!(complete.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&complete.stderr).contains("Failed to query retrieve events"));
+}
+
+#[test]
+fn html_code_edges_preserve_syntax_and_recover_the_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("data");
+    for (body, expected) in [
+        (
+            "<p><a><code>a</code></a><a><code>b</code></a></p>",
+            "`a`<!-- -->`b`",
+        ),
+        (
+            "<p><a href=\"javascript:void(0)\"><kbd>Ctrl</kbd></a><a><kbd>Alt</kbd></a><a><kbd>Del</kbd></a></p>",
+            "`Ctrl`<!-- -->`Alt`<!-- -->`Del`",
+        ),
+        (
+            "<p>Use <code>`orders`</code>, <kbd>``literal`</kbd> and <samp>`</samp>.</p>",
+            "Use `` `orders` ``, ``` ``literal` ``` and `` ` ``.",
+        ),
+        (
+            "<p><code>alpha</code><code>beta</code></p>",
+            "`alpha`<!-- -->`beta`",
+        ),
+        (
+            r"<p>x\<code>a</code><code>b</code></p>",
+            r"x\\`a`<!-- -->`b`",
+        ),
+        (
+            r"<p>x\\<a><code>a</code></a><a><code>b</code></a></p>",
+            r"x\\\\`a`<!-- -->`b`",
+        ),
+        (r"<p>x\<a>\<code>y</code></a></p>", r"x\\\\`y`"),
+        ("<p>x`<code>b</code></p>", "x``b`"),
+    ] {
+        let html = format!(
+            "<!DOCTYPE html><html><head><title>Reference</title></head><body>\
+             <p>This reference preserves command syntax and numbered steps so readers \
+             can follow the instructions without changing their meaning.</p>{body}\
+             <script>{}</script></body></html>",
+            "var padding = 12345; ".repeat(100)
+        );
+        let mut request: serde_json::Value = serde_json::from_str(&post_tool_request_json(
+            &html,
+            true,
+            "html_code_edges_preserve_syntax_and_recover_the_page",
+        ))
+        .unwrap();
+        request["input"]["capabilities"]["replace_with_text"] = true.into();
+        let output = spawn_with_stdin(
+            tokenless_bin()
+                .env("TOKENLESS_DATA_DIR", &state)
+                .env_remove("TOKENLESS_STATS_DB")
+                .env_remove("TOKENLESS_STASH_DB")
+                .env("TOKENLESS_HTML_EXTRACTION_ENABLED", "1")
+                .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                .env("TOKENLESS_STATS_ENABLED", "0")
+                .env("TOKENLESS_SLS_ENABLED", "0"),
+            &["compress"],
+            &request.to_string(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = &response["result"];
+        assert_eq!(result["content_type"], "html");
+
+        assert_eq!(result["disposition"], "applied");
+        assert_eq!(
+            result["applied_operations"],
+            serde_json::json!(["html_extraction"])
+        );
+        assert_eq!(result["recoverability"], "retrievable");
+        let rendered = result["output"].as_str().unwrap();
+        let body = rendered
+            .split_once("their meaning.\n\n")
+            .unwrap()
+            .1
+            .split_once("\n[End page]")
+            .unwrap()
+            .0;
+        assert_eq!(body, expected);
+
+        let hash = result["stash_keys"][0].as_str().unwrap();
+        let retrieved = tokenless_bin()
+            .env("TOKENLESS_DATA_DIR", &state)
+            .env_remove("TOKENLESS_STASH_DB")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .args(["retrieve", hash])
+            .output()
+            .unwrap();
+        assert!(retrieved.status.success());
+        assert_eq!(retrieved.stdout, html.as_bytes());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rtk_stats_db_is_owner_only_under_permissive_umask_and_hardens_existing() {
+    use std::ffi::OsString;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let rtk_dir = temp.path().join("tl-rtk");
+    let native_dir = temp.path().join("tl-native");
+    let preexisting_dir = temp.path().join("tl-preexisting");
+    let logs_dir = temp.path().join("logs");
+    for dir in [&rtk_dir, &native_dir, &preexisting_dir, &logs_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Generate enough matching lines with sensitive-looking tokens so `rtk grep`
+    // compresses the output and persists `before_text` into `stats.db`.
+    let big_log = logs_dir.join("big.txt");
+    let mut content = String::new();
+    for i in 0..800 {
+        content.push_str(&format!("line {i} secret-token-{}\n", i * 7));
+    }
+    std::fs::write(&big_log, content).unwrap();
+
+    let run_with_umask_022 =
+        |data_dir: &std::path::Path, args: &[&str], stdin_data: Option<&str>| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "umask 022 && bin=\"$1\" && shift && exec \"$bin\" \"$@\"",
+                "sh",
+                env!("CARGO_BIN_EXE_tokenless"),
+            ])
+            .args(args)
+            .env("TOKENLESS_DATA_DIR", data_dir)
+            .env("TOKENLESS_STATS_ENABLED", "1")
+            .env("RTK_DB_PATH", temp.path().join("rtk.db"))
+            .env_remove("TOKENLESS_STATS_DB")
+            .env_remove("TOKENLESS_STASH_DB")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+            if let Some(payload) = stdin_data {
+                cmd.stdin(Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(payload.as_bytes())
+                    .unwrap();
+                child.wait_with_output().unwrap()
+            } else {
+                cmd.output().unwrap()
+            }
+        };
+
+    // 1. Fresh `tokenless rtk` run under umask 022 in a 0755 data directory.
+    let big_log_arg = big_log.to_str().unwrap();
+    let rtk_output = run_with_umask_022(&rtk_dir, &["rtk", "grep", "line 10", big_log_arg], None);
+    assert!(
+        rtk_output.status.success(),
+        "tokenless rtk grep failed: {}",
+        String::from_utf8_lossy(&rtk_output.stderr)
+    );
+    let rtk_db = rtk_dir.join("stats.db");
+    assert!(rtk_db.is_file(), "expected rtk path to create stats.db");
+    assert_eq!(
+        std::fs::metadata(&rtk_db).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "rtk stats.db must be owner-only (0600) under umask 022"
+    );
+    assert_eq!(
+        std::fs::metadata(&rtk_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "existing data directory permissions must be preserved"
+    );
+    let conn = rusqlite::Connection::open(&rtk_db).unwrap();
+    let secret_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM stats \
+             WHERE INSTR(CAST(before_text AS BLOB), CAST('secret-token' AS BLOB)) > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        secret_rows, 1,
+        "expected rtk stats row with raw grep output"
+    );
+    drop(conn);
+
+    // 2. Parity check: native `compress-response` under the same umask & 0755 dir.
+    let array_payload = serde_json::to_string(
+        &(0..40)
+            .map(|i| serde_json::json!({"id": i, "token": format!("secret-token-{i}")}))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let native_output = run_with_umask_022(
+        &native_dir,
+        &["compress-response", "--truncate-arrays-at", "5"],
+        Some(&array_payload),
+    );
+    assert!(
+        native_output.status.success(),
+        "tokenless compress-response failed: {}",
+        String::from_utf8_lossy(&native_output.stderr)
+    );
+    let native_db = native_dir.join("stats.db");
+    assert!(native_db.is_file());
+    assert_eq!(
+        std::fs::metadata(&native_db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 3. Pre-existing world-readable (0644) stats.db + WAL/SHM sidecars are
+    //    tightened to 0600 on the next `tokenless rtk` stats write.
+    let pre_db = preexisting_dir.join("stats.db");
+    let seed = StatsRecorder::new(&pre_db).unwrap();
+    seed.record(&scope_record(CompressionMode::Active)).unwrap();
+    let sidecar = |suffix: &str| {
+        let mut os = OsString::from(pre_db.as_os_str());
+        os.push(suffix);
+        std::path::PathBuf::from(os)
+    };
+    let wal_path = sidecar("-wal");
+    let shm_path = sidecar("-shm");
+    for path in [&pre_db, &wal_path, &shm_path] {
+        assert!(path.is_file(), "expected {} to exist", path.display());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let harden_output = run_with_umask_022(
+        &preexisting_dir,
+        &["rtk", "grep", "line 10", big_log_arg],
+        None,
+    );
+    assert!(
+        harden_output.status.success(),
+        "tokenless rtk grep failed on preexisting db: {}",
+        String::from_utf8_lossy(&harden_output.stderr)
+    );
+    for path in [&pre_db, &wal_path, &shm_path] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "expected {} to be hardened to 0600 by rtk path",
+            path.display()
+        );
+    }
+    assert_eq!(
+        seed.count().unwrap(),
+        2,
+        "expected rtk stats write to append a second row to preexisting WAL db"
+    );
+    drop(seed);
+
+    // 4. When an existing sidecar cannot be secured (e.g. symlinked -wal),
+    //    `tokenless rtk` skips the stats write while preserving command output
+    //    and exit code 0, without altering the symlink target.
+    let blocked_dir = temp.path().join("tl-blocked-sidecar");
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let target_wal = temp.path().join("external-wal-target");
+    std::fs::write(&target_wal, b"external").unwrap();
+    std::fs::set_permissions(&target_wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let blocked_db = blocked_dir.join("stats.db");
+    let blocked_wal = {
+        let mut os = OsString::from(blocked_db.as_os_str());
+        os.push("-wal");
+        std::path::PathBuf::from(os)
+    };
+    std::os::unix::fs::symlink(&target_wal, &blocked_wal).unwrap();
+
+    let blocked_output =
+        run_with_umask_022(&blocked_dir, &["rtk", "grep", "line 10", big_log_arg], None);
+    assert!(
+        blocked_output.status.success(),
+        "tokenless rtk grep must still succeed when stats sidecar cannot be secured: {}",
+        String::from_utf8_lossy(&blocked_output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&blocked_output.stdout).contains("line 10 secret-token-70"),
+        "expected wrapped rtk command output to remain intact"
+    );
+    assert!(
+        !blocked_db.exists(),
+        "stats write must be skipped when an existing sidecar cannot be secured"
+    );
+    assert_eq!(
+        std::fs::metadata(&target_wal).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "symlinked sidecar target must not be modified"
+    );
 }

@@ -88,6 +88,28 @@ ANOLISA 的默认命令行入口，替代了传统 bash，可以用自然语言�
 
 ANOLISA 代码已开源，开源地址：[https://github.com/alibaba/anolisa](https://github.com/alibaba/anolisa)。
 
+#### **`check_docs.py` 支持哪些命令行参数？**
+
+`check_docs.py` 仅接受 `-h`/`--help` 查看用法说明，不接受其他选项或位置参数；传入未识别参数时会输出用法提示并以退出码 `2` 终止，不会触发文档更新流程。
+
+#### **本地文档更新时虚拟环境初始化失败怎么排查？**
+
+执行 `check_docs.py` 自动初始化虚拟环境失败时，终端会回显 `setup_env.py` 的 stderr/stdout 错误诊断，并在返回码为 0 但依赖校验未通过时给出明确回退提示；也可单独运行 `python3 scripts/setup_env.py --force` 进一步定位具体原因。
+
+当缓存或虚拟环境目录及其父目录权限受限触发 `PermissionError`/`OSError` 时，`setup_env.py --check` 会输出 `NOT_READY` 并以退出码 `1` 结束，初始化或 `--force` 重建也会在 stderr 输出 `[失败]` 诊断而不会抛出未捕获回溯。
+
+#### **本地文档爬取提示 `Cannot save crawl_summary.json` 怎么排查？**
+
+当输出目录不可写或 `crawl_summary.json` 被符号链接、同名目录占用时，`crawl_docs.py` 会向 stderr 输出 `Cannot save crawl_summary.json` 诊断并返回退出码 1；请检查缓存目录写权限并清理异常占位路径后重新执行爬取。
+
+#### **缓存或虚拟环境目录权限受限时 `check_docs.py` 会怎样处理？**
+
+当用户缓存目录或其父目录权限受限触发 `PermissionError`/`OSError` 时，`check_docs.py` 会输出缓存访问警告并自动回退至内置静态文档，虚拟环境检查也会安全降级而不会直接崩溃；请检查 `$HOME/.cache/anolisa` 及其父目录权限后再重试更新。
+
+#### **本地文档后处理如何保护跨行行内代码中的方括号与链接语法？**
+
+`crawl_docs.py` 遵循 CommonMark §6.1 规则，允许段落内的行内代码跨单次软换行匹配反引号，避免跨行行内代码中的 `[label ](url)` 被链接空格清理误改，同时在空行、标题、列表、引用块等块级边界处阻断未闭合反引号。
+
 #### **如何获取技术支持？**
 
 技术支持钉钉群：90400034325

@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Regression tests for kernel-dev setup failures and successful setup.
+
+These tests drive a path-redirected copy of the real script (fake
+``/etc/os-release``, fake ``/lib/modules/$KERNEL_VER/build``, stubbed
+``uname``/``yum``/``sudo``) under a mock PATH that contains only the tools the
+script needs, so package failures and the presence or absence of gcc are
+fully controlled. No network, no root, no package installation.
+"""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SETUP_SH = (
+    Path(__file__).resolve().parents[1]
+    / "devops"
+    / "kernel-dev"
+    / "scripts"
+    / "setup.sh"
+)
+
+KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
+GCC_VERSION_LINE = "gcc (GCC) 12.3.1 20230508 (Anolis 12.3.1-1.alnx4)"
+
+# External commands the script calls besides the ones stubbed below.
+REAL_TOOLS = ("grep", "cut", "head", "readlink")
+
+UNAME_STUB = """#!/bin/sh
+case "$1" in
+    -m) echo x86_64 ;;
+    -r) echo %s ;;
+    *)  echo unknown ;;
+esac
+""" % KERNEL_VER
+
+YUM_STUB = """#!/bin/sh
+printf '%s\\n' "$*" >> "$YUM_LOG"
+case "$3" in
+    kernel-devel-*) exit "$KERNEL_INSTALL_STATUS" ;;
+    *) exit "$COMMON_INSTALL_STATUS" ;;
+esac
+"""
+
+SUDO_STUB = """#!/bin/sh
+exec "$@"
+"""
+
+GCC_STUB = """#!/bin/sh
+echo '%s'
+echo 'Copyright (C) 2022 Free Software Foundation, Inc.'
+""" % GCC_VERSION_LINE
+
+
+def build_env(
+    root: Path,
+    with_gcc: bool,
+    *,
+    build_dir_mode: str = "dir",
+    gcc_stub: str = GCC_STUB,
+) -> Path:
+    """Create the redirected filesystem plus a hermetic mock PATH."""
+    bindir = root / "bin"
+    bindir.mkdir()
+
+    for name, body in (
+        ("uname", UNAME_STUB),
+        ("yum", YUM_STUB),
+        ("sudo", SUDO_STUB),
+    ):
+        stub = bindir / name
+        stub.write_text(body)
+        stub.chmod(0o755)
+
+    if with_gcc:
+        gcc = bindir / "gcc"
+        gcc.write_text(gcc_stub)
+        gcc.chmod(0o755)
+
+    for tool in REAL_TOOLS:
+        real = shutil.which(tool)
+        if real:
+            os.symlink(real, bindir / tool)
+
+    etc = root / "etc"
+    etc.mkdir()
+    (etc / "os-release").write_text(
+        'NAME="Alibaba Cloud Linux"\n'
+        'ID="alinux"\n'
+        f'PRETTY_NAME="Alibaba Cloud Linux (alinux) 4.0"\n'
+        'VERSION_ID="4.0"\n'
+    )
+
+    build_dir = root / "lib" / "modules" / KERNEL_VER / "build"
+    build_dir.parent.mkdir(parents=True)
+    if build_dir_mode == "dir":
+        build_dir.mkdir()
+        (build_dir / "Makefile").write_text("# stub kernel build tree\n")
+    elif build_dir_mode == "valid_symlink":
+        target = root / "usr" / "src" / "kernels" / KERNEL_VER
+        target.mkdir(parents=True)
+        (target / "Makefile").write_text("# stub kernel build tree\n")
+        build_dir.symlink_to(target, target_is_directory=True)
+    elif build_dir_mode == "dangling_symlink":
+        build_dir.symlink_to(root / "usr" / "src" / "kernels" / KERNEL_VER)
+    elif build_dir_mode == "symlink_to_file":
+        not_a_dir = root / "not-a-build-dir"
+        not_a_dir.write_text("regular file\n")
+        build_dir.symlink_to(not_a_dir)
+    elif build_dir_mode == "empty_dir":
+        build_dir.mkdir()
+    elif build_dir_mode == "missing":
+        pass
+    else:
+        raise ValueError(f"unsupported build_dir_mode: {build_dir_mode}")
+
+    return bindir
+
+
+def redirected_script(root: Path) -> Path:
+    """Copy setup.sh with its absolute paths pointed into the fake root."""
+    source = SETUP_SH.read_text()
+    source = source.replace("/etc/os-release", str(root / "etc" / "os-release"))
+    source = source.replace("/lib/modules/", str(root / "lib" / "modules") + os.sep)
+    target = root / "setup-under-test.sh"
+    target.write_text(source)
+    target.chmod(0o755)
+    return target
+
+
+def run_setup(
+    root: Path,
+    with_gcc: bool,
+    bash: str,
+    *,
+    common_install_status: int = 0,
+    kernel_install_status: int = 0,
+    build_dir_mode: str = "dir",
+    gcc_stub: str = GCC_STUB,
+) -> subprocess.CompletedProcess[str]:
+    """Run the redirected setup.sh with PATH limited to the mock bin dir."""
+    bindir = build_env(root, with_gcc, build_dir_mode=build_dir_mode, gcc_stub=gcc_stub)
+    script = redirected_script(root)
+    env = {
+        "PATH": str(bindir),
+        "HOME": str(root),
+        "LC_ALL": "C",
+        "TERM": "dumb",
+        "YUM_LOG": str(root / "yum.log"),
+        "COMMON_INSTALL_STATUS": str(common_install_status),
+        "KERNEL_INSTALL_STATUS": str(kernel_install_status),
+    }
+    return subprocess.run(
+        [bash, str(script)],
+        cwd=str(root),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+    )
+
+
+class TestKernelDevSetup(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not SETUP_SH.is_file():
+            raise unittest.SkipTest(f"missing script: {SETUP_SH}")
+        missing = [t for t in REAL_TOOLS if not shutil.which(t)]
+        if missing:
+            raise unittest.SkipTest(f"missing host tools: {', '.join(missing)}")
+        cls.bash = shutil.which("bash")
+        if not cls.bash:
+            raise unittest.SkipTest("bash not available")
+
+    def test_missing_gcc_fails_setup(self):
+        """No gcc on PATH must abort setup instead of reporting success."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(Path(tmp), with_gcc=False, bash=self.bash)
+
+        self.assertNotEqual(
+            proc.returncode,
+            0,
+            "setup.sh exited 0 with no gcc on PATH; output:\n" + proc.stdout,
+        )
+        self.assertNotIn(
+            "Setup Complete",
+            proc.stdout,
+            "setup.sh declared success over a missing compiler",
+        )
+        self.assertIn("gcc not found", proc.stdout + proc.stderr)
+
+    def test_present_gcc_completes_setup(self):
+        """With gcc on PATH the compiler line and the summary still appear."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash)
+            installs = (root / "yum.log").read_text().splitlines()
+
+        self.assertEqual(
+            proc.returncode,
+            0,
+            "setup.sh failed with gcc available; output:\n" + proc.stdout + proc.stderr,
+        )
+        self.assertIn(GCC_VERSION_LINE, proc.stdout)
+        self.assertEqual(len(installs), 2)
+        self.assertIn("Common packages installed", proc.stdout)
+        self.assertIn("Setup Complete", proc.stdout)
+
+    def test_common_package_failure_stops_setup(self) -> None:
+        """Existing GCC and build files must not hide a failed installation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(
+                root, with_gcc=True, bash=self.bash, common_install_status=1
+            )
+            installs = (root / "yum.log").read_text().splitlines()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("Failed to install common packages", proc.stderr)
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].startswith("install -y gcc "), installs)
+        self.assertNotIn("Common packages installed", output)
+        self.assertNotIn("Setup Complete", output)
+        self.assertNotIn("Your kernel development environment is ready", output)
+
+    def test_kernel_package_failure_stops_setup(self) -> None:
+        """The existing kernel-package failure gate remains fatal."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(
+                root, with_gcc=True, bash=self.bash, kernel_install_status=1
+            )
+            installs = (root / "yum.log").read_text().splitlines()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(len(installs), 2, installs)
+        self.assertIn(f"kernel-devel-{KERNEL_VER}", installs[1])
+        self.assertIn("Common packages installed", output)
+        self.assertIn("Failed to install kernel-devel packages", output)
+        self.assertNotIn("Kernel development packages installed", output)
+        self.assertNotIn("Setup Complete", output)
+        self.assertNotIn("Your kernel development environment is ready", output)
+
+    def test_dangling_build_symlink_fails_setup(self) -> None:
+        """A broken /lib/modules/<ver>/build symlink must fail setup."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="dangling_symlink",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("broken", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_symlink_to_regular_file_fails_setup(self) -> None:
+        """A build symlink targeting a non-directory file must fail setup."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="symlink_to_file",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("not a directory", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_empty_build_directory_without_makefile_fails_setup(self) -> None:
+        """An empty build directory lacking Kbuild Makefile must fail setup."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="empty_dir",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("Makefile", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_missing_build_directory_fails_setup(self) -> None:
+        """A missing build directory must fail setup cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="missing",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("not found", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_valid_build_symlink_completes_setup(self) -> None:
+        """A valid symlink to a populated kernel build directory must pass."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc = run_setup(
+                root,
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="valid_symlink",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn(str(root / "usr" / "src" / "kernels" / KERNEL_VER), proc.stdout)
+        self.assertIn("Setup Complete", proc.stdout)
+
+    def test_failing_gcc_version_probe_fails_setup(self) -> None:
+        """A gcc binary on PATH whose --version exits non-zero must fail setup."""
+        failing_gcc = "#!/bin/sh\necho 'gcc: error while loading shared libraries' >&2\nexit 127\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                gcc_stub=failing_gcc,
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("gcc --version failed", proc.stderr)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_empty_gcc_version_output_fails_setup(self) -> None:
+        """A gcc binary that exits 0 without printing a version line must fail setup."""
+        empty_gcc = "#!/bin/sh\nexit 0\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                gcc_stub=empty_gcc,
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("gcc --version failed", proc.stderr)
+        self.assertNotIn("Setup Complete", output)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

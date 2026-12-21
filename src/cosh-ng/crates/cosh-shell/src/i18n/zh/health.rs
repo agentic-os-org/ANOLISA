@@ -52,6 +52,10 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::HealthOomScopeCpuset => "cpuset/NUMA 范围内存不足",
         MessageId::HealthOomScopeMemoryPolicy => "内存策略范围不足",
         MessageId::HealthOomScopeUnknown => "OOM 触发范围未识别",
+        MessageId::HealthOomScopeCurrentCgroup => "当前登录 cgroup 内触发",
+        MessageId::HealthEvidenceVolumeAvailable => "统计可用 {gib} GiB",
+        MessageId::HealthEvidenceInodeFree => "inode 剩余 {count}",
+        MessageId::HealthEvidenceOomCounterWindow => "最近 {age} 窗口内当前组新增 {count} 次 OOM kill",
         MessageId::HealthTryAnalyzeMemoryPressure => "分析内存压力",
         MessageId::HealthTryCheckSwapPressure => "检查换页压力",
         MessageId::HealthTryCheckRecentOom => "分析最近一次 OOM 原因",
@@ -97,6 +101,7 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
             "可用内存偏低"
         }
         MessageId::HealthInsightDiskHigh => "挂载点磁盘使用率偏高",
+        MessageId::HealthInsightMountReadonly => "挂载点只读，与期望可写不符",
         MessageId::HealthInsightRecentOom => {
             "近期 OOM 事件"
         }
@@ -119,6 +124,43 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::HealthFindingMemoryAvailableLow => "可用内存偏低",
         MessageId::HealthFindingSwapPressure => "换页压力有上下文",
         MessageId::HealthFindingDiskHigh => "磁盘水位偏高",
+        MessageId::HealthFindingMountReadonly => "挂载点只读偏离",
+        MessageId::HealthEvidenceMountReadonly => "挂载点 {mount} 当前只读，配置期望可写",
+        MessageId::HealthFindingCgroupMemoryPressure => "cgroup 内存额度压力",
+        MessageId::HealthInsightCgroupMemoryPressure => "cgroup 内存额度吃紧，PSI 持续停顿",
+        MessageId::HealthEvidenceCgroupQuota => "额度已用 {percent}%，余量 {remaining_mib} MiB",
+        MessageId::HealthEvidenceCgroupQuotaZero => "memory.max=0，无可用额度",
+        MessageId::HealthFindingPressureHigh => "{resource} 压力偏高",
+        MessageId::HealthInsightPressureHigh => "{resource} {kind} 压力双窗持续偏高",
+        MessageId::HealthEvidencePressureAvg => "{resource} {kind} 10s均值 {avg10}% · 60s均值 {avg60}%",
+        MessageId::HealthFindingConntrackCapacity => "conntrack 容量接近上限",
+        MessageId::HealthInsightConntrackCapacity => "连接跟踪容量接近耗尽",
+        MessageId::HealthEvidenceConntrack => "当前 netns conntrack {count}/{max}",
+        MessageId::HealthTryInspectSystemCapacity => "检查系统容量上限",
+        MessageId::HealthPromptInspectSystemCapacity => {
+            "帮我检查系统容量上限（文件句柄、conntrack）和主要占用，给出安全的缓解建议"
+        }
+        MessageId::HealthTryReasonSystemCapacity => "系统容量上限接近耗尽",
+        MessageId::HealthFindingExt4Error => "ext4 文件系统错误",
+        MessageId::HealthFindingExt4ReadonlyRemount => "记录到 ext4 只读重挂载",
+        MessageId::HealthTryInspectFilesystemEvent => "排查 ext4 重挂载",
+        MessageId::HealthPromptInspectFilesystemEvent => {
+            "核对 {mount}（{device}）的挂载选项和近期内核日志，排查 ext4 只读重挂载。仅做只读检查。"
+        }
+        MessageId::HealthInsightExt4Error => "ext4 在该文件系统上报出错误",
+        MessageId::HealthFindingJournalError => "ext4 日志错误",
+        MessageId::HealthInsightJournalError => "ext4 日志中止或出现刷写错误",
+        MessageId::HealthFindingXfsShutdown => "XFS 关闭",
+        MessageId::HealthInsightXfsShutdown => "XFS 在错误原因链后关闭",
+        MessageId::HealthFindingBlockIoError => "块设备 I/O 错误",
+        MessageId::HealthInsightBlockIoError => "块设备读写请求失败",
+        MessageId::HealthEvidenceFsDevice => "{device}（{mount}）",
+        MessageId::HealthFindingHungTask => "任务阻塞记录",
+        MessageId::HealthInsightHungTask => "有任务被记录阻塞超过 {seconds}s",
+        MessageId::HealthFindingSoftLockup => "soft lockup 记录",
+        MessageId::HealthInsightSoftLockup => "CPU#{cpu} 被记录停滞 {seconds}s",
+        MessageId::HealthEvidenceHungTask => "{process}（PID {pid}）",
+        MessageId::HealthEvidenceSoftLockup => "CPU#{cpu} 停滞 {seconds}s",
         MessageId::HealthFindingRecentOom => "近期 OOM 信号",
         MessageId::HealthFindingKernelPanic => "近期内核 panic",
         MessageId::HealthFindingServiceFailed => "服务失败",

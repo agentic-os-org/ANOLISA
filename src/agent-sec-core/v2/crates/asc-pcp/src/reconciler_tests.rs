@@ -61,7 +61,8 @@ fn invalid_outcome_transitions_return_invalid_without_producing_a_write() {
                         observations: vec![],
                         error
                     },
-                    &crate::AttemptSchedule::default()
+                    &crate::AttemptSchedule::default(),
+                    None
                 ),
                 Err(StoreError::Invalid)
             ));

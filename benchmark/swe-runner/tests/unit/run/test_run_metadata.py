@@ -69,3 +69,41 @@ def test_merge_run_metadata_preserves_attempts_and_overwrites_instance_metadata(
     assert payload["failed"] == 1
     assert payload["run_count"] == 2
     assert payload["session_ids"] == {"inst-a": "session-a-2", "inst-b": "session-b"}
+
+
+def test_merge_ignores_negative_timestamps() -> None:
+    merged = merge_run_metadata(
+        {"started_at_ns": -1, "ended_at_ns": -2, "run_count": 1},
+        {"started_at_ns": 10, "ended_at_ns": 20, "run_count": 1},
+    )
+
+    assert merged["started_at_ns"] == 10
+    assert merged["ended_at_ns"] == 20
+
+
+def test_merge_ignores_non_mapping_metadata_values() -> None:
+    merged = merge_run_metadata(
+        {"session_ids": {"inst-a": "session-a"}, "run_count": 1},
+        {"session_ids": "corrupt-non-dict", "run_count": 1},
+    )
+
+    assert merged["session_ids"] == {"inst-a": "session-a"}
+
+
+def test_merge_keeps_valid_entries_from_partially_blank_mappings() -> None:
+    merged = merge_run_metadata(
+        {"session_ids": {"inst-a": "session-a", "inst-b": ""}, "run_count": 1},
+        {"run_count": 1},
+    )
+
+    assert merged["session_ids"] == {"inst-a": "session-a"}
+
+
+def test_merge_counts_legacy_runs_and_honors_zero_attempts() -> None:
+    merged = merge_run_metadata(
+        {"instance_ids": ["old"], "instance_count": 1},
+        {"instance_ids": ["new"], "instance_count": 5, "attempt_count": 0, "run_count": 1},
+    )
+
+    assert merged["attempt_count"] == 1
+    assert merged["run_count"] == 2

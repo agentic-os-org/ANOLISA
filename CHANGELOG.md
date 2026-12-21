@@ -7,6 +7,120 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-10
+
+**Status: Released**
+
+This release updates only the components listed below.
+
+### Component Versions
+
+| Component | Version |
+|-----------|---------|
+| cosh-ng | 0.31.0 |
+| agent-sec-core | 1.4.1 |
+| agentsight | 0.18.1 |
+| tokenless | 0.9.9 |
+| anolisa | 0.5.1 |
+| agent-memory | 0.2.17 |
+| skillfs | 0.6.1 |
+| ws-ckpt | 0.7.6 |
+| os-skills | 0.9.0 |
+| aw | 0.2.4 |
+
+### Highlights
+
+- **cosh-ng**: Updated to v0.31.0. Scripts can run one AI task with `cosh --headless`, stream its progress, and stop it at a configured deadline without opening an interactive terminal (#10664, #11329, #11725).
+- **agent-sec-core**: Updated to v1.4.1. Operators can see which backends accepted a policy and which failed without one failure blocking the others (#11025).
+- **agentsight**: Updated to v0.18.1. Users can find a session by activity time and jump between matching rounds instead of scrolling through the entire trajectory (#11125).
+- **tokenless**: Updated to v0.9.9. Build logs, more Git diff formats, and Playwright search results can use less context while retaining compiler errors and page element references (#10710, #11422, #10553).
+- **anolisa**: Updated to v0.5.1. Operators can see RPMs whose version or architecture no longer matches the saved record and diagnose RPMs installed outside ANOLISA without being told to reinstall them (#11952, #11923).
+- **agent-memory**: Updated to v0.2.17. OpenClaw recall can find names containing less common Han characters such as `𠮷`, and search explicitly reports when no memories match (#10515, #10464).
+- **skillfs**: Updated to v0.6.1. On Linux, users can inspect a running managed, read-only multi-source mount to see which copy of a Skill was selected and whether the default view shows it (#10659).
+- **ws-ckpt**: Updated to v0.7.6. Rollback previews include files overwritten by copy-on-write copies, and guarded rollback requires a fresh preview if such a write changes the diff (#11838).
+- **os-skills**: Updated to v0.9.0. Three default Skills cover container diagnostics, MySQL slow queries, and Redis memory usage, with inspection before changes that require confirmation (#7657, #7981, #7987).
+- **aw**: Updated to v0.2.4. Supported Agents can start natively and connect to AW while running. Operators can approve or deny an individual tool call without broadening its standing permissions (#10728, #10729, #11158, #11184).
+
+### Updated
+
+- **cosh-ng**: Updated to v0.31.0. Headless tasks return text or JSON, or stream progress with `--output jsonl`. Callers can select installed Skills and MCP servers and limit execution time and tool calls. Eligible ECS instances can use instance identity for model access; non-ECS users can opt into Alibaba Cloud browser sign-in. In interactive sessions, reading common credential files or running commands that may write files no longer qualifies for read-only auto-approval (#11310, #11344, #11308, #10637, #4972, #6769).
+- **agent-sec-core**: Updated to v1.4.1. The opt-in task drift check warns when a proposed action diverges from the confirmed task; it does not replace Cedar authorization. `scan-code` accepts `--code-file FILE` or `--stdin` for larger inputs. On supported Linux hosts, Landlock can preview which Cedar file restrictions it can enforce (#11791, #11908, #11262, #11375, #11760).
+- **agentsight**: Updated to v0.18.1. Child Agents are grouped with their parent session when it is known, and sessions without a known parent remain visible. Usage accounting no longer counts reads of stored conversations as new inference. Restarts preserve the original process identity and working directory when they can be recovered safely (#11601).
+- **tokenless**: Updated to v0.9.9. Compacts recognized verbose CMake, Ninja and GNU Make logs, along with eligible failed shell output when the host supplies an exit code and supports replacement. Playwright `browser_find` results can be compacted and recovered on supported hosts. Standalone compression keeps the full output if it cannot save the original for recovery; `tokenless stats prune` and `tokenless stats compact` let users apply retention and reclaim space (#10710, #10711, #10775, #10553, #11317, #10780).
+- **anolisa**: Updated to v0.5.1. Refreshes the built-in component catalog while keeping legacy installation records readable. `anolisa telemetry upload` skips and counts malformed log entries, continues uploading later records, and retries unread rotated logs (#11667, #10677, #10992).
+- **agent-memory**: Updated to v0.2.17. Capture and consolidation consent changes take effect on the next check. An existing empty, unreadable, or invalid consent file blocks automatic writes, and a full index rebuild keeps existing entries for temporarily unreadable files (#9557, #9409).
+- **skillfs**: Updated to v0.6.1. `skillfs explain --mountpoint MOUNT --skill NAME` reports the selected source and default-view visibility. SkillFS verifies ownership and worker settings before reusing a managed mount. Skills with parse errors are reported under `other`, and activation changes made during a reload are picked up on the next check (#10659, #11619).
+- **ws-ckpt**: Updated to v0.7.6. Unexpected preview replies report failure, and interrupted recovery leaves the workspace link intact for retry. Copies of sparse snapshot storage no longer fill empty regions, and the daemon refuses to start if it cannot resize the storage. OpenClaw clears stale snapshot state when switching workspaces and skips automatic snapshots while the new workspace is unready. OpenClaw and Hermes schedule updates preserve user-created snapshot jobs (#10915, #10748, #11071, #10840, #11888, #11323).
+- **os-skills**: Updated to v0.9.0. The default bundle adds `docker-admin` for single-host Docker and Podman, `mysql-admin` for MySQL and MariaDB, and `redis-admin` for Redis and Valkey. `install-openclaw` rejects invalid existing configuration without overwriting it (#7657, #7981, #7987, #11622, #7774).
+- **aw**: Updated to v0.2.4. Supported DeepSeek Harness and application-owned Codex Gateway workers can attach by PID and update policy when idle. Python and TypeScript MCP clients can rewrite tool inputs and redact text results without duplicating native adapter checks. Supported SDK tools can attribute concurrent work to the right session (#10728, #10729, #11158, #10593, #10597, #11210, #11294).
+
+### Compatibility
+
+- **cosh-ng**: Headless file tools are off unless explicitly enabled. `--exec=host` runs commands with the caller's OS permissions outside the Cosh sandbox and workspace restrictions. Headless mode ends a task that needs human approval; use interactive mode if the task requires it (#10664).
+- **agent-sec-core**:
+  - Back up the Policy database with the old daemon stopped. On startup, the new daemon migrates saved Cedar policies and their deployment snapshots to `seccore.system` revision 3; old exports and scripts that name an older schema revision still need manual changes before reimport. Scope is read-only: manage deployments through the source Policy. On downgrade, restore the pre-upgrade database. See the [policy upgrade guide](docs/user-guide/en/agent-sec-core/policy-cli.md) (#10814, #11295).
+  - The built-in selector now matches `cosh`, the RPM interactive entry point. If you rely on automatic policy deployment for Linux raw interactive sessions or headless tasks, set the `cosh` entry's `processName` to `cosh-shell` or `cosh-core`, respectively, in `/etc/agent-sec/agent-types.json` before upgrading the daemon. After restarting it, use `binding list` and `binding get` to verify the expected root PID and `READY` status. See the [Cosh-NG upgrade instructions](https://github.com/agentic-os-org/ANOLISA/blob/sec-core/v1.4.1/docs/user-guide/en/agent-sec-core/policy-cli.md#L750-L769) (#11040).
+  - Upgrade clients that strictly decode the old `BindingView` format alongside the daemon. Such clients reject a `binding get` response containing deployment details, and a single record with those details makes the entire `binding list` page fail to decode (#11025).
+- **agentsight**: Restarts no longer fall back to the server's root identity. If the Agent's credentials cannot be verified, the restart is rejected. The configuration format is unchanged (#11601).
+- **tokenless**: Local statistics now expire after 30 days and saved before/after text after 7 days. To keep both indefinitely, set `stats_retention_days` and `stats_text_retention_days` to `0` before upgrading. For a full standalone adapter bundle from source, select Tokenless without AW (#10780, #9736).
+- **anolisa**: Update scripts that call `anolisa osbase` or `anolisa system`. Upgrading does not remove the helper on Linux hosts previously configured with `anolisa system setup`; follow the [helper retirement guide](docs/user-guide/en/getting-started/installation.md#retiring-anolisa-system-helper) (#10677).
+- **skillfs**: Before replacing 0.5.9, stop each managed mount with the old `skillfs stop MOUNT`. File-based activation requires a real `.skill-meta` directory and a regular `activation.json`, not symlinks.
+- **ws-ckpt**: Installing the plugin requires OpenClaw 2026.4.24 or later. Recovery rejects symlinked parent paths. Clean up old scheduled jobs whose workspace paths contain unescaped `%`. A missing guarded rollback receipt does not prove the rollback never ran: superseded successful receipts can be reclaimed (#11982, #11599, #11837, #11839).
+
+## [2.0] - 2026-11-30
+
+### Component Versions
+
+| Component | Version |
+|-----------|--------|
+| cosh-ng | 0.30.4 |
+| agent-sec-core | 1.3.1 |
+| agentsight | 0.17.1 |
+| tokenless | 0.9.7 |
+| anolisa | 0.4.3 |
+| agent-memory | 0.2.16 |
+| skillfs | 0.5.9 |
+| ws-ckpt | 0.7.4 |
+| os-skills | 0.8.1 |
+| aw | 0.2.2 |
+
+### Highlights
+
+- **aw**: Updated to v0.2.2. One configuration can apply sec-core security checks and Tokenless output compression across supported Agents. Operators can observe a rule on selected Agents before enforcing it (#9736, #10520).
+- **cosh-ng**: Updated to v0.30.4. On eligible ECS instances, users can finish OS Console authorization and continue their original question. Approval cards show the full command and flag output that may expose sensitive data (#10532, #10718).
+- **agent-sec-core**: Updated to v1.3.1. Cedar rules can protect a directory tree as new files appear, and sandboxed commands can write to a workspace while selected subdirectories stay read-only (#10523, #10306).
+- **agentsight**: Updated to v0.17.1. Operators can investigate low prompt-cache hit rates, compare workspace snapshots from an Agent trajectory, and query imported AW execution records (#10197, #9795, #10402).
+- **tokenless**: Updated to v0.9.7. Build and test logs use less context without losing failure diagnostics. Compressed Playwright snapshots retain the element references an Agent needs for its next action (#10342, #10383, #10439).
+- **anolisa**: Updated to v0.4.3. Status output shows where to check AW Provider health and recent executions, and the bundled RPM repository now uses HTTPS (#10377, #10312).
+- **skillfs**: Updated to v0.5.9. Users can see which copy of a Skill will appear before mounting and learn immediately if the background mount fails (#10100, #9913).
+- **ws-ckpt**: Updated to v0.7.4. Scripts can compare files, preview a guarded rollback, confirm it, and look up the outcome instead of parsing terminal output (#9368, #10233).
+- **os-skills**: Updated to v0.8.1. Source installs and packages now deliver the same released Skills, and MCP setup preserves configuration files it cannot safely merge (#10023, #9769, #10668).
+
+### Updated
+
+- **aw**: Updated to v0.2.2. Applications can use Python or TypeScript SDKs; Codex and DeepSeek Harness gain native integrations. Supported integrations can replace checked tool inputs or text results, and the sec-core Provider can mask just the sensitive spans. Audit records show instance exits and gaps in observation. A Codex Shell result with no exit status is not recorded as a success (#10211, #10533, #10402, #10610).
+- **cosh-ng**: Updated to v0.30.4. `cosh guide` returns to the previous settings page and asks before discarding unsaved AI settings. In an approval card, press `d` to page through the command before approving it; live terminal output is not redacted. Incomplete health checks are marked as such, and ordinary commands incur less overhead under memory pressure (#10719, #10718, #10518, #9998, #10786).
+- **agent-sec-core**: Updated to v1.3.1. Startup authorization uses the current Cedar policies and denies access if they cannot be read or compiled. Optional sandbox controls include Landlock write restrictions and a Docker backend that rejects permissions it cannot enforce. With its runtime installed separately, Skill Score can plan and score an assessment of a selected Skill (#9902, #10391, #9906, #9430).
+- **agentsight**: Updated to v0.17.1. `agentsight cache` and the Dashboard compare hit rates against a baseline and show how many calls reported cache usage. Trajectory steps link to snapshot diffs. On Linux, the AW state owner can configure audit import and query the records with `agentsight aw-audit` (#10197, #9795, #10402).
+- **tokenless**: Updated to v0.9.7. Recognized Maven, Gradle, CTest, Ninja and CMake logs retain build errors and test results. On hosts that support replacement and recovery, `tokenless retrieve <hash>` restores the exact Playwright snapshot. Optional compression of embedded JSON, CSV and TSV leaves the surrounding text unchanged (#9975, #10249, #10342, #10383, #10439, #9370).
+- **anolisa**: Updated to v0.4.3. For AW-managed sec-core and Tokenless integrations, `anolisa adapter status` points to `aw inspect` for Provider status and recent executions. Repository validation explains why a URL was rejected without echoing credentials, and Linux x86_64 users can install `sec-core-skill-score` separately (#10377, #10587, #9430).
+- **skillfs**: Updated to v0.5.9. `skillfs explain --config PATH` reports the selected source and default-view visibility, with `--format json` for scripts. Duplicate names no longer consume extra Skill slots, and background mounts report success only once FUSE is ready (#10100, #10560, #9913).
+- **ws-ckpt**: Updated to v0.7.4. `ws-ckpt diff --format json` reports file changes; `ws-ckpt rollback --guarded --json` reports the reason for identity rejections. If the daemon cannot save a migrated snapshot index, it stops and leaves the old index intact (#9368, #10563, #10643).
+- **os-skills**: Updated to v0.8.1. A release catalog selects the Skills installed from source, shipped in packages and advertised by Cosh. `setup-mcp` preserves files it cannot decode as UTF-8 and valid JSON whose root is not an object; malformed but decodable JSON still follows the existing backup procedure (#10023, #9769, #10668).
+
+### Compatibility
+
+- **aw**: Upgrade AW, Providers and SDKs together and remove overlapping native Hooks before enabling AW. For connections, replace `aw agent connect` with `aw connect`. If a script used `--pid PID --remove` to detach Hooks, use `aw disconnect --config FILE --agent TARGET --pid PID` without `--remove`. Replace `aw instance update` with `aw update` and `aw status` with `aw service status`. Validate the configuration and restart affected instances (#10279, #9736).
+- **cosh-ng**: Remove calls to `cosh-switch`. To manage a login shell on supported systems, use `cosh login status`, `cosh login set` or `cosh login restore`. Each user must run `/mcp trust <server>` for each existing stdio MCP server to resume automatic startup (#9968, #10359).
+- **agent-sec-core**:
+  - Before restarting, remove `--authorization-config` and its file argument from launch commands and systemd drop-ins. The daemon rejects the flag even when the Gateway is disabled. The old file is not converted: migrate any required environment constraints to PAP-managed Cedar policies and upgrade authorization clients alongside the daemon (#10053).
+  - Policy files now default to Cedar; pass `--language json` for JSON policies. The credential Gateway is off by default. If you use it, upgrade the Gateway with the daemon, update credential policies, re-register credentials and start the daemon with `--enable-gateway` (#9858, #9836, #10258, #10220).
+  - For Cosh Hook sandbox permissions on RPM installs, migrate `AGENT_SEC_COSH_SANDBOX_PERMISSIONS` to `/etc/agent-sec/sandbox/permissions.json.template` (#9954).
+- **agentsight**: Upgrade the client and enforcer together, even if packaged separately. The activation record layout and profile markers changed in 0.17.0; allow incompatible pinned engines to be reinstalled. Keep `.secret_salt` with the encrypted configuration when upgrading or rolling back. Snapshot access requires Dashboard authentication and a compatible local ws-ckpt CLI and daemon. Restore is off by default and still requires confirmation when enabled (#9795).
+- **tokenless**: Playwright snapshot compression is on by default. Clients that strictly validate responses must upgrade Core and the Python SDK together or set `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` until both are upgraded (#10439).
+- **anolisa**: If `/etc/anolisa/repo.toml` still points to the old HTTP RPM mirror after upgrading, update it to the HTTPS mirror at `mirrors-ssl.aliyuncs.com` (#10312).
+- **os-skills**: Installing Skills from source now requires Python 3.6 or newer. If `setup-mcp` rejects an existing file because of its encoding or JSON root type, repair the file before retrying (#10023, #9769, #10668).
+
 ## [1.7] - 2026-11-16
 
 ### Component Versions

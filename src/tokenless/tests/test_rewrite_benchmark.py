@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
+import multiprocessing
 import os
 import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -364,6 +367,479 @@ class BenchmarkStateIsolationTest(unittest.TestCase):
                 self.assertEqual(set(observed), set(variants))
                 self.assertEqual(len(set(observed.values())), 2)
                 self.assertEqual(snapshot(), original)
+
+
+def run_paused_benchmark(argv, channel, stage) -> None:
+    real_access, real_is_dir, real_mkdir = os.access, Path.is_dir, Path.mkdir
+    parent = Path(argv[-1]).parent
+    paused = False
+
+    def pause(point, path):
+        nonlocal paused
+        if stage == point and path == parent and not paused:
+            paused = True
+            channel.send(stage)
+            channel.recv()
+
+    def is_dir(path):
+        result = real_is_dir(path)
+        if not result:
+            pause("scan", path)
+        return result
+
+    def mkdir(path, *args, **kwargs):
+        pause("mkdir", path)
+        return real_mkdir(path, *args, **kwargs)
+
+    def access(path, mode, **kwargs):
+        pause("preflight", path)
+        return real_access(path, mode, **kwargs)
+
+    def sample(*_args):
+        if stage == "sampling":
+            channel.send(stage)
+            if channel.recv() == "abort":
+                raise SystemExit(3)
+        return {"variants": {}}
+
+    with (
+        channel,
+        patch.object(sys, "argv", argv),
+        patch.object(Path, "is_dir", is_dir),
+        patch.object(Path, "mkdir", mkdir),
+        patch.object(os, "access", access),
+        patch.object(bench, "benchmark", sample),
+    ):
+        bench.main()
+
+
+class BenchmarkVariantRootTest(unittest.TestCase):
+    def setUp(self) -> None:
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(fixture.name)
+        self.root = Path.cwd().resolve()
+        self.spaced_plugin = self.root / " staged plugin"
+        for plugin in (self.root, self.spaced_plugin):
+            for resource in ("bin/tokenless", "hooks/run-hook.sh", "hooks/shared/rewrite_hook.py"):
+                path = plugin / resource
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+        self.report = self.root / "report.json"
+
+    def argv(self, root: str) -> list[str]:
+        return [str(SOURCE), "--variant", f"before={root}", "--output", str(self.report)]
+
+    def assert_rejected_before_timing(self, argv: list[str], message: str) -> None:
+        original = self.report.read_bytes() if self.report.exists() else None
+        error = io.StringIO()
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(
+                bench, "benchmark", return_value={"variants": {}}
+            ) as benchmark,
+            redirect_stderr(error),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            bench.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn(message, error.getvalue())
+        benchmark.assert_not_called()
+        if original is None:
+            self.assertFalse(self.report.exists())
+        else:
+            self.assertEqual(self.report.read_bytes(), original)
+
+    def test_read_only_output_file_before_timing(self) -> None:
+        self.report.write_bytes(b"previous report")
+        self.addCleanup(self.report.chmod, 0o600)
+        self.report.chmod(0o444)
+        if os.access(self.report, os.W_OK):
+            self.skipTest("process can write to read-only files")
+        self.assertTrue(os.access(self.root, os.W_OK | os.X_OK))
+        self.assert_rejected_before_timing(self.argv("."), "--output is not writable")
+
+    def test_rejects_invalid_output_before_timing(self) -> None:
+        for output, message in (
+            (self.root, "--output is a directory"),
+            (self.root / "bin/tokenless/report.json", "--output parent is not a directory"),
+        ):
+            with self.subTest(output=output):
+                self.assert_rejected_before_timing(
+                    [*self.argv(".")[:-1], str(output)], message
+                )
+
+    def test_denied_output_parent_before_timing(self) -> None:
+        with patch.object(os, "access", return_value=False):
+            self.assert_rejected_before_timing(self.argv("."), "--output parent is not writable")
+
+    def test_denied_recreated_parent_before_timing(self) -> None:
+        parent = self.root / "reports"
+        parent.mkdir()
+        self.report = parent / "report.json"
+
+        def deny(path, mode):
+            self.assertEqual(path, parent)
+            self.assertTrue(parent.is_dir())
+            if access.call_count == 1:
+                parent.rmdir()
+            return False
+
+        with patch.object(os, "access", side_effect=deny) as access:
+            self.assert_rejected_before_timing(
+                self.argv("."), "--output parent is not writable"
+            )
+        self.assertEqual(access.call_count, bench.PARENT_ATTEMPTS)
+        self.assertFalse(parent.exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory permissions")
+    def test_read_only_output_parent_before_timing(self) -> None:
+        parent = self.root / "readonly"
+        parent.mkdir(mode=0o555)
+        self.addCleanup(parent.chmod, 0o755)
+        if os.access(parent, os.W_OK):
+            self.skipTest("process can write to read-only directories")
+        self.report = parent / "report.json"
+        self.assert_rejected_before_timing(self.argv("."), "--output parent is not writable")
+
+    def run_successful_output(self) -> None:
+        with (
+            patch.object(sys, "argv", self.argv(".")),
+            patch.object(bench, "benchmark", return_value={"variants": {}}) as timing,
+            redirect_stdout(io.StringIO()),
+        ):
+            bench.main()
+        timing.assert_called_once()
+        self.assertEqual(json.loads(self.report.read_text()), {"variants": {}})
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory permissions")
+    def test_updates_writable_report_in_read_only_parent(self) -> None:
+        parent = self.root / "reports"
+        parent.mkdir()
+        self.report = parent / "report.json"
+        self.report.write_text("previous report")
+        self.report.chmod(0o644)
+        self.addCleanup(parent.chmod, 0o755)
+        parent.chmod(0o555)
+        if os.access(parent, os.W_OK):
+            self.skipTest("process can write to read-only directories")
+        self.run_successful_output()
+
+    def test_another_run_creates_parent_before_mkdir(self) -> None:
+        self.report = self.root / "shared" / "report.json"
+        mkdir = Path.mkdir
+        other = self.report.with_name("other.json")
+
+        def concurrent_mkdir(path, *args, **kwargs):
+            if path == self.report.parent:
+                mkdir(path)
+                other.write_text("other report")
+            mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", concurrent_mkdir):
+            self.run_successful_output()
+        self.assertEqual(other.read_text(), "other report")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file permissions")
+    def test_new_report_respects_umask(self) -> None:
+        for mask in (0o022, 0o077):
+            with self.subTest(mask=mask):
+                self.report = self.root / f"report-{mask}.json"
+                previous = os.umask(mask)
+                try:
+                    self.run_successful_output()
+                finally:
+                    os.umask(previous)
+                self.assertEqual(self.report.stat().st_mode & 0o777, 0o666 & ~mask)
+
+    def test_creates_nested_output(self) -> None:
+        self.report = self.root / "new" / "nested" / "report.json"
+
+        def fake_benchmark(*_args: object) -> dict:
+            self.assertTrue(self.report.parent.is_dir())
+            return {"variants": {}}
+
+        with (
+            patch.object(sys, "argv", self.argv(".")),
+            patch.object(bench, "benchmark", side_effect=fake_benchmark),
+            redirect_stdout(io.StringIO()),
+        ):
+            bench.main()
+        self.assertEqual(json.loads(self.report.read_text()), {"variants": {}})
+
+    def test_failed_sampling_removes_new_empty_directories(self) -> None:
+        self.report = self.root / "new" / "nested" / "report.json"
+        with (
+            patch.object(sys, "argv", self.argv(".")),
+            patch.object(bench, "benchmark", side_effect=ValueError("rewrite differs")),
+            self.assertRaisesRegex(ValueError, "rewrite differs"),
+        ):
+            bench.main()
+        self.assertFalse((self.root / "new").exists())
+
+    def test_peer_removes_parent_after_mkdir_collision(self) -> None:
+        parent = self.root / "reports"
+        self.report = parent / "report.json"
+        mkdir = Path.mkdir
+        collided = False
+
+        def collide(path, *args, **kwargs):
+            nonlocal collided
+            if path == parent and not collided:
+                collided = True
+                mkdir(path)
+                try:
+                    mkdir(path)
+                finally:
+                    path.rmdir()
+            return mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", collide):
+            self.run_successful_output()
+        self.assertTrue(collided)
+
+    def test_peer_recreates_parent_during_failed_access(self) -> None:
+        parent = self.root / "reports"
+        parent.mkdir()
+        self.report = parent / "report.json"
+        real_access = os.access
+
+        def recreate(path, mode):
+            if path == parent and access.call_count <= 2:
+                parent.rmdir()
+                result = real_access(path, mode)
+                parent.mkdir()
+                return result
+            return real_access(path, mode)
+
+        with patch.object(os, "access", side_effect=recreate) as access:
+            self.run_successful_output()
+        self.assertEqual(access.call_count, 3)
+
+    def test_repeated_parent_loss_before_temporary_open(self) -> None:
+        parent = self.root / "reports"
+        parent.mkdir()
+        self.report = parent / "report.json"
+        real_open = Path.open
+        losses = 0
+
+        def remove(path, mode="r", *args, **kwargs):
+            nonlocal losses
+            if path.parent == parent and mode == "x" and losses < 2:
+                parent.rmdir()
+                losses += 1
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", remove):
+            self.run_successful_output()
+        self.assertEqual(losses, 2)
+
+    def test_failed_publish_cleans_recreated_parent(self) -> None:
+        parent = self.root / "reports"
+        parent.mkdir()
+        self.report = parent / "report.json"
+
+        def sample(*_args):
+            parent.rmdir()
+            return {"variants": {}}
+
+        with (
+            patch.object(sys, "argv", self.argv(".")),
+            patch.object(bench, "benchmark", side_effect=sample),
+            patch.object(os, "replace", side_effect=OSError("disk full")),
+            self.assertRaisesRegex(SystemExit, "disk full"),
+        ):
+            bench.main()
+        self.assertFalse(parent.exists())
+
+    def test_concurrent_abort_during_sampling_preserves_report(self) -> None:
+        self.assert_concurrent_abort_preserves_report("sampling")
+
+    def test_concurrent_abort_during_preflight_preserves_report(self) -> None:
+        self.assert_concurrent_abort_preserves_report("preflight")
+
+    def start_paused(self, output, pause_at):
+        context = multiprocessing.get_context("spawn")
+        parent, child = context.Pipe()
+        self.addCleanup(parent.close)
+        argv = [*self.argv(".")[:-1], str(output)]
+        process = context.Process(
+            target=run_paused_benchmark, args=(argv, child, pause_at)
+        )
+        with child:
+            process.start()
+        self.addCleanup(process.join, 10)
+        self.addCleanup(process.terminate)
+        self.assertTrue(parent.poll(10), f"{output} did not reach {pause_at}")
+        self.assertEqual(parent.recv(), pause_at)
+        return process, parent
+
+    def test_concurrent_creation_after_negative_scan(self) -> None:
+        reports = self.root / "reports"
+        b, second = self.start_paused(reports / "b.json", "scan")
+        self.assertFalse(reports.exists())
+        a, first = self.start_paused(reports / "a.json", "sampling")
+        self.assertTrue(reports.is_dir())
+        second.send("publish")
+        b.join(10)
+        self.assertEqual(b.exitcode, 0)
+        first.send("abort")
+        a.join(10)
+        self.assertEqual(a.exitcode, 3)
+        self.assertEqual(json.loads((reports / "b.json").read_text()), {"variants": {}})
+
+    def test_concurrent_abort_before_nested_mkdir(self) -> None:
+        self.assert_concurrent_abort_preserves_report("mkdir", "nested/b.json")
+
+    def assert_concurrent_abort_preserves_report(self, stage, name="b.json") -> None:
+        reports = self.root / "reports"
+        a, first = self.start_paused(reports / "a.json", "sampling")
+        self.assertTrue(reports.is_dir())
+        b, second = self.start_paused(reports / name, stage)
+        first.send("abort")
+        a.join(10)
+        self.assertEqual(a.exitcode, 3)
+        self.assertFalse(reports.exists())
+        second.send("publish")
+        b.join(10)
+        self.assertEqual(b.exitcode, 0)
+        self.assertFalse((reports / "a.json").exists())
+        self.assertEqual(json.loads((reports / name).read_text()), {"variants": {}})
+
+    def test_report_becomes_read_only_during_sampling(self) -> None:
+        original = b"previous report\x00\xff"
+        self.report.write_bytes(original)
+        before = set(self.root.iterdir())
+        self.addCleanup(self.report.chmod, 0o600)
+        process, channel = self.start_paused(self.report, "sampling")
+        self.report.chmod(0o444)
+        if os.access(self.report, os.W_OK):
+            self.skipTest("process can write to read-only files")
+        self.assertTrue(os.access(self.root, os.W_OK | os.X_OK))
+        channel.send("publish")
+        process.join(10)
+        self.assertEqual(process.exitcode, 1)
+        self.assertEqual(self.report.read_bytes(), original)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_rechecks_report_before_replace(self) -> None:
+        self.report.write_bytes(b"old")
+        before = set(self.root.iterdir())
+        real_access = os.access
+
+        def access(path, mode):
+            if path == self.report and set(self.root.iterdir()) != before:
+                return False
+            return real_access(path, mode)
+
+        with (
+            patch.object(os, "access", access),
+            self.assertRaisesRegex(SystemExit, "cannot write --output"),
+        ):
+            self.run_successful_output()
+        self.assertEqual(self.report.read_bytes(), b"old")
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_output_changes_to_symlink_during_sampling(self) -> None:
+        target = self.root / "target.json"
+        target.write_bytes(b"old")
+        self.report.write_bytes(b"previous report")
+
+        def sample(*_args):
+            self.report.unlink()
+            try:
+                self.report.symlink_to(target.name)
+            except OSError as error:
+                self.skipTest(str(error))
+            return {"variants": {}}
+
+        with (
+            patch.object(sys, "argv", self.argv(".")),
+            patch.object(bench, "benchmark", sample),
+            redirect_stdout(io.StringIO()),
+        ):
+            bench.main()
+        self.assertTrue(self.report.is_symlink())
+        self.assertEqual(json.loads(target.read_text()), {"variants": {}})
+
+    def test_output_symlink_keeps_its_target(self) -> None:
+        target = self.root / "target.json"
+        target.write_text("old")
+        try:
+            self.report.symlink_to(target)
+        except OSError as error:
+            self.skipTest(str(error))
+        with (
+            patch.object(sys, "argv", self.argv(".")),
+            patch.object(bench, "benchmark", return_value={"variants": {}}),
+            redirect_stdout(io.StringIO()),
+        ):
+            bench.main()
+        self.assertTrue(self.report.is_symlink())
+        self.assertEqual(json.loads(target.read_text()), {"variants": {}})
+
+    def test_reports_late_output_failure(self) -> None:
+        self.report.write_bytes(b"previous report")
+        before = set(self.root.iterdir())
+        error = io.StringIO()
+        with (
+            patch.object(sys, "argv", self.argv(".")),
+            patch.object(bench, "benchmark", return_value={"variants": {}}) as timing,
+            patch.object(os, "replace", side_effect=OSError("disk full")),
+            redirect_stderr(error),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            bench.main()
+        timing.assert_called_once()
+        self.assertEqual(self.report.read_bytes(), b"previous report")
+        self.assertEqual(set(self.root.iterdir()), before)
+        self.assertIn("cannot write --output", str(raised.exception))
+        self.assertIn("disk full", str(raised.exception))
+        self.assertEqual(error.getvalue(), "")
+
+    def test_rejects_unusable_roots_before_timing(self) -> None:
+        for root, message in (
+            ("", "requires a non-empty plugin root"),
+            (" \t\n", "requires a non-empty plugin root"),
+            ("missing", "plugin root is not resolvable"),
+        ):
+            with self.subTest(root=root):
+                self.assert_rejected_before_timing(self.argv(root), f"variant 'before' {message}")
+
+    def test_rejects_missing_working_directory_before_timing(self) -> None:
+        self.assert_rejected_before_timing(
+            [*self.argv("."), "--cwd", "missing"], "--cwd is not resolvable"
+        )
+
+    def test_rejects_symbolic_link_loops_before_timing(self) -> None:
+        try:
+            (self.root / "loop-a").symlink_to("loop-b", target_is_directory=True)
+            (self.root / "loop-b").symlink_to("loop-a", target_is_directory=True)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows account cannot create symbolic links")
+            raise
+
+        for argv, message in (
+            (self.argv("loop-a"), "variant 'before' plugin root is not resolvable"),
+            ([*self.argv("."), "--cwd", "loop-a"], "--cwd is not resolvable"),
+        ):
+            with self.subTest(argv=argv):
+                self.assert_rejected_before_timing(argv, message)
+
+    def test_resolves_explicit_roots_without_trimming_the_path(self) -> None:
+        for root, expected in ((".", self.root), (self.spaced_plugin.name, self.spaced_plugin)):
+            with self.subTest(root=root), ExitStack() as stack:
+                stack.enter_context(patch.object(sys, "argv", self.argv(root)))
+                benchmark = stack.enter_context(
+                    patch.object(bench, "benchmark", return_value={"variants": {}})
+                )
+                stack.enter_context(redirect_stdout(io.StringIO()))
+                bench.main()
+                benchmark.assert_called_once()
+                self.assertEqual(benchmark.call_args.args[:2], ({"before": expected}, self.root))
+                self.assertTrue(self.report.is_file())
 
 
 if __name__ == "__main__":

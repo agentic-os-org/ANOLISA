@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from swe_runner.agents.openclaw.headroom_evidence import write_headroom_evidence
@@ -262,17 +263,19 @@ def test_parallel_proxy_counts_are_not_instance_evidence(tmp_path: Path) -> None
     assert evidence["proxy"]["attribution_scope"] == "arm"
 
 
-def test_headroom_recovery_count_reads_only_the_current_sqlite_session(tmp_path: Path) -> None:
-    metadata = _prepare_profile(tmp_path, context_engine="headroom")
+def test_headroom_recovery_count_uses_the_requested_store_and_session(tmp_path: Path) -> None:
+    metadata = _prepare_profile(tmp_path / "run%20A", context_engine="headroom")
     profile = Path(metadata["openclaw_profile_dir"])
     (profile / "agents" / "case-1" / "sessions" / "session-1.jsonl").unlink()
     store = profile / "agents" / "case-1" / "agent" / "openclaw-agent.sqlite"
-    store.parent.mkdir()
-    event = json.dumps({"message": {"content": [{"type": "toolCall", "name": "headroom_retrieve"}]}})
-    with sqlite3.connect(store) as connection:
-        connection.execute("CREATE TABLE transcript_events (session_id TEXT, event_json TEXT, seq INTEGER)")
-        connection.execute("INSERT INTO transcript_events VALUES ('session-1', ?, 1)", (event,))
-        connection.execute("INSERT INTO transcript_events VALUES ('other-session', ?, 2)", (event,))
+    neighbor = tmp_path / "run A" / store.relative_to(tmp_path / "run%20A")
+    for path, tool_name in ((store, "headroom_retrieve"), (neighbor, "read")):
+        path.parent.mkdir(parents=True)
+        event = json.dumps({"message": {"content": [{"type": "toolCall", "name": tool_name}]}})
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("CREATE TABLE transcript_events (session_id TEXT, event_json TEXT, seq INTEGER)")
+            connection.execute("INSERT INTO transcript_events VALUES ('session-1', ?, 1)", (event,))
+            connection.execute("INSERT INTO transcript_events VALUES ('other-session', ?, 2)", (event,))
     updates = write_headroom_evidence(output_dir=tmp_path / "run", instance_id="case-1", metadata=metadata)
     evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_text())
     assert evidence["reasons"]["headroom_tool_call_count"] == 1

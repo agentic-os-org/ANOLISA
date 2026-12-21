@@ -5,7 +5,7 @@ import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { once } from "node:events";
 import { Instance } from "@anolisa/aw-sdk";
-import { qoderOptions } from "@anolisa/aw-sdk/qoder";
+import { qoderOptions } from "@anolisa/aw-sdk-qoder";
 import { query, startDaemon } from "@qoder-ai/qoder-agent-sdk";
 const binary = process.env.AW_TEST_BINARY;
 assert(binary, "AW_TEST_BINARY is required");
@@ -37,7 +37,7 @@ const config = {
   },
 };
 config.spec.providers.policy = {
-  protocol: "aw-provider/v1alpha1",
+  protocol: "aw-provider/v1alpha2",
   config: { deny_file: root + "/deny" },
   transport: {
     type: "stdio",
@@ -111,7 +111,6 @@ async function control(action) {
   const { stdout } = await execute(
     binary,
     [
-      "instance",
       action,
       "--socket",
       state + "/aw.sock",
@@ -136,7 +135,7 @@ try {
   client.listen();
   await startService();
   await until(() => client.applicationId);
-  await control("attach");
+  await control("connect");
   await until(() => client.state === "ready");
   for (const mode of [
     "online",
@@ -152,13 +151,13 @@ try {
       await until(() => client.state === "ready");
     }
     if (mode === "detached") {
-      await control("detach");
+      await control("disconnect");
       await until(() => client.state === "detached");
       await writeFile(root + "/deny", "1");
     }
     if (mode === "attached") {
       await rm(root + "/deny");
-      await control("attach");
+      await control("connect");
       await until(() => client.state === "ready");
     }
     if (mode === "aw-deny") await writeFile(root + "/deny", "1");
@@ -172,7 +171,6 @@ try {
           hooks: [
             async (input) => {
               calls.push("native-before");
-              if (mode === "loss") await stopService();
               return mode === "native-deny"
                 ? {
                     hookSpecificOutput: {
@@ -213,6 +211,7 @@ try {
     const original = task.invoke.bind(task);
     task.invoke = async (...args) => {
       calls.push("aw-" + args[0].event);
+      if (mode === "loss") await stopService();
       return original(...args);
     };
     active = attached.bind(
@@ -231,7 +230,8 @@ try {
       false,
       JSON.stringify({ subtype: result.subtype }),
     );
-    if (mode.endsWith("deny"))
+    const denied = mode.endsWith("deny") || mode === "loss" || mode === "detached";
+    if (denied)
       assert(!existsSync(work + "/" + mode + ".txt"), "denied side effect");
     else
       assert.equal(
@@ -240,8 +240,8 @@ try {
         "exactly once effect",
       );
     assert(calls.includes("native-before"));
-    if (!mode.endsWith("deny")) assert(calls.includes("native-after"));
-    assert(!attached.failure);
+    assert.equal(calls.includes("native-after"), !denied);
+    if (!denied) assert(!attached.failure);
     assert.equal(task.fallback, ["loss", "detached"].includes(mode));
     if (!["loss", "detached", "aw-deny", "native-deny"].includes(mode))
       assert(calls.includes("aw-tool.after"));

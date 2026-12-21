@@ -124,7 +124,7 @@ def write_run_inventory(
         for path, run in sorted(
             items, key=lambda item: item[0].relative_to(results).as_posix()
         ):
-            evaluation = run.get("evaluation") or {}
+            evaluation = campaign_evidence.evaluation_dict(run)
             row = {field: run.get(field, "") for field in fields[:7]}
             row.update(
                 verdict=evaluation.get("verdict", ""),
@@ -144,11 +144,18 @@ def matrix_rows(items: list[tuple[Path, dict[str, Any]]]) -> list[dict[str, Any]
     grouped: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
     for _, run in items:
         if run.get("scenario") == "matrix":
+            raw_qps = run.get("qps")
             try:
-                qps = int(run["qps"])
-            except (KeyError, TypeError, ValueError, OverflowError):
-                # Keep the record in the inventory and final audit, but do not
-                # invent a load level for unusable evidence in comparisons.
+                qps = int(raw_qps)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            # Keep malformed levels in the inventory without turning them into
+            # another load level in the performance comparison.
+            if (
+                qps <= 0
+                or isinstance(raw_qps, bool)
+                or (isinstance(raw_qps, float) and raw_qps != qps)
+            ):
                 continue
             version = run.get("version")
             if not isinstance(version, str):
@@ -161,7 +168,7 @@ def matrix_rows(items: list[tuple[Path, dict[str, Any]]]) -> list[dict[str, Any]
             "version": version,
             "repetitions": len(runs),
             "pass_count": sum(
-                (run.get("evaluation") or {}).get("verdict") == "PASS"
+                campaign_evidence.evaluation_dict(run).get("verdict") == "PASS"
                 for run in runs
             ),
         }
@@ -346,8 +353,7 @@ def write_soak(results: Path, items: list[tuple[Path, dict[str, Any]]]) -> None:
     for _, run in runs:
         summary = run.get("summary")
         summary = summary if isinstance(summary, dict) else {}
-        evaluation = run.get("evaluation")
-        verdict = evaluation.get("verdict", "—") if isinstance(evaluation, dict) else "—"
+        verdict = campaign_evidence.evaluation_dict(run).get("verdict", "—")
         version = display(run.get("version"))
         duration = display(run.get("duration_seconds"), "s")
         lines.append(

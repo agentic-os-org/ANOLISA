@@ -9,6 +9,8 @@ mod gateway;
 mod inject_credential;
 mod intent;
 mod key;
+#[cfg(target_os = "linux")]
+pub(crate) mod landlock;
 mod observability;
 mod policy;
 mod scan_code;
@@ -16,6 +18,7 @@ mod scan_pii;
 mod scan_prompt;
 mod scope;
 mod skill_ledger;
+mod skill_score;
 
 use asc_daemon_protocol::DaemonRequest;
 use clap::Subcommand;
@@ -26,6 +29,7 @@ pub use self::events::{EventsCommand, EventsRunError, EventsTransport};
 pub(crate) use self::gateway::GatewayCommand;
 pub(crate) use self::inject_credential::InjectCredentialCommand;
 pub use self::intent::IntentFailure;
+pub(crate) use self::intent::propose_shell_policy;
 pub use self::key::KeyCommand;
 pub use self::policy::DefaultPolicy;
 use self::policy::PolicyCommand;
@@ -35,6 +39,7 @@ use self::scan_pii::ScanPiiCommand;
 use self::scan_prompt::ScanPromptCommand;
 pub use self::scan_prompt::{PromptScanPlan, ScanPromptInputError};
 use self::scope::ScopeCommand;
+pub use self::skill_score::SkillScoreCommand;
 use crate::InputError;
 
 #[derive(Debug, Subcommand)]
@@ -42,6 +47,9 @@ pub(crate) enum Command {
     /// Run a command locally with explicitly supplied sandbox permissions.
     #[command(subcommand)]
     Sandbox(crate::sandbox::SandboxCommand),
+    /// Launch a program locally with a Landlock file access policy.
+    #[cfg(target_os = "linux")]
+    Landlock(landlock::LandlockRun),
     /// Generate unapproved Cedar: daemon proposals from tasks, local init from explicit rules.
     #[command(subcommand)]
     Intent(intent::IntentCommand),
@@ -51,7 +59,7 @@ pub(crate) enum Command {
     /// Manage authored Policy templates.
     #[command(subcommand)]
     Policy(PolicyCommand),
-    /// Manage Scope process selectors and Policy assignments.
+    /// Inspect automatically derived process assignments.
     #[command(subcommand)]
     Scope(ScopeCommand),
     /// Manage Binding desired state; acceptance does not imply enforcement.
@@ -65,7 +73,7 @@ pub(crate) enum Command {
     ScanPrompt(ScanPromptCommand),
     /// List the caller's own security events from the daemon.
     Events(EventsCommand),
-    /// Manage Skill scanning, signatures, history and activation.
+    /// Manage Skill scanning, signatures, history, activation and local assessments.
     #[command(name = "skillsec", alias = "skill-ledger", subcommand)]
     SkillLedger(skill_ledger::SkillLedgerCommand),
     /// Show agent-sec hook capabilities from the current CLI environment variables.
@@ -75,8 +83,7 @@ pub(crate) enum Command {
     Gateway(GatewayCommand),
     /// Inject a credential in one step from a packaged template (root only).
     ///
-    /// Generates a fake, registers per-run token paths, creates the Policy and
-    /// Scope; it does not enable the gateway.
+    /// Generates a fake and publishes the credential Policy for the selected Agent.
     InjectCredential(InjectCredentialCommand),
     /// Generate fake credentials locally without sending tokens to a daemon.
     #[command(subcommand)]
@@ -111,6 +118,25 @@ impl LocalCommand<'_> {
 }
 
 impl Command {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn landlock(&self) -> Option<&landlock::LandlockRun> {
+        match self {
+            Self::Landlock(command) => Some(command),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_landlock(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.landlock().is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub(crate) const fn sandbox(&self) -> Option<&crate::sandbox::SandboxCommand> {
         match self {
             Self::Sandbox(command) => Some(command),
@@ -163,6 +189,8 @@ impl Command {
             Self::Capabilities(_) | Self::Sandbox(_) | Self::Key(_) => {
                 Err(InputError::LocalCommand)
             }
+            #[cfg(target_os = "linux")]
+            Self::Landlock(_) => Err(InputError::LocalCommand),
             // Gateway commands own their transport and response rendering.
             Self::Gateway(_) => Err(InputError::Gateway(
                 "gateway commands run through their own transport".into(),
@@ -199,7 +227,14 @@ impl Command {
     }
 
     pub(crate) const fn is_skill_sec(&self) -> bool {
-        matches!(self, Self::SkillLedger(_))
+        matches!(self, Self::SkillLedger(_)) && self.skill_score().is_none()
+    }
+
+    pub(crate) const fn skill_score(&self) -> Option<&SkillScoreCommand> {
+        match self {
+            Self::SkillLedger(skill_ledger::SkillLedgerCommand::Score(command)) => Some(command),
+            _ => None,
+        }
     }
 
     pub(crate) fn after_success(&self, request: &DaemonRequest, output: &mut serde_json::Value) {

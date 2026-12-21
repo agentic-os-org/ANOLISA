@@ -103,6 +103,75 @@ def test_names_inventory_selects_exact_directory_names(
     assert capsys.readouterr().out.splitlines() == ["directory-alpha", "directory-beta"]
 
 
+@pytest.mark.parametrize(
+    ("field", "scalar", "expected"),
+    [
+        ("task_name", '"Foo\'"', "Foo'"),
+        ("category", "'\"bar\"'", '"bar"'),
+        ("task_name", "Plain title'", "Plain title'"),
+        ("category", "'Single quoted'", "Single quoted"),
+        ("task_name", '"Double quoted"', "Double quoted"),
+        ("task_name", '"Foo # one\'" # comment', "Foo # one'"),
+    ],
+)
+def test_json_inventory_preserves_literal_quotes(
+    tmp_path: Path, field: str, scalar: str, expected: str
+) -> None:
+    task = tmp_path / "T001"
+    task.mkdir()
+    (task / "task.yaml").write_text(f"{field}: {scalar}\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--tasks-dir", str(tmp_path), "--format", "json"],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    (row,) = json.loads(result.stdout)
+    assert row[field] == expected
+
+
+@pytest.mark.parametrize("first_key", ["task_id", "difficulty"])
+def test_bom_does_not_hide_first_inventory_field(
+    tmp_path: Path, first_key: str
+) -> None:
+    task = tmp_path / "directory-alpha"
+    task.mkdir()
+    fields = ["task_id: T002", "difficulty: hard"]
+    if first_key == "difficulty":
+        fields.reverse()
+    metadata = "\n".join([*fields, "task_name: 邮件整理", ""])
+    (task / "task.yaml").write_text(metadata, encoding="utf-8-sig")
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--tasks-dir",
+            str(tmp_path),
+            "--prefix",
+            "T",
+            "--difficulty",
+            "hard",
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    (row,) = json.loads(result.stdout)
+    assert row["directory_name"] == "directory-alpha"
+    assert row["task_id"] == "T002"
+    assert row["difficulty"] == "hard"
+    assert row["task_name"] == "邮件整理"
+
+
 @pytest.mark.parametrize("format_name, expected", [("json", "[]\n"), ("names", "")])
 def test_empty_machine_inventory_has_no_human_message(
     tasks: Path,

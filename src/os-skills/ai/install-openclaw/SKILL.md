@@ -122,17 +122,21 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 ## What The Script Does
 
 - Checks Node.js/npm and installs them with `dnf`/`yum` when needed.
-- Runs dependency precheck before installing or writing config.
+- Runs dependency precheck before installing or writing config. Configuration-only runs skip local command and installation privilege checks.
 - Runs a model endpoint pre-flight check before writing config or starting Gateway. It uses the official Alibaba Cloud OpenClaw `anthropic-messages` shape and validates the resolved API key, Base URL, and model ID. Pass `--skip-preflight` only when the endpoint is temporarily unreachable and the user accepts deferring validation to Gateway startup.
 - With `--dry-run`, still resolves config and runs the model pre-flight check, but skips local install/config/gateway changes. Combine with `--skip-preflight` only for an offline local-flow preview.
 - With `--precheck-only`, checks only local dependencies and prints the API key source; it does not require or validate an API key.
 - Installs OpenClaw with npm unless `--skip-install-openclaw` is passed.
+- With `--skip-install-openclaw`, an existing OpenClaw CLI is required for Gateway startup or `--install-dingtalk-plugin`. If it is missing, dependency precheck stops before model pre-flight or configuration changes. Configuration-only runs (`--skip-gateway` without `--install-dingtalk-plugin`) and `--dry-run` previews do not require the CLI.
 - Uses npm registry `https://registry.npmmirror.com` by default; override with `--npm-registry`.
 - Writes only OpenClaw schema-supported config fields.
+- Validates `--context-window` and `--max-tokens` as positive integers and requires `--max-tokens <= --context-window` for custom models not in the built-in catalog; built-in models always keep their catalog defaults.
+- Serializes config merges between local installer processes. If the script reports `OpenClaw config busy`, wait for the other installer to finish before retrying the same command. The busy attempt leaves the config and its backup untouched.
 - Writes Alibaba Cloud Model Studio config with `api = anthropic-messages`.
 - Sets `gateway.mode = local`, `gateway.bind = loopback`, and `gateway.auth.mode = none` for local single-machine setup.
 - Starts OpenClaw through `openclaw gateway install` and `openclaw gateway restart` unless `--skip-gateway` is passed.
-- After the Gateway port is listening, runs a bounded local message smoke test to verify the local operator device has `operator.write`. If stale read-only local operator device state exists, the script clears it and retries the message smoke test.
+- Runs every `openclaw` child command it launches (plugin installs, `doctor --fix`, `gateway stop`/`install`/`restart`/`status --deep`, and the `agent` write-scope smoke test) with `OPENCLAW_CONFIG_PATH` set to the resolved `--config` path, so those commands act on the configuration the script just wrote instead of the default config or an override inherited from the environment.
+- After the Gateway port is listening, runs a bounded local message smoke test to verify the local operator device has `operator.write`. If stale read-only or unreadable/unserializable local operator device or pairing state exists (including malformed UTF-8, lone surrogates, oversized JSON integers, or deeply nested JSON), the script backs up or skips the broken cache cleanly and retries the message smoke test.
 - If the gateway port is occupied by OpenClaw, it clears that stale listener. If the port is occupied by another process, it stops and prints the process details for the user to decide.
 - **Auto-installs the tokenless OpenClaw plugin** after OpenClaw is installed, for token usage tracking and response compression. Pass `--skip-tokenless` to opt out.
 - Prints first-run BOOTSTRAP guidance by default. Tell the user `openclaw onboard --skip-bootstrap` keeps the first real task from being interrupted by OpenClaw's introductory `BOOTSTRAP.md` flow, and that they can still adjust `IDENTITY.md`, `USER.md`, and `SOUL.md` later under the OpenClaw workspace.
@@ -147,6 +151,8 @@ openclaw agent --message "hello" --agent main
 openclaw gateway health
 openclaw status
 ```
+
+When a non-default `--config` path was passed, run these checks with the same override, for example `OPENCLAW_CONFIG_PATH=<config-path> openclaw models list`; without it they read the default config instead of the one the script wrote.
 
 The script already runs the message smoke test unless `--skip-gateway-write-check` is passed. Do not treat `EMBEDDED FALLBACK` as success; if it mentions `pairing required`, `scope upgrade pending approval`, or `missing scope: operator.write`, read `references/troubleshooting.md`.
 

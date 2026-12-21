@@ -1,7 +1,7 @@
 //! Maps typed OS requests into schema-checked Cedar request and entity data.
 
 use asc_daemon_protocol::authorization::OsAuthorizationRequest;
-use cedar_policy::{Context, Entities, EntityUid, Request, Schema};
+use cedar_policy::{Context, Entities, EntityId, EntityTypeName, EntityUid, Request, Schema};
 use serde_json::{Value, json};
 
 use crate::PdpError;
@@ -10,6 +10,7 @@ use crate::PdpError;
 const SUBJECT_ID: &str = "request";
 
 pub(crate) struct Query {
+    pub action: &'static str,
     pub request: Request,
     pub entities: Entities,
 }
@@ -94,18 +95,18 @@ pub(crate) fn network(
 fn query(
     request: &OsAuthorizationRequest,
     schema: &Schema,
-    action: &str,
+    action: &'static str,
     resource_type: &str,
     resource_id: &str,
     attributes: &Value,
     context: Value,
 ) -> Result<Query, PdpError> {
-    let action = uid("Action", action)?;
-    let context = Context::from_json_value(context, Some((schema, &action)))
+    let action_uid = uid("Action", action)?;
+    let context = Context::from_json_value(context, Some((schema, &action_uid)))
         .map_err(|error| PdpError::Evaluation(error.to_string()))?;
     let mut subject_attributes = serde_json::Map::new();
     if let Some(agent_type) = &request.context.agent.agent_type {
-        subject_attributes.insert("agent_type".into(), json!(agent_type));
+        subject_attributes.insert("agentType".into(), json!(agent_type));
     }
     let entities = Entities::from_json_value(
         json!([
@@ -119,19 +120,25 @@ fn query(
     .map_err(|error| PdpError::Evaluation(error.to_string()))?;
     let request = Request::new(
         uid("Subject", SUBJECT_ID)?,
-        action,
+        action_uid,
         uid(resource_type, resource_id)?,
         context,
         Some(schema),
     )
     .map_err(|error| PdpError::Evaluation(error.to_string()))?;
-    Ok(Query { request, entities })
+    Ok(Query {
+        action,
+        request,
+        entities,
+    })
 }
 
 fn uid(kind: &str, id: &str) -> Result<EntityUid, PdpError> {
-    let quoted =
-        serde_json::to_string(id).map_err(|error| PdpError::Evaluation(error.to_string()))?;
-    format!("SecCore::{kind}::{quoted}")
+    let type_name: EntityTypeName = format!("SecCore::{kind}")
         .parse()
-        .map_err(|error: cedar_policy::ParseErrors| PdpError::Evaluation(error.to_string()))
+        .map_err(|error: cedar_policy::ParseErrors| PdpError::Evaluation(error.to_string()))?;
+    Ok(EntityUid::from_type_name_and_id(
+        type_name,
+        EntityId::new(id),
+    ))
 }

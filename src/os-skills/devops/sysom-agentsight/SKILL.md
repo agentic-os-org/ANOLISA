@@ -3,6 +3,9 @@ name: agentsight
 description: 通过命令行或 Dashboard（前端） 查询 AgentSight 平台的 token 消耗数据、token 节省（优化）数据、审计事件和会话中断事件。当用户询问 token 用量、花费、消耗趋势、token 节省、优化效果、LLM 调用、进程行为审计，或询问会话中断、Agent 异常、LLM 错误等中断事件时使用此技能。
 ---
 
+在运行下面的命令前，先用 `command -v agentsight` 确认 CLI 在 PATH 中。
+若未找到，请使用安装时选择的二进制目录，不要假定固定安装路径。
+
 # Dashboard（前端）
 
 AgentSight 提供 Web Dashboard（前端） 用于可视化查看 token 消耗和会话历史。
@@ -34,10 +37,10 @@ sudo systemctl status agentsight
 
 | 命令 | 说明 |
 |------|------|
-| `/usr/local/bin/agentsight token --period today` | 今天消耗 |
-| `/usr/local/bin/agentsight token --period yesterday` | 昨天消耗 |
-| `/usr/local/bin/agentsight token --hours 3` | 最近 3 小时 |
-| `/usr/local/bin/agentsight token --period today --compare` | 今天 vs 昨天对比 |
+| `agentsight token --period today` | 今天消耗 |
+| `agentsight token --period yesterday` | 昨天消耗 |
+| `agentsight token --hours 3` | 最近 3 小时 |
+| `agentsight token --period today --compare` | 今天 vs 昨天对比 |
 
 ## 返回示例
 
@@ -55,14 +58,14 @@ sudo systemctl status agentsight
 
 | 命令 | 说明 |
 |------|------|
-| `/usr/local/bin/agentsight audit` | 最近 24 小时事件 |
-| `/usr/local/bin/agentsight audit --last 48` | 最近 48 小时 |
-| `/usr/local/bin/agentsight audit --pid 12345` | 指定进程 |
-| `/usr/local/bin/agentsight audit --type llm` | 仅 LLM 调用 |
-| `/usr/local/bin/agentsight audit --type process` | 仅进程行为 |
-| `/usr/local/bin/agentsight audit --summary` | 汇总统计 |
-| `/usr/local/bin/agentsight audit --summary --last 72` | 最近 72 小时汇总 |
-| `/usr/local/bin/agentsight audit --json` | JSON 格式 |
+| `agentsight audit` | 最近 24 小时事件 |
+| `agentsight audit --last 48` | 最近 48 小时 |
+| `agentsight audit --pid 12345` | 指定进程 |
+| `agentsight audit --type llm` | 仅 LLM 调用 |
+| `agentsight audit --type process` | 仅进程行为 |
+| `agentsight audit --summary` | 汇总统计 |
+| `agentsight audit --summary --last 72` | 最近 72 小时汇总 |
+| `agentsight audit --json` | JSON 格式 |
 
 ## 返回示例
 
@@ -104,7 +107,7 @@ Top commands:
 中断类型：`llm_error`、`sse_truncated`、`context_overflow`、`agent_crash`、`token_limit`
 严重级别：`critical` > `high` > `medium` > `low`
 
-使用 `/usr/local/bin/agentsight interruption --help` 查看所有子命令和参数。
+使用 `agentsight interruption --help` 查看所有子命令和参数。
 
 ---
 

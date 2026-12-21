@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-LLM Token 优化工具包——content-aware 压缩 + 命令重写 + 环境失败诊断。Token-Less 是 [ANOLISA](../../README_zh.md) 的 Token 节省组件，通过多种互补策略最小化 LLM Token 消耗。
+LLM Token 优化工具包——content-aware 压缩 + 命令重写 + 事实守卫错误日志压缩。Token-Less 是 [ANOLISA](../../README_zh.md) 的 Token 节省组件，通过多种互补策略最小化 LLM Token 消耗。
 
 随包提供的 RTK 0.49.0 保留原生 `grep -l` / `-m` 语义，保守处理 Pipeline 重写，
 并让 `sudo` 命令保持原样。RTK 恢复提示使用 `tokenless rtk recall`，保留的输出以宿主 OS 用户为作用域，
@@ -18,17 +18,26 @@ Flag 迁移、Pipeline 行为和输出恢复详见
 进入 PostTool 的 Gradle 输出可在保留全部记录、失败任务与诊断输出的同时共享重复任务后缀与
 模块路径前缀，无需 Stash。识别范围、输出还原方法与验证限制参见 [Gradle 构建输出](../../docs/user-guide/zh/tokenless/index.md#gradle-构建输出)。
 
+进入 PostTool 的 CTest 输出可在保留全部测试顺序、失败状态、诊断输出与汇总尾注的同时共享重复
+`/` 与 `::` 测试名前缀以及点线填充，支持串行 `Start`/结果成对行与 `-j` 并行交错流，无需
+Stash。识别范围、输出还原方法与验证限制参见 [CTest 测试输出](../../docs/user-guide/zh/tokenless/index.md#ctest-测试输出)。
+
+进入 PostTool 的 Ninja（`[k/N]`）与非冗长 CMake Unix Makefiles（`[PPP%]`）构建进度输出可在保留编译诊断、失败输出与记录顺序的同时共享重复动作词、目录前缀与目标后缀，无需 Stash。识别范围、输出还原方法与验证限制参见 [CMake 与 Ninja 构建输出](../../docs/user-guide/zh/tokenless/index.md#cmake-与-ninja-构建输出)。
+
+进入 PostTool 的 CMake（`VERBOSE=1`）、Ninja（`-v`）与原生 GNU Make（`V=1`）下的 GCC/Clang C/C++ 编译命令行输出也可在保留编译诊断、失败输出、记录顺序及手写短 `Makefile` 路由的同时共享重复编译选项、目录前缀与目标后缀，无需 Stash。识别范围、输出还原方法与验证限制参见 [C/C++ 编译命令行输出](../../docs/user-guide/zh/tokenless/index.md#cc-编译命令行输出)。
+
 ## 核心能力
 
 | 能力 | 节省率示例 | 说明 |
 |------|-----------|------|
 | Schema 压缩 | 参考 fixture 47.3% | 压缩 OpenAI Function Calling 工具定义 |
 | Content-aware 响应压缩 | 取决于具体负载 | 把成功 JSON 路由给 `JsonCompressor`；完整候选保留全部字段与空值，节省达到 15% 时优先采用，可恢复的 Record Array 使用 32 条基础预算 |
-| Build Log 压缩 | 取决于具体负载 | 清理 SGR 颜色，并可恢复地缩减已识别 Cargo、pytest、unittest/Django、npm/Jest、pnpm、Go、Make/C 和通用命令日志的常规进度；pnpm 还可在无需恢复时压紧已识别的通知、依赖清单和装饰条布局，保留全部任务相关事实 |
+| Build Log 压缩 | 取决于具体负载 | 清理 SGR 颜色，并可恢复地缩减已识别 Cargo、pytest、unittest/Django、npm/Jest、Vitest、pnpm、Go、Make/C 和通用命令日志的常规进度；pnpm 还可在无需恢复时压紧已识别的通知、依赖清单和装饰条布局，保留全部任务相关事实 |
 | 搜索路径共享 | 取决于工作负载 | 默认开启：API 搜索记录及已识别的原生 Shell 搜索共享连续路径；命令或 API 的纯路径列表共享目录前缀，保留全部已收到路径和字节。文件读取跳过路径列表策略。通过 `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` 或 SDK `search_path_sharing_enabled=False` 关闭 |
-| Git Diff 上下文裁剪 | 取决于工作负载 | 默认开启，通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 或 SDK `diff_compression_enabled=False` 关闭；保留全部增删行，按 hunk 裁剪上下文并提供原文恢复。尚未证实稳定的 Agent 整轮 token 收益 |
+| Git Diff 压缩 | 取决于工作负载 | 默认开启，通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 或 SDK `diff_compression_enabled=False` 关闭；支持 Git Diff（`git diff`、`git show`、`git log -p`、内联 `git format-patch`）与裸 unified `diff -u`/`diff -ru`。Stage 1 无需 Stash 无损剥离无歧义外围展示 ANSI（外围清理后仍含残余 SGR 的带色 Git Diff 整份原样透传）；Stage 2 保留全部增删行、按 hunk 裁剪远端上下文并提供原文恢复。尚未证实稳定的 Agent 整轮 token 收益 |
 | 混合内容区域压缩 | 取决于工作负载 | 通过 `TOKENLESS_MIXED_CONTENT_ENABLED=1` 显式开启：对既非完整结构化文档、也无法被其他领域处理的工具输出，识别显式定界的 typed region——标注 `json`/`csv`/`tsv` 的 fenced code block 与括号平衡的裸 JSON 文档——并用与独立文档相同的压缩器和策略逐段压缩。周围文本逐字节保留，压缩器拒绝的区域逐字节保留，选择 TOON 的 JSON 区域同步更新 fence label。默认关闭 |
 | HTML 页面转写 | 取决于工作负载 | 默认开启：把命令或 API 返回的完整 HTML 文档转写为 Markdown，只移除可枚举的非内容元素（脚本、样式、导航、页眉、页脚、侧栏、表单控件、媒体嵌入）并在视图头部计数，提供原文恢复；同类来源中 JSON 字符串值里的 HTML 就地将受支持的富文本子树转写为混合 Markdown，同时原地保留行内 `<svg>`、JSON 数据 `<script>` 载荷、`data-*`/`aria-*` 属性、表单状态等局部 HTML 语义并保持外层 JSON 结构，对含屏幕隐藏/不可读文字或可执行脚本等全局风险的值保持原样；通过 `TOKENLESS_HTML_EXTRACTION_ENABLED=0` 或 SDK `html_extraction_enabled=False` 关闭；文件读取透传 |
+| 浏览器快照重编码 | 取决于工作负载 | 默认开启：把命令或 API 返回的 Playwright MCP 无障碍快照无损重编码为 TSV 记录表，仅对交互角色去除冗余 `cursor=pointer`，重复 URL 前缀仅在字符与估算 Token 双降时经 legend 共享；包装、尾注与全部 ref 原样保留，无法解析的输入整体透传，完整原文经 Stash 可取回。chrome-devtools-mcp uid 快照仅识别、原文直通（上游裸引号无显式记录边界，无损不可分解）；通过 `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 或 SDK `browser_snapshot_enabled=False` 关闭；文件读取透传 |
 | CSV/TSV 表格压缩 | 取决于具体负载 | 压紧引号和记录分隔符时保留全部单元格及行列顺序；无收益时返回原文。不采样删行，不写入 Stash。需要文本替换能力；文件读取透传 |
 | TOON 上下文压缩 | 参考响应 17.6% | 将 JSON 编码为 TOON 格式；自 TOON spec v4.4 起也覆盖嵌套 Record 数组与按 ID 建键的对象映射——这两种形状此前编码后大于紧凑 JSON |
 | 命令重写 | 60–90% | 通过 RTK 过滤 CLI 输出（支持 70+ 命令）；已识别的构建/测试命令，以及直接或经内置 Wrapper 调用的 `find`、`head`、`tail`、`grep`、`rg`，使整条命令保持原生形式，关闭搜索路径共享也不改变此行为；RTK 自定义 Wrapper 前缀不在此保护范围 |
@@ -108,22 +117,22 @@ SDK、QwenPaw 和 AgentScope 继承与 CLI 相同的压缩环境开关，显式 
 
 - **OpenClaw 插件** — 通过 Core 执行 PreTool RTK 改写和实时 PostTool 优化，提供按会话授权的静态恢复工具；宿主 Prompt Hook 不支持替换 Schema
 - **copilot-shell 钩子** — Tool Ready（已硬关闭）+ 命令重写；Cosh-NG 支持响应压缩和 Marker 命令恢复，旧 copilot-shell 透传 PostTool；Common BeforeModel 在授权 Retrieve 接入前透传 Schema
-- **Hermes Agent 插件** — 把阻止后建议式命令重写和模型可见结果优化委托给 Core，并通过已有 Shell Tool 支持 Marker 命令恢复；无 Schema 压缩
+- **Hermes Agent 插件** — 把模型可见终端及错误结果优化委托给 Core，通过已有 Shell Tool 支持 Marker 命令恢复；PreTool 阻止后建议式改写默认关闭（`TOKENLESS_HERMES_PRETOOL_RTK=1` 按需开启），无 Schema 压缩
 - **Qoder CLI 插件** — Tool Ready（已硬关闭）+ 命令重写 + 通过 `updatedToolOutput` 交付响应 Pipeline + Marker 命令恢复
 - **Claude Code 插件** — Tool Ready（已硬关闭）+ 命令重写 + 响应压缩 + TOON；2.1.121 及以上版本支持 Marker 命令恢复
-- **Codex 插件** — Tool Ready（已硬关闭）+ RTK 命令重写 + 环境失败诊断；Codex
+- **Codex 插件** — Tool Ready（已硬关闭）+ RTK 命令重写（PostTool 环境诊断脚本已下线为静默透传）；Codex
   协议不支持替换原始输出，因此不追加压缩副本
 - **OpenCode 插件** — Tool Ready（已硬关闭）+ 命令重写 + 响应压缩 + TOON + Marker 命令恢复；V1 插件缺少静态恢复授权，Schema 透传
-- **DeepSeek Harness 插件** — 通过 DSH 工具生命周期接入 RTK 重试建议、响应压缩、Marker 命令恢复和环境错误归因
+- **DeepSeek Harness 插件** — 通过 DSH 工具生命周期接入响应压缩与可替换命令错误压缩、按需开启的 RTK 重试建议（`rtkEnabled: true`）以及 Marker 命令恢复
 - **Qwen Code Extension** — Tool Ready（已硬关闭）+ 命令重写；当前宿主不支持工具后输出替换，并跳过声明的 Schema 事件
 - **QwenPaw 插件** — 通过 QwenPaw 插件系统注册 AgentScope 中间件，进程内调用 `anolisa_tokenless` wheel，提供 Schema 压缩、RTK 命令重写、响应/TOON 压缩和 `tokenless_retrieve` 静态工具恢复
 
 OpenClaw Plugin 只保留宿主事件转换与逐调用状态：`before_tool_call` 把 `exec` 参数交给
-`tokenless compress`，`registerAgentToolResultMiddleware` 在同轮模型请求之前，把实时工具
-结果交给同一 Protocol v2 入口。Core 持有 RTK、JSON 检测、格式压紧、TOON、阈值、诊断与最终仲裁；Plugin
+`tokenless compress`（并上报 `post_tool_replacement` 能力），`registerAgentToolResultMiddleware` 在同轮模型请求之前，把实时工具
+结果（含 `command_output` 的整型 `exit_code`）交给同一 Protocol v2 入口。Core 持有 RTK、JSON 检测、格式压紧、错误日志压缩、TOON、阈值与最终仲裁；Plugin
 把 PreTool 返回的 `output_optimization` 传到匹配的 PostTool。只有完整执行回执确认输出字节未变，且 PostTool 提供注册的完整执行命令，
 Core 才恢复原命令以检查文件来源并继续处理；已改变或无法确认的输出保持旁路。
-RTK 回退仅接受无损候选。其他结果可通过静态 `tokenless_retrieve` 工具恢复 HTML、Diff、
+RTK 回退仅接受无损候选。其他结果可通过静态 `tokenless_retrieve` 工具恢复 HTML、Diff、浏览器快照、
 日志缩减和 JSON 截断的原文；宿主工具策略需允许该工具。缺少工具注册 API 或会话 UUID 时
 只接受无损候选。提交 prompt 时从当前历史刷新 Marker 授权；compaction 撤销旧授权，直到
 下次提交 prompt 时根据保留历史重建。新压缩结果仍可立即恢复。会话结束清空授权，新会话不能沿用其他会话的
@@ -141,6 +150,12 @@ PostTool 替换单个文本块并保留结果其他字段；Media 与多个 Cont
 `rtk_enabled`、`post_tool_enabled`、`tool_ready_enabled` 和 `verbose`；
 默认值依次为 `true`、`true`、`true` 和 `false`。旧的 Response、TOON 与工具分类开关已经
 删除，所有压缩策略由 Core 统一决定。
+
+独立可选的 `selective-claw` 上下文引擎会持久保存最近一次成功组装的上下文窗口的召回编号。
+其 `expand_turn` 工具在缓存淘汰或重启后仍能恢复归档角色和内容一致的完整轮次，保存的消息边界
+可排除后来追加的消息。没有可用归档锚点的轮次在缓存丢失后不可用。旧窗口标签可能静默解析为
+最新窗口中不同的轮次，同一会话的并发
+运行也受此限制。配置与召回边界见[上下文引擎说明](../../docs/user-guide/zh/tokenless/framework-integration.md#openclaw)。
 
 ### Agent 开发框架集成
 
@@ -231,13 +246,9 @@ dsh --profile <profile>
 
 ### `compress` 压缩入口
 
-共享 Agent Hook 会向 `tokenless compress` 发送生命周期请求；只有成功且未旁路的
-PostTool JSON、CSV/TSV 表格和符合条件的命令输出 Build Log 会进入 Runtime 内部 Pipeline。Tool Error
-旁路压缩、保留原始输出，再由 Core 追加环境诊断信息。
+共享 Agent Hook 会向 `tokenless compress` 发送生命周期请求；成功且未旁路的（以及显式携带 `exit_code` 的失败）PostTool JSON、符合条件的命令输出 Build Log 和 Diff 会进入 Runtime 内部 Pipeline，纯成功路径还会处理 CSV/TSV 表格、HTML、浏览器快照与混合区域。省略 `exit_code` 的 Tool Error 与 Level E1 硬退出/短错误会旁路压缩、保留原始输出（环境错误归因已下线，`additional_context` 恒为 `None`）；携带 `exit_code` 且满足阈值（默认 `400` 字符）的失败进入受 `FactInvariantGuard` 守卫的 Level E2 压缩。
 
-PreTool 会保持已识别的 Cargo、pytest、npm/Jest、Go 和 Make 构建/测试命令不变，使其原生
-输出只由 PostTool 处理。其他受支持命令仍可由 RTK 改写；只有完整执行回执确认输出字节未变，且 PostTool 提供注册的完整执行命令，
-成功结果才继续进入 PostTool，并保留原命令对应的文件来源保护。
+在默认的 `post_tool_replacement: "full_retrievable"` 能力下，PreTool 会跨直接调用和内置 Wrapper（含 `env -C`/`-S`、`timeout`、`time`、`nice`、`nohup`、`uv run` 等）保持已识别的 Cargo、pytest、npm/Jest、Go、Make 构建/测试命令以及原生预览/搜索调用（`find`、`head`、`tail`、`grep`、`rg`）不变，使其输出只由 PostTool 处理。声明 `lossless_only` 的宿主仅对预览/搜索保留原生形式，声明 `none` 则关闭豁免并恢复 RTK 改写。其他受支持命令仍可由 RTK 改写；只有完整执行回执确认输出字节未变，且 PostTool 提供注册的完整执行命令，成功结果才继续进入 PostTool，并保留原命令对应的文件来源保护。
 
 Claude Code 2.1.121 及以上版本、Qoder CLI、
 OpenCode 和 Cosh-NG 能替换实时结果；同时裸 `tokenless` 可从 Shell `PATH` 解析时，其
@@ -247,6 +258,11 @@ PostTool 请求才启用恢复能力。压缩 Marker 会提示模型通过已有
 不能替换结果的宿主保持无损模式。BeforeModel Schema 压缩仍需要独立的授权恢复能力。
 请求/响应契约和可执行示例见
 [CLI 参考](../../docs/user-guide/zh/tokenless/cli-reference.md#compress)。
+
+当已采纳的 `before_model` 压缩复用已有 Schema 恢复数据时，统计仍记录本次输出的
+恢复关联，并标记为 `retrievable`。刷新数据不会把截断变成无损操作，也不会转移
+回滚删除权限。未采纳的候选不记录已输出恢复关联；已有数据仍可供先前调用者恢复。
+本次修正不重写历史统计记录。
 
 ### Schema 压缩 CLI
 
@@ -382,25 +398,18 @@ Hook，不支持 Windows ARM64。使用 `npm install -g anolisa-tokenless` 安�
 源码构建请参阅 [Windows 构建说明](../../docs/developer-guide/zh/tokenless/windows.md#在-windows-上构建和测试)，
 不需要 Git Bash 或 WSL。
 
-Python Adapter 注册 PowerShell Hook 命令，PreTool 同时处理 Bash 和 PowerShell 输入。
-是否改写由 RTK 决定，不支持的命令透传。PowerShell PostTool 输出按共享命令输出策略处理，
-保留 RTK 去重和文件内容保护。
+Python Adapter 注册 PowerShell `PostToolUse` Hook。Bash 和 PowerShell 命令按原始参数执行。
+PostTool 使用共享命令输出策略并保护文件内容。
 参见[Windows 安装与验证](../../docs/user-guide/zh/tokenless/framework-integration.md#千问办公windows-x64-本地模式)。
 
 ### 千问办公插件（macOS）
 
 `qwenwork` Adapter 同时支持千问办公 QwenWorkCN 的原生 Bash 和 macOS 工作区 Shell。
-PreToolUse 匹配两种 Shell 的工具名；
-PostToolUse **监听所有工具**，按公共策略压缩符合条件的完整结果。`mcp_list`、`mcp_get`、
+适配器为**所有工具**注册 `PostToolUse`，按公共策略压缩符合条件的完整结果。`mcp_list`、`mcp_get`、
 `mcp_call` 仅包含遥测信息的回调保持透传，不会用遥测替换真实响应；完整 MCP 响应仍可压缩。
-保留文件内容保护和 RTK 去重。统计归属为 `qwenwork`，
-与 Qoder CLI、Qwen Code、QwenPaw 独立。千问办公工作区 Shell Hook 的数据库和
-Pre/Post 状态使用系统用户默认的 `~/.tokenless`，或 `TOKENLESS_DATA_DIR` 指定的
-有效绝对路径；`$HOME` 不会改变默认目录。路径无效时原样放行，不创建状态。
-已有工作区数据库不会自动迁移。
-Shell 沙箱限制可能导致 RTK 统计和执行回执无法保存，但命令和宿主 Hook 压缩仍可正常工作。
-安装/检测输出会说明这一限制及当前进程的数据目录，不执行沙箱可写性检测。
-RTK 原生数据库保留自身的路径配置。
+统计归属为 `qwenwork`。工作区 Shell Hook 的数据库使用系统用户的 `~/.tokenless`，
+或 `TOKENLESS_DATA_DIR` 指定的有效绝对路径。仅用于恢复的 `PreToolUse` Hook 将独立的
+`tokenless retrieve <hash>` 命令转发给插件自带的 CLI（如果存在），并以只读方式打开同一份 Stash。
 
 运行 `anolisa install tokenless` 后，退出千问办公，再显式旁加载插件：
 
@@ -422,7 +431,7 @@ CLI 管理的副本使用 `anolisa adapter disable tokenless qwenwork` 卸载。
 QwenPaw 适配器是一个原生 QwenPaw 插件：`plugin.py` 通过 `api.register_middleware` 注册
 AgentScope 中间件，通过 `api.register_tool` 注册 `tokenless_retrieve` 工具，并直接调用进程内的
 `anolisa_tokenless.TokenlessSdk`。`on_model_call` 压缩工具 Schema，`on_acting` 在 QwenPaw 审批之后
-用 RTK 改写 `execute_shell_command` 的输入，并替换 QwenPaw 内置工具结果中的文本块（文件读取类工具和内置表之外的工具原样透传）。
+用 RTK 改写 `execute_shell_command` 的输入，并默认按 `api_response` 替换工具结果中的文本块（覆盖其余内置工具、MCP 工具、Skill 与自定义插件工具；显式的文件读取、媒体查看与上下文回溯内置工具原样透传）。
 
 ```bash
 make qwenpaw-install
@@ -441,9 +450,11 @@ make qwenpaw-install
 
 ### DeepSeek Harness 插件
 
-DSH 原生 Bundle 通过 `tools/post-execute` 把可替换的单文本工具结果交给 Tokenless
-PostTool Core。内容检测、JSON 格式压紧、TOON 选择、最终接受和环境错误诊断均由 Core
-负责。缩减结果包含 Retrieve Marker 时，模型可以通过已有 Shell Tool 执行其中的
+DSH 原生 Bundle 默认关闭 PreTool RTK（`rtkEnabled: false`），设置 `rtkEnabled: true` 可按需
+开启阻止后建议式重试；在 `tools/post-execute` 阶段把可替换的单文本工具结果——以及非 `isError`、
+无 signal、未超时的可替换结构化命令失败结果——连同 `exit_code` 交给 Tokenless
+PostTool Core。内容检测、JSON 格式压紧、错误日志压缩、TOON 选择与最终接受均由 Core
+负责；环境错误归因已下线，压缩开启且失败结果可替换时只返回优化后的输出。缩减结果包含 Retrieve Marker 时，模型可以通过已有 Shell Tool 执行其中的
 `tokenless retrieve` 命令。Adapter 从 `exec.arguments.command` 检查成功执行的单条恢复命令，
 并让其结果绕过 Core 压缩、原样返回。只有裸 `tokenless` 能从 Shell 的 `PATH` 解析到
 `tokenlessBin` 或 `TOKENLESS_BIN` 为 Core 选中的同一个可执行文件时，Adapter 才启用可恢复压缩；
@@ -625,6 +636,14 @@ tokenless stats diff --session <session-id>
 tokenless stats diff --session <session-id> --tool-use-id <tool-use-id>
 tokenless stats diff 42 --json
 ```
+
+摘要中的压缩节省量只覆盖选中的最新记录（默认最多 10,000 条），并排除 dry-run。
+如果窗口未覆盖全部存储记录，则省略取回成本和净节省量，避免把全历史取回成本
+错误归入有限窗口。文本输出会说明原因；JSON 新增 `summary_scope`，包含
+`records_selected`、`records_total` 和 `complete`，这些条数在排除 dry-run 前统计。
+完整窗口仍提供取回成本和净节省量。记录、条数与成本来自同一 SQLite 读取快照，
+无需迁移已存储的数据。
+
 
 `stats summary --limit` 必须为正整数；`--limit 0` 会在解析阶段被拒绝。
 `--compare` 在任一 Session 没有记录时失败，而不是报告 0% 节省。Session

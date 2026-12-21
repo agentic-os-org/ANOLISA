@@ -6,6 +6,8 @@ mod common;
 #[path = "support/http.rs"]
 mod http;
 
+#[path = "support/stage.rs"]
+mod stage;
 #[path = "support/store.rs"]
 mod store;
 use std::collections::BTreeMap;
@@ -241,7 +243,10 @@ fn ready(revision: u32, attempts: u32, _is_update: bool) -> ReconcileRecord {
                 spec: spec(revision),
                 status: (BindingStatus::Ready).into(),
             };
-            binding.status.error = None;
+            binding.status.deployments = vec![stage::stage(
+                &prepared(revision).target.route,
+                Some(asc_policy_types::binding::DeployStatus::Succeeded),
+            )];
             binding
         },
 
@@ -453,6 +458,12 @@ fn real_http_partial_update_retry_cleans_old_once_and_reuses_new_request() {
                     FailureKind::Retryable,
                     "AGENTSIGHT_ENFORCER_UNAVAILABLE",
                 ));
+                binding.status.deployments = vec![stage::stage(
+                    &prepared(8).target.route,
+                    Some(asc_policy_types::binding::DeployStatus::Unknown {
+                        error: binding.status.error.clone(),
+                    }),
+                )];
                 binding
             },
 
@@ -577,6 +588,8 @@ fn result_storage_failure_retains_success_without_repeating_http() {
     );
     let mut expected = ready(7, 1, false);
     expected.binding.status.phase = BindingStatus::Applying;
+    expected.binding.status.deployments[0].deploy =
+        Some(asc_policy_types::binding::DeployStatus::Unknown { error: None });
     expected.status_version = 2;
     expected.deployments = vec![deployment(7, Presence::Unknown, None)];
     assert_eq!(repo.read(&id).unwrap(), Some(expected));

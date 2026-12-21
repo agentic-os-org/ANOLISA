@@ -15,6 +15,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::os::fd::AsFd;
 
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
 use crate::service::MemoryService;
@@ -80,6 +81,16 @@ pub struct Task {
     /// Detailed context / notes (markdown body).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub context: String,
+}
+
+/// Clamp a caller-supplied progress percentage into the documented 0..=100 range.
+///
+/// The MCP layer receives the value as a `u32` (JSON numbers are unsigned
+/// there) while the task file stores a `u8`. Narrowing with a bare `as u8`
+/// wraps instead of saturating — `256` would become `0` and `300` would
+/// become `44` — so clamp before narrowing.
+pub(crate) fn clamp_progress(progress: u32) -> u8 {
+    progress.min(100) as u8
 }
 
 /// Summary of a task for list display (no context body).
@@ -204,13 +215,7 @@ fn validate_task_id(id: &str) -> Result<()> {
 
 /// Parse a task from markdown content with YAML frontmatter.
 fn parse_task(content: &str) -> Result<Task> {
-    // Split frontmatter and body.
-    let (frontmatter, body) = content
-        .strip_prefix("---\n")
-        .and_then(|rest| {
-            rest.find("\n---\n")
-                .map(|pos| (&rest[..pos], &rest[pos + 5..]))
-        })
+    let (frontmatter, body) = super::frontmatter::split_task(content)
         .ok_or_else(|| MemoryError::Other("invalid task file: missing frontmatter".into()))?;
 
     // Parse frontmatter as YAML (using serde_yaml via serde_json roundtrip).
@@ -256,7 +261,12 @@ fn parse_task(content: &str) -> Result<Task> {
                         _ => TaskStatus::InProgress,
                     };
                 }
-                "progress" => task.progress = value.parse().unwrap_or(0),
+                // `progress` is a percentage: clamp to the 0..=100 range the
+                // save path enforces, so a hand-edited (or model-written)
+                // frontmatter cannot resurrect an out-of-range value. Parse
+                // as `u32` first: `u8` would reject `300` outright and fall
+                // back to 0 instead of saturating at 100.
+                "progress" => task.progress = value.parse::<u32>().map(clamp_progress).unwrap_or(0),
                 "created_at" => task.created_at = value,
                 "updated_at" => task.updated_at = value,
                 _ => {}
@@ -287,7 +297,7 @@ fn load_all_tasks(svc: &MemoryService) -> Result<Vec<Task>> {
 
     let entries = match std::fs::read_dir(svc.mount.root.join(tasks_path)) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(tasks),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
 
@@ -307,18 +317,43 @@ fn load_all_tasks(svc: &MemoryService) -> Result<Vec<Task>> {
             _ => {}
         }
         let rel = std::path::Path::new(TASKS_DIR).join(entry.file_name());
+        // The file name is the id every other task tool addresses; frontmatter
+        // is not. Deriving it here keeps the listing to ids that resume, close
+        // and save accept, so a planted file cannot advertise an id the
+        // documented flow cannot reach. Validate before the read: a name that
+        // can never be listed is not worth opening.
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            tracing::warn!(
+                "skipping task file with a non-UTF-8 name: {:?}",
+                entry.file_name()
+            );
+            continue;
+        };
+        if let Err(err) = validate_task_id(stem) {
+            tracing::warn!(
+                "skipping task file whose name is not a valid task id: {} ({err})",
+                entry.file_name().to_string_lossy()
+            );
+            continue;
+        }
         let content = match crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), &rel) {
             Ok(c) => c,
             Err(_) => continue,
         };
-        if let Ok(task) = parse_task(&content) {
-            tasks.push(task);
-        }
+        let Ok(mut task) = parse_task(&content) else {
+            continue;
+        };
+        task.id = stem.to_string();
+        tasks.push((parse_created_at(&task.updated_at), task));
     }
 
-    // Sort by updated_at descending (most recent first).
-    tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(tasks)
+    tasks.sort_by(|(left_time, left), (right_time, right)| {
+        compare_created_at_descending(
+            (left_time, &left.updated_at, &left.id),
+            (right_time, &right.updated_at, &right.id),
+        )
+    });
+    Ok(tasks.into_iter().map(|(_, task)| task).collect())
 }
 
 /// Save a task to the tasks/ directory. Task IO is anchored to the mount's
@@ -353,7 +388,13 @@ fn read_task(svc: &MemoryService, id: &str) -> Result<Task> {
     validate_task_id(id)?;
     let rel = std::path::Path::new(TASKS_DIR).join(format!("{id}.md"));
     let content = crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), &rel)?;
-    parse_task(&content)
+    let mut task = parse_task(&content)?;
+    // The file name is the id every task tool addresses. A frontmatter id
+    // naming a different task must not survive the read: close and save key
+    // their write on it, so keeping it would write to a file the listing
+    // never advertised and fork the task in two.
+    task.id = id.to_string();
+    Ok(task)
 }
 
 /// Whether a task file exists, without following symlinks: a symlinked
@@ -669,6 +710,109 @@ mod tests {
     }
 
     #[test]
+    fn export_crlf_task_keeps_fields_and_context_separate() {
+        use crate::tools::memory_export::{ExportFilter, memory_export};
+
+        let (_tmp, svc) = setup();
+        let header = "---\r\nid: release\r\nstatus: blocked\r\nprogress: 65\r\n---\r\n";
+        let body = "First line\r\n---\r\nSecond line\r\n";
+        let content = format!("{header}{body}");
+        svc.write("tasks/release.md", &content, false).unwrap();
+        svc.write("notes/release.md", &content, false).unwrap();
+
+        let archive: serde_json::Value =
+            serde_json::from_str(&memory_export(&svc, &ExportFilter::default()).unwrap()).unwrap();
+        let task = &archive["tasks"][0];
+        assert_eq!(task["frontmatter"]["id"], "release");
+        assert_eq!(task["frontmatter"]["status"], "blocked");
+        assert_eq!(task["frontmatter"]["progress"], "65");
+        assert_eq!(task["content"], body);
+        let note = archive["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "notes/release.md")
+            .unwrap();
+        assert_eq!(note["content"], content);
+    }
+
+    #[test]
+    fn crlf_task_stays_listed_and_resumable() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Release checklist",
+            Some("blocked"),
+            Some(65),
+            Some(vec!["Check logs".into()]),
+            None,
+            None,
+            None,
+            Some("First line\nSecond line"),
+            Some("release"),
+        )
+        .unwrap();
+        let path = svc.mount.root.join("tasks/release.md");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, saved.replace('\n', "\r\n")).unwrap();
+
+        let listed = memory_task_list(&svc, Some("blocked")).unwrap();
+        let tasks: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(tasks[0]["id"], "release");
+        assert_eq!(tasks[0]["progress"], 65);
+        let resumed = memory_task_resume(&svc, "release").unwrap();
+        assert!(resumed.contains("blocked — 65%"));
+        assert!(resumed.contains("Check logs"));
+        assert!(resumed.contains("First line\r\nSecond line"));
+        memory_task_close(&svc, "release", Some("Shipped")).unwrap();
+        let done = memory_task_list(&svc, Some("done")).unwrap();
+        assert!(done.contains("release"));
+        let closed = memory_task_resume(&svc, "release").unwrap();
+        assert!(closed.contains("First line\r\nSecond line"));
+        assert!(closed.contains("**Closed**: Shipped"));
+    }
+
+    #[test]
+    fn update_crlf_task_with_utf8_bom_preserves_existing_fields() {
+        let (_tmp, svc) = setup();
+        svc.write(
+            "tasks/release.md",
+            "\u{feff}---\r\nid: release\r\nstatus: blocked\r\n---\r\nFirst\r\nSecond\r\n",
+            false,
+        )
+        .unwrap();
+        memory_task_save(
+            &svc,
+            "Release",
+            None,
+            Some(80),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("release"),
+        )
+        .unwrap();
+        let updated = read_task(&svc, "release").unwrap();
+        assert_eq!(updated.progress, 80);
+        assert_eq!(updated.status, TaskStatus::Blocked);
+        assert!(updated.context.contains("First\r\nSecond\r\n"));
+    }
+
+    #[test]
+    fn task_fences_accept_mixed_endings_but_require_complete_lines() {
+        for header in ["---\ntitle: Plan\r\n---\r\n", "---\r\ntitle: Plan\n---\n"] {
+            let body = "context\r\n---\nnext section\n";
+            let task = parse_task(&format!("{header}{body}")).unwrap();
+            assert_eq!(task.title, "Plan");
+            assert_eq!(task.context, body);
+        }
+        assert!(parse_task("---\r\ntitle: Plan\r\n---extra\r\n").is_err());
+        assert!(parse_task("---\r\ntitle: Plan\r\n").is_err());
+    }
+
+    #[test]
     fn list_tasks_filters_active() {
         let (_tmp, svc) = setup();
         // Create two tasks.
@@ -689,6 +833,37 @@ mod tests {
         // List done (should be empty JSON array, per documented schema).
         let list_done = memory_task_list(&svc, Some("done")).unwrap();
         assert_eq!(list_done, "[]");
+    }
+
+    #[test]
+    fn list_tasks_orders_updates_by_instant_before_text_and_id() {
+        let (_tmp, svc) = setup();
+        for (id, updated) in [
+            ("old", "2026-12-02T09:00:00+08:00"),
+            ("recent", "2026-12-02T02:00:00Z"),
+            ("b", "2026-12-02T02:00:00.250Z"),
+            ("a", "2026-12-02T02:00:00.250Z"),
+            ("unknown", "yesterday"),
+        ] {
+            svc.write(
+                &format!("tasks/{id}.md"),
+                &format!("---\nstatus: blocked\nupdated_at: {updated}\n---\n\nPlan\n"),
+                false,
+            )
+            .unwrap();
+        }
+        for filter in [None, Some("blocked")] {
+            let listed = memory_task_list(&svc, filter).unwrap();
+            let rows: serde_json::Value = serde_json::from_str(&listed).unwrap();
+            let ids: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["a", "b", "recent", "old", "unknown"]);
+            assert_eq!(rows[3]["updated_at"], "2026-12-02T09:00:00+08:00");
+        }
     }
 
     #[test]
@@ -851,6 +1026,75 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_task_uses_the_file_name_as_its_id() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Planted task",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("claimed-id"),
+        )
+        .unwrap();
+        let tasks_dir = svc.mount.root.join(TASKS_DIR);
+        std::fs::rename(
+            tasks_dir.join("claimed-id.md"),
+            tasks_dir.join("real-id.md"),
+        )
+        .unwrap();
+
+        // Keeping the frontmatter id here would make close and save write to
+        // claimed-id.md while the listing advertises real-id, forking the task
+        // into two files.
+        let task = read_task(&svc, "real-id").unwrap();
+        assert_eq!(task.id, "real-id");
+    }
+
+    #[test]
+    fn task_listing_derives_the_id_from_the_file_name() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Planted task",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("claimed-id"),
+        )
+        .unwrap();
+
+        // Rename the file: the frontmatter still claims `claimed-id`, while the
+        // only id the other tools would look up is the file name.
+        let tasks_dir = svc.mount.root.join(TASKS_DIR);
+        std::fs::rename(
+            tasks_dir.join("claimed-id.md"),
+            tasks_dir.join("real-id.md"),
+        )
+        .unwrap();
+
+        // A file whose stem is not a valid id cannot be addressed at all, so it
+        // must not be listed either.
+        std::fs::write(tasks_dir.join("bad.id.md"), "---\nid: bad.id\n---\n").unwrap();
+
+        let tasks = load_all_tasks(&svc).unwrap();
+        assert_eq!(tasks.len(), 1, "only the addressable task is listed");
+        assert_eq!(
+            tasks[0].id, "real-id",
+            "the listed id must be one that resume, close and save accept"
+        );
+        assert!(memory_task_resume(&svc, &tasks[0].id).is_ok());
+    }
+
+    #[test]
     fn task_save_creates_when_explicit_id_missing() {
         let (_tmp, svc) = setup();
         // Explicit id that does not yet exist must create, not NotFound.
@@ -871,5 +1115,41 @@ mod tests {
 
         let resume = memory_task_resume(&svc, "custom-id-42").unwrap();
         assert!(resume.contains("Brand new task"));
+    }
+
+    /// `progress` is documented as a percentage, so every entry point has to
+    /// saturate at 100 instead of wrapping. The MCP layer receives a `u32`
+    /// and narrows it to the `u8` the task file stores; a bare `as u8`
+    /// would turn `256` into `0` and `300` into `44`.
+    #[test]
+    fn progress_is_clamped_instead_of_wrapping() {
+        assert_eq!(clamp_progress(0), 0);
+        assert_eq!(clamp_progress(50), 50);
+        assert_eq!(clamp_progress(100), 100);
+        assert_eq!(clamp_progress(101), 100);
+        // The wrapping cases: `256 as u8 == 0`, `300 as u8 == 44`.
+        assert_eq!(clamp_progress(256), 100);
+        assert_eq!(clamp_progress(300), 100);
+        assert_eq!(clamp_progress(u32::MAX), 100);
+    }
+
+    /// The frontmatter is written by the agent (and can be hand-edited), so
+    /// the parse path has to enforce the same range the save path does —
+    /// otherwise a stored `progress: 150` resurfaces as "150%".
+    #[test]
+    fn parse_task_clamps_an_out_of_range_progress() {
+        let md = "---\nid: t-range\ntitle: Range\nstatus: in-progress\nprogress: 150\ncreated_at: 2026-06-11T10:00:00Z\nupdated_at: 2026-06-11T12:00:00Z\n---\n\nbody\n";
+        let parsed = parse_task(md).unwrap();
+        assert_eq!(parsed.progress, 100);
+
+        // A value above the u8 range still saturates instead of failing over.
+        let md_big = "---\nid: t-range\ntitle: Range\nstatus: in-progress\nprogress: 300\ncreated_at: 2026-06-11T10:00:00Z\nupdated_at: 2026-06-11T12:00:00Z\n---\n\nbody\n";
+        let parsed_big = parse_task(md_big).unwrap();
+        assert_eq!(parsed_big.progress, 100);
+
+        // A value that is not a number at all falls back to 0, as before.
+        let md_nan = "---\nid: t-range\ntitle: Range\nstatus: in-progress\nprogress: abc\ncreated_at: 2026-06-11T10:00:00Z\nupdated_at: 2026-06-11T12:00:00Z\n---\n\nbody\n";
+        let parsed_nan = parse_task(md_nan).unwrap();
+        assert_eq!(parsed_nan.progress, 0);
     }
 }

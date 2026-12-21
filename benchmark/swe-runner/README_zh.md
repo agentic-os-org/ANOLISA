@@ -144,9 +144,9 @@ swe-runner
 
 | 别名 | HuggingFace 数据集 |
 |---|---|
-| `lite` | `princeton-nlp/SWE-bench_Lite` |
-| `verified` | `princeton-nlp/SWE-bench_Verified` |
-| `full` | `princeton-nlp/SWE-bench` |
+| `lite` | `SWE-bench/SWE-bench_Lite` |
+| `verified` | `SWE-bench/SWE-bench_Verified` |
+| `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
 也可以传入自定义 HuggingFace dataset path：
@@ -169,6 +169,8 @@ swe-runner run \
 1. `--instance-id` 或 `--instances-file`
 2. `--filter`
 3. `--slice`
+
+命令行会在检查智能体环境或加载数据集之前，验证 `--filter` 中的 Python 正则表达式语法。
 
 示例：
 
@@ -212,6 +214,9 @@ result 文件的实例。需要重新运行时使用：
 swe-runner run --agent cosh --subset lite --redo
 ```
 
+重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
+条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
+
 ### Docker registry
 
 如果需要从指定 registry 拉取 SWE-bench 镜像，可以使用
@@ -228,6 +233,12 @@ swe-runner run \
 ### Prompt 资源目录
 
 `--use-skill` 和 `--per-case-prompt` 互斥。两者都通过用户指定目录匹配资源。
+
+Run settings 会展开 `output.output_dir`、`agent.skills_dir` 和
+`agent.prompts_dir` 中的 `~/` 等用户主目录前缀。`run` 命令的 `--output`、
+`--skills-dir` 和 `--prompts-dir` 也接受加引号的主目录路径，profile、日志、
+结果和 guidance 会使用相同的展开路径。相对路径仍以工作目录为基准，
+名称内部的 tilde 字符保持字面含义。
 
 #### Skill
 
@@ -311,8 +322,8 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 | `--subset, -s` | `lite` | 数据集别名或 HuggingFace dataset path |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，run 结果写入其 `run/` 子目录 |
-| `--timeout` | `1200` | 单实例 agent 超时时间，单位秒 |
-| `--step-limit` | `0` | 最大步骤数；`0` 表示不限制。当前 `cosh` 会映射为 CLI turn limit |
+| `--timeout` | `1200` | 单实例 agent 超时时间，单位秒，必须为正数 |
+| `--step-limit` | `0` | 非负的最大步骤数；`0` 表示不限制。当前 `cosh` 会映射为 CLI turn limit |
 | `--slice` | 无 | 实例切片，如 `0:10`、`10:`、`:5` |
 | `--filter` | 无 | 实例 ID 正则过滤 |
 | `--instance-id, -i` | 无 | 指定实例 ID，多个用逗号分隔 |
@@ -325,11 +336,17 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 | `--prompts-dir` | 无 | per-instance prompt 资源根目录 |
 | `--tokenless` | `false` | 启用 tokenless/rtk 注入，当前仅 `openclaw` 支持 |
 | `--redo` | `false` | 重新运行已经有 result 文件的实例 |
+| `--retry-failed` | `false` | 重试已有的失败运行并运行新实例，保留已有的成功运行 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |
 
 所选批次的 `instance_id` 必须唯一。由于工作区和输出路径按 ID 组织，重复
 ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和直接调用
 `run_batch` 的方式。
+
+默认续跑会跳过所有具有可读 result 文件的实例。`--retry-failed` 仅跳过
+`success: true` 的结果，因此准备失败、agent 失败或缺少成功标记的实例都会
+重试。运行成功表示 agent 完成并生成补丁，并不表示评估器已通过该补丁。
+`--retry-failed` 与 `--redo` 互斥。
 
 ## Agent adapter
 
@@ -379,6 +396,15 @@ OpenClaw profile、session 和 sandbox agent。
 `evaluate` 封装 SWE-bench 官方 evaluation 流程。它读取 `preds.json` 中
 非空的 `model_patch`，并只评估这些实例。
 
+重新评测时，工具会用本次规范化预测的 SHA-256 校验已有快照。如果快照内容已变化，
+`evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
+可以用 `--output` 指向新目录继续评测，再核查旧快照。
+
+复用 `--run-id` 时，已完成实例的补丁必须保持不变。SWE-bench 会跳过已有
+`report.json` 的实例，因此工具在发布新预测之前，会逐字节比对这些实例的
+`patch.diff` 和本次补丁。如果内容不符或无法核验，请使用新的 `--run-id`
+评测，以免覆盖原有结果。没有报告的实例仍可继续评测。
+
 默认评估：
 
 ```bash
@@ -395,8 +421,13 @@ swe-runner evaluate \
   --workers 4
 ```
 
-`evaluate` 的 `--subset` 只接受 `lite`、`verified`、`full`、`multilingual`
-四个内置别名。
+`evaluate` 的 `--subset` 接受 `lite`、`verified`、`full`、`multilingual`
+四个内置别名，也接受 Hugging Face 数据集 ID 或本地数据集路径。使用 Hub
+数据集时，给 `run` 和 `evaluate` 传入相同的 `--subset` 值，例如
+`--subset your-org/your-swe-dataset`。
+
+`evaluate` 会跳过空白或为 `null` 的 `model_patch`。
+如果没有可评估的补丁，命令会在调用 SWE-bench 前报告输入错误。
 
 如果要本地构建 evaluation 镜像，使用：
 
@@ -409,7 +440,7 @@ swe-runner evaluate --namespace none
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
 | `--predictions, -p` | `./output/run/preds.json` | 预测文件 |
-| `--subset, -s` | `lite` | 评估数据集：`lite` / `verified` / `full` / `multilingual` |
+| `--subset, -s` | `lite` | 内置别名、自定义数据集 ID 或数据集路径 |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，评估结果写入其 `evaluate/` 子目录 |
 | `--workers, -w` | `4` | SWE-bench evaluation 并发数 |
@@ -423,10 +454,24 @@ swe-runner evaluate --namespace none
 
 `analyze-traces` 会读取 trace JSON，导出 per-trace 明细、per-case 汇总和
 详细指标 CSV。它也可以根据 `run_metadata.json` 和 OpenClaw profiles 自动
-从 session JSONL 补录 trace。
+从 session JSONL 补录 trace。补录前会逐个检查选中的 profile。任何 profile
+只有 SQLite transcript 而没有 session JSONL 时，补录会报错并提示使用 SQLite
+reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 
-多个 recorder 并发记录同一实例时会独占创建不同的 `traceN.json` 文件；
-即使其他写入者选择了相同编号，也不会覆盖已有 trace。
+如果 OpenClaw JSONL 记录超出 Python 的整数转换或 JSON 嵌套深度限制，
+读取器会记录文件名和记录序号，跳过该条记录并继续读取。被跳过的轮次不计入
+报告，比较 token 总量前请先检查这些警告。
+
+多个 recorder 并发记录同一实例时，各自将完整的会话发布为独立编号的 `traceN.json`。
+分析可以与记录同时运行，读到的编号文件都已写完并关闭。文件系统不支持硬链接时，
+并发写入同一目录的 recorder 应使用相同版本，以便按同一规则预留文件编号。
+
+每个实例在 `trace_details/` 下各有一份 CSV。多个实例 ID 映射到同一文件名时，
+优先保留无需替换字符的 ID，重名文件加上 `~2` 等数字后缀。可用第一列的原始
+实例 ID 匹配对应的汇总行。
+
+工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
+tokenizer 标记按普通文本计数。
 
 分析已有 trace：
 
@@ -458,7 +503,7 @@ swe-runner analyze-traces \
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | trace JSON 根目录 |
 | `--output, -o` | `./output` | 输出根目录 |
-| `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)` |
+| `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)`。正常运行和预演都会在写入日志或采集 trace 前拒绝无效值。 |
 | `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录 |
 | `--start` | 无 | 补录窗口开始时间，ISO-8601 或 epoch |
 | `--end` | `now` | 补录窗口结束时间 |
@@ -477,7 +522,7 @@ output/
 │   ├── results/
 │   │   └── <instance_id>.json
 │   ├── input-manifests/
-│   │   └── <instance_id>/input_manifest.json
+│   │   └── instance-<prefix>--<id-sha256>/input_manifest.json
 │   ├── openclaw-profiles/
 │   │   └── <instance_id>/
 │   ├── openclaw-errors/
@@ -507,6 +552,11 @@ output/
 | `run/results/*.json` | 单实例运行摘要，成功失败都会写入 |
 | `run/run_metadata.json` | 本次 run 的时间、agent、worker、实例和 metadata mapping |
 | `run/input-manifests/*/input_manifest.json` | 单实例输入快照，包含数据集行、settings、prompt hash、资源文件记录和 runner 信息 |
+
+manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256。不同 ID 即使规范化显示名
+相同或仅大小写不同，也保持不同路径；payload 仍保留精确 ID。应使用记录的
+`input_manifest_path` / `manifest_path` 定位文件。新写入采用此规则，旧记录路径仍有效，
+不会自动删除既有目录。
 | `run/openclaw-profiles/` | OpenClaw local 每实例 profile 和 session 产物 |
 | `run/openclaw-errors/*.log` | OpenClaw local 非零退出时的 stdout/stderr |
 | `run/openclaw-tokenless-evidence/*.json` | `--tokenless` 运行的配置和运行期证据摘要 |

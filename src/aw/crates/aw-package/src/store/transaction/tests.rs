@@ -390,6 +390,35 @@ fn cleanup_retry_keeps_unknown_files_without_losing_its_recovery_path() {
 }
 
 #[test]
+fn competing_first_install_discards_only_its_own_staging_directory() {
+    let fixture = Fixture::new();
+    let changes = fixture.changes(false);
+    let paths = &fixture.paths;
+    assert!(prepare::initialize(paths, &changes).unwrap());
+    let root = fs::directory_identity(&paths.root).unwrap();
+    let database = fs::identity(&paths.installed()).unwrap();
+    let sibling = fixture.root.join(".local-database-init-other");
+    fixture.directory(&sibling);
+
+    // The second initializer already observed a missing root before the first rename.
+    prepare::publish_empty_database(paths).unwrap();
+    assert_eq!(fs::directory_identity(&paths.root).unwrap(), root);
+    assert_eq!(fs::identity(&paths.installed()).unwrap(), database);
+    let _lock = fs::lock(&paths.root.join("lock"), false).unwrap();
+    let stages: Vec<_> = fs::entries(&fixture.root)
+        .unwrap()
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b".local-database-init-")
+        })
+        .collect();
+    assert_eq!(stages, [sibling]);
+}
+
+#[test]
 fn system_database_permissions_allow_readers_without_exposing_journals() {
     let fixture = Fixture::new();
     let mut paths = DatabasePaths::system();

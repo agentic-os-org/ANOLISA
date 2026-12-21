@@ -3,6 +3,7 @@
 # Usage: ./test-module.sh <module_name> [module_params...]
 # Example: ./test-module.sh hello_module
 #          ./test-module.sh param_module greeting="Welcome" repeat_count=3
+#          ./test-module.sh param_module 'greeting=Hello World' 'pattern=*'
 
 set -e
 
@@ -14,8 +15,35 @@ NC='\033[0m'
 
 # Parse arguments
 MODULE_NAME="${1:?Usage: $0 <module_name> [module_params...]}"
+if [[ ! "$MODULE_NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo -e "${RED}✗ Invalid module name: $MODULE_NAME${NC}" >&2
+    exit 1
+fi
+# Kbuild normalizes dashes in loaded names, but the .ko filename keeps them.
+KERNEL_MODULE_NAME="${MODULE_NAME//-/_}"
 shift
-MODULE_PARAMS="$*"
+# Keep the parameters as separate arguments. Joining them into a string and
+# re-expanding it would word-split values containing spaces and glob-expand
+# values containing *, ? or [] against the current directory.
+MODULE_PARAMS=("$@")
+
+# Filter dmesg by bounded module token before tail so unrelated kernel log
+# bursts do not hide module diagnostics or match similarly named modules.
+print_recent_dmesg() {
+    local tail_lines="$1"
+    local token_re matches
+    if [ "$KERNEL_MODULE_NAME" != "$MODULE_NAME" ]; then
+        token_re="(${MODULE_NAME}|${KERNEL_MODULE_NAME})"
+    else
+        token_re="$MODULE_NAME"
+    fi
+    matches="$(dmesg | grep -i -E -- "(^|[^[:alnum:]_-])${token_re}([^[:alnum:]_-]|$)" | tail -n "$tail_lines" || true)"
+    if [ -n "$matches" ]; then
+        printf '%s\n' "$matches"
+    else
+        echo "No logs found"
+    fi
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(dirname "$SCRIPT_DIR")"
@@ -39,8 +67,8 @@ echo "========================================"
 echo ""
 echo "Module: $MODULE_NAME"
 echo "Path:   $MODULE_FILE"
-if [ -n "$MODULE_PARAMS" ]; then
-    echo "Params: $MODULE_PARAMS"
+if [ "${#MODULE_PARAMS[@]}" -gt 0 ]; then
+    echo "Params: ${MODULE_PARAMS[*]}"
 fi
 echo ""
 
@@ -67,19 +95,29 @@ echo ""
 
 # Check if module is already loaded
 echo -e "${BLUE}Step 2: Check Existing Module${NC}"
-if lsmod | grep -q "^${MODULE_NAME}"; then
+# Match the exact module name in lsmod output: the first column is the
+# module name followed by whitespace, so a longer module whose name starts
+# with this one (hello_module2 vs hello_module) must not be confused with it.
+if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
     echo -e "${YELLOW}⚠${NC} Module is already loaded, unloading..."
-    rmmod "$MODULE_NAME" 2>/dev/null || true
+    if ! rmmod "$MODULE_NAME"; then
+        echo -e "${RED}✗${NC} Failed to unload existing module: $MODULE_NAME" >&2
+        exit 1
+    fi
     sleep 1
+    if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+        echo -e "${RED}✗${NC} Module is still loaded after unload attempt: $MODULE_NAME" >&2
+        exit 1
+    fi
 fi
 echo -e "${GREEN}✓${NC} Module is not loaded"
 echo ""
 
 # Load module
 echo -e "${BLUE}Step 3: Loading Module${NC}"
-if [ -n "$MODULE_PARAMS" ]; then
-    echo "Loading with parameters: $MODULE_PARAMS"
-    insmod "$MODULE_FILE" $MODULE_PARAMS
+if [ "${#MODULE_PARAMS[@]}" -gt 0 ]; then
+    echo "Loading with parameters: ${MODULE_PARAMS[*]}"
+    insmod "$MODULE_FILE" "${MODULE_PARAMS[@]}"
 else
     insmod "$MODULE_FILE"
 fi
@@ -88,9 +126,9 @@ echo ""
 
 # Verify module is loaded
 echo -e "${BLUE}Step 4: Verify Module Loaded${NC}"
-if lsmod | grep -q "^${MODULE_NAME}"; then
+if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
     echo -e "${GREEN}✓${NC} Module is loaded"
-    lsmod | grep "^${MODULE_NAME}"
+    lsmod | grep "^${KERNEL_MODULE_NAME} "
 else
     echo -e "${RED}✗${NC} Module failed to load"
     exit 1
@@ -115,7 +153,7 @@ echo ""
 
 # View kernel logs
 echo -e "${BLUE}Step 6: Kernel Logs (dmesg)${NC}"
-dmesg | tail -10 | grep -i "$MODULE_NAME" || echo "No logs found"
+print_recent_dmesg 10
 echo ""
 
 # Test duration
@@ -132,7 +170,7 @@ echo ""
 
 # Verify module is unloaded
 echo -e "${BLUE}Step 9: Verify Module Unloaded${NC}"
-if lsmod | grep -q "^${MODULE_NAME}"; then
+if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
     echo -e "${RED}✗${NC} Module failed to unload"
     exit 1
 else
@@ -142,7 +180,7 @@ echo ""
 
 # Final kernel logs
 echo -e "${BLUE}Step 10: Final Kernel Logs${NC}"
-dmesg | tail -5 | grep -i "$MODULE_NAME" || echo "No logs found"
+print_recent_dmesg 5
 echo ""
 
 # Summary

@@ -108,6 +108,13 @@ if [[ -z "$TOKENLESS_BIN" && ! -f "$SRCDIR/Cargo.toml" ]]; then
     exit 1
 fi
 
+# Reject conflicts before building, writing either file or calling Codex.
+if [[ -n "$CODEX_BIN" && -n "$MARKETPLACE_DIR" ]] &&
+        ! codex_marketplace_compatible "$MARKETPLACE_DIR" "$PLUGIN_SRC"; then
+    echo "[tokenless] Conflicting Codex marketplace at $MARKETPLACE_DIR. Back it up and move it aside before retrying." >&2
+    exit 1
+fi
+
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 if [ "$DRY_RUN" = "1" ]; then
     # Preview before the first write, in the order the real path acts and only
@@ -125,8 +132,11 @@ if [ "$DRY_RUN" = "1" ]; then
         echo "DRY-RUN: neither HOME nor XDG_DATA_HOME is set, so the registration and the marketplace directory are both skipped"
     elif [[ -n "$CODEX_BIN" ]]; then
         echo "DRY-RUN: mkdir -p ${AGENTS_DIR}"
-        echo "DRY-RUN: ln -sfn ${PLUGIN_SRC} ${PLUGIN_LINK}"
-        echo "DRY-RUN: write ${AGENTS_DIR}/marketplace.json"
+        [[ -L "$PLUGIN_LINK" ]] || echo "DRY-RUN: ln -s ${PLUGIN_SRC} ${PLUGIN_LINK}"
+        if [[ ! -e "$AGENTS_DIR/marketplace.json" ]]; then
+            echo "DRY-RUN: write ${AGENTS_DIR}/marketplace.json"
+            echo "DRY-RUN: record manifest ownership with a hard link at ${AGENTS_DIR}/.tokenless-manifest"
+        fi
         echo "DRY-RUN: ${CODEX_BIN} plugin marketplace remove ${MARKETPLACE_NAME} (only when it is already registered)"
         echo "DRY-RUN: ${CODEX_BIN} plugin marketplace add ${MARKETPLACE_DIR}"
         echo "DRY-RUN: ${CODEX_BIN} plugin add tokenless@${MARKETPLACE_NAME}"
@@ -171,36 +181,17 @@ if [[ -z "$MARKETPLACE_DIR" ]]; then
     exit 0
 fi
 mkdir -p "$AGENTS_DIR"
-
-# Symlink plugin at marketplace root (codex resolves plugin paths relative to
-# the marketplace root, not the manifest file).
-if [[ ! -L "$PLUGIN_LINK" ]] || [[ "$(readlink "$PLUGIN_LINK")" != "$PLUGIN_SRC" ]]; then
-    rm -f "$PLUGIN_LINK"
-    ln -sfn "$PLUGIN_SRC" "$PLUGIN_LINK"
+if [[ ! -L "$PLUGIN_LINK" ]]; then
+    ln -s "$PLUGIN_SRC" "$PLUGIN_LINK"
 fi
-
-# 2b. Write marketplace.json at .agents/plugins/marketplace.json
-cat > "$AGENTS_DIR/marketplace.json" <<JSON
-{
-    "name": "${MARKETPLACE_NAME}",
-    "interface": {
-        "displayName": "ANOLISA Tokenless"
-    },
-    "plugins": [
-        {
-            "name": "tokenless",
-            "source": {
-                "source": "local",
-                "path": "./tokenless"
-            },
-            "policy": {
-                "installation": "AVAILABLE"
-            },
-            "category": "developer-tools"
-        }
-    ]
-}
-JSON
+if [[ ! -e "$AGENTS_DIR/marketplace.json" ]]; then
+    (set -C; codex_marketplace_manifest > "$AGENTS_DIR/marketplace.json")
+    # Only a newly created manifest gets a second name for its inode. Never
+    # claim a pre-existing copy, even when its contents match the template.
+    if ! ln "$AGENTS_DIR/marketplace.json" "$AGENTS_DIR/.tokenless-manifest"; then
+        echo "[tokenless] WARN: Cannot record manifest ownership. Uninstall will keep the manifest." >&2
+    fi
+fi
 
 # 2c. Register marketplace (idempotent — remove first if exists)
 if "$CODEX_BIN" plugin marketplace list 2>/dev/null | grep -q "^${MARKETPLACE_NAME}[[:space:]]"; then

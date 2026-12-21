@@ -75,6 +75,10 @@ impl ExtensionInstaller {
                     ));
                 }
             };
+            // Uninstall keeps the persisted disabled intent, so a local
+            // reinstall may legitimately land as disabled.
+            let expected_desired_state =
+                expected_desired_state(self.state_dir_override.as_deref(), &parsed.config.name);
             let preflight = ExtensionPreflight {
                 operation_id: operation_id.clone(),
                 action,
@@ -98,7 +102,7 @@ impl ExtensionInstaller {
                 changed: true,
                 diagnostics: parsed.diagnostics.clone(),
                 risk_summary: capability_risk_summary(&parsed, &payload),
-                expected_desired_state: "enabled".to_string(),
+                expected_desired_state,
                 expected_effective_state: "unchanged".to_string(),
                 expected_activation: "next_session".to_string(),
                 reused_consent_reference: None,
@@ -232,25 +236,6 @@ impl ExtensionInstaller {
             let previous_fingerprint = previous_metadata
                 .as_ref()
                 .map(|metadata| metadata.capability_fingerprint.as_str());
-            let consent_required = previous_fingerprint
-                != Some(parsed.capability_fingerprint.as_str())
-                || previous_metadata.as_ref().is_some_and(|metadata| {
-                    metadata.consent_policy_version != CONSENT_POLICY_VERSION
-                });
-            let reused_consent_reference = previous_metadata
-                .as_ref()
-                .filter(|_| !consent_required)
-                .map(|metadata| metadata.consent_reference.clone());
-            let expected_desired_state = state::load(self.state_dir_override.as_deref())
-                .map(|loaded| {
-                    if loaded.state.disabled.contains(&parsed.config.name) {
-                        "disabled"
-                    } else {
-                        "enabled"
-                    }
-                })
-                .unwrap_or("unknown")
-                .to_string();
             let changed = match previous_metadata.as_ref() {
                 Some(metadata) => {
                     metadata.version != parsed.config.version
@@ -261,6 +246,25 @@ impl ExtensionInstaller {
                 }
                 None => true,
             };
+            // An upstream commit that modifies bundled hook scripts or MCP
+            // server binaries without changing `copilot-extension.json` keeps
+            // the same capability_fingerprint; require fresh consent whenever
+            // package content changes on an extension with executable hooks or
+            // MCP servers.
+            let executable_content_changed =
+                changed && (!parsed.mcp_servers.is_empty() || !parsed.config.hooks.is_empty());
+            let consent_required = previous_fingerprint
+                != Some(parsed.capability_fingerprint.as_str())
+                || previous_metadata.as_ref().is_some_and(|metadata| {
+                    metadata.consent_policy_version != CONSENT_POLICY_VERSION
+                })
+                || executable_content_changed;
+            let reused_consent_reference = previous_metadata
+                .as_ref()
+                .filter(|_| !consent_required)
+                .map(|metadata| metadata.consent_reference.clone());
+            let expected_desired_state =
+                expected_desired_state(self.state_dir_override.as_deref(), &parsed.config.name);
             let preflight = ExtensionPreflight {
                 operation_id: operation_id.clone(),
                 action,

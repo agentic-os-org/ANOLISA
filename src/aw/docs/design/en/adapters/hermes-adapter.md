@@ -21,6 +21,8 @@ script, interpreter and their path components to be owned by the caller or root,
 with no group/other writes except sticky directories. Symlink targets are checked
 too. AW pins the resolved script path while retaining the venv interpreter path;
 it never changes native file permissions.
+Frozen 0.23.1 installations select the stock launcher and an explicit dependency-only venv through `AW_HERMES_PYTHON`. An isolated probe hashes the complete official tree before native imports. The digest traverses each directory in byte-sorted name order. Each regular file contributes its relative path, a NUL byte, `x` or `-` for its owner-executable bit and the binary SHA-256 of its contents. A packaging revision, when present, must name the same pinned commit. For an application-owned Gateway the plugin installs its turn guards before API publication, then confirms the loaded code and native callbacks when the controller connects. See [SDK deployment](../../../../../../docs/developer-guide/en/aw/deployment/python-sdk.md#hermes-gateway-workers).
+
 Source discovery uses the console script's venv interpreter with `-I -S` and
 standard-library distribution metadata. The venv and editable-checkout paths
 require UTF-8; non-UTF-8 installation paths are unsupported and fail discovery
@@ -129,8 +131,8 @@ error or cancellation.
 These overrides apply to AW inspection only; native Git commands retain their
 normal environment and behavior.
 `git status --porcelain --untracked-files=no` must then be empty. These checks are
-bounded and cancellable and permit untracked environment/build files; they are
-not a package integrity audit.
+bounded to 30 seconds per Git probe and cancellable and permit untracked
+environment/build files; they are not a package integrity audit.
 
 The version probe runs the checked script with its verified interpreter and `-P`,
 excluding implicit imports from the script directory even when it is sticky and
@@ -146,13 +148,13 @@ Its reported installation directory must match the already checked metadata sour
 a changing `origin/main` banner is not used as the version.
 
 The metadata discovery probe uses the existing bounded data runner with a 4 MiB
-JSON output limit, a 5-second deadline and cancellation; version strings retain
+JSON output limit, a 30-second deadline and cancellation; version strings retain
 their 4 KiB limit. Source and site paths are still checked before native imports.
 
 The dotenv probe carries selected environment names and values as byte arrays,
 using Python filesystem encoding and Rust OsString to retain Linux environment
 bytes, including non-UTF-8 PATH components. The JSON uses the existing 4 MiB data-output budget with a
-5-second deadline, cancellation and bounded stderr; version output remains capped
+30-second deadline, cancellation and bounded stderr; version output remains capped
 at 4 KiB. Both inherited and profile-defined PATH values above 4 KiB are covered
 through the shared preflight and actual install/chat entrypoints. The limit applies
 to serialized JSON, including byte-array overhead; environments exceeding that
@@ -169,7 +171,7 @@ temporary configuration overlay and only loads enabled plugins. AW therefore
 uses an explicit installation step:
 
 ```bash
-aw install --config aw.yaml --agent hermes --native-profile /absolute/profile
+aw connect --config aw.yaml --agent hermes --native-profile /absolute/profile
 aw run --config aw.yaml --agent hermes --native-profile /absolute/profile -- chat
 ```
 
@@ -344,8 +346,28 @@ execution, returning a tool error if a later native Hook or middleware changes
 them. The Gateway also checks schema coercion at registry and inline dispatch.
 Existing native vetoes remain effective. Empty and after-only AW routes
 retain native rewrite behavior.
-Post callbacks cannot undo the tool. A `transform_tool_result` callback can
-replace the model-bound result; Hermes retains the original on callback failure.
+On the pinned 0.23.1 revision, the SDK and strict routes check results before
+Hermes commits them to history. Ordinary CLI replacement uses the native
+result transform and preserves the original handling of denied tools.
+When a selected replacement
+fails, both `report` and `withhold_result` deliver `AW result withheld`. The
+tool has already run and the model can continue. A successful observation
+preserves the native result. An unrelated result can exceed the 1 MiB event
+limit without being withheld solely for that reason. The Gateway still needs
+an admitted binding before it can establish which steps apply.
+
+In an application-owned Gateway, the SDK's automatic before observation records
+metadata without freezing native arguments. A lost result check affects only
+tools selected by the current turn. Once native workers drain, the Gateway
+retires that turn's mapping before releasing its private scope. An uncertain
+release never authorizes a new call. SDK control retries release against the
+original identity. The native Gateway bridge can retry the previous workspace
+receipt when another turn drains. Root release drains remaining child scopes.
+If the native registration command cannot start, the next turn can try again.
+Once the command starts, a missing receipt leaves registration uncertain. This
+native plugin has no independent reattach API. Reconcile the registration and
+restart the Gateway to install a new attachment. SDK workers can reattach by PID.
+If Hermes combines multiple connector results in a single `tool_call`, a strict route withholds the aggregate because the history entry has no per-tool identity.
 
 Both the AW event deadline and Hermes' callback timeout apply. Launch refuses
 event budgets whose native command timeout and cleanup allowance exceed
@@ -440,6 +462,15 @@ python src/aw/crates/aw-cli/tests/fixtures/hermes/native_contract.py \
   --plugin /absolute/anolisa/src/aw/crates/aw-adapter/native/hermes
 ```
 
+The live SDK fixture exercises a worker booted before the Service, a missed first-tool deadline, PID attachment, result replacement and a failed Provider. Run it with the Gateway venv Python, the matching AW SDK on the import path, and a protected frozen source tree.
+
+```bash
+cd /absolute/anolisa/src/aw
+PYTHONPATH=/opt/hermes-agent PYTHONDONTWRITEBYTECODE=1 /opt/hermes-venv/bin/python \
+  crates/aw-cli/tests/fixtures/hermes/gateway_live.py --sdk \
+  --aw "$PWD/target/debug/aw" --hermes /opt/hermes-agent/hermes --output /tmp/hermes-sdk-results
+```
+
 `live_cli.py` exercises official `chat --oneshot` with a deterministic local
 OpenAI-compatible endpoint, a real AW daemon and the sample Provider. It runs in
 the pinned Hermes Python environment with `--source` selecting that checkout. It checks
@@ -465,7 +496,7 @@ tool side effect and matching before/after audit events.
 ## Rollback
 
 Stop sessions and configuration writers before restoring a file reported by
-`aw install`. Review `displaced` for concurrent or late writes and merge them;
+`aw connect`. Review `displaced` for concurrent or late writes and merge them;
 `backup` holds the exact initial bytes. Restore the chosen file over the same profile's `config.yaml`, then
 remove only `plugins/aw-native-hooks` and `.aw-install.lock` created by AW. Keep or
 delete both recovery files according to the operator's retention policy. Ordinary

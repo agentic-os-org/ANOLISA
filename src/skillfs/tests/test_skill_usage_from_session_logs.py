@@ -27,6 +27,7 @@ Baseline on unchanged main:
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -46,10 +47,10 @@ SCRIPT = (
 TS = "2026-01-01T00:00:00Z"
 
 
-def tool_call(command):
+def tool_call(command, timestamp=TS):
     return json.dumps(
         {
-            "timestamp": TS,
+            "timestamp": timestamp,
             "message": {"content": [{"type": "toolCall", "arguments": {"command": command}}]},
         },
         ensure_ascii=False,
@@ -68,16 +69,252 @@ class SessionLogsTestCase(unittest.TestCase):
     def write_log(self, lines):
         self.log.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, timeout=60):
         return subprocess.run(
             [sys.executable, str(SCRIPT), "--logs-dir", str(self.logs_dir), *args],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=timeout,
         )
 
 
+class TestNativeSkillReads(SessionLogsTestCase):
+    @staticmethod
+    def event(*calls):
+        content = [
+            {"type": "toolCall", "name": name, "arguments": args}
+            for name, args in calls
+        ]
+        message = {"role": "assistant", "content": content}
+        return json.dumps({"timestamp": TS, "message": message})
+
+    def test_read_and_shell_requests_share_the_same_totals(self):
+        self.write_log([
+            self.event(
+                ("read", {"path": "/work space/skills/web-search/SKILL.md"}),
+                ("read", {"path": "skills/笔记 1/SKILL.md"}),
+            ),
+            tool_call("cat skills/web-search/SKILL.md"),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Total skill calls: 3", proc.stdout)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        expected = {"web-search": 2, "笔记 1": 1}
+        self.assertEqual(report["by_agent"], {"agent-1": expected})
+        self.assertEqual(report["by_date"], {"2026-01-01": expected})
+        session, = report["by_session"]
+        self.assertEqual(session["skills"], expected)
+        self.assertEqual(session["dates"], report["by_date"])
+        self.assertEqual(session["calls"], 3)
+
+    def test_only_read_requests_for_skill_entries_count(self):
+        path = "skills/web/SKILL.md"
+        invalid = [
+            None, 5, {}, [], "", "docs/soft-skills/web/SKILL.md", "docs/SKILL.md",
+            "skills/web/README.md", "skills/web/docs/SKILL.md", "skills//SKILL.md",
+            "skills/../SKILL.md", "skills/./SKILL.md", "skills/*/SKILL.md",
+            "skills/web/SKILL.md.bak", "skills/w\0eb/SKILL.md",
+        ]
+        self.write_log([
+            self.event(*[("read", {"path": value}) for value in invalid]),
+            self.event(
+                ("write", {"path": path}), ("edit", {"path": path}),
+                ("read", {"command": "cat skills/other/SKILL.md"}),
+            ),
+            self.event(
+                ("read", {"file_path": path}),
+                ("read", {"path": path, "file_path": "skills/other/SKILL.md"}),
+            ),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"web": 2}})
+
+
+class TestWorkspaceFallback(SessionLogsTestCase):
+    def test_config_is_agent_specific_and_cwd_wins(self) -> None:
+        ws = self.logs_dir / "configured"
+        (ws / "skills/web").mkdir(parents=True)
+        (ws / "skills/LICENSE").touch()
+        other = self.logs_dir / "empty"
+        (other / "skills").mkdir(parents=True)
+        agents = [
+            {"id": "agent-1", "workspace": str(ws)},
+            {"id": "agent-2", "workspace": str(other)},
+        ]
+        config = self.logs_dir / "openclaw.json"
+        config.write_text(json.dumps({"agents": {"list": agents}}), encoding="utf-8")
+        calls = [tool_call("ls /skills/web"), tool_call("cat /skills/LICENSE")]
+        self.write_log(["{}", *calls])
+        self.log.with_name("override.jsonl").write_text(
+            "\n".join([json.dumps({"cwd": str(other)}), *calls]), encoding="utf-8"
+        )
+        second = self.logs_dir / "agents/agent-2/sessions/s2.jsonl"
+        second.parent.mkdir(parents=True)
+        second.write_bytes(self.log.read_bytes())
+        output = self.logs_dir / "out.json"
+        proc = self.run_cli("--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"web": 1}})
+        self.assertEqual(report["by_date"], {"2026-01-01": {"web": 1}})
+        (session,) = report["by_session"]
+        self.assertEqual(session["workspace"], str(ws))
+        self.assertEqual(session["calls"], 1)
+        self.assertEqual(session["skills"], {"web": 1})
+
+    def test_missing_config_never_borrows_another_session_cwd(self) -> None:
+        (self.logs_dir / "skills").mkdir()
+        self.write_log([json.dumps({"cwd": str(self.logs_dir)})])
+        self.log.with_name("later.jsonl").write_text(
+            tool_call("ls /skills/web"), encoding="utf-8"
+        )
+        for invalid_config in (False, True):
+            if invalid_config:
+                (self.logs_dir / "openclaw.json").mkdir()
+            proc = self.run_cli()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("web: 1", proc.stdout)
+
+
+class TestSessionLogDiscovery(SessionLogsTestCase):
+    def test_non_regular_entries_are_skipped(self):
+        self.write_log([tool_call("cat /skills/web/SKILL.md")])
+        os.mkfifo(self.log.with_name("pipe.jsonl"))
+        self.log.with_name("directory.jsonl").mkdir()
+
+        proc = self.run_cli("--mode", "date", timeout=5)
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Analyzing agent 'agent-1': 1 session files", proc.stdout)
+        self.assertIn("web: 1", proc.stdout)
+        self.assertIn("Total skill calls: 1", proc.stdout)
+
+
+class TestDateBuckets(SessionLogsTestCase):
+    def test_report_dates_for_numeric_and_text_timestamps(self):
+        midnight = 1767225600000  # 2026-01-01T00:00:00Z in milliseconds
+        output = self.logs_dir / "usage.json"
+        command = "cat /skills/web/SKILL.md"
+        cases = (
+            ("UTC midnight on a western host", "PST8", (TS, midnight), "2026-01-01"),
+            ("UTC day end on an eastern host", "JST-9", (midnight - 1,), "2025-12-31"),
+            ("UTC host", "UTC0", (TS, midnight), "2026-01-01"),
+            ("fractional milliseconds", "PST8", (midnight + 0.5,), "2026-01-01"),
+            ("UTC midday", "PST8", (midnight + 43200000,), "2026-01-01"),
+            ("ISO offset date", "UTC0", ("2026-01-01T00:30:00+09:00",), "2026-01-01"),
+            ("naive ISO date", "PST8", ("2026-01-01T00:30:00",), "2026-01-01"),
+            ("invalid date", "UTC0", ("invalid",), "unknown"),
+            ("missing event date", "PST8", (midnight, None), "2026-01-01"),
+            ("negative epoch", "JST-9", (-1,), "1969-12-31"),
+        )
+        for label, zone, timestamps, date in cases:
+            with self.subTest(case=label), mock.patch.dict("os.environ", {"TZ": zone}):
+                self.write_log([tool_call(command, ts) for ts in timestamps])
+                proc = self.run_cli("--mode", "date", "--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                report = json.loads(output.read_text(encoding="utf-8"))
+                expected = {date: {"web": len(timestamps)}}
+                self.assertEqual(report["by_date"], expected)
+                self.assertEqual(report["by_session"][0]["dates"], expected)
+                self.assertIn(f"Total skill calls: {len(timestamps)}", proc.stdout)
+
+    def test_mixed_dates_and_zero_are_stable_across_time_zones(self):
+        command = "cat /skills/web/SKILL.md"
+        self.write_log([
+            tool_call(command, 1767225600000),
+            tool_call(command, "2026-01-01T00:30:00+09:00"),
+            tool_call(command, 0),
+        ])
+        second = self.log.with_name("s2.jsonl")
+        second.write_text(
+            tool_call(command, "2025-12-31T23:30:00-08:00") + "\n",
+            encoding="utf-8",
+        )
+        output = self.logs_dir / "usage.json"
+        expected_by_session = [
+            {"1970-01-01": {"web": 1}, "2026-01-01": {"web": 2}},
+            {"2025-12-31": {"web": 1}},
+        ]
+        expected_by_date = {
+            day: counts for dates in expected_by_session for day, counts in dates.items()
+        }
+        for zone in ("UTC0", "PST8", "JST-9"):
+            with self.subTest(zone=zone), mock.patch.dict("os.environ", {"TZ": zone}):
+                proc = self.run_cli("--mode", "date", "--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Total skill calls: 4", proc.stdout)
+                report = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(report["by_date"], expected_by_date)
+                self.assertCountEqual(
+                    [(session["calls"], session["dates"]) for session in report["by_session"]],
+                    list(zip((3, 1), expected_by_session)),
+                )
+
+    def test_boolean_timestamps_are_rejected_and_ignored(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("skill_usage_session", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.parse_timestamp(True), "unknown")
+        self.assertEqual(mod.parse_timestamp(False), "unknown")
+        self.assertEqual(mod.parse_timestamp(0), "1970-01-01")
+        self.assertEqual(mod.parse_timestamp(0.0), "1970-01-01")
+
+        command = "cat /skills/web/SKILL.md"
+        output = self.logs_dir / "usage.json"
+        midnight = 1767225600000
+        cli_cases = (
+            ("boolean true standalone", (True,), "unknown"),
+            ("boolean false standalone", (False,), "unknown"),
+            ("boolean timestamps after valid date", (midnight, True, False), "2026-01-01"),
+        )
+        for label, timestamps, expected_date in cli_cases:
+            with self.subTest(case=label), mock.patch.dict("os.environ", {"TZ": "UTC0"}):
+                self.write_log([tool_call(command, ts) for ts in timestamps])
+                proc = self.run_cli("--mode", "date", "--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                report = json.loads(output.read_text(encoding="utf-8"))
+                expected = {expected_date: {"web": len(timestamps)}}
+                self.assertEqual(report["by_date"], expected)
+                self.assertEqual(report["by_session"][0]["dates"], expected)
+
+
 class TestLogDecoding(SessionLogsTestCase):
+    @mock.patch.dict("os.environ", PYTHONINTMAXSTRDIGITS="4300")
+    def test_json_decoder_limits_do_not_hide_valid_calls(self) -> None:
+        cases = {
+            "integer": '{"n":' + "9" * 4301 + "}",
+            "nesting": "[" * 2000 + "]" * 2000,
+        }
+        for case, line in cases.items():
+            with self.subTest(case=case):
+                output = self.logs_dir / f"usage-{case}.json"
+                self.write_log(
+                    [
+                        tool_call("cat /skills/alpha/SKILL.md"),
+                        line,
+                        tool_call("cat /skills/beta/SKILL.md"),
+                    ]
+                )
+                proc = self.run_cli("--mode", "all", "--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertIn("Total skill calls: 2", proc.stdout)
+                report = json.loads(output.read_text(encoding="utf-8"))
+                counts = {"alpha": 1, "beta": 1}
+                self.assertEqual(report["by_agent"], {"agent-1": counts})
+                self.assertEqual(report["by_date"], {"2026-01-01": counts})
+                self.assertEqual(len(report["by_session"]), 1)
+                self.assertEqual(report["by_session"][0]["skills"], counts)
+
     def test_non_utf8_records_are_skipped(self):
         workspace = self.logs_dir / "workspace-é"
         (workspace / "skills" / "web").mkdir(parents=True)
@@ -441,6 +678,23 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         self.assertIn("Total skill calls: 1", proc.stdout)
         self.assertNotIn("skillfs-views", proc.stdout)
 
+    def test_relative_skill_root_is_not_a_directory_suffix(self) -> None:
+        document = "docs/soft-skills/communication/README.md"
+        self.write_log(
+            [
+                tool_call(f"cat {document}"),
+                tool_call("cat docs/tags=skills/notes/index.md"),
+                tool_call(f"cat {document} 'skills/triage/SKILL.md'"),
+                tool_call("grep --file=skills/triage/patterns.txt notes.txt"),
+                tool_call("skills/triage/run.sh"),
+            ]
+        )
+        output = self.logs_dir / "report.json"
+        proc = self.run_cli("--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"triage": 3}})
+
     def test_fallback_does_not_count_extensionless_files(self):
         workspace = self.logs_dir / "ws"
         (workspace / "skills" / "web").mkdir(parents=True)
@@ -616,6 +870,83 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
         self.assertIn("Total skill calls: 0", proc.stdout)
         self.assertNotIn("web:", proc.stdout)
+
+
+class TestConfigWorkspaces(SessionLogsTestCase):
+    def test_invalid_agent_records_do_not_hide_valid_workspaces(self):
+        config = self.logs_dir / "openclaw.json"
+        output = self.logs_dir / "usage.json"
+        agents = [
+            {"id": "first", "workspace": "/work/first"},
+            {"id": "agent-1", "workspace": ["not a path"]},
+            None,
+            {"id": ["not an id"], "workspace": "/ignored"},
+            {"id": "last", "workspace": "/work/last"},
+        ]
+        config.write_text(json.dumps({"agents": {"list": agents}}), encoding="utf-8")
+        self.write_log([json.dumps({"cwd": "/from-session"})])
+
+        proc = self.run_cli("--output", str(output))
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(
+            report["workspaces"],
+            {"first": "/work/first", "agent-1": "/from-session", "last": "/work/last"},
+        )
+
+
+class TestUtf8JsonBoundaries(SessionLogsTestCase):
+    """JSON config and report files must be UTF-8 regardless of locale."""
+
+    def run_cli_bounded(self, *args, timeout=60):
+        environment = {
+            **os.environ,
+            "PYTHONUTF8": "0",
+            "PYTHONIOENCODING": "utf-8",
+            "LC_ALL": "C",
+            "PYTHONCOERCECLOCALE": "0",
+        }
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--logs-dir", str(self.logs_dir), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=environment,
+            timeout=timeout,
+        )
+
+    def test_utf8_config_workspace_is_preserved(self):
+        workspace = "/fixtures/workspace-\u20ac"
+        config = self.logs_dir / "openclaw.json"
+        config.write_text(
+            json.dumps(
+                {"agents": {"list": [{"id": "agent-1", "workspace": workspace}]}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.write_log([tool_call("python /skills/web/run.py")])
+        output = self.logs_dir / "report.json"
+
+        proc = self.run_cli_bounded("--mode", "summary", "--output", str(output))
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["workspaces"], {"agent-1": workspace})
+        self.assertIn(workspace.encode("utf-8"), output.read_bytes())
+
+    def test_utf8_session_workspace_writes_a_complete_report(self):
+        workspace = "/fixtures/workspace-\U0001f9ea"
+        self.write_log([json.dumps({"cwd": workspace}, ensure_ascii=False)])
+        output = self.logs_dir / "report.json"
+
+        proc = self.run_cli_bounded("--mode", "summary", "--output", str(output))
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["workspaces"], {"agent-1": workspace})
+        self.assertIn(workspace.encode("utf-8"), output.read_bytes())
 
 
 if __name__ == "__main__":

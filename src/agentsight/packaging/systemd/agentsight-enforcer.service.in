@@ -3,10 +3,13 @@ Description=AgentSight ActPlane Enforcement Engine
 Before=agentsight.service
 PartOf=agentsight.service
 After=local-fs.target
+# A slow verifier failure can otherwise take longer than the default rate window.
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=simple
-ExecStart=@BINDIR@/agentsight-enforcer
+ExecStart=@BINDIR@/agentsight-start --enforcer
 Restart=on-failure
 RestartSec=2
 RuntimeDirectory=agentsight

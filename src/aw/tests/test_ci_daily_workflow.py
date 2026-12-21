@@ -9,7 +9,7 @@ class DailyWorkflowTests(GateFixture):
     def setUp(self) -> None:
         super().setUp()
         workflow = (AW.parents[1] / ".github/workflows/aw-ci.yml").read_text()
-        jobs = workflow.split("\njobs:\n", 1)[1]
+        self.triggers, jobs = workflow.split("\njobs:\n", 1)
         self.jobs = dict(re.findall(
             r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs, re.MULTILINE | re.DOTALL,
         ))
@@ -56,8 +56,49 @@ class DailyWorkflowTests(GateFixture):
         self.assertIn("ref: ${{ github.sha }}", required)
         self.assertIn("run: python3 src/aw/scripts/check.py required", required)
         self.assertNotIn("continue-on-error:", required)
-        # Scope checks compare the complete candidate history.
-        self.assertIn("fetch-depth: 0", self.jobs["checks"])
+        # Only scope compares base and head. Workers test the selected checkout.
+        self.assertIn("fetch-depth: 0", self.jobs["scope"])
+        self.assertNotIn("fetch-depth: 0", self.jobs["checks"])
+
+    def test_manual_acceptance_does_not_cancel_branch_or_pr_checks(self) -> None:
+        concurrency = self.triggers.split("\nconcurrency:\n", 1)[1].split("\nenv:\n", 1)[0]
+        self.assertIn("${{ github.workflow }}-${{ github.event_name }}", concurrency)
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.run_id || "
+                      "github.event.pull_request.number || github.ref", concurrency)
+        self.assertIn("cancel-in-progress: true", concurrency)
+
+    def test_contract_build_and_cache_share_a_single_target(self) -> None:
+        checks = self.jobs["checks"]
+        self.assertIn("adapters: ${{ steps.scope.outputs.adapters }}", self.jobs["scope"])
+        self.assertIn("AW_ADAPTER_TESTS: ${{ needs.scope.outputs.adapters }}", checks)
+        self.assertIn("ws_ckpt: ${{ steps.scope.outputs.ws_ckpt }}", self.jobs["scope"])
+        self.assertIn("AW_CHECK_WS_CKPT: ${{ needs.scope.outputs.ws_ckpt }}", checks)
+        self.assertEqual(self.triggers.count("'src/ws-ckpt/src/skills/ws-ckpt/**'"), 2)
+        # Faster optimized CLI clients exposed busy updates after native callbacks.
+        self.assertNotIn("CARGO_PROFILE_TEST_OPT_LEVEL", checks)
+        self.assertIn(
+            "          workspaces: |\n"
+            "            src/aw -> target/cargo-contracts\n"
+            "            providers/agent-sec-core\n"
+            "            providers/ask\n"
+            "            providers/tokenless\n",
+            checks,
+        )
+        self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/src/aw/target/cargo-contracts", checks)
+
+    def test_only_cold_pr_and_queue_builds_override_the_tokenless_link_profile(self) -> None:
+        tokenless = self.jobs["tokenless"]
+        restore, daily = tokenless.split("      - name: Reduce Tokenless link time", 1)
+        daily, validate = daily.split("      - name: Validate real Tokenless", 1)
+        self.assertIn("id: tokenless-cache", restore)
+        self.assertIn("save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+                      restore)
+        self.assertIn("if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') "
+                      "&& steps.tokenless-cache.outputs.cache-hit != 'true'", daily)
+        self.assertIn("CARGO_PROFILE_RELEASE_LTO=false", daily)
+        self.assertIn("CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16", daily)
+        self.assertIn("src/aw/scripts/check_tokenless.py", validate)
+        self.assertNotIn("CARGO_PROFILE_RELEASE_", self.triggers + restore + validate)
 
     def test_contract_checks_use_a_compatible_trusted_system_python(self) -> None:
         checks = self.jobs["checks"]
@@ -67,7 +108,7 @@ class DailyWorkflowTests(GateFixture):
         self.assertIn('"${pythonLocation}/bin/python3" src/aw/scripts/check.py', checks)
 
     def test_required_accepts_only_selected_success_and_explicit_noop(self) -> None:
-        for selected, tokenless in (("true", "true"), ("true", "false"), ("false", "false")):
+        for selected, tokenless in (("true", "true"), ("true", "false"), ("false", "true"), ("false", "false")):
             states = {"scope": "success", "checks": "success" if selected == "true" else "skipped",
                       "tokenless": "success" if tokenless == "true" else "skipped"}
             with self.subTest(selected=selected, tokenless=tokenless):

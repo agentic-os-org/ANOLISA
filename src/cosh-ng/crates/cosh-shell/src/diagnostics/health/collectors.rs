@@ -12,15 +12,20 @@ use super::model::{
 
 mod command;
 mod disk;
+mod host_scalars;
 mod kernel;
 mod memory;
+mod pressure;
+mod service;
 #[cfg(test)]
 use disk::collect_disk;
 pub(super) use disk::read_disk_sample;
+pub(super) use disk::volume::{read_volume_sample, record_volumes, VolumeSample};
 pub(crate) use disk::{parse_df_p, DiskFacts};
 mod system;
 pub(super) use memory::read_memory;
 pub(crate) use memory::{parse_proc_meminfo, MemoryFacts};
+pub(crate) use pressure::{parse_pressure, read_pressure, record_pressure, PressureSample};
 use system::run_system_command;
 
 pub(super) use command::{
@@ -32,10 +37,14 @@ pub(crate) use command::{
 };
 #[cfg(test)]
 use kernel::parse_kernel_signals_with_boot_epoch;
-pub(crate) use kernel::{collect_kernel_signals, parse_kernel_signals, KernelSignalFacts};
+pub(crate) use kernel::{
+    collect_kernel_signals, fs_events::bind_fs_chain_mounts, parse_kernel_signals,
+    KernelSignalFacts,
+};
 
 const SERVICE_COMMAND_TIMEOUT: Duration = Duration::from_millis(300);
-const SERVICE_TOTAL_BUDGET: Duration = Duration::from_millis(800);
+
+pub(crate) use service::collect_configured_services;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CpuLoadFacts {
@@ -144,7 +153,7 @@ pub(crate) fn collect_host(builder: &mut HealthReportBuilder) {
             );
         }
     }
-    if let Ok(content) = fs::read_to_string("/etc/os-release") {
+    if let Some(content) = read_os_release() {
         if let Some(pretty_name) = parse_os_release_pretty_name(&content) {
             builder.add_fact(
                 HealthFactCategory::Host,
@@ -181,6 +190,37 @@ pub(crate) fn collect_host(builder: &mut HealthReportBuilder) {
             );
         }
     }
+    collect_host_pressure(builder, started.elapsed().as_millis());
+    host_scalars::collect_host_scalars(builder, started.elapsed().as_millis());
+}
+
+fn collect_host_pressure(builder: &mut HealthReportBuilder, elapsed_ms: u128) {
+    for (resource, category) in [
+        ("memory", HealthFactCategory::Memory),
+        ("io", HealthFactCategory::Disk),
+        ("cpu", HealthFactCategory::Cpu),
+    ] {
+        let path = format!("/proc/pressure/{resource}");
+        let Some(sample) = read_pressure(Path::new(&path)) else {
+            continue;
+        };
+        let prefix = format!("host.pressure_{resource}");
+        record_pressure(builder, &prefix, category, &sample, elapsed_ms);
+        if resource != "cpu" {
+            if let Some(level) =
+                super::rules::psi::pressure_level(sample.full.map(|line| (line.avg10, line.avg60)))
+            {
+                builder.add_fact(
+                    category,
+                    format!("{prefix}_level"),
+                    HealthFactValue::String(level.to_string()),
+                    None,
+                    HealthFactSource::Derived,
+                    elapsed_ms,
+                );
+            }
+        }
+    }
 }
 
 pub(crate) fn collect_cpu(builder: &mut HealthReportBuilder) {
@@ -209,58 +249,6 @@ pub(crate) fn collect_cpu(builder: &mut HealthReportBuilder) {
     }
 }
 
-pub(crate) fn collect_configured_services(
-    builder: &mut HealthReportBuilder,
-    config: &HealthConfig,
-) {
-    if config.services.is_empty() {
-        return;
-    }
-    let started = Instant::now();
-    let deadline = started + SERVICE_TOTAL_BUDGET;
-    let mut collected = false;
-    for service in &config.services {
-        let Some(timeout) = remaining_service_timeout(deadline) else {
-            builder.add_unavailable(
-                HealthCollector::ConfiguredService,
-                HealthUnavailableReason::Timeout,
-                HealthSeverity::Degraded,
-                started.elapsed().as_millis(),
-            );
-            return;
-        };
-        match run_system_command(
-            "systemctl",
-            &["is-active", service.name.as_str()],
-            HealthCommandConfig {
-                timeout,
-                ..HealthCommandConfig::default()
-            },
-        ) {
-            Ok(output) => match record_configured_service_output(builder, &service.name, &output) {
-                Ok(service_collected) => {
-                    if service_collected {
-                        collected = true;
-                    }
-                }
-                Err(()) => return,
-            },
-            Err(err) => {
-                builder.add_unavailable(
-                    HealthCollector::ConfiguredService,
-                    err.unavailable_reason(),
-                    HealthSeverity::Degraded,
-                    started.elapsed().as_millis(),
-                );
-                return;
-            }
-        }
-    }
-    if collected {
-        builder.add_check_done("configured_service");
-    }
-}
-
 fn record_configured_service_output(
     builder: &mut HealthReportBuilder,
     service_name: &str,
@@ -282,13 +270,33 @@ fn record_configured_service_output(
     }
 }
 
-fn remaining_service_timeout(deadline: Instant) -> Option<Duration> {
-    let remaining = deadline.checked_duration_since(Instant::now())?;
-    service_timeout_for_remaining(remaining)
-}
-
 fn service_timeout_for_remaining(remaining: Duration) -> Option<Duration> {
     (!remaining.is_zero()).then_some(remaining.min(SERVICE_COMMAND_TIMEOUT))
+}
+
+/// Read os-release(5) the way the spec orders it: `/etc/os-release` is used
+/// exclusively whenever it exists, and the vendor copy `/usr/lib/os-release`
+/// is consulted only when it does not. Matches `cosh_platform::Distro::detect`
+/// and the cosh-core telemetry distro lookup, so every cosh-ng surface names
+/// the same distro on hosts that ship only the vendor file.
+pub(crate) fn read_os_release() -> Option<String> {
+    read_os_release_from(
+        Path::new("/etc/os-release"),
+        Path::new("/usr/lib/os-release"),
+    )
+}
+
+/// [`read_os_release`] with injectable paths. Any primary read error other
+/// than "not found" yields `None`: an unreadable host file is not a reason to
+/// report the vendor distro instead.
+pub(crate) fn read_os_release_from(primary: &Path, vendor: &Path) -> Option<String> {
+    match fs::read_to_string(primary) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::read_to_string(vendor).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn parse_os_release_pretty_name(content: &str) -> Option<String> {

@@ -7,7 +7,7 @@ use super::super::{
     },
     read_file, Exit, Result,
 };
-use super::openclaw_bundle::verified_bundle;
+use super::openclaw_bundle::{verified_bundle, verified_compaction};
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -34,6 +34,18 @@ pub(crate) fn policy_name(name: &str) -> String {
         "cron" => "automations".into(),
         other => other.to_owned(),
     }
+}
+
+pub(crate) const EXEC_TEXT_PATHS: [&str; 2] = ["/content/0/text", "/details/aggregated"];
+
+pub(crate) fn mirrored_exec(native: &Value) -> bool {
+    let event = &native["event"];
+    let result = &event["result"];
+    result["details"]["aggregated"].is_string()
+        && result["details"]["aggregated"] == result["content"][0]["text"]
+        && event["toolName"]
+            .as_str()
+            .is_some_and(|name| policy_name(name) == "exec")
 }
 
 pub(crate) struct OpenClaw;
@@ -109,6 +121,57 @@ impl Adapter for OpenClaw {
     }
 
     fn normalize(&self, binding: &NativeContext, name: &str, native: &Value) -> Result<Value> {
+        if name == "input.submit" {
+            if native["hook"] != "before_agent_run" || native["trigger"] != "user" {
+                return Err(
+                    "OpenClaw submission requires a user-triggered before_agent_run".into(),
+                );
+            }
+            return super::submission::normalize_turn(
+                binding, native, "openclaw", "prompt", "run_id",
+            );
+        }
+        if crate::callback::lifecycle(name) {
+            let hook = match name {
+                "compact.before" => "session_before_compact",
+                "session.start" => "session_start",
+                "turn.stop" => "before_agent_finalize",
+                _ => "session_end",
+            };
+            if native["hook"] != hook {
+                return Err("OpenClaw lifecycle Hook differs from its route".into());
+            }
+            return super::lifecycle::normalize(binding, "openclaw", name, native);
+        }
+        if native["hook"] == "aw_exec_approval" {
+            let cwd = native["cwd"]
+                .as_str()
+                .filter(|cwd| {
+                    let path = Path::new(cwd);
+                    path.is_absolute() && path == binding.cwd
+                })
+                .ok_or("OpenClaw approval requires the bound execution directory")?;
+            let input = &native["input"];
+            let raw = native["raw_input_json"]
+                .as_str()
+                .ok_or("missing OpenClaw input text")?;
+            if name != "tool.before"
+                || native["name"] != "exec"
+                || !input.is_object()
+                || !aw_provider::approval_input_matches(raw, input)
+            {
+                return Err("invalid OpenClaw exec approval snapshot".into());
+            }
+            let session = identifier(native.get("session_id"), "session_id")?;
+            let call = identifier(native.get("call_id"), "call_id")?;
+            identifier(native.get("run_id"), "run_id")?;
+            return Ok(json!({
+                "name": name, "agent": {"adapter": "openclaw", "binding_id": binding.target,
+                    "instance_id": binding.instance_id}, "session_id": session,
+                "tool": {"name": "exec", "native_name": "exec", "call_id": call,
+                    "input": input, "result": null, "raw_input_json": raw, "cwd": cwd}, "native": native,
+            }));
+        }
         let hook = match name {
             "tool.before" => "before_tool_call",
             "tool.after" => "after_tool_call",
@@ -180,6 +243,19 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities =
             super::super::adapter::catalog::OPENCLAW.capabilities(&self.version, "gateway");
+        if self.input.options.reloadable || !self.bundle_verified {
+            for name in ["session.start", "turn.stop", "session.end"] {
+                capabilities.events.remove(name);
+            }
+        }
+        let fixed_gateway =
+            self.bundle_verified && self.version == "2026.9.6" && !self.input.options.reloadable;
+        if !fixed_gateway {
+            capabilities.events.remove("input.submit");
+        }
+        if !fixed_gateway || !verified_compaction(&self.input.command) {
+            capabilities.events.remove("compact.before");
+        }
         if self.bundle_verified
             && !self.input.options.reloadable
             && verified_model_api(&self.settings)
@@ -231,11 +307,21 @@ impl PreparedLaunch for Prepared {
             .to_owned();
         let mut hooks = json!({"before":[],"after":[]});
         let mut events = BTreeMap::new();
-        for name in ["tool.before", "tool.after", "security.violation"] {
+        for name in [
+            "compact.before",
+            "session.start",
+            "input.submit",
+            "tool.before",
+            "tool.after",
+            "security.violation",
+            "turn.stop",
+            "session.end",
+        ] {
             let selected = adapter::native_steps(
+                &self.input.document,
                 context.steps,
                 name,
-                name != "security.violation"
+                matches!(name, "tool.before" | "tool.after")
                     && adapter::observation_enabled(&self.input.document, &self.input.target),
             );
             if selected.is_empty() {
@@ -245,7 +331,8 @@ impl PreparedLaunch for Prepared {
             let group = match name {
                 "tool.before" => "before",
                 "tool.after" => "after",
-                _ => "final",
+                "security.violation" => "final",
+                _ => name,
             };
             hooks[group] = json!(selected
                 .iter()
@@ -300,8 +387,11 @@ impl PreparedLaunch for Prepared {
                 "reloadable":self.input.options.reloadable,
             }}),
         );
-        if self.input.options.reloadable {
-            // The native request gate is conversation-scoped; only the AW entry
+        if self.input.options.reloadable
+            || events.contains_key("turn.stop")
+            || events.contains_key("input.submit")
+        {
+            // The native request and finalization gates are conversation-scoped; only the AW entry
             // receives permission in this private overlay.
             entries.get_mut(PLUGIN).ok_or("missing AW plugin entry")?["hooks"] =
                 json!({"allowConversationAccess":true});
@@ -326,18 +416,30 @@ impl PreparedLaunch for Prepared {
             .environment
             .insert("NODE_DISABLE_COMPILE_CACHE".into(), "1".into());
         let provider_environment = command.environment.clone();
-        if events.contains_key("security.violation") {
+        if events.contains_key("security.violation") || events.contains_key("compact.before") {
             fs::create_dir_all(context.files.directory().join("shared/js-runtime"))?;
             context.files.write(
                 "shared/js-runtime/module-patch.mjs",
                 include_bytes!("../../native/shared/js-runtime/module-patch.mjs"),
             )?;
+            if events.contains_key("security.violation") {
+                context.files.write(
+                    "openclaw-plugin/final-preload.mjs",
+                    include_bytes!("../../native/openclaw/final-preload.mjs"),
+                )?;
+            }
+            if events.contains_key("compact.before") {
+                context.files.write(
+                    "openclaw-plugin/compact-preload.mjs",
+                    include_bytes!("../../native/openclaw/compact-preload.mjs"),
+                )?;
+            }
             let preload = context.files.write(
-                "openclaw-plugin/final-preload.mjs",
-                include_bytes!("../../native/openclaw/final-preload.mjs"),
+                "openclaw-plugin/bootstrap.mjs",
+                include_bytes!("../../native/openclaw/bootstrap.mjs"),
             )?;
             let url = reqwest::Url::from_file_path(preload)
-                .map_err(|_| "OpenClaw final preload path is not a file URL")?;
+                .map_err(|_| "OpenClaw preload path is not a file URL")?;
             let mut options = command
                 .environment
                 .get(OsStr::new("NODE_OPTIONS"))
@@ -370,6 +472,29 @@ impl PreparedLaunch for Prepared {
             }),
         })
     }
+}
+
+pub(super) fn approval_routes(_: &str) -> aw_core::routes::RouteOptions<'static> {
+    aw_core::routes::RouteOptions {
+        events: &["tool.before"],
+        observe_events: &[],
+        include_tool_selectors: true,
+        skill_check: aw_core::routes::SkillCheck::Unsupported,
+        ..super::sdk_tools::sdk_worker_observed("openclaw")
+    }
+}
+
+pub(super) fn validate_approval_profile(caps: &Capabilities) -> Result<()> {
+    let expected = crate::deployment::openclaw_exec_approvals().capabilities;
+    if caps.version != expected.version
+        || caps.entrypoint != expected.entrypoint
+        || caps.events != expected.events
+        || caps.post_permission
+        || !caps.failure_actions.is_empty()
+    {
+        return Err("unsupported OpenClaw exec approval profile".into());
+    }
+    Ok(())
 }
 
 fn identifier<'a>(value: Option<&'a Value>, field: &str) -> Result<&'a str> {

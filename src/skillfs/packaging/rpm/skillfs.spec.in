@@ -77,6 +77,30 @@ cp -rp docs/skills/skillfs-mount/. \
 %{_datadir}/anolisa/skills/skillfs-mount/
 
 %changelog
+* Fri Dec 18 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.7.0-1
+- Add experimental Agent Plugins 1.0 validation, mounting, projection, and tools CLI.
+- Harden FUSE mounts against SUID/SGID and unauthorized chmod/chown escalation.
+- Fix categorized activation, Hermes view listings, RUST_LOG, command adaptation, and usage reports.
+
+* Tue Dec 08 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.6.1-1
+- Fix filesystem updates on deep backing paths.
+- Improve activation reloads and metadata and trusted-writer checks.
+- Fix default view generation and session usage reporting.
+
+* Fri Dec 04 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.6.0-1
+- Explain source selection on running managed multi-source mounts.
+- Verify mount ownership and allow stop retries on busy mounts.
+- Fix snapshot access, path handling, Skill parsing, and command adaptation.
+
+* Thu Nov 26 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.5.9-1
+- Explain source selection and default view membership before mounting.
+- Fix skill load limits, Markdown parsing, and conditional command adaptation.
+- Skip non-file session logs and use UTF-8 for JSON configuration and reports.
+
+* Fri Nov 20 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.5.8-1
+- Report background mount readiness, startup errors, and timeouts.
+- Skip chat-log directories and stabilize session usage dates.
+
 * Wed Nov 11 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.5.7-1
 - Preserve shell instructions across pip-only, wrapped, and multiline commands.
 - Fix live skill discovery, managed process identity, parsing, and usage logs.

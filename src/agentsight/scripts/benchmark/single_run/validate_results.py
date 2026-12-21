@@ -62,16 +62,27 @@ def load_capacity_rejected_events(
     attributed to the measured run.
     """
     current = _capacity_rejected_series(path)
-    if not current:
+    if current is None:
         return None
     if baseline is None:
-        logging.warning(
-            "No capacity-rejection baseline snapshot; capacity_rejected_events is unavailable"
-        )
+        if current:
+            logging.warning(
+                "No capacity-rejection baseline snapshot; capacity_rejected_events is unavailable"
+            )
         return None
     previous = _capacity_rejected_series(baseline)
     if previous is None:
-        logging.warning("Cannot read capacity-rejection baseline: %s", baseline)
+        if current:
+            logging.warning("Cannot read capacity-rejection baseline: %s", baseline)
+        return None
+    for key in sorted(previous):
+        if previous[key] > 0 and key not in current:
+            logging.warning(
+                "Capacity rejection series missing from final snapshot for %s; run attribution is unavailable",
+                dict(key),
+            )
+            return None
+    if not current:
         return None
     total = 0
     for key, value in current.items():
@@ -742,8 +753,9 @@ def wait_for_streaming_report(
                     load_captured_incremental(
                         db_path,
                         prefix,
-                        # Run IDs are authoritative across capture clock domains.
-                        None,
+                        # Run IDs are authoritative across capture clock domains;
+                        # fall back to since_ns when no prefix isolates historical rows.
+                        None if prefix else since_ns,
                         genai_after_id,
                         token_after_rowid,
                         pending_genai_ids,
@@ -800,7 +812,7 @@ def main() -> int:
     parser.add_argument(
         "--since-ns",
         type=int,
-        help="ignore database records with an earlier Unix timestamp",
+        help="ignore older timestamped database records unless streaming with a prefix",
     )
     parser.add_argument("--expected-total-tokens", type=int)
     parser.add_argument("--metrics-file", type=Path)
@@ -834,6 +846,8 @@ def main() -> int:
         raise SystemExit("poll-interval must be finite and positive")
     if args.since_ns is not None and args.since_ns < 0:
         raise SystemExit("since-ns must be non-negative")
+    if args.since_ns is not None and args.since_ns >= 2**63:
+        raise SystemExit("since-ns must fit in a signed 64-bit SQLite integer")
     if args.completion_marker:
         report = wait_for_streaming_report(
             args.db,

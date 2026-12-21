@@ -8,9 +8,12 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
+
+mod connections;
+pub(crate) use connections::{Admission, Connection, Connections};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -57,7 +60,9 @@ impl Limits {
 
 #[derive(Default)]
 pub(crate) struct Resources {
-    pub(crate) connections: AtomicUsize,
+    #[cfg(test)]
+    pub(in crate::runtime) fail_call_spawn: std::sync::atomic::AtomicBool,
+    pub(crate) connections: Arc<Connections>,
     pub(crate) rejected: AtomicU64,
     pub(crate) peak_invocations: AtomicUsize,
     reasons: Mutex<BTreeMap<&'static str, u64>>,
@@ -73,36 +78,49 @@ impl Runtime {
     }
 
     pub(super) fn resource_status(&self) -> Result<Value> {
-        let instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        // A callback can hold hooks while its event worker needs the instance registry.
+        let (bindings, counters) = {
+            let instances = self
+                .instances
+                .lock()
+                .map_err(|_| rejected("state_poisoned"))?;
+            let counters = instances
+                .values()
+                .flatten()
+                .map(|instance| {
+                    (
+                        Arc::clone(&instance.invocations),
+                        Arc::clone(&instance.hooks),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (instances.len(), counters)
+        };
         let mut invocations = 0;
         let mut correlations = 0;
-        for instance in instances.values().flatten() {
-            invocations += instance
-                .invocations
+        for (state, hooks) in counters {
+            invocations += state
                 .lock()
                 .map_err(|_| rejected("state_poisoned"))?
                 .ledger
                 .as_ref()
                 .map_or(0, |ledger| ledger.active.len());
-            correlations += instance
-                .hooks
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?
-                .len();
+            correlations += hooks.lock().map_err(|_| rejected("state_poisoned"))?.len();
         }
         let events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
         let expired = self
             .expired
             .lock()
             .map_err(|_| rejected("state_poisoned"))?;
+        let event_slots = events.len() + expired.len();
+        let expired_events = expired.len();
+        drop(expired);
+        drop(events);
         Ok(json!({"limits":self.limits, "usage":{
-            "bindings":instances.len(), "invocations":invocations, "correlations":correlations,
-            "event_slots":events.len() + expired.len(), "expired_events":expired.len(),
+            "bindings":bindings, "invocations":invocations, "correlations":correlations,
+            "event_slots":event_slots, "expired_events":expired_events,
             "calls":self.calls.load(Ordering::Relaxed),
-            "connections":self.resources.connections.load(Ordering::Relaxed)},
+            "connections":self.resources.connections.count()?},
             "peak_invocations_per_binding":self.resources.peak_invocations.load(Ordering::Relaxed),
             "admission_rejections":self.resources.rejected.load(Ordering::Relaxed),
             "rejection_reasons":*self.resources.reasons.lock().map_err(|_| rejected("state_poisoned"))?,

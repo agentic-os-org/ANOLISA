@@ -1,9 +1,17 @@
 //! Codex launcher contracts; pinned CLI/model acceptance runs separately in nightly.
 #![cfg(target_os = "linux")]
 
+#[path = "codex/app_server.rs"]
+mod app_server;
+#[path = "codex/audit.rs"]
+mod audit;
+#[path = "codex/compaction.rs"]
+mod compaction;
 #[allow(dead_code)]
 #[path = "launcher/support.rs"]
 mod support;
+
+use audit::assert_after_audit;
 
 use serde_json::{json, Value};
 use std::{
@@ -25,7 +33,7 @@ fn setup(f: &Fixture) -> Value {
     let mut doc = f.document();
     doc["spec"]["agents"] = json!({"codex":{"adapter":"codex","argv":[cli]}});
     doc["spec"]["providers"] = json!({"policy":{
-        "protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent","argv":[f.python,source.join("policy.py")]},
+        "protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent","argv":[f.python,source.join("policy.py")]},
         "config":{},"timeout_ms":2000,"max_output_bytes":4096}});
     doc["spec"]["events"] = json!({
         "input.submit":{"enabled":true,"steps":[
@@ -50,7 +58,7 @@ fn command(f: &Fixture, verb: &str) -> Command {
 }
 
 fn install(f: &Fixture) {
-    let output = f.run(command(f, "install"));
+    let output = f.run(command(f, "connect"));
     assert!(
         output.status.success(),
         "{}",
@@ -93,7 +101,11 @@ fn native_launch_preserves_config_serializes_steps_and_cleans_instances() {
         );
         let mut launch = command(&f, "run");
         if mode == "allow" {
-            launch.env("FAKE_CODEX_VERSION", "0.163.1");
+            fs::write(f.root.join("sitecustomize.py"),
+                "import sys\nif sys.argv[0] == '-c': print('Codex inventory startup banner', flush=True)\n").unwrap();
+            launch
+                .env("PYTHONPATH", &f.root)
+                .env("FAKE_CODEX_VERSION", "0.163.1");
         }
         launch.args(["--", "--", mode]);
         let output = f.run(launch);
@@ -115,6 +127,7 @@ fn native_launch_preserves_config_serializes_steps_and_cleans_instances() {
                 json!({"stdout":"original output","stderr":"original error","exit_code":7})
             );
             assert_eq!(result["results"][3]["stdout"], "{}\n");
+            assert_after_audit(&f, &result["response"], "error", None);
         }
         if mode == "retry" {
             assert!(result["results"][2]["stderr"]
@@ -135,75 +148,24 @@ fn native_launch_preserves_config_serializes_steps_and_cleans_instances() {
 }
 
 #[test]
-fn app_server_uses_local_stdio_and_the_same_hook_chain() {
-    for args in [
-        vec![],
-        vec!["--listen", "stdio://"],
-        vec!["--listen=stdio://"],
-    ] {
-        let f = Fixture::new();
-        let mut doc = setup(&f);
-        let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
-        doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
-        f.save(&doc);
-        let service = Service::start(&f, &doc);
-        install(&f);
-        let mut launch = command(&f, "run");
-        launch.env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "0");
-        launch.arg("--").args(&args);
-        let output = f.run(launch);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            fs::read_to_string(f.root.join("policy-calls")).unwrap(),
-            "scan_prompt\nscan\nretry\nrecord\n"
-        );
-        let mut expected = vec!["app-server"];
-        expected.extend(args);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(f.root.join("codex-started")).unwrap())
-                .unwrap(),
-            json!(expected)
-        );
-        assert_eq!(
-            fs::read_to_string(f.root.join("codex-probe-remote-control")).unwrap(),
-            "1"
-        );
-        assert_eq!(
-            fs::read_to_string(f.root.join("codex-started-remote-control")).unwrap(),
-            "1"
-        );
-        service.released(&f);
-    }
-}
-
-#[test]
-fn app_server_rejects_remote_and_mutating_startup_options() {
-    for args in [
-        vec!["--stdio"],
-        vec!["--listen", "ws://127.0.0.1:9000"],
-        vec!["--listen", "unix:///tmp/codex.sock"],
-        vec!["daemon", "start"],
-        vec!["--config", "features.hooks=false"],
-        vec!["--print-startup-config"],
-    ] {
-        let f = Fixture::new();
-        let mut doc = setup(&f);
-        let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
-        doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
-        f.save(&doc);
-        let service = Service::start(&f, &doc);
-        install(&f);
-        let mut launch = command(&f, "run");
-        launch.arg("--").args(args);
-        let output = f.run(launch);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("local stdio"));
-        assert!(!f.root.join("codex-started").exists());
-        assert_eq!(service.status()["bindings"], 0);
+fn unavailable_cooperative_socket_preserves_native_denial_and_withholding() {
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = format!("unix:{}/missing.sock", root.path().display());
+    for event in ["input.submit", "tool.before", "tool.after"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["codex-hook", "--event", event])
+            .env("AW_CODEX_CONFIG", &endpoint)
+            .output()
+            .unwrap();
+        if event == "tool.after" {
+            assert!(output.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                json!({"continue":false,"reason":"AW result withheld"})
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(2));
+        }
     }
 }
 
@@ -234,35 +196,97 @@ fn submission_denial_prevents_tool_execution_and_releases_event() {
 
 #[test]
 fn native_replacement_returns_feedback_to_codex() {
-    let f = Fixture::new();
-    let mut doc = setup(&f);
-    doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] =
-        json!(["observe", "replace_result"]);
-    doc["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!("withhold_result");
-    f.save(&doc);
-    let service = Service::start(&f, &doc);
-    install(&f);
-    let mut launch = command(&f, "run");
-    launch.env("FAKE_CODEX_VERSION", "0.166.0");
-    launch.args(["--", "--", "replace"]);
-    let output = f.run(launch);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let reply: Value =
-        serde_json::from_str(result["results"][2]["stdout"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        reply,
-        json!({"continue":false,"reason":"AW_REDACTED_RESULT"})
-    );
-    assert_eq!(
-        fs::read_to_string(f.root.join("policy-calls")).unwrap(),
-        "scan_prompt\nscan\nretry\nrecord\n"
-    );
-    service.released(&f);
+    for (on_error, mode, expected_reply, failure_action) in [
+        (
+            "withhold_result",
+            "replace",
+            json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
+            None,
+        ),
+        (
+            "withhold_result",
+            "replace-mcp",
+            json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
+            None,
+        ),
+        (
+            "withhold_result",
+            "replace-mcp-failure",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            Some("withhold_result"),
+        ),
+        (
+            "withhold_result",
+            "replace-failure",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            Some("withhold_result"),
+        ),
+        (
+            "withhold_result",
+            "replace-media",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            None,
+        ),
+        (
+            "report",
+            "replace",
+            json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
+            None,
+        ),
+        (
+            "report",
+            "replace-mcp",
+            json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
+            None,
+        ),
+        (
+            "report",
+            "replace-mcp-failure",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            Some("report"),
+        ),
+        (
+            "report",
+            "replace-failure",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            Some("report"),
+        ),
+        ("report", "replace-media", json!({}), None),
+    ] {
+        let f = Fixture::new();
+        let mut doc = setup(&f);
+        doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] =
+            json!(["observe", "replace_result"]);
+        doc["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!(on_error);
+        f.save(&doc);
+        let service = Service::start(&f, &doc);
+        install(&f);
+        let mut launch = command(&f, "run");
+        launch.env("FAKE_CODEX_VERSION", "0.166.0");
+        launch.args(["--", "--", mode]);
+        let output = f.run(launch);
+        assert!(
+            output.status.success(),
+            "{on_error}/{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let reply: Value =
+            serde_json::from_str(result["results"][2]["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(reply, expected_reply, "{on_error}/{mode}");
+        assert_eq!(
+            fs::read_to_string(f.root.join("policy-calls")).unwrap(),
+            "scan_prompt\nscan\nretry\nrecord\n"
+        );
+        service.released(&f);
+        if mode.starts_with("replace-mcp") || mode == "replace-media" {
+            assert_eq!(result["response"]["isError"], false);
+            assert_after_audit(&f, &result["response"], "success", failure_action);
+        } else {
+            assert_eq!(result["response"], "original output");
+            assert_after_audit(&f, &result["response"], "unknown", failure_action);
+        }
+    }
 }
 
 #[test]
@@ -286,7 +310,6 @@ fn untrusted_disabled_and_unsupported_launches_never_start_tools() {
         "modified",
         "disabled",
         "version",
-        "replace",
         "native",
         "args",
         "args-login",
@@ -302,9 +325,6 @@ fn untrusted_disabled_and_unsupported_launches_never_start_tools() {
     ] {
         let f = Fixture::new();
         let mut doc = setup(&f);
-        if case == "replace" {
-            doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] = json!(["replace_result"]);
-        }
         if case == "native" {
             doc["spec"]["providers"]["policy"]["protocol"] = json!("native-hook/v1alpha1");
             doc["spec"]["events"] = json!({"tool.before":{"enabled":true,"steps":[{"id":"native","provider":"policy","native":{},"on_error":"block"}]}});
@@ -369,6 +389,25 @@ fn untrusted_disabled_and_unsupported_launches_never_start_tools() {
     }
 }
 
+fn assert_reaped(marker: &Path) {
+    let identity = fs::read_to_string(marker).unwrap();
+    let (pid, started) = identity.split_once(' ').unwrap();
+    let pid: u32 = pid.parse().unwrap();
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("cannot inspect Codex fixture {pid}: {error}"),
+    };
+    let (_, fields) = stat.rsplit_once(')').unwrap();
+    let mut fields = fields.split_whitespace();
+    let state = fields.next().unwrap();
+    let starttime = fields.nth(18).unwrap();
+    assert_ne!(
+        starttime, started,
+        "Codex fixture {pid} remains in state {state}"
+    );
+}
+
 #[test]
 fn interrupted_native_launch_releases_binding_and_owned_process() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
@@ -385,12 +424,11 @@ fn interrupted_native_launch_releases_binding_and_owned_process() {
             assert!(Instant::now() < deadline, "Codex fixture never started");
             thread::sleep(Duration::from_millis(5));
         }
-        let pid = fs::read_to_string(marker).unwrap();
         assert_eq!(service.status()["bindings"], 1);
         process.signal(signal);
         assert_eq!(process.finish().status.signal(), Some(signal));
         service.released(&f);
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_reaped(&marker);
         assert!(!f.root.join("policy-calls").exists());
         assert!(!f.root.join("codex-tool-executed").exists());
     }
@@ -415,12 +453,11 @@ fn interrupted_inventory_probe_reaps_child_without_binding() {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        let pid = fs::read_to_string(marker).unwrap();
         assert_eq!(service.status()["bindings"], 0);
         process.signal(signal);
         assert_eq!(process.finish().status.signal(), Some(signal));
         service.released(&f);
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_reaped(&marker);
         assert!(!f.root.join("codex-started").exists());
         assert!(!f.root.join("policy-calls").exists());
     }
@@ -512,7 +549,7 @@ fn schema_integer_budget_encodings_launch_the_same_chain() {
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         let mut validate = f.command();
         validate
-            .args(["validate", "--config"])
+            .args(["config", "validate", "--config"])
             .arg(f.root.join("aw.json"));
         assert!(f.run(validate).status.success());
         install(&f);
@@ -531,6 +568,33 @@ fn schema_integer_budget_encodings_launch_the_same_chain() {
 }
 
 #[test]
+fn connect_installs_lifecycle_hooks_only_for_the_selected_target() {
+    for owner in ["codex", "other"] {
+        let f = Fixture::new();
+        let mut doc = setup(&f);
+        doc["spec"]["agents"]["other"] = doc["spec"]["agents"]["codex"].clone();
+        doc["spec"]["events"]["session.start"] =
+            json!({"enabled":true, "match":{"agents":[owner]}, "steps":[]});
+        doc["spec"]["events"]["turn.stop"] = json!({"enabled":true, "steps":[{
+            "id":"record","provider":"policy","operation":"record","effects":["observe"],
+            "on_error":"report","match":{"agents":[owner]}
+        }]});
+        doc["spec"]["events"]["session.end"] = doc["spec"]["events"]["turn.stop"].clone();
+        f.save(&doc);
+        install(&f);
+        let installed: Value =
+            serde_json::from_slice(&fs::read(f.root.join("home/hooks.json")).unwrap()).unwrap();
+        for event in ["SessionStart", "Stop", "SessionEnd"] {
+            assert_eq!(
+                installed["hooks"].get(event).is_some(),
+                owner == "codex",
+                "{owner} {event}"
+            );
+        }
+    }
+}
+
+#[test]
 fn install_requires_reconciliation_before_noop_or_changed_retry() {
     for complete in [false, true] {
         let f = Fixture::new();
@@ -544,7 +608,7 @@ fn install_requires_reconciliation_before_noop_or_changed_retry() {
         let backup = f.root.join("home/hooks.json.aw-backup");
         fs::write(&backup, b"unreconciled-concurrent-edit").unwrap();
         for _ in 0..2 {
-            let output = f.run(command(&f, "install"));
+            let output = f.run(command(&f, "connect"));
             assert!(!output.status.success());
             assert!(String::from_utf8_lossy(&output.stderr).contains("recovery review"));
             assert_eq!(fs::read(&hooks).unwrap(), live);
@@ -581,7 +645,8 @@ fn app_server_legacy_capacity_blocks_and_recovers_on_relaunch() {
         serde_json::from_slice(&fs::read(fs::read_to_string(marker).unwrap()).unwrap()).unwrap();
     let binding: Value =
         serde_json::from_slice(&fs::read(chain["binding"].as_str().unwrap()).unwrap()).unwrap();
-    let client = Client::connect(Path::new(binding["socket"].as_str().unwrap()), deadline).unwrap();
+    let endpoint = Path::new(binding["socket"].as_str().unwrap());
+    let client = Client::connect(endpoint.with_file_name("aw.sock"), deadline).unwrap();
     let close = |index| Operation::CloseHookEvent {
         instance_id: binding["binding"]["instance_id"].as_str().unwrap().into(),
         event: if index % 2 == 0 {
@@ -623,3 +688,6 @@ fn app_server_legacy_capacity_blocks_and_recovers_on_relaunch() {
     assert!(f.root.join("codex-tool-executed").exists());
     service.released(&f);
 }
+
+#[path = "codex/shadow.rs"]
+mod shadow;

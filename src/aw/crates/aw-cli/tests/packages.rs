@@ -84,6 +84,83 @@ fn unified_install_init_and_uninstall_preserve_external_and_unowned_files() {
     );
 }
 
+#[test]
+fn short_init_leaves_no_binding_when_the_config_name_is_too_long() {
+    let mut f = Fixture::new();
+    // Stay within the schema's character limit but exceed the filesystem's byte limit.
+    f.config = f.root.join(format!("aw.{}", "\u{e9}".repeat(128)));
+    let result = support::invoke(f.init().arg("--short"));
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        error.contains(&std::io::Error::from_raw_os_error(libc::ENAMETOOLONG).to_string()),
+        "{error}"
+    );
+    assert!(!fs::read_dir(&f.root).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .as_encoded_bytes()
+        .ends_with(b".deployment.json")));
+}
+
+#[test]
+fn short_init_preserves_conflicts_and_can_retry_after_config_creation_fails() {
+    let mut f = Fixture::new();
+    f.config = f.root.join("aw.yml");
+    let binding = f.root.join("aw.deployment.json");
+    let init = || support::invoke(f.init().arg("--short"));
+    fs::write(&f.config, b"existing").unwrap();
+    assert_eq!(init().status.code(), Some(1));
+    assert_eq!(fs::read(&f.config).unwrap(), b"existing");
+    assert!(!binding.exists());
+    fs::remove_file(&f.config).unwrap();
+
+    fs::write(&binding, b"existing binding").unwrap();
+    let result = init();
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(error.contains(binding.to_str().unwrap()), "{error}");
+    assert_eq!(fs::read(&binding).unwrap(), b"existing binding");
+    assert!(!f.config.exists());
+    fs::remove_file(&binding).unwrap();
+
+    assert!(init().status.success());
+    assert!(f.config.is_file());
+    let deployment: Value = serde_json::from_slice(&fs::read(binding).unwrap()).unwrap();
+    assert_eq!(deployment["policy_file"], "aw.yml");
+}
+
+#[test]
+fn config_init_identifies_rejected_check_programs_and_agent_entrypoints() {
+    let f = Fixture::new();
+    let missing = f.root.join("missing");
+    let relative = std::path::Path::new("bundle/payload/bin/provider");
+    let non_executable = f.root.join("check");
+    fs::write(&non_executable, b"").unwrap();
+    let absolute = "an existing absolute file";
+    let executable = "executable by the current user";
+    for mode in [None, Some("--short")] {
+        for (path, requirement) in [
+            (missing.as_path(), absolute),
+            (relative, absolute),
+            (non_executable.as_path(), executable),
+        ] {
+            let mut check = f.init();
+            check.args(["--provider", "command", "--check"]).arg(path);
+            check.args(["--effect", "block", "--reason-code", "R"]);
+            let mut agent = f.init();
+            agent.args(["--openclaw", "/bin/true", "--node"]).arg(path);
+
+            for (mut command, label) in [(check, "Check program"), (agent, "Agent entrypoint")] {
+                let output = support::invoke(command.args(mode));
+                assert_eq!(output.status.code(), Some(1));
+                let expected = format!("aw: {label} must be {requirement}: {}\n", path.display());
+                assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
+            }
+        }
+    }
+}
+
 /// The documented `~/.local` core prefix combined with XDG state
 /// (`~/.local/state/aw`) is a supported layout: state is a writable
 /// sibling of the installed payloads, not one of them, so `config init`
@@ -241,6 +318,7 @@ fn packaged_templates_route_both_agents_without_losing_security_scans() {
                 before_effects.push("replace_input".into());
             }
             let capabilities = AdapterCapabilities {
+                post_permission: false,
                 adapter: adapter.into(),
                 version: "fixture".into(),
                 entrypoint: "fixture".into(),
@@ -284,7 +362,7 @@ fn unified_configuration_edits_are_offline_and_guard_provider_references() {
     fs::write(
         f.root.join("provider.json"),
         serde_json::to_vec(&json!({
-            "protocol":"aw-provider/v1alpha1",
+            "protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":["/unexecuted/provider"]},
             "timeout_ms":1000,"max_output_bytes":4096,"config":{}
         }))

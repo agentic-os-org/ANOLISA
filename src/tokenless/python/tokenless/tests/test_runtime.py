@@ -233,6 +233,22 @@ class TokenlessRuntimeTests(unittest.TestCase):
         ):
             stats.compare("baseline-session", "missing-session")
 
+    def test_compare_distinguishes_unreadable_baseline_from_missing_session(self) -> None:
+        data_dir = Path(self.temporary_directory.name)
+        original = self.long_response()
+        baseline = TokenlessRuntime(data_dir, compression_enabled=False, stats_enabled=True)
+        baseline.compress_response(original, session_id="base", truncate_arrays_at=2)
+        self.runtime.compress_response(original, session_id="active", truncate_arrays_at=2)
+        stats = TokenlessStats(data_dir)
+        self.assertGreater(stats.compare("base", "active").saved_tokens, 0)
+
+        with sqlite3.connect(data_dir / "stats.db") as connection:
+            connection.execute("UPDATE stats SET applied_operations = '[' WHERE session_id = 'base'")
+        with self.assertRaises(TokenlessError):
+            stats.compare("base", "active")
+        with self.assertRaises(StatsNotFoundError):
+            stats.compare("absent", "active")
+
     def test_stats_query_reports_unavailable_database(self) -> None:
         data_dir = Path(self.temporary_directory.name, "broken-stats-query")
         data_dir.mkdir()

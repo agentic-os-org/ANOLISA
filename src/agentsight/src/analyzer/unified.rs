@@ -33,10 +33,10 @@ use crate::tokenizer::LlmTokenizer;
 use crate::tokenizer::get_global_tokenizer;
 
 use super::result::{MessageTokenCount, OutputTokenCount, TokenConsumptionBreakdown};
-use super::token::merge_usage_from_event;
+use super::token::UsageFoldState;
 use super::{
-    AnalysisResult, AuditAnalyzer, HttpRecord, MessageParser, ParsedApiMessage, TokenParser,
-    TokenRecord, TokenUsage,
+    AnalysisResult, AuditAnalyzer, HttpContext, HttpRecord, MessageParser, ParsedApiMessage,
+    TokenParser, TokenRecord, TokenUsage,
 };
 
 /// Token count result for request messages
@@ -493,7 +493,8 @@ impl Analyzer {
     ///
     /// Returns `AnalysisResult::Audit` for LLM calls and process actions,
     /// `AnalysisResult::Token` for SSE streams containing token usage,
-    /// or `AnalysisResult::Message` for parsed LLM API request/response bodies.
+    /// `AnalysisResult::Message` for parsed LLM API request/response bodies,
+    /// and `AnalysisResult::HttpContext` carrying the raw HTTP exchange.
     pub fn analyze_aggregated(&self, result: &AggregatedResult) -> Vec<AnalysisResult> {
         if let Some(metadata) = context::resource_abandonment(result) {
             return metadata;
@@ -516,21 +517,24 @@ impl Analyzer {
             return results;
         }
 
-        let is_responses_sub_endpoint = match result {
+        let is_non_inference_operation = match result {
             AggregatedResult::HttpComplete(pair) | AggregatedResult::SseComplete(pair) => {
-                crate::parser::llm::is_responses_sub_endpoint(&pair.request.path)
+                crate::parser::llm::is_non_inference_operation(
+                    &pair.request.method,
+                    &pair.request.path,
+                )
             }
             AggregatedResult::RequestOnly { request, .. } => {
-                crate::parser::llm::is_responses_sub_endpoint(&request.path)
+                crate::parser::llm::is_non_inference_operation(&request.method, &request.path)
             }
             AggregatedResult::Http2StreamComplete(stream) => {
-                crate::parser::llm::is_responses_sub_endpoint(&stream.path())
+                crate::parser::llm::is_non_inference_operation(&stream.method(), &stream.path())
             }
             _ => false,
         };
 
         // 2. Token analysis - extract from SSE events or non-streaming JSON body
-        let mut token_result = if is_responses_sub_endpoint {
+        let mut token_result = if is_non_inference_operation {
             None
         } else {
             match result {
@@ -568,11 +572,15 @@ impl Analyzer {
                 AggregatedResult::Http2StreamComplete(stream) => {
                     let pid = stream.pid();
                     let comm = stream.comm();
-                    self.extract_token_from_json_body(
-                        stream.response_json_body().as_ref(),
-                        pid,
-                        &comm,
-                    )
+                    if let Some(events) = &stream.reduced_sse_events {
+                        self.extract_token_from_sse(events, None, pid, &comm)
+                    } else {
+                        self.extract_token_from_json_body(
+                            stream.response_json_body().as_ref(),
+                            pid,
+                            &comm,
+                        )
+                    }
                 }
                 _ => None,
             }
@@ -585,29 +593,34 @@ impl Analyzer {
         // }
 
         // 3. Message analysis - parse LLM API request/response bodies
-        if let Some(msg_result) = self.extract_message_from_http(result) {
-            results.push(msg_result);
+        if !is_non_inference_operation {
+            if let Some(msg_result) = self.extract_message_from_http(result) {
+                results.push(msg_result);
+            }
         }
 
         // 4. HTTP data export - extract raw HTTP request/response data
         if let Some(http_record) = self.extract_http_record(result) {
-            if !is_responses_sub_endpoint && token_result.is_none() && http_record.is_sse {
+            if !is_non_inference_operation && token_result.is_none() && http_record.is_sse {
                 if let Some(body) = &http_record.response_body {
-                    // An HTTP/2 SSE body has no `ParsedSseEvent`s, so the h2
-                    // path never reaches `extract_token_from_sse`; this array is
-                    // its only token source. It must merge like every other SSE
-                    // path: Anthropic splits usage across `message_start` and
-                    // `message_delta`, whose explicitly reported input/cache
-                    // values are authoritative, then ends with a usage-free
-                    // `message_stop`.
+                    // Reduced HTTP/2 SSE streams now flow through
+                    // `extract_token_from_sse` above, leaving this fallback for
+                    // raw HTTP/2 SSE bodies without `reduced_sse_events` (or
+                    // streams where the primary path produced no usage). It
+                    // must merge like every other SSE path: Anthropic splits
+                    // usage across `message_start` and `message_delta`, whose
+                    // explicitly reported input/cache values are authoritative,
+                    // then ends with a usage-free `message_stop`.
                     if let Ok(events) = serde_json::from_str::<Vec<serde_json::Value>>(body) {
                         let parser = TokenParser::new();
-                        let usage = events.iter().fold(None, |usage, event| {
-                            match parser.parse_json(event) {
-                                Some(parsed) => merge_usage_from_event(usage, parsed, event),
-                                None => usage,
+                        let mut state = UsageFoldState::default();
+                        for event in &events {
+                            state.note_event_metadata(event);
+                            if let Some(parsed) = parser.parse_json(event) {
+                                state.merge_from_event(parsed, event);
                             }
-                        });
+                        }
+                        let usage = state.into_usage();
                         token_result = usage
                             .map(|usage| {
                                 TokenRecord::new(
@@ -633,17 +646,18 @@ impl Analyzer {
                 }
             }
 
-            // Backfill the model name from the request body when the response
-            // does not carry one. The DashScope/Bailian native protocol puts
-            // `model` only on the request (`output`/`usage`/`request_id` is all
-            // the response has), so without this the token database records an
-            // empty model for every native call.
+            // Backfill the model name from the request body (DashScope/Bailian
+            // native) or Gemini URL path when the response does not carry one.
             if let Some(record) = token_result.as_mut() {
                 if record.model.as_deref().unwrap_or_default().is_empty() {
                     if let Some(model) = http_record
                         .request_body
                         .as_deref()
                         .and_then(Self::model_from_request_body)
+                        .or_else(|| {
+                            MessageParser::gemini_model_from_path(&http_record.path)
+                                .map(str::to_owned)
+                        })
                     {
                         record.model = Some(model);
                     }
@@ -657,12 +671,19 @@ impl Analyzer {
                 results.push(AnalysisResult::Audit(audit_record));
             }
 
-            results.push(AnalysisResult::Http(http_record));
+            // The legacy path has always persisted every HTTP record, so the
+            // context keeps its pre-serialized bodies and raw retention.
+            results.push(AnalysisResult::HttpContext(HttpContext::new(
+                true,
+                http_record,
+                None,
+                None,
+            )));
         }
 
         if let Some(record) = token_result {
             results.push(AnalysisResult::Token(record));
-        } else if !is_responses_sub_endpoint {
+        } else if !is_non_inference_operation {
             // Fallback: manually compute tokens using get_global_tokenizer
             if let Some(record) = self.compute_tokens_manually(result) {
                 results.push(AnalysisResult::Token(record));
@@ -673,14 +694,10 @@ impl Analyzer {
         results
     }
 
-    /// Read the top-level `model` field of an LLM request body.
+    /// Read the requested model from a captured LLM request body.
     fn model_from_request_body(body: &str) -> Option<String> {
-        serde_json::from_str::<serde_json::Value>(body)
-            .ok()?
-            .get("model")?
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .map(|m| m.to_string())
+        let request = serde_json::from_str(body).ok()?;
+        crate::parser::llm::extract_request_model_from_json(&request).map(str::to_owned)
     }
 
     /// Extract parsed API message from HTTP request/response bodies
@@ -803,15 +820,24 @@ impl Analyzer {
         pid: u32,
         comm: &str,
     ) -> Option<TokenRecord> {
-        let mut usage = sse_events.iter().fold(None, |usage, event| {
-            let Some(parsed) = self.token.parse_event(event) else {
-                return usage;
-            };
-            match event.json_body() {
-                Some(event_json) => merge_usage_from_event(usage, parsed, &event_json),
-                None => crate::analyzer::token::merge_usage(usage, parsed),
+        let mut state = UsageFoldState::default();
+        for event in sse_events {
+            let handled_json = event.with_json(|json| {
+                let Some(event_json) = json else {
+                    return false;
+                };
+                state.note_event_metadata(event_json);
+                if let Some(parsed) = self.token.parse_json(event_json) {
+                    state.merge_from_event(parsed, event_json);
+                }
+                true
+            });
+            if !handled_json {
+                if let Some(parsed) = self.token.parse_event(event) {
+                    state.merge_unframed(parsed);
+                }
             }
-        });
+        }
 
         // The continuation buffer holds the bytes of events a TLS record split,
         // and a split event produces no `ParsedSseEvent` of its own. Its usage
@@ -821,45 +847,10 @@ impl Analyzer {
         // counters and a placeholder `output_tokens` of 1, the terminal
         // `message_delta` carries the final usage), so a split that lands on
         // the terminal event left preliminary counts in place while the bytes
-        // that would correct them sat unread in the same call. The event merge
-        // preserves cumulative counters and honors explicit final Anthropic
-        // input/cache values.
-        if let Some(extra) = continuation_bytes {
-            // Re-parse with the legacy SSEParser, which concatenates
-            // multi-line `data:` fields — what the OpenAI Responses API's
-            // final `response.completed` event needs when its payload exceeds
-            // a single record.
-            let text = String::from_utf8_lossy(extra);
-            let reassembled = SSEParser::parse_stream(&text);
-            usage = reassembled.events.iter().fold(usage, |usage, event| {
-                let parsed = self.token.parse_data(&event.data);
-                let event_json = serde_json::from_str::<serde_json::Value>(&event.data).ok();
-                match parsed {
-                    Some(parsed) => match event_json {
-                        Some(event_json) => merge_usage_from_event(usage, parsed, &event_json),
-                        None => crate::analyzer::token::merge_usage(usage, parsed),
-                    },
-                    None => usage,
-                }
-            });
-            if usage.is_none() {
-                // Last resort: a regex-free scan over the raw buffer text. It
-                // reads the number after a usage field name in arbitrary text,
-                // so it only runs when nothing parseable was recovered — over a
-                // stream that already produced exact counters it could only add
-                // noise.
-                usage = self.token.parse_data(&text);
-                if usage.is_none() {
-                    log::debug!(
-                        "[extract_token_from_sse] continuation buffer scan miss: len={} reassembled_events={}",
-                        extra.len(),
-                        reassembled.events.len(),
-                    );
-                }
-            }
-        }
-
-        let usage = usage?;
+        // that would correct them sat unread in the same call. The fold state
+        // preserves cumulative counters while locking explicit authoritative
+        // `message_delta` input/cache fields against stale continuation prefixes.
+        let usage = self.merge_continuation_usage_with_state(state, continuation_bytes)?;
 
         let record = TokenRecord::new(
             pid,
@@ -882,6 +873,64 @@ impl Analyzer {
         }
 
         Some(record)
+    }
+
+    /// Merge usage recovered from SSE TLS-split continuation bytes into `state`.
+    pub(super) fn merge_continuation_usage_with_state(
+        &self,
+        mut state: UsageFoldState,
+        continuation_bytes: Option<&[u8]>,
+    ) -> Option<TokenUsage> {
+        let Some(extra) = continuation_bytes else {
+            return state.into_usage();
+        };
+        let parsed_message_delta_count = state.message_delta_count;
+        let mut cont_message_delta_seen = 0usize;
+        // Re-parse with the legacy SSEParser, which concatenates
+        // multi-line `data:` fields — what the OpenAI Responses API's
+        // final `response.completed` event needs when its payload exceeds
+        // a single record.
+        let text = String::from_utf8_lossy(extra);
+        let reassembled = SSEParser::parse_stream(&text);
+        // Any bytes after the last blank line — whether an incomplete line
+        // in `reassembled.remaining` or complete lines of an un-terminated
+        // frame ending at `\n` — were never emitted into `reassembled.events`.
+        // Frame that un-emitted tail first as `data:` events, and otherwise
+        // scan only that unframed tail so already-parsed events are never
+        // re-scanned while line-boundary and mid-line split tails merge.
+        let unframed_tail = unframed_sse_tail(&text);
+        let tail = (!unframed_tail.trim().is_empty())
+            .then(|| SSEParser::parse_stream(&format!("{unframed_tail}\n\n")));
+        let tail_events = tail.as_ref().map(|t| t.events.as_slice()).unwrap_or(&[]);
+
+        for event in reassembled.events.iter().chain(tail_events.iter()) {
+            let Some(parsed) = self.token.parse_data(&event.data) else {
+                continue;
+            };
+            let event_json = serde_json::from_str::<serde_json::Value>(&event.data).ok();
+            state.merge_continuation_event(
+                parsed,
+                event_json.as_ref(),
+                parsed_message_delta_count,
+                &mut cont_message_delta_seen,
+            );
+        }
+
+        if !unframed_tail.trim().is_empty() && tail_events.is_empty() {
+            if let Some(parsed) = self.token.parse_data(unframed_tail) {
+                state.merge_unframed(parsed);
+            }
+        }
+
+        if state.usage.is_none() {
+            log::debug!(
+                "[merge_continuation_usage] continuation buffer scan miss: len={} reassembled_events={}",
+                extra.len(),
+                reassembled.events.len(),
+            );
+        }
+
+        state.into_usage()
     }
 
     fn extract_token_from_json_body(
@@ -975,10 +1024,9 @@ impl Analyzer {
     ) -> Option<TokenRecord> {
         self.tokenizer.as_ref()?;
 
-        // Extract model name
-        let model = request_json_ref
-            .get("model")
-            .and_then(|m| m.as_str())
+        // Extract model name from request body or Gemini inference URL path.
+        let model = crate::parser::llm::extract_request_model_from_json(request_json_ref)
+            .or_else(|| MessageParser::gemini_model_from_path(path))
             .unwrap_or("unknown");
 
         // Try to get tokenizer for the model
@@ -1406,6 +1454,28 @@ impl Analyzer {
     }
 }
 
+/// Return the slice of an SSE text buffer starting right after the last blank
+/// line (or after any leading UTF-8 BOM if no blank line occurred), capturing
+/// both incomplete final lines and newline-terminated unframed trailing events.
+fn unframed_sse_tail(buffer: &str) -> &str {
+    let bytes = buffer.as_bytes();
+    let mut pos = usize::from(buffer.starts_with('\u{feff}')) * 3;
+    let mut last_blank_end = pos;
+    while let Some(rel) = memchr::memchr2(b'\r', b'\n', &bytes[pos..]) {
+        let line_len = rel;
+        let term_len = if bytes[pos + rel] == b'\r' && bytes.get(pos + rel + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        };
+        pos += line_len + term_len;
+        if line_len == 0 {
+            last_blank_end = pos;
+        }
+    }
+    &buffer[last_blank_end..]
+}
+
 #[cfg(test)]
 mod tests {
     /// The manual counters labelled every `/v1/messages` call openai, and
@@ -1778,10 +1848,10 @@ mod tests {
             .analyze_aggregated(&AggregatedResult::Http2StreamComplete(stream))
             .into_iter()
             .find_map(|result| match result {
-                AnalysisResult::Http(record) => Some(record),
+                AnalysisResult::HttpContext(context) => Some(context.http),
                 _ => None,
             })
-            .expect("Analyzer must emit HttpRecord")
+            .expect("Analyzer must emit HttpContext")
     }
 
     #[test]
@@ -1812,7 +1882,7 @@ mod tests {
         );
         assert!(results.iter().any(|result| matches!(
             result,
-            AnalysisResult::Http(record) if record.path == "/v1/responses/resp_h2"
+            AnalysisResult::HttpContext(context) if context.http.path == "/v1/responses/resp_h2"
         )));
     }
 
@@ -1913,10 +1983,10 @@ mod tests {
         let http = results
             .iter()
             .find_map(|result| match result {
-                AnalysisResult::Http(record) => Some(record),
+                AnalysisResult::HttpContext(context) => Some(&context.http),
                 _ => None,
             })
-            .expect("Analyzer must emit HttpRecord");
+            .expect("Analyzer must emit HttpContext");
         assert_eq!(http.first_output_timestamp_ns, Some(1_000_000_000));
         assert!(http.is_sse);
 
@@ -1993,10 +2063,10 @@ mod tests {
         let http = results
             .iter()
             .find_map(|result| match result {
-                AnalysisResult::Http(record) => Some(record),
+                AnalysisResult::HttpContext(context) => Some(&context.http),
                 _ => None,
             })
-            .expect("Analyzer must emit HttpRecord");
+            .expect("Analyzer must emit HttpContext");
         assert!(http.is_sse, "native SSE response must be observed");
 
         let builder = GenAIBuilder::new();
@@ -2338,6 +2408,77 @@ data:{"usage":{"input_tokens":57,"output_tokens":3}}"#;
         assert_eq!(record.input_tokens, 6);
         assert_eq!(record.output_tokens, 241);
         assert_eq!(record.total_tokens(), 20598);
+    }
+
+    #[test]
+    fn unterminated_continuation_terminal_delta_merges_with_start() {
+        let analyzer = Analyzer::new();
+        let events = vec![create_test_event(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1234,\"output_tokens\":1}}}",
+        )];
+        // Stream ended after message_delta before a trailing `\n\n` separator:
+        // `SSEParser::parse_stream` leaves this in `reassembled.remaining`.
+        let continuation = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":6,\"output_tokens\":42,\"cache_creation_input_tokens\":500}}";
+
+        let record = analyzer
+            .extract_token_from_sse(&events, Some(continuation), 1234, "test")
+            .expect("unterminated terminal delta in remaining must merge");
+
+        assert_eq!(record.input_tokens, 6);
+        assert_eq!(record.output_tokens, 42);
+        assert_eq!(record.cache_creation_tokens, Some(500));
+    }
+
+    #[test]
+    fn truncated_continuation_delta_raises_placeholder_output_tokens() {
+        let analyzer = Analyzer::new();
+        let events = vec![create_test_event(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1234,\"output_tokens\":1}}}",
+        )];
+        // Truncated JSON inside the un-delimited tail of continuation_bytes.
+        let continuation = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42";
+
+        let record = analyzer
+            .extract_token_from_sse(&events, Some(continuation), 1234, "test")
+            .expect("truncated tail delta in remaining must update output_tokens");
+
+        assert_eq!(record.input_tokens, 1234);
+        assert_eq!(record.output_tokens, 42);
+    }
+
+    #[test]
+    fn newline_terminated_unframed_delta_without_prior_usage_recovers_tokens() {
+        let analyzer = Analyzer::new();
+        let events = vec![create_test_event(
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}",
+        )];
+        // Single trailing `\n` without the blank `\n\n` terminator: `parse_stream`
+        // consumes the line yet leaves both `events` and `remaining` empty.
+        let continuation =
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n";
+
+        let record = analyzer
+            .extract_token_from_sse(&events, Some(continuation), 1234, "test")
+            .expect("newline-terminated unframed tail must still yield usage");
+
+        assert_eq!(record.input_tokens, 0);
+        assert_eq!(record.output_tokens, 42);
+    }
+
+    #[test]
+    fn newline_terminated_unframed_delta_merges_with_start() {
+        let analyzer = Analyzer::new();
+        let events = vec![create_test_event(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1234,\"output_tokens\":1}}}",
+        )];
+        let continuation = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1234,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":6,\"output_tokens\":42}}\n";
+
+        let record = analyzer
+            .extract_token_from_sse(&events, Some(continuation), 1234, "test")
+            .expect("newline-terminated unframed delta after prior frame must merge");
+
+        assert_eq!(record.input_tokens, 6);
+        assert_eq!(record.output_tokens, 42);
     }
 
     #[test]

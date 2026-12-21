@@ -7,15 +7,19 @@ use std::{collections::BTreeMap, ffi::OsString};
 
 mod environment;
 mod registration;
+pub(crate) use registration::valid_callback_windows;
 mod sdk_control;
 pub use registration::{
-    Availability, RegistrationCommand, RegistrationHandle, RegistrationKey, RegistrationOwner,
-    RegistrationRequest, REGISTRATION_VERSION, SDK_VERSION,
+    Availability, CallbackWindow, RegistrationCommand, RegistrationHandle, RegistrationKey,
+    RegistrationOwner, RegistrationRequest, REGISTRATION_VERSION, SDK_VERSION,
 };
 pub use sdk_control::{SdkControl, SdkIntent, SDK_CONTROL_VERSION};
 
 /// Experimental local protocol, separate from the Provider stdio protocol.
 pub const VERSION: &str = "aw-service/v1alpha7";
+
+/// Session observation reservations bound to the authenticated callback process.
+pub const SESSION_HOOK_VERSION: &str = "aw-session-hook/v1";
 
 /// Bootstrap configuration and daemon lifetime to which mutable requests bind.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -31,6 +35,9 @@ pub struct Identity {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capabilities {
+    /// Whether this entrypoint adopts tool input after native permission checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_permission: bool,
     /// Configured Adapter name.
     pub adapter: String,
     /// Validated native version; supplying it does not prove hook installation.
@@ -47,6 +54,7 @@ pub struct Capabilities {
 impl From<AdapterCapabilities> for Capabilities {
     fn from(value: AdapterCapabilities) -> Self {
         Self {
+            post_permission: value.post_permission,
             adapter: value.adapter,
             version: value.version,
             entrypoint: value.entrypoint,
@@ -59,6 +67,9 @@ impl From<AdapterCapabilities> for Capabilities {
 impl From<Capabilities> for AdapterCapabilities {
     fn from(value: Capabilities) -> Self {
         Self {
+            post_permission: value.post_permission
+                && aw_adapter::select(&value.adapter)
+                    .is_ok_and(|adapter| adapter.post_permission(&value.entrypoint)),
             adapter: value.adapter,
             version: value.version,
             entrypoint: value.entrypoint,
@@ -94,6 +105,31 @@ pub struct EventHandle {
     pub steps: Vec<String>,
     /// Digest of the original event candidate; completion views never replace it.
     pub candidate_revision: String,
+}
+
+/// Caller-reported terminal tool outcome for a manually opened event.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultStatus {
+    /// The tool completed successfully.
+    Success,
+    /// The tool failed.
+    Error,
+    /// The tool was interrupted before completion.
+    Interrupted,
+    /// Execution was denied.
+    Denied,
+}
+
+impl ResultStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Error => "error",
+            Self::Interrupted => "interrupted",
+            Self::Denied => "denied",
+        }
+    }
 }
 
 /// Same-user launcher report; a PID is descriptive data, never process authentication.
@@ -161,6 +197,19 @@ impl Request {
     }
 }
 
+// Allow one full generation of withdrawn IDs alongside all 4096 live events.
+pub(crate) fn valid_active_approvals(active: &[String]) -> bool {
+    active.len() <= 8192 && active.iter().all(|id| (1..=256).contains(&id.len()))
+}
+
+fn active_approvals<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let active = Vec::deserialize(d)?;
+    if !valid_active_approvals(&active) {
+        return Err(serde::de::Error::custom("invalid active approval IDs"));
+    }
+    Ok(active)
+}
+
 /// No operation grants native permission or certifies effect adoption.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
@@ -174,6 +223,34 @@ pub enum Operation {
     Registration {
         /// Versioned independent lifecycle action.
         command: RegistrationCommand,
+    },
+    /// Fetch the next request and cancellations for the authenticated root presenter.
+    ApprovalNext {
+        /// Presenter root.
+        instance_id: String,
+        /// Requests currently displayed by this presenter.
+        #[serde(deserialize_with = "active_approvals")]
+        active: Vec<String>,
+    },
+    /// Resolve one request delivered to the authenticated presenter.
+    ApprovalReply {
+        /// Presenter root.
+        instance_id: String,
+        /// Single-use wire response.
+        response: Value,
+    },
+    /// Check the held call and consume its answer on the original event worker.
+    ApprovalPoll {
+        /// Execution owner.
+        instance_id: String,
+        /// Held event and its fresh approval identifier.
+        event_id: String,
+        /// Approval request being awaited.
+        request_id: String,
+        /// Current logical input snapshot.
+        raw_input_json: String,
+        /// Current effective directory, explicitly null for independent tools.
+        cwd: Value,
     },
     /// Execute one installed SDK callback through the canonical Adapter mapping.
     SdkCallback {
@@ -310,6 +387,15 @@ pub enum Operation {
         /// Request or tool identity; ready uses an empty identity.
         key: String,
     },
+    /// Reserve or finish a session observation for the authenticated callback process.
+    SessionHook {
+        /// Owning native instance.
+        instance_id: String,
+        /// Adapter-normalized event and session identity.
+        key: String,
+        /// Finish the reservation held by this peer.
+        finish: bool,
+    },
     /// Read the active Adapter callback plan; never activates a pending update.
     HookPlan {
         /// Owning instance with a ready stable bridge.
@@ -330,6 +416,13 @@ pub enum Operation {
     StartObservation {
         /// Prepared instance owned by this launcher.
         instance_id: String,
+    },
+    /// Associate a gated child with its managed launch before releasing it.
+    StartManaged {
+        /// Instance prepared before spawn.
+        instance_id: String,
+        /// Live child of the authenticated management peer.
+        pid: u32,
     },
     /// Record launcher-reported process state without claiming source process association.
     ReportRun {
@@ -361,11 +454,18 @@ pub enum Operation {
         instance_id: String,
     },
     /// Establish one shared event lifetime, without executing any step.
+    ///
+    /// Rust callers migrating existing constructors set `result_status: None`
+    /// to keep omitting this field from the serialized request.
     OpenEvent {
         /// Prepared service instance.
         instance_id: String,
         /// Normalized Provider event, including the matching instance ID.
         event: Value,
+        /// Terminal tool outcome when no result projection supplies it.
+        /// Valid only for `tool.after`. Must agree with projection and native status.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_status: Option<ResultStatus>,
     },
     /// Lease one native submission or tool callback shared by all its step processes.
     ///

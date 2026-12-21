@@ -31,7 +31,12 @@ sudo systemctl enable --now agentsight.service
 | Unit | 职责 |
 |---|---|
 | `agentsight.service` | 运行 `/usr/bin/agentsight-start`，由它守护 `agentsight trace` 和 `agentsight serve --host 0.0.0.0` |
-| `agentsight-enforcer.service` | 可选的 ActPlane 拦截守护进程；由主 unit 顺带拉起，风险拦截页面依赖它 |
+| `agentsight-enforcer.service` | 可选的 ActPlane 拦截守护进程；主 unit 会请求启动它，风险拦截页面依赖它 |
+
+Linux 7.0.x 的内核校验器可能拒绝加载 enforcer 的 eBPF 程序，因此随包安装的启动脚本会跳过 enforcer，
+`trace` 和 `serve` 仍正常启动。此模式不提供依赖 enforcer 的安全审计或拦截。直接用 systemd 启动 enforcer
+也会被跳过，并在日志中说明原因；启动命令成功不代表 enforcer 正在运行。其他内核版本的默认功能和启动顺序不变。
+enforcer 真正启动失败时，5 分钟内最多尝试启动 3 次；此限制不适用于观测服务。
 
 安装包 unit 自带的保障：
 
@@ -54,6 +59,8 @@ sudo systemctl reload agentsight.service     # 改完 config.json 之后
 TCP 7396。
 
 ### 启用系统层文件防误删
+
+本节不适用于 Linux 7.0.x，这些内核上的随包启动脚本不会启动 enforcer。
 
 安装包的 enforcer unit 默认设置 `ACTPLANE_PINNED_PROFILE=credential-exfiltration`，
 保留凭证到网络的阻断能力，但不预留文件防误删所需的 write-rule hook。

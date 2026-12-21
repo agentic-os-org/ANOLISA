@@ -49,12 +49,28 @@ class Model:
             command = "printf AW_NATIVE_OUTPUT; printf AW_NATIVE_ERROR >&2; exit 7"
             if self.mode in ("deny", "retry", "offline", "native-deny", "native-rewrite", "native-rewrite-required"):
                 command = "printf ORIGINAL > AW_MUST_NOT_EXIST"
+            if self.mode == "lost-service":
+                command = "echo once >> AW_EXECUTED; printf sample-%s pii"
             if self.mode == "native-rewrite-deny":
                 command = "printf CANDIDATE > AW_MUST_NOT_EXIST"
+            if self.mode in ("shell_allowed", "compression_adopted", "compression_recoverable_failure", "responses_cmd_rejected"):
+                command = "printf x >> shell-executed && cat sample.json"
+            if self.mode in ("shell_denied", "shell_required_failure"):
+                command = "printf denied > denied.marker && cat sample.json"
+            if self.mode == "shell_changed_after_check":
+                command = "printf original > original.marker && cat sample.json"
             if self.mode in ("long", "replace-long"):
                 command = "sleep 1.2; printf AW_LONG_DONE"
+            if self.mode == "worker-shell-environment":
+                command = 'test -z "${AW_CODEX_WORKER_NONCE+x}${AW_CODEX_CONFIG+x}" && printf ISOLATED'
+            if self.mode in ("gateway-provider-failure", "recover-after-failure"):
+                command = "printf AW_SCAN_%s UNAVAILABLE"
+            if self.mode == "replace-gateway":
+                command = "printf 'left sample-%s sample-%s right\\n' credential pii"
             if self.mode == "replace-parallel":
                 command = "printf AW_SECRET_A"
+        elif self.mode == "recover-after-failure" and self.calls == 1:
+            command = "printf sample-pii"
         elif self.mode == "retry" and self.calls == 1:
             command = "printf CANDIDATE > AW_MUST_NOT_EXIST"
         if self.mode == "replace-apply" and self.calls == 0:
@@ -62,15 +78,22 @@ class Model:
             item = {"type": "custom_tool_call", "id": "fc_1", "call_id": "call_1",
                     "name": "apply_patch", "input":
                         "*** Begin Patch\n*** Add File: AW_PATCHED\n+created\n*** End Patch"}
-        elif self.mode in ("replace-mcp", "replace-mcp-large", "replace-media") and self.calls == 0:
+        elif self.mode == "lost-service" and self.calls in (1, 2):
+            # Exercise the frame size and exact-number boundaries independently.
+            arguments = ({"value": "large", "padding": "x" * 1048576} if self.calls == 1
+                         else {"value": "ok", "id": 9007199254740993})
+            self.calls += 1
+            item = {"type": "function_call", "id": f"fc_{self.calls}", "call_id": f"call_{self.calls}",
+                    "namespace": "mcp__fixture", "name": "echo", "arguments": json.dumps(arguments)}
+        elif self.mode in ("replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media") and self.calls == 0:
             self.calls += 1
             item = {"type": "function_call", "id": "fc_1", "call_id": "call_1",
                     "namespace": "mcp__fixture", "name": "echo",
-                    "arguments": json.dumps({"value": "ok"})}
+                    "arguments": json.dumps({"value": "large" if self.mode == "replace-mcp-large" else "ok"})}
         elif command is not None:
             self.calls += 1
             item = {"type": "function_call", "id": f"fc_{self.calls}", "call_id": f"call_{self.calls}",
-                    "name": "exec_command", "arguments": json.dumps({"cmd": command, "yield_time_ms": 1000, "max_output_tokens": 1000})}
+                    "name": "exec_command", "arguments": json.dumps({"cmd": command, "yield_time_ms": 1000, "max_output_tokens": 10000 if self.mode in ("shell_allowed", "shell_denied", "shell_required_failure", "shell_changed_after_check", "compression_adopted", "compression_recoverable_failure", "responses_cmd_rejected") else 1000})}
         elif self.mode in ("long", "replace-long") and self.outputs and "Process running with session ID" in str(self.outputs[-1]):
             match = re.search(r"Process running with session ID (\d+)", str(self.outputs[-1]))
             assert match

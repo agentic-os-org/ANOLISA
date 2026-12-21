@@ -54,10 +54,10 @@ command_exists() { command -v "$1" &>/dev/null; }
 node_version_ok() {
   if ! command_exists node; then return 1; fi
   local ver
-  ver=$(node --version 2>/dev/null | sed 's/v//')
-  local major
-  major=$(echo "$ver" | cut -d. -f1)
-  [[ "$major" -ge 18 ]]
+  ver=$(node --version 2>/dev/null) || return 1
+  ver="${ver#v}"
+  local major="${ver%%.*}"
+  [[ "$major" =~ ^[0-9]+$ ]] && (( 10#$major >= 18 ))
 }
 
 ensure_path() {
@@ -91,7 +91,9 @@ check_alinux() {
   # Also accept "anolis" (AnolisOS) and generic "rhel"/"centos" 9 as compatible
   case "$os_id" in
     alinux)
-      if [[ "$os_version" -lt 4 ]]; then
+      if [[ ! "$os_version" =~ ^[0-9]+$ ]]; then
+        warn "Detected Alinux with non-numeric VERSION_ID '$os_version' — this script targets Alinux 4+."
+      elif (( 10#$os_version < 4 )); then
         warn "Detected Alinux $os_version — this script targets Alinux 4+."
       else
         ok "Alinux $os_version detected."
@@ -178,23 +180,70 @@ try_npm_install() {
     return 1
   fi
 
-  # Fix prefix if needed to avoid EACCES
-  local npm_prefix
-  npm_prefix=$(npm config get prefix 2>/dev/null)
+  # Avoid EACCES under system prefixes without mutating ~/.npmrc or ~/.bashrc before
+  # install succeeds; persisting a custom prefix too early breaks nvm fallback (exit 11).
+  local npm_prefix custom_prefix="$HOME/.npm-global"
+  local use_custom_prefix=false custom_prefix_existed=false npm_install_ok=false
+  npm_prefix=$(npm config get prefix 2>/dev/null || true)
   if [[ "$npm_prefix" == "/usr" || "$npm_prefix" == "/usr/local" ]]; then
-    info "Fixing npm global prefix to avoid permission issues..."
-    mkdir -p "$HOME/.npm-global"
-    npm config set prefix "$HOME/.npm-global"
-    ensure_path "$HOME/.npm-global/bin"
+    info "Using user-local npm prefix ($custom_prefix) to avoid permission issues..."
+    [[ -d "$custom_prefix" ]] && custom_prefix_existed=true
+    mkdir -p "$custom_prefix"
+    use_custom_prefix=true
   fi
 
-  if npm install -g @anthropic-ai/claude-code; then
+  if [[ "$use_custom_prefix" == true ]]; then
+    env -u npm_config_prefix NPM_CONFIG_PREFIX="$custom_prefix" npm install -g @anthropic-ai/claude-code && npm_install_ok=true
+  elif npm install -g @anthropic-ai/claude-code; then
+    npm_install_ok=true
+  fi
+
+  if [[ "$npm_install_ok" == true ]]; then
+    if [[ "$use_custom_prefix" == true ]]; then
+      env -u npm_config_prefix -u NPM_CONFIG_PREFIX npm config set prefix "$custom_prefix" || warn "Failed to persist npm prefix $custom_prefix."
+      ensure_path "$custom_prefix/bin"
+    elif [[ "$npm_prefix" == "$custom_prefix" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
+      # A rerun in a non-interactive shell may not have sourced .bashrc.
+      export PATH="$npm_prefix/bin:$PATH"
+    fi
     ok "Claude Code installed via npm."
     return 0
   fi
 
+  [[ "$use_custom_prefix" == true && "$custom_prefix_existed" == false ]] && rmdir "$custom_prefix" 2>/dev/null || true
   warn "npm install failed."
   return 1
+}
+
+clear_nvm_conflicting_npm_prefix() {
+  unset NPM_CONFIG_PREFIX npm_config_prefix
+  local npmrc="${NPM_CONFIG_USERCONFIG:-${npm_config_userconfig:-$HOME/.npmrc}}"
+  [[ -f "$npmrc" ]] || return 0
+
+  local line val conflicting=false
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*[Pp][Rr][Ee][Ff][Ii][Xx][[:space:]]*=(.*)$ ]]; then
+      val="${BASH_REMATCH[1]}"
+      val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+      val="${val#\"}"; val="${val%\"}"; val="${val#\'}"; val="${val%\'}"
+      if [[ -z "${NVM_DIR:-}" || ( "$val" != "$NVM_DIR"/* && "$val" != "$NVM_DIR" ) ]]; then
+        conflicting=true
+      fi
+    fi
+  done < "$npmrc"
+  [[ "$conflicting" == true ]] || return 0
+
+  warn "Clearing conflicting npm prefix from $npmrc before running nvm."
+  command_exists npm && { npm config delete prefix 2>/dev/null || true; }
+  if [[ -f "$npmrc" ]] && grep -iEq '^[[:space:]]*prefix[[:space:]]*=' "$npmrc" 2>/dev/null; then
+    local tmp_npmrc="${npmrc}.tmp.$$" grep_rc=0
+    ( umask 077; grep -iEv '^[[:space:]]*prefix[[:space:]]*=' "$npmrc" > "$tmp_npmrc" 2>/dev/null ) || grep_rc=$?
+    if [[ "$grep_rc" -eq 0 || "$grep_rc" -eq 1 ]]; then
+      if [[ ! -L "$npmrc" ]] && command_exists mv; then mv -f "$tmp_npmrc" "$npmrc"; else cat "$tmp_npmrc" > "$npmrc" && rm -f "$tmp_npmrc"; fi
+    else
+      rm -f "$tmp_npmrc"
+    fi
+  fi
 }
 
 # =============================================================================
@@ -210,23 +259,55 @@ try_nvm_install() {
 
   # Install nvm
   export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-  if [[ ! -d "$NVM_DIR" ]]; then
+  local nvm_install_url="https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh"
+  if [[ ! -s "$NVM_DIR/nvm.sh" ]]; then
     info "Installing nvm..."
-    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+    if command_exists curl; then
+      if ! curl -fsSL "$nvm_install_url" | bash; then
+        warn "nvm installer download or execution failed."
+        return 1
+      fi
+    else
+      if ! wget -qO- "$nvm_install_url" | bash; then
+        warn "nvm installer download or execution failed."
+        return 1
+      fi
+    fi
   fi
 
-  # Load nvm
-  # shellcheck disable=SC1091
-  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+  # Clear conflicting npm prefix env vars and user config before sourcing nvm
+  # or switching Node versions so nvm_die_on_prefix (exit 11) does not abort.
+  [[ -s "$NVM_DIR/nvm.sh" ]] && clear_nvm_conflicting_npm_prefix
 
-  if ! command_exists nvm; then
+  # Load nvm and select Node.js LTS with nounset temporarily disabled: nvm.sh
+  # references unset variables internally and aborts under `set -u`.
+  local nounset_was_on=false
+  if [[ "$-" == *u* ]]; then
+    nounset_was_on=true
+    set +u
+  fi
+
+  local nvm_rc=0
+  if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+    # shellcheck disable=SC1091
+    . "$NVM_DIR/nvm.sh" || nvm_rc=$?
+  else
+    nvm_rc=1
+  fi
+
+  if [[ "$nvm_rc" -ne 0 ]] || ! command_exists nvm; then
+    [[ "$nounset_was_on" == true ]] && set -u
     warn "nvm installation did not load correctly."
     return 1
   fi
 
   info "Installing Node.js LTS via nvm..."
-  nvm install --lts
-  nvm use --lts
+  if ! nvm install --lts || ! nvm use --lts; then
+    [[ "$nounset_was_on" == true ]] && set -u
+    warn "nvm failed to install or activate Node.js LTS."
+    return 1
+  fi
+  [[ "$nounset_was_on" == true ]] && set -u
 
   if npm install -g @anthropic-ai/claude-code; then
     ok "Claude Code installed via nvm + npm."
@@ -245,12 +326,18 @@ write_config() {
 
   if [[ -z "$api_key" ]]; then
     echo ""
-    read -rp "Enter your DashScope API Key: " api_key
+    # A closed stdin (non-interactive run) makes read return non-zero on EOF;
+    # under `set -e` that used to abort the whole install. Keep whatever was
+    # read and fall through to the skip path below.
+    read -rp "Enter your DashScope API Key: " api_key || true
   fi
 
   if [[ -z "$api_key" ]]; then
+    # Skipping the configuration is a supported outcome, not a failure: the
+    # caller runs under `set -e`, so returning non-zero here would abort the
+    # remaining install steps (tokenless plugin, final banner).
     warn "No API key provided — skipping configuration."
-    return 1
+    return 0
   fi
 
   mkdir -p "$HOME/.claude"
@@ -259,25 +346,44 @@ write_config() {
   # The four keys go into the document the user already has, not over it: this
   # file carries their permissions, hooks and status line, and "Also write ..."
   # in --help means a merge. Without a JSON parser there is nothing that can
-  # merge, so a host that already has a file keeps it untouched; a fresh host
-  # has nothing to preserve.
+  # merge, so a host with any existing entry (regular file, valid symlink,
+  # directory, or special file) keeps it untouched; only an absent path or
+  # dangling symlink is replaced with a fresh settings document.
   if ! command_exists python3; then
-    if [[ -f "$settings_file" ]]; then
-      warn "python3 not found — leaving $settings_file untouched."
-      warn "Install python3, or merge the four env keys by hand, then re-run --config."
+    if [[ -e "$settings_file" ]]; then
+      CONFIG_WRITE_FAILED=true
+      if [[ -f "$settings_file" ]]; then
+        warn "python3 not found — leaving $settings_file untouched."
+        warn "Install python3, or merge the four env keys by hand, then re-run --config."
+      else
+        warn "$settings_file exists and is not a regular file — leaving it untouched."
+        warn "Remove or replace $settings_file with a regular JSON file, then re-run --config."
+      fi
       return 0
     fi
     # Nothing to merge into: escape the key so the document stays parseable.
     # A control character has no hand-written JSON escape here, and writing a
     # document Claude Code rejects is the defect this script exists to fix.
     if [[ "$api_key" == *[[:cntrl:]]* ]]; then
+      CONFIG_WRITE_FAILED=true
       warn "CLAUDE_API_KEY contains control characters — leaving $settings_file untouched."
       warn "Install python3, or set the key by hand, then re-run --config."
       return 0
     fi
     local escaped_key
     escaped_key="$(printf '%s' "$api_key" | sed 's/[\"]/\\&/g')"
-    cat > "$settings_file" <<JSONEOF
+    # Stage privately (umask 077 + mktemp) and rename into place so the
+    # cleartext token is never created world-readable, never written through a
+    # dangling symlink at settings.json, and never left half-written.
+    local tmp_settings=""
+    if ! tmp_settings="$(umask 077 && mktemp "$HOME/.claude/.settings.json.XXXXXX")"; then
+      CONFIG_WRITE_FAILED=true
+      err "Failed to update $settings_file"
+      return 0
+    fi
+    if ! (
+      umask 077
+      cat > "$tmp_settings" <<JSONEOF
 {
   "env": {
     "ANTHROPIC_BASE_URL": "https://dashscope.aliyuncs.com/apps/anthropic",
@@ -287,7 +393,21 @@ write_config() {
   }
 }
 JSONEOF
-    ok "Configuration written to $settings_file"
+    ); then
+      rm -f "$tmp_settings"
+      CONFIG_WRITE_FAILED=true
+      err "Failed to update $settings_file"
+      return 0
+    fi
+    # Re-check right before rename so mv -f cannot move the staged secret file
+    # inside a directory or clobber an entry created concurrently.
+    if [[ ! -d "$settings_file" && ! -e "$settings_file" ]] && mv -f "$tmp_settings" "$settings_file"; then
+      ok "Configuration written to $settings_file"
+      return 0
+    fi
+    rm -f "$tmp_settings"
+    CONFIG_WRITE_FAILED=true
+    err "Failed to update $settings_file"
     return 0
   fi
 
@@ -301,10 +421,12 @@ JSONEOF
   local merge_rc=0
   CLAUDE_SETTINGS_API_KEY="$api_key" python3 - "$settings_file" "$backup" <<'PYEOF' || merge_rc=$?
 import json
+import math
 import os
-import shutil
 import stat
 import sys
+import tempfile
+from decimal import Decimal, InvalidOperation
 
 path = sys.argv[1]
 backup = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -313,10 +435,128 @@ backup = sys.argv[2] if len(sys.argv) > 2 else ""
 api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
 
 
-def merge():
+def publish_backup(staging, target):
+    # A second run can share the timestamp. Publish complete bytes without
+    # replacing another run's backup, even when both writers start together.
+    candidate = target
+    suffix = 0
+    while True:
+        try:
+            os.link(staging, candidate)
+            return candidate
+        except FileExistsError:
+            suffix += 1
+            candidate = f"{target}.{suffix}"
+
+
+def write_staged(
+    target, mode, writer, final_mode=0o600, *, is_backup=False, before_replace=None
+):
+    target_dir = os.path.dirname(target) or "."
+    fd = None
+    staging = None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            document = json.load(handle)
+        fd, staging = tempfile.mkstemp(
+            dir=target_dir,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+        )
+        open_kwargs = {"encoding": "utf-8"} if "b" not in mode else {}
+        with os.fdopen(fd, mode, **open_kwargs) as handle:
+            fd = None
+            writer(handle)
+            handle.flush()
+            if final_mode != 0o600 and hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(handle.fileno(), final_mode)
+                except OSError:
+                    pass
+            os.fsync(handle.fileno())
+        if final_mode != 0o600 and not hasattr(os, "fchmod"):
+            try:
+                os.chmod(staging, final_mode)
+            except OSError:
+                pass
+        if before_replace is not None:
+            before_replace()
+        if is_backup and not os.path.islink(target):
+            return publish_backup(staging, target)
+        os.replace(staging, target)
+        staging = None
+        return target
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging is not None:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+
+
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite(_token):
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(token):
+    # 1e400 is valid JSON, but Python reads it as inf and would save Infinity.
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    # The rewrite must not change a number the user wrote, as in setup-mcp and
+    # the OpenClaw installer. Binary 0.1 is inexact, but json.dump writes 0.1
+    # again, so compare the decimal values as written.
+    try:
+        original = Decimal(token)
+    except InvalidOperation:
+        raise ValueError("JSON number would lose precision") from None
+    if original != Decimal(json.dumps(value)):
+        raise ValueError("JSON number would lose precision")
+    return value
+
+
+def _validate_unicode(document):
+    # JSON \uXXXX escapes can decode to lone surrogates even in ASCII input;
+    # walk iteratively so valid deep structures do not hit recursion limits.
+    pending = [document]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("unpaired Unicode surrogate") from None
+
+
+def merge():
+    raw_existing = None
+    try:
+        with open(path, "rb") as handle:
+            raw_existing = handle.read()
+        document = json.loads(
+            raw_existing.decode("utf-8-sig"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_nonfinite,
+            parse_float=_finite_float,
+        )
+        _validate_unicode(document)
     except FileNotFoundError:
         document = {}
     except (OSError, ValueError) as error:
@@ -337,28 +577,46 @@ def merge():
     env["ANTHROPIC_SMALL_FAST_MODEL"] = "qwen3-coder-plus"
 
     # Same file, atomically: a half-written settings.json is a broken Claude Code
-    # on the next start.
-    tmp = f"{path}.tmp"
+    # on the next start. Preserve valid dotfile symlinks by staging beside the
+    # resolved target, while keeping dangling symlinks at `path` so os.replace
+    # replaces the broken link instead of creating its missing target. The token
+    # lives in this file, so keep the mode the user chose for it (0600 is
+    # common); a fresh file starts private (0600 from creation via mkstemp)
+    # instead of umask-default.
+    target = (
+        os.path.realpath(path)
+        if os.path.islink(path) and os.path.exists(path)
+        else path
+    )
     try:
-        # The token lives in this file, so keep the mode the user chose for it
-        # (0600 is common); a fresh file starts private instead of umask-default.
-        try:
-            keep_mode = stat.S_IMODE(os.stat(path).st_mode)
-        except FileNotFoundError:
-            keep_mode = 0o600
-        if backup:
-            shutil.copy2(path, backup)
-            print(f"Existing settings backed up to {backup}")
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.chmod(tmp, keep_mode)
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+        keep_mode = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        keep_mode = 0o600
+
+    def publish_existing_backup():
+        if backup and raw_existing is not None:
+            # This backup is our artifact holding the rotated key in cleartext:
+            # stage privately (0600 from creation) and publish only after the
+            # replacement settings file is fully written and fsynced, so a
+            # failed staging step never leaves a spurious backup behind.
+            backup_path = write_staged(
+                backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
+            )
+            print(f"Existing settings backed up to {backup_path}")
+
+    def dump_settings(handle):
+        json.dump(
+            document, handle, indent=2, ensure_ascii=False, allow_nan=False
+        )
+        handle.write("\n")
+
+    write_staged(
+        target,
+        "w",
+        dump_settings,
+        final_mode=keep_mode,
+        before_replace=publish_existing_backup,
+    )
     print(f"merged the DashScope env block into {path}")
 
 
@@ -373,7 +631,7 @@ PYEOF
 
   case "$merge_rc" in
     0) ok "Configuration written to $settings_file" ;;
-    3) warn "left $settings_file untouched — it is not a JSON document this script can merge into." ;;
+    3) CONFIG_WRITE_FAILED=true; warn "left $settings_file untouched — it is not a JSON document this script can merge into." ;;
     *) CONFIG_WRITE_FAILED=true; err "Failed to update $settings_file (python3 exited $merge_rc)"; return 0 ;;
   esac
 }
@@ -466,9 +724,18 @@ main() {
   # Step 3: Verify
   echo ""
   info "Verifying installation..."
-  if command_exists claude || [[ -x "$HOME/.local/bin/claude" ]]; then
-    ok "claude found at: $(which claude 2>/dev/null || echo "$HOME/.local/bin/claude")"
-    claude --version 2>/dev/null && ok "Version check passed." || true
+  local claude_path
+  claude_path=$(command -v claude || true)
+  if [[ -z "$claude_path" && -x "$HOME/.local/bin/claude" ]]; then
+    claude_path="$HOME/.local/bin/claude"
+  fi
+  if [[ -n "$claude_path" ]]; then
+    ok "claude found at: $claude_path"
+    if "$claude_path" --version 2>/dev/null; then
+      ok "Version check passed."
+    else
+      warn "Version check failed (exit $?); recheck after restarting your shell."
+    fi
   else
     warn "claude binary not found in PATH. You may need to restart your shell."
     warn "Try: source ~/.bashrc && claude --version"

@@ -1,8 +1,9 @@
 //! Pure capability admission rules for structured Providers and native hook steps.
 
-use super::{
-    selection, AdapterCapabilities, AdmissionError, AdmittedStep, ProviderEvidence, StepExecution,
-};
+use super::{AdapterCapabilities, AdmissionError, AdmittedStep, ProviderEvidence, StepExecution};
+use aw_config::requirements::{configured_step, step_enabled, StepRequirement};
+use aw_contracts::hook_plan::{input_handoff, HANDOFF_UNSUPPORTED};
+use aw_provider::{EventGate, MutationSlot};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -25,21 +26,25 @@ pub fn admit(
     providers: &BTreeMap<String, ProviderEvidence>,
 ) -> Result<Vec<AdmittedStep>, AdmissionError> {
     let steps = preflight(config, target, capabilities)?;
-    admit_requirements(config, &steps, &capabilities.adapter, providers)?;
-    Ok(steps)
+    admit_requirements(config, steps, &capabilities.adapter, providers)
 }
 
 pub(super) fn admit_requirements(
     config: &aw_config::Configuration,
-    steps: &[AdmittedStep],
+    mut steps: Vec<AdmittedStep>,
     adapter: &str,
     providers: &BTreeMap<String, ProviderEvidence>,
-) -> Result<(), AdmissionError> {
-    let spec = &config.as_value()["spec"];
-    for step in steps {
-        check_provider(spec, step, adapter, providers)?;
+) -> Result<Vec<AdmittedStep>, AdmissionError> {
+    // A failed discovery leaves no evidence and can never authorize execution.
+    steps.retain(|step| {
+        step.assurance.as_deref() != Some("best_effort")
+            || !matches!(step.execution, StepExecution::Provider { .. })
+            || providers.contains_key(&step.provider)
+    });
+    for step in &steps {
+        check_provider(config.as_value(), step, adapter, providers)?;
     }
-    Ok(())
+    Ok(steps)
 }
 
 /// Checks enabled steps before the Host discovers or runs any Provider.
@@ -61,6 +66,16 @@ pub fn preflight(
     target: &str,
     capabilities: &AdapterCapabilities,
 ) -> Result<Vec<AdmittedStep>, AdmissionError> {
+    let profiles = crate::instrumentation::Profiles::load(config, target)?;
+    preflight_profiles(config, target, capabilities, &profiles)
+}
+
+pub(super) fn preflight_profiles(
+    config: &aw_config::Configuration,
+    target: &str,
+    capabilities: &AdapterCapabilities,
+    profiles: &crate::instrumentation::Profiles,
+) -> Result<Vec<AdmittedStep>, AdmissionError> {
     let spec = &config.as_value()["spec"];
     let agent = spec["agents"]
         .get(target)
@@ -74,17 +89,26 @@ pub fn preflight(
         !capabilities.version.trim().is_empty() && !capabilities.entrypoint.trim().is_empty(),
         "Adapter evidence requires a version and entrypoint",
     )?;
+    require(
+        capabilities.valid_handoff(),
+        "Adapter evidence exceeds the supported event or effect surface",
+    )?;
     for (event, effects) in &capabilities.events {
         require(
-            supported_event(event) && effects.iter().all(|effect| supported_effect(event, effect)),
+            EventGate::for_event(event)
+                .is_some_and(|gate| effects.iter().all(|effect| gate.allows_effect(effect))),
             "Adapter evidence exceeds the supported event or effect surface",
         )?;
     }
     for (event, actions) in &capabilities.failure_actions {
         require(
-            event == "tool.after"
-                && capabilities.events.contains_key(event)
-                && actions.iter().all(|action| action == "withhold_result"),
+            capabilities.events.contains_key(event)
+                && EventGate::for_event(event).is_some_and(|gate| {
+                    gate.mutation_slot() == Some(MutationSlot::PostToolResult)
+                        && actions
+                            .iter()
+                            .all(|action| gate.allows_extra_failure_action(action))
+                }),
             "Adapter evidence exceeds the supported failure action surface",
         )?;
     }
@@ -92,39 +116,36 @@ pub fn preflight(
         spec["execution"]["guarantee"] == "native_hook",
         "only native_hook execution can be admitted",
     )?;
-    let events = spec["events"].as_object().ok_or(AdmissionError::Rejected(
+    for (event_name, event) in spec["events"].as_object().ok_or(AdmissionError::Rejected(
         "configuration events must be an object",
-    ))?;
-    let mut candidates = Vec::new();
-    for (event_name, event) in events {
+    ))? {
         if event["enabled"] != true {
             continue;
         }
-        let event_tools = tool_selectors(event)?;
-        if !selection::overlap(&event_tools, &["*".into()], &capabilities.adapter) {
+        if let Some(gate) = EventGate::for_event(event_name) {
+            require(
+                gate.has_tool_payload()
+                    || (event["match"].get("tools").is_none()
+                        && event["steps"].as_array().is_some_and(|steps| {
+                            steps.iter().all(|step| {
+                                !step_enabled(step) || step["match"].get("tools").is_none()
+                            })
+                        })),
+                "non-tool event does not support tool selectors",
+            )?;
+        }
+    }
+    let source = crate::instrumentation::admitted_source(profiles, capabilities)?;
+    let mut candidates = Vec::new();
+    for requirement in aw_config::requirements::project(config, target)? {
+        let event_name = requirement.event;
+        let event = requirement.configuration();
+        let enabled = &requirement.steps;
+        let gate = EventGate::for_event(event_name)
+            .ok_or(AdmissionError::Rejected("enabled event is not supported"))?;
+        if requirement.best_effort_only() && !capabilities.events.contains_key(event_name) {
             continue;
         }
-        let mut enabled = Vec::new();
-        let mut has_enabled_steps = false;
-        for step in event["steps"]
-            .as_array()
-            .ok_or(AdmissionError::Rejected("event steps must be an array"))?
-        {
-            if step["enabled"] == false {
-                continue;
-            }
-            has_enabled_steps = true;
-            if selection::overlap(&event_tools, &tool_selectors(step)?, &capabilities.adapter) {
-                enabled.push(step);
-            }
-        }
-        if has_enabled_steps && enabled.is_empty() {
-            continue;
-        }
-        require(
-            supported_event(event_name),
-            "enabled event is not supported",
-        )?;
         let effects = capabilities
             .events
             .get(event_name)
@@ -132,53 +153,93 @@ pub fn preflight(
                 "Adapter evidence lacks an enabled event",
             ))?;
         require(
+            event_name != "permission.request" || effects.iter().any(|e| e == "ask"),
+            "native permission prompts require a single-use presenter",
+        )?;
+        require(
             event.get("guard").is_none(),
             "event guards are not supported",
         )?;
-        if let Some(index) = enabled.iter().position(|step| {
-            step["effects"]
-                .as_array()
-                .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_result"))
-        }) {
+        let enforcing: Vec<_> = enabled
+            .iter()
+            .filter(|step| step.configuration()["mode"] != "shadow")
+            .collect();
+        if let Some(index) = enforcing
+            .iter()
+            .position(|step| step.effects.contains(&"replace_result"))
+        {
             require(
-                index + 1 == enabled.len(),
+                gate.mutation_slot() == Some(MutationSlot::PostToolResult)
+                    && index + 1 == enforcing.len(),
                 "result replacement must be the last applicable enabled event step",
             )?;
         }
-        for (index, step) in enabled.iter().enumerate() {
-            if step["effects"]
-                .as_array()
-                .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_input"))
-                && effects.iter().any(|effect| effect == "replace_input")
-            {
-                require(
-                    index == 0 && step["effects"] == serde_json::json!(["replace_input"])
-                        && enabled.iter().all(|step| step["on_error"] == "block"),
-                    "input replacement requires a first sole-effect step and fail-closed before steps",
-                )?;
-            }
-        }
+        let handoff = admitted_handoff(&requirement, capabilities)?;
         for step in enabled {
-            candidates.push(preflight_step(
-                spec,
-                event_name,
-                step,
-                effects,
-                capabilities,
-            )?);
+            if step.configuration()["assurance"] == "best_effort"
+                && step
+                    .effects
+                    .iter()
+                    .any(|effect| !effects.iter().any(|e| e == effect))
+            {
+                continue;
+            }
+            require(
+                source.is_none() || step.configuration().get("native").is_none(),
+                "native hook step is required",
+            )?;
+            let mut admitted = preflight_step(spec, gate, step, effects, capabilities)?;
+            admitted.post_permission = handoff == Some(step.step_id);
+            candidates.push(admitted);
         }
     }
     Ok(candidates)
 }
 
+pub(crate) fn admitted_handoff<'a>(
+    req: &aw_config::requirements::HookRequirement<'a>,
+    caps: &AdapterCapabilities,
+) -> Result<Option<&'a str>, AdmissionError> {
+    if !caps.events[req.event]
+        .iter()
+        .any(|effect| effect == "replace_input")
+    {
+        return Ok(None);
+    }
+    let enforcing = req
+        .steps
+        .iter()
+        .filter(|s| s.configuration()["mode"] != "shadow");
+    let handoff = input_handoff(
+        enforcing.map(|s| (s.step_id, s.effects.iter().copied(), s.on_error == "block")),
+    )
+    .map_err(AdmissionError::Rejected)?;
+    require(
+        handoff.is_none() || caps.post_permission,
+        HANDOFF_UNSUPPORTED,
+    )?;
+    Ok(handoff)
+}
+
 fn preflight_step(
     spec: &Value,
-    event: &str,
-    step: &Value,
+    gate: EventGate,
+    requirement: &StepRequirement<'_>,
     adapter_effects: &[String],
     capabilities: &AdapterCapabilities,
 ) -> Result<AdmittedStep, AdmissionError> {
-    let provider_name = string(&step["provider"])?;
+    let event = gate.event();
+    let step = requirement.configuration();
+    if step["effects"]
+        .as_array()
+        .is_some_and(|effects| effects.iter().any(|e| e == "ask"))
+    {
+        require(
+            adapter_effects.iter().any(|e| e == "ask"),
+            "requested effect is not supported by the implementation and Adapter",
+        )?;
+    }
+    let provider_name = requirement.provider;
     let provider = spec["providers"]
         .get(provider_name)
         .ok_or(AdmissionError::Rejected("unknown configured Provider"))?;
@@ -188,23 +249,23 @@ fn preflight_step(
     require(
         matches!(
             protocol,
-            "aw-provider/v1alpha1" | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
+            aw_config::PROVIDER_PROTOCOL | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
         ) && provider["transport"]["type"] == "stdio"
             && provider["transport"]["location"] == "agent",
         "Provider transport or protocol is not supported",
     )?;
     let execution = if protocol == "native-hook/v1alpha1" {
         require(step.get("native").is_some(), "native hook step is required")?;
+        require(
+            gate.allows_native_hook(),
+            "native hook step is not supported for this event",
+        )?;
         StepExecution::Native
     } else {
         let mut effects = Vec::new();
-        for effect in step["effects"]
-            .as_array()
-            .ok_or(AdmissionError::Rejected("step effects must be an array"))?
-        {
-            let effect = string(effect)?;
+        for &effect in &requirement.effects {
             require(
-                supported_effect(event, effect)
+                gate.allows_effect(effect)
                     && adapter_effects.iter().any(|supported| supported == effect),
                 "requested effect is not supported by the implementation and Adapter",
             )?;
@@ -228,23 +289,27 @@ fn preflight_step(
             }
         }
     };
-    let on_error = string(&step["on_error"])?;
+    let on_error = requirement.on_error;
     require(
-        on_error == "report"
-            || (matches!(event, "input.submit" | "tool.before" | "security.violation")
-                && on_error == "block"
-                && adapter_effects.iter().any(|effect| effect == "block"))
-            || (event == "tool.after"
-                && on_error == "withhold_result"
-                && capabilities
-                    .failure_actions
-                    .get(event)
-                    .is_some_and(|actions| {
-                        actions.iter().any(|action| action == "withhold_result")
-                    })),
+        gate.allows_failure_action(on_error)
+            && match on_error {
+                "report" => true,
+                "block" => adapter_effects.iter().any(|effect| effect == "block"),
+                "withhold_result" => {
+                    capabilities
+                        .failure_actions
+                        .get(event)
+                        .is_some_and(|actions| {
+                            actions.iter().any(|action| action == "withhold_result")
+                        })
+                }
+                _ => false,
+            },
         "failure action is not supported by the implementation and Adapter",
     )?;
     Ok(AdmittedStep {
+        assurance: step["assurance"].as_str().map(str::to_owned),
+        post_permission: false,
         event: event.to_owned(),
         step_id: string(&step["id"])?.to_owned(),
         provider: provider_name.to_owned(),
@@ -256,14 +321,14 @@ fn preflight_step(
 }
 
 fn check_provider(
-    spec: &Value,
+    document: &Value,
     step: &AdmittedStep,
     adapter: &str,
     providers: &BTreeMap<String, ProviderEvidence>,
 ) -> Result<(), AdmissionError> {
     let StepExecution::Provider {
         operation: requested,
-        effects,
+        ..
     } = &step.execution
     else {
         return Ok(());
@@ -274,7 +339,8 @@ fn check_provider(
             "enabled step lacks Provider evidence",
         ))?;
     require(
-        evidence.configuration.as_value() == &spec["providers"][&step.provider]["config"],
+        evidence.configuration.as_value()
+            == &document["spec"]["providers"][&step.provider]["config"],
         "Provider validation evidence does not match its private configuration",
     )?;
     let operation = evidence.description.as_value()["operations"]
@@ -297,30 +363,25 @@ fn check_provider(
             "Provider operation does not support the target Adapter for this event",
         )?;
     }
-    for effect in effects {
+    let configured = configured_step(document, &step.event, &step.step_id).ok_or(
+        AdmissionError::Rejected("admitted step configuration is missing"),
+    )?;
+    require(
+        operation.get("obligation_kinds").is_none(),
+        "executor operations can only run through an obligation route",
+    )?;
+    require(
+        (configured["decision"] == true) == (operation["decision"] == true),
+        "Provider operation and step must agree on the decision contract",
+    )?;
+    for effect in configured["effects"].as_array().into_iter().flatten() {
+        let effect = string(effect)?;
         require(
             contains(&operation["effects"], effect),
             "requested effect is not supported by the Provider",
         )?;
     }
     Ok(())
-}
-
-fn supported_event(event: &str) -> bool {
-    matches!(
-        event,
-        "input.submit" | "tool.before" | "tool.after" | "security.violation"
-    )
-}
-
-fn supported_effect(event: &str, effect: &str) -> bool {
-    matches!(
-        (event, effect),
-        ("input.submit" | "tool.before", "observe" | "block")
-            | ("tool.before", "replace_input")
-            | ("tool.after", "observe" | "replace_result")
-            | ("security.violation", "observe" | "block")
-    )
 }
 
 fn contains(value: &Value, expected: &str) -> bool {

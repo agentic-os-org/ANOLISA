@@ -20,6 +20,7 @@ from agent_sec_cli.correlation_context import (
     clear_process_trace_context,
     get_current_trace_context,
 )
+from agent_sec_cli.security_events.schema import SecurityEvent
 from agent_sec_cli.security_middleware.result import ActionResult
 from click import unstyle
 from typer.testing import CliRunner
@@ -522,6 +523,42 @@ def test_events_count_by_forwards_filters():
     assert captured["run_id"] == "run-abc"
 
 
+def test_events_count_ignores_offset():
+    reader = Mock()
+    reader.count.return_value = 10
+
+    with patch("agent_sec_cli.cli.get_reader", return_value=reader):
+        result = CliRunner().invoke(app, ["events", "--count", "--offset", "3"])
+
+    assert result.exit_code == 0
+    assert result.output == "10\n"
+    assert "offset" not in reader.count.call_args.kwargs
+
+
+def test_events_count_by_ignores_offset():
+    reader = Mock()
+    reader.count_by.return_value = {"alpha": 5, "beta": 5}
+
+    with patch("agent_sec_cli.cli.get_reader", return_value=reader):
+        result = CliRunner().invoke(
+            app, ["events", "--count-by", "category", "--offset", "8"]
+        )
+
+    assert result.exit_code == 0
+    assert json.loads(result.output) == {"alpha": 5, "beta": 5}
+    assert "offset" not in reader.count_by.call_args.kwargs
+
+
+def test_events_list_still_applies_offset():
+    reader = Mock()
+    reader.query.return_value = []
+
+    with patch("agent_sec_cli.cli.get_reader", return_value=reader):
+        CliRunner().invoke(app, ["events", "--offset", "8", "--limit", "10"])
+
+    assert reader.query.call_args.kwargs["offset"] == 8
+
+
 def test_events_list_forwards_session_and_run_filters():
     reader = Mock()
     reader.query.return_value = []
@@ -567,6 +604,33 @@ def test_events_summary_forwards_session_and_run_filters():
     assert result.output == "No security events recorded.\n\n"
     assert reader.query.call_args.kwargs["session_id"] == "session-abc"
     assert reader.query.call_args.kwargs["run_id"] == "run-abc"
+
+
+@pytest.mark.parametrize(
+    ("last_hours", "expected_label"),
+    [
+        ("0.1", "last 0.1 hours"),
+        ("0.5", "last 0.5 hours"),
+        ("1.5", "last 1.5 hours"),
+        ("0.12345678", "last 0.12345678 hours"),
+        ("24", "last 24 hours"),
+    ],
+)
+def test_events_summary_header_preserves_exact_hours(
+    last_hours: str, expected_label: str
+) -> None:
+    reader = Mock()
+    reader.query.return_value = [
+        SecurityEvent(event_type="harden", category="hardening", details={})
+    ]
+
+    with patch("agent_sec_cli.cli.get_reader", return_value=reader):
+        result = CliRunner().invoke(
+            app, ["events", "--summary", "--last-hours", last_hours]
+        )
+
+    assert result.exit_code == 0
+    assert f"({expected_label})" in result.output
 
 
 def test_events_help_lists_session_and_run_filters():

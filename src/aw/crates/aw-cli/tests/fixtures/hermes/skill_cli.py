@@ -113,7 +113,7 @@ def main(args):
                         "agents": {"hermes": {"adapter": "hermes", "argv": [str(args.hermes), "chat", "--oneshot",
                             "--max-turns", "3", "--run-budget", "60", "--provider", "custom", "--model", "fixture",
                             "--accept-hooks", "--ignore-rules", "--toolsets", "skills", "--quiet", "--query", "Load the requested Skill once."]}},
-                        "providers": {"security": {"protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent",
+                        "providers": {"security": {"protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent",
                             "argv": [str(args.provider), "--cli", str(Path(__file__).resolve()), "--socket", str(root / "ledger.sock")]},
                             "timeout_ms": 800, "max_output_bytes": 4096, "config": {"version": 1, "mode": "block", "skill": True}}},
                         "events": {"tool.before": {"enabled": True, "required": True, "steps": [{"id": "trust", "provider": "security",
@@ -121,7 +121,7 @@ def main(args):
                     if combined:
                         scanner = Path(__file__).resolve().parent.parent / "pi" / "submission-scanner.py"
                         config["spec"]["providers"]["input"] = {
-                            "protocol": "aw-provider/v1alpha1",
+                            "protocol": "aw-provider/v1alpha2",
                             "transport": {"type": "stdio", "location": "agent", "argv": [
                                 str(args.provider), "--cli", str(scanner), "--socket", str(root / "scanner.sock")]},
                             "timeout_ms": 2000, "max_output_bytes": 4096,
@@ -136,10 +136,10 @@ def main(args):
                     save(path, config)
                     base = [args.aw, "--config", path, "--agent", "hermes", "--native-profile", profile]
                     if case == CASES[0]:
-                        child = processes.start("install", [base[0], "install", *base[1:]])
+                        child = processes.start("install", [base[0], "connect", *base[1:]])
                         assert processes.wait(child, 60) == 0
                         processes.stop(child)
-                    service = processes.start("service-" + case, [args.aw, "serve", "--config", path, "--state-dir", state])
+                    service = processes.start("service-" + case, [args.aw, "service", "serve", "--config", path, "--state-dir", state])
                     await_condition(lambda: (state / "aw.sock").exists(), 10, "AW socket")
                     if args.native_site_packages:
                         if not assets:
@@ -162,7 +162,7 @@ def main(args):
                     delivered = json.dumps(server.requests[-1]["messages"]) if server.requests else ""
                     expected_delivery = skill == "signed" and not denied
                     assert ("PRIVATE_SKILL_BODY" in delivered) == expected_delivery, (case, delivered)
-                    status = json.loads(checked([args.aw, "status", "--socket", state / "aw.sock"], env=env).stdout)["result"]
+                    status = json.loads(checked([args.aw, "service", "status", "--socket", state / "aw.sock"], env=env).stdout)["result"]
                     assert status["bindings"] == status["events"] == 0, status
                     reports.append({"case": case, "instructions_delivered": expected_delivery,
                                     "model_requests": len(server.requests), "http_posts": server.posts})

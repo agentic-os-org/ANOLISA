@@ -10,7 +10,7 @@ This workspace slice contains the dependency-light contracts, Policy
 Administration Point, first-version PAP daemon protocol, Policy-template
 validation, protocol-independent Unix-domain-socket service framework, and runnable
 foreground process bootstrap, together with a PEP Translator for native JSON
-file-deletion rules and Cedar deletion/ordinary-write/exact-file read restrictions, and an
+file-deletion rules and Cedar deletion, ordinary-write and file read restrictions, and an
 independent Deployment Client. `asc-pcp` provides synchronous attempts and
 `asc-policy-runtime/src/reconciliation/` provides the bounded Binding queue,
 workers, retry timers and compensation scanning. The daemon stores Policy, Scope
@@ -40,7 +40,14 @@ starts the reconciliation service. Its `reconciliation.rs`
 composition module registers `AgentSightClientFactory::default()` without reading
 credentials or contacting the PEP. Each due attempt opens its own Client and reuses
 it through preparation and create/update, or through deletion for a saved route.
-Environment-based PEP selection is deferred. The Client owns endpoint/token-file
+Only Linux test builds with the `lua-lsm-testing` feature accept
+`AGENT_SEC_FILE_BACKEND=lua-lsm`. The packaged daemon rejects that setting at startup.
+The default remains AgentSight and saved deployment routes remain stable.
+See the [Lua-LSM implementation and validation boundaries](crates/asc-lua-lsm/README.md).
+Its production crates separate `asc-policy-translator-lua-lsm`,
+`asc-lua-lsm-protocol` and `asc-lua-lsm-client`; the original `asc-lua-lsm` entry
+retains compatibility exports and integration tests.
+The AgentSight Client owns endpoint/token-file
 defaults; daemon and CLI expose no AgentSight configuration options. Missing or
 invalid credentials are retryable Binding failures; each retry reads the token
 file again. Network failures also follow the Binding retry contract.
@@ -55,17 +62,16 @@ Individual Binding errors are rescheduled without closing PAP admission; exhaust
 CAS contention is distinct from storage unavailability. There is no automatic restart of a failed reconciliation runtime.
 Scope responses confirm intent admission, and GET/LIST expose subsequent completion.
 Startup restores discovery and pending or interrupted reconciliation from SQLite.
-Ready Bindings and terminal failures are not automatically reapplied.
+A same-boot daemon restart preserves Ready Bindings, their deployment receipts
+and terminal failures. Interrupted apply/delete operations follow the existing retry budget.
 
-The Rust `agent-sec-cli` exposes 12 Policy, Scope and Binding administration commands through
+The Rust `agent-sec-cli` exposes nine Policy, Scope and Binding administration commands through
 an explicit daemon socket. Its Cargo package and source directory remain `asc-cli`;
 the executable target is `agent-sec-cli`. See the [CLI reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md)
 and [lifecycle acceptance criteria](../docs/design/POLICY_SCOPE_BINDING_CONTRACT_zh.md#6-可执行验收).
 
 `agent-sec-cli inject-credential --builtin github` adds an unreleased root-only
-shortcut for fake generation and Policy/Scope creation from the packaged Cedar
-template. It leaves the template and existing manual commands unchanged, never
-enables the gateway, and returns only IDs, file paths and status. See the
+shortcut for publishing a credential Policy for the selected Agent type and owner UID. See the
 [credential injection reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#built-in-credential-injection-unreleased-v2).
 
 The Rust CLI also provides local sandbox execution:
@@ -110,21 +116,26 @@ The current crates are:
 - `asc-pep-runtime`: command and path preparation, strict sandbox execution and
   installation-handshake supervision, plus upper-PEP authorization, approval and
   receipt handling for embedding applications.
+- `asc-landlock`: apply static Cedar file policies before a Linux command starts.
+  The standalone CLI can probe the kernel and rehearse policy installation.
+  See the [standalone Landlock user guide](../../../docs/user-guide/en/agent-sec-core/landlock.md)
+  for commands, report fields and execution policy behavior.
 - `asc-pdp-runtime`: OS request evaluation over a combined Cedar policy set, advice
   handling and five-state decisions within the requested permissions.
-  `from_policy_set` is the sole policy-loading API.
+  PAP supplies revision-pinned Sandbox statement selections to the daemon.
 - `asc-policy-cedar`: library-only Cedar frontend with a pinned file/process and
   whole-network permission schema, strict SDK validation, common-subset checks
   through `validate` and official typed PST output through `pst`. Agent Hook
   actions can add separate typed contexts.
-  PAP/RPC and SQLite retain validated source and exact schema references. Revision 1
-  supports logical subjects, program calls and permit advice for sandbox authorization.
-  The AgentSight adapter translates and deploys supported deletion, write and exact-file read rules. See the
+  CLI, PAP, Intent and the runtime share `seccore.system` revision 3. Bare file rules
+  can be pinned to manual Scopes. Exact agent predicates select automatic process
+  assignments and explicit subjects can authorize Sandbox requests.
+  The AgentSight adapter translates and deploys supported deletion, write and file read rules. See the
   [frontend contract and tests](../docs/design/POLICY_FRONTEND_AST_AND_TRANSLATION.md#86-cedar-frontend-library).
 - `asc-policy-translator-agentsight`: translates immutable Binding snapshots into
   target plans. Native JSON supports block + file/write + operation=delete without
   history and produces DSL; Cedar supports a bounded `forbid` subset for deletion
-  and ordinary writes plus exact-file read denial, producing structured file-protection JSON. Unsupported
+  and ordinary writes plus exact-file and directory-tree read denial, producing structured file-protection JSON. Unsupported
   rules reject the entire translation. Backend validation occurs at deployment.
 - `asc-agentsight-client`: health-gated AgentSight apply/delete transport for
   one configured endpoint, with process identity resolution and complete HTTP
@@ -144,7 +155,7 @@ The current crates are:
   atomic lifecycle writes, status CAS, durable write receipts and recovery scans.
   Tests use its `test-support` feature for isolated temporary on-disk databases.
 - `asc-daemon-protocol`: strict request/response contracts and an explicit
-  allowlist for 12 Policy, Scope, and Binding administration methods.
+  allowlist for nine Policy, Scope, and Binding administration methods.
 - `asc-daemon-handler`: inbound protocol adapter that decodes daemon requests,
   applies server-owned authorization, routes PAP methods, and projects protocol
   responses through the application port.
@@ -192,6 +203,14 @@ The workspace now exposes `action.code_scan`, `action.pii_scan` and `action.prom
 through the common Action Runtime. PII migration and its future policy boundary are described in the
 [two-stage PII design](../docs/design/PII_V2_MIGRATION.md).
 
+## Guided authoring and verification
+
+`intent init --interactive` and `intent init --requirements` compile reviewed requirements locally.
+`intent propose --interactive` uses `intent.extract` once for untrusted suggestions. Local review
+and `intent verify` share the finite interpreter. The optional `--active` view uses the administrator-only
+`intent.authorization_snapshot` method. Only `--symcc` starts a local solver.
+See [the guided CLI reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#guided-intent-and-verification-unreleased-v2).
+
 ## Intent candidates
 
 `agent-sec-cli intent propose` sends only the task text to the configured model,
@@ -200,10 +219,9 @@ is exactly `{"policy":"...","unresolved":[]}`. The unconfirmed draft preserves
 that response and task provenance; it does not grant authorization.
 
 The task proposal has no path inputs: its request carries only the task text and a TTL.
-No file contents, directory listings or Git changes are read, and the daemon does
-not open caller paths. The model resolves absolute paths from the task itself; a
-relative or ambiguous target goes into `unresolved`. Nothing is appended to the
-model output, so a permit written by the model is the whole grant.
+The daemon builds the candidate without reading host files, inspecting path metadata or resolving symlinks. The model resolves absolute paths from the
+task itself and reports ambiguous targets in `unresolved`. The artifact preserves the validated draft. A command-mode sandbox hook supplies its
+runtime permissions through its deployment preset. The prompt groups explicit write grants and restrictions by requirement.
 
 Enable `ASC_INTENT_ENABLED=true` and supply `DASHSCOPE_API_KEY` in the daemon startup
 environment. Cloud calls may incur charges. `deepseek-v4.1-flash` remains the default;
@@ -216,13 +234,15 @@ Rust parses the original Cedar with the official parser, checks inspectable abso
 path expressions, rejects unbound templates, model-supplied Subject/File identities
 and unsupported annotations, then runs official Strict validation against
 `asc-policy-cedar/schema/seccore.cedarschema`. It does not rewrite
-model semantics or prove task completeness. The prompt requires unresolved identities,
+model semantics or prove task completeness. Compatibility findings preserve the validated draft. OS network approval occurs at command launch; individual connections cannot be gated by that approval. The prompt requires unresolved identities,
 necessary conditions, approvals and obligations to be reported rather than silently
 removed. `unresolved` is model-reported, not a complete gap or conflict detector.
 
 Requests use `asc.intent.request.v1`, drafts `asc.intent.draft.v1` with
 `cedar-policy@1`, and candidates `asc.intent.candidate.v1`. Candidates contain the
-original `draft`, final `artifact`, TTL, hashes and `notes`.
+original `draft`, final `artifact`, TTL, hashes and `notes`, including a per-statement review
+derived from the validated Cedar. The Cedar export includes
+coverage by requirement and review notes for confirmation gates and compatibility findings.
 CLI rechecks provenance, versions, TTL and hashes, and rebuilds the expected artifact
 from `draft.policy` with its embedded schema. Upgrade CLI and daemon together;
 version mismatches fail instead of adapting.
@@ -257,9 +277,11 @@ permissions. It publishes no policy and executes no command either, so PDP mappi
 and hook/sandbox integration remain separate work.
 
 The Rust entry point is `asc_intent::propose_command` with `CommandInput { command, cwd }`.
-The RPC uses the existing Intent model configuration, authenticated LocalUser access,
-shared per-UID/global concurrency limits and 35-second dispatch budget. Command/cwd
-are sent to the configured model service and can contain sensitive data or incur charges.
+The RPC uses the existing Intent model configuration and requires authenticated
+`LocalUser` access. Requests from the same UID can run concurrently, subject to
+daemon connection limits and a 35-second dispatch budget. The command and working
+directory are sent to the configured model service and can contain sensitive data
+or incur charges.
 `agent-sec-cli intent propose-command --command <text> [--cwd <dir>]` wraps the RPC for
 hook callers, defaults to JSON output and keeps `--format text|cedar`; `--format text`
 groups permissions as read/write/exec/spawn/network and falls back to the exact Cedar
@@ -268,11 +290,11 @@ its caveats as comments, and that text is the artifact a later approval step con
 candidate covers only the command's own demand, so the program, cwd and loader paths are still
 not included; the CLI adds none of them.
 The PDP restricts every request to the PAP-managed Cedar policy set.
-A candidate returns determinable permissions
-plus non-blocking `caveats` for gaps such as an unresolved PATH lookup or unknown
-script behavior; only an inexpressible command yields a clarification, and an empty policy is a
-candidate as well: a command with no file, process or network action grants nothing and keeps
-its caveats instead of becoming a question. There is no TTL.
+A candidate returns determinable permissions plus `caveats` for gaps such as an
+unresolved PATH lookup or unknown script behavior. When a required file target depends
+on shell parameter expansion, the result asks for a literal path. A command with no
+file, process or network action can return an empty candidate and keeps its caveats.
+There is no TTL.
 See the
 [command contract (Chinese)](../docs/design/DAEMON_PROTOCOL_V1_zh.md#191-target-v2已实现-单次命令-cedar-api)
 for field budgets and errors, plus the offline `command_api_*` daemon and `command_*`
@@ -310,6 +332,20 @@ paths, program/argument/attribute conditions, operation-specific complements,
 composition and immutable protection. Strict typing is not a substitute for
 producer invariants such as complete argument indices, normalized paths or rename
 endpoints. No task-to-policy semantic equivalence checker is implemented.
+
+From this workspace on Linux, run `cargo test --locked -p asc-intent` to
+exercise task generation with scripted model responses. To exercise the same
+proposal API with DashScope, export `DASHSCOPE_API_KEY` and run:
+
+```bash
+cargo test --locked -p asc-intent --test policy_prompt \
+  dashscope_exact_file_protection_fixture -- --ignored --exact --nocapture
+```
+
+This opt-in test prints the candidate or clarification as JSON. Set
+`ASC_INTENT_TEST_TASK` to test your own task text. The test sends that text to
+DashScope and can incur charges for generation and repair. Both test commands
+run directly against the Rust library without starting a daemon.
 
 Current-version candidates can be checked offline through the ignored
 `real_model_candidate_case` using `ASC_INTENT_CANDIDATE`, `ASC_INTENT_WORKSPACE`
@@ -378,7 +414,7 @@ source decoder reads historical native Policy, Scope and Binding snapshots.
 Native serialization and SQLite storage version 1 are retained. Saved Cedar
 source can be passed to the existing `asc-policy-cedar::pst` entrypoint to
 regenerate the official PST under its saved schema. The PEP Translator supports
-Cedar `forbid` deletion/ordinary-write/exact-file read restrictions; unsupported semantics reject
+Cedar `forbid` deletion, ordinary-write and file read restrictions. Unsupported semantics reject
 the entire translation. The Deployment Client checks capabilities and applies the plan.
 
 The current bootstrap bounds frame read, application dispatch, rejection
@@ -443,22 +479,19 @@ rejection path remain independent of PAP and its repository.
 
 ## PAP RPC contract
 
-The closed inventory has 12 methods: Policy create/update/get/list/delete; Scope
-create/get/list/delete/retry; Binding get/list. Scope update and Binding mutation
-methods return `unknown_method`. Scope requests no longer accept a revision.
-Success uses `{requestId,result}` and failure uses `{requestId,error}`. Results
-are `PreparedPolicy`, `PreparedScope`, `BindingView`, `{items,total}` lists, or
-`ScopeDeletion {scopeId,completed}` for deletion.
+The daemon exposes five Policy operations (create, update, get, list and delete)
+and two queries (get and list) each for Scopes and Bindings. Scope and Binding
+write methods return `unknown_method`. Success uses `{requestId,result}` and
+failure uses `{requestId,error}`.
 
 Exact inputs/results are frozen in `asc-daemon-protocol/tests/fixtures/pap-methods.json`.
-The stateful `pap-crud-e2e.json` fixture covers assignment admission, template
-changes, saved snapshots, queries and deletion. Rust CLI/UDS/bootstrap tests and
+The stateful `pap-crud-e2e.json` fixture covers Policy creation, updates, queries and deletion. Rust CLI/UDS/bootstrap tests and
 `tests/v2/e2e/test_policy_cli_e2e.py` exercise the public surface. Real procfs to
 PAP/runtime/Adapter component tests use a scripted Client.
 `tests/v2/e2e/test_policy_delivery_e2e.py` additionally runs real CLI and daemon
 processes through SQLite, discovery, the Adapter and the production Client to an
 HTTP mock at `127.0.0.1:7396`. It reuses the Binding/template and AgentSight wire
-fixtures, checks delivery of the Scope's saved revision after a template update,
+fixtures, checks automatic deployment of the published revision,
 then verifies remote deletion and local Scope/Binding cleanup. Run it in the root
 E2E environment with that port available; an existing token file is preserved,
 and only a token created by the test is removed. The existing
@@ -478,15 +511,11 @@ with SQLite storage. Policies retain a stable ID and only their current
 complete record. Changed content advances a never-reused revision; identical content
 is idempotent. Deletion retains the allocation head. Old revisions are not queryable.
 
-Scope creation receives `policyTemplates: [{policyId,policyRevision}]` and stores
-full server-resolved `policySnapshots`. The repository verifies all snapshots under
-the same transaction as Policy mutation. Concurrent update/deletion either follows successful
-admission or causes it to fail; it never substitutes a newer revision. Existing
-Scopes and future matching instances keep their saved snapshots after Policy changes.
-A Scope has no revision, and its selector/policies cannot be updated.
+The daemon derives Scopes from deployable Cedar statements and configured Agent
+types. Each Scope stores the admitted Policy snapshots. Source Policy updates
+and withdrawals drive reconciliation.
 
-Name/path selectors continuously match processes; PID selection pins its first
-observed instance. Cgroup assignment is unsupported. Discovery submits complete
+Discovery submits complete
 known instance sets to PAP, which deduplicates and writes real Binding intents.
 Unreadable processes remain selected; only confirmed exit or mismatch retires them.
 Each Binding contains one Policy snapshot plus Scope provenance and a process
@@ -504,12 +533,7 @@ Binding after confirmed cleanup also removes the Scope and its snapshots. A dele
 Scope with no Bindings is removed when discovery stops. Active Scopes remain when
 process exit leaves them without Bindings.
 
-`scope delete` returns `completed:false` while cleanup remains; `completed:true`
-means the Scope was removed. Repeating it does not reset retry budgets. Completed
-deletion succeeds even after restart; deleting an absent Scope also reports completion. Other Scopes
-and the source Policy are unaffected. `scope retry` resets only failed
-owned Bindings (`APPLY_FAILED`/`DELETE_FAILED`) to pending, preserving deployment
-responsibility. Queries remain successful even when status reports failure.
+The daemon retries recoverable deployment and cleanup failures. Scope and Binding queries remain available while cleanup is pending.
 
 Bindings start at internal `bindingRevision:1`. Scope/instance lifecycle drives
 `PENDING_APPLY` -> `APPLYING` -> `READY` and `PENDING_DELETE` -> `DELETING` -> removal.

@@ -12,7 +12,7 @@ import tempfile
 import time
 
 from codex_model import Model
-from test_codex_native import document, run
+from test_codex_native import direct_catalog, document, run
 
 
 class Rpc:
@@ -92,7 +92,7 @@ def initialize(rpc):
     rpc.send({"method": "initialized"})
 
 
-def trust_hooks(codex, workspace, environment, home, output):
+def trust_hooks(codex, workspace, environment, home, output, expected=3):
     child = start_child([str(codex), "app-server"], workspace, environment,
                         output / "inventory-stderr.log")
     try:
@@ -100,22 +100,113 @@ def trust_hooks(codex, workspace, environment, home, output):
         initialize(rpc)
         rows = rpc.call(1, "hooks/list", {"cwds": [str(workspace)]})["data"]
         hooks = rows[0]["hooks"]
-        assert len(hooks) == 3 and not rows[0]["errors"], rows
+        assert len(hooks) == expected and not rows[0]["errors"], rows
         with (home / "config.toml").open("a") as config:
             for hook in hooks:
                 config.write(f'\n[hooks.state.{json.dumps(hook["key"])}]\n')
                 config.write(f'trusted_hash = {json.dumps(hook["currentHash"])}\n')
+        return {hook["key"].rsplit(":", 3)[1]: hook["currentHash"] for hook in hooks}
     finally:
         stop_child(child)
 
 
-def turn(rpc, request_id, prompt):
-    thread = rpc.call(request_id, "thread/start", {"ephemeral": True})["thread"]["id"]
+def turn(rpc, request_id, prompt, **thread_options):
+    thread = rpc.call(request_id, "thread/start", {"ephemeral": True, **thread_options})["thread"]["id"]
     rpc.call(request_id + 1, "turn/start", {"threadId": thread,
-                                            "input": [{"type": "text", "text": prompt}]})
+                                            "input": [{"type": "text", "text": prompt, "text_elements": []}]})
     done = rpc.receive(lambda frame: frame.get("method") == "turn/completed"
                        and frame.get("params", {}).get("threadId") == thread, timeout=60)
     assert done["params"]["turn"]["status"] == "completed", done
+    return thread
+
+
+def exercise_compaction(aw: Path, codex: Path) -> None:
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
+        root = Path(temp)
+        home, work = root / "native", root / "work"
+        home.mkdir(mode=0o700)
+        work.mkdir()
+        env = {"PATH": os.environ["PATH"], "HOME": temp, "CODEX_HOME": str(home), "TERM": "dumb"}
+        model = Model(root, "replace")
+        cleanup.callback(model.close)
+        model.calls = 1
+        observations_at_send = []
+        reply = model.reply
+        log = root / "events.jsonl"
+
+        def record_order(request: dict) -> list[dict]:
+            observations_at_send.append(len(log.read_text().splitlines()) if log.exists() else 0)
+            return reply(request)
+
+        model.reply = record_order
+        (home / "config.toml").write_text(
+            'model_auto_compact_token_limit=1\nmodel="gpt-5.4"\nmodel_provider="fixture"\napproval_policy="never"\n'
+            '[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
+            f'base_url="http://127.0.0.1:{model.server.server_port}/v1"\n'
+            'requires_openai_auth=false\nsupports_websockets=false\n'
+        )
+        policy = document(aw, codex, root / "state", "compact", root)
+        policy["spec"]["agents"]["codex"]["argv"] = [str(codex), "app-server"]
+        policy["spec"]["events"] = {}
+        manifest = {
+            "apiVersion": "aw-provider-capabilities/v1alpha1", "version": "1",
+            "capabilities": {"save_context": {
+                "modes": ["best_effort"], "tool_class": "all",
+                "bindings": [
+                    {"id": op, "event": "compact.before", "operation": op, "effects": ["observe"]}
+                    for op in ("fail", "observe")
+                ],
+            }},
+        }
+        deployment = root / "aw.deployment.json"
+        deployment.write_text(json.dumps({
+            "apiVersion": "aw-deployment/v1alpha1", "configuration": policy,
+            "capabilities": {"policy": manifest},
+        }))
+        config = root / "aw.yaml"
+        config.write_text("apiVersion: aw/v1alpha2\nproviders:\n  policy:\n    save_context: best_effort\n")
+        deployment.chmod(0o600)
+        config.chmod(0o600)
+        options = ["--config", str(config)]
+        run([aw, "connect", *options, "--agent", "codex"], work, env, root)
+        rejected = run([aw, "run", *options, "--agent", "codex"], work, env, root, expected=1)
+        assert "needs native trust review" in rejected, rejected
+        trust_hooks(codex, work, env, home, root, expected=4)
+        child = start_child([aw, "run", *options, "--agent", "codex"], work, env, root / "stderr")
+        cleanup.callback(run, [aw, "service", "stop", *options], work, env, root)
+        cleanup.callback(stop_child, child)
+        rpc = Rpc(child)
+        initialize(rpc)
+        session = turn(rpc, 2, "Return the fixture text.")
+        assert not log.exists()
+        operations = set()
+
+        for index, trigger in enumerate(("automatic", "manual")):
+            before = len(model.requests)
+            if trigger == "automatic":
+                rpc.call(4, "turn/start", {"threadId": session, "input": [
+                    {"type": "text", "text": "Continue.", "text_elements": []}
+                ]})
+            else:
+                rpc.call(5, "thread/compact/start", {"threadId": session})
+            done = rpc.receive(lambda frame: frame.get("method") == "turn/completed")
+            compact = done["params"]["turn"]
+            assert compact["status"] == "completed", compact
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            assert len(rows) == (index + 1) * 2
+            assert observations_at_send[before] == len(rows)
+            first, second = rows[-2:]
+            assert [first["operation"], second["operation"]] == ["fail", "observe"]
+            event = first["event"]
+            assert event == second["event"]
+            assert "compaction_context" not in event
+            for row in (first, second):
+                assert row["api_version"] == "aw-provider/v1alpha2"
+                assert row["identity"]["session"]["native_session_id"] == session
+            assert event["session_id"] == session and event["turn_id"] == compact["id"]
+            assert event["native"] == {} and event["compaction"]["trigger"] == trigger
+            operations.add(event["compaction"]["id"])
+        assert len(operations) == 2
 
 
 def main():
@@ -131,6 +222,7 @@ def main():
     args.output.mkdir(parents=True)
     version = subprocess.check_output([args.codex, "--version"], text=True, timeout=5).strip()
     assert version == f"codex-cli {args.expected_version}", version
+    exercise_compaction(args.aw, args.codex)
     with tempfile.TemporaryDirectory(prefix="aw-codex-app-") as temporary, ExitStack() as cleanup:
         root = Path(temporary)
         home, workspace, state = root / "native", root / "work", root / "state"
@@ -147,16 +239,18 @@ def main():
                   f'base_url="http://127.0.0.1:{model.server.server_port}/v1"\n'
                   'requires_openai_auth=false\nsupports_websockets=false\n'
                   '[features]\ncode_mode=false\n')
+        if args.expected_version == "0.166.0":
+            native = direct_catalog(home) + native
         (home / "config.toml").write_text(native)
         policy = document(args.aw, args.codex, state, "replace", args.output)
         policy["spec"]["agents"]["codex"]["argv"] = [str(args.codex), "app-server"]
         policy["spec"]["events"]["tool.before"]["required"] = True
         config = root / "aw.json"
         config.write_text(json.dumps(policy))
-        run([str(args.aw), "validate", "--config", str(config)], workspace, environment, args.output)
-        run([str(args.aw), "install", "--config", str(config), "--agent", "codex"],
+        run([str(args.aw), "config", "validate", "--config", str(config)], workspace, environment, args.output)
+        run([str(args.aw), "connect", "--config", str(config), "--agent", "codex"],
             workspace, environment, args.output)
-        trust_hooks(args.codex, workspace, environment, home, args.output)
+        pins = trust_hooks(args.codex, workspace, environment, home, args.output)
         child = start_child([str(args.aw), "run", "--config", str(config), "--agent", "codex"],
                             workspace, environment, args.output / "aw-stderr.log")
         try:
@@ -186,10 +280,16 @@ def main():
             try:
                 stop_child(child)
             finally:
-                run([str(args.aw), "stop", "--config", str(config)], workspace, environment, args.output)
+                run([str(args.aw), "service", "stop", "--config", str(config)], workspace, environment, args.output)
+        if args.expected_version == "0.166.0":
+            from codex_gateway import exercise_gateway
+            exercise_gateway(args, root, workspace, environment, pins, model)
+            from test_codex_worker import run_worker
+            run_worker(args.aw, args.codex, args.output / "cooperative")
     (args.output / "result.json").write_text(json.dumps({
         "version": version, "entrypoint": "app-server stdio", "output_replaced": True,
-        "code_blocked": True, "prompt_blocked": True,
+        "gateway_checked": args.expected_version == "0.166.0",
+        "cooperative_checked": args.expected_version == "0.166.0", "code_blocked": True, "prompt_blocked": True,
         "cleaned": not root.exists()}, indent=2))
     print(f"{version} app-server stdio: output replaced, code and prompt blocked, cleaned")
 

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,9 +42,11 @@ mod file_protection_policy;
 mod file_protection_resolver;
 mod file_protection_runtime;
 mod file_protection_topology;
+mod file_protection_tree_scan;
 mod inode_policy;
 mod preexisting_maps;
-use file_protection_policy::NormalizedFileProtectionPolicy;
+mod process_adoption;
+use file_protection_policy::{NormalizedFileProtectionPolicy, NormalizedFileProtectionTarget};
 use file_protection_runtime::{ActiveFileProtection, PreparedFileProtection};
 use inode_policy::InodePolicy;
 
@@ -66,58 +67,22 @@ fn normalize_actplane_policy_payload(
     Ok(Some(normalized))
 }
 
-/// Maps structured targets onto the identities scanned in `/proc` maps before
-/// attach: exact files by device/inode, trees by path prefix minus exclusions.
-fn structured_protected_entries(
-    policy: &NormalizedFileProtectionPolicy,
-) -> Result<Vec<preexisting_maps::ProtectedEntry>, BackendError> {
-    let mut entries = Vec::new();
-    for target in &policy.targets {
-        // Structured delete-only targets leave writes genuinely unmediated,
-        // so pre-existing write access in the binding tree must not reject
-        // them. Legacy guards need no such filter: their unlink clauses
-        // lower to write-op rules and mediate writes anyway.
-        if !target.ordinary_write {
-            continue;
+/// Matches `/proc` entries lexically under a tree target minus its exclusions.
+fn tree_scope(target: &NormalizedFileProtectionTarget) -> preexisting_maps::ProtectedScope {
+    let mut subtree_prefixes = Vec::new();
+    let mut exact_entries = Vec::new();
+    for exclusion in &target.exclusions {
+        match exclusion.kind {
+            FileProtectionExclusionKind::DirectorySubtree => {
+                subtree_prefixes.push(format!("{}/", exclusion.path))
+            }
+            FileProtectionExclusionKind::ExactEntry => exact_entries.push(exclusion.path.clone()),
         }
-        let scope = match target.kind {
-            FileProtectionTargetKind::ExactFile => {
-                let metadata = fs::metadata(&target.path).map_err(|error| {
-                    BackendError::CompileFailure(format!(
-                        "cannot stat protected path '{}': {error}",
-                        target.path
-                    ))
-                })?;
-                preexisting_maps::ProtectedScope::Exact {
-                    dev: inode_policy::userspace_dev_to_kernel(metadata.dev()),
-                    ino: metadata.ino(),
-                }
-            }
-            FileProtectionTargetKind::DirectoryTree => {
-                let mut subtree_prefixes = Vec::new();
-                let mut exact_entries = Vec::new();
-                for exclusion in &target.exclusions {
-                    match exclusion.kind {
-                        FileProtectionExclusionKind::DirectorySubtree => {
-                            subtree_prefixes.push(format!("{}/", exclusion.path))
-                        }
-                        FileProtectionExclusionKind::ExactEntry => {
-                            exact_entries.push(exclusion.path.clone())
-                        }
-                    }
-                }
-                preexisting_maps::ProtectedScope::Tree {
-                    subtree_prefixes,
-                    exact_entries,
-                }
-            }
-        };
-        entries.push(preexisting_maps::ProtectedEntry {
-            path: target.path.clone(),
-            scope,
-        });
     }
-    Ok(entries)
+    preexisting_maps::ProtectedScope::Tree {
+        subtree_prefixes,
+        exact_entries,
+    }
 }
 
 fn source_label(compiled: Option<&Compiled>) -> Result<u64, BackendError> {
@@ -334,6 +299,17 @@ impl ActPlaneBackend {
         if requires_read && !self.engine.supports_file_read_guard() {
             return Err(BackendError::CompileFailure("file read protection requires attached file_open, file_permission, mmap_file and file_mprotect hooks".into()));
         }
+        let requires_tree_read = normalized.as_ref().is_some_and(|policy| {
+            policy
+                .targets
+                .iter()
+                .any(|target| target.read && target.kind == FileProtectionTargetKind::DirectoryTree)
+        });
+        if requires_tree_read && !self.engine.supports_tree_read_guard() {
+            return Err(BackendError::CompileFailure(
+                "directory-tree read protection requires the attached path_link hook in addition to the file read hooks".into(),
+            ));
+        }
         if requires_ordinary_write && !self.structured_ordinary_write_ready() {
             return Err(BackendError::CompileFailure(
                 "ordinary write protection requires the attached file_permission hook".into(),
@@ -359,29 +335,56 @@ impl ActPlaneBackend {
         let kernel_pid = identity.kernel_pid;
         let procfs_start_time_bias = identity.procfs_start_time_bias;
         if let Some(policy) = normalized {
-            // Writable shared mappings held before attach bypass every LSM
-            // hook, so refuse the binding instead of claiming coverage.
-            preexisting_maps::reject_preexisting_write_access(
-                request.root_pid,
-                &structured_protected_entries(&policy)?,
-            )?;
             let topology = file_protection_topology::prepare(
                 &policy,
                 request.root_pid,
                 request.process_start_time,
             )?;
-            let read_entries: Vec<_> = topology
-                .direct_targets
-                .iter()
-                .filter(|record| policy.targets[record.target_id as usize - 1].read)
-                .map(|record| preexisting_maps::ProtectedEntry {
-                    path: record.path.authored_path.clone(),
-                    scope: preexisting_maps::ProtectedScope::Exact {
-                        dev: record.path.identity.dev,
-                        ino: record.path.identity.ino,
-                    },
-                })
-                .collect();
+            // 预检与策略激活共用已固定的目标身份，不能查询 enforcer 的同名路径。
+            let mut write_entries = Vec::new();
+            for record in &topology.direct_targets {
+                let target = &policy.targets[record.target_id as usize - 1];
+                if target.ordinary_write {
+                    write_entries.extend(preexisting_maps::structured_write_entries(
+                        target,
+                        &record.path,
+                    )?);
+                }
+            }
+            preexisting_maps::reject_preexisting_write_access(request.root_pid, &write_entries)?;
+            let mut read_entries = Vec::new();
+            for record in &topology.direct_targets {
+                let target = &policy.targets[record.target_id as usize - 1];
+                if !target.read {
+                    continue;
+                }
+                let path = record.path.authored_path.clone();
+                match target.kind {
+                    FileProtectionTargetKind::ExactFile => {
+                        read_entries.push(preexisting_maps::ProtectedEntry {
+                            path,
+                            scope: preexisting_maps::ProtectedScope::Exact {
+                                dev: record.path.identity.dev,
+                                ino: record.path.identity.ino,
+                            },
+                        });
+                    }
+                    FileProtectionTargetKind::DirectoryTree => {
+                        // Identities catch mappings made through aliases; the
+                        // prefix still catches mapped files unlinked before the walk.
+                        let files =
+                            file_protection_tree_scan::scan_read_tree(target, &record.path)?;
+                        read_entries.push(preexisting_maps::ProtectedEntry {
+                            path: path.clone(),
+                            scope: preexisting_maps::ProtectedScope::Identities { files },
+                        });
+                        read_entries.push(preexisting_maps::ProtectedEntry {
+                            path,
+                            scope: tree_scope(target),
+                        });
+                    }
+                }
+            }
             preexisting_maps::reject_preexisting_read_mappings(request.root_pid, &read_entries)?;
             return Ok(PreparedBinding {
                 request,
@@ -475,9 +478,17 @@ impl ActPlaneBackend {
                     })
             })
             .unwrap_or_default();
-        let structured_target_count = file_protection
+        let structured_targets: Vec<(FileProtectionTargetKind, String)> = file_protection
             .as_ref()
-            .map_or(0, |prepared| prepared.policy.targets.len());
+            .map(|prepared| {
+                prepared
+                    .policy
+                    .targets
+                    .iter()
+                    .map(|target| (target.kind, target.path.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let staged_file_protection = match file_protection {
             Some(prepared) => Some(prepared.stage(
                 &self.engine,
@@ -568,9 +579,21 @@ impl ActPlaneBackend {
             }
         }
 
-        let binding = Binding {
+        let adoption = process_adoption::adopt(
+            self.engine.as_ref(),
+            request.root_pid,
+            request.process_start_time,
+            kernel_pid,
+            self.control_pid,
+            id,
+        );
+        let mut binding = Binding {
             request,
-            state: BindingState::Enforced,
+            state: if migration.failed_pids.is_empty() {
+                BindingState::Enforced
+            } else {
+                BindingState::Degraded
+            },
             message: if migration.is_empty() {
                 None
             } else {
@@ -578,6 +601,7 @@ impl ActPlaneBackend {
             },
             domain_id: Some(id),
         };
+        adoption.annotate(&mut binding);
         let (reasons, rule_names, label_names) = match compiled {
             Some(compiled) => (
                 compiled.reasons,
@@ -591,8 +615,17 @@ impl ActPlaneBackend {
             None => {
                 let mut reasons = vec![String::new()];
                 let mut rule_names = vec![String::new()];
-                for target_id in 1..=structured_target_count {
-                    reasons.push(format!("structured file protection target {target_id}"));
+                // Tree denials report only the accessed basename, so the
+                // reason names the protected root that matched.
+                for (index, (kind, path)) in structured_targets.iter().enumerate() {
+                    let target_id = index + 1;
+                    let kind = match kind {
+                        FileProtectionTargetKind::ExactFile => "exact_file",
+                        FileProtectionTargetKind::DirectoryTree => "directory_tree",
+                    };
+                    reasons.push(format!(
+                        "structured file protection target {target_id} ({kind} {path})"
+                    ));
                     rule_names.push(format!("file-protection-target-{target_id}"));
                 }
                 (reasons, rule_names, HashMap::new())
@@ -673,10 +706,11 @@ impl ActPlaneBackend {
         let result = self.install_prepared_locked(&mut bindings, prepared, None);
         match &result {
             Ok(binding) => log::info!(
-                "policy enforced: binding_id={} root_pid={} domain_id={:?}",
+                "policy applied: binding_id={} root_pid={} domain_id={:?} state={:?}",
                 binding.request.binding_id,
                 binding.request.root_pid,
-                binding.domain_id
+                binding.domain_id,
+                binding.state
             ),
             Err(error) => log::error!("policy apply failed: binding_id={binding_id}: {error}"),
         }
@@ -748,6 +782,8 @@ impl EnforcementBackend for ActPlaneBackend {
         capabilities.ordinary_write_protection = self.structured_ordinary_write_ready();
         capabilities.file_read_protection =
             file_guard_ready && self.engine.supports_file_read_guard();
+        capabilities.directory_tree_read_protection =
+            file_guard_ready && self.engine.supports_tree_read_guard();
         capabilities.static_mount_topology = file_guard_ready;
         let health = self.state.events.reflect_delivery_loss(HealthStatus {
             ready: runtime_error.is_none(),
@@ -1496,6 +1532,10 @@ fn file_deletion_events(
     }
     let policy_revision = match active.binding.request.policy_revision.parse::<u64>() {
         Ok(revision) => revision,
+        Err(_) if active.binding.request.file_protection_policy.is_some() => {
+            // Structured revisions are protocol tags; the raw violation remains available.
+            return None;
+        }
         Err(_) => {
             let message = format!(
                 "policy revision '{}' is not numeric",
@@ -1614,6 +1654,7 @@ fn operation_name(operation: u32) -> &'static str {
         7 => "rmdir",
         8 => "ordinary_write",
         9 => "read",
+        10 => "link",
         _ => "unknown",
     }
 }
@@ -1957,7 +1998,8 @@ mod tests {
             (4, "recv"),
             (8, "ordinary_write"),
             (9, "read"),
-            (10, "unknown"),
+            (10, "link"),
+            (11, "unknown"),
         ] {
             assert_eq!(operation_name(op), name);
         }
@@ -2437,6 +2479,37 @@ mod tests {
         assert!(
             state.runtime_error().is_some(),
             "the dropped case must leave a visible error"
+        );
+    }
+
+    #[test]
+    fn structured_file_protection_without_numeric_revision_preserves_runtime_health() {
+        let now = monotonic_now_ns().expect("monotonic clock should be readable");
+        let mut raw = raw_violation(now);
+        raw.op = 6;
+        raw.blocked = true;
+        let mut active = active_binding();
+        active.binding.request = structured_policy_request("/tmp/protected-tree");
+        active.binding.request.policy_revision = "agentsight-tree-deny-read-v1".into();
+        let state = RuntimeState::new();
+        let violations = state
+            .events
+            .subscribe(Uuid::new_v4(), SubscriberClass::BestEffort);
+        let evidence = state.security_events.subscribe();
+
+        publish_raw_violation(raw, &active, &state);
+
+        let violation = violations
+            .try_recv()
+            .expect("the raw violation must remain available");
+        assert_eq!(violation.policy_revision, "agentsight-tree-deny-read-v1");
+        assert!(
+            evidence.try_iter().next().is_none(),
+            "a structured revision tag cannot produce a numeric audit case"
+        );
+        assert!(
+            state.runtime_error().is_none(),
+            "an auxiliary case conversion must not disable the enforcement control plane"
         );
     }
 

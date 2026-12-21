@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.v2.automatic import file_rule, wait_scope, withdraw
 from tests.v2.e2e.conftest import daemon_bin as daemon_bin
 from tests.v2.e2e.conftest import daemon_settings as daemon_settings
 from tests.v2.e2e.conftest import start_daemon as start_daemon
@@ -125,7 +126,7 @@ class Recovery:
         self.processes = []
         self.starts = 0
         self.daemons = []
-        self.executable = directory / "crash-target"
+        self.executable = directory / "cosh"
         shutil.copy2("/bin/sleep", self.executable)
 
     def restart(self):
@@ -153,39 +154,17 @@ class Recovery:
         return process
 
     def policy(self, name="crash-policy"):
-        template = json.loads(
-            (
-                _V2 / "crates/asc-policy-types/tests/fixtures/prepared-binding.json"
-            ).read_text()
-        )["policy"]["template"]
-        path = self.directory / "policy.json"
-        path.write_text(json.dumps(template))
+        path = self.directory / "policy.cedar"
+        path.write_text(file_rule("/tmp/crash-target"))
         return self.daemon.request(
-            "policy",
-            "create",
-            "--name",
-            name,
-            "--language",
-            "json",
-            "--file",
-            str(path),
+            "policy", "create", "--name", name, "--file", str(path)
         )
 
-    def scope(self, policy, process=None):
-        selector = (
-            ("--pid", str(process.pid))
-            if process
-            else ("--executable", str(self.executable))
-        )
-        return self.daemon.request(
-            "scope",
-            "create",
-            *selector,
-            "--policy-id",
-            policy["policyId"],
-            "--policy-revision",
-            "1",
-        )
+    def assignment(self, policy):
+        return wait_scope(self.daemon.request, policy)
+
+    def withdraw(self, policy):
+        return withdraw(self.daemon.request, policy)
 
     def saved(self):
         with closing(sqlite3.connect(f"file:{self.database}?mode=ro", uri=True)) as db:
@@ -223,6 +202,7 @@ def recovery(tmp_path, monkeypatch, start_daemon):
     monkeypatch.setenv("AGENT_SEC_DATA_DIR", str(tmp_path / "data"))
     remote = Remote()
     health = json.loads((_WIRE / "health.response.json").read_text())
+    health["capabilities"].update(static_mount_topology=True, file_read_protection=True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):

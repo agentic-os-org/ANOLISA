@@ -7,6 +7,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.18] - 2026-12-20
+
+### Fixed
+
+- OpenClaw reports failed memory tool calls as errors and keeps empty searches successful. A repeated event can retry a failed automatic capture (#13203, #4746).
+- OpenClaw can restart the MCP worker after a broken input pipe or an interrupted response. Late messages from the old worker no longer interrupt its replacement. Shutdown reports termination failures, and long diagnostics retain the most recent text (#13052, #10965, #4877, #4725, #10800).
+- OpenClaw automatic recall keeps useful keywords when a prompt contains an oversized token. It extracts Chinese, Japanese and Korean terms without joining text across spaces, punctuation or other languages (#11216, #5502).
+- OpenClaw reads the intended file from mixed search results even when its path starts with a literal `agent-memory/` or contains backslashes or dot segments. Byte limits between zero and one now use their defaults (#12390, #10888, #11027).
+- A full rescan refreshes search text and invalidates stale vectors for restored files even when size and modification time are unchanged. Incomplete scans preserve existing results, and a complete scan of a replaced directory removes entries for missing files (#10768, #10974, #4635).
+- Failed writes during Git restore or merge import preserve the previous file. Opening a memory store reclaims stale temporary files left by interrupted writes (#11769, #12102).
+- New exports and overwrite-import backups preserve Markdown prose between leading horizontal rules. Recovering text omitted from older archives requires an intact copy. Category filters use explicit metadata or directories under `facts/`, so unrelated notes in similarly named folders stay out of filtered exports (#10857, #13037).
+- Task lists show the most recently updated tasks first. Task files converted to CRLF line endings remain readable and editable. Sessions, recent memories and automatically created memories sort by creation time across time zones and timestamp formats (#13036, #12907, #12235, #11803).
+- `memory_sessions` reads the integer part of decimal call counts and removes count annotations from Chinese tool lists. Consolidation marks an edit cycle as partial when a step fails, even if the final read succeeds (#10825, #10967, #11038).
+- If an explicit `--config` file is missing, startup fails. Correct the path or omit `--config` to use the optional default file. Automatic mount selection can fall back to `userland` when the host denies ID mapping. Explicit `userns` requests still fail on denial (#12040, #11350).
+- BM25 index compaction reports errors and rolls back failed updates. When journald is enabled, audit events can still reach it if writing or syncing the local audit file fails (#13426, #13287).
+
+### Performance
+
+- `memory_timeline` uses less memory when reading long session logs. `memory_summary` reduces memory use for large stores by keeping only the requested number of recent entries during selection (#10732, #11777, #12958).
+
+## [0.2.17] - 2026-11-26
+
+### Fixed
+
+- OpenClaw discovery and plugin reloads keep memory tools, automatic recall, and automatic capture working while the host can still call the active plugin instance (#9439).
+- OpenClaw automatic recall can match names containing supplementary Han characters such as 𠮷野家. The `anolisa_memory_search` tool also reports an empty search as “no matching memories found” (#10515, #10464).
+- Changes to automatic capture and consolidation consent take effect on the next check. An existing consent file that is empty, unreadable, or invalid blocks automatic writes. Updating one scope in an empty or invalid file keeps the other scope denied (#9557).
+- `memory_sessions` reads tool-call counts from the call-count wording in session summaries, so a duration such as 15 minutes no longer appears as 15 calls (#3720).
+- Task tools use the task filename as the ID, so listed tasks can be resumed, updated, or closed even when the stored ID is inconsistent. Files with invalid task filenames are skipped. Task progress values above 100 are capped at 100% when saved or read (#9558, #9411).
+- Full index rescans retain existing search entries for temporarily unreadable files and still remove entries for deleted files (#9409).
+- `mem_snapshot` reports gzip finalization failures before publishing a snapshot and attempts to remove the incomplete archive (#6929).
+
 ## [0.2.16] - 2026-11-13
 
 ### Fixed

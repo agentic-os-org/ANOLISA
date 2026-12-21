@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 /// Caller-supplied Agent classification; individual identity is not modeled yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentPrincipal {
     /// Agent family, for example codex or qoder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,12 +112,65 @@ pub struct AuthorizationRequest<C> {
 pub struct OsAuthorizationContext {
     /// Identifier of the invocation across authorization and execution.
     pub execution_id: String,
+    /// Require the shell launcher to claim this invocation before the decision expires.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shell_handoff: bool,
+    /// Extra resources requested for this invocation. Each requires confirmation
+    /// and must survive the normal PAP projection in full.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_permissions: Vec<ApprovalTarget>,
     /// Caller-declared classification, never an authenticated identity.
     pub agent: AgentPrincipal,
     /// Fully prepared launch.
     pub launch: CommandRequest,
-    /// Explicit permissions including runtime dependencies.
+    /// Command proposal including launch dependencies, before explicit additions.
     pub requested_permissions: OsPermissionSet,
+}
+
+impl OsAuthorizationContext {
+    /// Combine explicit additions with the proposal for both PDP projection and PEP enforcement.
+    /// The request digest and review evidence retain the two inputs separately.
+    ///
+    /// # Errors
+    /// Rejects unsupported targets and invalid or oversized combined permissions.
+    pub fn combined_permissions(&self) -> Result<OsPermissionSet, ValidationError> {
+        let mut permissions = self.requested_permissions.clone();
+        for target in &self.additional_permissions {
+            match target {
+                ApprovalTarget::Network => permissions.network.mode = NetworkMode::Full,
+                ApprovalTarget::Filesystem {
+                    path,
+                    right,
+                    excluded_paths,
+                    scope: Some(_),
+                } if path != "/" && excluded_paths.is_empty() => {
+                    // A subtree grant replaces the isolated cwd with the requested host directory.
+                    if permissions
+                        .execution
+                        .cwd_entry
+                        .as_ref()
+                        .is_some_and(|cwd| path_contains(path, cwd))
+                    {
+                        permissions.execution.cwd_entry = None;
+                    }
+                    permissions.filesystem.rules.push(FilesystemRule {
+                        effect: RuleEffect::Allow,
+                        path: path.clone(),
+                        rights: vec![*right],
+                        excluded_paths: Vec::new(),
+                    });
+                }
+                _ => {
+                    return Err(ValidationError::new(
+                        "additional_permissions",
+                        "unsupported additional permission",
+                    ));
+                }
+            }
+        }
+        permissions.validate()?;
+        Ok(permissions)
+    }
 }
 
 /// OS adapter specialization of the public PARC request envelope.
@@ -152,6 +205,16 @@ pub enum DecisionVerdict {
     Defer,
 }
 
+/// Object scope pinned by the PEP for an explicit filesystem request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileScope {
+    /// One non-directory object.
+    Point,
+    /// A directory and all its descendants.
+    Subtree,
+}
+
 /// The part of a fixed invocation that triggered confirmation, not a separate grant.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -167,6 +230,9 @@ pub enum ApprovalTarget {
         path: String,
         /// Write retains the OS permission contract, including read access.
         right: FileRight,
+        /// Explicit additions carry the bound scope. Policy advice may lack path facts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<FileScope>,
         /// More-specific regions are evaluated independently and excluded from this item.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         excluded_paths: Vec<String>,
@@ -184,6 +250,30 @@ pub struct ApprovalRequirement {
     /// Human-facing policy message; a reason code is not treated as explanatory prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// Why a requested filesystem right was removed from a policy region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalReason {
+    /// No PAP permit grants this access.
+    NoMatchingPermit,
+    /// A PAP forbid takes precedence over any permit.
+    ExplicitForbid,
+    /// The backend cannot grant write without read.
+    ReadRequired,
+}
+
+/// Diagnostic evidence only. A removed right is never an approval target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionRemoval {
+    /// Root of a region. More specific boundaries take precedence.
+    pub path: String,
+    /// Removed operation.
+    pub right: FileRight,
+    /// Reason for the restriction.
+    pub reason: RemovalReason,
 }
 
 /// Version- and request-bound result from the PDP.
@@ -217,6 +307,9 @@ pub struct Decision {
     /// Only requirements that triggered approval; never the complete permission set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approval_requirements: Vec<ApprovalRequirement>,
+    /// Filesystem restrictions remain visible even when the verdict is `STEP_UP`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_removals: Vec<PermissionRemoval>,
     /// All applicable warning advice.
     pub warnings: Vec<String>,
     /// Point-only rights are enforceable only when these paths are files.
@@ -229,7 +322,7 @@ impl Decision {
     /// The local backend separately verifies every supplied identity against the actual object.
     ///
     /// # Errors
-    /// Rejects command substitution, different permissions, aliases, and recursive point grants.
+    /// Rejects command substitution, different permissions, aliases, and mismatched object scopes.
     pub fn validate_execution(&self, spec: &ExecutionSpec) -> Result<(), ValidationError> {
         spec.validate()?;
         if CommandRequest::from(&spec.launch) != self.launch
@@ -240,6 +333,18 @@ impl Decision {
                 "execution handoff does not match decision",
             ));
         }
+        let bound_scope = |path: &str| {
+            spec.path_facts
+                .iter()
+                .find(|f| f.path == path && f.canonical_path == path)
+                .map(|f| {
+                    if f.is_directory {
+                        FileScope::Subtree
+                    } else {
+                        FileScope::Point
+                    }
+                })
+        };
         for path in spec
             .permissions
             .filesystem
@@ -248,23 +353,33 @@ impl Decision {
             .map(|r| &r.path)
             .chain(&spec.permissions.execution.deny_paths)
         {
-            if !spec
-                .path_facts
-                .iter()
-                .any(|f| &f.path == path && f.canonical_path == f.path)
-            {
+            if bound_scope(path).is_none() {
                 return Err(ValidationError::new(
                     "execution",
                     format!("policy path has a different canonical target: {path}"),
                 ));
             }
         }
-        if self.require_files.iter().any(|path| {
-            !spec
-                .path_facts
-                .iter()
-                .any(|f| &f.path == path && f.canonical_path == f.path && !f.is_directory)
-        }) {
+        // A broad policy can permit either kind of object, but approval binds only one.
+        for requirement in &self.approval_requirements {
+            if let ApprovalTarget::Filesystem {
+                path,
+                scope: Some(scope),
+                ..
+            } = &requirement.target
+                && bound_scope(path) != Some(*scope)
+            {
+                return Err(ValidationError::new(
+                    "execution",
+                    format!("approved scope does not match bound object: {path}"),
+                ));
+            }
+        }
+        if self
+            .require_files
+            .iter()
+            .any(|path| bound_scope(path) != Some(FileScope::Point))
+        {
             return Err(ValidationError::new(
                 "execution",
                 "point-only policy cannot authorize directory descendants",
@@ -308,8 +423,18 @@ pub struct ReceiptAck {
 pub enum ClaimPhase {
     /// Accept before expiry, then wait for host approval without consuming the deadline.
     Accept,
-    /// Transfer the accepted invocation to its executor exactly once.
+    /// Reserve an automatic review before exposing the execution handoff.
+    AcceptAuto,
+    /// Cancel a lost auto-review RPC and confirm that native approval is required.
+    ManualFallback,
+    /// Accept one shell decision and pin its execution plan before presenting approval.
+    PrepareShell,
+    /// Bind the shell approval or handoff outcome to the original prepared decision.
+    ResumeShell,
+    /// Transfer a host-approved invocation with its pinned environment exactly once.
     Execute,
+    /// Transfer a shell invocation once, exclusively to its native-environment execution path.
+    ExecuteShell,
     /// The foreground host has finished with this invocation.
     Abandon,
     /// The serial host has advanced beyond the previous tool in this run.
@@ -320,9 +445,15 @@ pub enum ClaimPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionClaim {
-    /// Decision previously returned to this Unix peer; omitted for run cleanup.
+    /// Decision previously returned to this Unix peer; omitted for run cleanup and shell resumption.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decision_id: String,
+    /// Original shell execution identifier used to resume a prepared decision.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub execution_id: String,
+    /// SHA-256 of the original shell input, required only for preparation and resumption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_input_digest: Option<String>,
     /// Requested handoff transition.
     pub phase: ClaimPhase,
     /// Cosh run owning this handoff, present on accept or run cleanup.
@@ -330,7 +461,7 @@ pub struct DecisionClaim {
     pub run_id: Option<String>,
     /// Pinned local state transferred only when accepting a decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<ExecutionSpec>,
+    pub execution: Option<ExecutionPlan>,
 }
 
 /// Immutable invocation retained by the daemon while the host asks the user.
@@ -338,7 +469,7 @@ pub struct DecisionClaim {
 #[serde(deny_unknown_fields)]
 pub struct AcceptedAuthorization {
     /// Pinned by the PEP before presenting any approval.
-    pub execution: ExecutionSpec,
+    pub execution: ExecutionPlan,
     /// Original request bound to the decision.
     pub request: OsAuthorizationRequest,
     /// Final decision; callers cannot replace it during handoff.
@@ -353,6 +484,9 @@ pub struct AcceptedAuthorization {
 pub struct ClaimResponse {
     /// Correlates this response with the requested decision.
     pub decision_id: String,
+    /// Original verdict for a resumed shell handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<DecisionVerdict>,
     /// Returned only to the first executor.
     pub authorization: Option<AcceptedAuthorization>,
 }
@@ -379,6 +513,20 @@ impl Validate for OsAuthorizationRequest {
         }
         self.context.agent.validate()?;
         self.context.launch.validate()?;
+        if let Some(path) = &self.context.requested_permissions.execution.cwd_entry
+            && path != &self.context.launch.cwd
+        {
+            return Err(ValidationError::new(
+                "cwd_entry",
+                format!("not the launch cwd: {path}"),
+            ));
+        }
+        if self.context.additional_permissions.len() > 32 {
+            return Err(ValidationError::new(
+                "additional_permissions",
+                "too many additional permissions",
+            ));
+        }
         self.context.requested_permissions.validate()
     }
 }
@@ -389,7 +537,7 @@ impl Validate for AgentPrincipal {
             && (agent_type.is_empty() || agent_type.len() > 256 || agent_type.contains('\0'))
         {
             return Err(ValidationError::new(
-                "principal.agent_type",
+                "principal.agentType",
                 "expected a nonempty bounded type name",
             ));
         }

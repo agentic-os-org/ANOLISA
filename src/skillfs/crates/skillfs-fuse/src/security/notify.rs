@@ -984,15 +984,25 @@ fn random_permille() -> u64 {
 ///
 /// A skill whose reconcile fails transiently increments `failed` **and**
 /// remains counted in `pending`, because it is still queued for another
-/// attempt. So `attempted != succeeded + failed` only while an attempt is
-/// in flight, and `pending` is not derivable from the counters.
+/// attempt.
+///
+/// [`NotifyController::metrics`] reads `succeeded` and `failed` before
+/// `attempted` across separate atomic loads without a lock. That prevents
+/// torn snapshots where `succeeded + failed > attempted`, but an attempt can
+/// still start and finish between the terminal-counter loads and the
+/// `attempted` load (leaving e.g. `attempted - (succeeded + failed) == 1`
+/// even when nothing is in flight). Do not use a single snapshot's difference
+/// between `attempted` and `succeeded + failed` to judge whether an attempt
+/// is in flight, and do not try to derive `pending` from the counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NotifyMetricsSnapshot {
     /// Delivery attempts made, counting every retry separately.
     pub attempted: u64,
-    /// Attempts the daemon acknowledged.
+    /// Attempts the daemon acknowledged and finished post-delivery reload
+    /// handling.
     pub succeeded: u64,
-    /// Attempts that failed, counting every retry separately.
+    /// Attempts that failed and finished post-attempt bookkeeping, counting
+    /// every retry separately.
     pub failed: u64,
     /// Skills currently *queued* for a delivery attempt.
     ///
@@ -1029,6 +1039,14 @@ pub struct NotifyController {
     inner: Arc<NotifyInner>,
 }
 
+type OneShotTestHook = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct RetryDispatchTestHooks {
+    before_requeue: Option<OneShotTestHook>,
+    after_failed_commit: Option<OneShotTestHook>,
+}
+
 struct NotifyInner {
     client: Arc<dyn NotifyClient>,
     protocol_event_writer: Arc<dyn ProtocolEventWriter>,
@@ -1055,6 +1073,7 @@ struct NotifyInner {
     attempted: AtomicU64,
     succeeded: AtomicU64,
     failed: AtomicU64,
+    retry_test_hooks: Mutex<RetryDispatchTestHooks>,
     notify: TokioNotify,
     sender: mpsc::UnboundedSender<NotifyCommand>,
 }
@@ -1248,6 +1267,7 @@ impl NotifyController {
             attempted: AtomicU64::new(0),
             succeeded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            retry_test_hooks: Mutex::new(RetryDispatchTestHooks::default()),
             notify: TokioNotify::new(),
             sender: tx,
         });
@@ -1411,6 +1431,19 @@ impl NotifyController {
             .saturating_sub(attempted_before) as usize
     }
 
+    /// Install one-shot synchronization hooks around retry requeue and
+    /// `failed` metric commit for integration tests.
+    #[doc(hidden)]
+    pub fn set_retry_dispatch_hooks_for_testing(
+        &self,
+        before_requeue: impl FnOnce() + Send + 'static,
+        after_failed_commit: impl FnOnce() + Send + 'static,
+    ) {
+        let mut hooks = self.inner.retry_test_hooks.lock();
+        hooks.before_requeue = Some(Box::new(before_requeue));
+        hooks.after_failed_commit = Some(Box::new(after_failed_commit));
+    }
+
     /// Number of skills currently queued and awaiting a successful
     /// delivery.
     pub fn pending_len(&self) -> usize {
@@ -1420,11 +1453,24 @@ impl NotifyController {
     /// Snapshot the delivery counters and the pending gauge. See
     /// [`NotifyMetricsSnapshot`] for how the four values relate.
     pub fn metrics(&self) -> NotifyMetricsSnapshot {
+        // Load terminal counters with Acquire before `attempted` and
+        // `pending`: `dispatch_one` commits `succeeded` / `failed` with
+        // Release only after reload polling, protocol-event emission, and
+        // any retry requeue complete, so observing a terminal counter
+        // advance guarantees visibility of those side effects and prevents
+        // torn snapshots where `succeeded + failed > attempted`. Because the
+        // atomics are read separately, an attempt may still start and finish
+        // between loading the terminal counters and loading `attempted`, so a
+        // non-zero gap in a single snapshot does not prove work is in flight.
+        let succeeded = self.inner.succeeded.load(Ordering::Acquire);
+        let failed = self.inner.failed.load(Ordering::Acquire);
+        let attempted = self.inner.attempted.load(Ordering::Acquire);
+        let pending = self.inner.pending.lock().len() as u64;
         NotifyMetricsSnapshot {
-            attempted: self.inner.attempted.load(Ordering::Relaxed),
-            succeeded: self.inner.succeeded.load(Ordering::Relaxed),
-            failed: self.inner.failed.load(Ordering::Relaxed),
-            pending: self.inner.pending.lock().len() as u64,
+            attempted,
+            succeeded,
+            failed,
+            pending,
         }
     }
 
@@ -1469,9 +1515,9 @@ impl NotifyController {
                 self.inner.timeout_ms,
             );
 
-            self.inner.attempted.fetch_add(1, Ordering::Relaxed);
+            self.inner.attempted.fetch_add(1, Ordering::Release);
             if let Err(e) = self.inner.client.send(&event) {
-                self.inner.failed.fetch_add(1, Ordering::Relaxed);
+                self.inner.failed.fetch_add(1, Ordering::Release);
                 warn!(
                     skill = %skill_id,
                     error = %e,
@@ -1479,7 +1525,7 @@ impl NotifyController {
                     "reconcile: failed to send reconcile notification"
                 );
             } else {
-                self.inner.succeeded.fetch_add(1, Ordering::Relaxed);
+                self.inner.succeeded.fetch_add(1, Ordering::Release);
                 debug!(
                     skill = %skill_id,
                     "reconcile: startup reconcile notification sent"
@@ -1570,12 +1616,24 @@ impl NotifyController {
     /// block the calling thread on socket send or activation reload poll.
     /// The worker picks it up on its next iteration.
     pub fn enqueue_immediate(&self, skill_id: &str, kind: MutationKind, paths: Vec<String>) {
+        if !is_notify_eligible(skill_id) {
+            return;
+        }
+        let had_paths = !paths.is_empty();
+        let filtered_paths: HashSet<String> = paths
+            .into_iter()
+            .filter(|path| !path.is_empty() && !is_skill_meta_path(Path::new(path)))
+            .collect();
+        if had_paths && filtered_paths.is_empty() {
+            return;
+        }
+
         let event_kind = NotifyEventKind::from_mutation_kind(kind);
         let reconcile_generation = self.inner.endpoint_retry.lock().generation;
         self.inner.merge_pending(NotifyPendingState {
             skill_id: skill_id.to_string(),
             event_kind,
-            paths: paths.into_iter().collect(),
+            paths: filtered_paths,
             fire_at: Instant::now(),
             attempts: 0,
             reconcile_generation,
@@ -1642,22 +1700,15 @@ impl NotifyInner {
     /// Merge an incoming entry into the pending map, deduplicated by
     /// canonical Skill identity.
     ///
-    /// Reconcile dominates: if either side is a reconcile the merged entry
-    /// stays a reconcile with empty `paths`, because a reconcile is a full
-    /// rescan of the current on-disk state and so already covers any path
-    /// list. That is what makes requeueing a failed reconcile safe when a
-    /// mutation landed on the same skill while the reconcile was in
-    /// flight — the requeue merges instead of overwriting, and neither
-    /// request is lost.
+    /// A newer generation replaces the queued entry; an older one is
+    /// ignored. Within the same generation, a reconcile subsumes mutations
+    /// because it rescans the whole skill. It keeps its deadline and retry
+    /// count when a mutation arrives.
     ///
-    /// `fire_at` takes the incoming entry's deadline, matching the
-    /// overwrite semantics this had before it became a merge. For a
-    /// reconcile requeue that is the backoff deadline, so the backoff is
-    /// honoured rather than being short-circuited by whatever mutation
-    /// happened to be queued. Delaying that mutation costs nothing: the
-    /// backoff only exists because the daemon is unreachable, so an earlier
-    /// attempt would fail anyway. `attempts` takes the larger so backoff
-    /// keeps growing across a merge instead of restarting at zero.
+    /// Other entries in the same generation take the incoming `fire_at`
+    /// and keep the larger `attempts` count. When an incoming reconcile
+    /// replaces or requeues pending work, the merged entry has empty
+    /// `paths` and uses the reconcile's deadline.
     ///
     /// Returns `true` only when the Skill identity was newly inserted.
     fn merge_pending(&self, incoming: NotifyPendingState) -> bool {
@@ -1669,6 +1720,15 @@ impl NotifyInner {
                 }
                 if incoming.reconcile_generation > existing.reconcile_generation {
                     *existing = incoming;
+                    return false;
+                }
+                if existing.event_kind == NotifyEventKind::Reconcile
+                    && incoming.event_kind != NotifyEventKind::Reconcile
+                {
+                    // A queued reconcile is already a full rescan with empty
+                    // `paths`, so an incoming mutation is subsumed and must
+                    // not disturb the reconcile's backoff deadline or retry
+                    // state.
                     return false;
                 }
                 existing.fire_at = incoming.fire_at;
@@ -1805,6 +1865,7 @@ impl NotifyInner {
             return;
         }
         let delay = reconcile_retry_delay(attempts, random_permille());
+        self.run_before_retry_requeue_hook();
         self.merge_pending(NotifyPendingState {
             skill_id: skill_id.to_string(),
             event_kind: NotifyEventKind::Reconcile,
@@ -1838,6 +1899,7 @@ impl NotifyInner {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
+        self.run_before_retry_requeue_hook();
         self.merge_pending(NotifyPendingState {
             skill_id: skill_id.to_string(),
             event_kind: NotifyEventKind::Reconcile,
@@ -1857,6 +1919,20 @@ impl NotifyInner {
         self.notify.notify_one();
     }
 
+    fn run_before_retry_requeue_hook(&self) {
+        let hook = self.retry_test_hooks.lock().before_requeue.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn run_after_failed_commit_hook(&self) {
+        let hook = self.retry_test_hooks.lock().after_failed_commit.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Deliver one drained entry and apply the retry policy to the result.
     ///
     /// Retry is deliberately scoped to reconcile. Ordinary FUSE mutations
@@ -1874,6 +1950,9 @@ impl NotifyInner {
             // outcome.
             if self.send_one(state) == SendOutcome::Delivered {
                 self.reset_endpoint_retry_after_ack();
+                self.succeeded.fetch_add(1, Ordering::Release);
+            } else {
+                self.failed.fetch_add(1, Ordering::Release);
             }
             return;
         }
@@ -1895,9 +1974,14 @@ impl NotifyInner {
 
         let attempted = attempts + 1;
         match self.send_one(state) {
-            SendOutcome::Delivered => self.reset_endpoint_retry_after_ack(),
+            SendOutcome::Delivered => {
+                self.reset_endpoint_retry_after_ack();
+                self.succeeded.fetch_add(1, Ordering::Release);
+            }
             SendOutcome::Retry => {
-                self.requeue_reconcile(&skill_id, attempted, reconcile_generation)
+                self.requeue_reconcile(&skill_id, attempted, reconcile_generation);
+                self.failed.fetch_add(1, Ordering::Release);
+                self.run_after_failed_commit_hook();
             }
             SendOutcome::RetryBounded => {
                 match self.record_ambiguous_failure(reconcile_generation) {
@@ -1930,6 +2014,8 @@ impl NotifyInner {
                         );
                     }
                 }
+                self.failed.fetch_add(1, Ordering::Release);
+                self.run_after_failed_commit_hook();
             }
             SendOutcome::Failed => {
                 // Deliberately not requeued: an identical retry would
@@ -1940,6 +2026,7 @@ impl NotifyInner {
                     "reconcile: delivery failed permanently; skill will not \
                      converge until the notify endpoint or daemon is repaired"
                 );
+                self.failed.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -1983,10 +2070,9 @@ impl NotifyInner {
             self.timeout_ms,
         );
 
-        self.attempted.fetch_add(1, Ordering::Relaxed);
+        self.attempted.fetch_add(1, Ordering::Release);
         let (outcome, business_request_not_sent) = match self.client.send(&event) {
             Err(e) => {
-                self.failed.fetch_add(1, Ordering::Relaxed);
                 let business_request_not_sent = e.business_request_not_sent();
                 let retry_class = e.retry_class();
                 warn!(
@@ -2007,7 +2093,6 @@ impl NotifyInner {
                 (outcome, business_request_not_sent)
             }
             Ok(()) => {
-                self.succeeded.fetch_add(1, Ordering::Relaxed);
                 debug!(
                     skill = %state.skill_id,
                     event_kind = state.event_kind.as_str(),
@@ -2027,13 +2112,12 @@ impl NotifyInner {
                 || business_request_not_sent);
 
         // A3: poll-after-notify activation reload.
-        if let Some(reload) = self
-            .reload_controller
-            .as_ref()
-            .filter(|_| !skip_reload_poll)
-        {
-            let baseline = pre_notify_freshness
-                .expect("reload_controller presence implies freshness was captured");
+        if let (Some(reload), Some(baseline)) = (
+            self.reload_controller
+                .as_ref()
+                .filter(|_| !skip_reload_poll),
+            pre_notify_freshness,
+        ) {
             debug!(
                 skill = %state.skill_id,
                 "notify: starting activation reload poll"
@@ -3880,6 +3964,91 @@ mod tests {
             after_mutation, backed_off,
             "a mutation must leave a backed-off reconcile deadline alone"
         );
+        ctrl.shutdown();
+    }
+
+    #[test]
+    fn enqueue_immediate_does_not_disturb_a_backed_off_reconcile_deadline() {
+        let client = Arc::new(ScriptedNotifyClient::always_failing(
+            ScriptedNotifyFailure::ConnectionRefused,
+        ));
+        let ctrl = retry_controller(client);
+
+        ctrl.enqueue_startup_reconcile(&["alpha".to_string()]);
+        assert_eq!(ctrl.flush_for_testing(), 1);
+        let backed_off = ctrl.inner.pending.lock().get("alpha").unwrap().fire_at;
+
+        ctrl.enqueue_immediate("alpha", MutationKind::Rename, vec!["SKILL.md".to_string()]);
+
+        let (after_fire_at, after_kind, after_paths_empty, after_attempts) = {
+            let pending = ctrl.inner.pending.lock();
+            let entry = pending.get("alpha").expect("alpha still pending");
+            (
+                entry.fire_at,
+                entry.event_kind,
+                entry.paths.is_empty(),
+                entry.attempts,
+            )
+        };
+        assert_eq!(
+            after_fire_at, backed_off,
+            "enqueue_immediate must preserve a backed-off reconcile deadline"
+        );
+        assert_eq!(after_kind, NotifyEventKind::Reconcile);
+        assert!(after_paths_empty);
+        assert_eq!(after_attempts, 1);
+        assert!(
+            ctrl.inner.drain_due(Instant::now()).is_empty(),
+            "backed-off reconcile must not become immediately due after enqueue_immediate"
+        );
+        ctrl.shutdown();
+    }
+
+    #[test]
+    fn enqueue_immediate_filters_ineligible_skills_and_skill_meta_paths() {
+        let client = Arc::new(InMemoryNotifyClient::new());
+        let ctrl = retry_controller(client.clone());
+
+        for name in [
+            "skill-discover",
+            ".staging",
+            ".certified",
+            ".quarantine",
+            ".archive",
+            "",
+        ] {
+            ctrl.enqueue_immediate(name, MutationKind::Rename, Vec::new());
+        }
+        ctrl.enqueue_immediate(
+            "alpha",
+            MutationKind::Write,
+            vec![".skill-meta/manifest.json".to_string()],
+        );
+        assert_eq!(
+            ctrl.pending_len(),
+            0,
+            "ineligible skills and metadata-only paths must be filtered"
+        );
+
+        ctrl.enqueue_immediate(
+            "beta",
+            MutationKind::Write,
+            vec![
+                "SKILL.md".to_string(),
+                ".skill-meta/activation.json".to_string(),
+                String::new(),
+            ],
+        );
+        ctrl.enqueue_immediate("gamma", MutationKind::Rename, Vec::new());
+        assert_eq!(ctrl.flush_until_delivered_for_testing(4), 2);
+
+        let mut events = client.events();
+        events.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].skill_id, "beta");
+        assert_eq!(events[0].paths, vec!["SKILL.md"]);
+        assert_eq!(events[1].skill_id, "gamma");
+        assert!(events[1].paths.is_empty());
         ctrl.shutdown();
     }
 

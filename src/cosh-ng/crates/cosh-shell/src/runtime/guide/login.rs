@@ -1,5 +1,5 @@
-//! Login page privileged actions, run after the full screen is dropped so the
-//! foreground sudo password prompt owns the terminal.
+//! Login page privileged actions. The wizard keeps its alternate screen and only
+//! lends raw mode to the foreground sudo password prompt.
 
 use crate::i18n::MessageId;
 use crate::runtime::guide::result::{ActionKind, ChangeFact, EndReason, TaskOutcome, Verification};
@@ -133,23 +133,12 @@ impl Session {
                 self.i18n.t(MessageId::LoginCurrentShell),
                 status.current_shell
             )),
-            WizardRow::Text(original),
         ];
         if status.conflict {
             rows.push(WizardRow::Text(
                 self.i18n.t(MessageId::LoginStateConflict).to_string(),
             ));
         }
-        rows.push(WizardRow::Text(format!(
-            "{}{}",
-            self.i18n.t(MessageId::LoginTransaction),
-            transaction
-        )));
-        rows.push(WizardRow::Text(format!(
-            "{}{}",
-            self.i18n.t(MessageId::LoginManaged),
-            managed
-        )));
         rows.push(WizardRow::Blank);
         if self.blocked_writes.contains(&ActionKind::LoginShell) {
             rows.push(WizardRow::Text(
@@ -172,15 +161,20 @@ impl Session {
             rows.push(WizardRow::Text(
                 self.i18n.t(MessageId::GuideWizardLoginSudoNote).to_string(),
             ));
-            rows.push(WizardRow::Text(
-                self.i18n
-                    .t(MessageId::GuideWizardLoginSudoConfirmNote)
-                    .to_string(),
-            ));
         }
         rows.push(WizardRow::Text(
             self.i18n.t(MessageId::LoginNewLoginsOnly).to_string(),
         ));
+        rows.push(WizardRow::Blank);
+        rows.push(WizardRow::Text(original));
+        rows.push(WizardRow::Text(format!(
+            "{}{transaction}",
+            self.i18n.t(MessageId::LoginTransaction)
+        )));
+        rows.push(WizardRow::Text(format!(
+            "{}{managed}",
+            self.i18n.t(MessageId::LoginManaged)
+        )));
         if self.login_guidance {
             rows.push(WizardRow::Blank);
             rows.push(WizardRow::Text(
@@ -203,30 +197,53 @@ impl Session {
     /// Handoff text shown while the terminal is plain: sudo owns the password
     /// prompt, and the wizard only returns after the supervised change ends.
     pub(crate) fn login_confirmation_rows(&self, restore: bool) -> Vec<WizardRow> {
-        let mut lines = self.login_handoff_lines(if restore { "restore" } else { "set" });
-        lines.truncate(3);
-        if let Ok(status) = &self.snapshot.login {
-            lines.push(format!(
+        let Ok(status) = &self.snapshot.login else {
+            return Vec::new();
+        };
+        let target = if restore {
+            status.original_bash.as_deref().unwrap_or_default()
+        } else {
+            COSH_PATH
+        };
+        let uid = status.uid.to_string();
+        vec![
+            WizardRow::Text(self.i18n.format(
+                MessageId::GuideWizardSudoHandoffTarget,
+                &[("user", &status.username), ("uid", &uid)],
+            )),
+            WizardRow::Text(format!(
                 "{}{}",
                 self.i18n.t(MessageId::LoginCurrentShell),
                 status.current_shell
-            ));
-        }
-        lines.push(self.i18n.t(MessageId::LoginNewLoginsOnly).to_string());
-        lines.push(
-            self.i18n
-                .t(MessageId::GuideWizardLoginSudoConfirmNote)
-                .to_string(),
-        );
-        let mut rows: Vec<_> = lines.into_iter().map(WizardRow::Text).collect();
-        rows.push(WizardRow::Blank);
-        for label in [MessageId::GuideWizardConfirm, MessageId::GuideWizardCancel] {
-            rows.push(WizardRow::Choice {
-                label: self.i18n.t(label).to_string(),
+            )),
+            WizardRow::Text(
+                self.i18n
+                    .format(MessageId::GuideWizardLoginTargetLine, &[("target", target)]),
+            ),
+            WizardRow::Blank,
+            WizardRow::Text(self.i18n.t(MessageId::LoginNewLoginsOnly).to_string()),
+            WizardRow::Text(
+                self.i18n
+                    .t(MessageId::GuideWizardLoginSudoConfirmNote)
+                    .to_string(),
+            ),
+            WizardRow::Blank,
+            WizardRow::Choice {
+                label: if restore {
+                    self.i18n.format(
+                        MessageId::GuideWizardLoginRestoreAction,
+                        &[("target", target)],
+                    )
+                } else {
+                    self.i18n.t(MessageId::GuideWizardConfirmSet).to_string()
+                },
                 value: String::new(),
-            });
-        }
-        rows
+            },
+            WizardRow::Choice {
+                label: self.i18n.t(MessageId::GuideWizardCancel).to_string(),
+                value: String::new(),
+            },
+        ]
     }
 
     pub(crate) fn login_handoff_lines(&self, action: &str) -> Vec<String> {
@@ -247,7 +264,7 @@ impl Session {
             MessageId::GuideWizardSudoHandoffRestore
         };
         let uid = status.uid.to_string();
-        vec![
+        let mut lines = vec![
             self.i18n
                 .t(MessageId::GuideWizardSudoHandoffTitle)
                 .to_string(),
@@ -257,23 +274,40 @@ impl Session {
             ),
             self.i18n.format(change, &[("target", &target)]),
             String::new(),
-            self.i18n
-                .t(MessageId::GuideWizardSudoHandoffPrompt)
-                .to_string(),
-            self.i18n
-                .t(MessageId::GuideWizardSudoHandoffEnter)
-                .to_string(),
-            self.i18n
-                .t(MessageId::GuideWizardSudoHandoffEcho)
-                .to_string(),
+        ];
+        // Root is the one case the wizard can decide locally: sudo never asks it
+        // for a password, so the password tutorial would only be noise.
+        if status.uid != 0 {
+            lines.push(
+                self.i18n
+                    .t(MessageId::GuideWizardSudoHandoffPrompt)
+                    .to_string(),
+            );
+            lines.push(
+                self.i18n
+                    .t(MessageId::GuideWizardSudoHandoffEnter)
+                    .to_string(),
+            );
+            lines.push(
+                self.i18n
+                    .t(MessageId::GuideWizardSudoHandoffEcho)
+                    .to_string(),
+            );
+        }
+        lines.push(
             self.i18n
                 .t(MessageId::GuideWizardSudoHandoffCancel)
                 .to_string(),
-            self.i18n
-                .t(MessageId::GuideWizardSudoHandoffNoPassword)
-                .to_string(),
-            String::new(),
-        ]
+        );
+        if status.uid != 0 {
+            lines.push(
+                self.i18n
+                    .t(MessageId::GuideWizardSudoHandoffNoPassword)
+                    .to_string(),
+            );
+        }
+        lines.push(String::new());
+        lines
     }
 
     pub(crate) fn run_login(&mut self, action: &str) {
@@ -330,6 +364,7 @@ impl Session {
                 "guide login change unconfirmed"
             ),
             Outcome::Error(_) => warn_failure(operation, "login_protocol"),
+            Outcome::Denied => warn_failure(operation, "privilege_denied"),
             Outcome::Verified(_) | Outcome::Cancelled => {}
         }
         let mut task = TaskOutcome::default();
@@ -342,10 +377,14 @@ impl Session {
                 );
                 format!(
                     "{} {}",
-                    self.i18n.format(
-                        MessageId::GuideWizardLoginVerified,
-                        &[("value", &status.current_shell)],
-                    ),
+                    if action == "set" {
+                        self.i18n.t(MessageId::GuideWizardLoginSetDone).to_string()
+                    } else {
+                        self.i18n.format(
+                            MessageId::GuideWizardLoginVerified,
+                            &[("value", &status.current_shell)],
+                        )
+                    },
                     self.i18n.t(MessageId::LoginNewLoginsOnly)
                 )
             }
@@ -374,6 +413,17 @@ impl Session {
                 task.reason = EndReason::Failed;
                 task.error = Some(error);
                 task.message(self.i18n)
+            }
+            Outcome::Denied => {
+                task.reason = EndReason::Failed;
+                task.record(
+                    ActionKind::LoginShell,
+                    ChangeFact::None,
+                    Verification::Verified,
+                );
+                self.i18n
+                    .t(MessageId::GuideWizardLoginPrivilegeDenied)
+                    .to_string()
             }
         };
         self.blocked_writes.extend(task.unknown_kinds());

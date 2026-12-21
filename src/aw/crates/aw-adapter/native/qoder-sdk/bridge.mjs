@@ -4,7 +4,8 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { resolveSkill, bindSkillQuery, noteSkillRead } from "./skills.mjs";
-import { invoke, callbackTimeoutMs } from "./callback.mjs";
+import { enforcesTool } from "./tool-hooks.mjs";
+import { invoke, callbackTimeoutMs, verifyHookEnvironment } from "./callback.mjs";
 import { randomUUID } from "node:crypto";
 import { Reload } from "./reload.mjs";
 import { Resident, bounded, validateHooks } from "./resident.mjs";
@@ -35,11 +36,7 @@ function configuration() {
 
 function runtime(config, options, operation) {
   runtimeOptions(config, options, operation);
-  if (process.env.QODERCLI_PATH)
-    throw new Error("QODERCLI_PATH overrides the bundled Qoder SDK runtime");
-  for (const environment of [process.env, options.env ?? {}])
-    if (/^(1|true|yes|on)$/i.test((environment.QODER_HEADLESS_FAST_HOOKS ?? "").trim()))
-      throw new Error("QODER_HEADLESS_FAST_HOOKS disables native hooks");
+  verifyHookEnvironment(options.env);
 }
 
 /** Start the SDK daemon after admission; the caller still owns stop(). */
@@ -79,6 +76,7 @@ export async function createSdkMcpServer(options) {
 function compose(config, options) {
   const native = nativeConfiguration(config);
   const final = queryFinal(config);
+  const finalEnforcing = final?.enforcing;
   config.skillState ??= {};
   if (options.transport != null || (!native && (!Array.isArray(options.settingSources) || options.settingSources.length ||
       options.settings != null || !pluginsAdmitted(options.plugins) ||
@@ -90,32 +88,47 @@ function compose(config, options) {
   daemonOwner(options.daemon, config);
   if (!config.resident && resolve(options.cwd ?? process.cwd()) !== config.cwd)
     throw new Error("Qoder Query cwd differs from the AW binding");
+  const aliases = {Bash: "bash", Read: "file_read", Write: "file_write", Edit: "file_write"};
+  const checked = name => !native && config.hooks.some(hook =>
+    hook.event === "tool.before" && hook.assurance !== "best_effort" &&
+    enforcesTool(hook, name, "qoder-sdk", aliases[name] ?? name));
   const hooks = Object.fromEntries(Object.entries(options.hooks ?? {}).map(([event, groups]) =>
     [event, groups.map((group) => ({ ...group, hooks: group.hooks.map((callback) =>
       async (payload, id, context) => {
-        if (final) await final.wait(event, id);
-        const result = await callback(copy(payload), id, context);
-        if (final && (result?.systemMessage || result?.hookSpecificOutput?.additionalContext))
+        if (finalEnforcing) await final.wait(event, id);
+        const guarded = event === "PreToolUse" && checked(payload.tool_name);
+        const result = await callback(guarded || finalEnforcing ? copy(payload) : payload, id, context);
+        if (finalEnforcing && (result?.systemMessage || result?.hookSpecificOutput?.additionalContext))
           throw new Error("AW Qoder final gate does not cover Hook context injection");
-        if (!native && event === "PreToolUse" && result?.hookSpecificOutput?.updatedInput !== undefined)
+        if (guarded && result?.hookSpecificOutput?.updatedInput !== undefined)
           return deny("Tool argument rewriting is unsupported with AW");
         return result;
       }) }))]));
   for (const [event, nativeEvents] of [
+    ["compact.before", ["PreCompact"]],
+    ["session.start", ["SessionStart"]],
+    ["session.end", ["SessionEnd"]],
     ["input.submit", ["UserPromptSubmit"]],
     ["tool.before", ["PreToolUse"]], ["tool.after", ["PostToolUse", "PostToolUseFailure"]],
   ]) {
-    if (final && event === "input.submit") continue;
+    const sessionEvent = event === "compact.before" || event === "session.start" || event === "session.end";
+    if (final && (event === "input.submit" || sessionEvent)) continue;
     const routes = config.hooks.filter((hook) => hook.event === event);
-    if (!routes.length && !(native && event === "tool.before") && !final) continue;
+    if (!routes.length && !(native && event === "tool.before") && !finalEnforcing &&
+        !(final && event === "tool.after")) continue;
     const body = async (input, id, { signal }) => {
-      const payload = copy(input);
-      if (final && !final.record(payload)) return deny("AW final gate does not cover this tool path");
+      const payload = event === "compact.before" ? {
+        hook_event_name: input.hook_event_name, session_id: input.session_id, cwd: input.cwd,
+        compaction: { id: randomUUID(), trigger: input.trigger === "manual" ? "manual"
+          : input.trigger === "auto" ? "automatic" : "unknown" },
+      } : copy(input);
+      if (event === "session.start" && payload.source === "compact") return {};
+      if (final && !final.record(payload) && finalEnforcing) return deny("AW final gate does not cover this tool path");
       noteSkillRead(payload, config.skillState.query);
       if (event === "input.submit") payload.aw_turn_id = randomUUID();
       const verifySkill = routes.some(hook => hook.skill_check === true) ?
         await resolveSkill(payload, { ...options, env: config.skillEnvironment ?? options.env }, config.skillState.query, signal) : undefined;
-      if (event !== "input.submit" && id !== undefined && id !== payload.tool_use_id)
+      if (!sessionEvent && event !== "input.submit" && id !== undefined && id !== payload.tool_use_id)
         return event === "tool.before" ? deny("AW tool identity mismatch") : {};
       for (const hook of routes) {
         try {
@@ -134,7 +147,7 @@ function compose(config, options) {
       }
       return {};
     };
-    const callback = final ? async (input, id, context) => {
+    const callback = finalEnforcing ? async (input, id, context) => {
       try { return await body(input, id, context); }
       finally { final.complete(input.hook_event_name, id); }
     } : body;
@@ -143,8 +156,9 @@ function compose(config, options) {
         timeout: routes.reduce((ms, hook) => ms + callbackTimeoutMs(hook), 1000) / 1000 });
   }
   const canUseTool = options.canUseTool && (async (name, input, context) => {
-    const result = await options.canUseTool(name, copy(input), context);
-    if (!native && result?.updatedInput !== undefined && !isDeepStrictEqual(result.updatedInput, input))
+    const guarded = checked(name);
+    const result = await options.canUseTool(name, guarded ? copy(input) : input, context);
+    if (guarded && result?.updatedInput !== undefined && !isDeepStrictEqual(result.updatedInput, input))
       return { behavior: "deny", message: "Tool argument rewriting is unsupported with AW" };
     return result;
   });
@@ -195,10 +209,12 @@ export async function createQuery({ prompt, options }, initialization = {}) {
   config.skillEnvironment = owner?.environment ?? { ...process.env, ...(options.env ?? {}) };
   const composed = compose(config, options);
   const sdk = await import(pathToFileURL(config.sdk).href);
-  const query = sdk.query({ prompt: final ? final.input() : reload ? reload.input(prompt) : prompt,
-    options: reload ? reload.decorate(composed) : composed });
-  config.skillState.query = bindSkillQuery(query, config.hooks.some(hook => hook.skill_check === true));
+  let query;
   try {
+    final?.prepare();
+    query = sdk.query({ prompt: final ? final.input() : reload ? reload.input(prompt) : prompt,
+      options: reload ? reload.decorate(composed) : composed });
+    config.skillState.query = bindSkillQuery(query, config.hooks.some(hook => hook.skill_check === true));
     const result = await (initialization.initializeTimeoutMs === undefined ? query.initializationResult() :
       bounded(query.initializationResult(), initialization.initializeTimeoutMs));
     await verifyNativeSettings(config, query, bounded);
@@ -207,14 +223,14 @@ export async function createQuery({ prompt, options }, initialization = {}) {
     ready(config);
     final?.release();
     return final ? Object.freeze({ [Symbol.asyncIterator]: () => managed[Symbol.asyncIterator](),
-      close: () => managed.close() }) : managed;
+      close: () => { final.close(); return managed.close(); } }) : managed;
   } catch (error) {
     final?.cancel();
     initialization.discard?.();
     if (reload?.admitted) await reload.close();
     else {
       if (reload) { reload.closing = true; reload.initialized.resolve(); }
-      await query.return();
+      await query?.return();
     }
     throw error;
   }
