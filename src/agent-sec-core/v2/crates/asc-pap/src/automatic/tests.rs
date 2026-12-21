@@ -23,9 +23,9 @@ fn many_uid_targets_share_source_and_an_oversized_assignment_fails_independently
     }
     let mappings = BTreeMap::from([(
         "qoder".into(),
-        ProcessMatcher::Name {
+        BTreeSet::from([ProcessMatcher::Name {
             process_name: "qoder".into(),
-        },
+        }]),
     )]);
     let (policies, views) = crate::selection::SelectionCache::isolated_deployment(
         policies,

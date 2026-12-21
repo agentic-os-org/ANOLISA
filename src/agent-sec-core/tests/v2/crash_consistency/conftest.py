@@ -161,7 +161,9 @@ class Recovery:
         )
 
     def assignment(self, policy):
-        return wait_scope(self.daemon.request, policy)
+        return wait_scope(
+            self.daemon.request, policy, process_name=self.executable.name
+        )
 
     def withdraw(self, policy):
         return withdraw(self.daemon.request, policy)
