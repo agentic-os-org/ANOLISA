@@ -57,6 +57,23 @@ fn offline_projection_does_not_hold_a_descriptor_per_skill() {
 }
 
 #[test]
+fn package_blocker_reports_the_rejection_after_a_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let package = root.join("pkg");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("plugin.json"), r#"{"name":"abc","mystery":1}"#).unwrap();
+    let path = configure(root, &[], &format!("[[packages]]\nroot = {package:?}\n"));
+    let result = report(root, &path, &[], 1);
+    assert_eq!(result["phase"], "package_loading");
+    let blocker = result["blocker"].as_str().unwrap();
+    assert!(
+        blocker.ends_with("missing or unsupported manifest schema"),
+        "{blocker}"
+    );
+}
+
+#[test]
 fn projections_require_an_unclaimed_valid_skill_name() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

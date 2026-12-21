@@ -370,6 +370,9 @@ stdout 可写。
 | `skills[].effective_default`、`default_reason` | 布尔成员关系或 `"unknown"`，以及下表中的原因 |
 | `skills[].configured_views`、`secondary_views` | 按配置顺序排列的全部 configured/secondary view 名称；未知时为 `null` |
 
+如果包未通过校验，`blocker` 会包含第一条 `reject-plugin` 消息。
+运行 `skillfs validate --package DIR --format json` 查看全部诊断。
+
 投影的 `selected.source` 是包根目录的规范路径。配置报告和支持的运行报告都包含
 `selected.package_id` 及清单中声明的 `selected.version`（如有）。
 仅在包视图中可用的 Skill 没有扁平视图选中记录。
