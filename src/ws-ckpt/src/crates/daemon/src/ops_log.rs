@@ -126,6 +126,24 @@ fn write_record(record: &OpsRecord<'_>) -> std::io::Result<()> {
     write_record_to(std::path::Path::new(OPS_LOG_PATH), record)
 }
 
+fn open_ops_log_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ops log path must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Serialize and append one JSONL record to `path`.
 ///
 /// Split from [`write_record`] so tests exercise the production
@@ -136,7 +154,7 @@ fn write_record_to(path: &std::path::Path, record: &OpsRecord<'_>) -> std::io::R
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push('\n');
 
-    let mut file = OpenOptions::new().append(true).open(path)?;
+    let mut file = open_ops_log_file(path)?;
     file.write_all(line.as_bytes())?;
     file.flush()
 }
@@ -476,5 +494,91 @@ mod tests {
         );
         assert_ne!(lines[2]["err_reason"], "none");
         assert_eq!(lines[3]["err_reason"], "none");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_record_rejects_symlink_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_target = dir.path().join("target.jsonl");
+        std::fs::File::create(&real_target).expect("create target");
+        let link = dir.path().join("ws-ckpt.jsonl");
+        std::os::unix::fs::symlink(&real_target, &link).expect("create symlink");
+
+        let record = OpsRecord {
+            component_name: "ws-ckpt",
+            component_version: env!("CARGO_PKG_VERSION"),
+            component_agent_name: "user",
+            ops_id: "test-symlink".to_string(),
+            ops_name: "list",
+            ckpt_time: 0,
+            roll_time: 0,
+            diff_time: 0,
+            list_time: 1,
+            ops_time: 1,
+            err_reason: "none",
+            supply: "none",
+        };
+
+        let err = write_record_to(&link, &record).expect_err("symlink target must be rejected");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert_eq!(
+            std::fs::read_to_string(&real_target).expect("read target"),
+            "",
+            "symlink target must remain untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_record_rejects_fifo_target() {
+        use std::ffi::CString;
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("ws-ckpt.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let record = OpsRecord {
+            component_name: "ws-ckpt",
+            component_version: env!("CARGO_PKG_VERSION"),
+            component_agent_name: "user",
+            ops_id: "test-fifo".to_string(),
+            ops_name: "list",
+            ckpt_time: 0,
+            roll_time: 0,
+            diff_time: 0,
+            list_time: 1,
+            ops_time: 1,
+            err_reason: "none",
+            supply: "none",
+        };
+
+        let err = write_record_to(&fifo, &record).expect_err("fifo without reader must fail");
+        assert!(
+            err.raw_os_error() == Some(libc::ENXIO)
+                || err.kind() == std::io::ErrorKind::InvalidInput,
+            "unexpected error for fifo without reader: {err:?}"
+        );
+
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .expect("open nonblocking fifo reader");
+
+        let err = write_record_to(&fifo, &record).expect_err("fifo with reader must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let mut buf = [0u8; 64];
+        match reader.read(&mut buf) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected zero bytes written to fifo, got {other:?}"),
+        }
     }
 }
