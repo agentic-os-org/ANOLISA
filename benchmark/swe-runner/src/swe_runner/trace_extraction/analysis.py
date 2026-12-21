@@ -27,6 +27,7 @@ from swe_runner.trace_extraction.helpers import (
     _mean,
     _safe_int,
     _trimmed_mean,
+    sanitize_path_component,
 )
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,21 @@ def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, P
         yield instance_id, trace_file
 
 
+def _trace_instance_id(directory: str, trace: dict[str, Any]) -> str:
+    # The recorder can put distinct cases in the same sanitized directory.
+    # Keep directory grouping for imported traces and manually renamed cases.
+    issue_id = trace.get("issue_id")
+    if (
+        trace.get("source") == "openclaw-jsonl"
+        and isinstance(issue_id, str)
+        and issue_id.isprintable()
+        and issue_id.strip(" .")
+        and sanitize_path_component(issue_id) == directory
+    ):
+        return issue_id
+    return directory
+
+
 def _json_counter_value(value: Any) -> str:
     if not isinstance(value, dict):
         return "{}"
@@ -150,12 +166,13 @@ def analyze_trace_files(
 
     file_iter = _iter_selected_trace_files(trace_files) if trace_files is not None else _iter_trace_files(trace_root)
 
-    for instance_id, trace_file in file_iter:
+    for directory, trace_file in file_iter:
         try:
             trace_data = json.loads(trace_file.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise ExtractionError(f"Failed to parse trace file {trace_file}: {exc}") from exc
 
+        instance_id = _trace_instance_id(directory, trace_data)
         task_id = trace_data.get("session_id") or trace_file.stem
         model_value = _extract_model_value(trace_data)
         input_tokens = _safe_int(trace_data.get("total_input_tokens"))
