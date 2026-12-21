@@ -206,6 +206,20 @@ whole descendant process group. The guard is reported in the runner log; a direc
 process that already exited retains its exit code, even if remaining output was
 cut short.
 
+### Command feedback limits
+
+The runner sends command results as one `--message` argument of at most
+131,071 UTF-8 bytes. When OpenClaw echoes prompts in `meta.finalPromptText`,
+the runner counts JSON escapes against the limit of the stream carrying the
+reply (`OPENCLAW_MAX_STDOUT_BYTES` or `OPENCLAW_MAX_STDERR_BYTES`). It reserves
+the previous reply's non-prompt bytes, then uses up to seven eighths of the
+remaining space for feedback. This leaves room for a longer next reply.
+Larger increases can still hit the limit.
+
+The runner marks omissions with `[truncated]` and keeps the start and end
+of shortened fields. If even the labels take too much space, it keeps both
+ends of the batch. The records in `harbor_executions` retain their usual limits.
+
 ### Per-trial isolation
 
 Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived from the Harbor session ID is already in use, the runner leaves that path untouched and allocates a unique profile. Check `openclaw_profile_dir` in the trial metadata to locate the files after a run.

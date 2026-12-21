@@ -520,6 +520,8 @@ class OpenClawExternalAgent(BaseAgent):
     _MAX_EXEC_STDERR_CHARS: int = 1000
     _MAX_CMD_OUTPUT_CHARS: int = 2000
     _MAX_ERROR_OUTPUT_CHARS: int = 500
+    # One Linux argv string on 4 KiB pages, excluding the terminating NUL.
+    _MAX_FOLLOWUP_BYTES: int = 128 * 1024 - 1
     _DEBUG_OUTPUT_CHARS: int = 500
     _DEBUG_TEXT_CHARS: int = 300
 
@@ -928,7 +930,6 @@ class OpenClawExternalAgent(BaseAgent):
                 )
 
             if commands:
-                cmd_outputs: list[str] = []
                 for i, cmd_str in enumerate(commands):
                     self.logger.info(
                         "%s: exec[%d] %s", _LOG_PREFIX, i, cmd_str[:200],
@@ -948,15 +949,10 @@ class OpenClawExternalAgent(BaseAgent):
                         "stdout": result_stdout[:self._MAX_EXEC_STDOUT_CHARS],
                         "stderr": result_stderr[:self._MAX_EXEC_STDERR_CHARS],
                     })
-                    cmd_outputs.append(
-                        f"Command: {cmd_str}\n"
-                        f"Exit code: {result_code}\n"
-                        f"Output:\n{result_stdout[:self._MAX_CMD_OUTPUT_CHARS]}\n"
-                        f"Errors:\n{result_stderr[:self._MAX_ERROR_OUTPUT_CHARS]}"
-                    )
 
                 current_instruction = self._build_followup_instruction(
-                    cmd_outputs, instruction,
+                    all_executions[-len(commands):],
+                    echo_budget=self._echo_budget(parsed, stdout_text, stderr_text),
                 )
                 continue
 
@@ -1126,14 +1122,111 @@ class OpenClawExternalAgent(BaseAgent):
         )
         return "".join(parts)
 
+    @classmethod
+    def _echo_budget(
+        cls, reply: dict[str, Any] | None, stdout: str, stderr: str,
+    ) -> int | None:
+        """Budget for a prompt echo and a potentially larger next reply."""
+        meta = reply.get("meta") if reply else None
+        prompt = meta.get("finalPromptText") if isinstance(meta, dict) else None
+        if not isinstance(prompt, str):
+            return None
+        # Some CLI releases write the JSON reply to stderr, even on success.
+        encoded = json.dumps(prompt, ensure_ascii=False)
+        for stream, data in (("STDOUT", stdout), ("STDERR", stderr)):
+            if '"finalPromptText"' in data and encoded in data:
+                cap = _parse_env_int(
+                    f"OPENCLAW_MAX_{stream}_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES
+                )
+                overhead = len(data.encode()) - len(encoded.encode()) + 2
+                # A longer command batch and its metadata can grow together.
+                # Keep an eighth of the remaining space for that growth.
+                available = max(0, cap - overhead)
+                return available * 7 // 8
+        return None
+
     def _build_followup_instruction(
-        self, cmd_outputs: list[str], original_task: str,
+        self,
+        results: list[dict[str, Any]],
+        *,
+        echo_budget: int | None = None,
     ) -> str:
-        return (
-            f"Results of your commands:\n\n{chr(10).join(cmd_outputs)}\n\n"
-            "Continue with more bash commands in ```bash``` code blocks, "
+        prefix = "Results of your commands:\n\n"
+        suffix = (
+            "\n\nContinue with more bash commands in ```bash``` code blocks, "
             "or say TASK_COMPLETE if done."
         )
+        marker = "\n[truncated]\n"
+
+        def size(text: str) -> int:
+            if echo_budget is not None:
+                # JSON.stringify escapes newlines, quotes and control characters.
+                return len(json.dumps(text, ensure_ascii=False).encode()) - 2
+            return len(text.encode())
+
+        # One Linux argument must fit even if the CLI never echoes prompts.
+        ceiling = self._MAX_FOLLOWUP_BYTES
+        if echo_budget is not None:
+            ceiling = min(ceiling, echo_budget)
+
+        # A tiny configured cap may not even fit the next reply. Keep the
+        # instructions and room for one escaped character at each end.
+        minimum = size(marker) + 12
+        budget = max(minimum, ceiling - size(prefix + suffix))
+        template = "Command: {}\nExit code: {}\nOutput:\n{}\nErrors:\n{}"
+        rows = [
+            (
+                r["command"],
+                r["returncode"],
+                r["stdout"][:self._MAX_CMD_OUTPUT_CHARS],
+                r["stderr"][:self._MAX_ERROR_OUTPUT_CHARS],
+            )
+            for r in results
+        ]
+
+        # Reserve labels, exit codes and separators before sharing the
+        # remaining space. Short fields leave more room for longer ones.
+        available = budget - max(0, len(rows) - 1) * size("\n")
+        sizes = []
+        for command, code, out, err in rows:
+            available -= size(template.format("", code, "", ""))
+            sizes.extend((size(command), size(out), size(err)))
+        limit = budget
+        if sum(sizes) > available:
+            for i, length in enumerate(sorted(sizes)):
+                limit = available // (len(sizes) - i)
+                if length > limit:
+                    break
+                available -= length
+
+        def clipped(text: str, limit: int) -> str:
+            if size(text) <= limit:
+                return text
+            # Cut at character boundaries, accounting for UTF-8 and JSON
+            # escapes without serializing a partial character or escape.
+            room = limit - size(marker)
+
+            def end(space: int, tail: bool) -> str:
+                low, high = 1, min(len(text), space)
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    if size(text[-mid:] if tail else text[:mid]) <= space:
+                        low = mid
+                    else:
+                        high = mid - 1
+                return text[-low:] if tail else text[:low]
+
+            return end(room // 2, False) + marker + end(room - room // 2, True)
+
+        # With too many commands even the labels can exceed the budget.
+        if limit < minimum:
+            body = "\n".join(template.format(*row) for row in rows)
+            return prefix + clipped(body, budget) + suffix
+        body = "\n".join(
+            template.format(clipped(cmd, limit), code, clipped(out, limit), clipped(err, limit))
+            for cmd, code, out, err in rows
+        )
+        return prefix + body + suffix
 
     # ==================================================================
     # Skill hint loading (per-task hints for the agent)
