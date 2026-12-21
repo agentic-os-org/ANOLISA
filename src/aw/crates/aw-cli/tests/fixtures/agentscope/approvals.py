@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-if sys.argv[1:] == ["--provider"]:
+if sys.argv[1:2] == ["--provider"]:
     req = json.load(sys.stdin)
     response = {
         "api_version": "aw-provider/v1alpha2",
@@ -18,6 +18,11 @@ if sys.argv[1:] == ["--provider"]:
         "status": "ok",
     }
     if req["method"] == "describe":
+        delay = Path(sys.argv[2])
+        if delay.exists():
+            seconds = float(delay.read_text())
+            delay.unlink()
+            time.sleep(seconds)
         response["operations"] = [
             {"name": "confirm", "events": ["tool.before"], "effects": ["ask"]}
         ]
@@ -178,7 +183,12 @@ def configuration(root):
                     "transport": {
                         "type": "stdio",
                         "location": "agent",
-                        "argv": [sys.executable, __file__, "--provider"],
+                        "argv": [
+                            sys.executable,
+                            __file__,
+                            "--provider",
+                            str(root / "describe-delay"),
+                        ],
                     },
                     "timeout_ms": 2000,
                     "max_output_bytes": 65536,
@@ -438,6 +448,16 @@ async def exercise(root):
 
     admissions = []
     async with local_model([], []) as model:
+        # Exercise registration on both sides of the 2 s Provider deadline.
+        delay = root / "describe-delay"
+        delay.write_text("1.15")
+        async with approval_agent(
+            model=model, on_approval_requested=unexpected_prompt, **options
+        ):
+            assert not delay.exists()
+        delay.write_text("2.6")
+        await reject(model, "preparation_failed", on_approval_requested=unexpected_prompt)
+        assert not delay.exists()
         await reject(model, "approval_presenter_required", on_approval_requested=None)
         anthropic = AnthropicChatModel(
             AnthropicCredential(api_key="fixture"),
