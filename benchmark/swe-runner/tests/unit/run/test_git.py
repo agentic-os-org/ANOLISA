@@ -82,6 +82,22 @@ def test_get_git_status_porcelain_preserves_clean_output() -> None:
         assert get_git_status_porcelain(Path("/tmp/repo")) == ""
 
 
+def test_get_git_status_porcelain_preserves_unstaged_column(tmp_path: Path) -> None:
+    run_git(["init"], work_dir=tmp_path, check=True)
+    notes = tmp_path / "notes.txt"
+    notes.write_text("original\n", encoding="utf-8")
+    stage_all(tmp_path)
+    run_git(
+        ["commit", "--no-gpg-sign", "-m", "initial"],
+        work_dir=tmp_path,
+        config=(("user.name", "Test"), ("user.email", "test@example.com")),
+        check=True,
+    )
+    notes.write_text("modified\n", encoding="utf-8")
+
+    assert get_git_status_porcelain(tmp_path) == " M notes.txt"
+
+
 def test_stage_all_and_cached_diff_use_high_level_git_commands() -> None:
     calls: list[tuple[str, ...]] = []
 
