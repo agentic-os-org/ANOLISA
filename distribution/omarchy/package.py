@@ -4,8 +4,11 @@
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import tarfile
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +45,10 @@ def assemble(
     payload: Path, destination: Path, receipt: dict, components: dict, epoch: int
 ) -> tuple[Path, dict]:
     """Record all shipped files and normalize archive ownership, modes and time."""
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0 or epoch > 0xFFFFFFFF:
+        raise ValueError(f"Epoch must be an unsigned 32-bit integer: {epoch!r}")
+    if destination.is_symlink():
+        raise ValueError(f"Refusing to write release archive into symlink directory: {destination}")
     version = settings()["version"]
     stage = payload.parent / f"anolisa-omarchy-{version}"
     stage.mkdir()
@@ -68,13 +75,16 @@ def assemble(
     licenses.mkdir(parents=True, exist_ok=True)
     shutil.copy2(HERE.parents[1] / "LICENSE", licenses / "ANOLISA-APACHE-2.0")
     files = {}
-    for path in sorted(payload.rglob("*")):
-        if path.is_symlink():
-            raise ValueError(f"Payload symlink is not allowed: {path.relative_to(payload)}")
-        if path.is_file():
-            relative = path.relative_to(stage).as_posix()
-            path.chmod(0o755 if executable(relative) else 0o644)
-            files[path.relative_to(payload).as_posix()] = digest(path)
+    for current, directories, filenames in os.walk(payload, followlinks=False):
+        current_path = Path(current)
+        for name in sorted((*directories, *filenames)):
+            path = current_path / name
+            if path.is_symlink():
+                raise ValueError(f"Payload symlink is not allowed: {path.relative_to(payload)}")
+            if path.is_file():
+                relative = path.relative_to(stage).as_posix()
+                path.chmod(0o755 if executable(relative) else 0o644)
+                files[path.relative_to(payload).as_posix()] = digest(path)
     # Bind sudo inputs to the installer itself, not to a later user-owned manifest.
     # The caller must obtain this installer from a trusted, verified release archive.
     pins = {name: files[name] for name in ("system_install.py", "bin/agent-sec-daemon")}
@@ -119,6 +129,9 @@ def assemble(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
     archive = destination / f"anolisa-omarchy-{version}-linux-x86_64.tar.gz"
+    if archive.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink archive path: {archive}")
+    destination.mkdir(parents=True, exist_ok=True)
 
     def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
         relative = info.name.removeprefix(stage.name + "/")
@@ -130,12 +143,24 @@ def assemble(
         return info
 
     # Gzip headers must not inherit the temporary filename or wall-clock time.
-    with (
-        archive.open("wb") as stream,
-        gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=epoch) as zipped,
-    ):
-        with tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            tar.add(stage, arcname=stage.name, filter=normalize)
+    fd, tmp_name = tempfile.mkstemp(dir=destination, prefix=f".{archive.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with (
+            os.fdopen(fd, "wb") as stream,
+            gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=epoch) as zipped,
+        ):
+            with tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                tar.add(stage, arcname=stage.name, filter=normalize)
+            zipped.flush()
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, archive)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
     return archive, manifest
 
 
