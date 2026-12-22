@@ -125,6 +125,30 @@ def test_read_store_usage_sums_turns_and_defines_prompt_tokens_as_input_plus_cac
     assert usage.aggregate_agrees is True
 
 
+@pytest.mark.parametrize("missing_table", [False, True])
+def test_read_store_usage_closes_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_table: bool
+) -> None:
+    store = _write_store(
+        tmp_path / "store.sqlite",
+        turns=[{"input": 11, "output": 2, "cacheRead": 3}],
+        aggregate=None,
+    )
+    # Keep a reference so garbage collection cannot hide a leaked handle.
+    with closing(sqlite3.connect(store)) as connection:
+        if missing_table:
+            connection.execute("DROP TABLE trajectory_runtime_events")
+        monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connection)
+        if missing_table:
+            with pytest.raises(SqliteUsageError, match="cannot read OpenClaw agent store"):
+                read_store_usage(store)
+        else:
+            assert read_store_usage(store).prompt_tokens == 14
+
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+
+
 @pytest.mark.parametrize(("before", "after", "agrees"), [(11, 23, True), (23, 11, False)])
 def test_read_store_usage_compares_one_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: int, after: int, agrees: bool
