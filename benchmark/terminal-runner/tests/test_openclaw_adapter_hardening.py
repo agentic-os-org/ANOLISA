@@ -371,6 +371,12 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
         ("The expected marker is `TASK_COMPLETE`. Still testing.", False),
         ("> TASK_COMPLETE", False),
         ("The literal is ``echo `TASK_COMPLETE` ``.", False),
+        ("The log says `status:\nTASK_COMPLETE`. Still testing.", False),
+        ("Read ``status:\n`flag` TASK_COMPLETE`` first.", False),
+        ("Read `TASK_COMPLETE\nexample` first.", False),
+        ("Read `status:\nTASK_COMPLETE` first. TASK_COMPLETE", True),
+        ("Unclosed `sample\n\nTASK_COMPLETE\nend`", True),
+        ("> Example `status:\nTASK_COMPLETE\n> end`", True),
         ("Checked `status`. TASK_COMPLETE", True),
         ("All checks passed.\nTASK_COMPLETE.", True),
         ("Do NOT output TASK_COMPLETE yet, still verifying.", False),
@@ -389,6 +395,7 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
 @pytest.mark.parametrize("intermediate", [
     "Do NOT say TASK_COMPLETE yet; I need to run step 2.",
     "The log contained `TASK_COMPLETE`. I still need to run step 2.",
+    "The log contained `status:\nTASK_COMPLETE`. I still need to run step 2.",
     "> TASK_COMPLETE\nThat was the example. Running step 2 next.",
 ])
 def test_negated_task_complete_reprompts_instead_of_exiting_early(

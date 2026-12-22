@@ -114,7 +114,7 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
-_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 _SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell"})
 _HEREDOC_OP_RE = re.compile(
@@ -344,16 +344,15 @@ def _has_affirmative_task_complete(text: str) -> bool:
     for segment in _split_markdown_segments(text):
         if segment.is_fenced:
             continue
-        for raw_line in segment.content.splitlines():
-            # A quoted example may describe the signal mid-task.
-            if raw_line.lstrip().startswith(">"):
-                continue
-            line = _INLINE_CODE_RE.sub(" ", raw_line)
-            if not _TASK_COMPLETE_TOKEN_RE.search(line):
-                continue
-            if _NEGATED_TASK_COMPLETE_RE.search(line):
-                continue
-            return True
+        # Code spans may wrap within prose. Blank lines and quoted examples
+        # end the paragraph so unmatched backticks cannot hide a later signal.
+        for paragraph in re.split(r"(?m)^[ \t]*(?:>.*)?$", segment.content):
+            for line in _INLINE_CODE_RE.sub(" ", paragraph).splitlines():
+                if not _TASK_COMPLETE_TOKEN_RE.search(line):
+                    continue
+                if _NEGATED_TASK_COMPLETE_RE.search(line):
+                    continue
+                return True
     return False
 
 
