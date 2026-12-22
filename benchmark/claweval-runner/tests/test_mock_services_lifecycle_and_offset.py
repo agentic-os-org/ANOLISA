@@ -668,7 +668,7 @@ services:
     monkeypatch.setattr(
         mcp_mock_services.httpx,
         "post",
-        lambda url, json=None, timeout=None: (posted.append((url, json)), MagicMock(status_code=200))[1],
+        lambda url, json=None, timeout=None, trust_env=None: (posted.append((url, json)), MagicMock(status_code=200))[1],
     )
 
     assert mgr.reset_service("does-not-exist") is False
