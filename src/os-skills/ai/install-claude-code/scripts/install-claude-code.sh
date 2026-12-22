@@ -433,7 +433,15 @@ write_config() {
     return 0
   fi
 
-  mkdir -p "$HOME/.claude"
+  # A regular file at ~/.claude (or an unwritable HOME) makes mkdir fail;
+  # under `set -e` that used to abort the whole install before the tokenless
+  # step and the final banner. Report it like the other configuration
+  # failures and let the caller finish.
+  if ! mkdir -p "$HOME/.claude" 2>/dev/null; then
+    CONFIG_WRITE_FAILED=true
+    err "$HOME/.claude could not be created (not a usable directory) — leaving the API configuration unwritten."
+    return 0
+  fi
   local settings_file="$HOME/.claude/settings.json"
 
   # The four keys go into the document the user already has, not over it: this
@@ -640,6 +648,19 @@ def _validate_unicode(document):
 
 def merge():
     raw_existing = None
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        # An absent path (or a dangling symlink) has nothing to merge into.
+        info = None
+    except OSError as error:
+        print(f"cannot read {path}: {error}", file=sys.stderr)
+        sys.exit(3)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        # open() blocks forever on a FIFO and raises on a directory; refuse
+        # before touching the path, like the no-python3 branch does.
+        print(f"{path} is not a regular file", file=sys.stderr)
+        sys.exit(3)
     try:
         with open(path, "rb") as handle:
             raw_existing = handle.read()
