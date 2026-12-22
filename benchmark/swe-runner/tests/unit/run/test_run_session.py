@@ -293,3 +293,26 @@ class TestRunSession:
             pytest.raises(AgentEnvironmentError, match="Insufficient disk space"),
         ):
             RunSession(settings).execute()
+
+    def test_execute_abort_skips_queued_instances_and_metadata_write(self, tmp_path):
+        settings = self._make_settings(tmp_path)
+        agent = MagicMock()
+        agent.name = "cosh"
+        started: list[str] = []
+
+        def fail_first(_agent, _settings, instance, _output_dir):
+            started.append(instance.instance_id)
+            raise OSError("disk full")
+
+        with (
+            patch("swe_runner.run.session.check_agent_environment"),
+            patch("swe_runner.run.session.get_agent", return_value=agent),
+            patch("swe_runner.run.session.load_dataset", return_value=[_make_instance(f"i{n}") for n in range(3)]),
+            patch("swe_runner.run.execution.orchestrator.run_instance", side_effect=fail_first),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            RunSession(settings).execute()
+
+        assert started == ["i0"]
+        agent.post_batch.assert_called_once_with()
+        assert not (tmp_path / "run_metadata.json").exists()
