@@ -36,6 +36,7 @@ Usage:
 
 import argparse
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -204,6 +205,27 @@ def _discover_task_dirs(task_ids: list[str]) -> list[Path]:
     return dirs
 
 
+def _native_prefix_range(prefix: str, range_str: str | None) -> str:
+    """Translate the prefix slice into the pinned native CLI's 1-based range."""
+    # All matching names form a contiguous block in native discovery order.
+    names = sorted(
+        d.name for d in TASKS_DIR.iterdir()
+        if d.is_dir() and (d / "task.yaml").exists()
+    )
+    positions = [i for i, name in enumerate(names, 1) if name.startswith(prefix)]
+    if range_str:
+        match = re.fullmatch(r"(\d+)-(\d+)", range_str)
+        if not match:
+            raise ValueError("native --prefix requires a range of the form L-R")
+        lo, hi = map(int, match.groups())
+        if lo < 1 or hi < lo:
+            raise ValueError("native --range requires 1 <= L <= R")
+        positions = positions[lo - 1:hi]
+    if not positions:
+        raise ValueError(f"No tasks selected for prefix {prefix!r} and range {range_str!r}")
+    return f"{positions[0]}-{positions[-1]}"
+
+
 def run_native_batch(task_ids: list[str], config: str | None = None,
                      sandbox: bool = False, sandbox_image: str | None = None,
                      timeout: int = 600, parallel: int = 4,
@@ -242,7 +264,7 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     elif tag:
         cmd.extend(["--tag", tag])
     elif prefix:
-        cmd.extend(["--prefix", prefix])
+        cmd.extend(["--range", _native_prefix_range(prefix, range_str)])
     elif range_str:
         cmd.extend(["--range", range_str])
     elif task_ids:
@@ -468,6 +490,12 @@ def _run_batch_mode(args) -> None:
               file=sys.stderr)
         sys.exit(1)
 
+    if args.mode != "ce-runner" and args.prefix and (
+        args.tag or args.filter_str or args.tasks_file or task_ids
+    ):
+        print("Combine native --prefix only with --range for task selection", file=sys.stderr)
+        sys.exit(1)
+
     print(f"\n{'='*60}")
     print(f"  Batch Comparison")
     print(f"{'='*60}")
@@ -502,6 +530,9 @@ def _run_batch_mode(args) -> None:
                 filter_str=args.filter_str,
                 tasks_file=args.tasks_file,
             )
+        except (OSError, ValueError) as error:
+            print(f"Cannot run {mode} batch: {error}", file=sys.stderr)
+            sys.exit(1)
         except subprocess.CalledProcessError:
             # The other backend should still run in comparison mode.
             failed = True
