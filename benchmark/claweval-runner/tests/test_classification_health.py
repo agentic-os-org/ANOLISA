@@ -259,3 +259,46 @@ def test_aggregate_distinguishes_judge_outage_from_genuine_other(tmp_path, monke
     for filename in ("summary.csv", "summary.txt"):
         text = (out / "run" / filename).read_text()
         assert "Classification unavailable" in text and "other | unfinished notes" in text
+
+
+def test_analysis_counts_cached_verdicts_without_reclassifying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    reports = tmp_path / "reports"
+    calls = []
+
+    def classify(*args):
+        calls.append(1)
+        return {"category": "tool_error", "key_reason_zh": "timeout"}
+
+    monkeypatch.setattr(analyze, "llm_classify_failure", classify)
+    for index in range(20):
+        grade = {"type": "grading_result", "passed": index != 0, "scores": {}}
+        (tmp_path / f"T{index:03}_a.jsonl").write_text(json.dumps(grade), encoding="utf-8")
+
+    def run() -> str:
+        analyze.generate_reports(tmp_path, tmp_path, reports, "", "", "offline")
+        return capsys.readouterr().out
+
+    expected = "[20/20] succ=19, fail=1, err=0"
+    assert expected in run()
+    stamps = {path: path.stat().st_mtime_ns for path in reports.glob("*.json")}
+    assert expected in run()
+    (tmp_path / "T020_b.jsonl").write_text('{"type":"trace_start"}', encoding="utf-8")
+    output = run()
+    assert "[20/21] succ=19, fail=1, err=0" in output
+    assert "[21/21] succ=19, fail=1, err=1" in output
+    assert len(calls) == 1
+    assert len(stamps) == 20
+    assert all(path.stat().st_mtime_ns == stamp for path, stamp in stamps.items())
+
+    stale = reports / "T001_a.json"
+    cached = json.loads(stale.read_bytes())
+    cached["status"] = "fail"
+    stale.write_text(json.dumps(cached), encoding="utf-8")
+    assert "[21/21] succ=19, fail=1, err=1" in run()
+    assert json.loads(stale.read_bytes())["status"] == "succ"
+    assert len(calls) == 1
