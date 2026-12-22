@@ -86,11 +86,20 @@ def get_crawl_time(filepath: Path) -> datetime | None:
     try:
         header_lines: list[str] = []
         with filepath.open("r", encoding="utf-8") as handle:
-            for _ in range(10):
+            for line_index in range(10):
                 line = handle.readline(4096)
                 if not line:
                     break
                 header_lines.append(line.rstrip("\r\n"))
+                # Discard any remainder of an overlong line so the next
+                # iteration starts on the next physical line without
+                # buffering arbitrarily large lines in memory.
+                if line_index < 9:
+                    chunk = line
+                    while not chunk.endswith("\n"):
+                        chunk = handle.readline(4096)
+                        if not chunk:
+                            break
         if header_lines:
             header_lines[0] = header_lines[0].lstrip("\ufeff")
         for line in header_lines:

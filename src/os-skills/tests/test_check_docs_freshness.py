@@ -96,6 +96,25 @@ class FreshnessTimestampTests(unittest.TestCase):
                 self.assertIs(fresh, False)
                 self.assertIn(reason, message)
 
+    def test_long_first_line_does_not_hide_timestamp_on_later_physical_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "long-header.md"
+            doc.write_text(
+                "# " + ("x" * (10 * 4096)) + "\n\n> **爬取时间**: 2026-10-02T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertEqual(parsed, NOW)
+
+    def test_timestamp_beyond_tenth_physical_line_is_still_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "late-stamp.md"
+            doc.write_text(
+                "\n" * 10 + "> **爬取时间**: 2026-10-02T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(check_docs.get_crawl_time(doc))
+
 
 if __name__ == "__main__":
     unittest.main()
