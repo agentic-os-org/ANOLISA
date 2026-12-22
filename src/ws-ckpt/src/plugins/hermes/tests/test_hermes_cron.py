@@ -3,6 +3,7 @@
 import errno
 import logging
 import os
+import shlex
 import stat
 import threading
 import pytest
@@ -870,6 +871,49 @@ class TestCrontabLockDiagnostics:
         )
         # Fail-closed: foreign lock directory remains untouched.
         assert os.path.isdir(lock_dir)
+
+    def test_timeout_quotes_lock_path_in_recovery_command(self, tmp_path, monkeypatch):
+        lock_dir = str(tmp_path / "cron lock space.lockdir")
+        os.mkdir(lock_dir, 0o700)
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+        monkeypatch.setattr(cron_mod, "_LOCK_MAX_WAIT_S", 0.05)
+        monkeypatch.setattr(cron_mod, "_LOCK_POLL_INTERVAL_S", 0.01)
+
+        assert CrontabManager.sync("/ws", ["0 * * * *"]) is False
+
+        err = CrontabManager.last_lock_error()
+        assert err is not None
+        quoted = shlex.quote(lock_dir)
+        assert f"`rmdir {quoted}`" in err.message
+        assert f"`rmdir {lock_dir}`" not in err.message
+
+    @pytest.mark.parametrize("kind", ["file", "symlink"])
+    def test_non_directory_lock_path_uses_rm_recovery(
+        self, tmp_path, monkeypatch, kind
+    ):
+        lock_dir = tmp_path / "blocked.lockdir"
+        if kind == "file":
+            lock_dir.write_text("not a directory", encoding="utf-8")
+        else:
+            lock_dir.symlink_to(tmp_path / "missing-target")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", str(lock_dir))
+        monkeypatch.setattr(cron_mod, "_LOCK_MAX_WAIT_S", 0.05)
+        monkeypatch.setattr(cron_mod, "_LOCK_POLL_INTERVAL_S", 0.01)
+
+        assert CrontabManager.sync("/ws", ["0 * * * *"]) is False
+
+        err = CrontabManager.last_lock_error()
+        assert err is not None
+        assert err.kind == "timeout"
+        expected_kind = "regular file" if kind == "file" else "symbolic link"
+        assert expected_kind in err.message
+        assert "not a directory" in err.message
+        assert f"`rm {shlex.quote(str(lock_dir))}`" in err.message
+        assert "rmdir" not in err.message
+        if kind == "file":
+            assert lock_dir.read_text(encoding="utf-8") == "not a directory"
+        else:
+            assert lock_dir.is_symlink()
 
     @pytest.mark.parametrize(
         ("exc", "expected_code"),

@@ -7,6 +7,7 @@ vi.mock("fs", () => ({
   rmdirSync: vi.fn(),
   accessSync: vi.fn(),
   statSync: vi.fn(),
+  lstatSync: vi.fn(),
   realpathSync: { native: vi.fn() },
   constants: { X_OK: 1 },
 }));
@@ -16,7 +17,7 @@ vi.mock("../commands.js", async (importOriginal) => ({
   runCrontab: vi.fn(),
 }));
 
-import { accessSync, statSync, mkdirSync, realpathSync, rmdirSync } from "fs";
+import { accessSync, statSync, lstatSync, mkdirSync, realpathSync, rmdirSync } from "fs";
 import { runCrontab } from "../commands.js";
 import {
   LOCK_DIR,
@@ -32,6 +33,7 @@ const mockRunCrontab = runCrontab as ReturnType<typeof vi.fn>;
 const mockMkdirSync = mkdirSync as ReturnType<typeof vi.fn>;
 const mockAccessSync = vi.mocked(accessSync);
 const mockStatSync = vi.mocked(statSync);
+const mockLstatSync = vi.mocked(lstatSync);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -40,6 +42,9 @@ beforeEach(() => {
   mockMkdirSync.mockImplementation(() => undefined);
   mockAccessSync.mockImplementation(() => undefined);
   mockStatSync.mockReturnValue({ isFile: () => true } as ReturnType<typeof statSync>);
+  mockLstatSync.mockImplementation(() => {
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  });
 });
 
 afterEach(() => {
@@ -864,6 +869,38 @@ describe("withLock failure diagnostics", () => {
       expect(warnSpy).toHaveBeenCalledTimes(1);
       expect(warnSpy.mock.calls[0][0]).toContain(LOCK_DIR);
       expect(warnSpy.mock.calls[0][0]).toContain(`\`rmdir ${LOCK_DIR}\``);
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("non-directory lock path reports rm recovery instead of rmdir", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+      mockLstatSync.mockReturnValue({
+        isDirectory: () => false,
+        isSymbolicLink: () => false,
+        isFile: () => true,
+      } as ReturnType<typeof statSync>);
+      mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+
+      const diagnostics: CronSyncDiagnostics = {};
+      const pending = CrontabManager.sync("/ws", ["0 * * * *"], { diagnostics });
+      await vi.advanceTimersByTimeAsync(5100);
+
+      expect(await pending).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(diagnostics.lockError?.kind).toBe("timeout");
+      expect(diagnostics.lockError?.message).toContain("regular file");
+      expect(diagnostics.lockError?.message).toContain("not a directory");
+      expect(diagnostics.lockError?.message).toContain(`\`rm ${LOCK_DIR}\``);
+      expect(diagnostics.lockError?.message).not.toContain(`\`rmdir`);
+      expect(warnSpy.mock.calls[0][0]).toContain(`\`rm ${LOCK_DIR}\``);
     } finally {
       warnSpy.mockRestore();
       vi.useRealTimers();
