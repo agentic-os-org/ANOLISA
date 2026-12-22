@@ -34,7 +34,7 @@ from swe_runner.agents.openclaw.config import (
     load_openclaw_config,
     resolve_openclaw_state_dir_from_env,
 )
-from swe_runner.common.commands import run_command
+from swe_runner.common.commands import CommandResult, run_command
 
 logger = logging.getLogger(__name__)
 
@@ -550,6 +550,13 @@ _SANDBOX_RECREATE_TIMEOUT_SECONDS = 120
 _SANDBOX_EXPLAIN_TIMEOUT_SECONDS = 60
 
 
+def _format_sandbox_command_error(subcommand: str, agent_id: str, result: CommandResult) -> str:
+    """Build a concise failure diagnostic for a nonzero OpenClaw sandbox CLI exit."""
+    detail = result.stderr.strip() or result.stdout.strip()
+    prefix = f"OpenClaw sandbox {subcommand} failed for {agent_id} (exit code {result.returncode})"
+    return f"{prefix}: {detail}" if detail else prefix
+
+
 class OpenClawSandboxManager:
     """Configure one sandbox agent inside one per-instance OpenClaw profile."""
 
@@ -629,11 +636,12 @@ class OpenClawSandboxManager:
 
     def remove_agent_containers(self, agent_id: str) -> None:
         try:
-            run_command(
+            result = run_command(
                 [self._cli_path, "--profile", self._profile, "sandbox", "recreate", "--agent", agent_id, "--force"],
-                check=True,
                 timeout=_SANDBOX_RECREATE_TIMEOUT_SECONDS,
             )
+            if result.returncode != 0:
+                raise RuntimeError(_format_sandbox_command_error("recreate", agent_id, result))
         finally:
             self.remove_stale_agent_containers(agent_id)
 
@@ -749,9 +757,10 @@ class OpenClawSandboxManager:
     def _check_agent_config(self, spec: OpenClawSandboxSpec) -> None:
         result = run_command(
             [self._cli_path, "--profile", self._profile, "sandbox", "explain", "--agent", spec.agent_id, "--json"],
-            check=True,
             timeout=_SANDBOX_EXPLAIN_TIMEOUT_SECONDS,
         )
+        if result.returncode != 0:
+            raise RuntimeError(_format_sandbox_command_error("explain", spec.agent_id, result))
         try:
             data = json.loads(result.stdout)
         except (json.JSONDecodeError, RecursionError) as exc:
