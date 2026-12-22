@@ -311,6 +311,12 @@ exits with status 75. The runner reports `grader_rc_75` for that attempt
 and leaves the concurrent writer's result in place. Wait for other writers
 to finish, then retry with the current trace and its matching evidence.
 
+After the grader exits, the runner checks the original `trace_id` when
+available. If another trial replaces the trace or no result can be read
+after a successful exit, the runner reports `grader_result_unavailable`.
+It ignores the other trial's grade and token counts. Use `--retry-failed`
+when resuming the batch. Separate regrades of the same trace share its ID.
+
 For tasks with `env_snapshot_commands`, add `--env-snapshot PATH` and use
 the `env_snapshot.json` saved for that trial. The trace alone does not
 contain the command results. If the snapshot or a declared command record
