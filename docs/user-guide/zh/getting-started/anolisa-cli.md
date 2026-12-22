@@ -361,6 +361,10 @@ sudo anolisa telemetry unlink
 或移除具名上报链接及缓存的身份信息。systemd 不可用时，`enable` 回退
 为直接启动 uploader，并以警告形式报告。
 
+在 Linux 上，初始化 ops 通道时会将 `/var/log/anolisa/sls/ops/` 下受管的
+JSONL 文件权限设为 `0666`，恢复非 root 组件的写入权限并保留已有记录。
+每个日志必须是硬链接计数为 1 的普通文件。通道初始化会拒绝符号链接。
+
 #### 常驻 worker
 
 安装会在 CLI 旁交付常驻 worker `bin/anolisa-telemetry`。服务 unit 优先
