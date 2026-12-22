@@ -172,6 +172,74 @@ def test_trace_conflict_does_not_credit_the_competing_regrade(
     assert json.loads(saved.splitlines()[-1])["task_score"] == winner
 
 
+@pytest.mark.parametrize(
+    "publication, rc",
+    [
+        ("other", 0),
+        ("other", 1),
+        ("ungraded", 0),
+        ("missing", 0),
+        ("wrong_result", 0),
+        ("no_header", 0),
+        ("same", 0),
+        ("same", 1),
+    ],
+)
+def test_grade_readback_stays_with_its_trial(
+    pipeline: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    publication: str,
+    rc: int,
+) -> None:
+    trace = tmp_path / "trial.jsonl"
+    start = {"type": "trace_start", "trace_id": "a", "task_id": "T093"}
+    trace.write_text("\n" + json.dumps(start) + "\n", encoding="utf-8")
+    replacement_id = "b" if publication in {"other", "ungraded"} else "a"
+    events = [
+        dict(start, trace_id=replacement_id),
+        {"type": "trace_end", "trace_id": replacement_id, "input_tokens": 800},
+        {
+            "type": "grading_result",
+            "trace_id": "b" if publication == "wrong_result" else replacement_id,
+            "task_id": "T093",
+            "task_score": 0.808,
+            "passed": True,
+        },
+    ]
+    if publication == "ungraded":
+        events.pop()
+    if publication == "no_header":
+        events.pop(0)
+    data = "".join(json.dumps(row) + "\n" for row in events)
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        if publication == "missing":
+            trace.unlink()
+        else:
+            staged = tmp_path / "published"
+            staged.write_text(data, encoding="utf-8")
+            staged.replace(trace)
+        return types.SimpleNamespace(returncode=rc)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    result = pipeline.phase_grade(str(trace), "task.yaml", None)
+    if publication == "missing":
+        assert not trace.exists()
+    else:
+        assert trace.read_text(encoding="utf-8") == data
+    if publication == "same":
+        assert not result.get("error")
+        assert result["passed"] and result["task_score"] == 0.808
+        assert result["input_tokens"] == 800
+    else:
+        assert result.get("error") == (
+            "grader_rc_1" if rc else "grader_result_unavailable"
+        )
+        assert not result["passed"] and result["task_score"] == 0.0
+        assert "input_tokens" not in result
+
+
 def test_result_written_before_teardown_failure_remains_authoritative(
     pipeline: Any,
     monkeypatch: pytest.MonkeyPatch,

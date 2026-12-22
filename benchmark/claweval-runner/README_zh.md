@@ -289,6 +289,11 @@ token 计数，请用原始会话文件重新转换。
 尝试记为 `grader_rc_75`，并保留并发写入方的结果。请等其他写入结束后，
 用当前 trace 和对应的评测数据重试。
 
+评分器退出后，若原始 trace 有 `trace_id`，运行器会核对该编号。评分器正常
+退出后，如果文件被另一轮试验替换，或无法读到评分结果，运行器会报告
+`grader_result_unavailable`，并丢弃其他试验的成绩和 token 用量。恢复批次时
+可用 `--retry-failed` 重试。对同一份 trace 重新评分仍共用原编号。
+
 如果任务声明了 `env_snapshot_commands`，请追加 `--env-snapshot PATH`，
 指向该次试验保存的 `env_snapshot.json`。trace 本身不包含命令的执行结果。
 缺少快照或任一声明的命令记录时，评分会停止并保留原 trace。
