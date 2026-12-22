@@ -134,6 +134,46 @@ def test_collect_env_snapshot_handles_invalid_timeout_and_nullable_sections(
     assert snap["cmd:echo hi"] == {"exit_code": 0, "stdout": "ok"}
 
 
+@pytest.mark.parametrize(
+    "failure", ["timeout", "invalid_json", "glob", "match", "missing", "empty"]
+)
+def test_snapshot_read_distinguishes_collection_failure_from_missing_output(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from ce_runner import sandbox
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/glob":
+            if failure == "empty":
+                return httpx.Response(200, json={"files": []})
+            if failure == "glob":
+                return httpx.Response(503)
+            return httpx.Response(200, json={"files": [{"path": "/frame.png"}]})
+        if failure == "timeout":
+            raise httpx.ReadTimeout("", request=request)
+        if failure == "invalid_json":
+            return httpx.Response(200, content=b'{"frames":')
+        if failure == "missing":
+            return httpx.Response(200, json={"error": "File not found: /frame.png"})
+        return httpx.Response(503, json={"detail": "unavailable"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(sandbox.httpx, "Client", lambda **kw: client)
+    pattern = "/*.png" if failure in {"glob", "match", "empty"} else "/frame.png"
+    snap = sandbox.collect_env_snapshot(
+        "http://sandbox.local", {"env_snapshot_files": [pattern]}
+    )
+    if failure == "empty":
+        assert snap == {}
+        return
+    entry = snap["file:/*.png" if failure == "glob" else "file:/frame.png"]
+    if failure == "missing":
+        assert entry == {"error": "File not found: /frame.png"}
+    else:
+        assert entry["capture_failed"] is True
+        assert entry["error"]
+
+
 def test_collect_env_snapshot_isolates_http_errors_and_malformed_glob_entries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -209,6 +249,8 @@ def test_collect_env_snapshot_isolates_http_errors_and_malformed_glob_entries(
     assert "sandbox crashed" in snap["cmd:err_500"]["error"]
     assert snap["cmd:good_cmd"] == {"exit_code": 0, "stdout": "fine"}
 
+    assert snap["file:/null/*"]["capture_failed"] is True
+    assert snap["file:/mixed/*"]["capture_failed"] is True
     assert "HTTP 503" in snap["file:/err/*"]["error"]
     assert snap["file:/mixed/ok.png"] == {
         "content": base64.b64encode(b"PNG").decode(),

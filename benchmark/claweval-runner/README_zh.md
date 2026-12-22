@@ -189,6 +189,11 @@ gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials
 沙箱恢复后，用 `--resume-from DIR --retry-failed` 重试受影响的批量试次。
 命令已执行并返回非零退出码时，仍由任务评分器判断结果。
 
+采集 `env_snapshot_files` 时，如果 `/glob` 或 `/read` 请求失败或响应无法解析，
+评分器会保留原 trace，跳过本次评分。可在 `env_snapshot.json` 中查看
+`capture_failed` 标记，用 `--resume-from DIR --retry-failed` 重试。
+匹配列表为空或沙箱正常返回文件不存在时，仍由任务评分器判断。
+
 评分或重新评分时，每个 JSONL 文件只存放一轮试验。若有多个起始事件、
 trace ID 不一致，或试验起止范围外出现评测数据，评分器会在调用裁判模型前
 报错，并保留原文件及已有分数。

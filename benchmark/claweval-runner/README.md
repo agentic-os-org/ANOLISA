@@ -212,6 +212,12 @@ error. Once the sandbox recovers, use `--resume-from DIR --retry-failed`
 to rerun affected batch trials. A completed command with a nonzero exit
 status still goes to the task grader.
 
+For `env_snapshot_files`, a failed request or unreadable response from
+`/glob` or `/read` leaves the trace ungraded. Look for `capture_failed` in
+`env_snapshot.json` and retry with `--resume-from DIR --retry-failed`.
+An empty match list or a completed read reporting a missing file still
+goes to the task grader.
+
 Keep one trial per JSONL file when grading or regrading. The grader rejects
 multiple starts, conflicting trace IDs and evidence outside the trial before
 running the judge. It leaves the file and any existing scores unchanged.
