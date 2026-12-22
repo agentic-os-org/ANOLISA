@@ -678,15 +678,37 @@ def build_model(model_id, args):
     return model
 
 
+def validate_dingtalk_policy(value, flag):
+    """Reject empty, whitespace-only, or control-character DingTalk values.
+
+    These land verbatim in channels.dingtalk; an empty policy or a control
+    character in the message type is not something OpenClaw can interpret,
+    and an empty dm/group policy silently disables the channel's routing.
+    """
+    if not isinstance(value, str):
+        raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
+    normalized = value.strip()
+    if not normalized:
+        raise SystemExit(
+            f"Invalid value for {flag}: must not be empty or whitespace-only. "
+            "Pass a plain value such as 'open' (dm/group policy) or 'markdown' (message type)."
+        )
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+        raise SystemExit(
+            f"Invalid value for {flag}: {normalized!r} must not contain control characters."
+        )
+    return normalized
+
+
 def build_dingtalk_channel(args):
     return {
         "enabled": True,
         "clientId": args.dingtalk_client_id,
         "clientSecret": args.dingtalk_client_secret,
         "robotCode": args.dingtalk_robot_code or args.dingtalk_client_id,
-        "dmPolicy": args.dingtalk_dm_policy,
-        "groupPolicy": args.dingtalk_group_policy,
-        "messageType": args.dingtalk_message_type,
+        "dmPolicy": validate_dingtalk_policy(args.dingtalk_dm_policy, "--dingtalk-dm-policy"),
+        "groupPolicy": validate_dingtalk_policy(args.dingtalk_group_policy, "--dingtalk-group-policy"),
+        "messageType": validate_dingtalk_policy(args.dingtalk_message_type, "--dingtalk-message-type"),
     }
 
 
