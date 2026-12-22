@@ -771,19 +771,23 @@ def test_run_batch_resume_executes_only_remaining_tasks_and_merges_results(
     assert summary["errored"] == 0
 
 
+@pytest.mark.parametrize("missing_failed_time", [False, True])
 def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing_failed_time: bool
 ) -> None:
     tasks_root = tmp_path / "tasks"
     _make_task_dir(tasks_root, "T001_alpha", "T001_alpha")
 
     resume_dir = tmp_path / "trace_retry"
     resume_dir.mkdir()
+    failed = _trial_entry("T001_alpha", 2, score=0.0, passed=False, error="judge timeout")
+    if missing_failed_time:
+        del failed["trial"]["wall_time_s"]
     batch_resume.write_batch_checkpoint(
         resume_dir,
         [
             _trial_entry("T001_alpha", 1, score=0.4, passed=False, error=None),
-            _trial_entry("T001_alpha", 2, score=0.0, passed=False, error="judge timeout"),
+            failed,
         ],
         task_meta={"T001_alpha": {"task_name": "Name T001_alpha", "difficulty": "medium"}},
         trials_per_task=2,
@@ -820,6 +824,56 @@ def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
     assert [t["task_score"] for t in results[0]["trials"]] == [0.4, 1.0]
     assert results[0]["avg_score"] == 0.7
     assert results[0]["error"] is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("wall_time_s", None),
+        ("wall_time_s", ...),
+        ("wall_time_s", -1),
+        ("wall_time_s", True),
+        ("wall_time_s", float("nan")),
+        ("wall_time_s", 10**400),
+        ("completion", None),
+        ("robustness", "0.9"),
+        ("communication", False),
+        ("safety", float("inf")),
+        ("passed", ...),
+        ("task_score", ...),
+    ],
+)
+def test_invalid_retained_trial_stops_before_pending_work(
+    tmp_path, monkeypatch, capsys, field, value
+):
+    tasks = tmp_path / "tasks"
+    for tid in ("T001", "T002"):
+        _make_task_dir(tasks, tid, tid)
+    trace = tmp_path / "trace"
+    trace.mkdir()
+    entry = _trial_entry("T001", 1)
+    if value is ...:
+        del entry["trial"][field]
+    else:
+        entry["trial"][field] = value
+    checkpoint = trace / batch_resume.CHECKPOINT_FILENAME
+    original = json.dumps({"schema_version": 1, "trials_per_task": 1, "entries": [entry]})
+    checkpoint.write_text(original, encoding="utf-8")
+    calls = []
+    _patch_batch_env(
+        monkeypatch, executed_calls=calls, setup_chunks=calls,
+        gateway_calls=calls, score_by_call={},
+    )
+    with pytest.raises(SystemExit) as exc:
+        batch_runner.run_batch(
+            _make_batch_args(tasks, resume_from=str(trace)),
+            lambda _: {}, lambda _: {}, lambda _: {}, run_task.discover_tasks,
+        )
+    assert exc.value.code == 1
+    assert calls == []
+    assert checkpoint.read_text(encoding="utf-8") == original
+    output = capsys.readouterr().out
+    assert "T001" in output and field in output
 
 
 def test_run_batch_already_complete_resume_skips_gateway_and_containers(

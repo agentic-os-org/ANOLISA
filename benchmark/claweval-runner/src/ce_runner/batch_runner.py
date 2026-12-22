@@ -163,6 +163,28 @@ def _reserve_trace_dir(directory: str, lifetime: ExitStack) -> None:
         sys.exit(1)
 
 
+def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> None:
+    """Check the fields used by the final report before starting pending work."""
+    fields = ["wall_time_s"]
+    if trials == 1:
+        fields.extend(("completion", "robustness", "communication", "safety"))
+    for entry in entries:
+        trial = entry["trial"]
+        source = f"task {entry['task_id']!r}, trial {trial['trial']}"
+        # load_resume_state checks the types of these fields when present.
+        for key in ("passed", "task_score"):
+            if key not in trial:
+                raise ValueError(f"{source}: missing {key}")
+        for key in fields:
+            value = trial.get(key)
+            try:
+                valid = type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                valid = False
+            if not valid or (key == "wall_time_s" and value < 0):
+                raise ValueError(f"{source}: invalid {key}")
+
+
 def run_batch(
     args, get_judge_config, get_model_config, get_user_agent_config, discover_tasks
 ):
@@ -306,6 +328,7 @@ def _run_batch(
                 trials,
                 retry_failed=retry_failed,
             )
+            _validate_retained_trials(retained_entries, trials)
         except (OSError, ValueError) as error:
             log(f"[ERROR] Cannot resume batch from {resume_dir}: {error}")
             sys.exit(1)
@@ -1102,11 +1125,6 @@ def _run_batch(
         if has_error and not any(not t.get("error") for t in tr["trials"]):
             status = "ERROR"
 
-        last = tr["trials"][-1]
-        c_s = last["completion"]
-        r_s = last["robustness"]
-        m_s = last["communication"]
-        s_s = last["safety"]
         wt = sum(t["wall_time_s"] for t in tr["trials"])
 
         label = f"  {tid:<40s}  {avg:.2f}  {status}"
@@ -1116,6 +1134,11 @@ def _run_batch(
             label += f"  pass^{tr['n']}={'Y' if tr['c'] == tr['n'] else 'N'}"
             label += f"  pass@{tr['n']}={'Y' if tr['c'] > 0 else 'N'}"
         else:
+            last = tr["trials"][-1]
+            c_s = last["completion"]
+            r_s = last["robustness"]
+            m_s = last["communication"]
+            s_s = last["safety"]
             label += f"  C={c_s:.2f} R={r_s:.2f} M={m_s:.2f} S={s_s:.2f}"
         label += f"  TIME=wall {wt:.1f}s"
         log(label)
