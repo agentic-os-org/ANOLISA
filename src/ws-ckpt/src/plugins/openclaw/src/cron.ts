@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import { accessSync, constants, mkdirSync, realpathSync, rmdirSync, statSync } from "fs";
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, rmdirSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { delimiter, dirname, isAbsolute, join } from "path";
 import { isWorkspacePathSelector, runCrontab } from "./commands.js";
@@ -42,6 +42,10 @@ const CRON_JOB = /^[ \t]*(?:[^\s#=]+[ \t]+){5}('(?:[^']|'\\''|'"'"')*'|[\w@%+=:,
 
 function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+function quoteShellPath(value: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : shellQuote(value);
 }
 
 function physicalCwd(): string | null {
@@ -144,19 +148,42 @@ function formatOsError(error: unknown): string {
 }
 
 function formatLockTimeoutError(lockPath: string): string {
+  const quotedPath = quoteShellPath(lockPath);
   return (
     `Timed out acquiring cron lock directory ${lockPath}: another sync may ` +
     "be running or a previous holder exited without releasing it. Confirm " +
-    `no live holder process is running, then run \`rmdir ${lockPath}\`.`
+    `no live holder process is running, then run \`rmdir ${quotedPath}\`.`
   );
 }
 
+function formatLockObstructionError(lockPath: string, kind: string): string {
+  const quotedPath = quoteShellPath(lockPath);
+  return (
+    `Timed out acquiring cron lock directory ${lockPath}: the path is occupied ` +
+    `by a ${kind}, not a directory. Confirm no live holder process is running, ` +
+    `then remove it with \`rm ${quotedPath}\`.`
+  );
+}
+
+function lockPathObstructionKind(lockPath: string): string | null {
+  try {
+    const info = lstatSync(lockPath);
+    if (info.isDirectory()) return null;
+    if (info.isSymbolicLink()) return "symbolic link";
+    if (info.isFile()) return "regular file";
+    return "non-directory entry";
+  } catch {
+    return null;
+  }
+}
+
 function formatLockOsError(lockPath: string, osError: string): string {
+  const quotedPath = quoteShellPath(lockPath);
   return (
     `Failed to create cron lock directory ${lockPath} (${osError}). ` +
     "Check parent directory permissions and filesystem state; if a stale " +
     "lock directory exists after confirming no live holder process is " +
-    `running, run \`rmdir ${lockPath}\`.`
+    `running, run \`rmdir ${quotedPath}\`.`
   );
 }
 
@@ -190,10 +217,13 @@ async function withLock(
         return { ok: false, lockError };
       }
       if (waited >= maxWait) {
+        const obstructionKind = lockPathObstructionKind(LOCK_DIR);
         const lockError: CronLockError = {
           kind: "timeout",
           lockPath: LOCK_DIR,
-          message: formatLockTimeoutError(LOCK_DIR),
+          message: obstructionKind
+            ? formatLockObstructionError(LOCK_DIR, obstructionKind)
+            : formatLockTimeoutError(LOCK_DIR),
         };
         if (options?.diagnostics) options.diagnostics.lockError = lockError;
         if (!options?.suppressLockWarning) {
