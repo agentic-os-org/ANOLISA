@@ -75,8 +75,16 @@ echo ""
 
 # Install dependencies
 echo -e "${BLUE}Step 4: Installing Dependencies${NC}"
+if command -v dnf &>/dev/null; then
+    PKG_MGR="dnf"
+elif command -v yum &>/dev/null; then
+    PKG_MGR="yum"
+else
+    echo -e "  ${RED}✗${NC} No supported RPM package manager found (dnf or yum)" >&2
+    exit 1
+fi
 echo "  Installing common packages..."
-$SUDO_CMD yum install -y \
+$SUDO_CMD "$PKG_MGR" install -y \
     gcc gcc-c++ make binutils \
     flex bison \
     libelf-devel openssl-devel ncurses-devel \
@@ -91,7 +99,7 @@ echo ""
 
 # Install kernel-devel
 echo "  Installing kernel development packages..."
-$SUDO_CMD yum install -y "kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER" \
+$SUDO_CMD "$PKG_MGR" install -y "kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER" \
     > /dev/null 2>&1 || {
     echo -e "  ${RED}✗${NC} Failed to install kernel-devel packages"
     echo "  Please check if your kernel version is available in the repository."
@@ -124,7 +132,7 @@ if command -v gcc &>/dev/null; then
     if ! GCC_OUTPUT=$(LC_ALL=C gcc --version 2>&1) || [ -z "${GCC_OUTPUT%%$'\n'*}" ]; then
         echo -e "  ${RED}✗${NC} gcc --version failed" >&2
         echo "  The compiler binary is present but could not be executed." >&2
-        echo "  Reinstall gcc (yum reinstall -y gcc) and re-run this script." >&2
+        echo "  Reinstall gcc ($PKG_MGR reinstall -y gcc) and re-run this script." >&2
         exit 1
     fi
     GCC_VERSION="${GCC_OUTPUT%%$'\n'*}"
@@ -132,7 +140,7 @@ if command -v gcc &>/dev/null; then
 else
     echo -e "  ${RED}✗${NC} gcc not found"
     echo "  The compiler packages above may have failed to install."
-    echo "  Install gcc manually (yum install -y gcc) and re-run this script."
+    echo "  Install gcc manually ($PKG_MGR install -y gcc) and re-run this script."
     exit 1
 fi
 echo ""

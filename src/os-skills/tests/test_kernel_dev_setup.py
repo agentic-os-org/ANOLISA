@@ -37,8 +37,9 @@ case "$1" in
 esac
 """ % KERNEL_VER
 
-YUM_STUB = """#!/bin/sh
+PKG_MGR_STUB = """#!/bin/sh
 printf '%s\\n' "$*" >> "$YUM_LOG"
+printf '%s %s\\n' "${0##*/}" "$*" >> "$PKG_LOG"
 case "$3" in
     kernel-devel-*) exit "$KERNEL_INSTALL_STATUS" ;;
     *) exit "$COMMON_INSTALL_STATUS" ;;
@@ -61,16 +62,18 @@ def build_env(
     *,
     build_dir_mode: str = "dir",
     gcc_stub: str = GCC_STUB,
+    pkg_managers: tuple[str, ...] = ("yum",),
 ) -> Path:
     """Create the redirected filesystem plus a hermetic mock PATH."""
     bindir = root / "bin"
     bindir.mkdir()
 
-    for name, body in (
+    stubs = [
         ("uname", UNAME_STUB),
-        ("yum", YUM_STUB),
         ("sudo", SUDO_STUB),
-    ):
+        *((mgr, PKG_MGR_STUB) for mgr in pkg_managers),
+    ]
+    for name, body in stubs:
         stub = bindir / name
         stub.write_text(body)
         stub.chmod(0o755)
@@ -140,9 +143,16 @@ def run_setup(
     kernel_install_status: int = 0,
     build_dir_mode: str = "dir",
     gcc_stub: str = GCC_STUB,
+    pkg_managers: tuple[str, ...] = ("yum",),
 ) -> subprocess.CompletedProcess[str]:
     """Run the redirected setup.sh with PATH limited to the mock bin dir."""
-    bindir = build_env(root, with_gcc, build_dir_mode=build_dir_mode, gcc_stub=gcc_stub)
+    bindir = build_env(
+        root,
+        with_gcc,
+        build_dir_mode=build_dir_mode,
+        gcc_stub=gcc_stub,
+        pkg_managers=pkg_managers,
+    )
     script = redirected_script(root)
     env = {
         "PATH": str(bindir),
@@ -150,6 +160,7 @@ def run_setup(
         "LC_ALL": "C",
         "TERM": "dumb",
         "YUM_LOG": str(root / "yum.log"),
+        "PKG_LOG": str(root / "pkg.log"),
         "COMMON_INSTALL_STATUS": str(common_install_status),
         "KERNEL_INSTALL_STATUS": str(kernel_install_status),
     }
@@ -355,6 +366,69 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, output)
         self.assertIn("gcc --version failed", proc.stderr)
         self.assertNotIn("Setup Complete", output)
+
+    def test_dnf_only_host_completes_setup(self) -> None:
+        """A host providing dnf without yum must complete setup using dnf."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash, pkg_managers=("dnf",))
+            calls = (root / "pkg.log").read_text().splitlines()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(calls[0].startswith("dnf install -y gcc "), calls)
+        self.assertIn(f"dnf install -y kernel-devel-{KERNEL_VER}", calls[1])
+        self.assertIn("Setup Complete", proc.stdout)
+
+    def test_prefers_dnf_over_yum_when_both_available(self) -> None:
+        """When both dnf and yum exist on PATH, setup.sh should invoke dnf."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(
+                root, with_gcc=True, bash=self.bash, pkg_managers=("dnf", "yum")
+            )
+            calls = (root / "pkg.log").read_text().splitlines()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(all(line.startswith("dnf ") for line in calls), calls)
+
+    def test_missing_rpm_package_managers_fails_cleanly(self) -> None:
+        """Missing both dnf and yum must fail early with an explicit error."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash, pkg_managers=())
+            pkg_log_exists = (root / "pkg.log").exists()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("dnf or yum", proc.stderr)
+        self.assertFalse(pkg_log_exists)
+        self.assertNotIn("Installing common packages", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_dnf_remediation_hint_on_gcc_failure(self) -> None:
+        """GCC verification hints should reference dnf when dnf was selected."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_missing = run_setup(
+                Path(tmp), with_gcc=False, bash=self.bash, pkg_managers=("dnf",)
+            )
+        self.assertEqual(proc_missing.returncode, 1)
+        self.assertIn("dnf install -y gcc", proc_missing.stdout + proc_missing.stderr)
+
+        failing_gcc = "#!/bin/sh\nexit 127\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_broken = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                gcc_stub=failing_gcc,
+                pkg_managers=("dnf",),
+            )
+        self.assertEqual(proc_broken.returncode, 1)
+        self.assertIn("dnf reinstall -y gcc", proc_broken.stderr)
 
 
 if __name__ == "__main__":
