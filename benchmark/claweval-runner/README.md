@@ -228,6 +228,11 @@ another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for
 the active batch to exit and retry. Use a filesystem that supports locking.
 
+After the agent finishes, the batch runner copies its raw session before
+preparing the grader. If preparation or trace conversion fails, follow
+`session_file` in `session_map.json` to the saved copy, relative to the
+batch directory. The failed trial remains eligible for `--retry-failed`.
+
 If you interrupt a batch during grading, workers finish their submitted
 grades before the runner saves the emergency checkpoint. Resuming keeps
 those results, including valid zeros. Add `--retry-failed` to retry grader

@@ -540,7 +540,7 @@ def _run_batch(
         if recovering and done_futs:
             recorded = {(e["task_id"], e["trial"]["trial"]) for e in batch_results}
         for fut in done_futs:
-            task_id, trial, timer, sid = grade_futures[fut]
+            task_id, trial, timer, sid, saved_session = grade_futures[fut]
             if recovering:
                 if (task_id, trial) in recorded or fut.cancelled():
                     continue
@@ -578,6 +578,9 @@ def _run_batch(
                 "session_archive_file": result.get("session_archive_file"),
                 "session_origin_file": result.get("session_origin_file"),
             }
+            # A conversion failure can leave only the worker's saved copy.
+            if not entry["session_archive_file"] and os.path.isfile(saved_session):
+                entry["session_archive_file"] = saved_session
             for field in ("input_tokens", "output_tokens"):
                 if field in result:
                     entry[field] = result[field]
@@ -631,6 +634,7 @@ def _run_batch(
         port_offset = slot["port_offset"]
 
         task_wall_start = time.time()
+        saved_session = None
 
         try:
             # Services are already running and may hold a previous trial's actions.
@@ -695,6 +699,10 @@ def _run_batch(
                         "wall_time_s": round(time.time() - task_wall_start, 2),
                     }
 
+                # The next trial clears the worker directory even if grader
+                # setup, snapshot collection or audit capture fails.
+                saved_session = _preserve_session(session_file, task_id, trial)
+
                 # Inject grader files AFTER agent loop but BEFORE snapshot
                 inject_sandbox_files(runner, handle, task_def, task_dir, grader=True)
 
@@ -706,9 +714,6 @@ def _run_batch(
                 snapshot_stem = f"{task_id}_t{trial}_{os.urandom(4).hex()}"
                 temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
                 env_snapshot_path = save_env_snapshot(env_snapshot, temp_trace_path, task_id)
-
-                # The next trial can clear the original even if this audit fails.
-                saved_session = _preserve_session(session_file, task_id, trial)
 
                 # ── Fetch audit data NOW while mock services still hold
                 # this trial's state.  If we defer to the grading phase the
@@ -743,12 +748,18 @@ def _run_batch(
                 stop_sandbox_container(handle)
 
         except Exception as e:
-            log(f"[ERROR] {task_id} trial {trial} execution failed: {e}\n{traceback.format_exc()}")
-            return {
-                "task_id": task_id, "trial": trial,
+            log(
+                f"[ERROR] {task_id} trial {trial} execution failed: {e}\n{traceback.format_exc()}"
+            )
+            failure = {
+                "task_id": task_id,
+                "trial": trial,
                 "error": trial_error_message(e),
                 "wall_time_s": round(time.time() - task_wall_start, 2),
             }
+            if saved_session:
+                failure.update(session_id=session_id, session_file=saved_session)
+            return failure
 
     def _execute_task_all_trials(task_yaml, task_dir, trial_numbers, task_slots):
         """Execute pending trials for a single task sequentially."""
@@ -876,6 +887,9 @@ def _run_batch(
                         "error": exec_result["error"],
                         "wall_time_s": exec_result.get("wall_time_s", 0),
                     }
+                    if exec_result.get("session_file"):
+                        entry["session_id"] = exec_result["session_id"]
+                        entry["session_archive_file"] = exec_result["session_file"]
                     with results_lock:
                         batch_results.append({"task_id": task_id, "trial": entry})
                     log(f"  [{fc}/{total_runs}] {task_id}: 0.00  ERROR: {exec_result['error'][:60]}")
@@ -898,7 +912,7 @@ def _run_batch(
                     audit_data_path=exec_result.get("audit_data_path"),
                     dialogue=exec_result.get("dialogue"),
                 )
-                grade_futures[gfut] = (task_id, trial, timer, sid)
+                grade_futures[gfut] = (task_id, trial, timer, sid, session_file)
                 log(f"  >> grading {task_id} trial {trial}")
 
                 _collect_completed()

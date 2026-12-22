@@ -204,6 +204,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 使用该目录，`--resume-from DIR` 会在读取检查点或启动 worker 之前以状态码 1
 退出。请等待当前评测退出后再重试，并使用支持加锁的文件系统。
 
+批量评测在 Agent 完成后、准备评分器之前保存原始会话。若评分准备或
+轨迹转换失败，可从 `session_map.json` 的 `session_file` 找到副本，路径
+相对于批次目录。失败的试次仍可通过 `--retry-failed` 重试。
+
 如果在评分期间中断批量评测，运行器会等已提交的评分任务结束，再将结果
 写入应急检查点。续跑时会保留这些结果，包括有效的零分。加上
 `--retry-failed` 可在补跑未完成试次的同时重试评分出错的试次。
