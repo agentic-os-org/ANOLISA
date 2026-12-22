@@ -136,8 +136,7 @@ def discover_tasks(tasks_dir: str, tag: str = None, range_str: str = None,
 
     # Step 1: discover all task dirs
     task_dirs = sorted(
-        str(d) for d in p.iterdir()
-        if d.is_dir() and (d / "task.yaml").exists()
+        str(d) for d in p.iterdir() if d.is_dir() and (d / "task.yaml").is_file()
     )
 
     # Step 2: --prefix exact prefix match on directory name

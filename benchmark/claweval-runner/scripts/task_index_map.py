@@ -52,8 +52,9 @@ def scan_task_index(tasks_dir: Path, prefix: str | None = None) -> list[tuple[in
         sys.exit(1)
 
     task_ids = sorted(
-        d.name for d in tasks_dir.iterdir()
-        if d.is_dir() and (d / "task.yaml").exists()
+        d.name
+        for d in tasks_dir.iterdir()
+        if d.is_dir() and (d / "task.yaml").is_file()
     )
 
     if prefix:
