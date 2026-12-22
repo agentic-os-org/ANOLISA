@@ -556,34 +556,34 @@ async fn handle_connection_with_config(
     Ok(())
 }
 
+/// Exercise framing and kernel peer credentials without racing listener startup.
+#[cfg(test)]
+pub(crate) async fn exchange(state: &Arc<DaemonState>, request: Request) -> Response {
+    let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+    let client_io = async {
+        client
+            .write_all(&encode_frame(&request).unwrap())
+            .await
+            .unwrap();
+        let len = client.read_u32_le().await.unwrap();
+        assert!(len <= MAX_FRAME_SIZE);
+        let mut payload = vec![0; len as usize];
+        client.read_exact(&mut payload).await.unwrap();
+        decode_payload(&payload).unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (server, response) = tokio::join!(handle_connection(server, state.clone()), client_io);
+        server.unwrap();
+        response
+    })
+    .await
+    .expect("IPC round trip timed out")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ws_ckpt_common::{DaemonConfig, SnapshotIndex, SnapshotMeta};
-
-    async fn exchange(state: &Arc<DaemonState>, request: Request) -> Response {
-        // Exercise the real connection handler without a daemon or background task.
-        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
-        let client_io = async {
-            client
-                .write_all(&encode_frame(&request).unwrap())
-                .await
-                .unwrap();
-            let len = client.read_u32_le().await.unwrap();
-            assert!(len <= MAX_FRAME_SIZE);
-            let mut payload = vec![0; len as usize];
-            client.read_exact(&mut payload).await.unwrap();
-            decode_payload(&payload).unwrap()
-        };
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let (server, response) =
-                tokio::join!(handle_connection(server, state.clone()), client_io);
-            server.unwrap();
-            response
-        })
-        .await
-        .expect("IPC round trip timed out")
-    }
 
     #[tokio::test]
     async fn list_above_frame_limit_remains_manageable() {
