@@ -129,6 +129,31 @@ def test_dry_run_retains_selection_errors(tmp_path: Path, options: list[str]) ->
     assert error.value.code == 1
 
 
+@pytest.mark.parametrize(
+    "option", ["--tasks-string", "--tasks-file", "--prefix", "--filter", "--tag", "--range"]
+)
+@pytest.mark.parametrize("value", ["", " \t "])
+def test_blank_selector_fails_before_batch(
+    option: str, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["ce-runner", "batch", "--dry-run", option, value]
+    with patch.object(sys, "argv", argv), patch.object(batch_runner, "run_batch") as run:
+        with pytest.raises(SystemExit) as error:
+            main()
+    assert error.value.code == 2
+    assert option in capsys.readouterr().err
+    run.assert_not_called()
+
+
+def test_omitted_selectors_preview_all_tasks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["ce-runner", "batch", "--tasks-dir", str(_tasks(tmp_path)), "--dry-run"]
+    with patch.object(sys, "argv", argv):
+        main()
+    assert "4 tasks x 1 trials = 4 runs" in capsys.readouterr().out
+
+
 def test_normal_batch_still_validates_configuration(tmp_path: Path) -> None:
     root = _tasks(tmp_path)
     argv = ["ce-runner", "batch", "--tasks-dir", str(root)]

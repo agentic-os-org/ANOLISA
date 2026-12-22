@@ -177,6 +177,10 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
+省略所有筛选参数可运行全部任务。指定 `--tasks-file`、`--tasks-string`、
+`--prefix`、`--filter`、`--tag` 或 `--range` 时，参数值必须包含至少一个
+非空白字符。使用 `--dry-run` 预览时也会检查。
+
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
 是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
 无效限制会在评测环境初始化前报错。

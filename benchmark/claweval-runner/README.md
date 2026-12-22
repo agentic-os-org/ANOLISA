@@ -198,6 +198,10 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
 | `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
 
+Omit all selectors to run the full batch. If supplied, `--tasks-file`,
+`--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` must contain
+at least one non-whitespace character, including in dry runs.
+
 Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
 must be positive integers. `--grade-parallel` accepts zero for automatic worker
 selection or a positive worker count. Invalid limits fail before evaluation setup.
