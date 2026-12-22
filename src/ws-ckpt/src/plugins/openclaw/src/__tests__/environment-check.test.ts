@@ -43,7 +43,7 @@ describe("EnvironmentChecker", () => {
         2,
         "ws-ckpt",
         ["status"],
-        { timeout: 10000, encoding: "utf-8" },
+        { timeout: 10000, maxBuffer: 64 * 1024 * 1024, encoding: "utf-8" },
       );
     });
 

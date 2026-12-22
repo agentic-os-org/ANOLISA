@@ -8,6 +8,7 @@
 
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { MAX_OUTPUT_BYTES } from "./commands.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -135,6 +136,7 @@ export class EnvironmentChecker {
     try {
       await execFileAsync("ws-ckpt", ["status"], {
         timeout: 10000,
+        maxBuffer: MAX_OUTPUT_BYTES,
         encoding: "utf-8",
       });
       return true;

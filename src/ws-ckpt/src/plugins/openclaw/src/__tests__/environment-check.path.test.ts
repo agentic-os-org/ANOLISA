@@ -68,6 +68,30 @@ describe("EnvironmentChecker without external `which` binary", () => {
     expect(result.errors[0]).toContain("daemon");
   });
 
+  it.each([
+    [1, 0, true],
+    [2, 0, true],
+    [1, 1, false],
+  ] as const)("checks exit status with large fd %i output and exit %i", async (fd, exit, healthy) => {
+    const bin = installStubWsCkpt(exit);
+    const script = fs.readFileSync(bin, "utf8").replace(
+      "status)",
+      `status)
+        i=0
+        while [ "$i" -lt 8192 ]; do
+          printf '%-25s %-100s %s\\n' "ws-$i" "/work/$i" 1 >&${fd}
+          i=$((i+1))
+        done
+       `,
+    );
+    fs.writeFileSync(bin, script);
+    process.env.PATH = tmpDir;
+    const result = await new EnvironmentChecker().check();
+    expect(result.cliAvailable).toBe(true);
+    expect(result.daemonRunning).toBe(healthy);
+    expect(result.passed).toBe(healthy);
+  });
+
   it("reports CLI missing when neither ws-ckpt nor `which` is on PATH", async () => {
     process.env.PATH = tmpDir;
 

@@ -26,7 +26,7 @@ const DEFAULT_TIMEOUT_MS = 240_000;
  * page into one stdout stream when `--limit`/`--cursor` are omitted.
  * Matches the 64 MiB response cap cosh-ng's own CkptClient applies.
  */
-const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+export const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 /** The ws-ckpt CLI binary name. */
 const WS_CKPT_BIN = "ws-ckpt";
