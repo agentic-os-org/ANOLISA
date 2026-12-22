@@ -785,7 +785,10 @@ class TestHandleWsCkptConfig:
     @patch("hermes.tools._persist_plugin_yaml", return_value="")
     @patch("hermes.tools.get_manager")
     def test_workspace_success(self, mock_mgr, _persist):
-        mock_mgr.return_value = MagicMock()
+        mgr = MagicMock()
+        # Cron migration resolves the previous workspace as a real selector.
+        mgr.config.workspace = "/old"
+        mock_mgr.return_value = mgr
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "/new"}))
         assert result["success"] is True
         assert "/new" in result["output"]

@@ -131,8 +131,11 @@ error and skips that turn's checkpoint.
 
 When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
 
-For scheduled checkpoints, both plugins treat a single name starting with
-`ws-` as a workspace ID. Use `./ws-project` to select a directory with that name.
+For scheduled checkpoints, both plugins apply the same selector rule as the
+CLI's `-w`: only the generated workspace ID format (`ws-` plus six lowercase
+hex digits, optionally with a collision suffix such as `-2`, for example
+`ws-abc123` or `ws-abc123-2`) is kept as an ID. Any other bare name, including
+`ws-project`, is a relative directory path.
 For a relative workspace path such as `project` or `./project`, both plugins save an
 absolute path based on the Agent's working directory at sync time. The job
 keeps that target when cron runs from another directory. The next sync

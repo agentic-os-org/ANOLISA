@@ -93,13 +93,25 @@ def _valid_cron_path(path: str) -> bool:
     return False
 
 
+# Mirrors the CLI's generated-ID grammar: ws- plus six lowercase hex digits,
+# optionally a u32 collision suffix without leading zeros (ws-abc123-2).
+_WS_ID_RE = re.compile(r"ws-[0-9a-f]{6}(?:-(0|[1-9][0-9]*))?")
+
+
+def _is_generated_ws_id(workspace: str) -> bool:
+    """Whether a selector matches the daemon's generated workspace ID format."""
+    match = _WS_ID_RE.fullmatch(workspace)
+    if match is None:
+        return False
+    suffix = match.group(1)
+    return suffix is None or int(suffix) <= 0xFFFFFFFF
+
+
 def _cron_workspace(workspace: str) -> Optional[str]:
     """Match the CLI's selector in the plugin's cwd, before cron changes it."""
     if not workspace.strip():
         return None
-    if os.path.isabs(workspace) or (
-        workspace.startswith("ws-") and "/" not in workspace and "\\" not in workspace
-    ):
+    if os.path.isabs(workspace) or _is_generated_ws_id(workspace):
         return workspace
     try:
         cwd = os.getcwd()

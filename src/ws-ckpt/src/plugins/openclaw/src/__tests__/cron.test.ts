@@ -209,14 +209,14 @@ describe("parseSchedulesUpdate", () => {
 const legacyArgs = String.raw`checkpoint -w '/ws' -i "cron-$(date +\%s)" -m "scheduled snapshot" --metadata '{"auto":true,"type":"cron"}' >/dev/null 2>&1`;
 
 describe("CrontabManager.sync", () => {
-  it.each(["./app", "ws-existing"])("rejects lossy cwd decoding for %s", async (workspace) => {
+  it.each(["./app", "ws-abc123"])("rejects lossy cwd decoding for %s", async (workspace) => {
     // A string lookup would silently select the valid sibling /session-�.
     const raw = Buffer.concat([Buffer.from("/session-"), Buffer.from([0xff])]);
     mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
     vi.mocked(realpathSync.native).mockImplementation((_path, encoding: unknown) =>
       encoding === "buffer" ? raw : raw.toString("utf8"),
     );
-    if (workspace === "ws-existing") vi.stubEnv("PATH", "bin");
+    if (workspace === "ws-abc123") vi.stubEnv("PATH", "bin");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       expect(await CrontabManager.sync(workspace, ["5 4 * * *"])).toBe(false);
@@ -280,7 +280,10 @@ describe("CrontabManager.sync", () => {
     ["a\\b", "/launch/session/a\\b"],
     [".", "/launch/session"],
     ["..", "/launch"],
-    ["ws-abc", "ws-abc"],
+    ["ws-abc123", "ws-abc123"],
+    ["ws-abc123-2", "ws-abc123-2"],
+    ["ws-project", "/launch/session/ws-project"],
+    ["ws-abc", "/launch/session/ws-abc"],
     ["/project", "/project"],
   ])("keeps the CLI target for %s across resync and removal", async (selector, target) => {
     const other = `0 9 * * * ws-ckpt ${legacyArgs.replace("'/ws'", "'/other/project'")}\n`;
