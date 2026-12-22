@@ -12,8 +12,8 @@ from swe_runner.trace_extraction import analysis
     "value,expected",
     [
         ({"read": 2, "edit": 3}, {"edit": 3, "read": 2}),
-        ({"read": True, "edit": False}, {"edit": 0, "read": 1}),
-        ({"read": -2, "edit": 0}, {"edit": 0, "read": -2}),
+        ({"read": True, "edit": False}, {}),
+        ({"read": -2, "edit": 0}, {"edit": 0}),
         ({"read": 1.5, "edit": "3"}, {}),
         ({"read": None, "edit": {}}, {}),
         ({"工具": 4}, {"工具": 4}),
@@ -146,3 +146,22 @@ def test_overlapping_selections_count_each_trace_once(tmp_path: Path, monkeypatc
     assert summaries[0]["execution_count"] == 2
     assert summaries[0]["avg_input_tokens"] == "20.00"
     assert json.loads(summaries[0]["tool_call_counts"]) == {"read": 2}
+
+
+def test_summary_ignores_boolean_and_negative_counts_but_preserves_trace_rows(tmp_path: Path):
+    directory = tmp_path / "case"
+    directory.mkdir()
+    first = {"read": 3, "write": 2}
+    second = {"read": -2, "write": True}
+    for index, counts in enumerate((first, second)):
+        payload = {
+            "session_id": str(index),
+            "tool_call_counts": counts,
+            "tool_result_counts": counts,
+        }
+        (directory / f"trace{index}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    rows, summaries = analysis.analyze_trace_files(tmp_path, include_metrics=True)
+    for field in ("tool_call_counts", "tool_result_counts"):
+        assert [json.loads(row[field]) for row in rows] == [first, second]
+        assert json.loads(summaries[0][field]) == {"read": 3, "write": 2}
