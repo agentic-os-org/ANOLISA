@@ -34,6 +34,7 @@ import httpx
 from ._common import (OPENCLAW_CONFIG, SESSIONS_DIR, _agent_sessions_dir,
                        load_task_yaml, log)
 from .session_files import SessionSnapshot
+from . import session_order
 
 
 # ── Last-error reporting (per-thread) ────────────────────────────────────────
@@ -577,79 +578,35 @@ def _get_last_assistant_has_tool_calls(session_file: str) -> bool:
     meaning the agent is still working. Returns False if it ended with
     only text (agent finished its turn).
     """
-    last_assistant_has_tools = False
-    try:
-        with open(session_file, encoding="utf-8-sig") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict) or event.get("type") != "message":
-                    continue
-                msg = event.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                if msg.get("role") != "assistant":
-                    continue
-                content = msg.get("content", [])
-                if isinstance(content, list):
-                    last_assistant_has_tools = any(
-                        isinstance(c, dict) and c.get("type") == "toolCall"
-                        for c in content
-                    )
-                elif isinstance(content, str):
-                    last_assistant_has_tools = False
-    except Exception:
-        pass
-    return last_assistant_has_tools
+    def has_tools(msg: dict) -> bool | None:
+        if msg["role"] != "assistant":
+            return None
+        content = msg.get("content", [])
+        if isinstance(content, str):
+            return False
+        if isinstance(content, list):
+            return any(isinstance(c, dict) and c.get("type") == "toolCall" for c in content)
+        return None
+
+    return session_order.latest_value(session_file, has_tools, False)
 
 
 def _build_conversation_for_user_agent(session_file: str) -> list:
-    """Build a simplified conversation history from session file for UserAgent.
-
-    Returns a list of dicts with 'role' and 'text' keys, representing the
-    conversation from the user's perspective (suitable for UserAgent).
-    """
+    """Keep file order unless every dialogue message has a usable time."""
     messages = []
+    timed = True
     try:
-        with open(session_file, encoding="utf-8-sig") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict) or event.get("type") != "message":
-                    continue
-                msg = event.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                role = msg.get("role", "")
-                if role not in ("user", "assistant"):
-                    continue
-                content = msg.get("content", [])
-                if isinstance(content, str):
-                    text = content
-                elif isinstance(content, list):
-                    texts = [
-                        c.get("text", "") for c in content
-                        if isinstance(c, dict) and c.get("type") == "text"
-                        and isinstance(c.get("text"), str)
-                    ]
-                    text = "\n".join(t for t in texts if t)
-                else:
-                    text = ""
-                if text:
-                    messages.append({"role": role, "text": text})
-    except Exception:
-        pass
-    return messages
+        for instant, msg in session_order.dialogue_messages(session_file):
+            if instant is None:
+                timed = False
+            text = session_order.message_text(msg)
+            if text:
+                messages.append((instant, {"role": msg["role"], "text": text}))
+    except (OSError, ValueError):
+        timed = False
+    if timed:
+        messages.sort(key=lambda row: row[0])
+    return [message for _, message in messages]
 
 
 def _call_user_agent_llm(ua_config: dict, persona: str,

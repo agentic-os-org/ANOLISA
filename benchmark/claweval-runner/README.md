@@ -153,6 +153,13 @@ If the simulated user's response ends with `finish_reason` set to
 and skips grading. It neither forwards the partial reply nor accepts a
 `[DONE]` marker in that reply. Use `--retry-failed` when resuming the batch.
 
+For C tasks and `scripts/prompt_task.py`, ClawEval compares user and assistant
+timestamps before selecting a reply, checking for pending tool calls or
+building the simulated user's history. Equal timestamps keep file order.
+If any of these messages lacks a usable timestamp, the readers use file
+order for the whole dialogue. A new user prompt clears the previous answer
+until the assistant replies.
+
 For C tasks, `trace_end.user_agent_rounds` counts replies sent to OpenClaw.
 `user_agent_max_rounds` records the configured limit (default 8), and
 `user_agent_done` is true only when the simulated user explicitly ends the

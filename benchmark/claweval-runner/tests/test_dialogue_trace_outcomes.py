@@ -193,3 +193,36 @@ def test_archived_session_only_reports_observed_replies(tmp_path, enabled):
     )
     # A satisfied UserAgent emits no transcript message. Never infer it from text.
     assert _outcome(output) == ((1, 4, False) if enabled else (0, 0, False))
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_reordered_assistant_events_control_dialogue(tmp_path, monkeypatch, pending):
+    task = tmp_path / "task.yaml"
+    task.write_text("task_id: C001\nuser_agent:\n  max_rounds: 1\n")
+    session = tmp_path / "turns.jsonl"
+    tool = [{"type": "toolCall", "id": "call", "name": "lookup", "arguments": {}}]
+    messages = [
+        ("2026-12-21T12:00:00Z", "user", "Check"),
+        ("2026-12-21T12:00:02Z", "assistant", tool if pending else "Final"),
+        ("2026-12-21T12:00:01Z", "assistant", "Draft" if pending else tool),
+    ]
+    session.write_text("".join(
+        json.dumps({"type": "message", "timestamp": ts,
+                    "message": {"role": role, "content": content}}) + "\n"
+        for ts, role, content in messages
+    ))
+    monkeypatch.setattr(agent, "run_agent", Mock(return_value=str(session)))
+    user = Mock(return_value=None)
+    monkeypatch.setattr(agent, "_call_user_agent_llm", user)
+    monkeypatch.setattr(agent, "last_agent_error", lambda: "")
+    progress = agent.DialogueProgress()
+    agent.run_agent_with_user_agent("C001", str(task), 10, {}, progress=progress)
+    if pending:
+        user.assert_not_called()
+        assert not progress.done
+    else:
+        user.assert_called_once_with({}, "", [
+            {"role": "user", "text": "Check"},
+            {"role": "assistant", "text": "Final"},
+        ])
+        assert progress.done
