@@ -309,9 +309,10 @@ finally:
 
 - **Availability and timeouts**: Modes and policy rules match the
   [TypeScript SDK](native-sdk.md#availability-and-task-ownership).
-  `native_fallback` requires `required: false` on every enabled event for the
-  target; missing or lost transport fixes active tasks in fallback after one
-  bounded check, and recovery applies to new tasks. `required` transport loss
+  Use `native_fallback` only if the target has no
+  [required events](../configuration.md#document-fields). If the transport is
+  unavailable, active tasks stay in fallback after one bounded check.
+  Recovery applies to new tasks. `required` transport loss
   retires the connection and fails existing tasks while background reconnection
   prepares new tasks. Lifecycle RPCs default to 1000 ms; callback RPCs allow at
   least the event budget plus 1000 ms transport time. AW never replays uncertain

@@ -243,8 +243,8 @@ finally:
 | `await instance.task()` / `await task.invoke_native(hook, payload)` | 打开 Task 并调用原生路由，返回 `(code, stdout_bytes, stderr_bytes)`；务必在 `finally` 或 `async with` 中关闭。 |
 
 - **可用性与超时**：模式与策略约束同 [TypeScript SDK](native-sdk.md#可用性与任务归属)。
-  `native_fallback` 要求目标下所有已启用事件设 `required: false`，传输丢失经首次有界检测后固定当前任务回退，
-  恢复仅作用于新任务。`required` 传输失联退休当前连接并使已有任务失败，后台重连供新任务使用。
+  只有目标没有[必需事件](../configuration.md#配置字段)时，才能选择 `native_fallback`。
+  传输不可用时，首次有界检测后，当前任务保持回退状态。恢复仅作用于新任务。`required` 传输失联退休当前连接并使已有任务失败，后台重连供新任务使用。
   生命周期 RPC 默认 1000 ms；回调 RPC 至少覆盖事件预算加 1000 ms 传输余量。AW 不重放结果未知的回调或工具。
 - **错误、取消与清理**：`asyncio.CancelledError` 保留取消语义。配置、协议、Provider 错误与明确拒绝不会降级为传输回退。
   before 拒绝阻止工具进入；post 处理错误沿原生任务传播（公开中间件不含 resident Coordinator 流式结果扣留或托管

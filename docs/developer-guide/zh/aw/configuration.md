@@ -68,7 +68,8 @@ hooks:
 - **能力绑定与执行顺序**
   - `shell_scan` 在 `tool.before` 调用 `scan_code`。在 `tool.after`，`sec-core.tool_output_mask` 调用 `scan_tool_output`，`tokenless.tool_output_compression` 调用 `post_tool`。压缩仅支持 `best_effort`。
   - 两种输出处理能力都在 `tool.after` 声明 `replace_result`。AW 对每个目标只允许一个结果替换步骤。如果在同一目标上同时启用脱敏和压缩，`aw config validate` 读取部署绑定后会拒绝该策略，并报告 `multiple result replacement owners for one target`。
-  - AW 将含强制步骤的事件标为必需。仅含可选步骤的策略使用原生回退。AW 始终最后执行结果替换步骤。其余步骤的执行顺序为 Provider 强制步骤、自定义强制步骤、可选步骤。
+  - AW 始终最后执行结果替换步骤。其余步骤的执行顺序为 Provider 强制步骤、自定义强制步骤、可选步骤。
+- AW 展开短策略时，只有事件含有强制步骤，且每个匹配到步骤的目标都匹配到至少一个强制步骤，才写入 **`required: true`**。例如，Pi 匹配到 `enforce` 步骤，OpenClaw 只匹配到 `best_effort` 步骤。此时共享标志为 `false`，该事件对 Pi 仍为必需。
 - **步骤 ID 与修订号**：默认步骤 ID 为 `<provider>.<capability>.<binding>`（歧义、超长或分组展开时使用摘要），可用 `aw config show --agent TARGET` 查询。存在绑定时，`aw config validate` 同时校验展开结果并报告 `policy_source_sha256`、`policy_mapping_sha256`、`provider_versions` 与 `config_revision`。
 
 ## 配置字段
@@ -95,7 +96,7 @@ hooks:
 | `providers.<id>.max_output_bytes` | stdout 正整数上限 |
 | `providers.<id>.config` | 结构化 Provider 必填私有 JSON 对象；原生 Hook 必填 `{}`；布尔 Hook 省略或 `{}` |
 | `events.<name>.enabled` | 已声明事件必填布尔值（省略即关闭） |
-| `events.<name>.required` | 默认 `false`（关闭事件不可设为必需） |
+| `events.<name>.required` | 默认为 `false`。已关闭的事件不能设为必需。AW 按目标检查适用的已启用事件。该字段为 `true` 或任一适用步骤声明了 `assurance: enforce` 时，该事件为必需。 |
 | `events.<name>.budget_ms` | 可选正整数，覆盖默认事件预算 |
 | `events.<name>.approval_timeout_ms` | `tool.before` / `permission.request` 人工等待时限：`100..300000` ms，默认 `60000` |
 | `events.<name>.steps` | 必填有序数组（`[]` 不调用 Provider） |

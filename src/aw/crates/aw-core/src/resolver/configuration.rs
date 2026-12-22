@@ -120,6 +120,8 @@ pub(super) fn select_optional(
         return;
     }
     let mut best = Vec::new();
+    let has_native_step = steps.iter().any(|step| step.native);
+    let mut can_keep_empty = false;
     for source in sources {
         let Some(hook) = source.hook(req.event) else {
             continue;
@@ -143,14 +145,18 @@ pub(super) fn select_optional(
                 break;
             }
         }
-        if covers_required
-            && (selected.len() > best.len() || (selected.len() == best.len() && selected < best))
-        {
+        if !covers_required {
+            continue;
+        }
+        // Preserve the native-step diagnostic when no step can run.
+        can_keep_empty |= !has_native_step || source.kind() == SourceKind::Native;
+        if selected.len() > best.len() || (selected.len() == best.len() && selected < best) {
             best = selected;
         }
     }
-    // Preserve the normal coverage diagnosis if no Source can dispatch any step.
-    if !best.is_empty() && best.len() < steps.len() {
+    // A required event keeps its owner even when all optional steps drop out.
+    // Leave an optional event intact so the solver can report degraded coverage.
+    if (!best.is_empty() || (req.required && can_keep_empty)) && best.len() < steps.len() {
         *steps = best.into_iter().map(|i| steps[i].clone()).collect();
     }
 }
