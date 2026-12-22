@@ -217,9 +217,17 @@ def test_normalize_judge_config_prefers_model_id_and_handles_none_key(
     }
 
 
-@pytest.mark.parametrize("error", ["/exec returned HTTP 503", ""])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"error": "/exec returned HTTP 503"},
+        {"error": ""},  # Transport exceptions can have an empty message.
+        {"exit_code": -1, "stdout": "", "stderr": "Timed out after 30s"},
+        {"exit_code": -9, "stdout": "partial", "stderr": ""},
+    ],
+)
 def test_snapshot_command_error_preserves_grade(
-    grader_env: SimpleNamespace, sample_trace: Path, error: str
+    grader_env: SimpleNamespace, sample_trace: Path, failure: dict[str, Any]
 ) -> None:
     grader_env.task.env_snapshot_commands = ["count", "verify"]
     snapshot = {"cmd:count": {"stdout": "11"}, "cmd:verify": {"stdout": "ok"}}
@@ -228,8 +236,7 @@ def test_snapshot_command_error_preserves_grade(
     saved = sample_trace.read_bytes()
     grader_env.grade_calls.clear()
 
-    # A transport exception can have an empty message.
-    snapshot["cmd:verify"] = {"error": error}
+    snapshot["cmd:verify"] = failure
     with pytest.raises(RuntimeError, match="snapshot command 2"):
         grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
 
@@ -241,9 +248,12 @@ def test_snapshot_command_error_preserves_grade(
 def test_completed_snapshot_command_can_report_missing_output(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:
-    grader_env.task.env_snapshot_commands = ["verify"]
+    grader_env.task.env_snapshot_commands = ["verify", "report"]
     snapshot = {
         "cmd:verify": {"exit_code": 1, "stdout": "", "stderr": "missing output"},
+        # A completed process can print the same diagnostic as the sandbox.
+        "cmd:report": {"exit_code": 0, "stdout": "", "stderr": "Timed out after 30s"},
+        "cmd:undeclared": {"exit_code": -1, "stdout": "", "stderr": ""},
         "file:output": {"error": "File not found"},
         "cmd:unrelated": {"error": "unavailable"},
     }

@@ -223,12 +223,16 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
 
     _validate_single_trial(_existing, start.trace_id)
 
-    # A lost /exec response has no stdout for the task grader to inspect.
-    # A completed command can legitimately report a nonzero exit status.
+    # The sandbox returns -1 for a command timeout under HTTP 200.
+    # Other negative return codes indicate termination by a signal.
+    # Completed checks may legitimately return a positive exit status.
     if env_snapshot_data:
         for index, command in enumerate(task.env_snapshot_commands, start=1):
             entry = env_snapshot_data.get(f"cmd:{command}")
-            if isinstance(entry, dict) and entry.get("error") is not None:
+            if not isinstance(entry, dict):
+                continue
+            code = entry.get("exit_code")
+            if entry.get("error") is not None or (isinstance(code, int) and code < 0):
                 raise RuntimeError(
                     f"Sandbox snapshot command {index} failed for {task.task_id}. "
                     "See env_snapshot.json for details."

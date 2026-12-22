@@ -205,9 +205,10 @@ agent runs stop the trial before grading. The error names the affected list
 and shows the upload count. After fixing the transfer, use
 `--resume-from DIR --retry-failed` to retry failed batch trials.
 
-If the sandbox cannot return a result for a command in
-`env_snapshot_commands`, the grader leaves the trace unchanged and reports
-the command number in the grader log. Check `env_snapshot.json` for the
+A sandbox timeout returns `exit_code: -1` even under HTTP 200. If a command
+in `env_snapshot_commands` times out, is terminated by a signal (negative
+return code) or loses its response, the grader leaves the trace unchanged
+and reports the command number in its log. Check `env_snapshot.json` for the
 error. Once the sandbox recovers, use `--resume-from DIR --retry-failed`
 to rerun affected batch trials. A completed command with a nonzero exit
 status still goes to the task grader.
