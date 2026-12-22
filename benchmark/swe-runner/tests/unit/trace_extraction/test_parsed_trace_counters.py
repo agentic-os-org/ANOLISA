@@ -77,6 +77,37 @@ def test_instances_and_counter_fields_remain_independent(tmp_path: Path):
     ] == [("i1", {"read": 2}, {"read": 1}), ("i2", {"read": 7}, {"read": 3})]
 
 
+def test_list_and_object_trace_measurements_are_excluded_not_zero(tmp_path: Path):
+    directory = tmp_path / "case"
+    directory.mkdir()
+    payloads = [
+        {
+            "total_input_tokens": [],
+            "total_output_tokens": {},
+            "total_steps": [],
+            "max_step_input_tokens": {},
+        },
+        {
+            "total_input_tokens": 30,
+            "total_output_tokens": 10,
+            "total_steps": 4,
+            "max_step_input_tokens": 12,
+        },
+    ]
+    for index, payload in enumerate(payloads):
+        (directory / f"trace-{index}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    rows, summaries = analysis.analyze_trace_files(tmp_path, include_metrics=True)
+
+    assert rows[0]["total_input_tokens"] == "[]"
+    assert rows[0]["total_steps"] == "[]"
+    assert rows[1]["total_input_tokens"] == 30
+    assert summaries[0]["avg_input_tokens"] == "30.00"
+    assert summaries[0]["avg_output_tokens"] == "10.00"
+    assert summaries[0]["avg_steps"] == "4.00"
+    assert summaries[0]["avg_max_step_input_tokens"] == "12.00"
+
+
 def test_trimmed_average_removes_exact_decimal_tail_count(tmp_path: Path):
     directory = tmp_path / "case"
     directory.mkdir()

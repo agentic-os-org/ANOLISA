@@ -166,14 +166,18 @@ def _safe_int(value: object) -> int | None:
         return value
     if isinstance(value, float):
         return int(value) if isfinite(value) else None
-    if isinstance(value, str) and value.strip():
+    if isinstance(value, str):
+        if not value.strip():
+            return 0
         # Trace JSON 来自手工编辑或第三方目录：非数字字符串是无效测量，
         # 不是测得的 0——返回 None 让调用方排除出统计并保留原始值诊断。
         try:
             return int(value)
         except ValueError:
             return None
-    return 0
+    # Lists, mappings, and other non-scalar JSON values are invalid
+    # measurements, not measured zeros.
+    return None
 
 
 def _mean(values: list[int]) -> float:
