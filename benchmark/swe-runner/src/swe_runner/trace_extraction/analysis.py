@@ -132,7 +132,12 @@ def _counter_from_mapping(value: Any) -> Counter[str]:
         return Counter()
     counter: Counter[str] = Counter()
     for raw_key, raw_value in value.items():
-        if isinstance(raw_key, str) and isinstance(raw_value, int):
+        if (
+            isinstance(raw_key, str)
+            and isinstance(raw_value, int)
+            and not isinstance(raw_value, bool)
+            and raw_value >= 0
+        ):
             counter[raw_key] += raw_value
     return counter
 
