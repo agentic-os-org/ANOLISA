@@ -114,12 +114,22 @@ host. Operators must keep the roots free of cross-root bind mount aliases
 and prevent host-side creation of cross-root inode aliases while mounted.
 Direct host writes remain outside the mount's read-only policy.
 
-Mutations of visible package paths and projected package Skills return
-`EROFS` after the existing path and access checks, including `Hidden`
-(`ENOENT`) and reserved `.skill-meta` (`EACCES` with audit). With the root
-and inode checks above, legacy passthrough, ancestor directory renames,
-and `/.skillfs-inbox/` operate on separate backing trees. The inbox serves
-only eligible non-package legacy sources and is absent on package-only mounts.
+Package-only mounts, mounts with multiple distinct legacy sources, and
+mounts with `--read-only` are read-only at the kernel level. Linux rejects
+`mkdir .skill-meta` with `EROFS` before the FUSE mutation callback. SkillFS
+receives no mutation request and emits no denial event for it.
+
+On a writable mount with one legacy source, package paths and projected
+Skills remain read-only. SkillFS applies path and access checks first.
+Hidden entries return `ENOENT`. An ordinary caller that tries to create
+`.skill-meta` gets `EACCES`. SkillFS sends a `PolicyDenied` event to the
+configured event sink. Other mutations of visible package paths return
+`EROFS`.
+
+With the root and inode checks above, legacy passthrough, ancestor
+directory renames, and `/.skillfs-inbox/` operate on separate backing
+trees. The inbox serves only eligible legacy sources. Package-only mounts
+have no inbox.
 
 The package view preserves relative depth. A link at
 `skills/summarize/server` with target `../../bin/server` reaches the
