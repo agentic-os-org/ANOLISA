@@ -394,7 +394,7 @@ def _run_batch(
 
     # ── Pre-flight: warn on missing env vars for mock services ────────────
     _web_real_warned_tasks: set[str] = set()
-    for tyaml in task_yamls_unique:
+    for tyaml in pending_task_yamls:
         try:
             ty = load_task_yaml(tyaml)
             for svc in ty.get("services", []):
@@ -1008,11 +1008,6 @@ def _run_batch(
             "pass_at_1": tr["pass_at_1"],
             "pass_hat_k": tr["pass_hat_k"],
             "avg_passed": tr["avg_passed"],
-            "task_note": (
-                ["SERP_DEV_KEY not set — web_search returns empty results"]
-                if tr["task_id"] in _web_real_warned_tasks
-                else []
-            ),
         }
         for tr in task_results.values()
     ]

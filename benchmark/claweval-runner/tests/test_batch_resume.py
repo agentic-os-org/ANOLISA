@@ -911,3 +911,126 @@ def test_load_resume_state_rejects_invalid_trials_argument(tmp_path: Path) -> No
         batch_resume.load_resume_state(tmp_path, ["T001"], trials=0)
     with pytest.raises(ValueError, match="Invalid --trials"):
         batch_resume.load_resume_state(tmp_path, ["T001"], trials=True)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("warned", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_preserves_search_warning_when_no_trial_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, warned: bool, legacy: bool
+) -> None:
+    tasks = tmp_path / "tasks"
+    task = _make_task_dir(tasks, "T001", "T001")
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write("services:\n  - name: web_real\n")
+    trace = tmp_path / "run"
+    batch_resume.write_batch_checkpoint(
+        trace,
+        [_trial_entry("T001", 1)],
+        task_meta={"T001": {}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=1,
+        web_real_warned_tasks={"T001"} if warned else set(),
+    )
+    if legacy:
+        (trace / batch_resume.CHECKPOINT_FILENAME).unlink()
+    results = trace / "batch_results.json"
+    before = json.loads(results.read_bytes())[0]["task_note"]
+    assert bool(before) == warned
+
+    executed: list[tuple[str, int]] = []
+    _patch_batch_env(
+        monkeypatch,
+        executed_calls=executed,
+        setup_chunks=[],
+        gateway_calls=[],
+        score_by_call={},
+    )
+    monkeypatch.setenv("SERP_DEV_KEY", "configured" if warned else "")
+    batch_runner.run_batch(
+        _make_batch_args(tasks, resume_from=str(trace)),
+        get_judge_config=lambda _: {"model": "m", "base_url": "u"},
+        get_model_config=lambda _: {"model_id": "m", "base_url": "u"},
+        get_user_agent_config=lambda _: {},
+        discover_tasks=run_task.discover_tasks,
+    )
+    assert executed == []
+    assert json.loads(results.read_bytes())[0]["task_note"] == before
+
+
+def test_retry_drops_search_warning_only_with_its_trial(tmp_path: Path) -> None:
+    options = {
+        "task_meta": {"T001": {}},
+        "trials_per_task": 2,
+        "chunk_size": 1,
+        "n_chunks": 1,
+    }
+    clean = _trial_entry("T001", 1)
+    failed = _trial_entry("T001", 2, passed=False, error="timeout")
+    batch_resume.write_batch_checkpoint(tmp_path, [clean], **options)
+    retained, _ = batch_resume.load_resume_state(tmp_path, ["T001"], 2)
+    batch_resume.write_batch_checkpoint(
+        tmp_path, [*retained, failed], web_real_warned_tasks={"T001"}, **options
+    )
+    results = tmp_path / "batch_results.json"
+    assert json.loads(results.read_bytes())[0]["task_note"]
+    retained, _ = batch_resume.load_resume_state(tmp_path, ["T001"], 2)
+    batch_resume.write_batch_checkpoint(tmp_path, retained, **options)
+    assert json.loads(results.read_bytes())[0]["task_note"]
+    retained, pending = batch_resume.load_resume_state(
+        tmp_path, ["T001"], 2, retry_failed=True
+    )
+    assert pending == {"T001": [2]}
+    batch_resume.write_batch_checkpoint(tmp_path, retained, **options)
+    assert json.loads(results.read_bytes())[0]["task_note"] == []
+
+
+@pytest.mark.parametrize("companion", ["matching", "stale", "broken"])
+def test_old_checkpoint_only_inherits_matching_search_notes(
+    tmp_path: Path, companion: str
+) -> None:
+    options = {
+        "task_meta": {"T001": {}},
+        "trials_per_task": 1,
+        "chunk_size": 1,
+        "n_chunks": 1,
+    }
+    batch_resume.write_batch_checkpoint(
+        tmp_path, [_trial_entry("T001", 1)], web_real_warned_tasks={"T001"}, **options
+    )
+    checkpoint = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    old = json.loads(checkpoint.read_bytes())
+    old["entries"][0].pop("web_real_warned", None)
+    checkpoint.write_text(json.dumps(old), encoding="utf-8")
+    results = tmp_path / "batch_results.json"
+    if companion == "stale":
+        data = json.loads(results.read_bytes())
+        data[0]["trials"][0]["session_id"] = "unrelated"
+        results.write_text(json.dumps(data), encoding="utf-8")
+    elif companion == "broken":
+        results.write_bytes(b"{")
+    retained, pending = batch_resume.load_resume_state(tmp_path, ["T001"], 1)
+    assert pending == {"T001": []}
+    batch_resume.write_batch_checkpoint(tmp_path, retained, **options)
+    notes = json.loads(results.read_bytes())[0]["task_note"]
+    assert bool(notes) == (companion == "matching")
+
+
+def test_checkpoint_keeps_other_final_notes(tmp_path: Path) -> None:
+    task = {"task_id": "T001", "task_note": ["review required"]}
+    batch_resume.write_batch_checkpoint(
+        tmp_path,
+        [_trial_entry("T001", 1)],
+        task_meta={"T001": {}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=1,
+        web_real_warned_tasks={"T001"},
+        final_results=[task],
+    )
+    results = json.loads((tmp_path / "batch_results.json").read_bytes())
+    assert results[0]["task_note"] == [
+        "review required",
+        "SERP_DEV_KEY not set — web_search returns empty results",
+    ]
+    assert task["task_note"] == ["review required"]

@@ -28,6 +28,7 @@ from typing import Any
 
 CHECKPOINT_SCHEMA_VERSION = 1
 CHECKPOINT_FILENAME = "batch_checkpoint.json"
+SEARCH_WARNING = "SERP_DEV_KEY not set — web_search returns empty results"
 
 
 def _default_pass_at_k(n: int, c: int, k: int) -> float:
@@ -124,6 +125,21 @@ def _read_json_file(path: Path) -> Any:
         raise ValueError(f"Failed to read {path}: {exc}") from exc
 
 
+def _warned_trials(results: Any) -> dict[str, list]:
+    """Legacy results only record the search warning at task granularity."""
+    if not isinstance(results, list):
+        return {}
+    return {
+        task["task_id"]: task["trials"]
+        for task in results
+        if isinstance(task, dict)
+        and isinstance(task.get("task_id"), str)
+        and isinstance(task.get("trials"), list)
+        and isinstance(task.get("task_note"), list)
+        and SEARCH_WARNING in task["task_note"]
+    }
+
+
 def load_resume_state(
     resume_dir: str | Path,
     selected_task_ids: list[str],
@@ -147,6 +163,7 @@ def load_resume_state(
 
     recorded_task_ids: set[str] = set()
     raw_entries: list[dict[str, Any]] = []
+    legacy_warnings = {}
     if checkpoint_path.is_file():
         data = _read_json_file(checkpoint_path)
         if not isinstance(data, dict):
@@ -184,14 +201,22 @@ def load_resume_state(
         for item in entries_raw:
             if not isinstance(item, dict):
                 raise ValueError(f"{checkpoint_path}: expected entry mapping in 'entries'")
-            raw_entries.append(
-                _normalize_entry(
-                    item.get("task_id"),
-                    item.get("trial"),
-                    trials,
-                    str(checkpoint_path),
-                )
+            entry = _normalize_entry(
+                item.get("task_id"), item.get("trial"), trials, str(checkpoint_path)
             )
+            if "web_real_warned" in item:
+                entry["web_real_warned"] = item["web_real_warned"] is True
+            raw_entries.append(entry)
+        if (
+            any("web_real_warned" not in e for e in raw_entries)
+            and results_path.is_file()
+        ):
+            # Old checkpoints lack notes. A missing or damaged companion must
+            # never prevent recovery from the authoritative checkpoint.
+            try:
+                legacy_warnings = _warned_trials(_read_json_file(results_path))
+            except ValueError:
+                pass
     elif results_path.is_file():
         summary_path = root / "batch_summary.json"
         if summary_path.is_file():
@@ -210,6 +235,7 @@ def load_resume_state(
         data = _read_json_file(results_path)
         if not isinstance(data, list):
             raise ValueError(f"{results_path}: expected JSON array of task results")
+        legacy_warnings = _warned_trials(data)
         for task_item in data:
             if not isinstance(task_item, dict):
                 raise ValueError(f"{results_path}: expected task result mapping")
@@ -249,6 +275,9 @@ def load_resume_state(
     for key, entry in latest_by_key.items():
         if retry_failed and entry["trial"].get("error"):
             continue
+        if "web_real_warned" not in entry:
+            # Do not borrow a warning from a different revision of the trial.
+            entry["web_real_warned"] = entry["trial"] in legacy_warnings.get(key[0], [])
         retained_entries.append(entry)
         retained_keys.add(key)
 
@@ -267,10 +296,8 @@ def _build_incremental_results(
     entries: list[dict[str, Any]],
     *,
     task_meta: Mapping[str, Mapping[str, Any]],
-    web_real_warned_tasks: Iterable[str],
     pass_at_k_fn: Callable[[int, int, int], float],
 ) -> list[dict[str, Any]]:
-    warned = set(web_real_warned_tasks)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
         grouped.setdefault(entry["task_id"], []).append(copy.deepcopy(entry["trial"]))
@@ -301,11 +328,6 @@ def _build_incremental_results(
             "pass_at_1": pass_at_k_fn(n, c, 1) if n > 0 else 0.0,
             "pass_hat_k": (c / n) ** n if n > 0 else 0.0,
             "avg_passed": avg_score >= 0.75,
-            "task_note": (
-                ["SERP_DEV_KEY not set — web_search returns empty results"]
-                if tid in warned
-                else []
-            ),
         })
 
     return results_payload
@@ -354,8 +376,15 @@ def write_batch_checkpoint(
 ) -> str:
     """Publish each file atomically, using final scores when already computed."""
     trace_dir_str = str(trace_dir)
+    # Retained entries already carry their original flag, including False.
+    # Only newly run trials inherit the current preflight result.
+    warned = set(web_real_warned_tasks)
     snapshot = [
-        {"task_id": item["task_id"], "trial": copy.deepcopy(item["trial"])}
+        {
+            "task_id": item["task_id"],
+            "trial": copy.deepcopy(item["trial"]),
+            "web_real_warned": item.get("web_real_warned", item["task_id"] in warned),
+        }
         for item in list(batch_results)
     ]
     estimator = pass_at_k_fn or _default_pass_at_k
@@ -377,10 +406,17 @@ def write_batch_checkpoint(
         final_results = _build_incremental_results(
             snapshot,
             task_meta=task_meta,
-            web_real_warned_tasks=web_real_warned_tasks,
             pass_at_k_fn=estimator,
         )
-    atomic_write_json(Path(trace_dir_str) / "batch_results.json", final_results)
+    # Build both incremental and final notes from the same retained trials.
+    warned_ids = {e["task_id"] for e in snapshot if e["web_real_warned"]}
+    results = []
+    for task in final_results:
+        notes = [note for note in task.get("task_note", []) if note != SEARCH_WARNING]
+        if task["task_id"] in warned_ids:
+            notes.append(SEARCH_WARNING)
+        results.append({**task, "task_note": notes})
+    atomic_write_json(Path(trace_dir_str) / "batch_results.json", results)
     session_map = _build_session_map(snapshot, trace_dir_str)
     atomic_write_json(Path(trace_dir_str) / "session_map.json", session_map)
     return str(checkpoint_path)
