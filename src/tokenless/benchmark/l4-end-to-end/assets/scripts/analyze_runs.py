@@ -162,7 +162,8 @@ def guard_clean(runs, hosts_map, repeat):
         text = open(path, errors="ignore").read()
         activation_failed = arm_activation_failed(text)
         verdict = {a: None for a in ARMS}
-        current = set(ARMS)
+        # Only a validated sweep marker can activate arms for a verdict.
+        current: set[str] = set()
         for line in text.splitlines():
             start = start_re.search(line)
             if start:
