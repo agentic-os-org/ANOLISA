@@ -20,9 +20,12 @@ import json
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pytest
+
 from swe_runner.agents import AgentAdapter, PreparedAgentRun
 from swe_runner.common.models import AgentResult, InstanceResult, Settings, SWEInstance
 from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
+from swe_runner.run.execution.instance_runner import run_instance
 from swe_runner.run.io.output_store import RunOutputStore
 
 
@@ -162,3 +165,68 @@ def test_agent_failure_is_passed_to_finalizer_with_prepared_metadata(tmp_path: P
         "session_id": "sess-1",
         "input_manifest_path": str(tmp_path / "manifest.json"),
     }
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_name"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (RuntimeError("   \n\t "), "RuntimeError"),
+    ],
+)
+def test_prepare_failure_falls_back_to_exception_type_when_message_is_blank(
+    tmp_path: Path, exc: Exception, expected_name: str
+) -> None:
+    adapter = FakeAdapter(prepare_error=exc)
+
+    result = InstanceRunLifecycle(adapter, Settings(), tmp_path).run(_instance())
+
+    expected_error = f"Prepare error: {expected_name}"
+    assert result.success is False
+    assert result.agent_result.error == expected_error
+    summary = json.loads((tmp_path / "results" / "inst-1.json").read_bytes())
+    assert summary["error"] == expected_error
+
+
+def test_manifest_failure_falls_back_to_exception_type_when_message_is_blank(tmp_path: Path) -> None:
+    instance = _instance()
+    cleanup = Mock()
+    adapter = FakeAdapter(prepared=_prepared(instance, cleanup=cleanup))
+
+    with patch("swe_runner.run.execution.instance_lifecycle.write_input_manifest", side_effect=OSError()):
+        result = InstanceRunLifecycle(adapter, Settings(), tmp_path).run(instance)
+
+    assert result.success is False
+    assert result.agent_result.error == "Input manifest error: OSError"
+    cleanup.assert_called_once_with()
+    summary = json.loads((tmp_path / "results" / "inst-1.json").read_bytes())
+    assert summary["error"] == "Input manifest error: OSError"
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_name"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (RuntimeError("  \t "), "RuntimeError"),
+    ],
+)
+def test_agent_failure_persists_exception_type_when_message_is_blank(
+    tmp_path: Path, exc: Exception, expected_name: str
+) -> None:
+    instance = _instance()
+    adapter = FakeAdapter(prepared=_prepared(instance), run_error=exc)
+
+    with (
+        patch(
+            "swe_runner.run.execution.instance_lifecycle.write_input_manifest", return_value=tmp_path / "manifest.json"
+        ),
+        patch("swe_runner.run.workspace.patches.extract_patch", return_value=None),
+    ):
+        result = run_instance(adapter, Settings(), instance, tmp_path)
+
+    assert result.success is False
+    assert result.agent_result.error == expected_name
+    assert result.agent_result.raw_output == expected_name
+    summary = json.loads((tmp_path / "results" / "inst-1.json").read_bytes())
+    assert summary["success"] is False
+    assert summary["error"] == expected_name
