@@ -73,6 +73,12 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
             (["--apikey=sk-eq-2", "--provider=coding-plan"], ["--api-key", "sk-eq-2", "--billing", "coding"]),
             (["--apikey=sk-eq-3", "--provider=token"], ["--api-key", "sk-eq-3", "--billing", "token"]),
             (["--apikey=sk-eq-4", "--provider=custom-gw"], ["--api-key", "sk-eq-4", "--provider-id", "custom-gw"]),
+            (["--apikey=sk-eq-5", "--provider=standard"], ["--api-key", "sk-eq-5", "--billing", "payg"]),
+            (["--apikey=sk-eq-6", "--provider=postpaid"], ["--api-key", "sk-eq-6", "--billing", "payg"]),
+            (["--apikey=sk-eq-7", "--provider=  PAYG  "], ["--api-key", "sk-eq-7", "--billing", "payg"]),
+            (["--apikey=sk-eq-8", "--provider=Coding-Plan"], ["--api-key", "sk-eq-8", "--billing", "coding"]),
+            (["--apikey=sk-eq-9", "--provider=TOKEN-PLAN"], ["--api-key", "sk-eq-9", "--billing", "token"]),
+            (["--apikey=sk-eq-10", "--provider=MyCustomGW"], ["--api-key", "sk-eq-10", "--provider-id", "MyCustomGW"]),
         ]
         for raw_args, expected_tail in cases:
             with self.subTest(raw_args=raw_args):

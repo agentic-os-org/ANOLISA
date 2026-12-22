@@ -5,8 +5,12 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 append_provider() {
   local provider="$1"
-  case "$provider" in
-    aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go)
+  local normalized
+  normalized="${provider#"${provider%%[![:space:]]*}"}"
+  normalized="${normalized%"${normalized##*[![:space:]]}"}"
+  normalized="$(printf '%s' "$normalized" | tr '[:upper:]' '[:lower:]')"
+  case "$normalized" in
+    aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go|standard|postpaid)
       args+=(--billing payg)
       ;;
     coding|coding-plan)
