@@ -77,6 +77,15 @@ def _load_yaml_simple(path: Path) -> dict:
                 if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
                     if value[0] == "'":
                         value = value[1:-1].replace("''", "'")
+                    elif "\\" in value and key in ("task_id", "task_name", "difficulty", "category"):
+                        # Decode JSON-compatible YAML escapes without requiring PyYAML.
+                        try:
+                            decoded = json.loads(value)
+                            decoded.encode("utf-8")
+                        except (json.JSONDecodeError, UnicodeEncodeError):
+                            value = value[1:-1]
+                        else:
+                            value = decoded
                     else:
                         value = value[1:-1]
                 result[key] = value
