@@ -20,6 +20,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -831,6 +832,9 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     return session_file
 
 
+_CJK_RUN = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)")
+
+
 def _tokenize(text: str) -> set[str]:
     """Split *text* into a token set for similarity comparison.
 
@@ -841,15 +845,20 @@ def _tokenize(text: str) -> set[str]:
     """
     tokens: set[str] = set()
     for word in text.split():
-        cjk_chars = [ch for ch in word if '\u4e00' <= ch <= '\u9fff'
-                     or '\u3400' <= ch <= '\u4dbf' or '\uf900' <= ch <= '\ufaff']
-        if len(cjk_chars) >= 2:
-            for i in range(len(cjk_chars) - 1):
-                tokens.add(cjk_chars[i] + cjk_chars[i + 1])
-        elif len(cjk_chars) == 1:
-            tokens.add(cjk_chars[0])
-        else:
+        parts = _CJK_RUN.split(word)
+        if len(parts) == 1:
             tokens.add(word.lower())
+            continue
+        # Captured runs occupy odd positions. Keep quantities and identifiers
+        # between them without forming bigrams across those boundaries.
+        for run in parts[1::2]:
+            if len(run) == 1:
+                tokens.add(run)
+            else:
+                tokens.update(a + b for a, b in zip(run, run[1:]))
+        for part in parts[::2]:
+            if any(ch.isalnum() for ch in part):
+                tokens.add(part.lower())
     return tokens
 
 
