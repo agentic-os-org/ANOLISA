@@ -288,6 +288,22 @@ class TestHandlers:
                 result = json.loads(handle_ws_ckpt_checkpoint({}))
         assert result["success"] is False
 
+    @pytest.mark.parametrize(
+        ("field", "value"), [("id", 123), ("workspace", 123), ("workspace", False)]
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/default", None))
+    @patch("hermes.tools._resolve_and_check_workspace_cwd", return_value=("/default", None))
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "created"))
+    def test_checkpoint_rejects_non_string_args(
+        self, mock_cmd, mock_cwd_guard, mock_default, field, value
+    ):
+        result = json.loads(handle_ws_ckpt_checkpoint({"id": "snap1", field: value}))
+
+        assert result == {"success": False, "error": f"'{field}' must be a string"}
+        mock_default.assert_not_called()
+        mock_cwd_guard.assert_not_called()
+        mock_cmd.assert_not_called()
+
     def test_rollback_missing_target(self):
         result = json.loads(handle_ws_ckpt_rollback({}))
         assert result["success"] is False
@@ -427,12 +443,29 @@ class TestHandlers:
         mock_cmd.assert_not_called()
         mock_manager.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("workspace_args", "expected_workspace"),
+        [
+            ({}, "/default"),
+            ({"workspace": "  "}, "/default"),
+            ({"workspace": "  /explicit  "}, "/explicit"),
+        ],
+    )
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "snap1 created"))
     @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
-    @patch("hermes.tools._resolve_workspace", return_value=("/ws", None))
-    def test_checkpoint_success(self, _ws, _cwd, _cmd):
-        result = json.loads(handle_ws_ckpt_checkpoint({"id": "snap1"}))
-        assert result["success"] is True
+    @patch("hermes.tools._require_workspace", return_value=("/default", None))
+    def test_checkpoint_success(
+        self, _default, _cwd, mock_cmd, workspace_args, expected_workspace
+    ):
+        result = json.loads(handle_ws_ckpt_checkpoint({"id": "  snap1  ", **workspace_args}))
+
+        assert result == {"success": True, "output": "snap1 created"}
+        mock_cmd.assert_called_once_with(
+            [
+                "ws-ckpt", "checkpoint", "-w", expected_workspace, "-s", "snap1",
+                "--message", "manual checkpoint",
+            ]
+        )
 
     @patch("hermes.tools.subprocess.run")
     @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
@@ -551,16 +584,27 @@ class TestRejectIfCwdInsideWorkspace:
 
 
 class TestHandleWsCkptConfig:
+    @patch("hermes.tools._require_workspace")
+    @patch("hermes.tools._run_ws_ckpt_cmd")
+    def test_config_rejects_non_string_action(self, mock_cmd, mock_workspace):
+        result = json.loads(handle_ws_ckpt_config({"action": 1}))
+
+        assert result == {"success": False, "error": "'action' must be a string"}
+        mock_workspace.assert_not_called()
+        mock_cmd.assert_not_called()
+
     # --- view ---
+    @pytest.mark.parametrize("args", [{}, {"action": ""}, {"action": "  VIEW  "}])
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, '{"schema":"ws-ckpt-policy/v1","effective":{"is_disabled":true}}'))
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
     @patch("hermes.tools.load_config")
-    def test_view_success(self, mock_cfg, _ws, _cmd):
+    def test_view_success(self, mock_cfg, _ws, mock_cmd, args):
         from hermes.config import HermesPluginConfig
         mock_cfg.return_value = HermesPluginConfig(workspace="/ws", auto_checkpoint=False)
-        result = json.loads(handle_ws_ckpt_config({}))
+        result = json.loads(handle_ws_ckpt_config(args))
         assert result["success"] is True
         assert "autoCheckpoint" in result["output"]
+        mock_cmd.assert_called_once_with(["ws-ckpt", "config", "-w", "/ws", "--format", "json"])
 
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(False, "daemon down"))
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))

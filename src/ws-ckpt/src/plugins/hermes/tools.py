@@ -491,7 +491,10 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
     introduced explicit scope flags (`-g` global / `-w` per-ws); this plugin
     always uses `-w`.
     """
-    action = (args.get("action") or "view").strip().lower()
+    action = args.get("action", "")
+    if not isinstance(action, str):
+        return _err("'action' must be a string")
+    action = (action or "view").strip().lower()
 
     if action == "view":
         ws, ws_err = _require_workspace()
@@ -756,7 +759,10 @@ def _persist_plugin_yaml(**fields: Any) -> str:
 
 def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     """Resolve workspace from args (explicit override) or config (fallback)."""
-    explicit = (args.get("workspace") or "").strip()
+    explicit = args.get("workspace", "")
+    if not isinstance(explicit, str):
+        return "", _err("'workspace' must be a string")
+    explicit = explicit.strip()
     if explicit:
         return explicit, None
     return _require_workspace()
@@ -764,7 +770,10 @@ def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
 
 def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-checkpoint tool call."""
-    snapshot_id = (args.get("id") or "").strip()
+    snapshot_id = args.get("id", "")
+    if not isinstance(snapshot_id, str):
+        return _err("'id' must be a string")
+    snapshot_id = snapshot_id.strip()
     if not snapshot_id:
         return _err("'id' is required")
 
