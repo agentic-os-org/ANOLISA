@@ -16,24 +16,22 @@ impl CoshCoreBridge {
             });
         }
 
+        let prompt_deadline = self.prompt_deadline.unwrap_or(deadline);
+        let turn_deadline = prompt_deadline.min(deadline);
         loop {
-            let turn_deadline = self.prompt_deadline.unwrap_or(deadline).min(deadline);
-            if Instant::now() >= turn_deadline {
-                self.fail_transport("core_prompt_deadline");
-                return self
-                    .pending_events
-                    .pop_front()
-                    .ok_or(AgentRuntimePortError::Terminal)
-                    .and_then(|event| self.deliver(event));
-            }
             let observation = match self.read_observation(turn_deadline, "next_event") {
                 Ok(observation) => observation,
-                Err(AgentRuntimePortError::Deadline { .. })
-                    if deadline < self.prompt_deadline.unwrap_or(deadline) =>
-                {
-                    return Err(AgentRuntimePortError::Deadline {
-                        operation: "next_event",
-                    });
+                Err(error @ AgentRuntimePortError::Deadline { .. }) => {
+                    // A shorter caller poll can be retried without ending the prompt.
+                    if deadline < prompt_deadline {
+                        return Err(error);
+                    }
+                    self.fail_transport("core_prompt_deadline");
+                    return self
+                        .pending_events
+                        .pop_front()
+                        .ok_or(AgentRuntimePortError::Terminal)
+                        .and_then(|event| self.deliver(event));
                 }
                 Err(_) => {
                     self.fail_transport("core_transport_failed");
