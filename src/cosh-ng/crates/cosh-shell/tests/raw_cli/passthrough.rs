@@ -1823,6 +1823,43 @@ fn raw_cli_guide_owned_namespace_updates_current_user_without_tui() {
     }
 }
 
+#[test]
+fn raw_cli_guide_keeps_preferences_inside_cosh_home_state_root() {
+    let home = tempfile::tempdir().expect("guide fixture home");
+    let first = tempfile::tempdir().expect("first COSH_HOME");
+    let second = tempfile::tempdir().expect("second COSH_HOME");
+    for directory in [home.path(), first.path(), second.path()] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .expect("make guide fixture directory private");
+    }
+    for (cosh_home, leaf, enabled) in [(&first, "off", false), (&second, "on", true)] {
+        let output = raw_cli_command(env!("CARGO_BIN_EXE_cosh-shell"))
+            .arg0("cosh")
+            .args(["guide", leaf])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("COSH_HOME", cosh_home.path())
+            .env("COSH_SHELL_LANG", "en-US")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run guide command with COSH_HOME");
+        assert!(output.status.success(), "{leaf}: {output:?}");
+        assert!(output.stderr.is_empty(), "{leaf}: {output:?}");
+        let preference: serde_json::Value = serde_json::from_slice(
+            &fs::read(cosh_home.path().join("cosh/guide/preferences.json"))
+                .expect("relocated preferences"),
+        )
+        .expect("preferences json");
+        assert_eq!(preference["guide_enabled"], enabled);
+    }
+    assert!(
+        !home.path().join(".copilot-shell").exists(),
+        "COSH_HOME run still wrote under HOME"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn raw_cli_ask_preserves_an_empty_native_prompt_and_keeps_shell() {
