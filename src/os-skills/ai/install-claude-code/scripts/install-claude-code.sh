@@ -65,10 +65,15 @@ ensure_path() {
     export PATH="$dir:$PATH"
     local rc="$HOME/.bashrc"
     local line="export PATH=\"$dir:\$PATH\""
-    # Only an uncommented PATH assignment counts as an existing entry: a
-    # comment that mentions the directory must not hide the export.
-    # Drain the pipeline: grep -q can cause upstream SIGPIPE under pipefail.
-    if ! grep -v '^[[:space:]]*#' "$rc" 2>/dev/null | grep -F 'PATH=' | grep -F -- "$dir" >/dev/null; then
+    local match_dir="${dir%/}"
+    match_dir="${match_dir:-/}"
+    local escaped_dir path_re
+    escaped_dir="$(printf '%s' "$match_dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
+    # Only an uncommented PATH= assignment containing this exact directory
+    # counts as an existing entry: lookalike paths, unrelated *_PATH variables,
+    # inline comments, or separate commands on the same line must not suppress it.
+    path_re='^([^#]*[[:space:];&|(])?PATH\+?=([^#;&|=]*["'\'':])?'"${escaped_dir}"'/?($|\\$|[:;"'\''[:space:]&|)$])'
+    if ! grep -qE -- "$path_re" "$rc" 2>/dev/null; then
       # Appending with `echo >>` glues the export onto a last line that has no
       # trailing newline (for example an alias), breaking that command and the
       # PATH update. Read the file as-is to detect the missing newline.

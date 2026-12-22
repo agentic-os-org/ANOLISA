@@ -85,6 +85,22 @@ class BashrcAppendTests(unittest.TestCase):
             f'export PATH="{home}/.local/bin:$PATH"\n',
         )
 
+    def test_lookalike_and_inline_comment_entries_do_not_suppress_export(self):
+        cases = (
+            ("lookalike_suffix", 'export PATH="{home}/.local/bin-custom:$PATH"\n'),
+            ("other_var_name", 'export MY_PATH="{home}/.local/bin:$MY_PATH"\n'),
+            ("inline_comment", 'export PATH="/usr/bin:$PATH" # {home}/.local/bin\n'),
+        )
+        for label, template in cases:
+            with self.subTest(case=label):
+                result, home, bashrc = self.run_install(template)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    bashrc.read_text(encoding="utf-8"),
+                    template.format(home=home)
+                    + f'export PATH="{home}/.local/bin:$PATH"\n',
+                )
+
     @unittest.skipIf(
         hasattr(os, "geteuid") and os.geteuid() == 0,
         "Permission-based case requires a non-root POSIX process",
