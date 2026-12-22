@@ -142,8 +142,10 @@ bash src/os-skills/devops/kernel-dev/scripts/check-env.sh
 ```
 
 The check uses `dpkg-query` and shows `All dependencies are installed!` on
-success. If apt cannot find matching headers, get them from the kernel
-provider. Run the check again before you build a module.
+success. Installed packages on hold count as present if dpkg reports no
+error. Leave the hold in place. If apt cannot find matching headers,
+get them from the kernel provider. Run the check again before you build
+a module.
 
 For an upstream kernel build, `build-kernel.sh upstream` installs its own
 build dependencies. If the package index update or installation fails,

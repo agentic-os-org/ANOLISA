@@ -55,8 +55,9 @@ MISSING=()
 check_package() {
     local pkg="$1" status version
     if [ "$PKG_MGR" = apt-get ]; then
-        if status=$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null) &&
-            [ "$status" = "install ok installed" ]; then
+        # A hold changes the requested action, not the installed state.
+        if status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) &&
+            [ "$status" = "ok installed" ]; then
             echo -e "  ${GREEN}✓${NC} $pkg"
             return 0
         fi
