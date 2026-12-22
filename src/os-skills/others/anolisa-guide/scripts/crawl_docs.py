@@ -284,14 +284,32 @@ def extract_markdown(html, url, final_url=None):
     }
 
 
+def _escape_label(text: str) -> str:
+    """Quote literal label delimiters and backslashes outside code spans."""
+    return re.sub(r"([\\\[\]`])", r"\\\1", text)
+
+
 def _convert_guide(html: str) -> str:
     """Preserve table markup and choose code fences before HTML boundaries are lost."""
     options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
     table_markup = "<table" in html and ("<img" in html or "<br" in html)
-    if "<pre" not in html and not table_markup:
+    has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
+    if "<pre" not in html and not has_labels and not table_markup:
         return markdownify.markdownify(html, **options)
 
     class GuideConverter(markdownify.MarkdownConverter):
+
+        def escape(self, text: str, parent_tags: Any) -> str:
+            escape = super().escape
+            if "a" in parent_tags:
+                # Link-like text here is part of the label. Only code is verbatim.
+                return _transform_inline_prose(
+                    text,
+                    lambda part: escape(_escape_label(part), parent_tags),
+                    protect_targets=False,
+                )
+            return escape(text, parent_tags)
+
         def convert_br(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             # A physical newline would split the row. Use the same inline
             # break as adjacent cell paragraphs, except in literal code.
@@ -315,6 +333,11 @@ def _convert_guide(html: str) -> str:
             return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
 
         def convert_img(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            # Image descriptions come from attributes, bypassing escape().
+            if el.get("alt"):
+                el["alt"] = _transform_inline_prose(
+                    el["alt"], _escape_label, protect_targets=False
+                )
             # Inline mode keeps only alt text, losing image-only links as well.
             # A link or paragraph may separate the image from the table cell.
             if el.get("src") and el.find_parent(["td", "th"]):
@@ -394,8 +417,10 @@ def _is_inline_code_boundary(text: str, newline_pos: int) -> bool:
     return False
 
 
-def _protected_inline_spans(text: str) -> Iterator[Tuple[int, int]]:
-    """Protect inline code and link targets from prose cleanup."""
+def _protected_inline_spans(
+    text: str, *, protect_targets: bool = True
+) -> Iterator[Tuple[int, int]]:
+    """Protect inline code and, for assembled Markdown, link targets."""
     runs = list(re.finditer(r'`+|\n', text))
     next_run = {}
     code_ends = {}
@@ -439,7 +464,7 @@ def _protected_inline_spans(text: str) -> Iterator[Tuple[int, int]]:
                 cursor = code_ends[start]
                 yield start, cursor
             continue
-        if character == '[':
+        if protect_targets and character == "[":
             label_depth += 1
         elif character == ']' and label_depth:
             label_depth -= 1
@@ -485,11 +510,13 @@ def _link_target_end(text: str, start: int) -> Optional[int]:
     return None
 
 
-def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
-    """Apply cleanup only to text outside inline code and link targets."""
+def _transform_inline_prose(
+    text: str, transform: Callable[[str], str], *, protect_targets: bool = True
+) -> str:
+    """Apply cleanup only to text outside protected spans."""
     parts = []
     cursor = 0
-    for start, end in _protected_inline_spans(text):
+    for start, end in _protected_inline_spans(text, protect_targets=protect_targets):
         parts.append(transform(text[cursor:start]))
         parts.append(text[start:end])
         cursor = end

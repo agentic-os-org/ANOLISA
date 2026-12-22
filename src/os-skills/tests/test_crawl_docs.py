@@ -212,6 +212,68 @@ CACHED_VALID_MD = (
 
 class CrawlDocsDestinationTests(unittest.TestCase):
 
+    def test_literal_brackets_in_link_text_and_image_alt(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for label in (
+            "Ctrl+]",
+            "Press [ to go back",
+            r"Literal \]",
+            "[[keys]]",
+            "see [foo ](/x/[a) docs",
+            "[foo ](/x/[a)",
+            r"show \`cmd\`",
+        ):
+            with self.subTest(label=label):
+                html = (
+                    '<div class="markdown-body">'
+                    f'<a href="/jump"><strong>{label}</strong> <code>]</code></a>'
+                    f'<a href="/manual"><img src="/keys.png" alt="{label}"></a>'
+                    "</div>"
+                )
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                body = _simple_soup(MarkdownIt().render(content))
+                links = body.find_all("a")
+                self.assertEqual(
+                    [a.get("href") for a in links],
+                    [crawler.BASE_URL + "/jump", crawler.BASE_URL + "/manual"],
+                )
+                self.assertEqual(links[0].find("strong").get_text(), label)
+                self.assertEqual(links[0].find("code").get_text(), "]")
+                image = links[1].find("img")
+                self.assertEqual(image.get("src"), crawler.BASE_URL + "/keys.png")
+                self.assertEqual(image.get("alt"), label)
+
+    def test_backtick_spans_in_link_text_and_image_alt(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for ticks, code in (("`", r"log [1] cmd\path"), ("``", r"a_b ` Ctrl+] \x")):
+            with self.subTest(code=code):
+                label = f"key ] then {ticks}{code}{ticks}"
+                fragment = (
+                    f'<a href="/jump">{label}</a>'
+                    f'<img src="/keys.png" alt="{label}">'
+                )
+                body = _simple_soup(
+                    MarkdownIt().render(crawler._convert_guide(fragment))
+                )
+                link = body.find("a")
+                self.assertEqual(link.get("href"), "/jump")
+                self.assertEqual(link.find("code").get_text(), code)
+                self.assertEqual(body.find("img").get("alt"), f"key ] then {code}")
+
     def test_table_images_keep_their_sources_and_links(self) -> None:
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):
