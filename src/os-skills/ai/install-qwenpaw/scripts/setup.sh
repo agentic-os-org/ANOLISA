@@ -46,6 +46,20 @@ echo "钉钉 Client ID: ${DINGTALK_CLIENT_ID:0:8}..."
 echo "模型: $MODEL_NAME"
 echo ""
 
+# Reject symlinked state directories before uv, qwenpaw, or ~/.bashrc is touched.
+for qwenpaw_path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
+  if [ -L "$qwenpaw_path" ]; then
+    echo "错误: 配置目录不能是符号链接: $qwenpaw_path" >&2
+    exit 1
+  fi
+done
+for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
+  if [ -L "$secret_path" ]; then
+    echo "错误: 密钥目录不能是符号链接: $secret_path" >&2
+    exit 1
+  fi
+done
+
 # ── 步骤 1: 检查并安装 uv ─────────────────────────────────
 echo "[1/6] 检查 uv..."
 _probe_uv() {
@@ -126,18 +140,6 @@ fi
 
 # ── 步骤 3: 创建目录结构 ──────────────────────────────────
 echo "[3/6] 创建目录结构..."
-for qwenpaw_path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
-  if [ -L "$qwenpaw_path" ]; then
-    echo "错误: 配置目录不能是符号链接: $qwenpaw_path" >&2
-    exit 1
-  fi
-done
-for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
-  if [ -L "$secret_path" ]; then
-    echo "错误: 密钥目录不能是符号链接: $secret_path" >&2
-    exit 1
-  fi
-done
 mkdir -p "$QWENPAW_DIR/media"
 mkdir -p "$QWENPAW_DIR/active_skills"
 mkdir -p "$QWENPAW_DIR/customized_skills"
