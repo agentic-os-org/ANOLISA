@@ -1,4 +1,5 @@
 /** Attribute a trusted, synchronous Linux tool operation to its AW session. */
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
@@ -260,6 +261,20 @@ export class AsyncSessionCarrier {
 
 /** Publish the dispatch identity on the calling thread for a synchronous tool. */
 export class SessionCarrier {
+  #sync;
+
+  constructor(publish) {
+    this.#sync = new SyncPublication(publish);
+  }
+
+  runToolSync(task, sessionId, sessionEpoch, fn) {
+    this.#sync.check(fn);
+    const { instance_id: instanceId } = identity(task, sessionId, sessionEpoch);
+    return this.#sync.run(Object.freeze({ instanceId, sessionId, sessionEpoch }), fn);
+  }
+}
+
+class SyncPublication {
   #publish;
   #current = null;
   #failed = false;
@@ -278,13 +293,13 @@ export class SessionCarrier {
     }
   }
 
-  runToolSync(task, sessionId, sessionEpoch, fn) {
-    if (typeof fn !== "function" || types.isProxy(fn) ||
-        deferred(fn))
+  check(fn) {
+    if (typeof fn !== "function" || types.isProxy(fn) || deferred(fn))
       throw new AwError("tid_carrier_unsupported_tool");
     if (this.#failed) throw new AwError("tid_carrier_publication_failed");
-    const { instance_id: instanceId } = identity(task, sessionId, sessionEpoch);
-    const marker = Object.freeze({ instanceId, sessionId, sessionEpoch });
+  }
+
+  run(marker, fn) {
     const previous = this.#current;
     this.#write(marker);
     this.#current = marker;
@@ -303,4 +318,50 @@ export class SessionCarrier {
     }
     return eager(result);
   }
+}
+
+/** Borrow the launcher-verified AgentSight v3 table for this runtime. */
+export function createSightSessionWriter(fd, handoff, binding) {
+  if (process.arch !== "x64" || process.platform !== "linux")
+    throw new AwError("tid_carrier_bpf_architecture");
+  if (!Array.isArray(handoff) || handoff.length !== 4 ||
+      handoff[0] !== 3 || handoff[1] !== 1024 || handoff[2] !== 64 ||
+      handoff[3]?.carrier_abi !== 3)
+    throw new AwError("tid_carrier_invalid_abi");
+  const { instanceId, awInstanceId } = binding ?? {};
+  if (typeof instanceId !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(instanceId) ||
+      instanceId === "00000000-0000-0000-0000-000000000000" ||
+      handoff[3].instance_id !== instanceId ||
+      typeof awInstanceId !== "string" || !awInstanceId.trim())
+    throw new AwError("tid_carrier_binding_mismatch");
+  const { sightV3 } = addon();
+  if (!sightV3) throw new AwError("tid_carrier_native_unavailable");
+  const write = sightV3(fd, binding.testFile === true);
+  // A host-managed mark and runToolSync have separate restore stacks.
+  let syncOwner;
+  function update(identity, sync) {
+    if (syncOwner !== undefined && syncOwner !== sync)
+      throw new AwError("tid_carrier_slot_collision");
+    let digest = null;
+    if (identity !== null) {
+      if (identity?.instanceId !== awInstanceId) throw new AwError("tid_carrier_binding_mismatch");
+      const { sessionKey } = identity;
+      checkSessionKey(sessionKey);
+      digest = createHash("sha256").update("agentsight/session-carrier/v3\0")
+        .update(sessionKey, "utf8").digest();
+    }
+    const result = write(digest);
+    if (result === true) syncOwner = identity === null ? undefined : sync;
+    return result;
+  }
+  const publish = (identity) => update(identity, false);
+  const sync = new SyncPublication((marker) => update(marker, true));
+  publish.runToolSync = function (task, sessionKey, fn) {
+    if (arguments.length !== 3) throw new AwError("tid_carrier_unsupported_tool");
+    sync.check(fn);
+    return sync.run(keyIdentity(task, sessionKey), fn);
+  };
+  publish.close = () => write();
+  return publish;
 }

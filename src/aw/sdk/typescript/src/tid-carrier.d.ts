@@ -57,3 +57,25 @@ export class SessionCarrier {
   constructor(publish: (identity: SessionIdentity | null) => boolean);
   runToolSync: TidCarrier["runToolSync"];
 }
+
+/** A trusted key that remains unique through the session lifetime. */
+export interface SessionKeyIdentity {
+  readonly instanceId: string;
+  readonly sessionKey: string;
+}
+
+/** Bind the authenticated AgentSight v3 table to one AW instance. */
+export function createSightSessionWriter(fd: number, handoff: unknown, binding: {
+  instanceId: string;
+  awInstanceId: string;
+  /** Allow a private 0600 file for ABI tests only. */
+  testFile?: boolean;
+}): {
+  (identity: SessionKeyIdentity | null): boolean;
+  runToolSync<T>(
+    task: Task,
+    sessionKey: string,
+    fn: () => T & (T extends Deferred ? never : unknown),
+  ): T;
+  close(): void;
+};
