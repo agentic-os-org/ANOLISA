@@ -512,6 +512,90 @@ def _patch_batch_env(
     monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", fake_grade)
 
 
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "inject_sandbox_files",
+        "save_env_snapshot",
+        "fetch_audit_data",
+        "convert_and_grade_sandbox",
+        "agent",
+    ],
+)
+def test_completed_session_survives_next_trial_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
+) -> None:
+    tasks = tmp_path / "tasks"
+    _make_task_dir(tasks, "T001", "T001")
+    out = tmp_path / "traces"
+    active = tmp_path / "worker"
+    active.mkdir()
+    out.mkdir()
+    _patch_batch_env(
+        monkeypatch,
+        executed_calls=[],
+        setup_chunks=[],
+        gateway_calls=[],
+        score_by_call={},
+    )
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(out))
+    monkeypatch.setattr("ce_runner._common._agent_sessions_dir", lambda _: str(active))
+    sessions = []
+
+    def agent(session_id, *args, **kwargs):
+        sessions.append(session_id)
+        if stage == "agent" and len(sessions) == 1:
+            raise RuntimeError("agent failed")
+        path = active / "current.jsonl"
+        assert not path.exists()
+        path.write_text(json.dumps({"id": session_id}), encoding="utf-8")
+        return str(path)
+
+    monkeypatch.setattr(batch_runner, "run_agent", agent)
+    if stage != "agent":
+        original = getattr(batch_runner, stage)
+
+        def fail_first(*args, **kwargs):
+            if stage == "convert_and_grade_sandbox":
+                # Grading can start after both trials have left the worker.
+                if "_t1_" in Path(args[1]).name:
+                    raise RuntimeError("conversion failed")
+            elif len(sessions) == 1 and (
+                stage != "inject_sandbox_files" or kwargs.get("grader")
+            ):
+                raise OSError("grader preparation failed")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(batch_runner, stage, fail_first)
+
+    batch_runner.run_batch(
+        _make_batch_args(tasks, trials=2),
+        lambda _: {"api_key": "k", "base_url": "u", "model": "m"},
+        lambda _: {"api_key": "k", "base_url": "u", "model_id": "m"},
+        lambda _: {},
+        run_task.discover_tasks,
+    )
+    saved, pending = batch_resume.load_resume_state(out, ["T001"], 2)
+    first, second = sorted((e["trial"] for e in saved), key=lambda t: t["trial"])
+    assert first["error"] and not first.get("trace_file")
+    assert second["passed"] and not pending["T001"]
+    assert batch_resume.load_resume_state(out, ["T001"], 2, retry_failed=True)[1] == {
+        "T001": [1]
+    }
+
+    mapping = json.loads((out / "session_map.json").read_text(encoding="utf-8"))
+    entries = {e["trial"]: e for e in mapping["entries"]}
+    assert set(entries) == ({2} if stage == "agent" else {1, 2})
+    for trial, entry in entries.items():
+        archive = out / entry["session_file"]
+        assert archive == Path((first, second)[trial - 1]["session_archive_file"])
+        assert (
+            json.loads(archive.read_text(encoding="utf-8"))["id"]
+            == entry["session_id"]
+            == sessions[trial - 1]
+        )
+
+
 def test_run_batch_resume_executes_only_remaining_tasks_and_merges_results(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -934,11 +1018,13 @@ def test_interrupted_batch_keeps_drained_grades_for_resume(
     assert trials[0]["task_score"] == 0.0 and not trials[0]["error"]
     assert trials[0]["input_tokens"] == 12 and trials[0]["output_tokens"] == 4
     session_map = json.loads((out / "session_map.json").read_text(encoding="utf-8"))
-    assert [e["trial"] for e in session_map["entries"]] == (
+    assert [e["trial"] for e in session_map["entries"]] == saved
+    assert [e["trial"] for e in session_map["entries"] if e["trace_file"]] == (
         [1] if count == 1 else [1, 3]
     )
     if 2 in saved:
         assert trials[1]["error"] == "grader offline"
+        assert (out / session_map["entries"][1]["session_file"]).is_file()
     if 3 in saved:
         assert trials[-1]["passed"]
 
