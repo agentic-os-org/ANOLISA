@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
 use ws_ckpt_common::backend::{
     BackendType, CreateAdmissionRefused, DiffError, EnvironmentStatus, GcResult, StorageBackend,
 };
@@ -482,24 +480,6 @@ async fn dispatcher_rejects_guarded_request_without_peer_context() {
 #[tokio::test]
 async fn listener_binds_kernel_peer_uid_for_guarded_round_trip() {
     let fixture = Fixture::new(false);
-    let cancel = CancellationToken::new();
-    let listener_state = fixture.state.clone();
-    let listener_cancel = cancel.clone();
-    let listener = tokio::spawn(async move {
-        crate::listener::run_listener(listener_state, listener_cancel).await
-    });
-
-    let mut client = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            match tokio::net::UnixStream::connect(&fixture.state.socket_path).await {
-                Ok(client) => break client,
-                Err(_) if listener.is_finished() => panic!("listener exited before accepting"),
-                Err(_) => tokio::task::yield_now().await,
-            }
-        }
-    })
-    .await
-    .expect("listener socket did not become ready");
     let request = Request::GuardedCheckpointV2 {
         ws_id: WS_ID.to_string(),
         expected_generation: fixture.backend.generation,
@@ -509,18 +489,7 @@ async fn listener_binds_kernel_peer_uid_for_guarded_round_trip() {
         metadata: None,
         pin: false,
     };
-    client
-        .write_all(&encode_frame(&request).expect("encode request"))
-        .await
-        .expect("send request");
-    let len = client.read_u32_le().await.expect("response length");
-    let mut payload = vec![0; len as usize];
-    client
-        .read_exact(&mut payload)
-        .await
-        .expect("response payload");
-    let response: Response = decode_payload(&payload).expect("decode response");
-    match response {
+    match crate::listener::exchange(&fixture.state, request).await {
         Response::GuardedCheckpointV2Ok { evidence } => {
             assert_eq!(evidence.caller_uid, nix::unistd::geteuid().as_raw());
             assert!(matches!(
@@ -530,9 +499,6 @@ async fn listener_binds_kernel_peer_uid_for_guarded_round_trip() {
         }
         other => panic!("expected guarded response, got {other:?}"),
     }
-
-    cancel.cancel();
-    listener.await.expect("listener task").expect("listener");
 }
 
 #[tokio::test]
