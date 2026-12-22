@@ -699,6 +699,35 @@ class TestHandleWsCkptConfig:
         assert result["success"] is False
         assert "positive integer" in result["error"]
 
+    @pytest.mark.parametrize(
+        "value",
+        ["1_0", "1__0", "_10", "10_", "١٠", "１０", "1 0", "1.0", "1e1", "--1", "+-1"],
+    )
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_maxSnapshotsNum_rejects_non_decimal_spellings(self, _ws, cmd, value: str) -> None:
+        result = json.loads(handle_ws_ckpt_config(
+            {"action": "update", "key": "maxSnapshotsNum", "value": value}
+        ))
+        assert result["success"] is False
+        assert "positive integer" in result["error"]
+        cmd.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [("+07", "7"), (" 7 ", "7"), (7, "7")],
+    )
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_maxSnapshotsNum_normalizes_decimal_forms(self, _ws, cmd, value, expected: str) -> None:
+        result = json.loads(handle_ws_ckpt_config(
+            {"action": "update", "key": "maxSnapshotsNum", "value": value}
+        ))
+        assert result["success"] is True
+        cmd.assert_called_once_with(
+            ["ws-ckpt", "config", "-w", "/ws", "--enable-auto-cleanup", "--auto-cleanup-keep", expected]
+        )
+
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
     def test_maxSnapshotsNum_zero(self, _):
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsNum", "value": "0"}))

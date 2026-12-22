@@ -578,6 +578,11 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
 
         if key == "maxSnapshotsNum":
             try:
+                # int() also accepts underscore separators and Unicode decimal
+                # digits. Tool input is a decimal integer string, not a Python
+                # literal, so validate the complete spelling before conversion.
+                if not re.fullmatch(r"\+?[0-9]+", value):
+                    raise ValueError
                 num = int(value)
                 if num < 1:
                     raise ValueError
