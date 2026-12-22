@@ -263,7 +263,8 @@ native removal authority. `repair` reconciles a scoped record with rpmdb or an
 interrupted journal. `repair` and `forget` match exact record names before
 package aliases. `forget` removes all records with the selected name in the
 selected scope. It leaves installed packages and files in place. A user-scoped
-`forget` cannot delete a visible system record.
+`forget` cannot delete a visible system record. If you select a custom system
+root with `--prefix`, the retry command in the permission error retains it.
 
 If an operation is pending, `forget` directs you to `repair`, even when an
 install failed before creating an installation record. Repair reconciles the

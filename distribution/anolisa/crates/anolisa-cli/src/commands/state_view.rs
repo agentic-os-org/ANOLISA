@@ -221,7 +221,7 @@ impl StateView {
             } else {
                 Err(non_writable_component_error(
                     self.writable.scope,
-                    root.scope,
+                    root,
                     command,
                     input,
                 ))
@@ -277,7 +277,7 @@ impl StateView {
         let root = roots[0];
         Err(non_writable_component_error(
             self.writable.scope,
-            root.scope,
+            root,
             command,
             input,
         ))
@@ -294,7 +294,7 @@ impl StateView {
             }
             return Err(non_writable_component_error(
                 self.writable.scope,
-                root.scope,
+                root,
                 command,
                 component,
             ));
@@ -306,7 +306,7 @@ impl StateView {
         }) {
             return Err(non_writable_component_error(
                 self.writable.scope,
-                record.scope(),
+                record.root,
                 command,
                 component,
             ));
@@ -405,18 +405,22 @@ impl StateView {
 
 fn non_writable_component_error(
     current_scope: StateScope,
-    record_scope: StateScope,
+    root: &ScopedStateRoot,
     command: &str,
     component: &str,
 ) -> CliError {
+    let retry = common::scoped_command(root.scope, command, Some(&root.layout.prefix));
     CliError::PermissionDenied {
         command: command.to_string(),
         reason: format!(
             "component '{component}' is {}-scope and read-only from the current {}-mode invocation",
-            record_scope.label(),
+            root.scope.label(),
             current_scope.label(),
         ),
-        hint: Some(scope_mutation_hint(record_scope, command)),
+        hint: Some(format!(
+            "run `{retry}` to mutate {} state",
+            root.scope.label()
+        )),
     }
 }
 
@@ -487,17 +491,6 @@ const fn scope_for_mode(mode: InstallMode) -> StateScope {
     match mode {
         InstallMode::User => StateScope::User,
         InstallMode::System => StateScope::System,
-    }
-}
-
-fn scope_mutation_hint(scope: StateScope, command: &str) -> String {
-    match scope {
-        StateScope::System => {
-            format!("run `sudo anolisa --install-mode system {command}` to mutate system state")
-        }
-        StateScope::User => {
-            format!("run `anolisa --install-mode user {command}` to mutate user state")
-        }
     }
 }
 

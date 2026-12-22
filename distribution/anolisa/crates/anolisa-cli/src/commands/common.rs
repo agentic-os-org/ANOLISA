@@ -16,8 +16,8 @@ use anolisa_core::{ComponentManifest, ObjectKind};
 use anolisa_platform::fs_layout::FsLayout;
 
 use crate::color::Palette;
-use crate::commands::state_view::{StateView, StateVisibility};
-use crate::context::{CliContext, InstallMode};
+use crate::commands::state_view::{StateScope, StateView, StateVisibility};
+use crate::context::CliContext;
 use crate::packaged;
 use crate::repo_config::{RepoConfig, RepoConfigProvisioning};
 use crate::response::CliError;
@@ -63,22 +63,18 @@ pub(crate) fn scoped_component_command(
     operation: &str,
     component: &str,
 ) -> String {
-    let mode = match scope {
-        InstallationScope::System => InstallMode::System,
-        InstallationScope::User { .. } => InstallMode::User,
+    let scope = match scope {
+        InstallationScope::System => StateScope::System,
+        InstallationScope::User { .. } => StateScope::User,
     };
-    scoped_component_command_for_mode(mode, operation, component, None)
+    scoped_command(scope, &format!("{operation} {component}"), None)
 }
 
-pub(crate) fn scoped_component_command_for_mode(
-    mode: InstallMode,
-    operation: &str,
-    component: &str,
-    prefix: Option<&Path>,
-) -> String {
-    match mode {
-        InstallMode::System => {
-            let command = format!("sudo anolisa --install-mode system {operation} {component}");
+/// Preserve the owning installation root when a diagnostic suggests a retry.
+pub(crate) fn scoped_command(scope: StateScope, command: &str, prefix: Option<&Path>) -> String {
+    match scope {
+        StateScope::System => {
+            let command = format!("sudo anolisa --install-mode system {command}");
             match prefix.filter(|prefix| *prefix != Path::new("/")) {
                 // Keep the lifecycle verb first for doctor's journal guard.
                 Some(prefix) => format!(
@@ -88,9 +84,7 @@ pub(crate) fn scoped_component_command_for_mode(
                 None => command,
             }
         }
-        InstallMode::User => {
-            format!("anolisa --install-mode user {operation} {component}")
-        }
+        StateScope::User => format!("anolisa --install-mode user {command}"),
     }
 }
 
@@ -1180,7 +1174,7 @@ mod tests {
     use anolisa_core::adapter::claim::{AdapterClaim, ClaimStatus, DriverPayload, OpenClawClaim};
     use anolisa_core::state::{InstalledObject, ObjectStatus, Ownership, SubscriptionScope};
 
-    use crate::commands::state_view::{ScopedStateRoot, StateScope, UnavailableStateRoot};
+    use crate::commands::state_view::{ScopedStateRoot, UnavailableStateRoot};
 
     #[test]
     fn remediation_commands_preserve_the_explicit_scope() {
@@ -1196,37 +1190,34 @@ mod tests {
 
     #[test]
     fn remediation_commands_preserve_only_custom_system_prefixes() {
-        for (mode, prefix, expected) in [
+        for (scope, prefix, expected) in [
             (
-                InstallMode::System,
+                StateScope::System,
                 None,
                 "sudo anolisa --install-mode system repair cosh",
             ),
             (
-                InstallMode::System,
+                StateScope::System,
                 Some(Path::new("/")),
                 "sudo anolisa --install-mode system repair cosh",
             ),
             (
-                InstallMode::System,
+                StateScope::System,
                 Some(Path::new("/opt/staging root")),
                 "sudo anolisa --install-mode system repair cosh --prefix '/opt/staging root'",
             ),
             (
-                InstallMode::System,
+                StateScope::System,
                 Some(Path::new("/opt/operator's ~staging")),
                 "sudo anolisa --install-mode system repair cosh --prefix '/opt/operator'\\''s ~staging'",
             ),
             (
-                InstallMode::User,
+                StateScope::User,
                 Some(Path::new("/opt/staging root")),
                 "anolisa --install-mode user repair cosh",
             ),
         ] {
-            assert_eq!(
-                scoped_component_command_for_mode(mode, "repair", "cosh", prefix),
-                expected,
-            );
+            assert_eq!(scoped_command(scope, "repair cosh", prefix), expected);
         }
     }
 

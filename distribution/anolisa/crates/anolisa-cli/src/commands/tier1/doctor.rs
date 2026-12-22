@@ -2717,11 +2717,7 @@ fn scoped_component_command_for_root(
     operation: &str,
     component: &str,
 ) -> String {
-    let mode = match scope {
-        StateScope::User => InstallMode::User,
-        StateScope::System => InstallMode::System,
-    };
-    common::scoped_component_command_for_mode(mode, operation, component, prefix)
+    common::scoped_command(scope, &format!("{operation} {component}"), prefix)
 }
 
 fn observed_adopt_command(component: &DoctorComponent) -> Option<String> {

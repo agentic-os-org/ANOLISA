@@ -236,7 +236,8 @@ sudo anolisa --install-mode system forget <component>
 authority。`repair` 协调指定 scope 的 record 与 rpmdb 或中断 journal。
 `repair` 和 `forget` 优先匹配完整的记录名称，再匹配软件包别名。
 `forget` 会删除所选作用域内该名称的全部记录，保留已安装的软件包和文件。
-在用户作用域执行 `forget` 无法删除可见的系统记录。
+在用户作用域执行 `forget` 无法删除可见的系统记录。如果用 `--prefix`
+指定了系统安装目录，权限错误中的重试命令会保留该目录。
 
 有 pending operation 时，即使安装尚未创建安装记录就失败，`forget` 也会
 引导先运行 `repair`。repair 会将 journal 与 rpmdb 协调；forget 不能丢弃
