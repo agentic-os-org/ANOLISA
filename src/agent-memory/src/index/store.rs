@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1147,6 +1148,17 @@ impl BM25Store {
         let mut stmt = self.conn.prepare("SELECT path FROM files")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let out: Vec<String> = rows.flatten().collect();
+        Ok(out)
+    }
+
+    /// Relative paths marked superseded in the index database (authoritative
+    /// even when on-disk frontmatter could not be updated or is absent).
+    pub fn superseded_paths(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM files WHERE COALESCE(is_superseded, 0) != 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let out = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
         Ok(out)
     }
 
@@ -3268,5 +3280,27 @@ mod tests {
             original,
             "unclosed frontmatter must not be modified"
         );
+    }
+
+    #[test]
+    fn superseded_paths_returns_only_superseded_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_note = tmp.path().join("facts").join("promoted").join("old.md");
+        let cur_note = tmp.path().join("facts").join("promoted").join("cur.md");
+        std::fs::create_dir_all(old_note.parent().unwrap()).unwrap();
+        std::fs::write(&old_note, "Old fact without frontmatter.\n").unwrap();
+        std::fs::write(&cur_note, "Current fact.\n").unwrap();
+
+        let mut s = open_store_at_mount(tmp.path()).unwrap();
+        s.upsert("facts/promoted/old.md", 0, 10, "old", None)
+            .unwrap();
+        s.upsert("facts/promoted/cur.md", 0, 10, "cur", None)
+            .unwrap();
+        s.supersede("facts/promoted/old.md", "01HNEWFACT").unwrap();
+
+        let superseded = s.superseded_paths().unwrap();
+        assert!(superseded.contains("facts/promoted/old.md"));
+        assert!(!superseded.contains("facts/promoted/cur.md"));
+        assert_eq!(superseded.len(), 1);
     }
 }
