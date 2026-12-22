@@ -12,7 +12,10 @@
 按[组件指南](index.md#安装)安装 Rust V2 CLI。默认 Linux 后端要求 Linux、非特权 user namespace，
 以及支持 `--bind-fd`、`--ro-bind-fd`、`--cap-add` 和 `--unshare-user` 的非 setuid 系统
 bubblewrap；支持发行版回移这些功能的版本。静态链接 `linux-sandbox` 须与 `agent-sec-cli`
-安装在同一目录。noexec 规则还要求递归 `mount_setattr` 可用。
+安装在同一目录。对于沙箱内可见的 `execution.deny_paths`，外层 helper 在启动
+bubblewrap 前创建私有用户命名空间和挂载命名空间，通过 `open_tree`、递归
+`mount_setattr` 和 `move_mount` 将指定路径及其子挂载设为 noexec。
+启动目标命令前，内层 helper 会在沙箱内核验这些绑定挂载。
 缺少前置条件时停止执行，不会退回宿主直接运行。
 
 如果 AppArmor 限制用户命名空间，系统的 bubblewrap 配置须允许创建命名空间。
@@ -20,7 +23,10 @@ bubblewrap；支持发行版回移这些功能的版本。静态链接 `linux-sa
 helper 才能继续。启动目标程序前，helper 仍会清空 ambient、effective、permitted
 和 inheritable 能力集。如果 AppArmor 拒绝 UID 映射或必要的 noexec 挂载，启动失败。
 
-Debian 打包者可为 `/usr/bin/linux-sandbox` 添加可选的 AppArmor 4 用户命名空间例外。
+在限制非特权用户命名空间的 Debian 主机上，使用 noexec 规则时需要允许外层
+`/usr/bin/linux-sandbox` 创建用户命名空间。如果报错 `cannot map noexec namespace UID`，
+请检查已加载的 AppArmor 配置和内核审计日志。Debian 打包者可按以下步骤暂存
+AppArmor 4 配置。
 此配置使用 `flags=(unconfined)`，仅显式指定 `userns,` 规则。
 将 `pkgdir` 设为软件包暂存根目录。在 `src/agent-sec-core` 目录运行
 `make stage-sandbox-apparmor PREFIX=/usr DESTDIR="$pkgdir"`。
@@ -169,7 +175,9 @@ Cedar 文件读写条件中的路径和程序字面量最多为 4,095 个 UTF-8 
 
 路径必须已经存在，是规范化的绝对路径，不使用通配符、点路径段或尾部 `/`，根目录 `/` 除外。
 文件路径选中单个对象，目录路径选中其子树。文件系统规则和例外路径合计最多 1,024 个边界，
-`execution.deny_paths` 最多接受 1,024 项。可在获准写入的目录内创建新文件。命令需要的程序、加载器、库、工作目录和
+`execution.deny_paths` 最多接受 1,024 项。Linux helper 展开规则后，noexec 挂载计划也最多包含
+1,024 条路径。不可读目录下因例外规则恢复可见的每个子树都可能单独计入上限。
+可在获准写入的目录内创建新文件。命令需要的程序、加载器、库、工作目录和
 数据都应在权限中声明，运行时不会自动补充授权。`/proc` 和 `/dev` 保留给 sandbox 基础设施，
 不能作为明确的规则目标。
 
