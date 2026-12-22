@@ -151,3 +151,44 @@ def test_unusable_manual_hint_does_not_abort_or_use_solution(runner, tmp_path, m
     for data in (b"bad\xff", b"broken\x00hint"):
         (task / "skill.md").write_bytes(data)
         assert agent._load_skill_hint() == ""
+
+
+def test_trial_opt_out_keeps_solution_out_of_prompt(runner, tmp_path, monkeypatch):
+    monkeypatch.setenv("DATASET_DIR", str(tmp_path))
+    monkeypatch.setenv("SKILL_FROM_SOLUTION", "1")
+    solution = tmp_path / "sample-task/solution/solve.sh"
+    solution.parent.mkdir(parents=True)
+    solution.write_text("echo reference-answer\n", encoding="utf-8")
+
+    def prompt(overrides):
+        agent = runner.OpenClawExternalAgent(extra_env=overrides)
+        agent._task_name = "sample-task"
+        agent._skill_hint = agent._load_skill_hint()
+        return agent._build_initial_instruction("task", "container")
+
+    assert "reference-answer" not in prompt({"SKILL_FROM_SOLUTION": "0"})
+    assert "reference-answer" not in prompt({"SKILL_FROM_SOLUTION": ""})
+    assert "reference-answer" in prompt({})
+
+
+def test_trial_dataset_and_opt_in_are_scoped_to_one_agent(runner, tmp_path, monkeypatch):
+    host = tmp_path / "host"
+    trial = tmp_path / "trial"
+    monkeypatch.setenv("DATASET_DIR", str(host))
+    monkeypatch.setenv("SKILL_FROM_SOLUTION", "0")
+    (host / "sample-task").mkdir(parents=True)
+    (host / "sample-task/skill.md").write_text("host hint", encoding="utf-8")
+    (trial / "sample-task/solution").mkdir(parents=True)
+    (trial / "sample-task/solution/solve.sh").write_text("echo trial-solution\n", encoding="utf-8")
+
+    agent = runner.OpenClawExternalAgent(
+        extra_env={"DATASET_DIR": str(trial), "SKILL_FROM_SOLUTION": "1"}
+    )
+    agent._task_name = "sample-task"
+    assert "trial-solution" in agent._load_skill_hint()
+    (trial / "sample-task/skill.md").write_text("trial hint", encoding="utf-8")
+    assert agent._load_skill_hint() == "trial hint"
+
+    other = runner.OpenClawExternalAgent()
+    other._task_name = "sample-task"
+    assert other._load_skill_hint() == "host hint"
