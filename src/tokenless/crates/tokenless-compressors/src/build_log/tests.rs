@@ -417,6 +417,125 @@ fn cargo_test_reduction_keeps_failure_and_summary() {
     assert_eq!(restored, input);
 }
 
+fn pytest_verbose_log(all_skipped: bool) -> String {
+    let mut log = String::new();
+    for index in 0..30 {
+        let status = if all_skipped || matches!(index, 10 | 20) {
+            "SKIPPED (requires PASSED status)"
+        } else {
+            "PASSED"
+        };
+        let percent = (index + 1) * 3;
+        log.push_str(&format!(
+            "tests/test_mod.py::test_{index:02} {status} [{percent:3}%]\n"
+        ));
+    }
+    log.push_str(if all_skipped {
+        "30 skipped in 0.12s\n"
+    } else {
+        "28 passed, 2 skipped in 0.12s\n"
+    });
+    log
+}
+
+#[test]
+fn pytest_verbose_skips_split_only_passing_runs() {
+    let input = pytest_verbose_log(false);
+    let store = InMemoryStore::new();
+    let outcome = BuildLogCompressor.compress(&input, Some(&store));
+
+    for line in input.lines().filter(|line| line.contains(" SKIPPED")) {
+        assert!(outcome.output.lines().any(|kept| kept == line), "{line}");
+    }
+    assert!(outcome.output.ends_with("28 passed, 2 skipped in 0.12s\n"));
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(outcome.metrics.omitted_lines, 16);
+    assert_eq!(
+        outcome
+            .output
+            .matches("6 passing test lines omitted")
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcome
+            .output
+            .matches("5 passing test lines omitted")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn pytest_verbose_consecutive_skips_remain_visible() {
+    let input = pytest_verbose_log(true);
+    let store = InMemoryStore::new();
+    let outcome = BuildLogCompressor.compress(&input, Some(&store));
+
+    assert_eq!(outcome.output, input);
+    assert!(outcome.operations.is_empty());
+}
+
+fn pytest_verbose_parameterized_pass_log() -> String {
+    let mut log = String::new();
+    for index in 0..30 {
+        let percent = (index + 1) * 3;
+        log.push_str(&format!(
+            "tests/test_mod.py::test_example[case {index}] PASSED [{percent:3}%]\n"
+        ));
+    }
+    log.push_str("30 passed in 0.12s\n");
+    log
+}
+
+#[test]
+fn pytest_verbose_parameterized_node_ids_still_compress() {
+    let input = pytest_verbose_parameterized_pass_log();
+    let store = InMemoryStore::new();
+    let outcome = BuildLogCompressor.compress(&input, Some(&store));
+
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(outcome.metrics.omitted_lines, 26);
+    assert_eq!(
+        outcome
+            .output
+            .matches("26 passing test lines omitted")
+            .count(),
+        1
+    );
+    assert!(
+        outcome
+            .output
+            .contains("tests/test_mod.py::test_example[case 0] PASSED")
+    );
+    assert!(
+        outcome
+            .output
+            .contains("tests/test_mod.py::test_example[case 29] PASSED")
+    );
+    assert!(outcome.output.ends_with("30 passed in 0.12s\n"));
+}
+
+#[test]
+fn pytest_verbose_literal_brackets_in_parameter_ids_still_compress() {
+    let mut input = String::new();
+    for index in 0..30 {
+        let percent = (index + 1) * 100 / 30;
+        input.push_str(&format!(
+            "pytest_literal_bracket_test.py::test_example[opening bracket [ case {index}] PASSED [{percent:3}%]\n"
+        ));
+    }
+    input.push_str("30 passed in 0.12s\n");
+    let store = InMemoryStore::new();
+    let outcome = BuildLogCompressor.compress(&input, Some(&store));
+
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(outcome.metrics.omitted_lines, 26);
+    assert_eq!(outcome.output.matches(" PASSED ").count(), 4);
+    assert!(outcome.output.contains("26 passing test lines omitted"));
+    assert!(outcome.output.ends_with("30 passed in 0.12s\n"));
+}
+
 #[test]
 fn pytest_quiet_progress_reduces_but_xpass_remains_visible() {
     let mut input = pytest_quiet_log(30);

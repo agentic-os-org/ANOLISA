@@ -80,6 +80,84 @@ fn dialects_assign_only_known_progress_to_routine_roles() {
 }
 
 #[test]
+fn pytest_verbose_skip_is_not_routine_progress() {
+    assert_eq!(
+        classify(
+            "tests/test_a.py::case SKIPPED [ 50%]",
+            BuildLogFormat::Pytest,
+            &HashSet::new(),
+            BuildLogMode::Success,
+        ),
+        LineRole::Unknown
+    );
+}
+
+#[test]
+fn pytest_skip_reason_containing_passed_is_not_a_passing_test() {
+    assert_eq!(
+        classify(
+            "tests/test_mod.py::test_00 SKIPPED (requires PASSED status) [  3%]",
+            BuildLogFormat::Pytest,
+            &HashSet::new(),
+            BuildLogMode::Success,
+        ),
+        LineRole::Unknown
+    );
+}
+
+#[test]
+fn pytest_parameterized_node_id_with_spaces_still_counts_as_passed() {
+    for line in [
+        "tests/test_mod.py::test_example[case 0] PASSED [  3%]",
+        "tests/test_mod.py::test_example[case 0] PASSED  [  3%]",
+        "tests/test_mod.py::test_example[✓] PASSED [  3%]",
+        "tests/test_mod.py::test_example[opening bracket [ case 0] PASSED  [  3%]",
+        "tests/test_mod.py::test_example[closing ] case 0] PASSED [  3%]",
+        "tests/test_mod.py::test_example[opening [ case 0] PASSED",
+    ] {
+        assert_eq!(
+            classify(
+                line,
+                BuildLogFormat::Pytest,
+                &HashSet::new(),
+                BuildLogMode::Success,
+            ),
+            LineRole::Routine(RoutineFamily::PytestPass),
+            "line: {line}"
+        );
+    }
+}
+
+#[test]
+fn pytest_outcome_scanner_fails_open_for_unknown_and_short_tails() {
+    let templates = HashSet::new();
+    for line in [
+        "foo::bar",
+        "foo::bar P",
+        "foo::bar PAS",
+        "foo::bar UNKNOWN",
+        "foo::bar[case PASSED here] [ 3%]",
+        "foo::bar[case PASSED (text)] SKIPPED (requires PASSED status) [  3%]",
+        "foo::bar[literal ] PASSED (text)] SKIPPED [  3%]",
+        "foo::bar[case PASSED [fake]] [  3%]",
+        "foo::bar PASSED [unrecognized]",
+        "foo::bar[case PASSED",
+        "foo::bar 未知",
+    ] {
+        assert_eq!(
+            classify(
+                line,
+                BuildLogFormat::Pytest,
+                &templates,
+                BuildLogMode::Success,
+            ),
+            LineRole::Unknown,
+            "line: {line}"
+        );
+    }
+}
+
+#[test]
 fn pytest_nonstandard_outcomes_remain_diagnostic() {
     let templates = HashSet::new();
     for line in [
