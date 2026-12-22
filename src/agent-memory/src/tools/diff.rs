@@ -1,7 +1,7 @@
 use std::os::fd::AsFd;
 use std::path::Path;
 
-use crate::audit::AuditEntry;
+use crate::audit::{AuditEntry, diff_audit_path};
 use crate::error::{MemoryError, Result};
 use crate::ns::paths::{relative_to_mount, resolve_path};
 use crate::safe_fs;
@@ -17,7 +17,7 @@ pub fn diff(svc: &MemoryService, path1: &str, path2: &str) -> Result<String> {
         Err(e) => {
             svc.audit_log(
                 AuditEntry::new(TOOL)
-                    .path(path1.to_string())
+                    .path(diff_audit_path(path1, path2))
                     .error(e.to_string()),
             );
             return Err(e);
@@ -28,7 +28,7 @@ pub fn diff(svc: &MemoryService, path1: &str, path2: &str) -> Result<String> {
         Err(e) => {
             svc.audit_log(
                 AuditEntry::new(TOOL)
-                    .path(path2.to_string())
+                    .path(diff_audit_path(path1, path2))
                     .error(e.to_string()),
             );
             return Err(e);
@@ -37,9 +37,10 @@ pub fn diff(svc: &MemoryService, path1: &str, path2: &str) -> Result<String> {
 
     let rel1 = relative_to_mount(&svc.mount, &r1);
     let rel2 = relative_to_mount(&svc.mount, &r2);
+    let audit_path = diff_audit_path(&rel1, &rel2);
 
-    let body1 = read_diff_input(svc, &rel1)?;
-    let body2 = read_diff_input(svc, &rel2)?;
+    let body1 = read_diff_input(svc, &rel1, &audit_path)?;
+    let body2 = read_diff_input(svc, &rel2, &audit_path)?;
     let mut options = diffy::DiffOptions::new();
     options
         .set_original_filename(rel1.clone())
@@ -63,7 +64,7 @@ pub fn diff(svc: &MemoryService, path1: &str, path2: &str) -> Result<String> {
                 let err = MemoryError::Other("diff formatter returned inconsistent headers".into());
                 svc.audit_log(
                     AuditEntry::new(TOOL)
-                        .path(format!("{rel1} <-> {rel2}"))
+                        .path(audit_path.clone())
                         .error(err.to_string()),
                 );
                 return Err(err);
@@ -74,23 +75,19 @@ pub fn diff(svc: &MemoryService, path1: &str, path2: &str) -> Result<String> {
 
     svc.audit_log(
         AuditEntry::new(TOOL)
-            .path(format!("{rel1} <-> {rel2}"))
+            .path(audit_path)
             .bytes(formatted.len() as u64),
     );
 
     Ok(formatted)
 }
 
-fn read_diff_input(svc: &MemoryService, rel: &str) -> Result<String> {
+fn read_diff_input(svc: &MemoryService, rel: &str, audit_path: &str) -> Result<String> {
     let rel_path = Path::new(rel);
     let meta = match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
         Ok(m) => m,
         Err(e) => {
-            svc.audit_log(
-                AuditEntry::new(TOOL)
-                    .path(rel.to_string())
-                    .error(e.to_string()),
-            );
+            svc.audit_log(AuditEntry::new(TOOL).path(audit_path).error(e.to_string()));
             return Err(e);
         }
     };
@@ -98,7 +95,7 @@ fn read_diff_input(svc: &MemoryService, rel: &str) -> Result<String> {
         let err = MemoryError::InvalidArgument(format!("'{rel}' is not a file"));
         svc.audit_log(
             AuditEntry::new(TOOL)
-                .path(rel.to_string())
+                .path(audit_path)
                 .error(err.to_string()),
         );
         return Err(err);
@@ -113,7 +110,7 @@ fn read_diff_input(svc: &MemoryService, rel: &str) -> Result<String> {
         ));
         svc.audit_log(
             AuditEntry::new(TOOL)
-                .path(rel.to_string())
+                .path(audit_path)
                 .error(err.to_string()),
         );
         return Err(err);
@@ -122,11 +119,7 @@ fn read_diff_input(svc: &MemoryService, rel: &str) -> Result<String> {
     match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel_path) {
         Ok(b) => Ok(b),
         Err(e) => {
-            svc.audit_log(
-                AuditEntry::new(TOOL)
-                    .path(rel.to_string())
-                    .error(e.to_string()),
-            );
+            svc.audit_log(AuditEntry::new(TOOL).path(audit_path).error(e.to_string()));
             Err(e)
         }
     }
@@ -189,5 +182,60 @@ mod tests {
         let patch = diff(&svc, "notes/a.md", "notes/b.md").unwrap();
         assert!(patch.contains("-line1"));
         assert!(patch.contains("+line2"));
+    }
+
+    #[test]
+    fn diff_audit_logs_same_pair_on_failure_and_success() {
+        let (_tmp, svc) = setup(64);
+        svc.write("notes/a.md", "line1\n", false).unwrap();
+
+        diff(&svc, "notes/a.md", "notes/b.md").unwrap_err();
+        std::fs::write(svc.mount.root.join("notes/b.md"), "line2\n").unwrap();
+        diff(&svc, "notes/a.md", "notes/b.md").unwrap();
+
+        let expected = diff_audit_path("notes/a.md", "notes/b.md");
+        let diff_entries: Vec<serde_json::Value> = svc
+            .session
+            .as_ref()
+            .unwrap()
+            .read_log()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|entry: &serde_json::Value| entry["tool"] == "mem_diff")
+            .collect();
+        assert_eq!(diff_entries.len(), 2);
+        assert_eq!(diff_entries[0]["ok"], false);
+        assert_eq!(diff_entries[0]["path"], expected);
+        assert_eq!(diff_entries[1]["ok"], true);
+        assert_eq!(diff_entries[1]["path"], expected);
+    }
+
+    #[test]
+    fn diff_audit_logs_same_pair_with_delimiter_in_filename() {
+        let (_tmp, svc) = setup(64);
+        let target = "notes/original <-> final.md";
+        svc.write("notes/a.md", "line1\n", false).unwrap();
+
+        diff(&svc, "notes/a.md", target).unwrap_err();
+        std::fs::write(svc.mount.root.join(target), "line2\n").unwrap();
+        diff(&svc, "notes/a.md", target).unwrap();
+
+        let expected = diff_audit_path("notes/a.md", target);
+        let diff_entries: Vec<serde_json::Value> = svc
+            .session
+            .as_ref()
+            .unwrap()
+            .read_log()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|entry: &serde_json::Value| entry["tool"] == "mem_diff")
+            .collect();
+        assert_eq!(diff_entries.len(), 2);
+        assert_eq!(diff_entries[0]["ok"], false);
+        assert_eq!(diff_entries[0]["path"], expected);
+        assert_eq!(diff_entries[1]["ok"], true);
+        assert_eq!(diff_entries[1]["path"], expected);
     }
 }
