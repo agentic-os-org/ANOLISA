@@ -63,6 +63,8 @@ def _load_yaml_simple(path: Path) -> dict:
             line = line.rstrip()
             if not line or line.startswith("#"):
                 continue
+            # Normalize quoted top-level keys without touching nested mappings.
+            line = re.sub(r"""^(['"])(\w+)\1[ \t]*:""", r"\2:", line)
             # Stop at nested structures (prompt:, tools:, services:, etc.)
             if re.match(r"^\w", line) and ":" in line:
                 key, _, value = line.partition(":")
