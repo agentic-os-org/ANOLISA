@@ -219,6 +219,8 @@ Skill 提示按优先级从高到低加载：
 | `DATASET_DIR` | `dataset` | 任务数据集目录路径（用于定位 `skill.md` / `solution/solve.sh`）。 |
 | `SKILL_FROM_SOLUTION` | `0` | 设为 `1` 启用从 `solution/solve.sh` 自动生成 skill 提示。 |
 
+Harbor 的 `--agent-env` 可覆盖宿主机的 `OPENCLAW_AGENT_ID` 和 `OPENCLAW_THINKING`。代理 ID 不区分大小写，以字母或数字开头，最多包含 64 个 ASCII 字母、数字、下划线或连字符。
+
 数值限制优先使用 Harbor 通过 `--agent-env` 传入的有效值，仅影响当前试验。无效值会回退到宿主机设置。
 
 ---

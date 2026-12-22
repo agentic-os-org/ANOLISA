@@ -246,6 +246,8 @@ When `SKILL_FROM_SOLUTION=1`, auto-parsing removes unquoted trailing shell comme
 | `DATASET_DIR` | `dataset` | Path to the task dataset directory (used to locate `skill.md` / `solution/solve.sh`). |
 | `SKILL_FROM_SOLUTION` | `0` | Set to `1` to enable auto-generated skill hints from `solution/solve.sh`. |
 
+Harbor `--agent-env` overrides the host values of `OPENCLAW_AGENT_ID` and `OPENCLAW_THINKING`. Agent IDs are case-insensitive, start with a letter or digit and accept up to 64 ASCII letters, digits, underscores or hyphens.
+
 For numeric limits, a valid Harbor `--agent-env` value takes precedence over the host environment for that trial only. Invalid overrides fall back to the host setting.
 
 ---
