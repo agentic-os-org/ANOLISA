@@ -116,9 +116,13 @@ def test_resume_keeps_pending_collision_after_completed_task(
     _task(tmp_path, "first", "task_id: T001\n")
     _task(tmp_path, "second", "task_id: t001\n")
     trace = tmp_path / "trace"
+    completed = {
+        "trial": 1, "passed": True, "task_score": 1.0, "wall_time_s": 1.0,
+        "completion": 1.0, "robustness": 1.0, "communication": 1.0, "safety": 1.0,
+    }
     batch_resume.write_batch_checkpoint(
         trace,
-        [{"task_id": "T001", "trial": {"trial": 1, "passed": True, "task_score": 1.0}}],
+        [{"task_id": "T001", "trial": completed}],
         task_meta={"T001": {"task_name": "first"}, "t001": {"task_name": "second"}},
         trials_per_task=1,
         chunk_size=1,
