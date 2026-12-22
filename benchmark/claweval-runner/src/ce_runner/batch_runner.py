@@ -481,6 +481,13 @@ def _run_batch(
             return
         atexit.unregister(_emergency_cleanup)
         _cleanup_done["done"] = True
+        # Executor shutdown waits for submitted grades, but it does not
+        # collect their results. Recover them while we still own the lock.
+        try:
+            if grade_futures:
+                _collect_completed(recovering=True)
+        except (KeyError, TypeError, ValueError) as exc:
+            log(f"[atexit-cleanup] invalid grading result: {exc}")
         try:
             _save_checkpoint()
             log("[atexit-cleanup] saved batch checkpoint")
@@ -518,12 +525,25 @@ def _run_batch(
 
     atexit.register(_emergency_cleanup)
 
-    def _collect_completed():
-        """Check for completed grade futures and log results."""
+    def _collect_completed(*, recovering: bool = False) -> None:
+        """Record completed grades, omitting progress output during cleanup."""
         nonlocal finished_count
         done_futs = [f for f in grade_futures if f.done()]
+        # An interrupt can land between recording an entry and retiring
+        # its future. Only the recovery pass needs to check for that gap.
+        recorded = set()
+        if recovering and done_futs:
+            recorded = {(e["task_id"], e["trial"]["trial"]) for e in batch_results}
         for fut in done_futs:
-            task_id, trial, timer, sid = grade_futures.pop(fut)
+            task_id, trial, timer, sid = grade_futures[fut]
+            if recovering:
+                if (task_id, trial) in recorded or fut.cancelled():
+                    continue
+                # A worker interruption has no grade. Do not re-raise it over
+                # the original failure or prevent saving other workers' grades.
+                failure = fut.exception()
+                if failure is not None and not isinstance(failure, Exception):
+                    continue
             try:
                 result = fut.result()
             except Exception as exc:
@@ -558,6 +578,9 @@ def _run_batch(
                     entry[field] = result[field]
             with results_lock:
                 batch_results.append({"task_id": task_id, "trial": entry})
+            del grade_futures[fut]
+            if recovering:
+                continue
 
             status = "PASS" if result["passed"] else "FAIL"
             if result.get("error"):
@@ -867,8 +890,8 @@ def _run_batch(
                     audit_data_path=exec_result.get("audit_data_path"),
                     dialogue=exec_result.get("dialogue"),
                 )
-                log(f"  >> grading {task_id} trial {trial}")
                 grade_futures[gfut] = (task_id, trial, timer, sid)
+                log(f"  >> grading {task_id} trial {trial}")
 
                 _collect_completed()
 

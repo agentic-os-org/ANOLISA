@@ -206,6 +206,12 @@ another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for
 the active batch to exit and retry. Use a filesystem that supports locking.
 
+If you interrupt a batch during grading, workers finish their submitted
+grades before the runner saves the emergency checkpoint. Resuming keeps
+those results, including valid zeros. Add `--retry-failed` to retry grader
+errors along with unfinished trials. This requires orderly shutdown and
+a successful checkpoint write.
+
 The runner reports `BATCH COMPLETE` after publishing the final checkpoint,
 results, session map and summary. Each JSON file is replaced atomically in
 UTF-8. This applies to individual files. A failed save can leave them at

@@ -809,6 +809,109 @@ def test_run_batch_missing_fixtures_check_only_inspects_pending_tasks(
     assert executed == [("T002_todo", 1)]
 
 
+@pytest.mark.parametrize(
+    ("interrupt_at", "saved", "missing", "retry"),
+    [
+        ("cleanup", [1, 2, 3], [], [2]),
+        ("submission", [1], [2, 3], [2, 3]),
+        ("worker", [1, 3], [2], [2]),
+    ],
+)
+def test_interrupted_batch_keeps_drained_grades_for_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt_at: str,
+    saved: list[int],
+    missing: list[int],
+    retry: list[int],
+) -> None:
+    tasks = tmp_path / "tasks"
+    _make_task_dir(tasks, "T001", "T001")
+    out = tmp_path / "traces"
+    out.mkdir()
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(out))
+    executed: list[tuple[str, int]] = []
+    _patch_batch_env(
+        monkeypatch,
+        executed_calls=executed,
+        setup_chunks=[],
+        gateway_calls=[],
+        score_by_call={("T001", 1): {"passed": False, "task_score": 0.0}},
+    )
+    grade = batch_runner.convert_and_grade_sandbox
+    release = threading.Event()
+    calls = 0
+
+    def delayed(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        assert release.wait(timeout=10)
+        calls += 1
+        if calls == 2:
+            if interrupt_at == "worker":
+                raise SystemExit("worker stopped")
+            raise RuntimeError("grader offline")
+        return {**grade(*args, **kwargs), "input_tokens": 12, "output_tokens": 4}
+
+    def interrupt() -> None:
+        release.set()
+        raise KeyboardInterrupt("stop batch")
+
+    def on_log(line: str) -> None:
+        if ">> grading T001 trial 1" in line:
+            interrupt()
+
+    args = _make_batch_args(tasks, trials=3)
+
+    def run() -> None:
+        batch_runner.run_batch(
+            args,
+            lambda _: {"model": "m", "base_url": "unused"},
+            lambda _: {"model_id": "m", "base_url": "unused"},
+            lambda _: {},
+            run_task.discover_tasks,
+        )
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(batch_runner, "convert_and_grade_sandbox", delayed)
+        if interrupt_at == "submission":
+            ctx.setattr(batch_runner, "log", on_log)
+        else:
+            ctx.setattr(
+                batch_runner, "kill_mcp_bridges", lambda *a: interrupt() if a else None
+            )
+        with pytest.raises(KeyboardInterrupt, match="stop batch"):
+            run()
+
+    # A single grading worker drains queued submissions in order on shutdown.
+    count = 1 if interrupt_at == "submission" else 3
+    assert calls == count
+    ckpt = json.loads(
+        (out / batch_resume.CHECKPOINT_FILENAME).read_text(encoding="utf-8")
+    )
+    assert ckpt["completed_runs"] == len(ckpt["entries"]) == len(saved)
+    (report,) = json.loads((out / "batch_results.json").read_text(encoding="utf-8"))
+    trials = report["trials"]
+    assert [trial["trial"] for trial in trials] == saved
+    assert trials[0]["task_score"] == 0.0 and not trials[0]["error"]
+    assert trials[0]["input_tokens"] == 12 and trials[0]["output_tokens"] == 4
+    session_map = json.loads((out / "session_map.json").read_text(encoding="utf-8"))
+    assert [e["trial"] for e in session_map["entries"]] == (
+        [1] if count == 1 else [1, 3]
+    )
+    if 2 in saved:
+        assert trials[1]["error"] == "grader offline"
+    if 3 in saved:
+        assert trials[-1]["passed"]
+
+    _, pending = batch_resume.load_resume_state(out, ["T001"], 3)
+    assert pending["T001"] == missing
+    args.resume_from = str(out)
+    args.retry_failed = True
+    executed.clear()
+    run()
+    assert executed == [("T001", trial) for trial in retry]
+
+
 def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
