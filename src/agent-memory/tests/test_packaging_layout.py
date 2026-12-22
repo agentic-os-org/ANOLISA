@@ -200,6 +200,9 @@ class PackagingLayout(unittest.TestCase):
             "/usr/bin/agent-memory",
         )
         self.assertIn("Environment=MEMORY_SESSION_DIR=%t/anolisa/sessions/%i", unit)
+        self.assertIn("Environment=MEMORY_MOUNT_STRATEGY=userland", unit.splitlines())
+        self.assertIn("SystemCallFilter=@system-service", unit.splitlines())
+        self.assertIn("RestrictNamespaces=user mnt", unit.splitlines())
         config = (self.destination / "usr/share/custom/agent-memory/default.toml").read_text()
         self.assertIn('base_dir = "~/.anolisa/memory"', config)
         adapter = self.destination / "usr/share/custom/adapters/agent-memory"

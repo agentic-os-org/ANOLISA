@@ -600,9 +600,16 @@ Every file open is anchored at the mount root via kernel `openat2(RESOLVE_BENEAT
 
 | Strategy | When | Behavior |
 |------|------|------|
-| `userland` (default) | any environment | mount is just a directory; sandbox enforced by `openat2` |
+| `userland` | any environment | mount is just a directory; sandbox enforced by `openat2` |
 | `userns` | Linux ≥ 4.6 with unprivileged user namespace | `unshare` into a new user+mount namespace, mount a private tmpfs, then bind-mount the backing dir; host-side processes can't see `/mnt/memory/<ns>/` |
-| `auto` | runtime probe | try `userns`; fall back to `userland` on any error |
+| `auto` (CLI default) | runtime probe | try `userns` and fall back to `userland` on recoverable errors |
+
+The optional `anolisa-memory@.service` user unit sets
+`MEMORY_MOUNT_STRATEGY=userland`. Its syscall filter can stop the `auto`
+probe with `SIGSYS` before fallback. The unit uses the backing directory
+directly. It requires a writable memory directory and a client connected
+to stdin and stdout. For a stdio MCP client, let the client launch
+`agent-memory serve` directly.
 
 ### Version control
 
