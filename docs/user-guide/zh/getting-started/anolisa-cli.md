@@ -235,8 +235,9 @@ sudo anolisa --install-mode system forget <component>
 
 `adopt` 将已有 system RPM 记录为 delegated-adopted，不取得 native removal
 authority。`repair` 协调指定 scope 的 record 与 rpmdb 或中断 journal。
-`forget` 只删除所选 scope 的记录，绝不执行 package 或 owned-file 删除；
-user scope 的 forget 不能删除只是在视图中可见的 system 记录。
+`repair` 和 `forget` 优先匹配完整的记录名称，再匹配软件包别名。
+`forget` 会删除所选作用域内该名称的全部记录，保留已安装的软件包和文件。
+在用户作用域执行 `forget` 无法删除可见的系统记录。
 
 有 pending operation 时，即使安装尚未创建安装记录就失败，`forget` 也会
 引导先运行 `repair`。repair 会将 journal 与 rpmdb 协调；forget 不能丢弃

@@ -263,9 +263,10 @@ sudo anolisa --install-mode system forget <component>
 
 `adopt` records an existing system RPM as delegated-adopted without claiming
 native removal authority. `repair` reconciles a scoped record with rpmdb or an
-interrupted journal. `forget` removes only the record in the selected scope and
-never performs package or owned-file removal; a user-scoped forget cannot
-delete a visible system record.
+interrupted journal. `repair` and `forget` match exact record names before
+package aliases. `forget` removes all records with the selected name in the
+selected scope. It leaves installed packages and files in place. A user-scoped
+`forget` cannot delete a visible system record.
 
 If an operation is pending, `forget` directs you to `repair`, even when an
 install failed before creating an installation record. Repair reconciles the
