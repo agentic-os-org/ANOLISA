@@ -1,19 +1,24 @@
 """Exercise tool admission through the public SDK Task and a shared ABI mapping."""
 
 import asyncio
+import errno
+import json
+import os
+import platform
+import struct
+import tempfile
+import threading
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
-import errno
-import json
 from pathlib import Path
 from runpy import run_path
-import threading
 from unittest.mock import Mock, call, patch
 
 from aw_sdk import AwError, Instance, Task
 from aw_sdk.scope_watch import ScopeWatch
 from aw_sdk.session_carrier import SessionCarrier, SessionIdentity
+from aw_sdk.sight_session_writer import SessionKeyIdentity, SightSessionWriter
 from tid_carrier_fixture import CarrierCase
 
 
@@ -58,6 +63,118 @@ class ToolTests(CarrierCase):
 
     def run_a(self, function, *args, **kwargs):
         return self.carrier.run_tool(self.tasks["a"], "a", "epoch-a", function, *args, **kwargs)
+
+    def test_sight_v3_dispatch_and_cleanup(self) -> None:
+        table = self.enterContext(tempfile.TemporaryFile())
+        table.truncate(1024 * 64)
+        fd = table.fileno()
+        instance = "00000000-0000-4000-8000-000000000010"
+        status = {"instance_id": instance, "carrier_abi": 3}
+        handoff = [3, 1024, 64, status]
+        binding = {"instance_id": instance, "aw_instance_id": "root"}
+
+        if platform.machine() != "x86_64":
+            with self.assertRaisesRegex(AwError, "architecture"):
+                SightSessionWriter(fd, handoff, **binding)
+            return
+        with self.assertRaisesRegex(AwError, "invalid_map"):
+            SightSessionWriter(fd, handoff, **binding)
+        binding["test_file"] = True
+        for row in ([2, 1024, 64], [3, 1024, 16], [3, 1024, 1024], [3, 1, 64]):
+            with self.assertRaisesRegex(AwError, "invalid_abi"):
+                SightSessionWriter(fd, [*row, status], **binding)
+        with self.assertRaisesRegex(AwError, "invalid_abi"):
+            old = [3, 1024, 64, {**status, "carrier_abi": 2}]
+            SightSessionWriter(fd, old, **binding)
+        for change in (
+            {"instance_id": "00000000-0000-4000-8000-000000000011"},
+            {"aw_instance_id": " "},
+        ):
+            with self.assertRaisesRegex(AwError, "binding_mismatch"):
+                SightSessionWriter(fd, handoff, **{**binding, **change})
+
+        with os.fdopen(os.dup(fd), "r+b") as source:
+            write = SightSessionWriter(source.fileno(), handoff, **binding)
+        self.addCleanup(write.close)
+        other = SightSessionWriter(fd, handoff, **binding)
+        self.addCleanup(other.close)
+        a = SessionKeyIdentity("root", "a")
+        first = "5dacff4e83e89fd25a28950a1d0264079d74fb55b466e48631571c805a7e0525"
+        second = "7e3ec8be1127acb1d2d4144efcd6a952071fef7dd949ff738264a8cd453314ef"
+
+        def check(version: int, digest: str = "") -> None:
+            tid = threading.get_native_id()
+            row = os.pread(fd, 64, (tid % 1024) * 64)
+            owner = (os.getpid() << 32) | tid if digest else 0
+            flag = int(bool(digest))
+            self.assertEqual(
+                struct.unpack("=QQ32sIIQ", row),
+                (version, owner, bytes.fromhex(digest) or bytes(32), flag, flag, 0),
+            )
+
+        def outer() -> None:
+            check(2, first)
+            with self.assertRaisesRegex(AwError, "collision"):
+                other(a)
+            with self.assertRaisesRegex(AwError, "busy"):
+                write.close()
+            with self.assertRaisesRegex(AwError, "collision"):
+                write(None)
+            check(2, first)
+            write.run_tool_sync(self.tasks["b"], "文é", check, 4, second)
+            check(6, first)
+            raise LookupError("tool failed")
+
+        def run() -> None:
+            for invalid in ("", " ", "a\0b", "a\nb", "é" * 129, "\ud800"):
+                with self.assertRaisesRegex(AwError, "binding_mismatch"):
+                    write(a._replace(session_key=invalid))
+            with self.assertRaisesRegex(AwError, "binding_mismatch"):
+                write(a._replace(instance_id="elsewhere"))
+            with self.assertRaisesRegex(AwError, "binding_mismatch"):
+                write(SessionIdentity("root", "a", "epoch-1"))
+            with self.assertRaisesRegex(AwError, "unacknowledged"):
+                write.run_tool_sync(None, "a", self.fail)
+            with self.assertRaisesRegex(AwError, "unsupported_tool"):
+                write.run_tool_sync(self.tasks["a"], "a", asyncio.sleep)
+            check(0)
+            with self.assertRaisesRegex(LookupError, "tool failed"):
+                write.run_tool_sync(self.tasks["a"], "a", outer)
+            check(8)
+            other(a._replace(session_key="a "))
+            with self.assertRaisesRegex(AwError, "collision"):
+                other.run_tool_sync(self.tasks["b"], "b", self.fail)
+            check(
+                10, "ac2c6fe8402c647a6d160a355aeaccc895a4883220f49284a61e615cda0616dc"
+            )
+            other(None)
+            check(12)
+            for version, key, digest in (
+                (
+                    14,
+                    "\ufeff",
+                    "b71762868d0e5db66f5c3d1b5f4d4cae38820b931b3c83a7828fba17f4589b82",
+                ),
+                (
+                    18,
+                    "é" * 128,
+                    "8dbd2cf3fd7f08dce67e428df897d2229cf0f05755acc6106ebd88902d2641bb",
+                ),
+            ):
+                write.run_tool_sync(self.tasks["a"], key, check, version, digest)
+            check(20)
+            offset = (threading.get_native_id() % 1024) * 64
+            for seq in (13, 2**64 - 2):
+                os.pwrite(fd, struct.pack("=Q", seq), offset)
+                with self.assertRaisesRegex(AwError, "invalid_sequence"):
+                    write(a)
+                check(seq)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(run).result(timeout=5)
+        write.close()
+        with self.assertRaisesRegex(AwError, "closed"):
+            write(a)
 
     def test_direct_identity_on_a_runtime_owned_thread(self):
         self.registry.unlink()

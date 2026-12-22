@@ -670,6 +670,59 @@ SDK 在本地计算 SHA-256，AW 仅收到
 `(local_tgid << 32) | local_tid`，三个字段均非空。使用写入端 PID 命名空间的进程和线程编号。
 允许访问前，读取端还需按生效策略核验身份和代次。表项仅表示执行身份，宿主提供策略和读取端。
 
+### 发布 AgentSight v3 身份摘要
+
+在 Linux x86_64 上联调候选 ABI 时，可使用源码中的可选写入器。
+已发布的 0.3.1 SDK 尚未提供此写入器。宿主为每次会话生命周期提供唯一键，
+向策略下发端和工具派发端传递同一个键。排队任务保留原键。重建会话时使用新键。
+
+1. 由可信启动器核验接收方、PID 命名空间、实例、Map ID 和数组规格。
+   使用带 `BPF_F_MMAPABLE` 的可写数组，键为 32 位，共 1,024 项，每项 64 字节。
+   通过私有通道交付设有 close-on-exec 的 FD 和 `[3, 1024, 64, status]`。
+   要求 `status.carrier_abi = 3`。工作进程只需能建立共享读写映射。
+   即使数组大小相同，写入器也会拒绝 v2 交付。
+2. 从可信登记数据取得预期的 AgentSight 实例 UUID 和 AW 实例 ID。
+   Python 从 `aw_sdk.sight_session_writer` 导入 `SightSessionWriter`。
+   Node.js 重新[编译原生扩展](../providers/sec-core.md)，
+   从 `@anolisa/aw-sdk/tid-carrier` 导入 `createSightSessionWriter`。
+
+   ```python
+   writer = SightSessionWriter(fd, handoff, instance_id=sight_id, aw_instance_id=aw_id)
+   ```
+
+   ```js
+   const writer = createSightSessionWriter(fd, handoff, {
+     instanceId: sightId, awInstanceId: awId,
+   });
+   ```
+
+3. 构造完成后关闭借出的 FD。确认映射成功后再回执。等待该会话的授权生效。
+   在实际执行线程上使用已确认的 SDK 任务和原键调用同步工具。
+
+   ```python
+   result = writer.run_tool_sync(task, session_key, operation)
+   ```
+
+   ```js
+   const result = writer.runToolSync(task, sessionKey, operation);
+   ```
+
+4. 确认嵌套调用结束后恢复外层标记，最外层调用结束后清空表项。
+   恢复失败时停用该工作线程。全部调用结束后执行 `writer.close()`。
+
+会话键必须包含非空白字符，不能带控制字符，UTF-8 编码最长 256 字节。
+写入器依次拼接 `agentsight/session-carrier/v3`、一个 NUL 字节和会话键的
+UTF-8 原始字节，再计算 SHA-256。`a` 的摘要为
+`5dacff4e83e89fd25a28950a1d0264079d74fb55b466e48631571c805a7e0525`。
+仅在布局测试中使用 `test_file=True` 或 `testFile: true`，传入权限为 0600、
+大小为 65,536 字节的私有文件。该文件没有防护能力。
+
+自行管理发布与恢复的宿主可以直接调用写入器。Python 从写入器模块导入
+`SessionKeyIdentity` 并传入 `SessionKeyIdentity(aw_id, session_key)`，
+JavaScript 传入 `{ instanceId: awId, sessionKey }`。用 `None` 或 `null` 清除标记。
+每次操作前确认写入成功。写入器拒绝槽位冲突，也拒绝在线程带标记时切换发布方式。
+宿主负责确认策略就绪并将身份传递到各执行线程。
+
 ## 安装与连接
 
 1. 在应用目录安装核心候选 tarball，并按需安装所用的可选框架适配包：

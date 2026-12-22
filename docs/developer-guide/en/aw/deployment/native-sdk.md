@@ -880,6 +880,66 @@ and three nonempty fields. Use IDs in the writer's PID namespace. Check
 the identity and epoch against active policy before allowing access. A table
 entry reports execution identity only. The host supplies the policy and reader.
 
+### Publish an AgentSight v3 digest
+
+Use this optional writer from the source checkout to test the candidate ABI
+on Linux x86_64. The published 0.3.1 SDKs lack this writer. The host supplies
+one unique key per session lifetime to both policy submission and tool dispatch.
+Keep the original key on queued work. Use a new key when a session is recreated.
+
+1. Have the trusted launcher verify the recipient, PID namespace, instance,
+   map ID and array shape. Require a writable `BPF_F_MMAPABLE` array with
+   a 32-bit key and 1,024 entries of 64 bytes. Transfer the close-on-exec FD
+   and `[3, 1024, 64, status]` through a private channel. Require
+   `status.carrier_abi = 3`. The worker only needs shared read/write mapping
+   access. A v2 handoff fails even when the array has the same size.
+2. Supply the expected AgentSight instance UUID and the AW instance ID from
+   trusted registration data. In Python, import `SightSessionWriter` from
+   `aw_sdk.sight_session_writer`. In Node.js, rebuild the
+   [native addon](../providers/sec-core.md) and import
+   `createSightSessionWriter` from `@anolisa/aw-sdk/tid-carrier`.
+
+   ```python
+   writer = SightSessionWriter(fd, handoff, instance_id=sight_id, aw_instance_id=aw_id)
+   ```
+
+   ```js
+   const writer = createSightSessionWriter(fd, handoff, {
+     instanceId: sightId, awInstanceId: awId,
+   });
+   ```
+
+3. Close the borrowed FD after construction. Acknowledge delivery only after
+   successful mapping. Wait for the matching authorization to take effect.
+   Use the acknowledged SDK task and original key to run a synchronous tool
+   on its execution thread.
+
+   ```python
+   result = writer.run_tool_sync(task, session_key, operation)
+   ```
+
+   ```js
+   const result = writer.runToolSync(task, sessionKey, operation);
+   ```
+
+4. Check that the nested call restores its caller's marker and the outermost
+   call clears the row. Retire the worker on a failed restore. Drain calls
+   and close the writer with `writer.close()`.
+
+The writer accepts a nonblank UTF-8 key of up to 256 bytes without control
+characters. It hashes `agentsight/session-carrier/v3`, one NUL byte and the
+exact UTF-8 key with SHA-256. The digest for `a` is
+`5dacff4e83e89fd25a28950a1d0264079d74fb55b466e48631571c805a7e0525`.
+For layout tests only, `test_file=True` or `testFile: true` accepts a private
+0600 file of 65,536 bytes. This file provides no enforcement.
+
+Hosts that manage publication and restoration can call the writer directly
+with Python `SessionKeyIdentity(aw_id, session_key)` from the writer module
+or JavaScript `{ instanceId: awId, sessionKey }`. Clear with `None` or `null`.
+Require a successful write before each operation. The writer rejects a
+collision and any change of publication mode while the thread is marked.
+The host owns policy readiness and propagation to each execution thread.
+
 ## Install and connect
 
 1. Install the core candidate tarball and only the optional framework adapter

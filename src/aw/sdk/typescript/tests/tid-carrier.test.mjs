@@ -288,6 +288,95 @@ if (!isMainThread) {
       run(() => check(1));
     });
 
+    await t.test("Sight v3 publishes the dispatch digest and restores nested calls", async (t) => {
+      const { createSightSessionWriter } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
+      const file = join(root, "digest");
+      const tid = nativeTid();
+      writeFileSync(file, Buffer.alloc(1024 * 64), { mode: 0o600 });
+      const fd = openSync(file, "r+");
+      const instanceId = "00000000-0000-4000-8000-000000000010";
+      const binding = { instanceId, awInstanceId: "root" };
+      const status = { instance_id: instanceId, carrier_abi: 3 };
+      const handoff = [3, 1024, 64, status];
+      let write, other;
+      try {
+        if (process.arch !== "x64") {
+          assert.throws(() => createSightSessionWriter(fd, handoff, binding), { code: "tid_carrier_bpf_architecture" });
+          return;
+        }
+        assert.throws(() => createSightSessionWriter(fd, handoff, binding), { code: "tid_carrier_invalid_map" });
+        binding.testFile = true;
+        for (const row of [[2, 1024, 64], [3, 1024, 16], [3, 1024, 1024], [3, 1, 64]])
+          assert.throws(() => createSightSessionWriter(fd, [...row, status], binding), { code: "tid_carrier_invalid_abi" });
+        const old = [3, 1024, 64, { ...status, carrier_abi: 2 }];
+        assert.throws(() => createSightSessionWriter(fd, old, binding), { code: "tid_carrier_invalid_abi" });
+        for (const delta of [{ instanceId: instanceId.slice(0, -1) + "1" }, { awInstanceId: " " }])
+          assert.throws(() => createSightSessionWriter(fd, handoff, { ...binding, ...delta }),
+            { code: "tid_carrier_binding_mismatch" });
+        write = createSightSessionWriter(fd, handoff, binding);
+        t.after(write.close);
+        other = createSightSessionWriter(fd, handoff, binding);
+        t.after(other.close);
+      } finally {
+        closeSync(fd);
+      }
+      const a = { instanceId: "root", sessionKey: "a" };
+      const first = "5dacff4e83e89fd25a28950a1d0264079d74fb55b466e48631571c805a7e0525";
+      const second = "7e3ec8be1127acb1d2d4144efcd6a952071fef7dd949ff738264a8cd453314ef";
+      const check = (version, digest) => {
+        const row = readFileSync(file).subarray(index * 64, (index + 1) * 64);
+        const expected = Buffer.alloc(64);
+        expected.writeBigUInt64LE(BigInt(version));
+        if (digest) {
+          expected.writeBigUInt64LE((BigInt(process.pid) << 32n) | BigInt(tid), 8);
+          expected.write(digest, 16, "hex");
+          expected.writeUInt32LE(1, 48);
+          expected.writeUInt32LE(1, 52);
+        }
+        assert.deepEqual(row, expected);
+      };
+      const error = new Error("tool failed");
+      for (const sessionKey of ["", " ", "a\0b", "a\nb", "é".repeat(129), "\ud800"])
+        assert.throws(() => write({ ...a, sessionKey }), { code: "tid_carrier_binding_mismatch" });
+      assert.throws(() => write({ ...a, instanceId: "elsewhere" }), { code: "tid_carrier_binding_mismatch" });
+      assert.throws(() => write({ instanceId: "root", sessionId: "a", sessionEpoch: "epoch-1" }),
+        { code: "tid_carrier_binding_mismatch" });
+      assert.throws(() => write.runToolSync(null, "a", assert.fail), { code: "tid_carrier_session_unacknowledged" });
+      assert.throws(() => write.runToolSync(task, "a", async () => {}), { code: "tid_carrier_unsupported_tool" });
+      assert.throws(() => write.runToolSync(task, "a", assert.fail, "extra"), { code: "tid_carrier_unsupported_tool" });
+      check(0);
+      assert.throws(() => write.runToolSync(task, "a", () => {
+        check(2, first);
+        assert.throws(() => other(a), { code: "tid_carrier_slot_collision" });
+        assert.throws(write.close, { code: "tid_carrier_busy" });
+        assert.throws(() => write(null), { code: "tid_carrier_slot_collision" });
+        check(2, first);
+        write.runToolSync(task, "文é", () => check(4, second));
+        check(6, first);
+        throw error;
+      }), (e) => e === error);
+      check(8);
+      other({ ...a, sessionKey: "a " });
+      assert.throws(() => other.runToolSync(task, "b", assert.fail), { code: "tid_carrier_slot_collision" });
+      check(10, "ac2c6fe8402c647a6d160a355aeaccc895a4883220f49284a61e615cda0616dc");
+      other(null);
+      check(12);
+      write.runToolSync(task, "\ufeff", () =>
+        check(14, "b71762868d0e5db66f5c3d1b5f4d4cae38820b931b3c83a7828fba17f4589b82"));
+      write.runToolSync(task, "é".repeat(128), () =>
+        check(18, "8dbd2cf3fd7f08dce67e428df897d2229cf0f05755acc6106ebd88902d2641bb"));
+      check(20);
+      const table = readFileSync(file);
+      for (const seq of [13n, 2n ** 64n - 2n]) {
+        table.writeBigUInt64LE(seq, index * 64);
+        writeFileSync(file, table, { flag: "r+" });
+        assert.throws(() => write(a), { code: "tid_carrier_invalid_sequence" });
+        check(seq);
+      }
+      write.close();
+      assert.throws(() => write(a), { code: "tid_carrier_closed" });
+    });
+
     await t.test("direct identities survive nesting and reject lossy writes", async (t) => {
       const { createSessionWriter } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
       const file = join(root, "direct");
