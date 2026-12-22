@@ -522,3 +522,44 @@ def test_meta_only_assistant_text_outranks_generic_log_metadata(runner: Any) -> 
     parse = runner.OpenClawExternalAgent._parse_openclaw_response
     assert parse(warning, json.dumps(reply)) == reply
     assert parse(warning, "") == json.loads(warning)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires an executable CLI stub")
+def test_trial_profile_paths_reach_cli_and_retry(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".openclaw-fixture").mkdir()
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", str(tmp_path / "host"))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("OPENCLAW_NO_OUTPUT_TIMEOUT", "10")
+    cli = tmp_path / "openclaw"
+    cli.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+log = Path(__file__).with_name("calls")
+first = not log.exists()
+with log.open("a") as out:
+    print(json.dumps([os.getenv(k) for k in (
+        "OPENCLAW_STATE_DIR", "OPENCLAW_CONFIG_PATH", "TRIAL_TAG"
+    )]), file=out)
+if first:
+    print("no stdout for 1s (likely API hang)", file=sys.stderr)
+    sys.exit(1)
+print('{{"meta":{{"aborted":true}}}}')
+""",
+        encoding="utf-8",
+    )
+    cli.chmod(0o700)
+    overrides = {"OPENCLAW_CONFIG_PATH": str(tmp_path / "shared.json"), "TRIAL_TAG": "ok"}
+    agent = runner.OpenClawExternalAgent(extra_env=overrides)
+    agent._profile_name = "fixture"
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    profile = Path(result["openclaw_profile_dir"])
+    assert profile != tmp_path / ".openclaw-fixture"
+    calls = (tmp_path / "calls").read_text().splitlines()
+    expected = [str(profile), str(profile / "openclaw.json"), "ok"]
+    assert [json.loads(line) for line in calls] == [expected, expected]
+    assert os.environ["OPENCLAW_STATE_DIR"] == str(tmp_path / "host")
+    assert agent._extra_env == overrides

@@ -190,6 +190,8 @@ OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout
 
 每次试验都使用新建的 `~/.openclaw-<profile>` 目录。如果根据 Harbor 会话 ID 生成的路径已被占用，运行器会保留原路径，为本次试验分配独立的配置目录。运行结束后，可在试验元数据的 `openclaw_profile_dir` 字段中查看实际路径。
 
+运行器为每次代理调用设置 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH`，覆盖宿主机和 Harbor 传入的同名路径，确保重试使用同一份试验文件。
+
 ### 自动 skill 提示
 
 Skill 提示按优先级从高到低加载：

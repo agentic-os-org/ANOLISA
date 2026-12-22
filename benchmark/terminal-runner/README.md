@@ -217,6 +217,8 @@ propagating cancellation. A call still queued for a worker is skipped.
 
 Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived from the Harbor session ID is already in use, the runner leaves that path untouched and allocates a unique profile. Check `openclaw_profile_dir` in the trial metadata to locate the files after a run.
 
+The runner sets `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` for each agent call, overriding inherited paths and Harbor overrides so retries use the same trial files.
+
 ### Auto-skill
 
 Skill hints are loaded per-task (highest priority first):
