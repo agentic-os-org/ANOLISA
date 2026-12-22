@@ -338,6 +338,86 @@ def test_scan_code_carries_a_large_source_from_stdin(daemon) -> None:
     assert "ok" in json.loads(completed.stdout)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Exactly the frame size: the raw-byte bound passes it, the encoded
+        # request envelope does not.
+        "a" * 4194304,
+        # 2.4 MB of quotes doubles under JSON escaping.
+        '"' * 2_400_000,
+    ],
+    ids=["exact-frame-size", "json-escaped"],
+)
+def test_scan_code_rejects_an_undeliverable_stdin_source_locally(
+    daemon, source: str
+) -> None:
+    completed = daemon.cli(
+        "scan-code", "--stdin", "--language", "python", input_text=source
+    )
+
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    assert completed.stderr == (
+        "agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit\n"
+    )
+
+
+_BUSINESS_FRAME_BYTES = 4 * 1024 * 1024
+
+
+def _scan_request_bytes(source: str) -> int:
+    # The serialized DaemonRequest plus its terminating LF, as the transport
+    # measures it. Field order and the explicit null match serde on the wire.
+    request = json.dumps(
+        {
+            "method": "action.code_scan",
+            "params": {
+                "code": source,
+                "language": "python",
+                "rules": None,
+                "mode": "regex",
+            },
+        },
+        separators=(",", ":"),
+    )
+    return len(request.encode()) + 1
+
+
+def _source_that_fills_the_business_frame() -> str:
+    overhead = _scan_request_bytes("")
+    return "a" * (_BUSINESS_FRAME_BYTES - overhead)
+
+
+_EXACT_FRAME_SOURCE = _source_that_fills_the_business_frame()
+assert _scan_request_bytes(_EXACT_FRAME_SOURCE) == _BUSINESS_FRAME_BYTES
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Encodes to exactly the frame size: the largest deliverable request.
+        _EXACT_FRAME_SOURCE,
+        # Doubles under JSON escaping yet stays within the frame.
+        '"' * 1_500_000,
+    ],
+    ids=["exact-frame-size", "json-escaped"],
+)
+def test_scan_code_delivers_a_source_that_fills_the_business_frame(
+    daemon, source: str
+) -> None:
+    assert len(source.encode()) < _BUSINESS_FRAME_BYTES
+    assert _scan_request_bytes(source) <= _BUSINESS_FRAME_BYTES
+
+    completed = daemon.cli(
+        "scan-code", "--stdin", "--language", "python", input_text=source
+    )
+
+    assert completed.returncode in (0, 1), completed.stderr
+    assert completed.stderr == ""
+    assert "ok" in json.loads(completed.stdout)
+
+
 def test_scan_code_preserves_a_hit_above_the_argv_limit(daemon, tmp_path) -> None:
     # One giant comment line keeps the source above the argv limit without
     # spreading it across many lines, so this exercises the CLI channel rather
