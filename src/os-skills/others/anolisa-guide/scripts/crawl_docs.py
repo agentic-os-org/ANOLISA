@@ -54,7 +54,9 @@ def _sanitize_redirect_for_log(target_url: str) -> str:
             return "<redirect target>"
         if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
             return "<redacted redirect target>"
-        host_raw = parts.hostname.split("%", 1)[0]
+        if "%" in parts.hostname:
+            return "<redacted redirect target>"
+        host_raw = parts.hostname
         host = f"[{host_raw}]" if ":" in host_raw else host_raw
         port = f":{parts.port}" if parts.port is not None else ""
         return f"{parts.scheme}://{host}{port}{parts.path}"
@@ -82,7 +84,10 @@ def _validate_redirect_target(target_url: str) -> None:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            raise ValueError(f"Redirect target resolution failed: {safe_target}") from None
         addresses = [ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos]
         if not addresses:
             raise ValueError(f"Redirect target resolved to no addresses: {safe_target}")
@@ -124,7 +129,10 @@ def get_page_content(url, final_urls=None):
                         f"Redirect HTTP {status_code} missing Location header for "
                         f"{_sanitize_redirect_for_log(current_url)}"
                     )
-                next_url = urljoin(current_url, location)
+                try:
+                    next_url = urljoin(current_url, location)
+                except ValueError:
+                    raise ValueError("Unsafe redirect target (malformed URL)") from None
                 _validate_redirect_target(next_url)
                 current_url = next_url
                 continue

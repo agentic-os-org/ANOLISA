@@ -135,6 +135,10 @@ class CrawlDocsRedirectValidationTests(unittest.TestCase):
             f"{user_marker}:{pass_marker}@docs.example.com/page",
             f"https://[fe80::1%{user_marker}:{pass_marker}]/admin",
             f"https://[::1%25{user_marker}:{pass_marker}]/admin",
+            f"https://[{user_marker}:{pass_marker}%25zone]/admin",
+            f"https://[%25{user_marker}:{pass_marker}]/admin",
+            f"https://{user_marker}%25{pass_marker}.example/admin",
+            f"https://[bad{user_marker}:{pass_marker}/admin",
             f"https://docs.example.com:{user_marker}:{pass_marker}/page",
         ]
         for target in credentialed_targets:
