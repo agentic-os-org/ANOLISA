@@ -259,6 +259,18 @@ class RequiredAuditError(RuntimeError):
     """A mock service could not provide evidence for a required action."""
 
 
+def _required_audit_services(task: dict) -> set[str]:
+    # ExpectedAction.required defaults to True in claw-eval. A service can
+    # supply evidence for both optional and required actions.
+    return {
+        action["service"]
+        for action in task.get("expected_actions") or []
+        if isinstance(action, dict)
+        and isinstance(action.get("service"), str)
+        and action.get("required", True)
+    }
+
+
 def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     """Fetch audit data from all mock services declared in task.yaml.
 
@@ -267,15 +279,7 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     the converter hits the correct audit endpoint. Raise RequiredAuditError
     when a live request fails for a service with a required action.
     """
-    # ExpectedAction.required defaults to True in claw-eval. A service can
-    # supply evidence for both optional and required actions.
-    required = {
-        action["service"]
-        for action in task.get("expected_actions") or []
-        if isinstance(action, dict)
-        and isinstance(action.get("service"), str)
-        and action.get("required", True)
-    }
+    required = _required_audit_services(task)
     audit_data = {}
     services = task.get("services") or []
 
@@ -824,6 +828,9 @@ def convert_session_to_trace(
 
     # 4. Fetch audit data from mock services (or use preloaded data)
     if preloaded_audit_data is not None:
+        for service in sorted(_required_audit_services(task)):
+            if not isinstance(preloaded_audit_data.get(service), dict):
+                raise RequiredAuditError(f"Missing required audit object for {service}")
         audit_data = preloaded_audit_data
     else:
         audit_data = fetch_audit_data(task, port_offset=mock_port_offset)

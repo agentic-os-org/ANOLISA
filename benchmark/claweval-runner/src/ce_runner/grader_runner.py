@@ -238,6 +238,11 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
 
     _validate_single_trial(_existing, start.trace_id)
 
+    # Standalone regrades need the same evidence as the original conversion.
+    for action in getattr(task, "expected_actions", ()):
+        if action.required and not isinstance(audit_data.get(action.service), dict):
+            raise ValueError(f"Missing required audit object for {action.service}")
+
     # The sandbox returns -1 for a command timeout under HTTP 200.
     # Other negative return codes indicate termination by a signal.
     # Completed checks may legitimately return a positive exit status.

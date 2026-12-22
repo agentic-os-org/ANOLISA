@@ -865,3 +865,27 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
     assert captured_cmd[captured_cmd.index("--judge-model") + 1] == expected_model
     assert captured_cmd[captured_cmd.index("--judge-base-url") + 1] == expected_url
     assert captured_cmd[captured_cmd.index("--judge-api-key") + 1] == expected_key
+
+
+def test_missing_required_audit_stops_regrade_before_judge(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grader_env.task.expected_actions = [
+        SimpleNamespace(service="calendar", required=True),
+        SimpleNamespace(service="mail", required=False),
+    ]
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    audits = {"calendar": {"created_events": []}}
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    assert len(grader_env.grade_calls) == 1
+
+    audits.clear()
+    with pytest.raises(ValueError, match="calendar"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+
+    assert grader_env.judge_inits == []
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
