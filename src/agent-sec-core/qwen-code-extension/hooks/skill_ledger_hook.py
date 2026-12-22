@@ -26,7 +26,6 @@ _INIT_TIMEOUT_SECONDS = 3
 _DEFAULT_POLICY = "ask"
 _HOOK_ENABLED = env_flag_enabled("SKILL_LEDGER_HOOK_ENABLED", True)
 _LEDGER_STATUSES = frozenset({"pass", "none", "drifted", "warn", "deny", "tampered"})
-_MAX_FRONTMATTER_LINES = 128
 _ENV_VAR_PATTERN = re.compile(r"\$(?:(\w+)|{([^}]+)})", flags=re.ASCII)
 
 
@@ -154,7 +153,7 @@ def _frontmatter_disables_model(value: str) -> bool | None:
 
 
 def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
-    """Read bounded metadata needed to identify one model-visible Skill."""
+    """Read frontmatter metadata needed to identify one model-visible Skill."""
     try:
         with skill_file.open(encoding="utf-8-sig") as stream:
             if stream.readline().strip() != "---":
@@ -162,10 +161,7 @@ def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
             name: str | None = None
             description_present = False
             disable_model_invocation = False
-            for _ in range(_MAX_FRONTMATTER_LINES):
-                line = stream.readline()
-                if not line:
-                    return None
+            for line in stream:
                 stripped = line.strip()
                 if stripped == "---":
                     if name is None or not description_present:

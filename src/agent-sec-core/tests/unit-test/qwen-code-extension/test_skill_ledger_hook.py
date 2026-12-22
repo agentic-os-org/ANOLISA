@@ -952,3 +952,92 @@ def test_error_payload_cannot_hide_behind_unmanaged(monkeypatch, capsys):
     diagnostic = capsys.readouterr().err
     assert '"code":"show_failed"' in diagnostic
     assert "private failure" not in diagnostic
+
+
+@pytest.mark.parametrize("padding_lines", (135, 500, 2000))
+def test_frontmatter_metadata_supports_more_than_128_lines(
+    tmp_path: Path, padding_lines: int
+) -> None:
+    skill_file = tmp_path / "SKILL.md"
+    padding = "# metadata padding\n" * padding_lines
+    skill_file.write_text(
+        f"---\n{padding}name: long-skill\n"
+        "description: long frontmatter skill\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+
+    assert skill_ledger_hook._skill_frontmatter_metadata(skill_file) == (
+        "long-skill",
+        False,
+    )
+
+
+def test_long_frontmatter_honors_disable_model_invocation(tmp_path: Path) -> None:
+    skill_file = tmp_path / "SKILL.md"
+    padding = "# metadata padding\n" * 140
+    skill_file.write_text(
+        f"---\n{padding}name: hidden-long-skill\ndescription: desc\n"
+        "disable-model-invocation: true\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+
+    assert skill_ledger_hook._skill_frontmatter_metadata(skill_file) == (
+        "hidden-long-skill",
+        True,
+    )
+
+
+def test_unclosed_long_frontmatter_returns_none(tmp_path: Path) -> None:
+    skill_file = tmp_path / "SKILL.md"
+    padding = "# metadata padding\n" * 150
+    skill_file.write_text(
+        f"---\n{padding}name: unclosed-skill\ndescription: desc\n",
+        encoding="utf-8",
+    )
+
+    assert skill_ledger_hook._skill_frontmatter_metadata(skill_file) is None
+
+
+def test_block_mode_denies_drifted_skill_with_long_frontmatter(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    skill_dir = project / ".qwen" / "skills" / "long-drifted"
+    skill_dir.mkdir(parents=True)
+    padding = "# metadata padding\n" * 140
+    (skill_dir / "SKILL.md").write_text(
+        f"---\n{padding}name: long-drifted\n"
+        "description: long frontmatter skill\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SKILL_LEDGER_MODE", "block")
+    monkeypatch.setattr(skill_ledger_hook, "_HOOK_ENABLED", True)
+    monkeypatch.setattr(
+        skill_ledger_hook,
+        "_supported_skill_bases",
+        lambda _cwd: [project / ".qwen" / "skills"],
+    )
+    monkeypatch.setattr(
+        skill_ledger_hook,
+        "_read_disabled_skill_names",
+        lambda *_args: frozenset(),
+    )
+    monkeypatch.setattr(skill_ledger_hook, "_ensure_keys", lambda *_args: True)
+    monkeypatch.setattr(
+        skill_ledger_hook,
+        "_show_skill",
+        lambda *_args: {
+            "managed": True,
+            "latestStatus": "drifted",
+            "message": "baseline drift detected",
+        },
+    )
+
+    output, stderr = _run_main(monkeypatch, capsys, _event("long-drifted", cwd=project))
+
+    assert stderr == ""
+    decision = output["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert decision["permissionDecisionReason"].startswith("Skill Ledger [drifted]")
