@@ -542,6 +542,11 @@ skillfs validate --package /path/to/package --format json
 该命令校验 Agent Plugins 1.0 manifest，发现有效的 skill 和 MCP server 配置，并输出诊断。
 校验过程离线运行，包文件保持原样。MCP 校验仅检查配置，不启动 server 或连接端点。
 
+当 `skills/` 下的链接指向该目录或其祖先目录时，SkillFS 会报告 `skip-skill`。
+如果直接子目录为空且目录名是有效的 UTF-8 字符串，SkillFS 也会报告 `skip-skill`，
+指出缺少 `SKILL.md`。缺少 `SKILL.md` 的非空目录可能存放共享资源，SkillFS 会忽略这些目录。
+同级的有效 skill 仍可使用。
+
 stdio 服务的 `env` 键名不能为空，也不能包含 `=` 或 NUL。SkillFS 保留
 `PLUGIN_ROOT` 和 `PLUGIN_DATA`。如果键名违反这些规则，SkillFS 会跳过该服务，
 并在 `diagnostics` 中指出对应的键。

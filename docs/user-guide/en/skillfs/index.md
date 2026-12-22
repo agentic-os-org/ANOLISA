@@ -615,6 +615,12 @@ MCP server configurations, and reports diagnostics. It runs offline and leaves
 the package files untouched. MCP validation checks configuration without
 starting servers or connecting to endpoints.
 
+SkillFS reports `skip-skill` for a link under `skills/` that resolves to
+`skills/` or one of its ancestors. It also reports a missing `SKILL.md` in
+an empty direct child directory with a UTF-8 name. A nonempty directory
+without `SKILL.md` can hold shared resources, so SkillFS ignores it.
+Valid sibling skills remain available.
+
 For stdio servers, each `env` key must be nonempty and must exclude `=` and NUL.
 SkillFS reserves `PLUGIN_ROOT` and `PLUGIN_DATA`. If a key violates these rules,
 SkillFS skips that server and reports the key in `diagnostics`.
