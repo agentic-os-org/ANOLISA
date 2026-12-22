@@ -1038,10 +1038,14 @@ clone_repo() {
                 autostash_ref="$(git stash list -1 --format=%H --grep-reflog="$stash_name$")"
             fi
 
-            git fetch origin
-            git checkout "$BRANCH"
-            local pull_status=0
-            git pull --ff-only origin "$BRANCH" || pull_status=$?
+            local update_status=0
+            git fetch origin || update_status=$?
+            if [ "$update_status" -eq 0 ]; then
+                git checkout "$BRANCH" || update_status=$?
+            fi
+            if [ "$update_status" -eq 0 ]; then
+                git pull --ff-only origin "$BRANCH" || update_status=$?
+            fi
 
             # Checkout may already have changed the manifest even if pull
             # failed. Record it before a conflicting stash can abort the update.
@@ -1056,8 +1060,12 @@ clone_repo() {
                     mkdir -p venv/.hermes-deps-pending
                 fi
             fi
-            if [ "$pull_status" -ne 0 ]; then
-                return "$pull_status"
+            if [ "$update_status" -ne 0 ]; then
+                if [ -n "$autostash_ref" ]; then
+                    log_warn "Update failed; your local changes are preserved in git stash."
+                    log_info "Restore manually with git stash apply --index $autostash_ref"
+                fi
+                return "$update_status"
             fi
 
             if [ -n "$autostash_ref" ]; then
