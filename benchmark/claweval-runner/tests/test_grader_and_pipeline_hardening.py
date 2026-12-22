@@ -94,8 +94,9 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     modules["claw_eval.graders.llm_judge"].LLMJudge = FakeLLMJudge
     modules["claw_eval.models.scoring"].compute_task_score = lambda value: 0.85
     modules["claw_eval.models.scoring"].is_pass = lambda value: True
+    task = SimpleNamespace(task_id="T001", env_snapshot_commands=[])
     modules["claw_eval.models.task"].TaskDefinition = SimpleNamespace(
-        from_yaml=lambda path: SimpleNamespace(task_id="T001")
+        from_yaml=lambda path: task
     )
     modules["claw_eval.trace.reader"].load_trace = lambda path: (
         SimpleNamespace(trace_id="trace-1", task_id="T001"),
@@ -114,6 +115,7 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     spec.loader.exec_module(module)
     return SimpleNamespace(
         module=module,
+        task=task,
         judge_inits=judge_inits,
         grade_calls=grade_calls,
         scores=scores,
@@ -213,6 +215,122 @@ def test_normalize_judge_config_prefers_model_id_and_handles_none_key(
         "base_url": "",
         "api_key": "",
     }
+
+
+@pytest.mark.parametrize("error", ["/exec returned HTTP 503", ""])
+def test_snapshot_command_error_preserves_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, error: str
+) -> None:
+    grader_env.task.env_snapshot_commands = ["count", "verify"]
+    snapshot = {"cmd:count": {"stdout": "11"}, "cmd:verify": {"stdout": "ok"}}
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    # A transport exception can have an empty message.
+    snapshot["cmd:verify"] = {"error": error}
+    with pytest.raises(RuntimeError, match="snapshot command 2"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+
+    assert not grader_env.judge_inits
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+def test_completed_snapshot_command_can_report_missing_output(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grader_env.task.env_snapshot_commands = ["verify"]
+    snapshot = {
+        "cmd:verify": {"exit_code": 1, "stdout": "", "stderr": "missing output"},
+        "file:output": {"error": "File not found"},
+        "cmd:unrelated": {"error": "unavailable"},
+    }
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+
+
+def test_judge_init_failure_preserves_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    def unavailable(**kwargs: Any) -> None:
+        raise ValueError("invalid client URL")
+
+    monkeypatch.setattr(module, "LLMJudge", unavailable)
+    with pytest.raises(RuntimeError, match="initialize.*judge"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize("method", ["evaluate", "evaluate_actions", "evaluate_visual"])
+@pytest.mark.parametrize("raises", [False, True])
+def test_grader_cannot_publish_partial_judge_scores(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    raises: bool,
+) -> None:
+    module = grader_env.module
+    outcomes = iter([None, SimpleNamespace(score=0.0)])
+
+    def evaluate(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = next(outcomes)
+        if result is None and raises:
+            raise TimeoutError("unavailable")
+        return result
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        # Task graders can absorb a failed dimension and score the rest.
+        try:
+            getattr(judge, method)("prompt", rubric="test")
+        except TimeoutError:
+            pass
+        assert getattr(judge, method)("prompt", rubric="test").score == 0
+        return grader_env.scores
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    monkeypatch.setattr(module.LLMJudge, method, evaluate, raising=False)
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    with pytest.raises(RuntimeError, match=method):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert sample_trace.read_bytes() == saved
+
+
+def test_real_zero_judge_score_keeps_call_log(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = grader_env.module
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        grader_env.scores.completion = judge.evaluate().score
+        return grader_env.scores
+
+    monkeypatch.setattr(
+        module.LLMJudge,
+        "evaluate",
+        lambda self: SimpleNamespace(score=0.0),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    last = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["scores"]["completion"] == 0.0
+    assert last["judge_calls"] == [{"model_id": "test"}]
 
 
 def test_grade_trace_skips_llm_judge_when_config_empty(

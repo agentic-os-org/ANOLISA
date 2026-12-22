@@ -1,8 +1,8 @@
 import { isUtf8 } from "node:buffer";
-import { accessSync, constants, mkdirSync, realpathSync, rmdirSync, statSync } from "fs";
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, rmdirSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { delimiter, dirname, isAbsolute, join } from "path";
-import { isWorkspacePathSelector, runCrontab } from "./commands.js";
+import { runCrontab } from "./commands.js";
 
 const CRON_RE = /^\S+(?:[ \t]+\S+){4}$/;
 const LINE_BREAK_RE = /[\n\r]/;
@@ -19,8 +19,21 @@ export const LOCK_DIR = join(
 );
 const SYNC_RETRIES = 3;
 
-function trimCronPadding(expr: string): string {
+export function trimCronPadding(expr: string): string {
   return expr.replace(/^[ \t]+|[ \t]+$/g, "");
+}
+
+export function dedupeCronSchedules(schedules: string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const entry of schedules) {
+    const normalized = trimCronPadding(entry);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      unique.push(normalized);
+    }
+  }
+  return unique;
 }
 
 function scheduleIndex(schedules: string[], expr: string): number {
@@ -42,6 +55,10 @@ const CRON_JOB = /^[ \t]*(?:[^\s#=]+[ \t]+){5}('(?:[^']|'\\''|'"'"')*'|[\w@%+=:,
 
 function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+function quoteShellPath(value: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : shellQuote(value);
 }
 
 function physicalCwd(): string | null {
@@ -82,12 +99,22 @@ function resolveCronBinary(): string | null {
   return null;
 }
 
+// Mirrors the CLI's generated-ID grammar: ws- plus six lowercase hex digits,
+// optionally a u32 collision suffix without leading zeros (ws-abc123-2).
+const WS_ID_RE = /^ws-[0-9a-f]{6}(?:-(0|[1-9][0-9]*))?$/;
+
+function isGeneratedWsId(workspace: string): boolean {
+  const match = WS_ID_RE.exec(workspace);
+  if (match === null) return false;
+  const suffix = match[1];
+  return suffix === undefined || Number(suffix) <= 0xffffffff;
+}
+
 // Match the CLI's selector in the plugin's cwd, before cron changes it.
 function cronWorkspace(workspace: string): string | null {
   // Match Rust's Unicode whitespace check. JS trim() misses U+0085 (NEL).
   if (!/\P{White_Space}/u.test(workspace)) return null;
-  const isId = workspace.startsWith("ws-") && !isWorkspacePathSelector(workspace);
-  if (isAbsolute(workspace) || isId) return workspace;
+  if (isAbsolute(workspace) || isGeneratedWsId(workspace)) return workspace;
   const cwd = physicalCwd();
   if (cwd === null) return null;
   if (workspace === ".") return cwd;
@@ -144,19 +171,42 @@ function formatOsError(error: unknown): string {
 }
 
 function formatLockTimeoutError(lockPath: string): string {
+  const quotedPath = quoteShellPath(lockPath);
   return (
     `Timed out acquiring cron lock directory ${lockPath}: another sync may ` +
     "be running or a previous holder exited without releasing it. Confirm " +
-    `no live holder process is running, then run \`rmdir ${lockPath}\`.`
+    `no live holder process is running, then run \`rmdir ${quotedPath}\`.`
   );
 }
 
+function formatLockObstructionError(lockPath: string, kind: string): string {
+  const quotedPath = quoteShellPath(lockPath);
+  return (
+    `Timed out acquiring cron lock directory ${lockPath}: the path is occupied ` +
+    `by a ${kind}, not a directory. Confirm no live holder process is running, ` +
+    `then remove it with \`rm ${quotedPath}\`.`
+  );
+}
+
+function lockPathObstructionKind(lockPath: string): string | null {
+  try {
+    const info = lstatSync(lockPath);
+    if (info.isDirectory()) return null;
+    if (info.isSymbolicLink()) return "symbolic link";
+    if (info.isFile()) return "regular file";
+    return "non-directory entry";
+  } catch {
+    return null;
+  }
+}
+
 function formatLockOsError(lockPath: string, osError: string): string {
+  const quotedPath = quoteShellPath(lockPath);
   return (
     `Failed to create cron lock directory ${lockPath} (${osError}). ` +
     "Check parent directory permissions and filesystem state; if a stale " +
     "lock directory exists after confirming no live holder process is " +
-    `running, run \`rmdir ${lockPath}\`.`
+    `running, run \`rmdir ${quotedPath}\`.`
   );
 }
 
@@ -190,10 +240,13 @@ async function withLock(
         return { ok: false, lockError };
       }
       if (waited >= maxWait) {
+        const obstructionKind = lockPathObstructionKind(LOCK_DIR);
         const lockError: CronLockError = {
           kind: "timeout",
           lockPath: LOCK_DIR,
-          message: formatLockTimeoutError(LOCK_DIR),
+          message: obstructionKind
+            ? formatLockObstructionError(LOCK_DIR, obstructionKind)
+            : formatLockTimeoutError(LOCK_DIR),
         };
         if (options?.diagnostics) options.diagnostics.lockError = lockError;
         if (!options?.suppressLockWarning) {
@@ -350,7 +403,7 @@ export class CrontabManager {
       const lines = await readCrontab();
       if (lines === null) return false;
       const kept = lines.filter((l) => !matchesWorkspace(l, workspace, target));
-      for (const s of schedules) {
+      for (const s of dedupeCronSchedules(schedules)) {
         kept.push(buildCronLine(target, s, binary));
       }
       return writeCrontab(kept);

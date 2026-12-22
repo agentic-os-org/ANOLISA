@@ -159,8 +159,8 @@ impl PdpRuntime {
         &self,
         input: &OsAuthorizationRequest,
     ) -> Result<(Projection, Vec<ScopedAdvice>), PdpError> {
-        let command = request::invocation(input, &self.schema, true)?;
-        let executable = request::invocation(input, &self.schema, false)?;
+        let command = request::invocation(input, self.schema, true)?;
+        let executable = request::invocation(input, self.schema, false)?;
         let mut advice = Vec::new();
         let command = self.policy.evaluate(&command)?;
         let executable = self.policy.evaluate(&executable)?;

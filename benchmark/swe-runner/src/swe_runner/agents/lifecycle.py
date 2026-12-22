@@ -44,12 +44,26 @@ class PreparedAgentRun:
 
     def cleanup(self) -> None:
         """Run cleanup callbacks in reverse registration order."""
+        pending_interrupt: BaseException | None = None
         while self.cleanup_callbacks:
             callback = self.cleanup_callbacks.pop()
             try:
                 callback()
             except Exception:
-                logger.exception("AGENT_CLEANUP_FAILED instance=%s", self.instance.instance_id)
+                try:
+                    logger.exception("AGENT_CLEANUP_FAILED instance=%s", self.instance.instance_id)
+                except Exception:
+                    pass
+                except BaseException as exc:
+                    if pending_interrupt is None:
+                        pending_interrupt = exc
+            except BaseException as exc:
+                if pending_interrupt is None:
+                    pending_interrupt = exc
+                with suppress(BaseException):
+                    logger.exception("AGENT_CLEANUP_FAILED instance=%s", self.instance.instance_id)
+        if pending_interrupt is not None:
+            raise pending_interrupt
 
     def cleanup_after_abort(self) -> None:
         """Release remaining resources without replacing an existing execution exception."""

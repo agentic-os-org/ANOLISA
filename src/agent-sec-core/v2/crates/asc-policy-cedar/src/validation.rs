@@ -4,21 +4,21 @@ use asc_policy_types::Validate;
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::cedar::CedarPolicySource;
 use cedar_policy::pst::{Clause, Expr, Policy};
-use cedar_policy::{PolicySet, ValidationMode, ValidationWarning, Validator};
+use cedar_policy::{PolicySet, ValidationMode, ValidationWarning};
 use unicode_width::UnicodeWidthChar;
 
-use crate::{CedarError, advice::Advice, http, schema::load_schema};
+use crate::{CedarError, advice::Advice, http, schema::validator};
 
 pub(super) fn parse_and_validate(
     source: &CedarPolicySource,
 ) -> Result<(PolicySet, Vec<ValidationWarning>), CedarError> {
     PolicySource::Cedar(source.clone()).validate()?;
     check_source_budget(&source.text)?;
-    let schema = load_schema(&source.schema)?;
+    let validator = validator(&source.schema)?;
     let policies: PolicySet = source.text.parse().map_err(Box::new)?;
     check_subset(&policies)?;
 
-    let validation = Validator::new(schema).validate(&policies, ValidationMode::Strict);
+    let validation = validator.validate(&policies, ValidationMode::Strict);
     // The SDK reports action applicability as a warning; admission rejects it.
     let rejected_warnings: Vec<_> = validation
         .validation_warnings()

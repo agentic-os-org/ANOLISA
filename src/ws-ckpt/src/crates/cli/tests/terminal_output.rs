@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, escape_terminal_text, ErrorCode, GuardedRollbackEvidenceV2,
+    decode_payload, encode_frame, escape_terminal_text, CleanupRetention, ConfigReport,
+    EffectivePolicy, ErrorCode, GlobalPolicySnapshot, GuardedRollbackEvidenceV2,
     GuardedRollbackOutcomeV2, GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response,
-    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
+    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy,
     GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
@@ -39,6 +40,41 @@ fn run_cli(socket_dir: &SocketDir, args: &[&str], responses: Vec<Response>) -> O
     let output = run_cli_with_input(socket_dir, args, responses, None);
     assert!(output.status.success(), "{output:?}");
     output
+}
+
+fn reload_config_ok() -> Response {
+    Response::ReloadConfigOk {
+        config: ConfigReport {
+            mount_path: "/tmp/mount".into(),
+            socket_path: "/tmp/ckpt.sock".into(),
+            log_level: "info".into(),
+            auto_cleanup: true,
+            auto_cleanup_keep: CleanupRetention::Count(20),
+            auto_cleanup_interval_secs: 86_400,
+            health_check_interval_secs: 300,
+            img_size: 30,
+            img_max_percent: 40.0,
+        },
+        file: None,
+    }
+}
+
+fn workspace_policy_ok() -> Response {
+    Response::WorkspacePolicyOk {
+        ws_id: "ws-demo".into(),
+        effective: EffectivePolicy {
+            auto_cleanup: true,
+            auto_cleanup_keep: CleanupRetention::Count(7),
+        },
+        local: WorkspacePolicy {
+            auto_cleanup: Some(true),
+            auto_cleanup_keep: Some(CleanupRetention::Count(7)),
+        },
+        global: GlobalPolicySnapshot {
+            auto_cleanup: true,
+            auto_cleanup_keep: CleanupRetention::Count(20),
+        },
+    }
 }
 
 fn run_cli_with_input(
@@ -133,6 +169,63 @@ fn run_cli_with_stdin(
     drop(listener);
     std::fs::remove_file(socket).unwrap();
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn reload_failure_is_nonzero_and_escapes_diagnostics() {
+    let dir = SocketDir::new();
+    let output = run_cli_with_stdin(
+        &dir,
+        &["reload"],
+        vec![Response::Error {
+            code: ErrorCode::InternalError,
+            message: "ws-demo: bad\npolicy\tvalue\u{1b}[2J".into(),
+        }],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("Daemon reload failed"), "{stderr}");
+    assert!(
+        stderr.contains("bad\\npolicy\\tvalue\\u{1b}[2J"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("bad\npolicy"), "{stderr}");
+    assert!(!stderr.contains("\u{1b}[2J"), "{stderr}");
+}
+
+#[test]
+fn workspace_config_warns_before_showing_retained_json_policy() {
+    let dir = SocketDir::new();
+    let mut responses = Vec::new();
+    if std::fs::metadata("/proc/self").is_ok_and(|metadata| metadata.uid() == 0) {
+        responses.push(reload_config_ok());
+    }
+    responses.push(Response::Error {
+        code: ErrorCode::InternalError,
+        message: "Failed to reload policy for workspace ws-demo: bad\npolicy\u{1b}[2J; preserving live in-memory policy. The config view may not match policy.toml.".into(),
+    });
+    responses.push(workspace_policy_ok());
+
+    let output = run_cli(
+        &dir,
+        &["config", "-w", "ws-demo", "--format", "json"],
+        responses,
+    );
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["schema"], "ws-ckpt-policy/v1");
+    assert_eq!(body["local"]["auto_cleanup_keep"]["count"], 7);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("View may be stale"), "{stderr}");
+    assert!(
+        stderr.contains("preserving live in-memory policy"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("bad\\npolicy\\u{1b}[2J"), "{stderr}");
+    assert!(!stderr.contains("bad\npolicy"), "{stderr}");
+    assert!(!stderr.contains("\u{1b}[2J"), "{stderr}");
 }
 
 fn checkpoint_output(output: Output, exit: i32, status: &str, created: Value) -> Value {
@@ -909,4 +1002,73 @@ fn recover_confirmation_escapes_registration_paths() {
         stderr.contains(&format!("\x1b[33mUnexpected response for {escaped}\x1b[0m")),
         "{stderr:?}"
     );
+}
+
+/// `ws-ckpt status | true`: the reader closes the pipe before the report is
+/// written. That write used to panic with exit 101 and a Rust backtrace
+/// instead of ending the pipeline (#13317).
+#[test]
+fn status_ends_the_pipeline_when_stdout_is_closed() {
+    let socket_dir = SocketDir::new();
+    let socket = socket_dir.0.join("ckpt.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+        .env("WS_CKPT_SOCKET", &socket)
+        .args(["status"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the only read end before answering, exactly like `| true` does.
+    drop(child.stdout.take());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if child.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let output = child.wait_with_output().unwrap();
+                    panic!("CLI stopped before sending its request: {output:?}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("IPC accept failed: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut len = [0; 4];
+    stream.read_exact(&mut len).unwrap();
+    let mut payload = vec![0; u32::from_le_bytes(len) as usize];
+    stream.read_exact(&mut payload).unwrap();
+    let request: Request = decode_payload(&payload).unwrap();
+    assert!(matches!(request, Request::Status { .. }));
+
+    let report = Response::StatusOk {
+        report: StatusReport {
+            uptime_secs: 1,
+            workspaces: vec![WorkspaceInfo {
+                ws_id: "ws".into(),
+                path: "/workspace".into(),
+                snapshot_count: 1,
+            }],
+            fs_total_bytes: 0,
+            fs_used_bytes: 0,
+        },
+    };
+    stream.write_all(&encode_frame(&report).unwrap()).unwrap();
+    // The watcher-health sidecar follows. Dropping the listener makes it fail
+    // fast, like an older daemon, so the section is omitted.
+    drop(stream);
+    drop(listener);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }

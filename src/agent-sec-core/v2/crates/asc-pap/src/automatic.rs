@@ -45,6 +45,7 @@ impl Group {
     }
 }
 
+pub(super) type AgentMatchers = BTreeMap<String, BTreeSet<ProcessMatcher>>;
 type Members = BTreeMap<usize, BTreeSet<String>>;
 type Groups = BTreeMap<Group, (Members, BTreeSet<Grant>)>;
 
@@ -384,7 +385,7 @@ impl Derived {
 
 pub(super) fn derive(
     policies: Arc<Vec<PreparedPolicy>>,
-    matchers: Result<&BTreeMap<String, ProcessMatcher>, &String>,
+    matchers: Result<&AgentMatchers, &String>,
     views: crate::selection::DeploymentViews,
 ) -> Result<Derived, PapError> {
     let mut diagnostics = Vec::new();
@@ -409,7 +410,7 @@ pub(super) fn derive(
                 continue;
             };
             let backend = selector.backend;
-            for (rule, row) in parsed.statements.iter().zip(selections) {
+            for (rule, row) in parsed.statements().zip(selections) {
                 let mut diagnose = |state: &str, reason: String| {
                     diagnostics.push(AutomaticDiagnostic {
                         policy_id: policy.policy_id.clone(),
@@ -431,30 +432,40 @@ pub(super) fn derive(
                     }
                     continue;
                 }
-                let target = resolve_target(backend, &placement, matchers);
+                let targets = resolve_targets(backend, &placement, matchers);
                 if let SelectedStatement::Skipped(code) = row.selected {
                     diagnose("skipped", code.into());
-                    if let (Placement::Bind(_), Ok(Some(group))) = (placement, target) {
-                        skipped.entry(index).or_default().push((
-                            group,
-                            SkippedStatement {
-                                statement_id: rule.id.clone(),
-                                code: code.into(),
-                            },
-                        ));
+                    if let (Placement::Bind(_), Ok(targets)) = (placement, targets) {
+                        for group in targets {
+                            skipped.entry(index).or_default().push((
+                                group,
+                                SkippedStatement {
+                                    statement_id: rule.id.clone(),
+                                    code: code.into(),
+                                },
+                            ));
+                        }
                     }
                     continue;
                 }
-                match (placement, target) {
-                    (Placement::Bind(_), Ok(Some(group))) => {
-                        bind_rule(&mut groups, group, index, policy, rule);
+                let include = |target| Include {
+                    backend,
+                    target,
+                    policy: index,
+                    statement: rule.id.clone(),
+                };
+                match (placement, targets) {
+                    (Placement::Bind(_), Ok(targets)) => {
+                        for group in targets {
+                            bind_rule(&mut groups, group, index, policy, rule);
+                        }
                     }
-                    (Placement::Include(_), Ok(target)) => includes.push(Include {
-                        backend,
-                        target: target.map(|group| (group.matcher, group.uid)),
-                        policy: index,
-                        statement: rule.id.clone(),
-                    }),
+                    (Placement::Include(None), Ok(_)) => includes.push(include(None)),
+                    (Placement::Include(Some(_)), Ok(targets)) => {
+                        for group in targets {
+                            includes.push(include(Some((group.matcher, group.uid))));
+                        }
+                    }
                     (_, Err(reason)) => diagnose("unassigned", reason),
                     _ => {}
                 }
@@ -473,31 +484,34 @@ pub(super) fn derive(
     })
 }
 
-fn resolve_target(
+fn resolve_targets(
     backend: DeploymentBackend,
     placement: &Placement<'_>,
-    matchers: Result<&BTreeMap<String, ProcessMatcher>, &String>,
-) -> Result<Option<Group>, String> {
+    matchers: Result<&AgentMatchers, &String>,
+) -> Result<Vec<Group>, String> {
     if matches!(placement, Placement::Ignore) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let matchers = matchers.map_err(Clone::clone)?;
     let subject = match placement {
         Placement::Bind(subject) | Placement::Include(Some(subject)) => subject,
         Placement::Unassigned(reason) => return Err(reason.clone()),
-        Placement::Include(None) | Placement::Ignore => return Ok(None),
+        Placement::Include(None) | Placement::Ignore => return Ok(Vec::new()),
     };
-    let matcher = matchers.get(&subject.agent_type).ok_or_else(|| {
+    let selectors = matchers.get(&subject.agent_type).ok_or_else(|| {
         format!(
             "no process matcher configured for agentType {}",
             subject.agent_type
         )
     })?;
-    Ok(Some(Group {
-        backend,
-        matcher: matcher.clone(),
-        uid: subject.owner_uid,
-    }))
+    Ok(selectors
+        .iter()
+        .map(|matcher| Group {
+            backend,
+            matcher: matcher.clone(),
+            uid: subject.owner_uid,
+        })
+        .collect())
 }
 
 fn bind_rule(

@@ -33,8 +33,8 @@ if [[ "$DASHSCOPE_API_KEY" != sk-* ]]; then
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
 
@@ -46,23 +46,65 @@ echo "钉钉 Client ID: ${DINGTALK_CLIENT_ID:0:8}..."
 echo "模型: $MODEL_NAME"
 echo ""
 
+# Reject symlinked state directories before uv, qwenpaw, or ~/.bashrc is touched.
+for qwenpaw_path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
+  if [ -L "$qwenpaw_path" ]; then
+    echo "错误: 配置目录不能是符号链接: $qwenpaw_path" >&2
+    exit 1
+  fi
+done
+for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
+  if [ -L "$secret_path" ]; then
+    echo "错误: 密钥目录不能是符号链接: $secret_path" >&2
+    exit 1
+  fi
+done
+
 # ── 步骤 1: 检查并安装 uv ─────────────────────────────────
 echo "[1/6] 检查 uv..."
-uv_command=uv
-if command -v uv &>/dev/null; then
-  echo "  uv 已安装: $(uv --version 2>/dev/null)"
+_probe_uv() {
+  local candidate="$1"
+  local out=""
+  if out="$("$candidate" --version 2>/dev/null)" && [ -n "$out" ]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  return 1
+}
+uv_command=""
+uv_version=""
+if command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+  uv_command="uv"
+  echo "  uv 已安装: $uv_version"
 else
-  echo "  uv 未安装，正在安装..."
-  if pip install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
-    if ! command -v uv &>/dev/null && [ -x "$HOME/.local/bin/uv" ]; then
-      uv_command="$HOME/.local/bin/uv"
-    fi
-    echo "  uv 安装完成 (pip): $("$uv_command" --version 2>/dev/null)"
+  if command -v uv &>/dev/null; then
+    echo "  警告: 检测到 uv 但无法正常运行，尝试重新安装..." >&2
   else
-    echo "  pip 安装失败，尝试官方脚本..."
+    echo "  uv 未安装，正在安装..."
+  fi
+  if pip install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
+    if [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+      uv_command="$HOME/.local/bin/uv"
+    elif command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+      uv_command="uv"
+    fi
+    if [ -n "$uv_command" ]; then
+      echo "  uv 安装完成 (pip): $uv_version"
+    fi
+  fi
+  if [ -z "$uv_command" ]; then
+    echo "  pip 安装失败或未获得可用 uv，尝试官方脚本..."
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
-    echo "  uv 安装完成 (script): $(uv --version 2>/dev/null)"
+    if [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+      uv_command="$HOME/.local/bin/uv"
+    elif command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+      uv_command="uv"
+    else
+      echo "错误: uv 安装后仍不可用，请手动安装 uv 并确保其在 PATH 中可执行" >&2
+      exit 1
+    fi
+    echo "  uv 安装完成 (script): $uv_version"
   fi
 fi
 
@@ -98,18 +140,6 @@ fi
 
 # ── 步骤 3: 创建目录结构 ──────────────────────────────────
 echo "[3/6] 创建目录结构..."
-for qwenpaw_path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
-  if [ -L "$qwenpaw_path" ]; then
-    echo "错误: 配置目录不能是符号链接: $qwenpaw_path" >&2
-    exit 1
-  fi
-done
-for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
-  if [ -L "$secret_path" ]; then
-    echo "错误: 密钥目录不能是符号链接: $secret_path" >&2
-    exit 1
-  fi
-done
 mkdir -p "$QWENPAW_DIR/media"
 mkdir -p "$QWENPAW_DIR/active_skills"
 mkdir -p "$QWENPAW_DIR/customized_skills"
@@ -127,6 +157,7 @@ QP_DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
 QP_MODEL_NAME="$MODEL_NAME" \
 python3 - "$SKILL_DIR/reference" "$QWENPAW_DIR" "$SECRET_DIR/providers" <<'PY'
 import json
+import math
 import os
 import sys
 import tempfile
@@ -160,13 +191,24 @@ def _validate_utf8_strings(data, template: Path) -> None:
                 stack.append((f"{location}[{idx}]", value[idx]))
 
 
+def _finite_number(token: str) -> float:
+    # json accepts NaN and Infinity, and reads 1e400 as inf. Neither can be
+    # written back as valid JSON.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
 def render_template(template: Path, assignments: dict) -> str:
     try:
         if not template.is_file():
             raise SystemExit(f"错误: 找不到模板文件 {template}")
         with template.open(encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            data = json.load(
+                fh, parse_constant=_finite_number, parse_float=_finite_number
+            )
+    except (ValueError, OSError) as exc:
         raise SystemExit(f"{template}: {exc}") from exc
 
     for dotted_key, env_var in assignments.items():
@@ -180,7 +222,7 @@ def render_template(template: Path, assignments: dict) -> str:
             raise SystemExit(f"{template}: missing key path: {dotted_key}")
         cursor[parts[-1]] = os.environ[env_var]
     _validate_utf8_strings(data, template)
-    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 reference, workspace, providers = map(Path, sys.argv[1:])
@@ -295,9 +337,14 @@ done
 
 # 验证 JSON 合法性
 for jf in "$QWENPAW_DIR/config.json" "$SECRET_DIR/providers/builtin/dashscope.json" "$SECRET_DIR/providers/active_model.json"; do
-  if python3 -c 'import json, sys
+  if python3 -c 'import json, math, sys
+def finite_number(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
 with open(sys.argv[1], encoding="utf-8-sig") as fh:
-    json.load(fh)' "$jf" 2>/dev/null; then
+    json.load(fh, parse_constant=finite_number, parse_float=finite_number)' "$jf" 2>/dev/null; then
     echo "  JSON OK: $jf"
   else
     echo "  JSON ERROR: $jf"
@@ -318,8 +365,8 @@ if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
   echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
   exit 1
 fi
-if [ -L "$QWENPAW_DIR/qwenpaw.log" ]; then
-  echo "错误: 日志文件不能是符号链接: $QWENPAW_DIR/qwenpaw.log" >&2
+if [ -L "$QWENPAW_DIR/qwenpaw.log" ] || [ -d "$QWENPAW_DIR/qwenpaw.log" ]; then
+  echo "错误: 日志文件不能是符号链接或目录: $QWENPAW_DIR/qwenpaw.log" >&2
   exit 1
 fi
 # 仅停掉上一次由本脚本启动且通过 UID 与命令行校验的 QwenPaw 进程（如果有）

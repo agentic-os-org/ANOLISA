@@ -12,7 +12,10 @@
 
 ## 快速开始
 
-### 1. 一键搭建开发环境
+### 1. 准备开发环境
+
+Debian 和 Ubuntu 用户请按 [模块开发依赖安装步骤](SKILL.md#安装模块开发依赖) 操作。
+以下步骤适用于 Alinux4。
 
 ```bash
 cd kernel-dev
@@ -74,7 +77,7 @@ gcc --version && ls /lib/modules/$(uname -r)/build
 - **basic** - 基础模块（Hello World）
 - 更多类型可通过修改模板实现
 
-## 系统要求
+## Alinux4 系统要求
 
 - **操作系统**: Alinux4 (alnx4)
 - **内核版本**: 6.6.102-5.2.alnx4.x86_64

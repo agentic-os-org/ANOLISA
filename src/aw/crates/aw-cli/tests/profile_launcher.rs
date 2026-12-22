@@ -15,6 +15,11 @@ fn custom_profile_launch_and_cooperative_control() {
 }
 
 #[test]
+fn generated_profiles_pin_python_commonjs_and_esm_tools() {
+    exercise_profile_launch("profile_probe.py", false);
+}
+
+#[test]
 fn profile_launch_uses_explicit_short_policy_binding() {
     exercise_profile_launch("profile_binding.py", false);
 }

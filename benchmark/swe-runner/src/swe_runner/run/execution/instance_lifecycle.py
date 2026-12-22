@@ -90,7 +90,7 @@ class InstanceRunLifecycle:
             return self._agent.prepare(instance, self._settings), ""
         except Exception as exc:
             logger.exception("AGENT_PREPARE_FAILED instance=%s agent=%s", instance.instance_id, self._agent.name)
-            return None, f"Prepare error: {exc}"
+            return None, f"Prepare error: {_format_exception(exc)}"
 
     def _write_input_manifest(self, prepared: PreparedAgentRun) -> str | None:
         try:
@@ -99,7 +99,7 @@ class InstanceRunLifecycle:
             logger.exception(
                 "INPUT_MANIFEST_FAILED instance=%s agent=%s", prepared.instance.instance_id, self._agent.name
             )
-            return f"Input manifest error: {exc}"
+            return f"Input manifest error: {_format_exception(exc)}"
 
         prepared.metadata = (
             RunArtifacts.from_metadata(prepared.metadata)
@@ -129,12 +129,13 @@ class InstanceRunLifecycle:
                 thread_name,
                 duration,
             )
+            message = _format_exception(exc)
             return AgentResult(
-                raw_output=str(exc),
+                raw_output=message,
                 patch=None,
                 success=False,
                 duration_seconds=duration,
-                error=str(exc),
+                error=message,
                 metadata=prepared.metadata,
             )
 
@@ -176,6 +177,12 @@ class InstanceRunLifecycle:
             result.agent_result.patch is not None,
             self._output_dir,
         )
+
+
+def _format_exception(exc: Exception) -> str:
+    """Return a non-empty diagnostic message for an exception."""
+    detail = str(exc).strip()
+    return detail or type(exc).__name__
 
 
 def _failed_result(

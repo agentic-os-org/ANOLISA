@@ -30,7 +30,7 @@ from swe_runner.agents import (
     PreparedAgentRun,
     register_agent,
 )
-from swe_runner.common.commands import run_command
+from swe_runner.common.commands import CommandResult, run_command
 from swe_runner.common.models import AgentResult, Settings, SWEInstance
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.run.prompting.prompts import build_prompt
@@ -54,6 +54,14 @@ def _cosh_container_timeout(agent_timeout: int) -> str:
         max(0, int(agent_timeout)) + CONTAINER_SLEEP_HEADROOM_SECONDS,
     )
     return f"{budget}s"
+
+
+def _format_nonzero_exit_error(result: CommandResult) -> str:
+    """Build a concise failure diagnostic for a non-zero cosh exit."""
+    detail = result.stderr.strip() or result.stdout.strip()
+    if detail:
+        return f"cosh exited with return code {result.returncode}: {detail}"
+    return f"cosh exited with return code {result.returncode}"
 
 
 class CoshAdapter(AgentAdapter):
@@ -168,11 +176,15 @@ class CoshAdapter(AgentAdapter):
         if result.returncode == STEP_LIMIT_EXIT_CODE:
             raise AgentStepLimitError(f"Agent reached step limit (exit code {STEP_LIMIT_EXIT_CODE})")
 
+        success = result.returncode == 0
+        error = None if success else _format_nonzero_exit_error(result)
+
         return AgentResult(
             raw_output=raw_output,
             patch=None,  # Core extracts patches
-            success=result.returncode == 0,
+            success=success,
             duration_seconds=round(duration, 2),
+            error=error,
         )
 
 

@@ -189,3 +189,31 @@ clone_repo
                 self.assertIn("no usable interpreter could be executed", stdout)
                 self.assertIn("uv python install 3.11", stdout)
                 self.assertFalse(custom_dir.exists())
+
+    def test_detect_os_preserves_cli_branch_and_custom_paths_from_os_release(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8").rstrip()
+        self.assertTrue(source.endswith("\nmain"))
+        body = (
+            '\nuname() { echo Linux; }\nis_termux() { return 1; }\ndetect_os\n'
+            'printf "OS=%s\\nDISTRO=%s\\nBRANCH=%s\\nHOME=%s\\nDIR=%s\\n" "$OS" "$DISTRO" "$BRANCH" "$HERMES_HOME" "$INSTALL_DIR"\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            custom_home, custom_dir, marker, hostile = root / "custom home", root / "custom checkout", root / "os_release_ran", root / "os-release-hostile"
+            hostile.write_text(
+                f'OS=hijacked\nBRANCH=evil-branch\nINSTALL_DIR="{root}/evil-dir"\nHERMES_HOME="{root}/evil-home"\n$(touch "{marker}")\nID="ubuntu"\n',
+                encoding="utf-8",
+            )
+            args = ["--branch", "release-2026", "--hermes-home", str(custom_home), "--dir", str(custom_dir)]
+            for label, os_rel_path, expected_distro in (("hostile_assignments", hostile, "ubuntu"), ("missing_os_release", root / "missing-os-release", "unknown")):
+                with self.subTest(case=label):
+                    harness = source[:-len("main")].replace("/etc/os-release", str(os_rel_path)) + body
+                    result = subprocess.run(
+                        [BASH, "-s", "--", *args], cwd=root, input=harness.encode("utf-8"), capture_output=True,
+                        env={"HOME": str(root), "PATH": os.environ["PATH"]}, timeout=15, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    parsed = dict(line.split("=", 1) for line in result.stdout.decode("utf-8").splitlines() if "=" in line)
+                    self.assertFalse(marker.exists(), "hostile os-release must not execute shell commands")
+                    self.assertEqual((parsed["OS"], parsed["DISTRO"], parsed["BRANCH"]), ("linux", expected_distro, "release-2026"))
+                    self.assertEqual((Path(parsed["HOME"]).resolve(), Path(parsed["DIR"]).resolve()), (custom_home, custom_dir))

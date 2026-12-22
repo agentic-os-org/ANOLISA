@@ -22,6 +22,7 @@ SHARE_DIR ?= $(DATADIR)/adapters/agent-memory
 CONFIGDIR ?= $(DATADIR)/agent-memory
 MCPDIR ?= $(DATADIR)/mcp-servers
 UNITDIR ?= /usr/lib/systemd/user
+TMPFILESDIR ?= $(PREFIX)/lib/tmpfiles.d
 BINARY ?= target/release/$(NAME)
 PLUGIN_PAYLOAD ?= source
 
@@ -59,7 +60,14 @@ install-legacy: ## Preserve the historical build-and-install profile behavior
 	fi
 	$(MAKE) install-core-files
 
-.PHONY: install-core-files
+.PHONY: install-core-files install-tmpfiles
+ifeq ($(INSTALL_PROFILE),system)
+install-core-files: install-tmpfiles
+install-tmpfiles:
+	install -D -p -m 0644 packaging/systemd/anolisa-memory-tmpfiles.conf \
+		"$(DESTDIR)$(TMPFILESDIR)/anolisa-memory.conf"
+endif
+
 install-core-files: ## Install existing core files without building or activation
 	install -d -m 0755 "$(DESTDIR)$(BINDIR)"
 	install -p -m 0755 "$(BINARY)" "$(DESTDIR)$(BINDIR)/$(NAME)"
@@ -100,6 +108,9 @@ uninstall: ## Remove installed files
 	rm -f "$(DESTDIR)$(CONFIGDIR)/default.toml"
 	rm -f "$(DESTDIR)$(MCPDIR)/agent-memory.json"
 	rm -f "$(DESTDIR)$(UNITDIR)/anolisa-memory@.service"
+	@if [ "$(DELIVERY_INSTALL_PROFILE)" = system ]; then \
+		rm -f $(call delivery-quote,$(DESTDIR)$(DELIVERY_TMPFILESDIR)/anolisa-memory.conf); \
+	fi
 	rm -f "$(DESTDIR)$(DOCDIR)/LICENSE"
 	rm -f $(foreach file,$(DELIVERY_PLUGINS_FILES),$(call delivery-quote,$(DESTDIR)$(DELIVERY_ADAPTERDIR)/$(file)))
 	@for dir in openclaw/dist openclaw/scripts openclaw; do \

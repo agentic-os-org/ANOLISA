@@ -785,7 +785,10 @@ class TestHandleWsCkptConfig:
     @patch("hermes.tools._persist_plugin_yaml", return_value="")
     @patch("hermes.tools.get_manager")
     def test_workspace_success(self, mock_mgr, _persist):
-        mock_mgr.return_value = MagicMock()
+        mgr = MagicMock()
+        # Cron migration resolves the previous workspace as a real selector.
+        mgr.config.workspace = "/old"
+        mock_mgr.return_value = mgr
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "/new"}))
         assert result["success"] is True
         assert "/new" in result["output"]
@@ -1569,3 +1572,81 @@ class TestBareWorkspaceIdCwdGuard:
             )["success"] is True
 
         assert not any(argv[1] == "status" for argv in calls)
+
+
+class TestLeadingDashCliOptions:
+    """Verify option values starting with '-' attach via '=' so clap parses them as values."""
+
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._resolve_and_check_workspace_cwd", return_value=("/resolved/-ws", None))
+    @patch("hermes.tools._resolve_workspace", return_value=("-ws", None))
+    def test_checkpoint_rollback_delete_attach_leading_dash_values(self, _ws, _cwd, mock_cmd):
+        assert json.loads(
+            handle_ws_ckpt_checkpoint({"id": "-snap1", "message": "-note"})
+        )["success"] is True
+        mock_cmd.assert_called_with(
+            ["ws-ckpt", "checkpoint", "-w=-ws", "-s=-snap1", "--message=-note"]
+        )
+
+        assert json.loads(
+            handle_ws_ckpt_rollback({"target": "-snap1"})
+        )["success"] is True
+        mock_cmd.assert_called_with(
+            ["ws-ckpt", "rollback", "-w=-ws", "-s=-snap1"]
+        )
+
+        assert json.loads(
+            handle_ws_ckpt_delete({"snapshot": "-snap1"})
+        )["success"] is True
+        mock_cmd.assert_called_with(
+            ["ws-ckpt", "delete", "-s=-snap1", "-w=-ws", "--force"]
+        )
+
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, '{"snapshots": [], "next_cursor": null}'))
+    @patch("hermes.tools._require_workspace", return_value=("-ws", None))
+    def test_list_attaches_leading_dash_workspace_and_cursor(self, _ws, mock_cmd):
+        result = json.loads(handle_ws_ckpt_list({"cursor": "-cur1", "limit": 5}))
+        assert result["success"] is True
+        mock_cmd.assert_called_once_with(
+            ["ws-ckpt", "list", "-w=-ws", "--format", "json", "--limit", "5", "--cursor=-cur1"]
+        )
+
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "diff out"))
+    @patch("hermes.tools._require_workspace", return_value=("-ws", None))
+    def test_diff_and_status_attach_leading_dash_values(self, _ws, mock_cmd):
+        assert json.loads(
+            handle_ws_ckpt_diff({"from": "-a", "to": "-b"})
+        )["success"] is True
+        mock_cmd.assert_called_with(
+            ["ws-ckpt", "diff", "-w=-ws", "--from=-a", "--to=-b"]
+        )
+
+        assert json.loads(handle_ws_ckpt_status({}))["success"] is True
+        mock_cmd.assert_called_with(
+            ["ws-ckpt", "status", "-w=-ws", "--format", "table"]
+        )
+
+    @patch("hermes.tools._run_ws_ckpt_cmd")
+    @patch("hermes.tools._require_workspace", return_value=("-ws", None))
+    def test_config_attaches_leading_dash_workspace_and_keep_value(self, _ws, mock_cmd):
+        mock_cmd.return_value = (
+            True,
+            json.dumps({"schema": "ws-ckpt-policy/v1", "effective": {"is_disabled": True}}),
+        )
+        assert json.loads(handle_ws_ckpt_config({"action": "view"}))["success"] is True
+        mock_cmd.assert_called_with(
+            ["ws-ckpt", "config", "-w=-ws", "--format", "json"]
+        )
+
+        mock_cmd.return_value = (True, "ok")
+        assert json.loads(
+            handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsDuration", "value": "unset"})
+        )["success"] is True
+        mock_cmd.assert_called_with(["ws-ckpt", "config", "-w=-ws", "--reset"])
+
+        assert json.loads(
+            handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsDuration", "value": "-7d"})
+        )["success"] is True
+        mock_cmd.assert_called_with(
+            ["ws-ckpt", "config", "-w=-ws", "--enable-auto-cleanup", "--auto-cleanup-keep=-7d"]
+        )

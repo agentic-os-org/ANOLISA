@@ -25,6 +25,8 @@ stage-raw: stage-gateway ## Stage the V2 raw payload under DESTDIR
 		./packaging/raw/package.sh stage
 
 .PHONY: package-raw
+# The same raw archive must run on the oldest supported glibc.
+package-raw: override V2_RPM_TARGET :=
 package-raw: prepare-raw-python ## Build the deterministic V2 raw archive
 	@BUILD_DIR="$(abspath $(BUILD_DIR))" \
 		OUTPUT_DIR="$(abspath $(OUTPUT_DIR))" \

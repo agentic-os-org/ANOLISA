@@ -89,6 +89,8 @@ CLI 与 daemon 应使用同一构建版本一同升级；reload 回复包含扩�
 
 配置分两层：**全局**（`/etc/ws-ckpt/config.toml`，daemon-wide 默认值）与**局部**（per-workspace `policy.toml` 覆盖）。`ws-ckpt config` 不带 scope 时打印只读概览；`-g` 查看/修改全局；`-w` 仅可覆盖 `auto_cleanup` 与 `auto_cleanup_keep`，其余字段（interval / image / health check）为 daemon-wide，只能通过 `-g` 设置；`-w <workspace> --reset` 删除该工作区的覆盖，回退到沿用全局。
 
+加载合法的全局配置后，`ws-ckpt reload` 会尝试重载所有工作区策略。任一策略加载失败时，命令会在应用合法的全局配置和其他工作区策略后逐项列出失败并以非零状态退出。失败的工作区保留当前内存策略；`ws-ckpt config -w <workspace>` 会警告该保留视图可能与 `policy.toml` 不同。修复文件后重新执行 `ws-ckpt reload`，或执行 `ws-ckpt config -w <workspace> --reset` 丢弃该覆盖。
+
 正常关停时，daemon 会完成已经开始写盘的工作区策略更新或重置。
 如果客户端没有收到响应，请在重启后先检查工作区策略，再决定是否重试。
 

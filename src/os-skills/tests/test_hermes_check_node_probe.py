@@ -135,6 +135,33 @@ class HermesCheckNodeProbeTest(unittest.TestCase):
             self.assertIn("Node.js v22.16.0 found (Hermes-managed)", combined)
             self.assertIn(f"ENTRYPOINT_STATE:HAS_NODE=true|NODE={hermes_home / 'node/bin/node'}", combined)
 
+    def test_managed_runtime_activated_by_check_node_drives_playwright_status(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        check_fn = source[source.index("check_node() {") : source.index("\n}", source.index("check_node() {")) + 2]
+        deps_fn = source[source.index("install_node_deps() {") : source.index("\n}", source.index("install_node_deps() {")) + 2]
+        for distro, npx_exit in (("ubuntu", 1), ("macos", 1), ("macos", 0)):
+            with self.subTest(distro=distro, npx_exit=npx_exit), tempfile.TemporaryDirectory(prefix="hermes-managed-pw-") as directory:
+                root, home, bindir, project = Path(directory), Path(directory) / "home", Path(directory) / "bin", Path(directory) / "app"
+                managed_bin = home / ".hermes/node/bin"
+                _populate_minimal_bin(bindir)
+                project.mkdir(parents=True, exist_ok=True)
+                (project / "package.json").write_text("{}\n", encoding="utf-8")
+                _write_executable(bindir / "node", 'echo "broken path node" >&2\nexit 127\n')
+                _write_executable(managed_bin / "node", 'echo "v22.15.0"\n')
+                _write_executable(managed_bin / "npm", "exit 0\n")
+                _write_executable(managed_bin / "npx", f"exit {npx_exit}\n")
+                harness = (
+                    'set -e\nlog_info() { printf "INFO: %s\\n" "$*"; }; log_warn() { printf "WARN: %s\\n" "$*"; }\n'
+                    'log_success() { printf "SUCCESS: %s\\n" "$*"; }; install_node() { HAS_NODE=false; }\n'
+                    f"{check_fn}\n{deps_fn}\ncheck_node\ninstall_node_deps\n"
+                )
+                env = {"HOME": str(home), "HERMES_HOME": str(home / ".hermes"), "PATH": str(bindir), "INSTALL_DIR": str(project), "INSTALL_MINIMAL": "false", "DISTRO": distro, "NODE_VERSION": "22", "HAS_NODE": "false", "NPM_REGISTRY": "https://mirror.example.invalid/", "LC_ALL": "C"}
+                result = subprocess.run(["/bin/bash", "-c", harness], cwd=root, env=env, capture_output=True, text=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("SUCCESS: Node.js v22.15.0 found (Hermes-managed)", result.stdout)
+                self.assertEqual("SUCCESS: Browser engine setup complete" in result.stdout, npx_exit == 0)
+                self.assertEqual("WARN: Playwright browser installation failed" in result.stdout, npx_exit != 0)
+
 
 if __name__ == "__main__":
     unittest.main()

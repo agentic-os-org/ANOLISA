@@ -8,7 +8,12 @@ from ce_runner.session_trace_converter import convert_session_to_trace
 
 
 def dispatches(
-    tmp_path: Path, task: dict, raw_name: str, command: str | None = None
+    tmp_path: Path,
+    task: dict,
+    raw_name: str,
+    command: str | None = None,
+    *,
+    offset: int = 0,
 ) -> list[dict]:
     source = tmp_path / "session.jsonl"
     output = tmp_path / "trace.jsonl"
@@ -43,7 +48,7 @@ def dispatches(
         "\n".join(json.dumps(record) for record in records), encoding="utf-8"
     )
     metadata = convert_session_to_trace(
-        str(source), task, str(output), preloaded_audit_data={}
+        str(source), task, str(output), mock_port_offset=offset, preloaded_audit_data={}
     )
     found = [
         json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()
@@ -120,3 +125,34 @@ def test_unknown_mcporter_tool_does_not_gain_virtual_dispatch(tmp_path):
         "mcporter call missing value:12",
     )
     assert row["tool_name"] == "exec"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://localhost:9100/search", "http://localhost:9150/search"),
+        ("http://127.0.0.1:9100/search", "http://127.0.0.1:9150/search"),
+        ("http://[::1]:9100/a?port=9100#x", "http://[::1]:9150/a?port=9100#x"),
+        ("https://example.org:9100/search", "https://example.org:9100/search"),
+        ("http://localhost/search", "http://localhost/search"),
+        (None, None),
+    ],
+)
+def test_worker_dispatch_endpoints(
+    tmp_path: Path, url: str | None, expected: str | None
+) -> None:
+    task = {
+        "tools": [{"name": "lookup"}],
+        "tool_endpoints": [
+            {"tool_name": "lookup", "url": url},
+            {"tool_name": "lookup", "url": "http://localhost:9200/other"},
+        ],
+    }
+    (native,) = dispatches(tmp_path, task, "mcp__lookup", offset=50)
+    wrapper, virtual = dispatches(
+        tmp_path, task, "exec", "mcporter call lookup value:12", offset=50
+    )
+    assert native["endpoint_url"] == expected
+    assert virtual["endpoint_url"] == expected
+    assert wrapper["endpoint_url"] == ""
+    assert task["tool_endpoints"][0]["url"] == url

@@ -5,6 +5,8 @@
 #include <linux/fs.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
+#include <linux/errno.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 
 #define DEVICE_NAME "chardev"
@@ -22,7 +24,7 @@ static struct cdev char_cdev;
 static struct class *char_class;
 static struct device *char_device;
 static char message_buffer[BUFFER_SIZE] = "Hello from char_device!";
-static int message_size = 23;
+static size_t message_size = sizeof("Hello from char_device!") - 1;
 
 /* Function prototypes */
 static int chardev_open(struct inode *inode, struct file *file);
@@ -56,34 +58,52 @@ static int chardev_release(struct inode *inode, struct file *file)
 /* Read function */
 static ssize_t chardev_read(struct file *file, char __user *buf, size_t count, loff_t *offset)
 {
-    int bytes_to_read;
-    int bytes_read;
-    
-    if (*offset >= message_size) {
+    size_t available;
+    size_t bytes_to_read;
+
+    if (!offset || *offset < 0) {
+        return -EINVAL;
+    }
+
+    if ((unsigned long long)*offset >= (unsigned long long)message_size) {
         return 0;
     }
-    
-    bytes_to_read = min((int)(message_size - *offset), (int)count);
-    bytes_read = bytes_to_read - copy_to_user(buf, message_buffer + *offset, bytes_to_read);
-    *offset += bytes_read;
-    
-    printk(KERN_INFO "char_device: Sent %d bytes to user\n", bytes_read);
-    return bytes_read;
+
+    available = message_size - (size_t)*offset;
+    bytes_to_read = count < available ? count : available;
+    if (bytes_to_read == 0) {
+        return 0;
+    }
+
+    if (copy_to_user(buf, message_buffer + (size_t)*offset, bytes_to_read) != 0) {
+        return -EFAULT;
+    }
+
+    *offset += (loff_t)bytes_to_read;
+
+    printk(KERN_INFO "char_device: Sent %zu bytes to user\n", bytes_to_read);
+    return (ssize_t)bytes_to_read;
 }
 
 /* Write function */
 static ssize_t chardev_write(struct file *file, const char __user *buf, size_t count, loff_t *offset)
 {
-    int bytes_to_write;
-    int bytes_written;
-    
-    bytes_to_write = min((int)count, BUFFER_SIZE - 1);
-    bytes_written = bytes_to_write - copy_from_user(message_buffer, buf, bytes_to_write);
-    message_buffer[bytes_written] = '\0';
-    message_size = bytes_written;
-    
-    printk(KERN_INFO "char_device: Received %d bytes from user\n", bytes_written);
-    return bytes_written;
+    char tmp[BUFFER_SIZE];
+    size_t bytes_to_write;
+
+    bytes_to_write = count < (size_t)(BUFFER_SIZE - 1) ? count : (size_t)(BUFFER_SIZE - 1);
+    if (bytes_to_write > 0) {
+        if (copy_from_user(tmp, buf, bytes_to_write) != 0) {
+            return -EFAULT;
+        }
+        memcpy(message_buffer, tmp, bytes_to_write);
+    }
+
+    message_buffer[bytes_to_write] = '\0';
+    message_size = bytes_to_write;
+
+    printk(KERN_INFO "char_device: Received %zu bytes from user\n", bytes_to_write);
+    return (ssize_t)bytes_to_write;
 }
 
 /* Module initialization */

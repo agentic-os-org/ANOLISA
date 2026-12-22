@@ -86,7 +86,9 @@ def _write_trace_file(instance_id: str, trace_root: str | Path, session_data: di
     with tempfile.TemporaryDirectory(dir=issue_dir, prefix=".recording-") as scratch:
         staged = Path(scratch) / "session"
         with open(staged, "x", encoding="utf-8") as handle:
-            json.dump(session_data, handle, indent=2, ensure_ascii=False)
+            json.dump(session_data, handle, indent=2, ensure_ascii=False, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
         trace_file = _next_trace_file(issue_dir)
         index = int(trace_file.stem.removeprefix("trace"))
         while True:
@@ -140,9 +142,11 @@ class OpenClawJsonlTraceRecorder:
             # original task name when the runner recorded a session binding.
             session_id = trace_data.get("session_id")
             if session_instances and isinstance(session_id, str) and session_id in session_instances:
-                trace_data["issue_id"] = session_instances[session_id]
+                bound_instance = session_instances[session_id]
+                if isinstance(bound_instance, str) and bound_instance.strip():
+                    trace_data["issue_id"] = bound_instance
             instance_id = trace_data.get("issue_id")
-            if not isinstance(instance_id, str) or not instance_id:
+            if not isinstance(instance_id, str) or not instance_id.strip():
                 continue
             recorded.append(_write_trace_file(instance_id, trace_root, trace_data))
         return recorded

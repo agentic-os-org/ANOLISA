@@ -363,7 +363,7 @@ fn print_json(value: &impl Serialize) -> Result<(), String> {
 }
 
 fn print_server_list(config: &CoreConfig, workspace_root: &std::path::Path) -> Result<(), String> {
-    let disabled = state::load_disabled(MCP_SERVERS_STATE);
+    let disabled = state::load_disabled_checked(MCP_SERVERS_STATE)?;
     let trusted = trust::load_trusted();
     let mut servers = Vec::new();
     for (server, server_config) in &config.mcp.servers {
@@ -398,7 +398,7 @@ async fn inspect_server(
     } else {
         None
     };
-    if !allow_disconnected && state::load_disabled(MCP_SERVERS_STATE).contains(server) {
+    if !allow_disconnected && state::load_disabled_checked(MCP_SERVERS_STATE)?.contains(server) {
         return Err(format!(
             "MCP server '{server}' is disconnected; run 'cosh-core mcp connect {server}'"
         ));
@@ -433,7 +433,16 @@ pub async fn register_configured_tools(
     servers: &HashMap<String, StartupMcpServer>,
     workspace_root: &std::path::Path,
 ) {
-    let disabled = state::load_disabled(MCP_SERVERS_STATE);
+    let disabled = match state::load_disabled_checked(MCP_SERVERS_STATE) {
+        Ok(disabled) => disabled,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "cannot load MCP disconnect state; skipping all configured MCP servers"
+            );
+            return;
+        }
+    };
     let mut names: Vec<_> = servers.keys().collect();
     names.sort();
 
@@ -1901,6 +1910,38 @@ done
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the process-wide test environment must remain isolated while the client connects"
+    )]
+    async fn corrupt_disconnect_state_blocks_list_and_inspect() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _states_dir = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        let _home_dir = EnvVarGuard::set("HOME", home.path());
+        let marker = home.path().join("spawned");
+        let (_dir, server) = fake_server(&format!(
+            "#!/bin/sh\ntouch '{}'\nexit 1\n",
+            marker.display()
+        ));
+        let mut config = CoreConfig::default();
+        config.mcp.servers.insert("fake".to_string(), server);
+        let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        trust::trust("fake", config.mcp.servers.get("fake").unwrap(), &workspace).unwrap();
+        state::add_disabled(MCP_SERVERS_STATE, "fake").unwrap();
+        std::fs::write(states.path().join(MCP_SERVERS_STATE), r#"{"disabled":["fa"#).unwrap();
+
+        let error = inspect_server("fake", &config, "inspected", false, &workspace)
+            .await
+            .unwrap_err();
+        assert!(error.contains(MCP_SERVERS_STATE), "{error}");
+        assert!(!marker.exists(), "disconnected server was started");
+        let error = print_server_list(&config, &workspace).unwrap_err();
+        assert!(error.contains(MCP_SERVERS_STATE), "{error}");
+    }
+
+    #[tokio::test]
     async fn stdio_spawns_the_admitted_path_target_after_alias_changes() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -2287,6 +2328,48 @@ done
 
         register_configured_tools(&mut registry, &servers, &workspace).await;
         assert!(registry.get("mcp__fake__echo").is_none());
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the process-wide test environment must remain isolated while startup is exercised"
+    )]
+    async fn corrupt_mcp_state_does_not_start_servers_at_startup() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _guard = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        std::fs::write(
+            states.path().join(MCP_SERVERS_STATE),
+            r#"{"disabled":["fake""#,
+        )
+        .unwrap();
+
+        let (_dir, config) = fake_server(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        let launch = Some(StdioLaunch::resolve(&config, &workspace).unwrap());
+        let servers = HashMap::from([("fake".to_string(), StartupMcpServer { config, launch })]);
+        let mut registry = ToolRegistry::new();
+
+        register_configured_tools(&mut registry, &servers, &workspace).await;
+
+        assert!(
+            registry.get("mcp__fake__echo").is_none(),
+            "corrupt disconnect state must prevent all MCP startup"
+        );
     }
 
     #[test]

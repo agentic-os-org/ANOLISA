@@ -8,6 +8,8 @@ import subprocess
 import time
 import uuid
 
+DEFAULT_DEADLINE_SECONDS = 180
+
 
 def save(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
@@ -20,7 +22,9 @@ class Processes:
     def record(self):
         save(self.evidence / "processes.json", [item[2] for item in self.items])
 
-    def start(self, name, command, ports=None, extra_env=None):
+    def start(
+        self, name, command, ports=None, extra_env=None, *, deadline_seconds=DEFAULT_DEADLINE_SECONDS
+    ):
         log = self.evidence / (name + ".log")
         output = log.open("wb")
         record = {
@@ -29,7 +33,7 @@ class Processes:
             "cwd": str(self.case / "work"),
             "ports": ports or [],
             "log": str(log),
-            "deadline_seconds": 180,
+            "deadline_seconds": deadline_seconds,
             "pid": None,
         }
         self.items.append([None, output, record])

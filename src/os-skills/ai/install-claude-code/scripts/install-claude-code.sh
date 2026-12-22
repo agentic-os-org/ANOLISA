@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # install-claude-code.sh
-# Automated Claude Code installer for Alibaba Cloud Linux 4 (Alinux 4)
+# Automated Claude Code installer for RPM-based Linux, Debian and Ubuntu
 #
 # Usage:
 #   bash install-claude-code.sh [--config] [--skip-tokenless]
@@ -16,7 +16,6 @@
 #   2. npm global install (if Node.js 18+ exists)
 #   3. nvm + npm (install Node.js via nvm first, then npm install)
 #
-# Target OS: Alinux 4 (based on RHEL 9 / glibc)
 # =============================================================================
 
 set -euo pipefail
@@ -73,19 +72,63 @@ ensure_path() {
 }
 
 # =============================================================================
-# Alinux 4 System Check & Prerequisites
+# System Check & Prerequisites
 # =============================================================================
+_unquote_os_release_value() {
+  local raw="$1"
+  if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then
+    raw="${raw:1:${#raw}-2}"
+    local out="" i=0 len=${#raw} ch next
+    while (( i < len )); do
+      ch="${raw:i:1}"
+      if [[ "$ch" == "\\" && $((i + 1)) -lt len ]]; then
+        next="${raw:i+1:1}"
+        case "$next" in
+          \"|\\|\$|\`) out+="$next"; i=$((i + 2)); continue ;;
+        esac
+      fi
+      out+="$ch"
+      i=$((i + 1))
+    done
+    printf '%s' "$out"
+  elif [[ "$raw" == \'*\' && ${#raw} -ge 2 ]]; then
+    printf '%s' "${raw:1:${#raw}-2}"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
 check_alinux() {
   info "Checking system environment..."
 
-  if [[ ! -f /etc/os-release ]]; then
-    warn "/etc/os-release not found — cannot verify OS."
+  local os_release_file="/etc/os-release"
+  if [[ ! -f "$os_release_file" || ! -r "$os_release_file" ]]; then
+    warn "$os_release_file not found or unreadable — cannot verify OS."
     return 0
   fi
 
-  local os_id os_version
-  os_id=$(. /etc/os-release && echo "${ID:-unknown}")
-  os_version=$(. /etc/os-release && echo "${VERSION_ID:-0}" | cut -d. -f1)
+  local os_id="unknown" os_version="0"
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in
+      ID)
+        val="$(_unquote_os_release_value "$val")"
+        os_id="${val:-unknown}"
+        ;;
+      VERSION_ID)
+        val="$(_unquote_os_release_value "$val")"
+        os_version="${val:-0}"
+        ;;
+    esac
+  done < "$os_release_file"
+
+  os_version="${os_version%%.*}"
 
   # Alinux 4 reports ID as "alinux" with VERSION_ID starting with "4"
   # Also accept "anolis" (AnolisOS) and generic "rhel"/"centos" 9 as compatible
@@ -102,38 +145,65 @@ check_alinux() {
     anolis|centos|rhel|rocky|almalinux)
       info "Detected compatible RHEL-family OS: $os_id $os_version"
       ;;
+    debian|ubuntu)
+      info "Detected Debian-family OS: $os_id $os_version"
+      ;;
     *)
-      warn "Detected OS: $os_id $os_version — this script is designed for Alinux 4."
+      warn "Unrecognized OS: $os_id $os_version."
       warn "Continuing anyway, but some steps may not work."
       ;;
   esac
 }
 
 install_sys_deps() {
-  info "Installing system prerequisites via dnf..."
+  info "Checking system prerequisites..."
+  local manager="" pkg status
+  local pkgs_to_install=() elevate=()
 
-  local pkgs_to_install=()
-
-  command_exists curl  || pkgs_to_install+=(curl)
-  command_exists git   || pkgs_to_install+=(git)
-  command_exists tar   || pkgs_to_install+=(tar)
-  command_exists gzip  || pkgs_to_install+=(gzip)
-
-  # glibc and libstdc++ should already be present on Alinux 4, but ensure
-  rpm -q glibc        &>/dev/null || pkgs_to_install+=(glibc)
-  rpm -q libstdc++    &>/dev/null || pkgs_to_install+=(libstdc++)
+  if command_exists apt-get && command_exists dpkg-query; then
+    manager=apt-get
+    for pkg in curl git tar gzip libc6 libstdc++6; do
+      # A hold changes the requested action, not the installed state.
+      if ! status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) ||
+         [[ "$status" != "ok installed" ]]; then
+        pkgs_to_install+=("$pkg")
+      fi
+    done
+  elif command_exists rpm; then
+    for pkg in curl git tar gzip; do
+      command_exists "$pkg" || pkgs_to_install+=("$pkg")
+    done
+    for pkg in glibc libstdc++; do
+      rpm -q "$pkg" &>/dev/null || pkgs_to_install+=("$pkg")
+    done
+    if command_exists dnf; then
+      manager=dnf
+    elif command_exists yum; then
+      manager=yum
+    fi
+  else
+    err "Checking prerequisites requires apt-get and dpkg-query, or rpm."
+    return 1
+  fi
 
   if [[ ${#pkgs_to_install[@]} -eq 0 ]]; then
     ok "All system prerequisites already installed."
     return 0
   fi
 
-  info "Installing: ${pkgs_to_install[*]}"
-  if command_exists sudo; then
-    sudo dnf install -y "${pkgs_to_install[@]}"
-  else
-    dnf install -y "${pkgs_to_install[@]}"
+  if [[ -z "$manager" ]]; then
+    err "Install dnf or yum to install: ${pkgs_to_install[*]}"
+    return 1
   fi
+  info "Installing with $manager: ${pkgs_to_install[*]}"
+  if (( EUID != 0 )) && command_exists sudo; then
+    elevate=(sudo)
+  fi
+  if [[ "$manager" == apt-get ]]; then
+    elevate+=(env DEBIAN_FRONTEND=noninteractive)
+    "${elevate[@]}" apt-get update
+  fi
+  "${elevate[@]}" "$manager" install -y "${pkgs_to_install[@]}"
   ok "System prerequisites installed."
 }
 
@@ -568,9 +638,18 @@ def merge():
         print(f"{path} is not a JSON object", file=sys.stderr)
         sys.exit(3)
     env = document.get("env")
-    if not isinstance(env, dict):
+    if env is None:
+        # Missing or null: there is nothing of the user's to lose.
         env = {}
         document["env"] = env
+    elif not isinstance(env, dict):
+        # Replacing it would drop what the user wrote. Name only the type:
+        # the value may be a token.
+        print(
+            f"env in {path} is not a JSON object (got {type(env).__name__})",
+            file=sys.stderr,
+        )
+        sys.exit(3)
     env["ANTHROPIC_BASE_URL"] = "https://dashscope.aliyuncs.com/apps/anthropic"
     env["ANTHROPIC_AUTH_TOKEN"] = api_key
     env["ANTHROPIC_MODEL"] = "qwen3-coder-plus"
@@ -697,7 +776,7 @@ install_tokenless_plugin() {
 main() {
   echo ""
   echo "============================================"
-  echo "  Claude Code Installer for Alinux 4"
+  echo "  Claude Code Installer for Linux"
   echo "============================================"
   echo ""
 

@@ -209,6 +209,11 @@ skillfs mount --config /path/to/skillfs-mount.toml
 视图位于 `/mnt/skillfs/skills`，discovery 输出挂载后的路径。
 继续使用目录名作为 skill 标识，不实现 OpenClaw 的 frontmatter 名称优先级规则。
 
+请为 `--config` 和 `skillfs-views.toml` 使用普通文件或指向普通文件的符号链接。
+如果路径指向命名管道，SkillFS 会立即报错，无需等待写入端。
+如果原来通过管道向 `--config /dev/stdin` 传入配置，或使用 shell 进程替换
+（`<(…)`），请先将配置保存到普通文件。
+
 配置 `mountpoint` 并至少指定一个源或插件包。所有路径必须为绝对路径，
 不展开 `~` 或环境变量。源必须存在且可读；规范化后相同的源去重，保留原顺序。
 源与挂载点不能相互包含。无法解析的 skill 或合并后超过现有数量上限会导致启动失败。
@@ -365,6 +370,9 @@ stdout 可写。
 | `skills[].effective_default`、`default_reason` | 布尔成员关系或 `"unknown"`，以及下表中的原因 |
 | `skills[].configured_views`、`secondary_views` | 按配置顺序排列的全部 configured/secondary view 名称；未知时为 `null` |
 
+如果包未通过校验，`blocker` 会包含第一条 `reject-plugin` 消息。
+运行 `skillfs validate --package DIR --format json` 查看全部诊断。
+
 投影的 `selected.source` 是包根目录的规范路径。配置报告和支持的运行报告都包含
 `selected.package_id` 及清单中声明的 `selected.version`（如有）。
 仅在包视图中可用的 Skill 没有扁平视图选中记录。
@@ -379,7 +387,7 @@ stdout 可写。
 Views 阶段执行前的状态为 `unknown`，执行后为 `absent`、`loaded` 或
 `invalid_or_unreadable`。只有真正缺失才使用现有的无 views 配置行为。格式错误、
 权限失败以及悬空的 views 符号链接会使成员结论保持 unknown，并返回 exit 1，同时
-保留来源证据。这种更严格的诊断不会改变现有 mount 对配置的接受行为。只有首个来源
+保留来源证据。同样的错误也会导致新挂载失败。只有首个来源
 的文件生效，不会回退到后续来源的 views 文件。
 
 | `default_reason` | 有效默认视图成员关系 |
@@ -445,8 +453,9 @@ rm -rf "$tmp"
 
 #### 查询运行中的挂载
 
-对于至少有两个不同配置来源的 Linux `--managed` 挂载，使用挂载者的用户身份、
-挂载命名空间和运行目录，按精确技能名查询：
+要查询 Linux `--managed` 挂载，配置中需有至少两个不同的源或至少一个 `[[packages]]` 条目。
+如果包挂载的源少于两个，请使用 `skillfs explain --help` 中注明支持包的版本启动挂载并查询。
+使用挂载者的用户身份、挂载命名空间和运行目录，按精确技能名查询。
 
 ```bash
 skillfs explain --mountpoint /mnt/skillfs --skill demo
@@ -457,8 +466,8 @@ skillfs explain --mountpoint /mnt/skillfs --skill demo --format json
 先前保存的选源结果。如果传入挂载内的子路径，查找该路径时仍可能等待工作进程。
 
 如果 A 和 B 都提供 `demo`，调整 TOML 优先级后，`--config` 可能选中 B，
-而已有挂载仍提供 A。运行报告使用只读工作进程实际观察到的选源结果，以及 FUSE
-启动时根据已加载视图生成的默认 `/skills` 目录列表。次级技能仍可能通过已知路径读取。
+而已有挂载仍提供 A。运行报告显示 FUSE 启动时工作进程的选源结果和默认 `/skills`
+目录列表。后续对源的修改不会更新报告。次级技能仍可能通过已知路径读取。
 如果挂载后移走赢家的 `SKILL.md`，报告仍可显示 `selected`，技能名也可能仍在目录中，
 而读取正文会返回 `ENOENT`。排查内容可读性时，请从挂载路径读取该文件。
 
@@ -533,6 +542,11 @@ skillfs validate --package /path/to/package --format json
 
 该命令校验 Agent Plugins 1.0 manifest，发现有效的 skill 和 MCP server 配置，并输出诊断。
 校验过程离线运行，包文件保持原样。MCP 校验仅检查配置，不启动 server 或连接端点。
+
+当 `skills/` 下的链接指向该目录或其祖先目录时，SkillFS 会报告 `skip-skill`。
+如果直接子目录为空且目录名是有效的 UTF-8 字符串，SkillFS 也会报告 `skip-skill`，
+指出缺少 `SKILL.md`。缺少 `SKILL.md` 的非空目录可能存放共享资源，SkillFS 会忽略这些目录。
+同级的有效 skill 仍可使用。
 
 stdio 服务的 `env` 键名不能为空，也不能包含 `=` 或 NUL。SkillFS 保留
 `PLUGIN_ROOT` 和 `PLUGIN_DATA`。如果键名违反这些规则，SkillFS 会跳过该服务，
@@ -644,6 +658,11 @@ skillfs classify /path/to/skills --dry-run
 `file_path`。读取 `docs/soft-skills/communication/SKILL.md` 不计入技能调用。
 报告按请求估算使用量，即使读取最终失败也会计数。v0.6.1 随附的脚本只检查 shell 命令。
 
+使用当前源码中的脚本导出 JSON 时，请用 `--output` 指定独立的报告文件。
+脚本会覆盖已有报告，但会拒绝覆盖 `openclaw.json`、会话日志及其链接，
+即使日志在扫描期间发生轮转，其硬链接也受保护。若提示输出文件与输入冲突，
+请更换输出文件后重试。
+
 对于 copilot-shell 聊天日志，`skill_usage_from_chat_logs.py` 按技能调用次数从高到低排列，
 次数相同时按名称升序排列，再截取 `--top N`（默认 50）项。
 `--all-tools` 增加的工具列表也单独按此规则展示。
@@ -668,6 +687,10 @@ description = "Additional skills accessible through skill-discover"
 skills = ["apple-notes", "blogwatcher"]
 ```
 
+顶层只允许使用 `view`。每个 `[[view]]` 只接受 `name`、`default`、
+`description` 和 `skills`。遇到未知字段时，`skillfs mount` 会失败。
+请先更正或删除该字段，再挂载源目录。
+
 default view 会直接出现在挂载后的 skill 视图中。Secondary views 由虚拟
 `skill-discover` skill 列出，其 `SKILL.md` 包含 skill 名称和 source path。
 启用安全激活后，`skill-discover/SKILL.md` 只列出激活后可读取的 skill，
@@ -680,7 +703,8 @@ Hermes 布局使用 Skill 目录名配置视图。例如，`apple/notes/SKILL.md
 Hermes 将顶层目录 `skill-discover` 留给自动生成的 `SKILL.md`。
 如果源目录中有同名分类，发现列表会忽略其中的 Skill，挂载点也无法直接读取该分类的内容。
 请在源目录中重命名该分类并重新挂载，即可访问其中的 Skill。
-保留目录 `.skill-meta` 不出现在列表中。
+普通调用者在目录列表中看不到保留目录 `.skill-meta`。
+直接对该目录执行 `stat` 会返回 `ENOENT`，Skill 根目录下的同名目录也遵循这一规则。
 
 未分配到任何 view 的 skill 会纳入内存中的有效 default view。挂载不改写
 `skillfs-views.toml`；需要持久化分配时显式编辑配置，修改视图配置后重挂载生效。
@@ -698,6 +722,10 @@ Hermes 将顶层目录 `skill-discover` 留给自动生成的 `SKILL.md`。
 | 读取或创建符号链接 | 目标必须是相对路径。开头的 `..` 可以回到同一 skill 的上级目录。具名路径分量也可能是链接，因此后续出现 `..` 时会被拒绝。已有符号链接同样适用。 |
 | 创建硬链接 | 仅限同一 skill 中的普通文件 |
 | `user.*` xattr | 普通路径上保守透传 |
+
+在 flat 布局中，创建或重命名 Skill 目录时，请勿以点号开头。
+SkillFS 扫描时会跳过以点号开头的目录，因此会拒绝这类名称。已配置的安装暂存目录除外。
+Skill 内部的普通文件和目录仍可用点号开头。
 
 安装器的暂存目录和待安装目录都必须是真实目录。通过挂载点读取文件或列出暂存目录时，daemon 从配置的 source 逐级打开目录，途中不跟随符号链接。发现分类时，`_category.yaml` 必须是普通文件，元数据不可用则沿用目录名。
 
@@ -952,6 +980,10 @@ Agent 或 installer 通过 SkillFS 写入
   -> skill 变为 live、fallback 或 hidden
 ```
 
+在 `.skill-meta/activation.json` 中，将快照的 `target` 设为
+`.skill-meta/versions/<version>.snapshot`。如果路径包含 `.` 或 `..` 分量、连续的斜杠
+或末尾的斜杠，SkillFS 会隐藏该技能。
+
 `--activation-reload-mode poll` 需要 `--notify-socket` 或
 `--activation-events-log`，因为 SkillFS 需要触发源来启动 polling。
 
@@ -1159,9 +1191,16 @@ SkillFS 支持面向 installer 的生命周期路径：
 `--activation-events-log <PATH>` 写 daemon-driven activation 流程中的 activation
 protocol events JSONL。这两个选项填写实际日志文件的路径。若最后一级文件名是
 符号链接，日志写入器会拒绝打开，挂载启动失败。全局选项 `--log-file` 指定的
-进程日志也要求直接填写文件名。文件打开失败时，CLI 报告错误并继续将日志写入 stderr。
+进程日志也要求直接填写文件名。
 
-这三类写入器都会保持文件打开。通过重命名轮转日志后，重启相应进程或重新挂载，
+请为 `--audit-log`、`--activation-events-log`、`--events-log`、`--log-file` 和
+`--pid-file` 使用普通文件。如果指定命名管道，即使已有读端连接，`skillfs mount`
+也会以状态码 1 退出。如果打开进程日志时发生其他错误，CLI 会报告错误并继续将日志写入 stderr。
+SkillFS 会拒绝 `--audit-log /dev/null`。如需停用审计日志，请省略 `--audit-log`，
+并移除安全配置中的 `audit.log_path`。
+
+日志写入器会保持文件打开。
+通过重命名轮转日志后，重启相应进程或重新挂载，
 使其打开新的日志文件。收集进程日志也可以省略 `--log-file`，直接采集 stderr。
 
 启用 OS adapter 后，成功以只读方式打开 flat 或 Hermes 虚拟 `SKILL.md` 时，Open audit
@@ -1204,7 +1243,7 @@ mount-session summary 仍共享同一个文件。
 | `--notify-auth-key-file <PATH>` | 使用 owner-only 共享 key file 双向认证 notify 连接 |
 | `--activation-events-log <PATH>` | 写 activation protocol events JSONL |
 | `--audit-log <PATH>` | 写 filesystem audit events JSONL |
-| `--audit-queue-capacity <N>` | audit writer 线程队列长度；`0` 用内置默认值，仅配合 `--audit-log` 生效 |
+| `--audit-queue-capacity <N>` | 将审计队列长度设为 1–65536 条事件。设为 `0` 时使用默认值 1024。仅 `--audit-log` 使用此队列。 |
 | `--events-log <PATH>` | 写旧 decision 流程的 security decision events JSONL，仅配合 `--security --decision-command` 生效 |
 | `--control-socket <PATH>` | 覆盖 control socket endpoint（executable mode 默认 `/run/user/<uid>/skillfs/control.sock`） |
 | `--trusted-peer-exe <PATH>` | 固定可信 control socket peer（未给 path 时在默认 endpoint 启用 control plane） |

@@ -40,6 +40,8 @@ class PreLineBreakInputTests(unittest.TestCase):
             ("<code><span>a<br></span><span>  b</span></code>", "a\n  b"),
             ("<code>a<br><br>b\n\n  c  \nd</code>", "a\n\nb\n\n  c  \nd"),
             ("<code>a\n  b</code>", "a\n  b"),
+            ("<code>a\r\n  b\r\n\r\nc</code>", "a\n  b\n\nc"),
+            ("<code>a\r  b<br>c</code>", "a\n  b\nc"),
         ):
             with self.subTest(source=source):
                 pre = self._converter_input(f"<pre>{source}</pre>").find("pre")
@@ -73,6 +75,14 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             self.crawl_docs.save_markdown_file(page, path)
             return path.read_text(encoding="utf-8")
 
+    def test_cached_command_has_one_break_per_source_newline(self) -> None:
+        for newline in ("\r\n", "\r", "\n"):
+            with self.subTest(newline=newline):
+                content = self._saved(
+                    f"<pre><code>run \\{newline}  --flag{newline}</code></pre>"
+                )
+                self.assertEqual(content.split("```")[1], "\nrun \\\n  --flag\n")
+
     def test_saved_shell_continuation_still_runs(self) -> None:
         for line_break in ("<br>", "<br/>", "\n"):
             with self.subTest(line_break=line_break):
@@ -86,6 +96,17 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
                 )
                 self.assertEqual((result.returncode, result.stdout), (0, "guide-ok"))
 
+    def test_explicit_cell_breaks_survive_without_a_pre_or_image(self) -> None:
+        content = self._saved(
+            "<table><tr><th>Action<br>Command</th><th>Unit</th></tr>"
+            "<tr><td><code>stop</code><br/><code>start</code></td>"
+            "<td>demo</td></tr></table>"
+        )
+        rows = [line for line in content.splitlines() if line.startswith("|")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0], "| Action<br>Command | Unit |")
+        self.assertEqual(rows[2], "| `stop`<br>`start` | demo |")
+
     def test_prose_tables_and_long_fences_keep_their_layout(self) -> None:
         content = self._saved(
             "<p>note<br>line</p>"
@@ -94,7 +115,7 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             "<pre><code>```<br>    x<br>```</code></pre>"
         )
         self.assertIn("note  \nline", content)
-        self.assertIn("| a b | ``` c d ``` |", content)
+        self.assertIn("| a<br>b | ``` c d ``` |", content)
         self.assertIn("````\n```\n    x\n```\n````", content)
 
 

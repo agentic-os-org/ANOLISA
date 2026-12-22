@@ -3,6 +3,7 @@
 ANOLISA 文档爬取脚本
 使用 markdownify 将 HTML 转换为标准 Markdown 格式
 """
+import copy
 import json
 import os
 import re
@@ -93,6 +94,81 @@ def _separate_cell_paragraphs(body):
             previous_paragraph = True
 
 
+def _cell_span(cell, attribute, limit):
+    """Return a span as markdownify reads colspan: ASCII digits, else 1."""
+    value = cell.get(attribute)
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        return 1
+    # Clamp the text first: int() rejects very long digit strings.
+    value = value.lstrip("0") or "0"
+    return limit if len(value) > len(str(limit)) else min(int(value), limit)
+
+
+def _child_tags(tag, names):
+    """Return the direct child elements of tag with one of the given names."""
+    return [child for child in tag.children if getattr(child, "name", None) in names]
+
+
+def _table_row_groups(table):
+    """Yield the rows of each row group in a table, without nested tables."""
+    rows = []
+    for child in _child_tags(table, ("tr", "thead", "tbody", "tfoot")):
+        if child.name == "tr":
+            rows.append(child)
+            continue
+        if rows:
+            yield rows
+            rows = []
+        yield _child_tags(child, ("tr",))
+    if rows:
+        yield rows
+
+
+def _expand_row_spans(body):
+    """Repeat each cell that spans rows in every row it covers."""
+    # Markdown tables have no rowspan. Without the copy, the next row starts
+    # one column early and its cells sit under the wrong headers.
+    # Inner tables go first, so copies of a cell that holds one are complete.
+    for table in reversed(body.find_all("table")):
+        for rows in _table_row_groups(table):
+            pending = {}  # first column -> [rows below, cell, width]
+            for index, row in enumerate(rows):
+                started = dict(pending)
+                carried = dict(pending)
+                column = 0
+
+                def fill(before):
+                    nonlocal column
+                    while column in carried:
+                        _, cell, width = carried.pop(column)
+                        clone = copy.copy(cell)
+                        del clone["rowspan"]
+                        if before is None:
+                            row.append(clone)
+                        else:
+                            before.insert_before(clone)
+                        column += width
+
+                for cell in _child_tags(row, ("td", "th")):
+                    fill(cell)
+                    width = max(1, _cell_span(cell, "colspan", 1000))
+                    # As in HTML, a span ends with its row group, and
+                    # rowspan="0" reaches that end.
+                    span = _cell_span(cell, "rowspan", 65534)
+                    span = min(span or len(rows), len(rows) - index)
+                    if span > 1:
+                        pending[column] = [span - 1, cell, width]
+                    column += width
+                for start in sorted(carried):
+                    if start >= column:
+                        column = start
+                        fill(None)
+                for start, entry in started.items():
+                    entry[0] -= 1
+                    if not entry[0] and pending.get(start) is entry:
+                        del pending[start]
+
+
 def _use_newlines_in_code_blocks(body):
     """Replace br inside pre with the newline it displays as."""
     for pre in body.find_all("pre"):
@@ -120,6 +196,9 @@ def extract_markdown(html, url, final_url=None):
         print("  ❌ 页面内容为空")
         return None
 
+    # html.parser preserves source CRLF in preformatted text. Normalize before
+    # parsing so Windows text output cannot turn one break into CR CR LF.
+    html = html.replace("\r\n", "\n").replace("\r", "\n")
     soup = BeautifulSoup(html, 'html.parser')
 
     # 提取标题
@@ -177,6 +256,7 @@ def extract_markdown(html, url, final_url=None):
                 resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
             tag[attribute] = resolved
 
+    _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
     _use_newlines_in_code_blocks(markdown_body)
 
@@ -201,12 +281,22 @@ def extract_markdown(html, url, final_url=None):
 
 
 def _convert_guide(html: str) -> str:
-    """Preserve table images and choose code fences before HTML boundaries are lost."""
+    """Preserve table markup and choose code fences before HTML boundaries are lost."""
     options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
-    if "<pre" not in html and not ("<table" in html and "<img" in html):
+    table_markup = "<table" in html and ("<img" in html or "<br" in html)
+    if "<pre" not in html and not table_markup:
         return markdownify.markdownify(html, **options)
 
     class GuideConverter(markdownify.MarkdownConverter):
+        def convert_br(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            # A physical newline would split the row. Use the same inline
+            # break as adjacent cell paragraphs, except in literal code.
+            if el.find_parent(["td", "th"]) and not el.find_parent(
+                ["code", "pre", "kbd", "samp"]
+            ):
+                return "<br>"
+            return super().convert_br(el, text, *args, **kwargs)
+
         def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             if "```" not in text:
                 return super().convert_pre(el, text, *args, **kwargs)
@@ -718,7 +808,10 @@ OUTPUT_LOCK_TIMEOUT = 420.0
 
 def _load_dir_lock_helpers():
     import importlib.util
-    spec = importlib.util.spec_from_file_location("setup_env", Path(__file__).resolve().parent / "setup_env.py")
+    setup_path = Path(__file__).resolve().parent / "setup_env.py"
+    spec = importlib.util.spec_from_file_location("setup_env", setup_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载目录锁辅助模块: {setup_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.acquire_dir_lock, mod.release_dir_lock, mod.inherited_dir_lock_matches
@@ -742,8 +835,13 @@ def main(argv=None):
     else:
         reference_dir = _resolve_default_output_dir()
     
-    # 确保 reference 目录存在
-    acquire_dir_lock, release_dir_lock, inherited_matches = _load_dir_lock_helpers()
+    # 加载目录锁辅助函数，避免 setup_env.py 缺失、不可读或损坏时抛出未捕获回溯
+    try:
+        acquire_dir_lock, release_dir_lock, inherited_matches = _load_dir_lock_helpers()
+    except (OSError, ImportError, AttributeError, SyntaxError, RuntimeError) as e:
+        print(f"错误: 无法加载目录锁辅助模块: {e}", file=sys.stderr)
+        return 1
+    # 确保 reference 目录存在并获取目录锁
     lock_fd = None
     owns_lock = False
     try:

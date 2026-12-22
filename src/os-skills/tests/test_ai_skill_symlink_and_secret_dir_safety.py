@@ -523,6 +523,28 @@ class TestQwenPawSecretDirSymlinkSafety(unittest.TestCase):
             self.assertEqual(_mode_of(external), 0o755)
             self.assertEqual(list(external.iterdir()), [])
 
+    def test_symlinked_config_dir_is_rejected_before_bashrc_or_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            stubs = root / "stubs"
+            _create_qwenpaw_stubs(stubs)
+            (stubs / "qwenpaw").unlink()
+            bashrc = home / ".bashrc"
+            bashrc.write_text("# user config\n", encoding="utf-8")
+
+            external = root / "external-qwenpaw"
+            external.mkdir()
+            (home / ".qwenpaw").symlink_to(external)
+
+            res = _run_qwenpaw_setup(home, stubs)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("配置目录不能是符号链接", res.stderr)
+            self.assertEqual(bashrc.read_text(encoding="utf-8"), "# user config\n")
+            self.assertNotIn("[1/6]", res.stdout)
+            self.assertEqual(list(external.iterdir()), [])
+
     def test_symlinked_providers_builtin_is_rejected_and_target_stays_untouched(
         self,
     ) -> None:

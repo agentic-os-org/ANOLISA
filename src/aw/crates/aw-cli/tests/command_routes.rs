@@ -163,6 +163,7 @@ fn every_public_level_has_help_without_accessing_files_or_services() {
         "disconnect",
         "config",
         "config init",
+        "config profile",
         "config show",
         "config validate",
         "config add-provider",

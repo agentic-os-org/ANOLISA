@@ -2543,3 +2543,128 @@ fn approval_card_preview_tab_becomes_visible_space() {
         "TAB must separate visibly on the command-heading card: {heading:?}"
     );
 }
+
+/// The plain details and journal panels do not go through
+/// `wrapped_preview_rows`, so they must run the preview through the same
+/// sanitizer themselves. Otherwise an ESC/C1/BEL/CR byte authored by the
+/// model reaches the terminal as an active sequence on exactly the surface
+/// the user reads to decide whether to approve. TAB still becomes a space
+/// and the visible command text still reads back, matching the bordered
+/// panels.
+#[test]
+fn plain_approval_details_and_journal_panels_sanitize_preview() {
+    const PREVIEW: &str = "$ printf 'x\u{1b}[2Jy\u{1b}]0;evil\u{7}z\r\u{9b}31m\tw'";
+
+    let details_model = ApprovalDetailsPanelModel {
+        id: "req-1",
+        run_id: "run-1",
+        source: "agent",
+        kind: "tool request",
+        status: "approved",
+        risk: "high",
+        subject: "tool Bash",
+        preview_label: "Command",
+        preview: PREVIEW,
+        request_id: None,
+        tool_use_id: None,
+        execution_path: None,
+        command_block_id: None,
+        redaction_status: None,
+        assessment: None,
+        audit_ref: None,
+    };
+    let journal_entries = [ApprovalJournalEntryModel {
+        id: "req-1",
+        run_id: "run-1",
+        source: "agent",
+        decision: "approved",
+        kind: "tool request",
+        risk: "high",
+        subject: "tool Bash",
+        preview: PREVIEW,
+        preview_hash: "fnv1a64:test0001",
+        request_id: None,
+        tool_use_id: None,
+        actor: "user",
+        execution_path: None,
+        command_block_id: None,
+        redaction_status: None,
+        assessment: None,
+        audit_ref: None,
+    }];
+
+    let plain = RatatuiInlineRenderer::plain_with_width(80);
+    let mut written = Vec::new();
+    plain
+        .write_approval_details_panel(&mut written, details_model.clone())
+        .expect("write plain approval details panel");
+    let mut journal_written = Vec::new();
+    plain
+        .write_approval_journal_panel(
+            &mut journal_written,
+            ApprovalJournalPanelModel {
+                entries: &journal_entries,
+            },
+        )
+        .expect("write plain approval journal panel");
+    let plain_outputs = [
+        (
+            "details",
+            plain
+                .approval_details_panel_lines(details_model.clone())
+                .join("\n"),
+            String::from_utf8(written).expect("plain details utf8"),
+        ),
+        (
+            "journal",
+            plain
+                .approval_journal_panel_lines(ApprovalJournalPanelModel {
+                    entries: &journal_entries,
+                })
+                .join("\n"),
+            String::from_utf8(journal_written).expect("plain journal utf8"),
+        ),
+    ];
+
+    let bordered = RatatuiInlineRenderer::with_width(100);
+    let bordered_outputs = [
+        (
+            "details",
+            bordered
+                .approval_details_panel_lines(ApprovalDetailsPanelModel {
+                    preview: PREVIEW,
+                    ..details_model
+                })
+                .join("\n"),
+        ),
+        (
+            "journal",
+            bordered
+                .approval_journal_panel_lines(ApprovalJournalPanelModel {
+                    entries: &journal_entries,
+                })
+                .join("\n"),
+        ),
+    ];
+
+    for (name, lines, written) in plain_outputs {
+        for (surface, text) in [("lines", &lines), ("write", &written)] {
+            assert!(
+                !text.contains(['\u{1b}', '\u{7}', '\r', '\u{9b}']),
+                "plain {name} {surface} leaked a control byte: {text:?}"
+            );
+            assert!(text.contains("printf"), "plain {name} {surface}: {text:?}");
+            assert!(
+                text.contains("[2Jy]0;evilz31m w"),
+                "plain {name} {surface} lost visible preview text: {text:?}"
+            );
+        }
+    }
+    for (name, text) in bordered_outputs {
+        assert!(
+            !text.contains(['\u{1b}', '\u{7}', '\r', '\u{9b}']),
+            "bordered {name} leaked a control byte: {text:?}"
+        );
+        assert!(text.contains("printf"), "bordered {name}: {text:?}");
+    }
+}

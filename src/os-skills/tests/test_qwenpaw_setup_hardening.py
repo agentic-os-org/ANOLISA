@@ -331,6 +331,21 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertEqual(external.read_text(encoding="utf-8"), "DO NOT CLOBBER\n")
 
+    def test_rejects_directory_qwenpaw_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            qwenpaw_dir = home / ".qwenpaw"
+            (qwenpaw_dir / "qwenpaw.log").mkdir(parents=True)
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("qwenpaw.log", res.stderr)
+            self.assertFalse((qwenpaw_dir / "qwenpaw.pid").exists())
+
     def test_rejects_symlinked_qwenpaw_pid_and_writes_regular_pid_atomically(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

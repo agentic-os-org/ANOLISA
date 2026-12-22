@@ -71,7 +71,7 @@ os._exit(0)
     rc, stdout, _ = runner.OpenClawExternalAgent._sync_run_openclaw(
         [sys.executable, "-c", code]
     )
-    assert rc == 0
+    assert rc != 0
     assert stdout == "wrapper done\n"
     assert pid_file.is_file()
     descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())

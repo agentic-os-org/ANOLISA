@@ -946,8 +946,14 @@ impl BM25Store {
             ))
         })?;
 
-        let mut scores: Vec<(String, f64)> = Vec::new();
-        for row in rows {
+        // Partitioning can reorder tied scores. Record their original scan
+        // positions and use them as the last ranking key.
+        let best_first = |a: &(usize, String, f64), b: &(usize, String, f64)| {
+            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0))
+        };
+        let mut scores = Vec::new();
+        let mut cutoff = None;
+        for (position, row) in rows.enumerate() {
             let (path, blob, mtime_opt) = row?;
             let stored = blob_to_f32(&blob);
             if stored.len() != q_norm.len() {
@@ -961,14 +967,24 @@ impl BM25Store {
             }
             let decay = time_decay(mtime_opt.unwrap_or(0), self.time_decay_lambda);
             let adjusted = similarity * (1.0 + self.time_decay_alpha * decay);
-            scores.push((path, adjusted));
+            // Row decoding must still report errors when top_k is zero.
+            if top_k == 0 || cutoff.is_some_and(|score| adjusted.total_cmp(&score).is_le()) {
+                continue;
+            }
+            scores.push((position, path, adjusted));
+            if scores.len() == top_k.saturating_mul(2) {
+                let (_, last, _) = scores.select_nth_unstable_by(top_k - 1, best_first);
+                cutoff = Some(last.2);
+                scores.truncate(top_k);
+            }
         }
 
-        // total_cmp is well-defined and gives a deterministic order even for
-        // edge-case values (subnormals, -0.0).
-        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scores.sort_unstable_by(best_first);
         scores.truncate(top_k);
-        Ok(scores)
+        Ok(scores
+            .into_iter()
+            .map(|(_, path, score)| (path, score))
+            .collect())
     }
 
     /// Hybrid search: combines BM25 keyword ranking with vector cosine
@@ -1102,7 +1118,8 @@ impl BM25Store {
                 (path, final_score)
             })
             .collect();
-        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // A tied score at the cutoff must not let HashMap iteration pick the winner.
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         merged.truncate(top_k);
 
         Ok(merged
@@ -1795,6 +1812,46 @@ mod tests {
     }
 
     #[test]
+    fn vector_limits_preserve_the_stable_score_prefix() {
+        let mut s = BM25Store::open_in_memory_with(0.0, 0.0, true).unwrap();
+        let query = [1.0, 0.0];
+        // Reverse lexical order within each score, including ties across batches.
+        for i in (0..41).rev() {
+            let score = (i % 5) as f32 / 2.0 - 1.0;
+            s.upsert_vec(&format!("{i:02}.md"), &[score, 0.0]).unwrap();
+        }
+        s.upsert_vec("wrong-size.md", &[2.0]).unwrap();
+        s.upsert_vec("nonfinite.md", &[f32::NAN, 0.0]).unwrap();
+
+        let all = s.search_vec(&query, usize::MAX).unwrap();
+        assert_eq!(all.len(), 41);
+        assert_eq!(all[0], ("39.md".to_string(), 1.0));
+        assert_eq!(all[1], ("34.md".to_string(), 1.0));
+        for k in 0..=all.len() + 1 {
+            assert_eq!(
+                s.search_vec(&query, k).unwrap(),
+                all[..k.min(all.len())],
+                "top_k = {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn vector_cutoff_uses_the_adjusted_score() {
+        let mut s = BM25Store::open_in_memory_with(1.0, 1.0, true).unwrap();
+        s.upsert_vec("first.md", &[1.0]).unwrap();
+        s.upsert_vec("second.md", &[0.5]).unwrap();
+
+        // The later row beats the cutoff only after the recency boost.
+        s.upsert("recent.md", i64::MAX, 4, "text", None).unwrap();
+        s.upsert_vec("recent.md", &[0.75]).unwrap();
+        assert_eq!(
+            s.search_vec(&[1.0], 1).unwrap(),
+            vec![("recent.md".to_string(), 1.5)]
+        );
+    }
+
+    #[test]
     fn vector_and_hybrid_report_vector_row_decode_error() {
         let mut s = BM25Store::open_in_memory().unwrap();
         s.upsert("known.md", 100, 10, "deploymentmarker", None)
@@ -1809,6 +1866,7 @@ mod tests {
             .unwrap();
 
         for result in [
+            s.search_vec(&[1.0, 0.0], 0).map(|_| ()),
             s.search_vec(&[1.0, 0.0], 5).map(|_| ()),
             s.search_hybrid("deploymentmarker", &[1.0, 0.0], 5)
                 .map(|_| ()),
@@ -1850,6 +1908,24 @@ mod tests {
         assert!(!is_row_decode_error(&MemoryError::Sqlite(
             rusqlite::Error::QueryReturnedNoRows
         )));
+    }
+
+    #[test]
+    fn hybrid_breaks_equal_scores_by_path_before_the_cutoff() {
+        // Both files rank first in exactly one list, so their RRF scores tie.
+        for (keyword, vector) in [("z.md", "a.md"), ("a.md", "z.md")] {
+            let mut store = BM25Store::open_in_memory_with(0.0, 0.0, false).unwrap();
+            store.upsert(keyword, 100, 6, "marker", None).unwrap();
+            store.upsert_vec(vector, &[1.0, 0.0]).unwrap();
+
+            let hits = store.search_hybrid("marker", &[1.0, 0.0], 2).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].score, hits[1].score);
+            assert_eq!(hits[0].path, "a.md");
+            assert_eq!(hits[1].path, "z.md");
+            let first = store.search_hybrid("marker", &[1.0, 0.0], 1).unwrap();
+            assert_eq!(first[0].path, hits[0].path);
+        }
     }
 
     #[test]

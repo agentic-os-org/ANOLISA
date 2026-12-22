@@ -89,7 +89,7 @@ def _detail_filenames(instance_ids: Iterable[str]) -> dict[str, str]:
     names: dict[str, str] = {}
     used: set[str] = set()
     next_suffix: dict[str, int] = {}
-    for key in sorted(stems, key=lambda k: (k != stems[k], k)):
+    for key in sorted(stems, key=lambda k: (k != stems[k], len(stems[k]) > limit, k)):
         stem = stems[key]
         # The sanitizer never emits "~", so a suffix cannot claim a plain ID.
         base = stem[:limit]
@@ -141,7 +141,7 @@ def write_trace_analysis_csvs(
                 fieldnames=[header for header, _ in _DETAIL_COLUMNS],
             )
             writer.writeheader()
-            writer.writerows([_localized_row(row, _DETAIL_COLUMNS) for row in rows])
+            writer.writerows(_localized_row(row, _DETAIL_COLUMNS) for row in rows)
 
     per_instance_csv = output_path / "trace_summary.csv"
     with open(per_instance_csv, "w", encoding="utf-8", newline="") as f:
@@ -150,7 +150,7 @@ def write_trace_analysis_csvs(
             fieldnames=[header for header, _ in _SUMMARY_COLUMNS],
         )
         writer.writeheader()
-        writer.writerows([_localized_row(row, _SUMMARY_COLUMNS) for row in per_instance_rows])
+        writer.writerows(_localized_row(row, _SUMMARY_COLUMNS) for row in per_instance_rows)
 
     trace_metrics_dir = output_path / "trace_metrics"
     trace_metrics_dir.mkdir(parents=True, exist_ok=True)
@@ -161,6 +161,6 @@ def write_trace_analysis_csvs(
             fieldnames=[header for header, _ in _METRIC_COLUMNS],
         )
         writer.writeheader()
-        writer.writerows([_localized_row(row, _METRIC_COLUMNS) for row in per_trace_rows])
+        writer.writerows(_localized_row(row, _METRIC_COLUMNS) for row in per_trace_rows)
 
     return detail_dir, per_instance_csv

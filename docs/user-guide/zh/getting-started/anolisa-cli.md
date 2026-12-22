@@ -122,6 +122,11 @@ anolisa update self
 anolisa update --check
 ```
 
+在 RPM 系统上，运行 `anolisa --install-mode system update --check --motd`
+可查看简短的登录提示。软件包有更新或 ANOLISA 需要同步 RPM 记录时，命令会显示提示。
+仅缺少默认组件时，命令保持静默。运行 `anolisa --install-mode system update --check`
+可查看缺少的组件和检查错误。若登录检查指定了 `--target` 或 `--prefix`，请沿用相同的值。
+
 `update all` 不更新 CLI 本身。delegated 成员会在可行时合并成一次 native
 transaction，但每个组件仍保留独立的 recovery journal 和 record。若正在升级曾
 运行过 `anolisa system setup` 的 Linux 主机，请按
@@ -360,6 +365,10 @@ sudo anolisa telemetry unlink
 `status` 报告采集状态及具名上报的 link id。`link` 与 `unlink` 建立
 或移除具名上报链接及缓存的身份信息。systemd 不可用时，`enable` 回退
 为直接启动 uploader，并以警告形式报告。
+
+在 Linux 上，初始化 ops 通道时会将 `/var/log/anolisa/sls/ops/` 下受管的
+JSONL 文件权限设为 `0666`，恢复非 root 组件的写入权限并保留已有记录。
+每个日志必须是硬链接计数为 1 的普通文件。通道初始化会拒绝符号链接。
 
 #### 常驻 worker
 

@@ -89,13 +89,13 @@ import json
 import logging
 import os
 import re
-import select
+import selectors
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
-from functools import partial
 from typing import Any, NamedTuple
 
 from harbor.agents.base import BaseAgent
@@ -114,7 +114,7 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
-_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 _SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell"})
 _HEREDOC_OP_RE = re.compile(
@@ -240,9 +240,16 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
     return segments
 
 
-def _parse_env_int(name: str, default: int, *, minimum: int = 1) -> int:
+def _parse_env_int(
+    name: str, default: int, *, minimum: int = 1, extra_env: dict[str, str] | None = None,
+) -> int:
     """Parse an integer environment override safely with lower-bound validation."""
-    raw = os.environ.get(name)
+    if extra_env and name in extra_env:
+        # Invalid trial settings must not silently remove a host limit.
+        default = _parse_env_int(name, default, minimum=minimum)
+        raw = extra_env[name]
+    else:
+        raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
     try:
@@ -344,16 +351,15 @@ def _has_affirmative_task_complete(text: str) -> bool:
     for segment in _split_markdown_segments(text):
         if segment.is_fenced:
             continue
-        for raw_line in segment.content.splitlines():
-            # A quoted example may describe the signal mid-task.
-            if raw_line.lstrip().startswith(">"):
-                continue
-            line = _INLINE_CODE_RE.sub(" ", raw_line)
-            if not _TASK_COMPLETE_TOKEN_RE.search(line):
-                continue
-            if _NEGATED_TASK_COMPLETE_RE.search(line):
-                continue
-            return True
+        # Code spans may wrap within prose. Blank lines and quoted examples
+        # end the paragraph so unmatched backticks cannot hide a later signal.
+        for paragraph in re.split(r"(?m)^[ \t]*(?:>.*)?$", segment.content):
+            for line in _INLINE_CODE_RE.sub(" ", paragraph).splitlines():
+                if not _TASK_COMPLETE_TOKEN_RE.search(line):
+                    continue
+                if _NEGATED_TASK_COMPLETE_RE.search(line):
+                    continue
+                return True
     return False
 
 
@@ -387,10 +393,13 @@ def _container_matches_session(container_name: str, session_id: str) -> bool:
     cleaned = container_name.lstrip("/")
     if not cleaned or not session_id:
         return False
-    return (
-        re.search(rf"(?:^|[/_-]){re.escape(session_id)}(?:$|[/_-])", cleaned)
-        is not None
-    )
+    if cleaned == session_id:
+        return True
+    # Compose sidecars share the session prefix with the task container.
+    main = re.fullmatch(r"(.+)(?:-main-|_main_)[0-9]+", cleaned)
+    return bool(main and re.search(
+        rf"(?:^|[/_-]){re.escape(session_id)}(?:$|[/_-])", main.group(1)
+    ))
 
 
 def _strip_trailing_shell_comment(line: str) -> str:
@@ -453,6 +462,17 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _no_output_timeout(stdout: str, stderr: str) -> bool:
+    """Only the guard's final diagnostic line signals a no-output retry."""
+    if stdout:
+        return False
+    last_line = stderr.rstrip().rpartition("\n")[2]
+    return re.fullmatch(
+        rf"(?:{re.escape(_LOG_PREFIX)}: )?no stdout for [0-9]+s \(likely API hang\)",
+        last_line,
+    ) is not None
+
+
 def _turn_failed(reply: dict[str, Any] | None) -> bool:
     """The local CLI can exit zero even when the agent reports a failed turn."""
     meta = _dict_or_empty((reply or {}).get("meta"))
@@ -483,6 +503,8 @@ def _session_usage(line: bytes) -> tuple[int, int] | None:
     if not isinstance(event, dict) or event.get("type") != "message":
         return None
     message = _dict_or_empty(event.get("message"))
+    if message.get("role", "assistant") != "assistant":
+        return None
     usage = _dict_or_empty(message.get("usage"))
     if not _token_count(usage.get("totalTokens")):
         return None
@@ -646,7 +668,13 @@ class OpenClawExternalAgent(BaseAgent):
     ) -> dict[str, Any]:
         container_id = self._harbor_container_id
         profile_name = self._profile_name
-        agent_id = os.environ.get("OPENCLAW_AGENT_ID", "main")
+        extra = self._extra_env or {}
+        # Match OpenClaw's agent directory for both models and session usage.
+        agent_id = (
+            extra.get("OPENCLAW_AGENT_ID") or os.environ.get("OPENCLAW_AGENT_ID") or "main"
+        ).strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", agent_id):
+            raise ValueError("Invalid OPENCLAW_AGENT_ID for the trial profile")
 
         profile_config_dir = os.path.expanduser(f"~/.openclaw-{profile_name}")
 
@@ -726,7 +754,6 @@ class OpenClawExternalAgent(BaseAgent):
         elif self.model_name:
             model_id = self.model_name
 
-        extra = self._extra_env or {}
         env_prefix = provider_name.upper().replace("-", "_")
         base_url_env = f"{env_prefix}_BASE_URL"
         api_key_env = f"{env_prefix}_API_KEY"
@@ -776,6 +803,13 @@ class OpenClawExternalAgent(BaseAgent):
             "agents": agents_config,
         }
         _write_private_json(profile_config_path, hybrid_config)
+        # OpenClaw --profile only fills unset paths. Pin both to the
+        # directory actually reserved for this trial, including on retry.
+        trial_env = {
+            **extra,
+            "OPENCLAW_STATE_DIR": profile_config_dir,
+            "OPENCLAW_CONFIG_PATH": profile_config_path,
+        }
 
         main_models_path = os.path.expanduser(
             f"~/.openclaw/agents/{agent_id}/agent/models.json"
@@ -799,10 +833,12 @@ class OpenClawExternalAgent(BaseAgent):
                 _write_private_json(profile_models_path, models_data)
 
         timeout = str(
-            _parse_env_int("OPENCLAW_TIMEOUT", self._OPENCLAW_TIMEOUT_SEC, minimum=1)
+            _parse_env_int("OPENCLAW_TIMEOUT", self._OPENCLAW_TIMEOUT_SEC, extra_env=extra)
         )
-        thinking = os.environ.get("OPENCLAW_THINKING", "off")
-        max_iterations = _parse_env_int("OPENCLAW_MAX_ITERATIONS", 0, minimum=0)
+        thinking = extra.get("OPENCLAW_THINKING") or os.environ.get("OPENCLAW_THINKING", "off")
+        max_iterations = _parse_env_int(
+            "OPENCLAW_MAX_ITERATIONS", 0, minimum=0, extra_env=extra
+        )
 
         current_instruction = self._build_initial_instruction(instruction, container_id)
         iteration = 0
@@ -834,12 +870,7 @@ class OpenClawExternalAgent(BaseAgent):
                 "new" if not oc_session_id else oc_session_id[:8],
             )
 
-            # Run OpenClaw via subprocess in thread pool (avoids asyncio pipe
-            # issues).
-            loop = asyncio.get_event_loop()
-            returncode, stdout_text, stderr_text = await loop.run_in_executor(
-                None, partial(self._sync_run_openclaw, cmd, self._extra_env)
-            )
+            returncode, stdout_text, stderr_text = await self._run_openclaw(cmd, trial_env)
 
             parsed = self._parse_openclaw_response(stdout_text, stderr_text)
             parsed_label = "dict" if isinstance(parsed, dict) else type(parsed).__name__
@@ -862,24 +893,14 @@ class OpenClawExternalAgent(BaseAgent):
 
             # API hang guard: retry once with the same session even when the
             # wrapper exited 0 after spawning a hung background child.
-            is_api_hang = (
-                "no stdout for" in stderr_text
-                and "likely API hang" in stderr_text
-            )
-            if is_api_hang and not _turn_failed(parsed):
+            if _no_output_timeout(stdout_text, stderr_text) and not _turn_failed(parsed):
                 self.logger.warning(
                     "%s: iteration %d | API hang detected, retrying",
                     _LOG_PREFIX, iteration,
                 )
-                returncode, stdout_text, stderr_text = await loop.run_in_executor(
-                    None, partial(self._sync_run_openclaw, cmd, self._extra_env)
-                )
+                returncode, stdout_text, stderr_text = await self._run_openclaw(cmd, trial_env)
                 parsed = self._parse_openclaw_response(stdout_text, stderr_text)
-                is_api_hang = (
-                    "no stdout for" in stderr_text
-                    and "likely API hang" in stderr_text
-                )
-                if is_api_hang and returncode == 0 and not stdout_text.strip():
+                if returncode == 0 and _no_output_timeout(stdout_text, stderr_text):
                     returncode = -1
 
             # Even an unsuccessful response can identify the trial transcript.
@@ -1342,13 +1363,49 @@ class OpenClawExternalAgent(BaseAgent):
     # OpenClaw subprocess runner
     # ==================================================================
 
+    async def _run_openclaw(
+        self, cmd: list[str], trial_env: dict[str, str],
+    ) -> tuple[int, str, str]:
+        """Keep cancellation scoped to one invocation, including a retry."""
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        def invoke() -> tuple[int, str, str]:
+            started.set()
+            if cancelled.is_set():
+                return -1, "", ""
+            return self._sync_run_openclaw(cmd, trial_env, cancelled)
+
+        worker = asyncio.get_running_loop().run_in_executor(None, invoke)
+        try:
+            # Cancelling the asyncio future alone leaves a running thread alive.
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            if not started.is_set():
+                # Do not wait for a free executor slot. A racing start sees
+                # the cancellation before launching OpenClaw.
+                worker.cancel()
+            else:
+                # A second cancellation during shutdown must not detach the
+                # worker. Keep the original cancellation as the trial outcome.
+                cleanup = asyncio.gather(worker, return_exceptions=True)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+            raise
+
     @staticmethod
     def _sync_run_openclaw(
-        cmd: list[str], extra_env: dict[str, str] | None = None,
+        cmd: list[str],
+        extra_env: dict[str, str] | None = None,
+        cancelled: threading.Event | None = None,
     ) -> tuple[int, str, str]:
         """Run OpenClaw with real-time output streaming and safety guards.
 
-        Uses ``Popen`` + ``select`` to read output progressively, reporting
+        Uses ``Popen`` + ``DefaultSelector`` to read output progressively, reporting
         heartbeat status so long-running calls remain visible.  Three safety
         guards prevent runaway processes:
 
@@ -1360,21 +1417,21 @@ class OpenClawExternalAgent(BaseAgent):
         """
         cls = OpenClawExternalAgent
         max_stdout_bytes = _parse_env_int(
-            "OPENCLAW_MAX_STDOUT_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES, minimum=1
+            "OPENCLAW_MAX_STDOUT_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES, extra_env=extra_env
         )
         max_stderr_bytes = _parse_env_int(
-            "OPENCLAW_MAX_STDERR_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES, minimum=1
+            "OPENCLAW_MAX_STDERR_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES, extra_env=extra_env
         )
         # The total-timeout guard follows the configured OPENCLAW_TIMEOUT so
         # that raising the per-call timeout also extends the hard kill guard.
         # _OPENCLAW_TIMEOUT_SEC acts as a floor so the guard is never lower
         # than the compiled-in default.
         configured_timeout = _parse_env_int(
-            "OPENCLAW_TIMEOUT", cls._OPENCLAW_TIMEOUT_SEC, minimum=1
+            "OPENCLAW_TIMEOUT", cls._OPENCLAW_TIMEOUT_SEC, extra_env=extra_env
         )
         total_timeout_sec = max(configured_timeout, cls._OPENCLAW_TIMEOUT_SEC)
         no_output_timeout_sec = _parse_env_int(
-            "OPENCLAW_NO_OUTPUT_TIMEOUT", cls._OPENCLAW_NO_OUTPUT_SEC, minimum=1
+            "OPENCLAW_NO_OUTPUT_TIMEOUT", cls._OPENCLAW_NO_OUTPUT_SEC, extra_env=extra_env
         )
 
         try:
@@ -1418,17 +1475,27 @@ class OpenClawExternalAgent(BaseAgent):
         stderr_chunks: list[bytes] = []
         last_log_time = time.monotonic()
         last_output_time = time.monotonic()
+        stream_error = ""
         total_stdout_bytes = 0
         total_stderr_bytes = 0
-        open_streams = [stream for stream in (proc.stdout, proc.stderr) if stream is not None]
-
+        selector = None
         try:
+            # select(2) cannot represent high-numbered pipes on busy workers.
+            selector = selectors.DefaultSelector()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    selector.register(stream, selectors.EVENT_READ)
             start = time.monotonic()
             while True:
                 elapsed = time.monotonic() - start
 
+                if cancelled is not None and cancelled.is_set():
+                    _kill_process_tree(proc)
+                    break
+
                 # Guard 1: total timeout.
                 if elapsed >= total_timeout_sec:
+                    stream_error = f"{_LOG_PREFIX}: total timeout after {total_timeout_sec}s"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: subprocess timeout after %ds (limit %ds), killing process",
@@ -1438,6 +1505,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 2: stdout cap (infinite generation).
                 if total_stdout_bytes > max_stdout_bytes:
+                    stream_error = f"{_LOG_PREFIX}: stdout exceeded {max_stdout_bytes}B"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: stdout exceeded %dB after %ds, "
@@ -1448,6 +1516,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 2b: stderr cap (runaway error/debug loop).
                 if total_stderr_bytes > max_stderr_bytes:
+                    stream_error = f"{_LOG_PREFIX}: stderr exceeded {max_stderr_bytes}B"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: stderr exceeded %dB after %ds, "
@@ -1478,13 +1547,13 @@ class OpenClawExternalAgent(BaseAgent):
                     )
                     break
 
-                ready, _, _ = select.select(open_streams, [], [], 0.5)
-                for stream in ready:
+                for key, _ in selector.select(timeout=0.5):
+                    stream = key.fileobj
                     # Read only available bytes, including after the direct
                     # child exits: descendants may still hold either pipe open.
                     chunk = os.read(stream.fileno(), 8192)
                     if not chunk:
-                        open_streams.remove(stream)
+                        selector.unregister(stream)
                         continue
                     if stream is proc.stdout:
                         stdout_chunks.append(chunk)
@@ -1497,7 +1566,7 @@ class OpenClawExternalAgent(BaseAgent):
                 # Keep proc unreaped while descendants still hold stdout/stderr
                 # open so proc.pid (and owned_pgid) cannot be recycled before
                 # any guard calls _kill_process_tree.
-                if not open_streams and proc.poll() is not None:
+                if not selector.get_map() and proc.poll() is not None:
                     break
 
                 now = time.monotonic()
@@ -1509,25 +1578,39 @@ class OpenClawExternalAgent(BaseAgent):
                     )
                     last_log_time = now
 
+        except Exception as exc:
+            # The wrapper may already have exited zero while the pipes
+            # were being drained. Its status cannot certify a partial read.
+            stream_error = f"{_LOG_PREFIX}: output collection failed ({type(exc).__name__})"
+            _log.warning(
+                "%s: error during streaming", _LOG_PREFIX, exc_info=True,
+            )
+            _kill_process_tree(proc, pgid=owned_pgid)
+        finally:
+            if selector is not None:
+                selector.close()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+        # Reap the direct child after a stream failure as on normal EOF.
+        try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             _kill_process_tree(proc, pgid=owned_pgid)
             _log.warning(
                 "%s: process killed after wait timeout", _LOG_PREFIX,
             )
-        except Exception:
-            _log.warning(
-                "%s: error during streaming", _LOG_PREFIX, exc_info=True,
-            )
-            _kill_process_tree(proc, pgid=owned_pgid)
-        finally:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    stream.close()
 
         returncode = proc.returncode if proc.returncode is not None else -1
         stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        if stream_error:
+            # A wrapper can exit successfully before a descendant trips
+            # the guard. Never route a partial reply as a successful turn.
+            if returncode == 0:
+                returncode = -1
+            stderr_text += f"\n{stream_error}\n"
         return returncode, stdout_text, stderr_text
 
     # ==================================================================
@@ -1567,11 +1650,10 @@ class OpenClawExternalAgent(BaseAgent):
 
         Tries two strategies:
 
-        1. Filter by ``session_id`` (preferred).
-        2. Fallback: scan ``docker ps`` for names containing ``"__"`` and
-           ``"-main-"``.  **Note**: this heuristic depends on Harbor's
-           internal container naming convention and may break if that
-           convention changes.
+        1. Require one main container for an explicit ``session_id``.
+        2. Without a session, use the full Harbor trial name when
+           available. A task-only match must identify a single main
+           container, regardless of Docker's listing order.
         """
         try:
             raw_session = getattr(environment, "session_id", None)
@@ -1594,26 +1676,36 @@ class OpenClawExternalAgent(BaseAgent):
             ]
 
             if session_id:
-                for candidate_id, cname in rows:
-                    if _container_matches_session(cname, session_id):
-                        return candidate_id
-                return None
+                matches = [
+                    cid for cid, name in rows if _container_matches_session(name, session_id)
+                ]
+                return matches[0] if len(matches) == 1 else None
 
-            # Fallback (only when no session_id is available): heuristic
-            # container name matching scoped to self._task_name if known.
+            # setup() strips the trial suffix for skill lookup. Keep it
+            # here so parallel trials do not share image/workdir metadata.
+            env_name = getattr(environment, "environment_name", "")
+            trial = env_name if isinstance(env_name, str) and "__" in env_name else ""
+            candidates = []
             for candidate_id, cname in rows:
-                if "__" not in cname or "-main-" not in cname:
+                project, _, replica = cname.lstrip("/").rpartition("-main-")
+                if "__" not in project or not replica.isdigit():
                     continue
-                if self._task_name and not cname.lstrip("/").startswith(f"{self._task_name}__"):
+                if trial:
+                    if project.lower() != trial.lower():
+                        continue
+                elif self._task_name and not project.startswith(f"{self._task_name}__"):
                     continue
-                chk = await asyncio.create_subprocess_exec(
-                    "docker", "inspect", candidate_id,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await chk.communicate()
-                if chk.returncode == 0:
-                    return candidate_id
+                candidates.append(candidate_id)
+            if len(candidates) != 1:
+                return None
+            chk = await asyncio.create_subprocess_exec(
+                "docker", "inspect", candidates[0],
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await chk.communicate()
+            if chk.returncode == 0:
+                return candidates[0]
         except Exception:
             _log.warning(
                 "%s: failed to detect Harbor container",
@@ -1676,7 +1768,7 @@ class OpenClawExternalAgent(BaseAgent):
         configurable via ``DOCKER_EXEC_TIMEOUT`` env var (default 600 s).
         """
         timeout = _parse_env_int(
-            "DOCKER_EXEC_TIMEOUT", self._DEFAULT_DOCKER_EXEC_TIMEOUT, minimum=1
+            "DOCKER_EXEC_TIMEOUT", self._DEFAULT_DOCKER_EXEC_TIMEOUT, extra_env=self._extra_env
         )
         start = time.monotonic()
 

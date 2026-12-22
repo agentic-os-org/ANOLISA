@@ -483,6 +483,8 @@ pub enum ErrorCode {
     CwdScanFailed,
     /// A diff path cannot be represented as UTF-8; fix the filename before retrying.
     UnsupportedWorkspacePath,
+    /// Caller lacks permission (for example peer UID does not own workspace or is not root).
+    PermissionDenied,
 }
 
 /// Opaque identity for one live writable-subvolume generation of a workspace.
@@ -857,6 +859,10 @@ pub struct SnapshotIndex {
     /// Snapshot IDs adopted from disk without their original metadata.
     #[serde(default)]
     pub recovered_orphans: HashSet<String>,
+    /// Recorded Unix owner UID of the registered workspace so authorization
+    /// survives a missing live subvolume target or daemon restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<u32>,
 }
 
 /// Repairs made while pruning parent cycles from a snapshot index.
@@ -901,6 +907,7 @@ impl SnapshotIndex {
             governed_evidence: HashMap::new(),
             guarded_rollbacks: HashMap::new(),
             recovered_orphans: HashSet::new(),
+            owner_uid: None,
         }
     }
 }
@@ -2483,6 +2490,7 @@ mod tests {
             ErrorCode::CwdOccupied,
             ErrorCode::CwdScanFailed,
             ErrorCode::UnsupportedWorkspacePath,
+            ErrorCode::PermissionDenied,
         ];
         for code in codes {
             let resp = Response::Error {

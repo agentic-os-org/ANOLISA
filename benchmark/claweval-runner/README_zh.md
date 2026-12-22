@@ -122,8 +122,17 @@ ce-runner 支持三种任务前缀,对应不同执行模式:
 图片任务首轮会先检查网关的流式响应。即使 HTTP 状态为 200，顶层错误事件或在
 `[DONE]` 之前中断的响应也会使本次试验失败，运行器会跳过评分。
 
+首轮评测只使用本次请求期间新建或更新的会话记录。如果命令行或图片网关没有
+写入记录，运行器会报告 `session_file_missing` 并跳过评分，避免沿用上次的答案。
+
 后续轮次沿用上一轮实际返回的 OpenClaw 会话。图片提示通过 HTTP 打开由网关分配
-ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，运行器会报告失败。
+ID 的会话时也遵循这一规则。每次追问都必须新建或更新返回 ID 对应的会话记录。
+若未返回 ID，则检查请求使用的 ID。记录缺失或未更新时，运行器会报告
+`session_file_missing`，停止对话并跳过评分。追问时不会改用其他刚写入的记录。
+
+命令行首轮或后续轮次的 JSON 结果明确报告中止或错误时，即使进程退出码
+为零，本次试验也会失败。运行器会跳过不完整会话的评分，并报告
+`cli_turn_aborted` 或 `cli_turn_error`。
 
 C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回复数。
 `user_agent_max_rounds` 记录配置的轮次上限（默认 8 轮）。仅当模拟用户明确结束对话时，
@@ -147,7 +156,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--trace-prefix` | `openclaw` | trace 目录名前缀 |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
-| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中所有已选任务，包括尚未执行的任务。可以调整顺序或增加任务。 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
@@ -170,6 +179,20 @@ gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials
 如果重置失败，运行器会在 `batch_results.json` 中记录该轮错误，跳过该轮的
 智能体执行和评分，避免把上一轮的操作重复计分。后续轮次仍会各自尝试重置。
 
+单任务和批量评测都会检查沙箱实际收到的文件数。如果 `sandbox_files`（为空时
+使用 `environment.fixtures`）未传齐，运行器会在调用智能体前停止该轮。若智能体
+执行后 `sandbox_grader_files` 未传齐，该轮会跳过评分。错误信息包含文件列表名称
+和上传数量。解决传输问题后，可用 `--resume-from DIR --retry-failed` 重试出错的批量试次。
+
+如果沙箱未能返回 `env_snapshot_commands` 中某条命令的执行结果，评分器会保留
+原始 trace，并在评分日志中注明命令序号。可在 `env_snapshot.json` 中查看错误。
+沙箱恢复后，用 `--resume-from DIR --retry-failed` 重试受影响的批量试次。
+命令已执行并返回非零退出码时，仍由任务评分器判断结果。
+
+评分或重新评分时，每个 JSONL 文件只存放一轮试验。若有多个起始事件、
+trace ID 不一致，或试验起止范围外出现评测数据，评分器会在调用裁判模型前
+报错，并保留原文件及已有分数。
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # 转换后的 trace
@@ -181,6 +204,11 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 使用该目录，`--resume-from DIR` 会在读取检查点或启动 worker 之前以状态码 1
 退出。请等待当前评测退出后再重试，并使用支持加锁的文件系统。
 
+如果在评分期间中断批量评测，运行器会等已提交的评分任务结束，再将结果
+写入应急检查点。续跑时会保留这些结果，包括有效的零分。加上
+`--retry-failed` 可在补跑未完成试次的同时重试评分出错的试次。
+这需要进程能正常执行退出清理并成功写入检查点。
+
 运行器在最终检查点、结果、会话映射和汇总都写入成功后才显示 `BATCH COMPLETE`。
 每个 JSON 文件都使用 UTF-8 编码，并单独原子替换。若中途写入失败，各文件记录的进度
 可能不同。请根据报错解决写入问题，再从原 trace 目录续跑。
@@ -189,12 +217,20 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 转换器会拒绝指向输入文件的别名，完整写入 JSONL 后才替换旧 trace。输出路径若是指向
 独立文件的符号链接，转换器会更新其目标文件并保留链接。
 
+如果会话文件中的工具结果排在调用之前，只要调用 ID 唯一，且时间戳表明调用
+发生在结果之前，转换器仍会保留对应的响应内容和状态。没有匹配结果的调用
+仍按失败处理。
+
 对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
 任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
 重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
+
+已配置的裁判模型无法初始化，或评分调用重试后仍未返回结果时，评分失败并
+保留原 trace。批量评测可用 `--retry-failed` 重跑受影响的试验。裁判实际返回
+的零分仍是有效结果。
 
 评分时先在目标文件旁完整写入 UTF-8 trace，再替换原文件。序列化、写入或
 替换失败时保留原 trace 并返回错误，便于重试评分，同时保留既有权限和符号
@@ -213,8 +249,8 @@ python scripts/compare_batch_results.py \
 该命令不需要外部依赖，按完整 `task_id` 的并集排序对齐。CSV 列为 `task_id`、
 `outcome_change`、`baseline_status`、`candidate_status`、`baseline_score`、
 `candidate_score`、`score_delta`、`baseline_trials`、`candidate_trials`、
-`baseline_error_trials`、`candidate_error_trials`。评分按 12 位有效数字显示；
-整数差值保留其精度，缺失评分或试验数量时留空。
+`baseline_error_trials`、`candidate_error_trials`。命令先按十进制计算记录中
+的评分差值，再以最多 12 位有效数字显示评分和差值。缺失评分或试验数量时留空。
 
 记录中的 `avg_passed` 为判定依据，非空的任务 `error` 优先；不会用评分重新判断
 是否通过。状态为 `pass`、`fail`、`error`、`unknown`、`missing`。转入或转出 pass
@@ -223,7 +259,9 @@ python scripts/compare_batch_results.py \
 error 统计；单个试验错误不会覆盖已经完成的任务判定。
 
 两个输入会在输出前完整读取并验证：重复或空 ID、无效容器/类型以及非有限、负值
-或超范围评分会明确报错。不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
+或超范围评分会明确报错。非零评分必须在 Python 浮点数范围内，且转换后仍然非零。
+三个路径参数都必须指向文件。以 `/`、`/.` 或 `/..` 结尾的路径会在读写文件前报错。
+不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
 通过独占临时文件原子发布，发布失败保留旧输出，且不能通过路径或文件链接与任一
 输入指向同一文件；输入证据保持不变。空批次输出表头，Unicode/多行 ID 保留 CSV
 转义。不执行 agent、数据集下载或 judge 调用；对比不保证任务定义相同，也不重新
@@ -278,6 +316,16 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `claw-eval-mock-<task_id>` | 运行在宿主机上的 Mock 服务(邮件、日历等) | `gmail_list_messages`、`calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | 路由到 Docker 容器的 sandbox 桥接 | `Bash`、`Read`、`Write`、`Edit`、`Glob`、`Grep` |
 
+沙箱桥接程序会重试连接建立失败的请求。请求发出后若连接重置或 HTTP 响应中断，
+仅自动重试 `Read`、`ReadMedia`、`Glob`、`Grep` 和 `Download`。
+对于 `Bash`、`Edit`、`Write` 和 `BrowserScreenshot`，首次操作可能已经完成，
+请先检查结果再决定是否重试。
+
+使用原生模拟工具时，如果 OpenClaw 保留了 MCP 错误详情，转换器会把
+HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
+500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段
+就被判定为调用失败。
+
 任务声明的服务即使省略或留空 `health_check` 也会启动。没有健康检查 URL
 时不探测就绪状态；评测需要等待服务就绪时应提供该 URL。有健康检查 URL
 的服务仍按健康状态复用。
@@ -293,13 +341,22 @@ Agent 前重置服务。如果已通过健康检查的服务未响应其声明�
 
 并发 worker 访问 `localhost`、`127.0.0.1` 或 `[::1]` 时，健康检查、重置、
 工具调用和审计请求使用相同的端口偏移。偏移只调整回环地址的显式端口，
-远程主机、路径、查询参数和片段保持不变。即使转换器直接使用已保存的数据、
-不再发起请求，`audit_snapshot` 也会记录该 worker 的审计 URL。
+远程主机、路径、查询参数和片段保持不变。例如，偏移为 50 时，配置在
+`localhost:9100` 的工具在原生 MCP 调用和 mcporter 虚拟调用的
+`tool_dispatch.endpoint_url` 中都会显示为 `localhost:9150`。使用已保存的审计数据时，
+`audit_snapshot.audit_url` 采用相同的偏移，转换器不会再次发起审计请求。
 
-单任务使用模拟服务时，`ce-runner run` 会在停止服务前将审计数据保存到
-轨迹目录下的 `audit_snapshots/`。如果所有审计请求都失败，快照内容为
-`{}`。转换器使用这份空快照，避免把后续任务的操作计入本次评测。
-如果无法保存快照，本次运行会在评分前终止。
+当任务在 `expected_actions` 中指定必需操作（`required` 默认为 `true`）时，
+评分需要对应服务的审计响应。若请求返回 HTTP 错误、超时或响应无法解析为 JSON 对象，
+本次试验会停止评分。`ce-runner run` 会报错退出，`ce-runner batch` 会在
+`batch_results.json` 中记录试验错误。服务恢复后，可用
+`--resume-from DIR --retry-failed` 续跑。若审计成功且操作列表为空，仍会正常评分，
+此时可能得到零分。
+
+运行器在重置或停止服务前将审计数据保存到 `audit_snapshots/`。
+没有必需操作的服务仍允许审计请求失败。空快照保存为 `{}`。
+转换器只读取已保存的数据，避免混入后续试验的操作。
+如果无法保存快照，本次试验会停止评分。
 
 ### 批量模式的跨任务隔离
 
@@ -355,8 +412,8 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |
 | `scripts/configure_model.py` | 配置模型 API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
-| `scripts/run_integration_test.py` | 端到端集成测试,含时间戳与分数校验 |
-| `scripts/run_task_compare.py` | 以原生 + ce-runner 两种模式运行任务做对比 |
+| `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。 |
+| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
 | `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
@@ -440,8 +497,9 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --form
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
 
-`scripts/analyze.py` 与 `scripts/summarize_results.py` 选择最新的含有 `batch_results.json`
-的目录，因此较新的单任务运行或未完成的批次不会遮蔽已完成的批量结果。
+指定父目录时，`scripts/analyze.py` 与 `scripts/summarize_results.py` 选择
+`batch_results.json` 修改时间最新的子目录。时间相同时，优先选择目录修改时间较新的子目录，
+若仍相同则选择目录名字典序最大的子目录。缺少该文件的单任务运行或未完成批次不会遮蔽已完成的批量结果。
 配置中的 `defaults.trace_dir` 可以指向批次目录或其父目录；相对路径以配置文件所在目录
 为基准解析。`summarize_results.py` 的 `--input` 仍然精确选择指定的文件。
 
@@ -449,6 +507,16 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 例如，在名为 `run-01` 的批次目录中使用 `--trace-dir . --output-dir results`，
 报告会写入 `results/run-01/`。使用 `--trace-dir ..` 时，批次名取自父目录。
 文件系统根目录没有批次名，无法用作批次目录。
+
+恢复批次或重试后，`scripts/analyze.py` 会在生成报告前核对 `batch_summary.json`
+和 `batch_results.json`。如果任务总数、出现错误的任务数、至少一次通过或所有试次均通过的
+任务数不一致，命令会指出冲突字段并以状态码 1 退出。请等批次完成，或恢复同一次运行中
+相互匹配的文件后重试。历史批次仍可缺少汇总文件或部分计数。
+
+如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
+`scripts/analyze.py` 也会在 Overall 列显示 `ERROR`，该任务不计入通过数。
+在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
+分数和各次试验结果保持不变。
 
 使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
 用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。

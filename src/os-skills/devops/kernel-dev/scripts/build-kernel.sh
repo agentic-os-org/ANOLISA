@@ -94,18 +94,23 @@ validate_parallel_jobs() {
 install_deps() {
     step "Installing Build Dependencies"
     
-    local deps=(
-        gcc gcc-c++ make binutils
-        flex bison
-        libelf-devel openssl-devel ncurses-devel
-        pahole perl python3 python3-devel
-        git ccache dwarves wget curl kmod
-        rpm-build rpmdevtools yum-utils
-    )
-    
-    info "Installing packages: ${deps[*]}"
-    if ! $SUDO_CMD yum install -y "${deps[@]}" > /dev/null 2>&1; then
-        error "Failed to install required build dependencies"
+    # shellcheck source-path=SCRIPTDIR source=packages.sh
+    source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+    local PKG_MGR
+    PKG_MGR=$(detect_package_manager) || exit 1
+    if [ "$PKG_MGR" = apt-get ] && [ "$BUILD_METHOD" = srpm ]; then
+        error "Alinux4 SRPM builds require dnf or yum. Use upstream with apt-get."
+        exit 1
+    fi
+    set_package_lists
+    if [ "$PKG_MGR" != apt-get ]; then
+        COMMON_PACKAGES+=(rpm-build rpmdevtools yum-utils)
+    fi
+
+    info "Installing packages: ${COMMON_PACKAGES[*]}"
+    update_package_index || exit $?
+    if ! install_packages "${COMMON_PACKAGES[@]}"; then
+        error "Failed to install required build dependencies via $PKG_MGR"
         exit 1
     fi
 
@@ -141,6 +146,19 @@ validate_log_file() {
     fi
 }
 
+validate_srpm_version() {
+    local kernel_ver="$1"
+    local release="$kernel_ver"
+    case "$release" in
+        *.x86_64|*.aarch64) release="${release%.*}" ;;
+    esac
+    if [[ ! "$kernel_ver" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
+        [[ ! "$release" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+        error "Invalid kernel version: $kernel_ver"
+        exit 1
+    fi
+}
+
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
     validate_log_file
@@ -150,6 +168,7 @@ build_srpm() {
     if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
         kernel_ver="$(uname -r)"
     fi
+    validate_srpm_version "$kernel_ver"
     # uname -r includes the binary architecture, but a source RPM normally
     # uses just the version and release. Also accept the old cache spelling.
     local release="$kernel_ver"
@@ -235,6 +254,47 @@ validate_upstream_version() {
     fi
 }
 
+# Only publish completed downloads and extractions. A killed job may leave
+# its private staging directory behind, but a retry never reads from it.
+prepare_upstream_source() (
+    local kernel_ver="$1" download_url="$2"
+    local name="linux-$kernel_ver"
+    cd "$WORK_DIR" || exit 1
+    local tarball="$PWD/$name.tar.xz" src_dir="$PWD/$name"
+    local stage
+
+    if [ -s "$tarball" ] && [ -d "$src_dir" ]; then
+        success "Source directory exists: $src_dir"
+        return 0
+    fi
+
+    stage=$(mktemp -d "$PWD/.$name.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$stage"' EXIT
+    cd "$stage" || exit 1
+
+    if [ ! -s "$tarball" ]; then
+        info "Downloading kernel source..."
+        if ! wget -q "$download_url" || [ ! -s "$name.tar.xz" ]; then
+            error "Failed to download kernel $kernel_ver"
+            exit 1
+        fi
+        mv -T -- "$name.tar.xz" "$tarball" || exit 1
+        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
+    else
+        success "Source tarball exists: $tarball"
+    fi
+
+    if [ ! -d "$src_dir" ]; then
+        info "Extracting source..."
+        if ! tar -xf "$tarball" || [ ! -d "$name" ]; then
+            error "Failed to extract kernel archive: $tarball"
+            exit 1
+        fi
+        mv -T -- "$name" "$src_dir" || exit 1
+        success "Extracted to: $src_dir"
+    fi
+)
+
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
@@ -252,7 +312,6 @@ build_upstream() {
     local download_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/linux-$kernel_ver.tar.xz"
     
     local src_dir="$WORK_DIR/linux-$kernel_ver"
-    local tarball="$WORK_DIR/linux-$kernel_ver.tar.xz"
     
     info "Building kernel: $kernel_ver"
     info "Work directory: $WORK_DIR"
@@ -260,34 +319,7 @@ build_upstream() {
     
     # Create work directory
     mkdir -p "$WORK_DIR"
-    cd "$WORK_DIR"
-    
-    # Download kernel source if not exists
-    if [ ! -s "$tarball" ]; then
-        rm -f "$tarball"
-        info "Downloading kernel source..."
-        wget -q "$download_url" || {
-            rm -f "$tarball"
-            error "Failed to download kernel $kernel_ver"
-            exit 1
-        }
-        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
-    else
-        success "Source tarball exists: $tarball"
-    fi
-
-    # Extract if not already extracted
-    if [ ! -d "$src_dir" ]; then
-        info "Extracting source..."
-        if ! tar -xf "$tarball"; then
-            rm -rf "$src_dir"
-            error "Failed to extract kernel archive: $tarball"
-            exit 1
-        fi
-        success "Extracted to: $src_dir"
-    else
-        success "Source directory exists: $src_dir"
-    fi
+    prepare_upstream_source "$kernel_ver" "$download_url" || return 1
     
     cd "$src_dir"
     
@@ -488,11 +520,17 @@ main() {
     case "$BUILD_METHOD" in
         srpm)
             validate_parallel_jobs
+            if [ -n "$KERNEL_VERSION" ] && [ "$KERNEL_VERSION" != "latest" ]; then
+                validate_srpm_version "$KERNEL_VERSION"
+            fi
             install_deps
             build_srpm
             ;;
         upstream)
             validate_parallel_jobs
+            if [ -n "$KERNEL_VERSION" ] && [ "$KERNEL_VERSION" != "latest" ]; then
+                validate_upstream_version "$KERNEL_VERSION"
+            fi
             install_deps
             build_upstream
             ;;

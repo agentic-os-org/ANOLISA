@@ -182,6 +182,10 @@
       "hex": "0d000000"
     },
     {
+      "name": "error/permission_denied",
+      "hex": "0e000000"
+    },
+    {
       "name": "response/init_ok",
       "hex": "0000000002000000000000006964"
     },

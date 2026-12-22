@@ -633,7 +633,7 @@ pub struct DaemonState {
    mount/data root 就绪后同步恢复可证明的 interrupted rollback，再重建 in-memory state 和 watcher，
    并按 Btrfs lineage 校正过期的 `index.head`
 6. `save_manifest`：持久化初始状态（bootstrap 可能改了 backend 选择）
-7. `util::ensure_symlinks`：重启后修复工作区 symlink
+7. `util::ensure_symlinks`：重启后仅在父目录为真实非 symlink 目录时重建缺失（`ENOENT`）的工作区 symlink 并补挂 watcher；已存在的条目（包括健康注册以及损坏/失配的 symlink、普通文件或目录等异常条目）保持原样不修改，异常时记录告警并提示人工恢复步骤
 8. `seccomp::apply_seccomp_filter`
 9. 注册 SIGTERM / SIGINT 处理器，SIGHUP 保持 no-op（reload 走 IPC）
 10. `scheduler::start_scheduler` 启动后台任务并返回停止令牌

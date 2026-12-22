@@ -64,7 +64,9 @@ def _run_loop(
     agent._harbor_container_id = "fixture-container"
     commands = []
 
-    def run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+    def run(
+        cmd: list[str], extra_env: Any = None, cancelled: Any = None
+    ) -> tuple[int, str, str]:
         if not commands and session_files:
             profile = cmd[cmd.index("--profile") + 1]
             sessions = (
@@ -112,6 +114,59 @@ def test_missing_or_unusable_call_ids_do_not_suppress_exec(runner: Any) -> None:
     calls = [call, call, dict(call, id=[]), dict(call, id=" ")]
     extract = runner.OpenClawExternalAgent._extract_toolcall_commands
     assert extract({"meta": {"toolCalls": calls}}) == ["date"] * 4
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires inherited POSIX pipes")
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_capped_reply_cannot_finish_trial_after_wrapper_exit(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, stream: str,
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_STDOUT_BYTES", "1024")
+    monkeypatch.setenv("OPENCLAW_MAX_STDERR_BYTES", "1024")
+    # The wrapper reports success, but its child still owns both pipes.
+    code = f"""
+import os, time
+os.write(1, {_reply("TASK_COMPLETE")[1].encode()!r})
+if os.fork() == 0:
+    time.sleep(0.2)
+    os.write({1 if stream == "stdout" else 2}, b"x" * 2048)
+    os._exit(0)
+os._exit(0)
+"""
+    capped = runner.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    result, commands = _run_loop(
+        runner, [_reply("```bash\nprintf done\n```"), capped],
+    )
+    assert result["returncode"] != 0
+    assert len(commands) == 2
+    assert len(result["harbor_executions"]) == 1
+    assert f"{stream} exceeded 1024" in result["stderr"]
+    assert "TASK_COMPLETE" in result["stdout"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires inherited POSIX pipes")
+def test_total_timeout_does_not_relay_a_command_from_an_exited_wrapper(
+    runner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner.OpenClawExternalAgent, "_OPENCLAW_TIMEOUT_SEC", 1)
+    monkeypatch.setenv("OPENCLAW_TIMEOUT", "1")
+    monkeypatch.setenv("OPENCLAW_NO_OUTPUT_TIMEOUT", "10")
+    reply = _reply("```bash\nprintf stale\n```")[1].encode()
+    code = f"""
+import os, time
+if os.fork() == 0:
+    time.sleep(30)
+    os._exit(0)
+os.write(1, {reply!r})
+os._exit(0)
+"""
+    expired = runner.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    result, calls = _run_loop(runner, [expired, _reply("TASK_COMPLETE")])
+    assert result["harbor_executions"] == []
+    assert len(calls) == 1
+    assert result["returncode"] != 0
+    assert "total timeout after 1s" in result["stderr"]
+    assert result["stdout"] == reply.decode()
 
 
 def test_successful_retry_establishes_the_session_for_the_next_turn(runner: Any) -> None:
@@ -338,6 +393,31 @@ def test_explicit_error_takes_precedence_over_hang_diagnostic(runner: Any) -> No
     assert result["parsed_json"] == reply
 
 
+@pytest.mark.parametrize("reply_on_stderr", [False, True])
+def test_quoted_hang_reason_does_not_discard_valid_turn(
+    runner: Any, reply_on_stderr: bool
+) -> None:
+    reason = "OpenClaw: no stdout for 1s (likely API hang)"
+    _, reply, _ = _reply(f"Previous diagnostic: {reason}\n```bash\nprintf ok\n```")
+    turn = (0, "", reply) if reply_on_stderr else (0, reply, reason)
+    result, commands = _run_loop(runner, [turn, _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert [item["command"] for item in result["harbor_executions"]] == ["printf ok"]
+    assert len(commands) == 2
+    assert "--session-id" in commands[1]
+
+
+def test_quoted_hang_reason_on_retry_keeps_stderr_reply(runner: Any) -> None:
+    reason = "OpenClaw: no stdout for 1s (likely API hang)"
+    _, reply, _ = _reply(f"Previous diagnostic: {reason}\n```bash\nprintf ok\n```")
+    result, commands = _run_loop(
+        runner, [(-9, "", reason), (0, "", reply), _reply("TASK_COMPLETE")],
+    )
+    assert result["returncode"] == 0
+    assert len(commands) == 3
+    assert len(result["harbor_executions"]) == 1
+
+
 def test_commandless_warning_can_still_reprompt(runner: Any) -> None:
     warning = {
         "meta": {"aborted": False, "stopReason": "stop", "error": None},
@@ -442,3 +522,44 @@ def test_meta_only_assistant_text_outranks_generic_log_metadata(runner: Any) -> 
     parse = runner.OpenClawExternalAgent._parse_openclaw_response
     assert parse(warning, json.dumps(reply)) == reply
     assert parse(warning, "") == json.loads(warning)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires an executable CLI stub")
+def test_trial_profile_paths_reach_cli_and_retry(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".openclaw-fixture").mkdir()
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", str(tmp_path / "host"))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("OPENCLAW_NO_OUTPUT_TIMEOUT", "10")
+    cli = tmp_path / "openclaw"
+    cli.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+log = Path(__file__).with_name("calls")
+first = not log.exists()
+with log.open("a") as out:
+    print(json.dumps([os.getenv(k) for k in (
+        "OPENCLAW_STATE_DIR", "OPENCLAW_CONFIG_PATH", "TRIAL_TAG"
+    )]), file=out)
+if first:
+    print("no stdout for 1s (likely API hang)", file=sys.stderr)
+    sys.exit(1)
+print('{{"meta":{{"aborted":true}}}}')
+""",
+        encoding="utf-8",
+    )
+    cli.chmod(0o700)
+    overrides = {"OPENCLAW_CONFIG_PATH": str(tmp_path / "shared.json"), "TRIAL_TAG": "ok"}
+    agent = runner.OpenClawExternalAgent(extra_env=overrides)
+    agent._profile_name = "fixture"
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    profile = Path(result["openclaw_profile_dir"])
+    assert profile != tmp_path / ".openclaw-fixture"
+    calls = (tmp_path / "calls").read_text().splitlines()
+    expected = [str(profile), str(profile / "openclaw.json"), "ok"]
+    assert [json.loads(line) for line in calls] == [expected, expected]
+    assert os.environ["OPENCLAW_STATE_DIR"] == str(tmp_path / "host")
+    assert agent._extra_env == overrides

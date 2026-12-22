@@ -120,6 +120,13 @@ below.
 
 ### Migrate a legacy source-installed service
 
+Upgrades preserve SkillSec settings at the same configuration path. When moving
+from `install-core-v2` under `/usr` to the public source layout under `/usr/local`,
+use `sudo make -C src/agent-sec-core install-core PREFIX=/usr/local CONFIGDIR=/etc/agent-sec`
+to reuse the original configuration. If you change the configuration path, merge the
+old settings into the new file before switching units. Verify the active
+`--skillsec-config` path and check each protected Skill after restarting.
+
 Older versions of `build-all.sh` installed a complete unit at
 `/etc/systemd/system/agent-sec-core.service`. That file takes precedence over
 the new unit under `PREFIX/lib/systemd/system`; reloading or starting the
@@ -156,6 +163,10 @@ if sudo test -d /etc/systemd/system/agent-sec-core.service.d; then
 fi
 sudo diff -u /etc/systemd/system/agent-sec-core.service "$ASC_UNIT_FILE" || true
 ```
+
+If the old service relied on a missing file or omitted `enableDefaultSkillDirs`,
+set it to `true` in the new configuration to keep the same directory coverage.
+Check each required path with `agent-sec-cli skillsec show` after restarting.
 
 Also back up the configuration actually used by the old service. Review and
 merge its settings into the reported `CONFIGDIR/skillsec.json`, or deliberately
@@ -366,6 +377,9 @@ For per-agent hook environment variables and supported interaction modes, see [C
 
 OS-level skill integrity tracking with Ed25519 signatures and append-only version chain.
 
+Before scanning or enforcing a Hook, check the [V2 directory scope](skillsec-v2.md#system-configuration-and-trust).
+New RPM and core source installations require explicit enrollment or opt-in to default discovery.
+
 **States:**
 
 | State | Meaning | Action |
@@ -523,6 +537,16 @@ agent-sec-cli observability report --session-id <id> --format json
 ```
 
 ### Security Events
+
+To reduce the SQLite page cache budget for the security event writer, set
+`AGENT_SEC_AUDIT_CACHE_KIB=512` in the V2 **daemon's** service environment.
+Restart the daemon and verify event recording and query latency under load.
+Smaller caches can increase disk I/O. The total process memory can exceed this
+budget. Readers, policy storage and observability retain their own settings.
+
+Valid values are integers from 1 to 65535 KiB. An invalid value produces a
+diagnostic and leaves the SQLite default in effect. Remove the variable and
+restart to restore the SQLite default.
 
 Query the security event store. In the V2 CLI the query goes through the system
 daemon, which scopes every read to the kernel-authenticated caller: each user
@@ -816,9 +840,13 @@ anolisa adapter enable sec-core qwencode
 
 The synchronous `PreToolUse` hook protects only model-triggered Qwen Code
 `skill` Tool calls for managed project (`.qwen/skills`) and user
-(`$QWEN_HOME/skills`, defaulting to `~/.qwen/skills`) skills. Scan or certify
-each skill first; these commands best-effort add its directory to
-`managedSkillDirs`:
+(`$QWEN_HOME/skills`, defaulting to `~/.qwen/skills`) skills.
+
+On V2, check the [daemon's directory scope](skillsec-v2.md#system-configuration-and-trust)
+before scanning. Fresh core installs disable default directory discovery. For
+paths outside the current scope, add the absolute Skill directories to
+`managedSkillDirs` and restart the daemon. Then scan or certify each Skill
+and check its status. Scanning cannot authorize a directory outside the scope.
 
 ```bash
 agent-sec-cli skill-ledger scan .qwen/skills/<skill>

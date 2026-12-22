@@ -23,6 +23,7 @@ import pytest
 
 from swe_runner.trace_extraction import (
     analyze_trace_files,
+    export,
     record_openclaw_jsonl_traces_in_window,
     write_trace_analysis_csvs,
 )
@@ -732,6 +733,18 @@ class TestRecordOpenClawJsonlTracesInWindow:
 
 
 class TestTraceAnalysis:
+    @pytest.mark.parametrize(
+        ("models", "expected"),
+        [("model-1", "model-1"), ([None, "model-2", 7], "model-2"), (42, "fallback"), ([" "], "fallback")],
+    )
+    def test_model_labels_survive_non_list_metadata(self, tmp_path, models, expected):
+        directory = tmp_path / "case"
+        directory.mkdir()
+        trace = {"models": models, "model": "fallback"}
+        (directory / "trace1.json").write_text(json.dumps(trace), encoding="utf-8")
+        rows, _ = analyze_trace_files(tmp_path)
+        assert rows[0]["model"] == expected
+
     def test_analyze_trace_files_returns_per_trace_and_summary_rows(self, tmp_path):
         trace_root = tmp_path / "traces"
         case_dir = trace_root / "django__django-12345"
@@ -907,6 +920,42 @@ class TestTraceAnalysis:
         assert "工具结果近似Token数" in metrics_header
         assert "工具结果近似Token数" not in detail_header
         assert "平均工具结果近似Token数" not in summary_header
+
+    def test_csv_export_localizes_rows_as_the_writer_consumes_them(self, tmp_path, monkeypatch):
+        traces = tmp_path / "traces"
+        for instance in ("first", "second"):
+            case = traces / instance
+            case.mkdir(parents=True)
+            for index in range(2):
+                (case / f"trace{index}.json").write_text("{}", encoding="utf-8")
+
+        # Check the order of production and consumption without a memory threshold.
+        localize = export._localized_row
+        writerows = csv.DictWriter.writerows
+        pending = 0
+
+        def count_row(row, columns):
+            nonlocal pending
+            pending += 1
+            return localize(row, columns)
+
+        def check_rows(writer, rows):
+            def consume():
+                nonlocal pending
+                for row in rows:
+                    assert pending == 1
+                    pending -= 1
+                    yield row
+
+            writerows(writer, consume())
+
+        monkeypatch.setattr(export, "_localized_row", count_row)
+        monkeypatch.setattr(csv.DictWriter, "writerows", check_rows)
+        output = tmp_path / "analysis"
+        write_trace_analysis_csvs(traces, output)
+        with (output / "trace_metrics" / "trace_metrics.csv").open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.reader(stream))
+        assert [row[0] for row in rows[1:]] == ["first", "first", "second", "second"]
 
     def test_analyze_trace_files_can_limit_to_selected_files(self, tmp_path):
         trace_root = tmp_path / "traces"

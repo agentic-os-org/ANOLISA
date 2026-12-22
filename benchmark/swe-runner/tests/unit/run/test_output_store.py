@@ -18,12 +18,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
-from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.io.output_store import RunOutputStore, _write_json_atomic
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot
 
 
@@ -160,3 +167,266 @@ def test_write_run_metadata_merges_existing_payload(tmp_path: Path) -> None:
     assert payload["attempt_count"] == 2
     assert payload["run_count"] == 2
     assert payload["session_ids"] == {"inst-2": "sess-2"}
+
+
+def test_write_json_atomic_cleans_up_temp_file_on_replace_failure(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    target.write_text('{"version": 1}', encoding="utf-8")
+    original = target.read_bytes()
+
+    with (
+        patch("swe_runner.run.io.output_store.os.replace", side_effect=PermissionError("replace failed")),
+        pytest.raises(PermissionError, match="replace failed"),
+    ):
+        _write_json_atomic(target, {"version": 2})
+
+    assert target.read_bytes() == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["data.json"]
+
+
+def test_write_json_atomic_does_not_create_temp_file_on_serialization_error(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    target.write_text('{"version": 1}', encoding="utf-8")
+    original = target.read_bytes()
+
+    with pytest.raises(TypeError):
+        _write_json_atomic(target, {"bad": object()})
+
+    assert target.read_bytes() == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["data.json"]
+
+
+def test_write_json_atomic_unlinks_temp_file_when_write_text_fails(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    target.write_text('{"version": 1}', encoding="utf-8")
+    original = target.read_bytes()
+
+    with (
+        patch.object(Path, "write_text", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        _write_json_atomic(target, {"version": 2})
+
+    assert target.read_bytes() == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["data.json"]
+
+
+def test_write_json_atomic_cleans_up_temp_file_on_keyboard_interrupt(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    target.write_text('{"version": 1}', encoding="utf-8")
+    original = target.read_bytes()
+
+    with (
+        patch("swe_runner.run.io.output_store.os.replace", side_effect=KeyboardInterrupt("interrupted")),
+        pytest.raises(KeyboardInterrupt, match="interrupted"),
+    ):
+        _write_json_atomic(target, {"version": 2})
+
+    assert target.read_bytes() == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["data.json"]
+
+
+def test_write_json_atomic_closes_fd_and_unlinks_when_setup_interrupted(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    target.write_text('{"version": 1}', encoding="utf-8")
+    original = target.read_bytes()
+
+    with (
+        patch("swe_runner.run.io.output_store.Path", side_effect=KeyboardInterrupt("early interrupt")),
+        pytest.raises(KeyboardInterrupt, match="early interrupt"),
+    ):
+        _write_json_atomic(target, {"version": 2})
+
+    assert target.read_bytes() == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["data.json"]
+
+
+def test_write_json_atomic_preserves_existing_file_mode(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    chmod_calls: list[tuple[str, int]] = []
+    real_chmod = os.chmod
+
+    def _recording_chmod(path: os.PathLike[str] | str, mode: int) -> None:
+        chmod_calls.append((os.fspath(path), mode))
+        real_chmod(path, mode)
+
+    with patch("swe_runner.run.io.output_store.os.chmod", side_effect=_recording_chmod):
+        _write_json_atomic(target, {"version": 1})
+        assert chmod_calls == []
+
+        expected_mode = stat.S_IMODE(target.stat().st_mode)
+        _write_json_atomic(target, {"version": 2})
+
+    assert len(chmod_calls) == 1
+    assert chmod_calls[0][1] == expected_mode
+    assert json.loads(target.read_text(encoding="utf-8")) == {"version": 2}
+    assert [entry.name for entry in tmp_path.iterdir()] == ["data.json"]
+
+
+def test_write_json_atomic_uses_unique_temp_files_for_concurrent_writes(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    barrier = threading.Barrier(2)
+    record_lock = threading.Lock()
+    replace_lock = threading.Lock()
+    staged_names: list[str] = []
+    staged_existed_at_barrier: list[bool] = []
+    real_replace = os.replace
+
+    def _coordinated_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        src_path = Path(src)
+        with record_lock:
+            staged_names.append(src_path.name)
+        barrier.wait(timeout=5.0)
+        with record_lock:
+            staged_existed_at_barrier.append(src_path.exists())
+        with replace_lock:
+            real_replace(src, dst)
+
+    with (
+        patch("swe_runner.run.io.output_store.os.replace", side_effect=_coordinated_replace),
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        futures = [executor.submit(_write_json_atomic, target, {"writer": i}) for i in range(2)]
+        for future in futures:
+            future.result()
+
+    assert len(staged_names) == 2
+    assert len(set(staged_names)) == 2
+    assert f"{target.name}.tmp" not in staged_names
+    assert staged_existed_at_barrier == [True, True]
+    assert [entry.name for entry in tmp_path.iterdir()] == ["data.json"]
+    assert json.loads(target.read_text(encoding="utf-8")) in ({"writer": 0}, {"writer": 1})
+
+
+def test_write_run_metadata_is_atomic_and_preserves_existing_on_replace_failure(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    store.write_run_metadata(
+        RunMetadataSnapshot(
+            started_at_ns=10,
+            ended_at_ns=20,
+            agent_name="cosh",
+            workers=1,
+            instance_ids=["inst-1"],
+            succeeded=1,
+        )
+    )
+    original = store.run_metadata_path.read_bytes()
+
+    with (
+        patch("swe_runner.run.io.output_store.os.replace", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        store.write_run_metadata(
+            RunMetadataSnapshot(
+                started_at_ns=30,
+                ended_at_ns=40,
+                agent_name="cosh",
+                workers=1,
+                instance_ids=["inst-2"],
+                succeeded=1,
+            )
+        )
+
+    assert store.run_metadata_path.read_bytes() == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["run_metadata.json"]
+
+
+def test_write_run_metadata_concurrent_writers_do_not_lose_runs(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    total_writers = 6
+    original_load = store._load_existing_run_metadata
+    counter_lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    def _delayed_load() -> dict[str, Any] | None:
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            payload = original_load()
+            time.sleep(0.005)
+            return payload
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    def _write_one(index: int) -> None:
+        store.write_run_metadata(
+            RunMetadataSnapshot(
+                started_at_ns=100 + index * 10,
+                ended_at_ns=105 + index * 10,
+                agent_name="cosh",
+                workers=1,
+                instance_ids=[f"inst-{index}"],
+                succeeded=1,
+            )
+        )
+
+    with (
+        patch.object(store, "_load_existing_run_metadata", side_effect=_delayed_load),
+        ThreadPoolExecutor(max_workers=total_writers) as executor,
+    ):
+        futures = [executor.submit(_write_one, i) for i in range(total_writers)]
+        for future in futures:
+            future.result()
+
+    assert max_in_flight == 1
+    payload = json.loads(store.run_metadata_path.read_text(encoding="utf-8"))
+    assert payload["run_count"] == total_writers
+    assert payload["attempt_count"] == total_writers
+    assert sorted(payload["instance_ids"]) == [f"inst-{i}" for i in range(total_writers)]
+    assert [entry.name for entry in tmp_path.iterdir()] == ["run_metadata.json"]
+
+
+def test_write_prediction_and_remove_prediction_clean_up_temp_files_on_replace_failure(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    store.write_prediction(Prediction(instance_id="inst-1", model_name_or_path="cosh", model_patch="diff-1"))
+    original = store.predictions_path.read_bytes()
+
+    with (
+        patch("swe_runner.run.io.output_store.os.replace", side_effect=OSError("replace failed")),
+        pytest.raises(OSError, match="replace failed"),
+    ):
+        store.write_prediction(Prediction(instance_id="inst-2", model_name_or_path="cosh", model_patch="diff-2"))
+
+    assert store.predictions_path.read_bytes() == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["preds.json"]
+
+    with (
+        patch("swe_runner.run.io.output_store.os.replace", side_effect=OSError("replace failed")),
+        pytest.raises(OSError, match="replace failed"),
+    ):
+        store._remove_prediction("inst-1")
+
+    assert store.predictions_path.read_bytes() == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["preds.json"]
+
+
+def test_write_instance_result_file_is_atomic_and_preserves_existing_on_replace_failure(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    first = InstanceResult(
+        instance=_instance("inst-1"),
+        prediction=None,
+        agent_result=AgentResult(raw_output="first", patch=None, success=True, duration_seconds=1.0),
+        success=True,
+    )
+    second = InstanceResult(
+        instance=_instance("inst-1"),
+        prediction=None,
+        agent_result=AgentResult(raw_output="second", patch=None, success=False, duration_seconds=2.0, error="boom"),
+        success=False,
+    )
+    store.write_instance_result_file(first)
+    result_path = store.results_dir / "inst-1.json"
+    original = result_path.read_bytes()
+
+    with (
+        patch("swe_runner.run.io.output_store.os.replace", side_effect=OSError("replace failed")),
+        pytest.raises(OSError, match="replace failed"),
+    ):
+        store.write_instance_result_file(second)
+
+    assert result_path.read_bytes() == original
+    assert [entry.name for entry in store.results_dir.iterdir()] == ["inst-1.json"]

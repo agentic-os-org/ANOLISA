@@ -143,6 +143,15 @@ fn parse_frontmatter_list(fm: &HashMap<String, String>, key: &str) -> Vec<String
         .collect()
 }
 
+/// Infer a category only from a fact stored below its category directory.
+fn category_from_path(rel_path: &str) -> Option<&str> {
+    let mut components = rel_path.split('/');
+    match (components.next(), components.next(), components.next()) {
+        (Some("facts"), Some(category), Some(_)) => Some(category),
+        _ => None,
+    }
+}
+
 /// Generate a memory summary by scanning the mount root.
 pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<MemorySummary> {
     let meta_dir = svc.mount.meta_dir.clone();
@@ -215,10 +224,11 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
         }
 
         // Category tracking
-        // Infer a missing category from paths such as facts/<category>/...
+        // Only the facts storage layout encodes a category in the path.
         let category = fields
             .category
-            .unwrap_or_else(|| rel_path.split('/').nth(1).unwrap_or("uncategorized"));
+            .or_else(|| category_from_path(&rel_path))
+            .unwrap_or("uncategorized");
         *summary.by_category.entry(category.to_owned()).or_insert(0) += 1;
 
         // Import writes JSON arrays as block lists; use the export reader for

@@ -68,9 +68,9 @@ async def run(root, source):
                 ledger = client._aw_bridge.invocations
                 original = ledger.drain
 
-                async def drain():
+                async def drain(*, retire: bool = True) -> None:
                     draining.set()
-                    await original()
+                    await original(retire=retire)
 
                 ledger.drain = drain
 

@@ -31,7 +31,6 @@ Usage:
 import argparse
 import json
 import os
-import stat
 import sys
 import time
 from pathlib import Path
@@ -54,6 +53,32 @@ from ce_runner.infra import (configure_tools, cleanup_mock_services,
 DEFAULT_TASK = "T001zh_email_triage"
 DEFAULT_PROMPT = "查看邮件列表"
 DEFAULT_TIMEOUT = 300
+
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+
+
+def _expand_path(path: str | Path) -> Path:
+    raw = os.fspath(path)
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:] if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        return Path(raw)
+
+
+def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve openclaw.json path: explicit arg > patched global > env > default."""
+    if config_path:
+        return _expand_path(config_path)
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return _expand_path(OPENCLAW_CONFIG)
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return _expand_path(env_config)
+    return _expand_path(OPENCLAW_CONFIG)
 
 
 def _parse_assistant_response(session_file: str) -> str:
@@ -97,45 +122,35 @@ def _parse_assistant_response(session_file: str) -> str:
     return last_text
 
 
-def _session_file_snapshot(
-    directory: Path,
-) -> dict[Path, tuple[int, int, int, int, int] | None] | None:
-    try:
-        paths = list(directory.iterdir())
-    except FileNotFoundError:
-        return {}
-    except OSError as error:
-        log(f"  [ERROR] Cannot inspect sessions in {directory}: {error}")
-        return None
-    snapshot = {}
-    for path in paths:
-        if not path.name.endswith(".jsonl") or path.name.endswith(".trajectory.jsonl"):
-            continue
-        try:
-            info = path.stat()
-        except OSError:
-            snapshot[path] = None
-            continue
-        if stat.S_ISREG(info.st_mode):
-            snapshot[path] = (
-                info.st_dev,
-                info.st_ino,
-                info.st_size,
-                info.st_mtime_ns,
-                info.st_ctime_ns,
-            )
-    return snapshot
-
-
-def _send_prompt(prompt: str, agent_id: str, timeout: int) -> str:
-    """Send a prompt via HTTP API and return the session file path."""
-    import httpx
+def _resolve_sessions_dir(
+    agent_id: str,
+    config_path: str | Path | None,
+    resolved_config: Path,
+) -> Path:
+    """Resolve the agent sessions directory, honoring explicit/env config isolation."""
+    if config_path or os.environ.get("OPENCLAW_CONFIG", "").strip():
+        return resolved_config.parent / "agents" / agent_id.lower() / "sessions"
     from ce_runner._common import _agent_sessions_dir
 
-    sessions_directory = Path(_agent_sessions_dir(agent_id))
-    before = _session_file_snapshot(sessions_directory)
+    return Path(_agent_sessions_dir(agent_id))
 
-    with open(OPENCLAW_CONFIG) as f:
+
+def _send_prompt(
+    prompt: str,
+    agent_id: str,
+    timeout: int,
+    config_path: str | Path | None = None,
+) -> str:
+    """Send a prompt via HTTP API and return the session file path."""
+    import httpx
+
+    from ce_runner.session_files import SessionSnapshot
+
+    resolved_config = resolve_openclaw_config_path(config_path)
+    sessions_directory = _resolve_sessions_dir(agent_id, config_path, resolved_config)
+    before = SessionSnapshot(sessions_directory)
+
+    with open(resolved_config, encoding="utf-8") as f:
         oc_config = json.load(f)
 
     gateway_port = oc_config["gateway"]["port"]
@@ -169,16 +184,9 @@ def _send_prompt(prompt: str, agent_id: str, timeout: int) -> str:
         log(f"  [ERROR] HTTP API call timed out after {api_timeout}s")
         return ""
 
-    after = _session_file_snapshot(sessions_directory)
-    if before is not None and after is not None:
-        fresh = [
-            (state[3], str(path), path) for path, state in after.items()
-            if state is not None and (
-                path not in before or (before[path] is not None and before[path] != state)
-            )
-        ]
-        if fresh:
-            return str(max(fresh)[2])
+    session = before.latest()
+    if session:
+        return session
     log(f"  [ERROR] No fresh session file observed for agent {agent_id}")
     return ""
 
@@ -195,8 +203,14 @@ def main():
                         help=f"Agent timeout in seconds (default: {DEFAULT_TIMEOUT})")
     parser.add_argument("--sandbox-image", default=None,
                         help="Docker image for sandbox container (default: claw-eval-agent:latest)")
+    parser.add_argument(
+        "--config", "-c", default=None,
+        help="Path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
+    )
 
     args = parser.parse_args()
+    resolved_config = resolve_openclaw_config_path(args.config)
+    resolved_config_str = str(resolved_config)
 
     task_path = args.task
     sandbox_image = args.sandbox_image
@@ -226,7 +240,7 @@ def main():
     log("=" * 60)
 
     # Phase 1: Check gateway
-    gateway_port = check_gateway(OPENCLAW_CONFIG)
+    gateway_port = check_gateway(resolved_config_str)
     if not gateway_port:
         log("[ERROR] openclaw gateway is not running")
         sys.exit(1)
@@ -257,7 +271,11 @@ def main():
         log(f"  Files:      {n_injected}/{expected} injected")
 
         # Phase 3: Configure MCP
-        agent_id, _injector, ctx = configure_tools(task_yaml, sandbox_url=sandbox_url)
+        agent_id, _injector, ctx = configure_tools(
+            task_yaml,
+            sandbox_url=sandbox_url,
+            config_path=resolved_config_str,
+        )
         log(f"  Agent ID:   {agent_id}")
 
         # Phase 4: Start mock services
@@ -267,14 +285,19 @@ def main():
         log("  Mock services: started")
 
         # Phase 5: Restart gateway
-        if not restart_gateway(OPENCLAW_CONFIG, gateway_port):
+        if not restart_gateway(resolved_config_str, gateway_port):
             log("[ERROR] Gateway restart timed out")
             sys.exit(1)
         log("  Gateway:      restarted")
 
         # Phase 6: Send prompt and collect response
         log("\n  Sending prompt to agent...")
-        session_file = _send_prompt(prompt, agent_id, timeout)
+        session_file = _send_prompt(
+            prompt,
+            agent_id,
+            timeout,
+            config_path=resolved_config,
+        )
 
         response = ""
         if session_file:
@@ -296,7 +319,7 @@ def main():
                 log(f"  [warn] stop_container: {e}")
         if ctx is not None:
             try:
-                cleanup_config(context=ctx)
+                cleanup_config(context=ctx, config_path=resolved_config_str)
             except Exception as e:
                 log(f"  [warn] cleanup_config: {e}")
         try:

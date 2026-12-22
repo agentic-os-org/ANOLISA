@@ -527,6 +527,8 @@ pub struct TaskScheduler<F> {
     #[cfg(test)]
     fail_next_brokered_post_ack_task_load: bool,
     #[cfg(test)]
+    fail_next_brokered_result_prepare: bool,
+    #[cfg(test)]
     fail_next_brokered_result_completion: bool,
     #[cfg(test)]
     fail_next_terminal_lease_release: bool,
@@ -538,4 +540,22 @@ pub struct TaskScheduler<F> {
     fail_next_input_unknown_cleanup: bool,
     #[cfg(test)]
     fail_next_tick_open_guard: Option<&'static str>,
+    #[cfg(test)]
+    expire_lease_before_provider_dispatch_start: bool,
+    #[cfg(test)]
+    expire_lease_after_provider_permission_write: bool,
+    #[cfg(test)]
+    fail_provider_post_write_clock: bool,
+    #[cfg(test)]
+    expire_lease_before_input_dispatch_start: bool,
+    #[cfg(test)]
+    expire_lease_after_input_dispatch_write: bool,
+    #[cfg(test)]
+    fail_input_post_write_clock: bool,
+    #[cfg(test)]
+    expire_lease_before_brokered_dispatch_start: bool,
+    #[cfg(test)]
+    expire_lease_after_brokered_dispatch_write: bool,
+    #[cfg(test)]
+    fail_brokered_post_write_clock: bool,
 }

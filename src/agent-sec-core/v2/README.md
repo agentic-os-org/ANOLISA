@@ -426,14 +426,14 @@ locks; that remains a required direct-consumer concurrency test at integration.
 
 The current `asc-daemon` executable composes and registers the PAP dispatcher and
 protocol rejection encoder from `asc-daemon-handler`. It composes `PapService`
-with a root-managed Principal policy and the SQLite Repository. Policy state lives
-in `policy-state.db` under `AGENT_SEC_DATA_DIR`
-(default `/var/log/agent-sec`). Owned leaf permissions are repaired to 0700 after
-ancestor validation. Without an explicit data root, unsafe default ancestors
-select `/var/lib/agent-sec/policy` for Policy storage only. Startup
-checks both locations before creating anything and rejects two existing databases
-or a directory selection that would bypass the other location's database.
-An explicit `AGENT_SEC_DATA_DIR` stays fixed without default discovery or fallback.
+with a root-managed Principal policy and the SQLite Repository. New Policy databases use
+`/var/lib/agent-sec/policy/policy-state.db`. The system unit provisions the
+Policy and SkillSec state directories with mode 0700. The daemon checks both
+database locations and continues to use a sole, safe legacy database at
+`/var/log/agent-sec/policy-state.db`. Unsafe legacy state or databases at
+both paths block startup. A nonempty `AGENT_SEC_DATA_DIR` selects only
+`$AGENT_SEC_DATA_DIR/policy-state.db`. After validating ancestors, the daemon
+repairs the selected directory's permissions to 0700 if it owns the directory.
 The data directory must be private (0700), with
 database and lock files restricted to 0600. Unrepairable permissions, incompatible
 schema and corruption fail startup; the daemon never deletes or rebuilds this state.

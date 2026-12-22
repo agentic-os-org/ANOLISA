@@ -1,6 +1,7 @@
 """Regression tests for kernel-dev/scripts/build-kernel.sh."""
 
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -54,6 +55,9 @@ class TestBuildKernelScript(unittest.TestCase):
             .replace('WORK_DIR="/root/upstream-kernel"', f'WORK_DIR="{root}/upstream-kernel"')
             .replace('LOG_FILE="/root/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
         )
+        shutil.copy(SCRIPT.with_name("packages.sh"), root)
+        for tool in ("bash", "dirname", "cut", "grep", "tr"):
+            (fake_bin / tool).symlink_to(shutil.which(tool))
         _write_exe(patched, text)
         return patched, fake_bin, call_log
 
@@ -113,7 +117,7 @@ class TestBuildKernelScript(unittest.TestCase):
             patched, fake_bin, _ = self._prepare(root, arch="x86_64")
             _write_exe(fake_bin / "yum", "#!/bin/sh\nexit 1\n")
             env = os.environ.copy()
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["PATH"] = str(fake_bin)
             proc = subprocess.run(
                 [
                     "bash",
@@ -135,7 +139,7 @@ class TestBuildKernelScript(unittest.TestCase):
             patched, fake_bin, _ = self._prepare(root, arch="x86_64")
             _write_exe(fake_bin / "yum", "#!/bin/sh\nexit 0\n")
             env = os.environ.copy()
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["PATH"] = str(fake_bin)
             proc = subprocess.run(
                 [
                     "bash",
@@ -201,11 +205,38 @@ class TestBuildKernelScript(unittest.TestCase):
             root = Path(tmp)
             patched, fake_bin, call_log = self._prepare(root, arch="x86_64")
             _write_exe(fake_bin / "yum", f'#!/bin/sh\necho "yum $*" >> "{call_log}"\nexit 0\n')
-            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            env = {**os.environ, "PATH": str(fake_bin)}
             proc = subprocess.run(["bash", str(patched), "upstream", "6.12.9", "0"], capture_output=True, text=True, env=env)
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("Invalid parallel jobs", proc.stdout + proc.stderr)
             self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+    def test_invalid_kernel_version_stops_before_installing_dependencies(self) -> None:
+        for method, bad_version in (
+            ("srpm", "../evil"),
+            ("srpm", "6.6.102/../../evil"),
+            ("srpm", ".x86_64"),
+            ("srpm", "-bad"),
+            ("srpm", "6.6.102*"),
+            ("upstream", "../evil"),
+        ):
+            with self.subTest(method=method, version=bad_version), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                patched, fake_bin, call_log = self._prepare(root, arch="x86_64")
+                _write_exe(
+                    fake_bin / "yum",
+                    f'#!/bin/sh\necho "yum $*" >> "{call_log}"\nexit 0\n',
+                )
+                env = {**os.environ, "PATH": str(fake_bin)}
+                proc = subprocess.run(
+                    ["bash", str(patched), method, bad_version, "2"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("Invalid kernel version", proc.stdout + proc.stderr)
+                self.assertEqual(call_log.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":

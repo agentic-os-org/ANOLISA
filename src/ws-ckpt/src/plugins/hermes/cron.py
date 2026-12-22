@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -41,19 +42,44 @@ def _format_os_error(exc: OSError) -> str:
 
 
 def _format_lock_timeout_error(lock_path: str) -> str:
+    quoted_path = shlex.quote(lock_path)
     return (
         f"Timed out acquiring cron lock directory {lock_path}: another sync may "
         "be running or a previous holder exited without releasing it. Confirm "
-        f"no live holder process is running, then run `rmdir {lock_path}`."
+        f"no live holder process is running, then run `rmdir {quoted_path}`."
     )
 
 
+def _format_lock_obstruction_error(lock_path: str, kind: str) -> str:
+    quoted_path = shlex.quote(lock_path)
+    return (
+        f"Timed out acquiring cron lock directory {lock_path}: the path is "
+        f"occupied by a {kind}, not a directory. Confirm no live holder "
+        f"process is running, then remove it with `rm {quoted_path}`."
+    )
+
+
+def _lock_path_obstruction_kind(lock_path: str) -> Optional[str]:
+    try:
+        mode = os.lstat(lock_path).st_mode
+    except OSError:
+        return None
+    if stat.S_ISDIR(mode):
+        return None
+    if stat.S_ISLNK(mode):
+        return "symbolic link"
+    if stat.S_ISREG(mode):
+        return "regular file"
+    return "non-directory entry"
+
+
 def _format_lock_os_error(lock_path: str, os_error: str) -> str:
+    quoted_path = shlex.quote(lock_path)
     return (
         f"Failed to create cron lock directory {lock_path} ({os_error}). "
         "Check parent directory permissions and filesystem state; if a stale "
         "lock directory exists after confirming no live holder process is "
-        f"running, run `rmdir {lock_path}`."
+        f"running, run `rmdir {quoted_path}`."
     )
 
 
@@ -93,13 +119,25 @@ def _valid_cron_path(path: str) -> bool:
     return False
 
 
+# Mirrors the CLI's generated-ID grammar: ws- plus six lowercase hex digits,
+# optionally a u32 collision suffix without leading zeros (ws-abc123-2).
+_WS_ID_RE = re.compile(r"ws-[0-9a-f]{6}(?:-(0|[1-9][0-9]*))?")
+
+
+def _is_generated_ws_id(workspace: str) -> bool:
+    """Whether a selector matches the daemon's generated workspace ID format."""
+    match = _WS_ID_RE.fullmatch(workspace)
+    if match is None:
+        return False
+    suffix = match.group(1)
+    return suffix is None or int(suffix) <= 0xFFFFFFFF
+
+
 def _cron_workspace(workspace: str) -> Optional[str]:
     """Match the CLI's selector in the plugin's cwd, before cron changes it."""
     if not workspace.strip():
         return None
-    if os.path.isabs(workspace) or (
-        workspace.startswith("ws-") and "/" not in workspace and "\\" not in workspace
-    ):
+    if os.path.isabs(workspace) or _is_generated_ws_id(workspace):
         return workspace
     try:
         cwd = os.getcwd()
@@ -130,21 +168,35 @@ def _build_cron_line(workspace: str, schedule: str, binary: str) -> str:
     return f"{schedule} {shlex.quote(binary)} {_snapshot_args(workspace, '-s')}"
 
 
+def _decode_crontab_bytes(data: bytes) -> str:
+    return data.decode("utf-8", errors="surrogateescape")
+
+
+def _encode_crontab_bytes(text: str) -> bytes:
+    return text.encode("utf-8", errors="surrogateescape")
+
+
 def _read_crontab() -> Optional[List[str]]:
     """Return current crontab lines, or None on failure."""
     try:
         result = subprocess.run(
             ["crontab", "-l"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True,
+            timeout=10,
         )
         if result.returncode != 0:
+            stderr = _decode_crontab_bytes(result.stderr or b"")
             # "no crontab for <user>" is normal (exit 1 on first use)
-            if result.returncode == 1 and "no crontab for" in (result.stderr or ""):
+            if result.returncode == 1 and "no crontab for" in stderr:
                 return []
             return None
-        # text=True already normalizes CR/LF. Other Unicode line separators
-        # can be part of a quoted path and must stay inside the same cron job.
-        return [line for line in result.stdout.split("\n") if line]
+        # Split strictly on LF bytes so embedded CR bytes inside unrelated
+        # commands or comments are preserved verbatim across rewrites.
+        return [
+            _decode_crontab_bytes(line)
+            for line in (result.stdout or b"").split(b"\n")
+            if line
+        ]
     except Exception:
         return None
 
@@ -156,7 +208,9 @@ def _write_crontab(lines: List[str]) -> bool:
     try:
         result = subprocess.run(
             ["crontab", "-"],
-            input=content, capture_output=True, text=True, timeout=10,
+            input=_encode_crontab_bytes(content),
+            capture_output=True,
+            timeout=10,
         )
         return result.returncode == 0
     except Exception:
@@ -173,9 +227,15 @@ def _match_workspace(line: str, workspace: str, target: Optional[str] = None) ->
     ):
         return False
     # Older jobs used the literal relative selector or the original -i flag.
-    args = line[job.end():]
+    # Compare lossless wire bytes so surrogate-escaped C-locale env/path
+    # strings match the UTF-8 crontab entry written on disk. Ignore only a
+    # single trailing CR (e.g., an external CRLF edit) without stripping
+    # embedded CR bytes.
+    args_bytes = _encode_crontab_bytes(line[job.end():])
+    if args_bytes.endswith(b"\r"):
+        args_bytes = args_bytes[:-1]
     return any(
-        args == _snapshot_args(selector, flag)
+        args_bytes == _encode_crontab_bytes(_snapshot_args(selector, flag))
         for selector in {workspace, target} if selector is not None
         for flag in ("-s", "-i")
     )
@@ -183,6 +243,18 @@ def _match_workspace(line: str, workspace: str, target: Optional[str] = None) ->
 
 def _trim_cron_padding(expr: str) -> str:
     return expr.strip(" \t")
+
+
+def dedupe_cron_schedules(schedules: List[str]) -> List[str]:
+    """Return schedules deduplicated by space/tab-trimmed expression while preserving order."""
+    seen: set[str] = set()
+    unique: List[str] = []
+    for entry in schedules:
+        normalized = _trim_cron_padding(entry)
+        if normalized not in seen:
+            seen.add(normalized)
+            unique.append(normalized)
+    return unique
 
 
 def _schedule_index(schedules: List[str], expr: str) -> Optional[int]:
@@ -291,10 +363,16 @@ class CrontabManager:
             except FileExistsError:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    obstruction_kind = _lock_path_obstruction_kind(_LOCK_PATH)
+                    message = (
+                        _format_lock_obstruction_error(_LOCK_PATH, obstruction_kind)
+                        if obstruction_kind is not None
+                        else _format_lock_timeout_error(_LOCK_PATH)
+                    )
                     err = CronLockError(
                         kind="timeout",
                         lock_path=_LOCK_PATH,
-                        message=_format_lock_timeout_error(_LOCK_PATH),
+                        message=message,
                     )
                     _thread_state.last_lock_error = err
                     logger.warning("[ws-ckpt] %s", err.message)
@@ -362,7 +440,7 @@ class CrontabManager:
             if lines is None:
                 return False
             kept = [l for l in lines if not _match_workspace(l, workspace, target)]
-            for s in schedules:
+            for s in dedupe_cron_schedules(schedules):
                 kept.append(_build_cron_line(target, s, binary))
             return _write_crontab(kept)
         return CrontabManager._with_lock(_do)

@@ -19,6 +19,7 @@ import logging
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from math import floor, isfinite
 from typing import Any
 
@@ -188,7 +189,7 @@ def _trimmed_mean(values: list[int], trim_ratio: float) -> float:
         return 0.0
 
     ordered = sorted(values)
-    trim_count = floor(len(ordered) * trim_ratio)
+    trim_count = floor(len(ordered) * Fraction(str(trim_ratio)))
     if trim_count == 0 or (trim_count * 2) >= len(ordered):
         return _mean(ordered)
     return _mean(ordered[trim_count:-trim_count])

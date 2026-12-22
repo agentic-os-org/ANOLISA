@@ -24,16 +24,41 @@
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | 卸载运行时插件 |
 | `ws-ckpt recover (-w <workspace> \| --all) [--force]` | 将工作区恢复为普通目录，或还原中断初始化的备份 |
 | `ws-ckpt unregister -w <workspace> [--force]` | 仅在子卷丢失时解除注册；不恢复数据 |
-| `ws-ckpt reload` | 重载 daemon 配置 |
-| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
+| `ws-ckpt reload` | 重载 daemon 配置（需 root 权限） |
+| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level debug\|info\|warn\|error]` | 启动 daemon 进程。默认日志级别为 `info`，其余取值会在启动前被拒绝。 |
 
 普通检查点遇到空工作区会跳过创建，退出码仍为 0。可通过
 [`checkpoint --json`](#检查点的-json-输出) 判断是否创建了快照。
 
+`-w` 选择器接受绝对路径、相对路径或生成的工作区 ID。只有符合生成 ID 格式
+（`ws-` 后跟六位小写十六进制数字，可带 `-2` 这样的碰撞后缀）的名称才按 ID
+查找；其余裸名称（包括 `ws-project`）都以 CLI 进程的工作目录为基准按相对
+路径解析。`init` 只接受目录路径。
+
 在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
 在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
-实际工作目录为准。运行 `ws-ckpt rollback --guarded --json --check -w <registered_path>`
-时，请使用完整的注册路径，包括路径末尾用于注册工作区的符号链接。
+实际工作目录为准。对于 `checkpoint --guarded --json --check` 和
+`rollback --guarded --json --check`，`-w grel` 与 `-w ./grel` 都以 CLI 进程的
+当前目录解析。解析结果必须匹配注册路径，包括路径末尾用于注册工作区的符号链接。
+单独的 `-w .` 和 `-w ..` 沿用 CLI 的物理目录解析，不会自动发现已注册工作区的锚点。
+解析后仍含父目录分量的路径（例如 `-w ./..`）会被拒绝。绝对路径选择器原样传递。
+后续 guarded rollback 的预览或执行请使用检查返回的 `registered_path`。
+guarded checkpoint 的创建和 `--result` 仍要求传入返回的工作区 ID。
+
+守护进程在 IPC 套接字上按 Unix 对端 UID 强制鉴权：root（UID 0）拥有全部权限，
+非 root 调用者只能操作自己属主的工作区，且不能重载全局 daemon 配置
+（`ReloadConfig` / `ReloadGlobalConfig`）。只读的静态命名空间元数据与全局配置查询（`list`、`--orphans`、分页列表、
+`status`、`ws-ckpt config`、`Config` 与 `ConfigOverview`）对本地非 root 用户
+保持可读；变更活动读取（`diff`、`rollback-preview` 及 V2 guarded preview）、
+全部写操作以及全局 `delete` 解析仍按调用者属主严格隔离。对于尚未注册的路径（`init`、自动初始化 `checkpoint` 及未注册
+`recover`），非 root 调用者不能传入符号链接路径，且必须同时拥有工作区目录及其
+直接父目录的所有权（若工作区位于 `/tmp`、`/srv` 等 root 属主共享父目录下，请先
+建立用户属主的父目录或以 root 执行初始化）。已注册工作区在初始化落盘时即持久化
+记录属主 UID，即使重启或故障后 live 子卷缺失，原属主仍可执行 `recover` 与
+`unregister`。升级前尚未记录 `owner_uid` 的旧索引在启动恢复时会尝试从 live
+工作区回填并立即写盘；若启动落盘失败（回填值暂仅留在内存中）且在后续写盘前异常
+退出同时 live 子卷丢失，工作区会默认拒绝非 root 访问，仍需由 root 管理员执行
+恢复或注销。请同步升级 daemon、CLI 与 `cosh` 以兼容 `ErrorCode::PermissionDenied`。
 
 新建 checkpoint 的 ID 不得包含控制字符（例如换行或制表符）。已有此类 ID 的快照
 仍可删除、回滚或 diff。`list` 表格会转义快照 ID、工作区路径和备注中的控制字符及

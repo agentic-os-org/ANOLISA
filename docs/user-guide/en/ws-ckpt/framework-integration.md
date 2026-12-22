@@ -64,6 +64,20 @@ The standalone installer grants conversation hook access through `openclaw confi
 If restart fails after authorization was saved, the installer checks the gateway state again. If the service has stopped or been removed and no gateway is listening, installation succeeds with the same next-start notice. Invalid configuration, health-check timeouts, or an unverified gateway state still cause a non-zero exit; the plugin remains enabled and the permission remains on disk. Restore the gateway service, then rerun `ws-ckpt plugin install --runtime openclaw` while idle with the same `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` settings. Reinstallation reads the saved permission and retries the restart.
 
 
+After configuring the workspace, use the same OpenClaw profile to check tool
+registration if your CLI supports runtime inspection. This loads the plugin
+and can start workspace setup.
+
+```bash
+openclaw plugins inspect ws-ckpt --runtime --json
+```
+
+Check that `plugin.toolNames` lists all seven `ws-ckpt-*` tools, including
+`ws-ckpt-status`. A plugin can report `loaded` even when tool registration
+fails. If the diagnostics mention `contracts.tools`, check that the installed
+`openclaw.plugin.json` declares the tools. Changing the allowlist alone
+cannot supply a missing declaration.
+
 ## Natural Language Usage (Agent-Driven)
 
 When the ws-ckpt skill is installed, Agents can use checkpoints via natural language:
@@ -117,8 +131,11 @@ error and skips that turn's checkpoint.
 
 When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
 
-For scheduled checkpoints, both plugins treat a single name starting with
-`ws-` as a workspace ID. Use `./ws-project` to select a directory with that name.
+For scheduled checkpoints, both plugins apply the same selector rule as the
+CLI's `-w`: only the generated workspace ID format (`ws-` plus six lowercase
+hex digits, optionally with a collision suffix such as `-2`, for example
+`ws-abc123` or `ws-abc123-2`) is kept as an ID. Any other bare name, including
+`ws-project`, is a relative directory path.
 For a relative workspace path such as `project` or `./project`, both plugins save an
 absolute path based on the Agent's working directory at sync time. The job
 keeps that target when cron runs from another directory. The next sync

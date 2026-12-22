@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import logging
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +30,7 @@ from swe_runner.run.workspace.git import (
     run_git,
     stage_all,
 )
+from swe_runner.run.workspace.patches import extract_patch
 
 
 def test_run_git_adds_worktree_and_config_options() -> None:
@@ -82,6 +85,22 @@ def test_get_git_status_porcelain_preserves_clean_output() -> None:
         assert get_git_status_porcelain(Path("/tmp/repo")) == ""
 
 
+def test_get_git_status_porcelain_preserves_unstaged_column(tmp_path: Path) -> None:
+    run_git(["init"], work_dir=tmp_path, check=True)
+    notes = tmp_path / "notes.txt"
+    notes.write_text("original\n", encoding="utf-8")
+    stage_all(tmp_path)
+    run_git(
+        ["commit", "--no-gpg-sign", "-m", "initial"],
+        work_dir=tmp_path,
+        config=(("user.name", "Test"), ("user.email", "test@example.com")),
+        check=True,
+    )
+    notes.write_text("modified\n", encoding="utf-8")
+
+    assert get_git_status_porcelain(tmp_path) == " M notes.txt"
+
+
 def test_stage_all_and_cached_diff_use_high_level_git_commands() -> None:
     calls: list[tuple[str, ...]] = []
 
@@ -100,3 +119,119 @@ def test_stage_all_and_cached_diff_use_high_level_git_commands() -> None:
         ("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "base", "--", ".", ":(exclude)tests/**"),
     ]
     assert result == "diff text"
+
+
+def test_git_command_error_includes_trimmed_output_in_message() -> None:
+    err_with_stderr = GitCommandError(
+        ("git", "status"),
+        returncode=128,
+        output="fatal: not a git repository\n",
+    )
+    assert str(err_with_stderr) == "git command failed: git status (exit 128): fatal: not a git repository"
+    assert err_with_stderr.output == "fatal: not a git repository\n"
+
+    err_with_blank_output = GitCommandError(("git", "status"), returncode=1, output="   \n\t ")
+    assert str(err_with_blank_output) == "git command failed: git status (exit 1)"
+
+    err_without_returncode = GitCommandError(("git", "add", "-A"), output="  No such file or directory  \n")
+    assert str(err_without_returncode) == "git command failed: git add -A: No such file or directory"
+
+    err_without_returncode_or_output = GitCommandError(("git", "add", "-A"), output="   ")
+    assert str(err_without_returncode_or_output) == "git command failed: git add -A"
+
+
+def test_run_git_preserves_diagnostics_on_nonzero_exit_and_subprocess_errors() -> None:
+    with patch("swe_runner.run.workspace.git.run_command") as mock_run:
+        mock_run.return_value = CommandResult(
+            args=("git", "add", "-A"),
+            returncode=128,
+            stdout="",
+            stderr="fatal: detected dubious ownership in repository\n",
+        )
+        with pytest.raises(GitCommandError) as exit_exc:
+            run_git(["add", "-A"], check=True)
+    assert exit_exc.value.returncode == 128
+    assert "exit 128" in str(exit_exc.value)
+    assert "fatal: detected dubious ownership in repository" in str(exit_exc.value)
+
+    with patch("swe_runner.run.workspace.git.run_command") as mock_run:
+        mock_run.return_value = CommandResult(
+            args=("git", "diff"),
+            returncode=2,
+            stdout="error on stdout only\n",
+            stderr="",
+        )
+        with pytest.raises(GitCommandError) as stdout_exc:
+            run_git(["diff"], check=True)
+    assert str(stdout_exc.value) == "git command failed: git diff (exit 2): error on stdout only"
+
+    with (
+        patch("swe_runner.run.workspace.git.run_command", side_effect=FileNotFoundError("git binary missing")),
+        pytest.raises(GitCommandError) as os_exc,
+    ):
+        run_git(["status"], check=True)
+    assert os_exc.value.returncode is None
+    assert str(os_exc.value) == "git command failed: git status: git binary missing"
+
+    with (
+        patch(
+            "swe_runner.run.workspace.git.run_command",
+            side_effect=subprocess.TimeoutExpired(cmd=("git", "status"), timeout=5),
+        ),
+        pytest.raises(GitCommandError) as timeout_exc,
+    ):
+        run_git(["status"], timeout=5, check=True)
+    assert timeout_exc.value.returncode is None
+    assert "timed out after 5 seconds" in str(timeout_exc.value)
+
+    for blank_err in (OSError(), OSError("   ")):
+        with (
+            patch("swe_runner.run.workspace.git.run_command", side_effect=blank_err),
+            pytest.raises(GitCommandError) as bare_os_exc,
+        ):
+            run_git(["status"], check=True)
+        assert bare_os_exc.value.returncode is None
+        assert bare_os_exc.value.output == "OSError"
+        assert str(bare_os_exc.value) == "git command failed: git status: OSError"
+
+
+def test_extract_patch_logs_git_diagnostic_output_when_git_fails(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    non_repo = tmp_path / "not-a-repo"
+    non_repo.mkdir()
+    with caplog.at_level(logging.WARNING, logger="swe_runner.run.workspace.patches"):
+        assert extract_patch(work_dir=non_repo, instance_id="inst-non-repo") is None
+
+    assert any(
+        "PATCH_EXTRACT_FAILED" in record.message
+        and "inst-non-repo" in record.message
+        and "not a git repository" in record.message.lower()
+        for record in caplog.records
+    )
+
+    caplog.clear()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(["init"], work_dir=repo, check=True)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    stage_all(repo)
+    run_git(
+        ["commit", "--no-gpg-sign", "-m", "initial"],
+        work_dir=repo,
+        config=(("user.name", "Test"), ("user.email", "test@example.com")),
+        check=True,
+    )
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="swe_runner.run.workspace.patches"):
+        assert extract_patch(work_dir=repo, instance_id="inst-bad-rev", base_revision="nonexistent-base-rev") is None
+
+    assert any(
+        "PATCH_EXTRACT_FAILED" in record.message
+        and "inst-bad-rev" in record.message
+        and "nonexistent-base-rev" in record.message
+        and "fatal:" in record.message.lower()
+        for record in caplog.records
+    )

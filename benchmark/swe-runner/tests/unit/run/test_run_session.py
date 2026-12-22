@@ -14,6 +14,7 @@
 
 """Unit tests for RunSession and RunReport."""
 
+from collections import namedtuple
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -238,3 +239,57 @@ class TestRunSession:
             session.execute()
 
         assert mock_orch_cls.call_args.kwargs["redo"] is True
+
+    def test_execute_passes_output_dir_as_disk_path_to_env_check(self, tmp_path):
+        custom_output = tmp_path / "custom" / "run"
+        settings = self._make_settings(custom_output, agent_name="openclaw")
+        session = RunSession(settings)
+
+        with (
+            patch("swe_runner.run.session.check_agent_environment") as mock_env_check,
+            patch("swe_runner.run.session.get_agent", return_value=MagicMock()),
+            patch("swe_runner.run.session.load_dataset", return_value=[]),
+        ):
+            session.execute()
+
+        mock_env_check.assert_called_once_with("openclaw", disk_path=custom_output)
+
+    def test_execute_checks_output_dir_filesystem_instead_of_root(self, tmp_path):
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        custom_output = tmp_path / "nested" / "run"
+        resolved_root = tmp_path.resolve()
+        settings = self._make_settings(custom_output, agent_name="openclaw")
+        seen_paths: list[Path] = []
+
+        def roomy_output_full_root(path: str) -> object:
+            resolved = Path(path).resolve()
+            seen_paths.append(resolved)
+            if resolved == resolved_root:
+                return DiskUsage(total=500 * 1024**3, used=100 * 1024**3, free=400 * 1024**3)
+            return DiskUsage(total=50 * 1024**3, used=49 * 1024**3, free=1 * 1024**3)
+
+        def full_output_roomy_root(path: str) -> object:
+            resolved = Path(path).resolve()
+            if resolved == resolved_root:
+                return DiskUsage(total=50 * 1024**3, used=49 * 1024**3, free=1 * 1024**3)
+            return DiskUsage(total=500 * 1024**3, used=100 * 1024**3, free=400 * 1024**3)
+
+        with (
+            patch("swe_runner.agents.env_checks.check_docker_available"),
+            patch("swe_runner.agents.env_checks.check_agent_binary"),
+            patch("shutil.disk_usage", side_effect=roomy_output_full_root),
+            patch("swe_runner.run.session.get_agent", return_value=MagicMock()),
+            patch("swe_runner.run.session.load_dataset", return_value=[]),
+        ):
+            report = RunSession(settings).execute()
+
+        assert report.total == 0
+        assert seen_paths == [resolved_root]
+
+        with (
+            patch("swe_runner.agents.env_checks.check_docker_available"),
+            patch("swe_runner.agents.env_checks.check_agent_binary"),
+            patch("shutil.disk_usage", side_effect=full_output_roomy_root),
+            pytest.raises(AgentEnvironmentError, match="Insufficient disk space"),
+        ):
+            RunSession(settings).execute()

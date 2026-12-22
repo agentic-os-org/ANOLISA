@@ -206,8 +206,7 @@ pub(crate) fn render_config_card_actions<W: Write>(
                 let result = write_user_language_config(&panel.pending_value);
                 let (title, body, footer) = match result {
                     Ok(path) => {
-                        state.language = parse_language_setting(&panel.pending_value)
-                            .map(resolve_language_setting)
+                        state.language = resolve_saved_session_language(&panel.pending_value)
                             .unwrap_or(state.language);
                         let i18n = state.i18n();
                         (

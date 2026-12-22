@@ -490,6 +490,7 @@ class ToolInjector:
         mcp_servers: dict[str, dict] = {}
         loaded_tasks: dict[str, dict] = {}
         seen_task_ids: set[str] = set()
+        seen_worker_ids: dict[str, str] = {}
 
         for idx, task_yaml in enumerate(task_yamls):
             task = load_task_yaml(task_yaml)
@@ -502,6 +503,13 @@ class ToolInjector:
             if task_id in seen_task_ids:
                 raise ValueError(f"Duplicate task_id in parallel setup: {task_id}")
             seen_task_ids.add(task_id)
+            agent_id = task_agent_id(task_id)
+            if agent_id in seen_worker_ids:
+                raise ValueError(
+                    f"Duplicate ClawEval worker ID {agent_id!r} in parallel setup: "
+                    f"{seen_worker_ids[agent_id]} and {task_yaml}"
+                )
+            seen_worker_ids[agent_id] = task_yaml
             loaded_tasks[task_yaml] = task
 
             abs_task_yaml = os.path.abspath(task_yaml)
@@ -527,7 +535,7 @@ class ToolInjector:
                 "sandbox_mcp_name": None,
                 "sandbox_handle": None,
                 "sandbox_url": None,
-                "agent_id": task_agent_id(task_id),
+                "agent_id": agent_id,
             }
 
             # Every task gets a sandbox container slot.

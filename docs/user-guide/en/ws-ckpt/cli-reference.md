@@ -25,17 +25,53 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | Uninstall runtime plugin |
 | `ws-ckpt recover (-w <workspace> \| --all) [--force]` | Restore a plain directory or an interrupted initialization backup |
 | `ws-ckpt unregister -w <workspace> [--force]` | Remove a registration only when its live subvolume is missing; restore no data |
-| `ws-ckpt reload` | Reload daemon configuration |
-| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
+| `ws-ckpt reload` | Reload daemon configuration (requires root) |
+| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level debug\|info\|warn\|error]` | Start the daemon process. The default log level is `info`. Other values are rejected before startup. |
 
 An ordinary checkpoint skips an empty workspace and exits 0. Use
 [`checkpoint --json`](#checkpoint-json-output) to check whether it created a snapshot.
 
+The `-w` selector accepts an absolute path, a relative path, or a generated
+workspace ID. Only the generated ID format (`ws-` plus six lowercase hex
+digits, optionally with a collision suffix such as `-2`) is looked up as an
+ID; any other bare name, including `ws-project`, resolves as a relative path
+from the CLI process's working directory. `init` accepts directory paths only.
+
 From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
 with the current files. From an immediate child directory, use `-w ..` for the
 same workspace. Both selectors use the CLI process's physical working directory.
-For a guarded check, pass the exact registered path, including any final workspace
-symlink, to `ws-ckpt rollback --guarded --json --check -w <registered_path>`.
+For `checkpoint --guarded --json --check` and `rollback --guarded --json --check`,
+`-w grel` and `-w ./grel` resolve against the CLI process's current directory.
+The resulting path must match the registered path, including any final workspace
+symlink. Standalone `-w .` and `-w ..` retain the CLI's physical-directory
+resolution; they do not discover a registered workspace anchor. Paths that still
+contain parent components after resolution, such as `-w ./..`, are rejected.
+Absolute selectors pass through unchanged. For subsequent guarded rollback
+preview or execution, use the check's returned `registered_path`. Creation and
+`--result` for guarded checkpoints still require the returned workspace ID.
+
+The daemon enforces Unix peer-UID authorization on the IPC socket: root (UID 0)
+has full access, while non-root callers may only operate on workspaces they own
+and cannot reload global daemon configuration (`ReloadConfig` /
+`ReloadGlobalConfig`). Read-only static namespace metadata and global daemon configuration queries
+(`list`, `--orphans`, paginated lists, `status`, `ws-ckpt config`, `Config`, and
+`ConfigOverview`) remain readable by local non-root users, while change-activity
+reads (`diff`, `rollback-preview`, and V2 guarded preview), all mutating
+operations, and global `delete` resolution remain scoped to caller-owned
+workspaces. For
+unregistered paths (`init`, auto-init `checkpoint`, and unregistered `recover`),
+non-root callers may not pass symlink paths and must own both the workspace
+directory and its immediate parent directory (for workspaces placed directly
+under a shared root-owned parent such as `/tmp` or `/srv`, create a user-owned
+parent directory or initialize as root). Registered workspaces persist their
+owner UID on initialization so owners retain `recover` and `unregister` access
+even if the live subvolume target is missing after a restart or failure. Legacy
+pre-upgrade indexes without a persisted `owner_uid` attempt to backfill and
+persist the owner UID from the live workspace on startup; if that startup save
+fails (leaving the backfilled UID in memory only) and the daemon exits
+abnormally before a later save while the live subvolume is also missing, the
+workspace fails closed and must be recovered or unregistered by root. Upgrade
+the daemon, CLI, and `cosh` together for `ErrorCode::PermissionDenied`.
 
 New checkpoint IDs must not contain control characters (such as newline or tab).
 Existing snapshots with those IDs remain available for deletion, rollback and diff.

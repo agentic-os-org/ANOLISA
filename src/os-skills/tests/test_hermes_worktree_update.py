@@ -54,6 +54,89 @@ class HermesWorktreeTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("is not a git repository", res.stdout + res.stderr)
 
+    def _init_cloned_repo(self, root: Path):
+        origin = root / "origin"
+        dest = root / "checkout"
+        env = dict(
+            os.environ,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_ALLOW_PROTOCOL="file",
+            GIT_AUTHOR_NAME="T",
+            GIT_AUTHOR_EMAIL="t@t",
+            GIT_COMMITTER_NAME="T",
+            GIT_COMMITTER_EMAIL="t@t",
+        )
+        subprocess.run(["git", "init", "-q", "-b", "agent", str(origin)], check=True, env=env)
+        (origin / "app.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(origin), "add", "app.txt"], check=True, env=env)
+        subprocess.run(["git", "-C", str(origin), "commit", "-qm", "base"], check=True, env=env)
+        subprocess.run(["git", "clone", "-q", str(origin), str(dest)], check=True, env=env)
+        return origin, dest, env
+
+    def _run_update_with_env(self, script: Path, install_dir: Path, env: dict, branch: str = "agent"):
+        cmd = (
+            f'source "{script}"; '
+            f'INSTALL_DIR="{install_dir}"; BRANCH="{branch}"; USE_VENV=false; '
+            'clone_repo'
+        )
+        return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=20, env=env)
+
+    def test_autostash_ref_reported_when_pull_ff_only_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            no_main = self._load_no_main(root)
+            origin, dest, env = self._init_cloned_repo(root)
+            # Diverge local and remote so git pull --ff-only fails.
+            (origin / "remote.txt").write_text("remote\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(origin), "add", "remote.txt"], check=True, env=env)
+            subprocess.run(["git", "-C", str(origin), "commit", "-qm", "remote"], check=True, env=env)
+            (dest / "local.txt").write_text("local\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(dest), "add", "local.txt"], check=True, env=env)
+            subprocess.run(["git", "-C", str(dest), "commit", "-qm", "local"], check=True, env=env)
+            # Leave an uncommitted edit to trigger autostash.
+            (dest / "dirty.txt").write_text("keep-me\n", encoding="utf-8")
+
+            res = self._run_update_with_env(no_main, dest, env)
+            self.assertNotEqual(res.returncode, 0)
+            stash_oid = subprocess.run(
+                ["git", "-C", str(dest), "stash", "list", "-1", "--format=%H"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            ).stdout.strip()
+            self.assertTrue(stash_oid)
+            combined = res.stdout + res.stderr
+            self.assertIn("preserved in git stash", combined)
+            self.assertIn(f"git stash apply --index {stash_oid}", combined)
+
+    def test_autostash_ref_reported_when_fetch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            no_main = self._load_no_main(root)
+            _, dest, env = self._init_cloned_repo(root)
+            subprocess.run(
+                ["git", "-C", str(dest), "remote", "set-url", "origin", str(root / "missing-remote")],
+                check=True,
+                env=env,
+            )
+            (dest / "dirty.txt").write_text("keep-me\n", encoding="utf-8")
+
+            res = self._run_update_with_env(no_main, dest, env)
+            self.assertNotEqual(res.returncode, 0)
+            stash_oid = subprocess.run(
+                ["git", "-C", str(dest), "stash", "list", "-1", "--format=%H"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            ).stdout.strip()
+            self.assertTrue(stash_oid)
+            combined = res.stdout + res.stderr
+            self.assertIn("preserved in git stash", combined)
+            self.assertIn(f"git stash apply --index {stash_oid}", combined)
+
 
 if __name__ == "__main__":
     unittest.main()

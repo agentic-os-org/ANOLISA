@@ -4,18 +4,17 @@ Documentation=https://github.com/alibaba/anolisa
 After=default.target
 
 [Service]
-# Long-running per-user MCP server. Most clients (Claude Code, Cursor) prefer
-# to spawn their own short-lived instance over stdio; install this unit only
-# when you want one shared instance across multiple sessions.
+# The MCP client must supply stdin and stdout for the session.
 Type=simple
 ExecStart={bindir}/agent-memory serve
-Environment=MEMORY_MOUNT_STRATEGY=auto
+# The syscall filter can kill the auto probe on mount(2) before it can fall back.
+Environment=MEMORY_MOUNT_STRATEGY=userland
 Environment=USER_ID=%i
 RuntimeDirectory=anolisa/sessions/%i
 RuntimeDirectoryMode=0700
 # Point the server at the runtime directory the two lines above create.
 # Without this it used the compiled-in default /run/anolisa/sessions, which
-# the RPM's tmpfiles.d snippet creates 0700 root:root and this *user* unit
+# the system tmpfiles.d rule creates 0700 root:root and this *user* unit
 # can therefore neither traverse nor write — so the RuntimeDirectory= was
 # dead config and the session log (mem_promote / mem_session_log) was lost.
 # %t is $XDG_RUNTIME_DIR for a user unit.
@@ -63,7 +62,7 @@ RestrictNamespaces=user mnt
 # tree read-only inside the unit's namespace, so a RuntimeDirectory= that
 # systemd creates outside it is still unwritable from inside.
 ReadOnlyPaths=/
-ReadWritePaths=~/.anolisa /run/anolisa %t/anolisa /sys/fs/cgroup
+ReadWritePaths=%h/.anolisa -/run/anolisa %t/anolisa /sys/fs/cgroup
 
 # P6.4: delegate cgroup controllers so [memory.cgroup].enabled=true can
 # create a child cgroup under our scope and apply memory.max. Without

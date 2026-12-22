@@ -72,6 +72,25 @@ def test_rejected_row_changes_neither_totals_nor_deltas(
     assert [r["cumulative"] for r in rounds] == [10, 20]
 
 
+@pytest.mark.parametrize("role", ["user", "toolResult", "system", None])
+def test_only_assistant_and_legacy_usage_count(
+    runner: Any, tmp_path: Path, role: str | None
+) -> None:
+    def row(speaker: str | None, tokens: int) -> bytes:
+        usage = {"input": tokens, "totalTokens": tokens}
+        message = {"role": speaker, "usage": usage}
+        return json.dumps({"type": "message", "message": message}).encode()
+
+    first = row("assistant", 8)
+    other = row(role, 100)
+    last = _message(input=7, output=3, totalTokens=10)
+    expected = _collect(runner, tmp_path / "clean", first, last)
+    assert expected is not None
+    assert expected["num_rounds"] == 2
+    assert _collect(runner, tmp_path / "mixed", first, other, last) == expected
+    assert _collect(runner, tmp_path / "only", other) is None
+
+
 def test_keep_existing_counter_defaults_and_total_gate(
     runner: Any, tmp_path: Path
 ) -> None:

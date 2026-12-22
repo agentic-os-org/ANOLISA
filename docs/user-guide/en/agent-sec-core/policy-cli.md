@@ -104,48 +104,71 @@ for readiness, response-rewrite limits and partial-failure recovery.
 
 ## Policy database location
 
-With no nonempty `AGENT_SEC_DATA_DIR`, the daemon checks two Policy database paths:
-A is `/var/log/agent-sec/policy-state.db`; B is
-`/var/lib/agent-sec/policy/policy-state.db`. It selects A when A's directory is
-safe, otherwise B when A's ancestors are unsafe and B's directory is safe. This handles group-writable log
-ancestors such as Ubuntu's `/var/log` without changing their permissions.
-Only Policy storage can fall back; security-event and observability paths stay unchanged.
+The daemon creates new Policy databases at
+`/var/lib/agent-sec/policy/policy-state.db`. The systemd unit creates the
+Policy directory with mode `0700`. Security events and observability data keep
+their existing paths. The CLI queries the daemon over its socket.
 
-Before creating anything, the daemon checks both locations for existing databases:
+With `AGENT_SEC_DATA_DIR` unset or empty, the daemon checks the new path and
+the legacy path `/var/log/agent-sec/policy-state.db` before it opens either database.
 
-- If both contain a database, startup fails rather than choosing or merging them.
-- If the directory selection would bypass a database at the other location, startup
-  fails. This includes A becoming safe again after B has been used.
-- Otherwise, the daemon opens the selected existing database or initializes it.
-  Corruption, incompatible schema, lock contention and I/O errors never select another database.
+- If only the legacy database exists, the daemon keeps using it if its path is safe.
+  An unsafe path, such as a group-writable `/var/log` with mode `0775`, blocks startup.
+- If both databases exist, stop the service and back up both sets of files.
+  Identify the authoritative set and archive the other set outside both paths.
+- If the legacy database is absent, the daemon uses the new path, even if
+  the permissions on `/var/log` change.
 
-After validating ancestors, an existing leaf directory owned by the daemon UID
-is restricted to `0700` before selection. For example, `/var/log/agent-sec` at
-`0755` is repaired and stays at A; `/var/log` at `0775` permits fallback to B.
-Ancestors are never chmodded. A foreign-owned leaf or a failed permission repair
-is a startup error, not a reason to select B.
+A nonempty `AGENT_SEC_DATA_DIR` selects only `$AGENT_SEC_DATA_DIR/policy-state.db`.
+For example, `AGENT_SEC_DATA_DIR=/var/lib/agent-sec` selects
+`/var/lib/agent-sec/policy-state.db` and also changes the audit directory.
+Leave this variable unset for the default Policy directory.
 
-Directory diagnostics identify the failing path, actual UID/GID/mode and required
-permissions. Conflicts identify both database paths and require restoring the
-previous directory configuration or an explicit offline migration. Existing data
-is never automatically moved, deleted or rebuilt. Unreadable paths and orphaned
-SQLite sidecars are errors, not proof that the database is absent. An orphaned
-sidecar is a `-wal`, `-shm` or `-journal` file beside a missing main database:
-either default candidate rejects it before leaf-directory permission repair,
-policy lock acquisition or database creation, and the sidecar is preserved. A
-`-journal` beside an existing main database is ordinary rollback material and
-stays with SQLite recovery instead of being rejected as orphaned.
+Ancestors must belong to root or the daemon UID. Group or other write access is
+permitted only on root-owned sticky directories. The daemon rejects symlinks
+and checks ancestors before it sets an owned database directory to `0700`.
+Database and auxiliary files require mode `0600`. A wrong owner, failed
+permission repair, read error, incompatible schema, lock conflict or corruption
+blocks startup. The daemon never switches databases on these errors.
 
-A nonempty `AGENT_SEC_DATA_DIR` in the daemon's environment selects a fixed data
-directory, without default A/B discovery or fallback. Keep it private (`0700`,
-owned by the daemon UID); database and auxiliary files must be `0600`. Ancestors
-must be owned by root or the daemon UID and must not be group/other writable,
-except for root-owned sticky directories. No path component may be a symlink.
-Without a second candidate, an orphaned SQLite sidecar is still rejected before
-directory repair, lock acquisition and initialization, so an interrupted
-database is never rebuilt over the only remaining copy of its state; a
-`-journal` beside an existing main database remains available to SQLite
-rollback recovery.
+If a checked path has a `-wal`, `-shm` or `-journal` file without its main
+database, startup stops before directory repair, locking or initialization.
+Preserve these files for recovery. SQLite handles a journal with its main database.
+
+### Move a legacy database offline
+
+Use these steps as root only when the legacy database is the sole copy and
+the daemon reports an unsafe path. Leave the permissions on `/var/log` unchanged.
+
+1. Stop the service and all other writers.
+
+   ```bash
+   systemctl stop agent-sec-core.service
+   ```
+
+2. Secure the source against changes. Verify its ownership and integrity.
+   If you cannot trust the source, restore a verified backup. Back up the
+   database and all matching SQLite files together.
+3. Check that the destination is absent or empty and that its ancestors are
+   safe. Create the private directory and move the database.
+
+   ```bash
+   install -d -m 0700 -o root -g root /var/lib/agent-sec/policy
+   mv -n -- /var/log/agent-sec/policy-state.db /var/lib/agent-sec/policy/policy-state.db
+   ```
+
+4. Move each existing `policy-state.db-wal`, `policy-state.db-shm` and
+   `policy-state.db-journal` file to the same directory. Keep each name.
+   Verify the complete set and its permissions before restarting.
+5. Clear the restart limit and start the service. Check that the health probe
+   exits successfully after startup. Confirm that the CLI lists the expected policies.
+
+   ```bash
+   systemctl reset-failed agent-sec-core.service
+   systemctl start agent-sec-core.service
+   agent-sec-daemon-health
+   agent-sec-cli policy list
+   ```
 
 ## Correlate local logs
 
@@ -983,12 +1006,12 @@ Policies or they exceed 16 MiB in total, startup fails and the upgrade rolls bac
 Open the database with the previous version. Delete Policies to reduce the count,
 or delete or shorten them to reduce the size, then retry the upgrade.
 
-**Cosh-NG upgrade.** The built-in `cosh` mapping now matches the process name
-`cosh`, the interactive entry in RPM installations. Automatic file policies and
-eligible existing Gateway credential grants apply to that process tree,
-including its interactive shell. Linux raw installations launch their
-interactive frontend as `cosh-shell`, and `cosh --headless` runs as `cosh-core`.
-Both require an explicit selector for automatic deployment.
+**Cosh-NG upgrade.** The built-in `cosh` mapping matches both interactive
+process names, `cosh` and `cosh-shell`. Linux raw installations use `cosh-shell`.
+Automatic file policies and eligible Gateway credential grants apply to
+both process trees. Each name has a separate Scope for each applicable
+backend and owner UID. Standalone `cosh --headless` runs as `cosh-core`
+and requires an explicit selector.
 
 To retain the previous backend-only scope for both backends, merge this entry
 into the root-owned `/etc/agent-sec/agent-types.json` before upgrading the daemon.
@@ -997,8 +1020,8 @@ into the root-owned `/etc/agent-sec/agent-types.json` before upgrading the daemo
 {"cosh": {"processName": "cosh-core"}}
 ```
 
-For session-wide coverage on Linux raw, use `cosh-shell` as the `processName`.
-The `cosh` entry selects one target for both ActPlane and Gateway. After
+An explicit `cosh` entry replaces both defaults for ActPlane and Gateway.
+To restore both defaults, remove only the `cosh` entry from the file. After
 restarting the daemon, use `binding list` and `binding get` to confirm the
 expected root PID and `READY` status. For file policies, check the expected
 behavior on a test file. If you use Gateway grants, confirm the serving Scope

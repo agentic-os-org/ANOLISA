@@ -163,3 +163,55 @@ def test_missing_continuation_cannot_return_an_unrelated_transcript(
     result = agent._run_agent_continue("missing-session", "continue", 10)
     assert result == ""
     assert agent.last_agent_error() == "session_file_missing"
+
+
+@pytest.mark.parametrize("reported", ["", "assigned", "historical", "new-id"])
+def test_each_followup_needs_a_fresh_selected_transcript(
+    tmp_path, monkeypatch, reported
+):
+    sessions = tmp_path / "worker"
+    sessions.mkdir()
+    selected = sessions / "assigned.jsonl"
+    append_message(selected, "assistant", "Which column?")
+    append_message(sessions / "historical.jsonl", "assistant", "Old answer")
+    task = tmp_path / "task.yaml"
+    task.write_text("user_agent: {enabled: true, max_rounds: 3}\n", encoding="utf-8")
+    monkeypatch.setattr(agent, "_agent_sessions_dir", lambda _: str(sessions))
+    monkeypatch.setattr(agent, "run_agent", lambda *a, **kw: str(selected))
+    monkeypatch.setattr(agent, "_terminate_process_group", lambda proc: None)
+    replies = Mock(side_effect=["First", "Second", None])
+    monkeypatch.setattr(agent, "_call_user_agent_llm", replies)
+
+    def local_open(path, *args, **kwargs):
+        if Path(path).parent == Path("/tmp"):
+            path = tmp_path / Path(path).name
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(agent, "open", local_open, raising=False)
+
+    def cli(cmd, *, stdout, **kwargs):
+        msg = cmd[cmd.index("--message") + 1]
+        sid = "assigned" if msg.endswith("First") else reported
+        if msg.endswith("First") or sid == "new-id":
+            transcript = sessions / f"{sid}.jsonl"
+            append_message(transcript, "user", msg)
+            append_message(transcript, "assistant", "Recorded")
+        else:
+            append_message(sessions / "neighbor.jsonl", "assistant", "Unrelated")
+        json.dump({"meta": {"agentMeta": {"sessionId": sid}}}, stdout)
+        return SimpleNamespace(returncode=0, communicate=lambda **kw: None)
+
+    monkeypatch.setattr(agent.subprocess, "Popen", cli)
+    progress = agent.DialogueProgress()
+    result = agent.run_agent_with_user_agent(
+        "trial", str(task), 10, {}, agent_id="worker", progress=progress
+    )
+    if reported == "new-id":
+        assert result == str(sessions / "new-id.jsonl")
+        assert progress.rounds == 2 and progress.done
+        assert replies.call_count == 3
+    else:
+        assert result == ""
+        assert agent.last_agent_error() == "session_file_missing"
+        assert progress.rounds == 1 and not progress.done
+        assert replies.call_count == 2

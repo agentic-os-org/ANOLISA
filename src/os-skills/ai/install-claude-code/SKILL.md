@@ -1,20 +1,21 @@
 ---
 name: install-claude-code-linux
 version: 1.0.0
-description: Install and configure Claude Code on RPM-based Linux systems (e.g., Alibaba Cloud Linux) with multiple fallback methods (native installer, npm, nvm+npm). Includes DashScope/Qwen API configuration template. Use when the user asks to install Claude Code CLI, set up Claude Code CLI, or configure Claude Code with a custom API endpoint on RPM-based Linux systems.
+description: Install and configure the Claude Code CLI on Debian, Ubuntu, or RPM-based Linux systems such as Alibaba Cloud Linux. Use this skill for native installation, npm or nvm fallback, or a custom API endpoint such as DashScope/Qwen.
 layer: application
 lifecycle: usage
 ---
 
-# Install Claude Code on Alinux 4
+# Install Claude Code on Linux
 
 ## System Requirements
 
-- **OS**: Linux
+- **OS**: Debian, Ubuntu, or RPM-based Linux
 - **RAM**: 4 GB+
 - **Network**: 需要联网
 - **Shell**: Bash
-- **Package Manager**: dnf
+- **Package tools**: `apt-get` and `dpkg-query` on Debian and Ubuntu, or `rpm` and either `dnf` or `yum` on RPM-based systems
+- **Permissions**: Root or `sudo` access to install missing system packages
 
 ## Installation Workflow
 
@@ -32,13 +33,21 @@ Task Progress:
 
 ### Step 1: Check System & Install Prerequisites
 
-Alinux 4 使用 dnf 作为包管理器。先确保基础依赖就绪：
+The automated script checks the prerequisites and installs only missing packages.
+For manual installation, check `/etc/os-release` and use the commands for your system.
+
+**Debian and Ubuntu**
 
 ```bash
-# 确认系统版本
-cat /etc/os-release
+sudo apt-get update
+sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y curl git tar gzip libc6 libstdc++6
+```
 
-# 安装基础依赖
+**RPM-based Linux**
+
+If your system uses `yum`, replace `dnf` with `yum`.
+
+```bash
 sudo dnf install -y curl git tar gzip glibc libstdc++
 ```
 
@@ -186,9 +195,10 @@ If using a third-party API, verify the model responds correctly. If you see auth
 | `model not found` | Verify `ANTHROPIC_MODEL` value matches the provider's model name exactly |
 | Timeout errors | Add `"API_TIMEOUT_MS": "600000"` to the env block in `settings.json` |
 | `--config` reports `cannot read ~/.claude/settings.json` and leaves it untouched | Fix what the message names (a syntax error, a duplicate key, a non-finite number such as `NaN` or `1e400`, a number that would be rounded or become zero such as `1e-400`, or an unpaired Unicode surrogate such as `\ud800`), then rerun with `--config` |
+| `--config` reports `env in ~/.claude/settings.json is not a JSON object` and leaves the file untouched | `env` holds an array, string, number, or boolean. Ask the user which settings to keep, rewrite `env` as an object of variable names and string values such as `{"API_TIMEOUT_MS": "600000"}` (or remove it if nothing in it is needed), then rerun with `--config`. A missing or `null` `env` is filled in automatically |
 | `--config` reports `~/.claude/settings.json exists and is not a regular file` | Remove or replace the directory, symlink to directory, or special file at `~/.claude/settings.json` with a regular JSON file, then rerun with `--config` |
-| `GLIBC_xxx not found` | Run `sudo dnf update glibc libstdc++` to update C runtime |
-| dnf lock conflict | Wait for other dnf process to finish, or `sudo kill` the stale process |
+| `GLIBC_xxx not found` | Check the runtime versions available for your distribution. Update `libc6` and `libstdc++6` on Debian or Ubuntu, or `glibc` and `libstdc++` on RPM-based systems. |
+| Package manager lock conflict | Wait for the other package operation to finish. Run the installer again. |
 
 ## Uninstall
 

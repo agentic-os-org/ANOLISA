@@ -159,17 +159,37 @@ def test_cached_refs_work_when_local_origins_are_unavailable(
 
 
 @pytest.mark.parametrize("name", ["harbor", "dataset"])
-def test_conflicting_dirty_checkout_preserves_edits_and_stops_install(
-    setup_environment, repositories, name
+@pytest.mark.parametrize("ref", ["selected", "version.txt", "--force"])
+def test_failed_ref_selection_preserves_edits_and_stops_install(
+    setup_environment, repositories, name, ref
 ):
     root, environment = setup_environment
     clone_existing(root, repositories)
+    environment[f"{name.upper()}_REF"] = ref
     changed = root / name / "version.txt"
     changed.write_text("user edits\n", encoding="utf-8")
     previous_head = git(root / name, "rev-parse", "HEAD")
     result = run_setup(root, environment)
     assert result.returncode != 0, result.stdout + result.stderr
-    assert "selected" in result.stdout + result.stderr
+    assert f"ref '{ref}'" in result.stderr
     assert changed.read_text(encoding="utf-8") == "user edits\n"
     assert git(root / name, "rev-parse", "HEAD") == previous_head
     assert not (root / "install.log").exists()
+
+
+def test_remote_branch_named_like_a_tracked_file_is_selected(
+    setup_environment, repositories
+):
+    root, environment = setup_environment
+    clone_existing(root, repositories)
+    for name, origin in zip(("harbor", "dataset"), repositories, strict=True):
+        git(origin, "branch", "version.txt", "selected")
+        environment[f"{name.upper()}_REF"] = "version.txt"
+    result = run_setup(root, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name in ("harbor", "dataset"):
+        assert git(root / name, "branch", "--show-current") == "version.txt"
+        assert git(root / name, "rev-parse", "HEAD") == git(
+            root / name, "rev-parse", "selected"
+        )
+    assert (root / "install.log").exists()

@@ -448,6 +448,54 @@ class TestCheckApiKeyFailures:
         assert list_res["ok"] is True
         assert list_res["reply"] == "pong"
 
+    def test_test_one_reports_client_construction_error_without_raising(
+        self, api_key_mod
+    ):
+        target = {
+            "role": "model",
+            "api_key": "sk-test",
+            "base_url": "https://a/v1",
+            "model_id": "m1",
+        }
+        fake_openai = SimpleNamespace(
+            OpenAI=MagicMock(side_effect=ValueError("Invalid port"))
+        )
+        with patch.dict(sys.modules, {"openai": fake_openai}):
+            result = api_key_mod.test_one(target, timeout=5.0, max_tokens=5)
+
+        assert result["ok"] is False
+        assert result["error"] == "ValueError: Invalid port"
+        assert result["latency_ms"] >= 0
+        assert result["reply"] == ""
+
+    def test_main_continues_after_client_construction_error(
+        self, api_key_mod, tmp_path, capsys
+    ):
+        cfg = _write_yaml(
+            tmp_path / "config.yaml",
+            "model:\n  api_key: sk-bad\n  base_url: https://bad.invalid:bad/v1\n  model_id: m1\n"
+            "judge:\n  api_key: sk-good\n  base_url: https://good.invalid/v1\n  model_id: j1\n",
+        )
+        good_client = MagicMock()
+        good_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="pong"))]
+        )
+
+        def make_client(**kwargs):
+            if "bad.invalid" in kwargs["base_url"]:
+                raise ValueError("Invalid port: 'bad'")
+            return good_client
+
+        fake_openai = SimpleNamespace(OpenAI=make_client)
+        with patch.dict(sys.modules, {"openai": fake_openai}):
+            rc = api_key_mod.main(["--config", str(cfg)])
+
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "[model] m1" in out and "Invalid port: 'bad'" in out
+        assert "[judge] j1" in out and "OK" in out
+        assert "Summary: 1/2 passed" in out
+
     def test_ascii_stdout_does_not_crash_on_non_ascii_reply(self, api_key_mod, tmp_path):
         fake_site = tmp_path / "fake_site"
         fake_site.mkdir()

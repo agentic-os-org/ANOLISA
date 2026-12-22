@@ -56,6 +56,14 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 
 若授权保存后重启失败，安装器会再次检查 gateway 状态。服务已停止或被移除，且没有 gateway 监听时，安装仍会成功退出并提示下次启动生效。配置非法、健康检查超时或 gateway 状态无法核实仍会导致非零退出；插件保持启用，权限也保留在磁盘上。恢复 gateway 服务后，请在空闲时使用相同的 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH` 设置，重新运行 `ws-ckpt plugin install --runtime openclaw`。重装会读取已保存的权限并重试重启。
 
+配置好工作区后，如果 OpenClaw CLI 支持运行时检查，可在同一配置环境下执行以下命令核对工具注册情况。此操作会加载插件，可能触发工作区初始化。
+
+```bash
+openclaw plugins inspect ws-ckpt --runtime --json
+```
+
+确认 `plugin.toolNames` 列出了全部 7 个 `ws-ckpt-*` 工具，其中应包含 `ws-ckpt-status`。即使工具注册失败，插件状态也可能显示为 `loaded`。若诊断信息提到 `contracts.tools`，请检查已安装的 `openclaw.plugin.json` 是否声明了这些工具。仅修改允许列表无法补齐缺失的声明。
+
 ## 自然语言用法（Agent 驱动）
 
 安装 ws-ckpt skill 后，Agent 可通过自然语言操作检查点：
@@ -98,8 +106,10 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 
 OpenClaw 和 Hermes 同步 `cronSchedules` 时，会管理使用插件生成的快照 ID、消息和 cron 元数据的条目。给手动设置的夜间任务指定自己的快照 ID 或消息，就可以在同一工作区保留独立的快照计划。
 
-同步定时快照时，两个插件都把以 `ws-` 开头且不含路径分隔符的名称视为工作区 ID。
-要指定同名目录，请写成 `./ws-project`。
+同步定时快照时，两个插件沿用与 CLI `-w` 相同的选择器规则：只有符合生成 ID 格式
+（`ws-` 后跟六位小写十六进制数字，可带 `-2` 这样的碰撞后缀，如 `ws-abc123`、
+`ws-abc123-2`）的名称才按工作区 ID 原样保留；其余裸名称（包括 `ws-project`）
+都按相对目录路径处理。
 当工作区使用 `project` 或 `./project` 这样的相对路径时，两个插件会以同步时 Agent 的工作目录为基准，
 将绝对路径写入定时任务。即使 cron 从其他目录运行，任务仍指向原工作区。
 下次同步会替换旧版插件用相同相对路径生成的条目。

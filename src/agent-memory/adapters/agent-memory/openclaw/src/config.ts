@@ -177,7 +177,12 @@ export function normalizePositiveInt(
       n = floored;
     }
   } else if (typeof value === "string") {
-    const parsed = Number.parseInt(value, 10);
+    // parseInt accepts a valid prefix (for example, "16MiB" becomes 16),
+    // silently turning a malformed byte cap into a much smaller limit.
+    // Keep whitespace, signed decimal compatibility, and existing bounds
+    // clamping, while requiring the entire string to be an integer.
+    const trimmed = value.trim();
+    const parsed = /^[+-]?\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
     if (Number.isFinite(parsed) && parsed > 0) {
       n = parsed;
     }

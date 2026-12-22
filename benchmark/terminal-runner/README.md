@@ -150,7 +150,9 @@ by OpenClaw. When that ID is known, the matching session JSONL must be present
 to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
 the runner uses the newest session JSONL in the trial profile.
 
-The runner skips malformed records without counting any of their tokens.
+Only assistant messages count toward model usage. The runner also accepts
+older records without a `message.role` field. It skips malformed records
+and messages with any other role without changing totals or input deltas.
 Each round needs a positive whole number for `totalTokens`. When present,
 `input` and `output` must be non-negative whole numbers. Missing counts default
 to zero. Totals sum input and output across accepted rounds, and input deltas
@@ -200,15 +202,22 @@ retained while those limits permit it. The total-timeout guard is
 `max(OPENCLAW_TIMEOUT, 600)` seconds; the no-output guard applies only while no
 stdout has been received.
 
-When a guard fires, the runner stops collecting output, closes its pipe readers,
-and kills the direct process if it is still running. It does not terminate the
-whole descendant process group. The guard is reported in the runner log; a direct
-process that already exited retains its exit code, even if remaining output was
-cut short.
+When a guard fires, the runner logs the reason, stops collecting output
+and closes its pipe readers. It stops the running OpenClaw process and, on
+POSIX, attempts to stop its dedicated process group. A total timeout or output
+limit fails the turn even if the direct process already exited successfully.
+The runner retains captured output for diagnostics and skips commands from
+that turn. Existing nonzero exit codes are preserved.
+
+If Harbor cancels a trial during an OpenClaw call or its retry, the external
+agent stops that call and waits for the worker to finish cleanup before
+propagating cancellation. A call still queued for a worker is skipped.
 
 ### Per-trial isolation
 
 Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived from the Harbor session ID is already in use, the runner leaves that path untouched and allocates a unique profile. Check `openclaw_profile_dir` in the trial metadata to locate the files after a run.
+
+The runner sets `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` for each agent call, overriding inherited paths and Harbor overrides so retries use the same trial files.
 
 ### Auto-skill
 
@@ -236,6 +245,10 @@ When `SKILL_FROM_SOLUTION=1`, auto-parsing removes unquoted trailing shell comme
 | `DOCKER_EXEC_TIMEOUT` | `600` | Per-command `environment.exec()` timeout in seconds. |
 | `DATASET_DIR` | `dataset` | Path to the task dataset directory (used to locate `skill.md` / `solution/solve.sh`). |
 | `SKILL_FROM_SOLUTION` | `0` | Set to `1` to enable auto-generated skill hints from `solution/solve.sh`. |
+
+Harbor `--agent-env` overrides the host values of `OPENCLAW_AGENT_ID` and `OPENCLAW_THINKING`. Agent IDs are case-insensitive, start with a letter or digit and accept up to 64 ASCII letters, digits, underscores or hyphens.
+
+For numeric limits, a valid Harbor `--agent-env` value takes precedence over the host environment for that trial only. Invalid overrides fall back to the host setting.
 
 ---
 

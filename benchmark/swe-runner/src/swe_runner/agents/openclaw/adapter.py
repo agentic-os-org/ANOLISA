@@ -59,17 +59,25 @@ _DEFAULT_LOCAL_AGENT_ID = "swebench"
 
 
 def clean_openclaw_workspace_root(workspace_root: Path) -> None:
-    """Remove stale OpenClaw workspace state before preparing an instance."""
+    """Remove stale OpenClaw workspace state (directory, file, symlink, or junction)."""
+    if (
+        workspace_root.is_symlink()
+        or workspace_root.is_junction()
+        or (workspace_root.exists() and not workspace_root.is_dir())
+    ):
+        with contextlib.suppress(OSError):
+            workspace_root.unlink()
+        return
     if workspace_root.exists():
         shutil.rmtree(workspace_root, ignore_errors=True)
 
 
 def _agent_id_from_model(model: str) -> str:
-    if model and model != "openclaw":
-        if "/" in model:
-            return model.rsplit("/", 1)[-1]
-        return model
-    return _DEFAULT_LOCAL_AGENT_ID
+    cleaned = model.strip()
+    if not cleaned or cleaned == "openclaw":
+        return _DEFAULT_LOCAL_AGENT_ID
+    candidate = cleaned.rsplit("/", 1)[-1].strip() if "/" in cleaned else cleaned
+    return candidate or _DEFAULT_LOCAL_AGENT_ID
 
 
 def _write_openclaw_error_log(output_dir: Path, instance_id: str, session_id: str, raw_output: str) -> Path | None:
@@ -147,8 +155,7 @@ class OpenClawAdapter(AgentAdapter):
         )
 
         def remove_workspace() -> None:
-            if workspace_root.exists():
-                shutil.rmtree(workspace_root, ignore_errors=True)
+            clean_openclaw_workspace_root(workspace_root)
 
         cleanup_callbacks: list[Callable[[], None]] = [remove_workspace]
         try:
@@ -251,8 +258,9 @@ class OpenClawAdapter(AgentAdapter):
         prepared_openclaw_artifacts = OpenClawArtifacts.from_metadata(prepared.metadata)
         effective_agent_id = prepared_run_artifacts.agent_id or self._agent_id
         profile_name = prepared_openclaw_artifacts.openclaw_profile
-        if profile_name is None:
+        if not profile_name or not profile_name.strip():
             raise RuntimeError("OpenClaw prepared run is missing openclaw_profile")
+        profile_name = profile_name.strip()
         session_id = prepared_run_artifacts.session_id or build_openclaw_session_id(instance_id)
         thread_name = threading.current_thread().name
 
@@ -273,9 +281,16 @@ class OpenClawAdapter(AgentAdapter):
         headroom_proxy_url: str | None = None
         headroom_counters_before: dict[str, object] | None = None
         if prepared_openclaw_artifacts.openclaw_headroom_requested == "true":
-            headroom_proxy_url = resolve_proxy_url(Path(prepared_openclaw_artifacts.openclaw_config_path or ""))
-            if headroom_proxy_url is not None:
-                headroom_counters_before = fetch_proxy_counters(headroom_proxy_url)
+            config_path = prepared_openclaw_artifacts.config_file_path
+            if config_path is not None:
+                try:
+                    headroom_proxy_url = resolve_proxy_url(config_path)
+                    if headroom_proxy_url is not None:
+                        headroom_counters_before = fetch_proxy_counters(headroom_proxy_url)
+                except Exception:
+                    logger.exception("OPENCLAW_HEADROOM_BEFORE_PROBE_FAILED instance=%s", instance_id)
+                    headroom_proxy_url = None
+                    headroom_counters_before = None
 
         client = OpenClawClient(
             profile=profile_name,

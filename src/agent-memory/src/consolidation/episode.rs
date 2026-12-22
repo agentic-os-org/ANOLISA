@@ -4,6 +4,8 @@
 //! An "episode" is a sequence of tool calls that together describe:
 //! "what the agent tried → what happened → what was the outcome".
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::fact::{ConsolidatedFact, FactCategory, code_span_verbatim, span_safe};
@@ -204,21 +206,6 @@ impl SpannedEpisode {
     fn new(episode: Episode, indices: Vec<usize>) -> Self {
         Self { episode, indices }
     }
-
-    /// True when this episode retained exactly the audit entries `other`
-    /// retained — two readings of one set of calls, of which only the more
-    /// specific one is worth a fact. Both index lists are ascending, so
-    /// element-wise equality is set equality.
-    ///
-    /// A *proper* subset is not a duplicate. The shorter episode is a pattern
-    /// the longer one does not express — an `error → retry` recovery inside a
-    /// generic task chain reports `Recovered`, while the chain only reports
-    /// `Partial` with an `error_count`, and the Lesson fact records the
-    /// failure without the retry that resolved it — so dropping it would lose
-    /// that sequence.
-    fn retains_same_calls_as(&self, other: &Self) -> bool {
-        self.indices == other.indices
-    }
 }
 
 /// Extract episodes from a sequence of audit entries.
@@ -231,55 +218,64 @@ pub fn extract_episodes(
     min_steps: usize,
     max_episodes: usize,
 ) -> Vec<Episode> {
+    if max_episodes == 0 {
+        return Vec::new();
+    }
+
     let mut episodes = Vec::new();
 
+    // Each pattern emits distinct sets of calls. Its (limit + 1)th ranked
+    // match already has at least `limit` distinct matches ahead of it, even
+    // when some also match another pattern. Fixed-length patterns can stop
+    // in scan order. General chains must rank by length first.
+
     // Pattern 1: search → read → edit → read (edit-verify cycle)
-    episodes.extend(extract_edit_cycle(entries, session_id));
+    episodes.extend(extract_edit_cycle(entries, session_id, max_episodes));
 
     // Pattern 2: read → write(scratch) → promote
-    episodes.extend(extract_promote_chain(entries, session_id));
+    episodes.extend(extract_promote_chain(entries, session_id, max_episodes));
 
     // Pattern 3: error → retry → success
-    episodes.extend(extract_error_recovery(entries, session_id));
+    episodes.extend(extract_error_recovery(entries, session_id, max_episodes));
 
     // Pattern 4: general task chains (≥min_steps consecutive diverse calls)
-    episodes.extend(extract_general_chains(entries, session_id, min_steps));
+    episodes.extend(extract_general_chains(
+        entries,
+        session_id,
+        min_steps,
+        max_episodes,
+    ));
 
-    // Deduplicate overlapping episodes (prefer the more specific pattern). One
-    // span of entries can satisfy two patterns — search → read → edit → read
-    // is also a 4-tool task chain — and every episode becomes its own fact, so
-    // an undeduplicated overlap double-writes the same episodic memory and
-    // spends budget distinct memories should get. Two episodes are the same
-    // memory only when they retained the same calls; an episode that merely
-    // sits inside another one's range describes a pattern the other does not
-    // carry, and stays. Longer chains sort first, and the sort is stable, so
-    // equal lengths — which is what two episodes over the same calls always
-    // are — keep pattern priority: the specific patterns are extracted before
-    // the general one. Deduplication runs before the truncate so duplicates
-    // cannot consume `max_episodes` slots.
-    episodes.sort_by_key(|e| std::cmp::Reverse(e.episode.chain.len()));
-    let mut deduped: Vec<SpannedEpisode> = Vec::with_capacity(episodes.len());
-    for candidate in episodes {
-        if !deduped
-            .iter()
-            .any(|kept| candidate.retains_same_calls_as(kept))
-        {
-            deduped.push(candidate);
-        }
+    if episodes.len() <= 1 {
+        return episodes.into_iter().map(|s| s.episode).collect();
     }
-    deduped.truncate(max_episodes);
 
-    deduped.into_iter().map(|s| s.episode).collect()
+    // Stable sorting keeps specific patterns ahead of equally long task chains.
+    episodes.sort_by_key(|e| std::cmp::Reverse(e.episode.chain.len()));
+
+    // Only identical call indices describe the same episode. A recovery inside
+    // a longer chain still carries its own outcome. Keep the first match in
+    // ranked order and stop once distinct episodes have filled the budget.
+    let mut seen = HashSet::new();
+    episodes
+        .into_iter()
+        .filter_map(|span| seen.insert(span.indices).then_some(span.episode))
+        .take(max_episodes)
+        .collect()
 }
 
 // ── Pattern 1: Edit-Verify Cycle ──────────────────────────────────
 // search/grep → read → edit → read
 
-fn extract_edit_cycle(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<SpannedEpisode> {
+fn extract_edit_cycle(
+    entries: &[OwnedAuditEntry],
+    session_id: &str,
+    limit: usize,
+) -> Vec<SpannedEpisode> {
     let mut episodes = Vec::new();
     let mut i = 0;
 
-    while i + 3 < entries.len() {
+    while episodes.len() < limit && i + 3 < entries.len() {
         // Look for search/grep
         let is_search = entries[i].tool == "memory_search" || entries[i].tool == "mem_grep";
         if !is_search {
@@ -338,33 +334,29 @@ fn extract_edit_cycle(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Span
 // ── Pattern 2: Promote Chain ──────────────────────────────────────
 // read → write(scratch/) → promote
 
-fn extract_promote_chain(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<SpannedEpisode> {
+fn extract_promote_chain(
+    entries: &[OwnedAuditEntry],
+    session_id: &str,
+    limit: usize,
+) -> Vec<SpannedEpisode> {
     let mut episodes = Vec::new();
-    let mut i = 0;
+    let mut last_read = None;
+    let mut scratch_pair = None;
 
-    while i < entries.len() {
-        if entries[i].tool != "mem_promote" {
-            i += 1;
-            continue;
+    for (i, entry) in entries.iter().enumerate() {
+        if episodes.len() == limit {
+            break;
         }
-
-        // Look backward for a scratch write and a prior read
-        let mut read_idx = None;
-        let mut write_idx = None;
-        for j in (0..i).rev() {
-            if entries[j].path.starts_with("scratch/")
-                && entries[j].tool == "mem_write"
-                && write_idx.is_none()
-            {
-                write_idx = Some(j);
-            } else if is_read(&entries[j]) && write_idx.is_some() && read_idx.is_none() {
-                // Read must be BEFORE the write
-                read_idx = Some(j);
-                break;
-            }
-        }
-
-        if let (Some(ri), Some(wi)) = (read_idx, write_idx) {
+        if is_read(entry) {
+            last_read = Some(i);
+        } else if entry.tool == "mem_write" && entry.path.starts_with("scratch/") {
+            // A later read cannot change the source of this write. Multiple
+            // promotions may refer to the same pair until the next write.
+            scratch_pair = last_read.map(|read| (read, i));
+        } else if entry.tool == "mem_promote" {
+            let Some((ri, wi)) = scratch_pair else {
+                continue;
+            };
             let chain = vec![
                 make_step(1, &entries[ri]),
                 make_step(2, &entries[wi]),
@@ -387,8 +379,6 @@ fn extract_promote_chain(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<S
                 vec![ri, wi, i],
             ));
         }
-
-        i += 1;
     }
 
     episodes
@@ -397,10 +387,17 @@ fn extract_promote_chain(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<S
 // ── Pattern 3: Error Recovery ─────────────────────────────────────
 // tool(error) → tool(ok) or different_tool(ok)
 
-fn extract_error_recovery(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<SpannedEpisode> {
+fn extract_error_recovery(
+    entries: &[OwnedAuditEntry],
+    session_id: &str,
+    limit: usize,
+) -> Vec<SpannedEpisode> {
     let mut episodes = Vec::new();
 
     for i in 0..entries.len().saturating_sub(1) {
+        if episodes.len() == limit {
+            break;
+        }
         if entries[i].ok || entries[i].error.is_none() {
             continue;
         }
@@ -437,85 +434,56 @@ fn extract_general_chains(
     entries: &[OwnedAuditEntry],
     session_id: &str,
     min_steps: usize,
+    limit: usize,
 ) -> Vec<SpannedEpisode> {
-    let mut episodes = Vec::new();
-
-    // Find contiguous blocks of "interesting" tools (not mem_list, not repeated reads)
-    let mut chain_start = None;
-    let mut current_chain: Vec<usize> = Vec::new();
-    let mut last_tool = String::new();
-    let mut last_path = String::new();
-
-    for (i, e) in entries.iter().enumerate() {
-        let is_noise = e.tool == "mem_list"
-            || (e.tool == "mem_read" && e.path == last_path && last_tool == "mem_read");
-
-        if is_noise {
-            // End current chain if long enough
-            if current_chain.len() >= min_steps && chain_start.is_some() {
-                let chain: Vec<_> = current_chain
-                    .iter()
-                    .enumerate()
-                    .map(|(step, &idx)| make_step(step + 1, &entries[idx]))
-                    .collect();
-                let outcome = if current_chain.iter().all(|&idx| entries[idx].ok) {
-                    EpisodeOutcome::Success
-                } else {
-                    EpisodeOutcome::Partial
-                };
-                let error_count = current_chain
-                    .iter()
-                    .filter(|&&idx| !entries[idx].ok)
-                    .count();
-                let trigger = format!("task chain: {} tools", current_chain.len());
-                let start_idx: usize = *current_chain.first().unwrap();
-                let end_idx: usize = *current_chain.last().unwrap();
-                let duration = duration_between(&entries[start_idx].ts, &entries[end_idx].ts);
-                episodes.push(SpannedEpisode::new(
-                    Episode::new(session_id, trigger, chain, outcome, error_count, duration),
-                    current_chain.clone(),
-                ));
+    // Keep only offsets until we know which chains can fit the budget.
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut last_read = None;
+    for (i, entry) in entries.iter().enumerate() {
+        let repeated_read = is_read(entry) && last_read == Some(entry.path.as_str());
+        if entry.tool == "mem_list" || repeated_read {
+            if i > start && i - start >= min_steps {
+                ranges.push(start..i);
             }
-            current_chain.clear();
-            chain_start = None;
+            start = i + 1;
+            // Noise does not change the last non-noise tool.
             continue;
         }
-
-        if chain_start.is_none() {
-            chain_start = Some(i);
-        }
-        current_chain.push(i);
-        last_tool = e.tool.clone();
-        last_path = e.path.clone();
+        last_read = is_read(entry).then_some(entry.path.as_str());
+    }
+    if start < entries.len() && entries.len() - start >= min_steps {
+        ranges.push(start..entries.len());
     }
 
-    // Final chain
-    if current_chain.len() >= min_steps && chain_start.is_some() {
-        let chain: Vec<_> = current_chain
-            .iter()
-            .enumerate()
-            .map(|(step, &idx)| make_step(step + 1, &entries[idx]))
-            .collect();
-        let outcome = if current_chain.iter().all(|&idx| entries[idx].ok) {
-            EpisodeOutcome::Success
-        } else {
-            EpisodeOutcome::Partial
-        };
-        let error_count = current_chain
-            .iter()
-            .filter(|&&idx| !entries[idx].ok)
-            .count();
-        let trigger = format!("task chain: {} tools", current_chain.len());
-        let start_idx: usize = *current_chain.first().unwrap();
-        let end_idx: usize = *current_chain.last().unwrap();
-        let duration = duration_between(&entries[start_idx].ts, &entries[end_idx].ts);
-        episodes.push(SpannedEpisode::new(
-            Episode::new(session_id, trigger, chain, outcome, error_count, duration),
-            current_chain.clone(),
-        ));
+    if ranges.len() > limit {
+        ranges.sort_by_key(|range| std::cmp::Reverse(range.len()));
+        ranges.truncate(limit);
     }
 
-    episodes
+    ranges
+        .into_iter()
+        .map(|range| {
+            let calls = &entries[range.clone()];
+            let chain = calls
+                .iter()
+                .enumerate()
+                .map(|(step, entry)| make_step(step + 1, entry))
+                .collect();
+            let error_count = calls.iter().filter(|entry| !entry.ok).count();
+            let outcome = if error_count == 0 {
+                EpisodeOutcome::Success
+            } else {
+                EpisodeOutcome::Partial
+            };
+            let trigger = format!("task chain: {} tools", range.len());
+            let duration = duration_between(&entries[range.start].ts, &entries[range.end - 1].ts);
+            SpannedEpisode::new(
+                Episode::new(session_id, trigger, chain, outcome, error_count, duration),
+                range.collect(),
+            )
+        })
+        .collect()
 }
 
 fn is_read(e: &OwnedAuditEntry) -> bool {
@@ -616,7 +584,7 @@ mod tests {
             make_entry("mem_edit", "src/config.rs", true, None, Some(1)),
             make_entry("mem_read", "src/config.rs", true, None, Some(200)),
         ];
-        let episodes = extract_edit_cycle(&entries, "test-sid");
+        let episodes = extract_edit_cycle(&entries, "test-sid", usize::MAX);
         assert_eq!(episodes.len(), 1);
         assert_eq!(episodes[0].episode.chain.len(), 4);
         assert_eq!(episodes[0].episode.outcome, EpisodeOutcome::Success);
@@ -638,7 +606,7 @@ mod tests {
             ];
             entries[failed_step].ok = false;
             entries[failed_step].error = Some("operation failed".into());
-            let episodes = extract_edit_cycle(&entries, "test-sid");
+            let episodes = extract_edit_cycle(&entries, "test-sid", usize::MAX);
             assert_eq!(episodes.len(), 1);
             assert_eq!(
                 episodes[0].episode.outcome,
@@ -662,7 +630,7 @@ mod tests {
             make_entry("mem_write", "scratch/draft.md", true, None, Some(10)),
             make_entry("mem_promote", "notes/today/a.md", true, None, Some(10)),
         ];
-        let episodes = extract_promote_chain(&promote_entries, "test-sid");
+        let episodes = extract_promote_chain(&promote_entries, "test-sid", usize::MAX);
         assert_eq!(episodes.len(), 1);
         let fact = episodes[0].episode.to_fact();
         let normalized = normalize_relative_dates(&fact.content);
@@ -690,7 +658,7 @@ mod tests {
             make_entry("mem_edit", "notes/today/standup.md", true, None, Some(1)),
             make_entry("mem_read", "notes/today/standup.md", true, None, Some(200)),
         ];
-        let episodes = extract_edit_cycle(&edit_entries, "test-sid");
+        let episodes = extract_edit_cycle(&edit_entries, "test-sid", usize::MAX);
         assert_eq!(episodes.len(), 1);
         let fact = episodes[0].episode.to_fact();
         let normalized = normalize_relative_dates(&fact.content);
@@ -726,7 +694,7 @@ mod tests {
             make_entry("mem_read", "notes/my-today`x.md", true, None, Some(100)),
             make_entry("mem_edit", "notes/a.md", true, None, Some(5)),
         ];
-        let episodes = extract_general_chains(&entries, "test-sid", 3);
+        let episodes = extract_general_chains(&entries, "test-sid", 3, usize::MAX);
         assert_eq!(episodes.len(), 1);
         let fact = episodes[0].episode.to_fact();
         let normalized = normalize_relative_dates(&fact.content);
@@ -755,7 +723,7 @@ mod tests {
             ),
             make_entry("mem_read", "notes/today/a.md", true, None, Some(100)),
         ];
-        let episodes = extract_error_recovery(&entries, "test-sid");
+        let episodes = extract_error_recovery(&entries, "test-sid", usize::MAX);
         assert_eq!(episodes.len(), 1);
         let fact = episodes[0].episode.to_fact();
         let normalized = normalize_relative_dates(&fact.content);
@@ -784,7 +752,7 @@ mod tests {
                 Some(150),
             ),
         ];
-        let episodes = extract_promote_chain(&entries, "test-sid");
+        let episodes = extract_promote_chain(&entries, "test-sid", usize::MAX);
         assert_eq!(episodes.len(), 1);
         assert_eq!(episodes[0].episode.chain.len(), 3);
         assert_eq!(episodes[0].episode.outcome, EpisodeOutcome::Promoted);
@@ -807,7 +775,7 @@ mod tests {
             ),
             make_entry("mem_write", "notes/x.md", true, None, Some(100)),
         ];
-        let episodes = extract_error_recovery(&entries, "test-sid");
+        let episodes = extract_error_recovery(&entries, "test-sid", usize::MAX);
         assert_eq!(episodes.len(), 1);
         assert_eq!(episodes[0].episode.outcome, EpisodeOutcome::Recovered);
         assert_eq!(
@@ -825,7 +793,7 @@ mod tests {
             make_entry("mem_edit", "src/config.rs", true, None, Some(1)),
             make_entry("mem_read", "src/config.rs", true, None, Some(200)),
         ];
-        let episodes = extract_edit_cycle(&entries, "test-sid");
+        let episodes = extract_edit_cycle(&entries, "test-sid", usize::MAX);
         assert_eq!(episodes.len(), 1);
         let fact = episodes[0].episode.to_fact();
         assert_eq!(fact.category, FactCategory::Episodic);
@@ -1035,6 +1003,89 @@ mod tests {
     }
 
     #[test]
+    fn promotions_use_the_last_read_before_the_latest_scratch_write() {
+        let entries = [
+            ("mem_write", "scratch/early"),
+            ("mem_read", "one"),
+            ("mem_promote", "early"),
+            ("mem_write", "scratch/a"),
+            ("mem_read", "two"),
+            ("mem_write", "notes/ignore"),
+            ("mem_promote", "a"),
+            ("mem_promote", "again"),
+            ("mem_write", "scratch/b"),
+            ("mem_write", "scratch/c"),
+            ("mem_read", "three"),
+            ("mem_promote", "c"),
+        ]
+        .map(|(tool, path)| make_entry(tool, path, true, None, None));
+
+        let spans: Vec<_> = extract_promote_chain(&entries, "sid", usize::MAX)
+            .into_iter()
+            .map(|episode| episode.indices)
+            .collect();
+        assert_eq!(spans, [vec![1, 3, 6], vec![1, 3, 7], vec![4, 9, 11]]);
+    }
+
+    #[test]
+    fn equal_edits_at_distinct_positions_keep_their_slots() {
+        let cycle = [
+            make_entry("mem_grep", "needle", true, None, None),
+            make_entry("mem_read", "a", true, None, None),
+            make_entry("mem_edit", "a", true, None, None),
+            make_entry("mem_read", "a", true, None, None),
+            make_entry("mem_list", "", true, None, None),
+        ];
+        let mut entries = cycle.to_vec();
+        entries.extend(cycle);
+        entries.extend([
+            make_entry("mem_write", "b", true, None, None),
+            make_entry("mem_append", "b", true, None, None),
+            make_entry("mem_read", "b", true, None, None),
+        ]);
+
+        let expected = ["mem_grep needle", "mem_grep needle", "task chain: 3 tools"];
+        for limit in [0, 1, 2, 3, 4, usize::MAX] {
+            let episodes = extract_episodes(&entries, "sid", 3, limit);
+            let triggers: Vec<_> = episodes.iter().map(|e| e.trigger.as_str()).collect();
+            assert_eq!(
+                triggers,
+                expected[..limit.min(expected.len())],
+                "limit {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn later_long_chains_outrank_early_matches_without_reordering_ties() {
+        let entries = [
+            ("mem_read", "first"),
+            ("mem_write", "scratch/x"),
+            ("mem_promote", "out"),
+            ("mem_list", ""),
+            ("mem_write", "a"),
+            ("mem_read", "b"),
+            ("mem_edit", "c"),
+            ("mem_read", "d"),
+            ("mem_list", ""),
+            ("mem_read", "d"),
+            ("mem_append", "e"),
+            ("mem_read", "f"),
+            ("mem_write", "g"),
+            ("mem_edit", "h"),
+        ]
+        .map(|(tool, path)| make_entry(tool, path, true, None, None));
+
+        // The repeated read after the list still ends a chain. The final two
+        // chains tie at four calls, ahead of the first three-call promotion.
+        let episodes = extract_episodes(&entries, "sid", 3, 2);
+        assert_eq!(episodes.len(), 2);
+        assert_eq!(episodes[0].chain[0].tool, "mem_write");
+        assert_eq!(episodes[1].chain[0].tool, "mem_append");
+        assert!(episodes.iter().all(|e| e.chain.len() == 4));
+    }
+
+    #[test]
     fn episode_markdown_has_frontmatter() {
         let entries = vec![
             make_entry("memory_search", "bm25:rust", true, None, Some(3)),
@@ -1042,7 +1093,7 @@ mod tests {
             make_entry("mem_edit", "src/lib.rs", true, None, Some(1)),
             make_entry("mem_read", "src/lib.rs", true, None, Some(100)),
         ];
-        let episodes = extract_edit_cycle(&entries, "test-sid");
+        let episodes = extract_edit_cycle(&entries, "test-sid", usize::MAX);
         let md = episodes[0].episode.to_markdown();
         assert!(md.starts_with("---\n"));
         assert!(md.contains("outcome: success"));

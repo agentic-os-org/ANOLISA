@@ -13,6 +13,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -200,6 +201,39 @@ def extra_skill_dirs(config: dict) -> list:
     ):
         return directories
     return []
+
+
+def validate_existing_extra_dirs(config: dict, source: str) -> None:
+    """Refuse an existing ``extraDirs`` that new directories cannot join.
+
+    ``extra_skill_dirs`` reads a malformed value as no directories, so a merge
+    would drop the valid paths next to the bad entry. A null value holds no
+    paths. Parent sections of the wrong type are not checked here.
+    """
+    skills = config.get("skills")
+    load = skills.get("load") if isinstance(skills, dict) else None
+    directories = load.get("extraDirs") if isinstance(load, dict) else None
+    if directories is None:
+        return
+    if not isinstance(directories, list):
+        problem = (
+            '"skills.load.extraDirs" must be a JSON array of paths, found '
+            f"{describe_json_shape(directories)}"
+        )
+    else:
+        for index, directory in enumerate(directories):
+            if not isinstance(directory, str):
+                problem = (
+                    f'"skills.load.extraDirs[{index}]" must be a path string, '
+                    f"found {describe_json_shape(directory)}"
+                )
+                break
+        else:
+            return
+    raise SystemExit(
+        f"Invalid OpenClaw config in {source}: {problem}. Fix the value, "
+        "keeping the paths you need, then rerun the installer."
+    )
 
 
 def find_dropped_provider_model_refs(existing, config, merged):
@@ -447,64 +481,65 @@ def validate_base_url(value, flag="--base-url"):
             f"Invalid value for {flag}: base URL must not contain internal whitespace or control characters. "
             "Pass a clean http:// or https:// endpoint URL."
         )
+    display_url = _redact_url_userinfo(normalized)
     try:
         parsed = urllib.parse.urlsplit(normalized)
     except ValueError as exc:
         raise SystemExit(
-            f"Invalid value for {flag}: could not parse URL {normalized!r} ({exc}). "
+            f"Invalid value for {flag}: could not parse URL {display_url!r} ({_redact_url_userinfo(str(exc))}). "
             "Pass a valid http:// or https:// endpoint URL."
         ) from exc
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise SystemExit(
-            f"Invalid value for {flag}: base URL {normalized!r} must use http:// or https:// with a non-empty host."
+            f"Invalid value for {flag}: base URL {display_url!r} must use http:// or https:// with a non-empty host."
         )
     userinfo, _, hostport = parsed.netloc.rpartition("@")
     if "[" in userinfo or "]" in userinfo:
         raise SystemExit(
-            f"Invalid value for {flag}: could not parse URL {normalized!r} (invalid brackets in userinfo). "
+            f"Invalid value for {flag}: could not parse URL {display_url!r} (invalid brackets in userinfo). "
             "Pass a valid http:// or https:// endpoint URL."
         )
     if hostport.startswith("["):
         end = hostport.find("]")
         if end == -1:
             raise SystemExit(
-                f"Invalid value for {flag}: could not parse URL {normalized!r} (unmatched '[' in host). "
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (unmatched '[' in host). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
         bracket_host, rest = hostport[1:end], hostport[end + 1:]
         if not bracket_host or "[" in bracket_host or "[" in rest or "]" in rest or (rest and not rest.startswith(":")):
             raise SystemExit(
-                f"Invalid value for {flag}: could not parse URL {normalized!r} (malformed bracketed host). "
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (malformed bracketed host). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
         try:
             ipaddress.IPv6Address(bracket_host)
         except ValueError as exc:
             raise SystemExit(
-                f"Invalid value for {flag}: could not parse URL {normalized!r} (invalid IPv6 host: {exc}). "
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (invalid IPv6 host: {exc}). "
                 "Pass a valid http:// or https:// endpoint URL."
             ) from exc
     elif "[" in hostport or "]" in hostport:
         raise SystemExit(
-            f"Invalid value for {flag}: could not parse URL {normalized!r} (unexpected bracket in host). "
+            f"Invalid value for {flag}: could not parse URL {display_url!r} (unexpected bracket in host). "
             "Pass a valid http:// or https:// endpoint URL."
         )
     try:
         hostname = parsed.hostname
     except ValueError as exc:
         raise SystemExit(
-            f"Invalid value for {flag}: could not parse URL {normalized!r} ({exc}). "
+            f"Invalid value for {flag}: could not parse URL {display_url!r} ({_redact_url_userinfo(str(exc))}). "
             "Pass a valid http:// or https:// endpoint URL."
         ) from exc
     if not hostname:
         raise SystemExit(
-            f"Invalid value for {flag}: base URL {normalized!r} must use http:// or https:// with a non-empty host."
+            f"Invalid value for {flag}: base URL {display_url!r} must use http:// or https:// with a non-empty host."
         )
     try:
         _ = parsed.port
     except ValueError as exc:
         raise SystemExit(
-            f"Invalid value for {flag}: base URL {normalized!r} has an invalid port ({exc}). "
+            f"Invalid value for {flag}: base URL {display_url!r} has an invalid port ({exc}). "
             "Pass a valid http:// or https:// endpoint URL."
         ) from exc
     return normalized
@@ -597,6 +632,8 @@ def build_config(args):
     extra_models = [validate_model_id(m, "--extra-model") for m in args.extra_model]
     validate_positive_int(args.context_window, "--context-window")
     validate_positive_int(args.max_tokens, "--max-tokens")
+    validate_positive_int(args.max_concurrent, "--max-concurrent")
+    validate_positive_int(args.subagent_max_concurrent, "--subagent-max-concurrent")
     base_url = resolve_base_url(args, plan, region)
     api_key = resolve_api_key(args, plan)
     validate_api_key_for_billing(billing, api_key, plan)
@@ -688,7 +725,7 @@ def anthropic_messages_url(base_url: str) -> str:
     parsed = urllib.parse.urlsplit(base_url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ValueError(
-            f"endpoint URL must use http:// or https:// with a host: {base_url}"
+            f"endpoint URL must use http:// or https:// with a host: {_redact_url_userinfo(base_url)}"
         )
     path = parsed.path.rstrip("/")
     if path.endswith("/v1"):
@@ -729,12 +766,25 @@ def extract_error_message(body):
         return fallback
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so pre-flight never forwards x-api-key elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def preflight_hint(status, metadata):
     plan_name = BILLING_PLANS[metadata["billing"]]["name"]
+    if 300 <= status < 400:
+        return (
+            f"The endpoint returned a redirect (HTTP {status}). "
+            "Pre-flight refuses to follow redirects to avoid forwarding x-api-key; "
+            "pass the final endpoint URL via --base-url."
+        )
     if status in (401, 403):
         return (
             "Authentication failed. Check that the API key belongs to "
-            f"{plan_name} and matches baseUrl {metadata['base_url']}. "
+            f"{plan_name} and matches baseUrl {_redact_url_userinfo(metadata['base_url'])}. "
             f"Get the correct key from: {metadata['api_key_url']}"
         )
     if status == 404:
@@ -768,6 +818,7 @@ def preflight_model_call(args, metadata):
 
     print("\n--- Model endpoint pre-flight check ---\n")
     url = metadata["base_url"]
+    display_url = _redact_url_userinfo(url)
     payload = {
         "model": metadata["model_id"],
         "max_tokens": 1,
@@ -776,7 +827,8 @@ def preflight_model_call(args, metadata):
     body = json.dumps(payload).encode("utf-8")
     try:
         url = anthropic_messages_url(url)
-        print(f"  endpoint={url}")
+        display_url = _redact_url_userinfo(url)
+        print(f"  endpoint={display_url}")
         print(f"  model={metadata['model_id']}")
         request = urllib.request.Request(
             url,
@@ -790,7 +842,8 @@ def preflight_model_call(args, metadata):
                 "x-api-key": metadata["api_key"],
             },
         )
-        with urllib.request.urlopen(request, timeout=args.preflight_timeout) as response:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(request, timeout=args.preflight_timeout) as response:
             response.read(1024)
     except urllib.error.HTTPError as exc:
         try:
@@ -802,7 +855,7 @@ def preflight_model_call(args, metadata):
         detail = f"\n  provider message: {message}" if message else ""
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
-            f"  HTTP {exc.code} from {url}{detail}\n"
+            f"  HTTP {exc.code} from {display_url}{detail}\n"
             f"  hint: {hint}\n"
             "Fix the values or rerun with --skip-preflight only if you want "
             "to defer validation to OpenClaw Gateway startup."
@@ -813,10 +866,10 @@ def preflight_model_call(args, metadata):
         # the response is read raises HTTPException, and a --base-url without
         # a scheme or with a non-numeric port is rejected with ValueError or
         # InvalidURL. None of them reached this message before.
-        reason = getattr(exc, "reason", exc)
+        reason = _redact_url_userinfo(str(getattr(exc, "reason", exc)))
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
-            f"  endpoint: {url}\n"
+            f"  endpoint: {display_url}\n"
             f"  error: {reason}\n"
             "Check --base-url, DNS/proxy/network access, or rerun with "
             "--skip-preflight to defer validation."
@@ -1005,6 +1058,12 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
         # could not merge.
         validate_plugin_allow(existing, str(config_path))
 
+    config_skills = config.get("skills")
+    config_load = config_skills.get("load") if isinstance(config_skills, dict) else None
+    sets_extra_dirs = isinstance(config_load, dict) and "extraDirs" in config_load
+    if sets_extra_dirs:
+        validate_existing_extra_dirs(existing, str(config_path))
+
     try:
         merged = deep_merge(existing, config)
     except RecursionError:
@@ -1016,9 +1075,6 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
 
     previous_dirs = extra_skill_dirs(existing)
     added_dirs = extra_skill_dirs(config)
-    config_skills = config.get("skills")
-    config_load = config_skills.get("load") if isinstance(config_skills, dict) else None
-    sets_extra_dirs = isinstance(config_load, dict) and "extraDirs" in config_load
     if previous_dirs and (added_dirs or sets_extra_dirs):
         directories = list(previous_dirs)
         for directory in added_dirs:
@@ -1206,22 +1262,33 @@ def _command_env(cmd, resolved_cmd, env=None):
     return updated
 
 
+def _redact_url_userinfo(value: str) -> str:
+    # A URL can also appear inside an option such as --registry=https://...
+    return re.sub(r"//[^/?#\s]*@", "//***@", value)
+
+
 def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, capture_output=False):
     resolved_cmd = resolve_command(cmd, env=env)
     run_env = _command_env(cmd, resolved_cmd, env=env)
-    print("  $ " + " ".join(resolved_cmd), flush=True)
+    display_cmd = [_redact_url_userinfo(arg) for arg in resolved_cmd]
+    print("  $ " + " ".join(display_cmd), flush=True)
     if dry_run:
-        return subprocess.CompletedProcess(resolved_cmd, 0)
-    return subprocess.run(
+        return subprocess.CompletedProcess(display_cmd, 0)
+    result = subprocess.run(
         resolved_cmd,
         env=run_env,
-        check=check,
+        check=False,
         timeout=timeout,
         capture_output=capture_output,
         text=capture_output,
         encoding="utf-8" if capture_output else None,
         errors="replace" if capture_output else None,
     )
+    # check_returncode() includes result.args in the exception and CLI error.
+    result.args = display_cmd
+    if check:
+        result.check_returncode()
+    return result
 
 
 def find_command(name, *, path_env=None):
@@ -1254,7 +1321,7 @@ def command_exists(name):
     return bool(find_command(name))
 
 
-def command_output(cmd):
+def command_output(cmd, *, require_success=False):
     resolved_cmd = resolve_command(cmd)
     run_env = _command_env(cmd, resolved_cmd)
     try:
@@ -1268,15 +1335,20 @@ def command_output(cmd):
             errors="replace",
             timeout=8,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         return ""
     if result.returncode == 0:
         return (result.stdout or "").strip()
+    if require_success:
+        return ""
     return (result.stdout or result.stderr or "").strip()
 
 
 def node_major():
-    value = command_output(["node", "-p", "Number(process.versions.node.split('.')[0])"])
+    value = command_output(
+        ["node", "-p", "Number(process.versions.node.split('.')[0])"],
+        require_success=True,
+    )
     try:
         return int(value)
     except ValueError:
@@ -1288,40 +1360,45 @@ def _is_root():
     return geteuid is not None and geteuid() == 0
 
 
-def _proxy_env_assignments():
-    assignments = []
-    for name in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-    ):
-        value = os.environ.get(name)
-        if value:
-            assignments.append(f"{name}={value}")
-    return assignments
+PROXY_ENV_NAMES = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
 
 
-def sudo_command(cmd):
+def sudo_command(cmd: list, *, extra_env: tuple = (), preserve_env: tuple = ()) -> list:
     resolved_cmd = resolve_command(cmd)
-    if _is_root():
-        return resolved_cmd
-    sudo_bin = find_command("sudo")
-    if not sudo_bin:
-        raise SystemExit("sudo is required for package installation.")
-    proxy_env = _proxy_env_assignments()
-    if proxy_env:
-        env_bin = find_command("env") or "env"
-        return [sudo_bin, env_bin, *proxy_env, *resolved_cmd]
-    return [sudo_bin, *resolved_cmd]
+    prefix = []
+    if not _is_root():
+        sudo_bin = find_command("sudo")
+        if not sudo_bin:
+            raise SystemExit("sudo is required for package installation.")
+        prefix.append(sudo_bin)
+        # Only names belong in sudo arguments. Proxy URLs can contain credentials.
+        names = [name for name in PROXY_ENV_NAMES if os.environ.get(name)]
+        names.extend(preserve_env)
+        if names:
+            prefix.append("--preserve-env=" + ",".join(names))
+    if extra_env:
+        prefix.extend([find_command("env") or "env", *extra_env])
+    return [*prefix, *resolved_cmd]
 
 
-def has_package_manager():
-    return command_exists("dnf") or command_exists("yum")
+def system_package_manager() -> str:
+    for manager in ("dnf", "yum", "apt-get"):
+        if command_exists(manager):
+            return manager
+    return ""
+
+
+def has_package_manager() -> bool:
+    return bool(system_package_manager())
 
 
 def dependency_precheck(args):
@@ -1350,14 +1427,14 @@ def dependency_precheck(args):
     openclaw_status = (
         command_output(["openclaw", "--version"]) if command_exists("openclaw") else "missing"
     )
-    package_manager = "dnf" if command_exists("dnf") else "yum" if command_exists("yum") else "missing"
+    package_manager = system_package_manager()
 
     print(f"  node={node_status}")
     print(f"  npm={npm_status}")
     print(f"  openclaw={openclaw_status}")
-    print(f"  package_manager={package_manager}")
+    print(f"  package_manager={package_manager or 'missing'}")
     print(f"  sudo={'available' if can_sudo else 'missing'}")
-    print(f"  npm_registry={args.npm_registry or 'default'}")
+    print(f"  npm_registry={_redact_url_userinfo(args.npm_registry or 'default')}")
 
     if args.skip_install_openclaw:
         print("  install_openclaw=skipped")
@@ -1371,18 +1448,25 @@ def dependency_precheck(args):
                 "but --skip-install-openclaw was passed and no CLI was found."
             )
     else:
+        npm_available_after_actions = npm_ok
         if node_ok and npm_ok:
             print("  node_npm=ok")
         elif args.no_install_node:
             issues.append("Node.js v22+ and npm are required, but --no-install-node was passed.")
-        elif not has_package_manager():
-            issues.append("Node.js/npm are missing or too old, and no dnf/yum package manager was found.")
+        elif not package_manager:
+            issues.append(
+                "Node.js/npm are missing or too old, and no dnf/yum/apt-get "
+                "package manager was found."
+            )
         elif not can_sudo:
             issues.append("Node.js/npm installation needs root or sudo.")
         else:
-            actions.append("Install Node.js/npm with dnf/yum.")
+            needed = (
+                "npm" if package_manager == "apt-get" and node_ok else "Node.js/npm"
+            )
+            actions.append(f"Install {needed} with {package_manager}.")
+            npm_available_after_actions = True
 
-        npm_available_after_actions = npm_ok or any("Node.js/npm" in action for action in actions)
         if openclaw_ok:
             print("  openclaw_cli=ok")
         elif not npm_available_after_actions:
@@ -1390,7 +1474,8 @@ def dependency_precheck(args):
         elif not can_sudo:
             issues.append("OpenClaw global npm installation needs root or sudo.")
         else:
-            actions.append(f"Install {args.openclaw_package} with npm.")
+            package = _redact_url_userinfo(args.openclaw_package)
+            actions.append(f"Install {package} with npm.")
 
     if not args.skip_gateway:
         if command_exists("ps"):
@@ -1425,19 +1510,21 @@ def print_api_key_guidance(args):
 
 
 def install_node_with_system_package_manager(args):
-    if command_exists("dnf"):
+    manager = system_package_manager()
+    if not manager:
+        raise SystemExit("Node.js/npm require a dnf/yum/apt-get package manager.")
+    packages = ["nodejs", "nodejs-npm"]
+    extra_env = ()
+    if manager == "apt-get":
+        packages = ["npm"] if node_major() >= 22 else ["nodejs", "npm"]
+        extra_env = ("DEBIAN_FRONTEND=noninteractive",)
         run_command(
-            sudo_command(["dnf", "install", "-y", "nodejs", "nodejs-npm"]),
-            dry_run=args.dry_run,
+            sudo_command([manager, "update"], extra_env=extra_env), dry_run=args.dry_run
         )
-        return
-    if command_exists("yum"):
-        run_command(
-            sudo_command(["yum", "install", "-y", "nodejs", "nodejs-npm"]),
-            dry_run=args.dry_run,
-        )
-        return
-    raise SystemExit("Node.js is missing and no dnf/yum package manager was found.")
+    run_command(
+        sudo_command([manager, "install", "-y", *packages], extra_env=extra_env),
+        dry_run=args.dry_run,
+    )
 
 
 def ensure_node_and_npm(args):
@@ -1485,37 +1572,17 @@ def npm_install_openclaw(args):
         )
         return
 
-    sudo_bin = find_command("sudo")
-    if not sudo_bin:
-        raise SystemExit("sudo is required for global npm install.")
-
-    env_bin = find_command("env") or "env"
     npm_bin = find_command("npm") or "npm"
     node_bin = find_command("node")
     extra_dirs = [str(Path(p).parent) for p in (npm_bin, node_bin) if _has_path_sep(p)]
     sudo_path, _ = _augment_path(os.environ.get("PATH", ""), extra_dirs)
 
-    sudo_env = [f"PATH={sudo_path}"] if extra_dirs and sudo_path else []
-    if args.npm_registry:
-        sudo_env.append(f"NPM_CONFIG_REGISTRY={args.npm_registry}")
-    for name in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-    ]:
-        value = os.environ.get(name)
-        if value:
-            sudo_env.append(f"{name}={value}")
-
-    run_command(
-        [sudo_bin, env_bin, *sudo_env, npm_bin, "install", "-g", args.openclaw_package],
-        dry_run=args.dry_run,
+    cmd = sudo_command(
+        [npm_bin, "install", "-g", args.openclaw_package],
+        extra_env=(f"PATH={sudo_path}",) if extra_dirs and sudo_path else (),
+        preserve_env=("NPM_CONFIG_REGISTRY",) if args.npm_registry else (),
     )
+    run_command(cmd, env=env, dry_run=args.dry_run)
 
 
 def ensure_openclaw(args):
@@ -1554,6 +1621,9 @@ def tail_file(path, max_bytes=4000):
     except FileNotFoundError:
         # The gateway may rotate its fallback log while we report diagnostics.
         return ""
+    except OSError as exc:
+        print(f"Cannot read gateway log: {exc}", file=sys.stderr)
+        return ""
 
 
 def gateway_port_listeners(args):
@@ -1572,42 +1642,39 @@ def gateway_port_listeners(args):
                 parsed.append(pid)
         return parsed
 
-    fuser = find_command("fuser")
-    fuser_cmd = [fuser, "-n", "tcp", str(args.gateway_port)] if fuser else []
-    try:
-        result = (
-            run_command(
-                fuser_cmd,
+    lsof = find_command("lsof")
+    lsof_failed = False
+    if lsof:
+        try:
+            result = run_command(
+                [lsof, "-tiTCP:" + str(args.gateway_port), "-sTCP:LISTEN"],
                 check=False,
                 timeout=args.gateway_status_timeout,
                 capture_output=True,
             )
-            if fuser_cmd
-            else None
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        result = None
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+            lsof_failed = True
+        if result is not None:
+            if result.returncode in (0, 1):
+                return _parse_pids(result.stdout)
+            lsof_failed = True
 
-    if result is not None:
-        pids = _parse_pids(result.stdout)
-        if pids:
-            return pids
-
-    lsof = find_command("lsof")
-    if not lsof:
-        if fuser:
-            print("  # no listener found by fuser; lsof not found")
+    fuser = find_command("fuser")
+    if not fuser:
+        if lsof_failed:
+            print("  # lsof failed; fuser not found")
         else:
-            print("  # neither fuser nor lsof found; skipped stale gateway port inspection")
+            print("  # neither lsof nor fuser found; skipped stale gateway port inspection")
         return []
     try:
         result = run_command(
-            [lsof, "-tiTCP:" + str(args.gateway_port), "-sTCP:LISTEN"],
+            [fuser, "-n", "tcp", str(args.gateway_port)],
             check=False,
             timeout=args.gateway_status_timeout,
             capture_output=True,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         return []
     return _parse_pids(result.stdout)
 
@@ -1623,7 +1690,7 @@ def process_command(pid):
             errors="replace",
             timeout=5,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         return ""
     return (result.stdout or "").strip()
 
@@ -1698,11 +1765,17 @@ def clear_openclaw_gateway_port(args):
             if not remaining:
                 break
             time.sleep(0.1)
-        leftover_pids = [pid for pid in gateway_port_listeners(args) if pid in set(remaining)]
+        leftover_pids = gateway_port_listeners(args)
         if leftover_pids:
+            remaining_set = set(remaining)
+            if all(pid in remaining_set for pid in leftover_pids):
+                raise SystemExit(
+                    f"Timed out waiting for stale OpenClaw listener pid(s) {', '.join(leftover_pids)} "
+                    f"to release port {args.gateway_port}. Stop them manually or rerun with --gateway-port."
+                )
             raise SystemExit(
-                f"Timed out waiting for stale OpenClaw listener pid(s) {', '.join(leftover_pids)} "
-                f"to release port {args.gateway_port}. Stop them manually or rerun with --gateway-port."
+                f"Port {args.gateway_port} is still in use by listener pid(s) {', '.join(leftover_pids)} "
+                f"after stopping stale OpenClaw listener(s). Stop them manually or rerun with --gateway-port."
             )
 
 
@@ -2174,7 +2247,7 @@ def print_summary(metadata, args):
     print(f"  region: {metadata['region']}")
     print(f"  provider: {metadata['provider_id']}")
     print(f"  api: {metadata['api']}")
-    print(f"  baseUrl: {metadata['base_url']}")
+    print(f"  baseUrl: {_redact_url_userinfo(metadata['base_url'])}")
     print(f"  primary: {metadata['primary_model']}")
     print(f"  API key source: {metadata['api_key_url']}")
     print(f"  model catalog: {metadata['model_catalog_url']}")
@@ -2330,6 +2403,8 @@ def parse_args():
             f"got {args.gateway_ready_timeout}"
         )
     for flag, value in (
+        ("--max-concurrent", args.max_concurrent),
+        ("--subagent-max-concurrent", args.subagent_max_concurrent),
         ("--gateway-command-timeout", args.gateway_command_timeout),
         ("--gateway-status-timeout", args.gateway_status_timeout),
         ("--gateway-write-check-timeout", args.gateway_write_check_timeout),

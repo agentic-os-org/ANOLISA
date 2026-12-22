@@ -357,7 +357,7 @@ class TestSetupEnvFailureDiagnostics(unittest.TestCase):
         self.venv_dir.mkdir(parents=True, exist_ok=True)
         cleanup_patches = [
             mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)),
-            mock.patch.object(setup_env.shutil, "rmtree", side_effect=OSError("resource busy")),
+            mock.patch.object(setup_env.os, "replace", side_effect=OSError("resource busy")),
         ]
         code, stdout_text, stderr_text = self._run_main_expect_exit(["setup_env.py", "--force"], cleanup_patches)
         self.assertEqual(code, 1)

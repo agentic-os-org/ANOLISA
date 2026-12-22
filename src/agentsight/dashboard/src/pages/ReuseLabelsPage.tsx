@@ -280,6 +280,10 @@ export const ReuseLabelsPage: React.FC = () => {
       await load();
     });
 
+  // The running request may already be billed. Stop only the queued rows.
+  const stopJudgeRef = useRef(false);
+  const [stoppingJudge, setStoppingJudge] = useState(false);
+
   const onJudge = () =>
     runAction('judge', async (signal) => {
       // An explicit selection means the reviewer chose exactly what to judge —
@@ -303,8 +307,10 @@ export const ReuseLabelsPage: React.FC = () => {
               )
               .map((row) => row.session_id)
               .slice(0, 20);
+      stopJudgeRef.current = false;
+      setStoppingJudge(false);
       const report: JudgeReport = {
-        examined: ids.length,
+        examined: 0,
         judged: 0,
         skipped: 0,
         failed: 0,
@@ -316,6 +322,8 @@ export const ReuseLabelsPage: React.FC = () => {
       try {
         for (const [i, id] of ids.entries()) {
           if (signal.aborted || !mountedRef.current) return;
+          if (stopJudgeRef.current) break;
+          report.examined += 1;
           setJudgeProgress(`${i + 1}/${ids.length}`);
           try {
             const one = await runReuseJudgements({ sessionIds: [id] }, { signal });
@@ -333,6 +341,7 @@ export const ReuseLabelsPage: React.FC = () => {
           }
         }
         if (signal.aborted || !mountedRef.current) return;
+        setJudgeProgress(null);
         setJudge(report);
         setPanel('judge');
         await load();
@@ -454,6 +463,21 @@ export const ReuseLabelsPage: React.FC = () => {
     setSelected((current) => (sameMembers(current, ids) ? new Set() : ids));
   };
 
+  const stopJudgeButton = (sizeClass: string) =>
+    busy === 'judge' && judgeProgress && (
+      <button
+        type="button"
+        disabled={stoppingJudge}
+        onClick={() => {
+          stopJudgeRef.current = true;
+          setStoppingJudge(true);
+        }}
+        className={`rounded border border-amber-600 ${sizeClass} text-amber-800 disabled:opacity-50`}
+      >
+        {stoppingJudge ? t('reuse.stoppingJudge') : t('reuse.stopJudge')}
+      </button>
+    );
+
   return (
     <div className="p-6 space-y-4">
       <header className="space-y-1">
@@ -495,6 +519,7 @@ export const ReuseLabelsPage: React.FC = () => {
               ? t('reuse.runJudgeSelected', { count: selected.size })
               : t('reuse.runJudge')}
         </button>
+        {stopJudgeButton('px-3 py-1.5 text-sm')}
         <button
           type="button"
           onClick={onStats}
@@ -654,6 +679,7 @@ export const ReuseLabelsPage: React.FC = () => {
                 : t('reuse.runJudgeSelected', { count: selected.size })}
             </button>
           )}
+          {selected.size > 0 && stopJudgeButton('px-2 py-1 text-xs')}
           <span className="ml-auto text-gray-500">
             {Object.entries(counts)
               .map(([label, n]) => `${label}=${n}`)

@@ -17,8 +17,10 @@
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+
 from ce_runner.session_trace_converter import convert_session_to_trace
 
 
@@ -103,6 +105,50 @@ def test_later_validation_error_still_records_http_status(
     assert len(dispatches) == (2 if exec_command else 1)
     assert all(dispatch["response_status"] == 422 for dispatch in dispatches)
     assert all("Field required" in dispatch["response_body"] for dispatch in dispatches)
+
+
+@pytest.mark.parametrize("command", [None, "mcporter call lookup account:42"])
+@pytest.mark.parametrize(
+    ("body", "status", "decodes"),
+    [
+        ('{"items":[1,2,3]}', 200, 1),
+        ('\n  {"detail":[{"type":"missing","loc":[],"msg":"required"}]}', 422, 1),
+        ('[{"detail":[{"type":"missing","loc":[],"msg":"required"}]}]', 200, 0),
+    ],
+)
+def test_dispatches_decode_only_possible_validation_objects_once(
+    tmp_path: Path, command: str | None, body: str, status: int, decodes: int
+) -> None:
+    with patch.object(json, "loads", wraps=json.loads) as loads:
+        converted = _convert(
+            tmp_path, [{"type": "text", "text": body}], exec_command=command
+        )
+
+    dispatches = [event for event in converted if event["type"] == "tool_dispatch"]
+    assert len(dispatches) == (2 if command else 1)
+    assert all(event["response_status"] == status for event in dispatches)
+    assert all(event["response_body"] == body for event in dispatches)
+    assert sum(call.args[0] == body for call in loads.call_args_list) == decodes
+
+
+@pytest.mark.parametrize(
+    ("blocks", "statuses"),
+    [
+        (['{"detail":', '[{"type":"missing","loc":[],"msg":"required"}]}'], [422, 422]),
+        (["progress", "  Error: lookup failed"], [200, 500]),
+    ],
+)
+def test_virtual_dispatch_respects_joined_results(
+    tmp_path: Path, blocks: list[str], statuses: list[int]
+) -> None:
+    converted = _convert(
+        tmp_path,
+        [{"type": "text", "text": block} for block in blocks],
+        exec_command="mcporter call lookup account:42",
+    )
+    dispatches = [event for event in converted if event["type"] == "tool_dispatch"]
+    assert [event["response_status"] for event in dispatches] == statuses
+    assert all(event["response_body"] == "\n".join(blocks) for event in dispatches)
 
 
 def _convert(

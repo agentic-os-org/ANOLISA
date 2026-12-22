@@ -63,6 +63,8 @@ def _load_yaml_simple(path: Path) -> dict:
             line = line.rstrip()
             if not line or line.startswith("#"):
                 continue
+            # Normalize quoted top-level keys without touching nested mappings.
+            line = re.sub(r"""^(['"])(\w+)\1[ \t]*:""", r"\2:", line)
             # Stop at nested structures (prompt:, tools:, services:, etc.)
             if re.match(r"^\w", line) and ":" in line:
                 key, _, value = line.partition(":")
@@ -73,7 +75,10 @@ def _load_yaml_simple(path: Path) -> dict:
                     value = value.strip()
                 # Remove only the matching outer quote delimiters.
                 if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
-                    value = value[1:-1]
+                    if value[0] == "'":
+                        value = value[1:-1].replace("''", "'")
+                    else:
+                        value = value[1:-1]
                 result[key] = value
             elif not line.startswith(" ") and not line.startswith("\t"):
                 # Top-level key with nested value (e.g. "prompt:")

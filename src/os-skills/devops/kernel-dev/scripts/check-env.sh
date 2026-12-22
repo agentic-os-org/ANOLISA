@@ -23,9 +23,26 @@ echo "  Architecture: $ARCH"
 echo "  Kernel:       $KERNEL_VER"
 echo ""
 
-# Check OS
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+if command -v dpkg-query &>/dev/null &&
+    { command -v apt-get &>/dev/null || ! command -v rpm &>/dev/null; }; then
+    PKG_MGR=apt-get
+elif command -v rpm &>/dev/null; then
+    PKG_MGR=yum
+    if command -v dnf &>/dev/null; then
+        PKG_MGR=dnf
+    fi
+else
+    echo "Error: cannot check installed packages. Install dpkg-query or rpm." >&2
+    exit 1
+fi
+set_package_lists
+
 echo "Operating System:"
-if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
+if [ "$PKG_MGR" = apt-get ]; then
+    echo "  Debian package system"
+elif grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
     OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
     OS_NAME="${OS_NAME:-Alinux4}"
     echo -e "  ${GREEN}✓${NC} $OS_NAME"
@@ -34,40 +51,36 @@ else
 fi
 echo ""
 
-# Check required packages
-echo "Required Packages:"
-PACKAGES=("gcc" "gcc-c++" "make" "binutils" "flex" "bison" "libelf-devel" "openssl-devel" "ncurses-devel" "pahole" "perl" "python3" "kmod")
 MISSING=()
-
-for pkg in "${PACKAGES[@]}"; do
-    if rpm -q "$pkg" &>/dev/null; then
-        VERSION=$(rpm -q "$pkg" --qf '%{VERSION}\n' 2>/dev/null | head -1)
-        echo -e "  ${GREEN}✓${NC} $pkg ($VERSION)"
-    else
-        echo -e "  ${RED}✗${NC} $pkg (missing)"
-        MISSING+=("$pkg")
+check_package() {
+    local pkg="$1" status version
+    if [ "$PKG_MGR" = apt-get ]; then
+        # A hold changes the requested action, not the installed state.
+        if status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) &&
+            [ "$status" = "ok installed" ]; then
+            echo -e "  ${GREEN}✓${NC} $pkg"
+            return 0
+        fi
+    elif version=$(rpm -q "$pkg" --qf '%{VERSION}\n' 2>/dev/null) &&
+        [[ "$version" =~ [^[:space:]] ]]; then
+        echo -e "  ${GREEN}✓${NC} $pkg (${version%%$'\n'*})"
+        return 0
     fi
+    echo -e "  ${RED}✗${NC} $pkg (missing)"
+    MISSING+=("$pkg")
+}
+
+echo "Required Packages:"
+for pkg in "${PACKAGES[@]}"; do
+    check_package "$pkg"
 done
 echo ""
 
-# Check kernel-devel
 echo "Kernel Development Packages:"
-DEVEL_PKG="kernel-devel-$KERNEL_VER"
-HEADERS_PKG="kernel-headers-$KERNEL_VER"
-
-if rpm -q "$DEVEL_PKG" &>/dev/null; then
-    echo -e "  ${GREEN}✓${NC} $DEVEL_PKG"
-else
-    echo -e "  ${RED}✗${NC} $DEVEL_PKG (missing)"
-    MISSING+=("$DEVEL_PKG")
-fi
-
-if rpm -q "$HEADERS_PKG" &>/dev/null; then
-    echo -e "  ${GREEN}✓${NC} $HEADERS_PKG"
-else
-    echo -e "  ${RED}✗${NC} $HEADERS_PKG (missing)"
-    MISSING+=("$HEADERS_PKG")
-fi
+DEVEL_PKG="${KERNEL_PACKAGES[0]}"
+for pkg in "${KERNEL_PACKAGES[@]}"; do
+    check_package "$pkg"
+done
 echo ""
 
 # Check kernel build directory
@@ -85,10 +98,7 @@ else
     else
         echo -e "  ${RED}✗${NC} $BUILD_DIR (not found)"
     fi
-    # The directory is not a package: it is what installing the kernel-devel
-    # package for this kernel creates. Listing a pseudo-package in MISSING made
-    # the suggested `yum install` fail as a whole ("No match for argument:
-    # kernel-build-dir"), so the real packages never got installed either.
+    # Keep the build directory out of the package manager arguments.
     BUILD_DIR_MISSING=true
 fi
 echo ""
@@ -125,10 +135,10 @@ else
     echo ""
     if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "aarch64" ]; then
         if [ ${#MISSING[@]} -gt 0 ]; then
-            echo "  sudo yum install -y ${MISSING[*]}"
+            echo "  sudo $PKG_MGR install -y ${MISSING[*]}"
         fi
         if [ "$BUILD_DIR_MISSING" = true ]; then
-            echo "  sudo yum install -y $DEVEL_PKG"
+            echo "  sudo $PKG_MGR install -y $DEVEL_PKG"
         fi
     else
         echo "  Please install the missing packages manually."

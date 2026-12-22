@@ -112,7 +112,7 @@ class TestOpenClawApiKeyWhitespace(unittest.TestCase):
         captured_headers, response_mock = {}, MagicMock()
         response_mock.__enter__.return_value.read.return_value = b"{}"
         with redirect_stdout(io.StringIO()), patch.object(
-            self.ioc.urllib.request, "urlopen",
+            self.ioc.urllib.request.OpenerDirector, "open",
             side_effect=lambda req, timeout=0: (captured_headers.update(dict(req.header_items())), response_mock)[1],
         ):
             self.ioc.preflight_model_call(good_coding, metadata)
@@ -130,7 +130,7 @@ class TestOpenClawApiKeyWhitespace(unittest.TestCase):
         captured_requests, response_mock = [], MagicMock()
         response_mock.__enter__.return_value.read.return_value = b"{}"
         with redirect_stdout(io.StringIO()), patch.object(
-            self.ioc.urllib.request, "urlopen",
+            self.ioc.urllib.request.OpenerDirector, "open",
             side_effect=lambda req, timeout=0: (captured_requests.append((req.full_url, dict(req.header_items()))), response_mock)[1],
         ):
             self.ioc.preflight_model_call(padded, metadata)

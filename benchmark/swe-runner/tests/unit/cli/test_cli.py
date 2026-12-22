@@ -87,6 +87,31 @@ def test_run_rejects_invalid_filter_before_setup(pattern):
     assert "Invalid --filter" in result.output
 
 
+@pytest.mark.parametrize("ids", ["", "  ", ",", "a,", ",b", "a,  ,b"])
+def test_run_rejects_empty_instance_ids_before_setup(ids: str) -> None:
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.RunSession") as session,
+    ):
+        result = runner.invoke(app, ["run", "--agent", "cosh", "--instance-id", ids])
+
+    logging.assert_not_called()
+    session.assert_not_called()
+    assert result.exit_code == 1
+    assert "--instance-id" in result.output
+    assert "empty" in result.output
+
+
+@pytest.mark.parametrize(("args", "expected"), [([], None), (["-i", "a, b"], ["a", "b"])])
+def test_run_distinguishes_omitted_and_explicit_ids(args, expected):
+    with patch("swe_runner.cli_commands.RunSession") as session:
+        session.return_value.execute.return_value = RunReport(succeeded=0, failed=0, total=0, instance_ids=[])
+        result = runner.invoke(app, ["run", "--agent", "cosh", *args])
+
+    assert result.exit_code == 0, result.output
+    assert session.call_args.args[0].dataset.instance_ids == expected
+
+
 def test_run_rejects_skill_and_per_case_prompt_together():
     result = runner.invoke(app, ["run", "--agent", "openclaw", "--use-skill", "--per-case-prompt"])
 

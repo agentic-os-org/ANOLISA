@@ -76,37 +76,61 @@ ready 条件、响应改写限制及部分失败恢复见
 
 ## Policy 数据库位置
 
-未设置非空 `AGENT_SEC_DATA_DIR` 时，daemon 检查两处 Policy 数据库：
-A 为 `/var/log/agent-sec/policy-state.db`，B 为
-`/var/lib/agent-sec/policy/policy-state.db`。A 的目录安全时选择 A，
-仅在 A 的祖先不安全且 B 的目录安全时选择 B。这兼容 Ubuntu `/var/log` 等组可写祖先，
-不修改系统目录权限。仅 Policy 存储可回退，安全事件和可观测存储路径保持原状。
+daemon 默认在 `/var/lib/agent-sec/policy/policy-state.db` 创建新 Policy 库。
+systemd 单元创建权限为 `0700` 的 Policy 目录。安全事件和可观测数据沿用原路径。
+CLI 通过套接字查询 daemon。
 
-创建任何文件前，daemon 检查两处是否已有数据库：
+`AGENT_SEC_DATA_DIR` 未设置或为空时，daemon 在打开数据库前检查新路径和旧路径
+`/var/log/agent-sec/policy-state.db`。
 
-- 两处都有数据库时拒绝启动，不自动选择或合并。
-- 目录检查的选址会绕过另一处已有数据库时拒绝启动，包括使用 B 后 A 又恢复安全的情况。
-- 其余情况打开所选位置的已有数据库或初始化新库。坏库、未知 schema、锁占用和 I/O 错误
-  不会触发换库。
+- 只有旧库时，daemon 继续使用路径安全的旧库。路径不安全时拒绝启动，例如
+  `/var/log` 的权限为 `0775`，允许组写入。
+- 两处都有库时，停止服务。备份两组文件。确认权威副本后，将另一组文件归档到两处路径之外。
+- 旧库不存在时，daemon 使用新路径。`/var/log` 的权限变化不会改变这个选择。
 
-祖先检查通过后，daemon 会先把自己拥有的已有叶目录权限修复为 `0700`，再完成选址。
-例如 `/var/log/agent-sec` 为 `0755` 时修复并继续使用 A；`/var/log` 为 `0775` 时才允许回退 B。
-不修改祖先目录权限。叶目录属主错误或权限修复失败均报错，不作为回退理由。
+非空的 `AGENT_SEC_DATA_DIR` 只选用 `$AGENT_SEC_DATA_DIR/policy-state.db`。
+例如，`AGENT_SEC_DATA_DIR=/var/lib/agent-sec` 选用 `/var/lib/agent-sec/policy-state.db`，
+也会更改审计目录。使用默认 Policy 目录时，请保持该变量未设置。
 
-目录诊断包含失败路径、实际 UID/GID/mode 和权限要求；冲突诊断列出两处数据库路径，
-要求恢复原目录配置或显式执行离线迁移。不自动移动、删除或重建已有状态。
-路径不可读取或仅剩 SQLite sidecar 均报错，不能当成数据库不存在。孤儿 sidecar 指主库缺失时
-同目录残留的 `-wal`、`-shm` 或 `-journal`：任一处默认候选出现时，daemon 在修复叶目录权限、
-取得 Policy 锁和创建数据库之前就拒绝启动并保留 sidecar。主库存在时其 `-journal` 属于正常
-回滚材料，由 SQLite 恢复流程处理，不按孤儿拒绝。
+祖先目录必须归 root 或 daemon UID 所有。仅 root 拥有的 sticky 目录允许组或其他用户写入。
+daemon 拒绝符号链接。祖先校验通过后，daemon 将自有数据库目录的权限修复为 `0700`。
+数据库和辅助文件的权限必须为 `0600`。属主错误、权限修复失败、读取错误、schema 不兼容、
+锁冲突或库损坏时，daemon 拒绝启动，不切换数据库。
 
-在 daemon 环境中显式设置非空 `AGENT_SEC_DATA_DIR` 时，使用该固定数据目录，
-不参与默认 A/B 发现或回退。数据目录必须由 daemon UID 拥有且为 `0700`，
-数据库及辅助文件为 `0600`。祖先必须归 root 或 daemon UID 所有且不可组写或其他用户写，
-root 所有的 sticky 目录除外。路径中的目录不能是 symlink。
-显式路径没有回退候选，但主库缺失而 `-wal`/`-shm`/`-journal` 存在时同样在目录修复、加锁和
-初始化前拒绝启动，不会用新库覆盖中断写入仅存的 sidecar；主库存在时的 `-journal` 仍交给
-SQLite 回滚恢复。
+任一待检查路径存在 `-wal`、`-shm` 或 `-journal` 文件且主库缺失时，
+daemon 在修复目录权限、加锁和初始化前拒绝启动。请保留这些文件用于恢复。
+主库存在时，SQLite 负责处理回滚日志。
+
+### 离线迁移旧库
+
+仅当旧库是唯一副本且 daemon 报告路径不安全时，以 root 身份执行下列步骤。
+保持 `/var/log` 的权限不变。
+
+1. 停止服务和其他所有写入进程。
+
+   ```bash
+   systemctl stop agent-sec-core.service
+   ```
+
+2. 确保其他用户无法更改源文件。核实源文件的属主和完整性。若来源不可信，请从已验证的备份恢复。
+   一起备份数据库及其所有 SQLite 辅助文件。
+3. 确认目标目录不存在或为空，并检查祖先目录是否安全。创建私有目录并移动数据库。
+
+   ```bash
+   install -d -m 0700 -o root -g root /var/lib/agent-sec/policy
+   mv -n -- /var/log/agent-sec/policy-state.db /var/lib/agent-sec/policy/policy-state.db
+   ```
+
+4. 将现有的 `policy-state.db-wal`、`policy-state.db-shm` 和 `policy-state.db-journal`
+   逐一移到同一目录。保留原文件名。重启前核对文件是否齐全、权限是否正确。
+5. 清除重启限制并启动服务。等待服务启动完成。确认健康检查成功退出，且 CLI 列出了预期的策略。
+
+   ```bash
+   systemctl reset-failed agent-sec-core.service
+   systemctl start agent-sec-core.service
+   agent-sec-daemon-health
+   agent-sec-cli policy list
+   ```
 
 ## 关联本地日志
 
@@ -787,10 +811,10 @@ Sandbox 请求通过 `context.agent.agentType` 提供已知的 Agent 类别，�
 超过 4096 条或合计超过 16 MiB 时，daemon 启动失败，升级事务回滚。
 用旧版本打开原数据库。条数超限时删除策略，大小超限时删除策略或缩短策略内容，再重试升级。
 
-**Cosh-NG 升级。** 内置的 `cosh` 映射现在匹配 RPM 安装的交互入口进程 `cosh`。
-自动文件策略和符合条件的已有 Gateway 凭据授权都覆盖该进程树，包括交互 Shell。
-Linux raw 安装的交互前端进程名为 `cosh-shell`，`cosh --headless` 运行时的进程名为 `cosh-core`。
-这两种入口都需要显式配置选择器才能自动下发。
+**Cosh-NG 升级。** 内置的 `cosh` 映射同时匹配交互入口进程 `cosh` 和 `cosh-shell`。
+Linux raw 安装使用 `cosh-shell`。自动文件策略和符合条件的 Gateway 凭据授权覆盖这两种进程树。
+对于每种适用的后端和所有者 UID 组合，两个进程名各有一个 Scope。
+单独运行 `cosh --headless` 时，进程名为 `cosh-core`，需要显式配置选择器。
 
 如果要为两个后端保留原先仅覆盖 Agent 后端的范围，请在升级 daemon 前，将以下条目合并到
 root 拥有的 `/etc/agent-sec/agent-types.json` 中。
@@ -799,8 +823,8 @@ root 拥有的 `/etc/agent-sec/agent-types.json` 中。
 {"cosh": {"processName": "cosh-core"}}
 ```
 
-如果要覆盖整个 Linux raw 交互会话，将 `processName` 设为 `cosh-shell`。
-`cosh` 条目中的一个选择器同时用于 ActPlane 和 Gateway。重启 daemon 后，用 `binding list`
+显式配置的 `cosh` 条目会同时替换 ActPlane 和 Gateway 的两个默认匹配条件。
+要恢复两个默认匹配条件，只需删除文件中的 `cosh` 条目。重启 daemon 后，用 `binding list`
 和 `binding get` 核对实际根 PID 和 `READY` 状态。对于文件策略，在测试文件上验证预期行为。
 如果使用 Gateway 凭据授权，用 `gateway status` 确认正在服务的 Scope。
 

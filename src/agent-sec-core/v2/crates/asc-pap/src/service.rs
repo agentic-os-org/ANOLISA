@@ -41,8 +41,7 @@ pub struct PapService<R> {
 struct AutomaticScopes {
     wake: Box<dyn Fn() + Send + Sync>,
     selectors: &'static [asc_policy_cedar::deployment::DeploymentSelector],
-    matchers:
-        Result<std::collections::BTreeMap<String, asc_policy_types::scope::ProcessMatcher>, String>,
+    matchers: Result<crate::automatic::AgentMatchers, String>,
     passes: Mutex<()>,
     diagnostics: Mutex<crate::automatic::PlanningDiagnostics>,
 }
@@ -83,11 +82,12 @@ where
     }
 
     /// Enables automatic deployment using the daemon's startup integration configuration.
+    /// Each agent type can have multiple distinct process selectors.
     #[must_use]
     pub fn with_automatic_scopes(
         mut self,
         matchers: Result<
-            std::collections::BTreeMap<String, asc_policy_types::scope::ProcessMatcher>,
+            impl IntoIterator<Item = (String, asc_policy_types::scope::ProcessMatcher)>,
             String,
         >,
         selectors: &'static [asc_policy_cedar::deployment::DeploymentSelector],
@@ -95,7 +95,13 @@ where
     ) -> Self {
         self.automatic = Some(Arc::new(AutomaticScopes {
             wake: Box::new(wake),
-            matchers,
+            matchers: matchers.map(|entries| {
+                let mut grouped = crate::automatic::AgentMatchers::new();
+                for (agent, matcher) in entries {
+                    grouped.entry(agent).or_default().insert(matcher);
+                }
+                grouped
+            }),
             selectors,
             passes: Mutex::new(()),
             diagnostics: Mutex::default(),

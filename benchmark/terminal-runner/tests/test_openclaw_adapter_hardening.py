@@ -88,7 +88,9 @@ def test_run_agent_loop_survives_invalid_env_integers(
     seen_cmds: list[list[str]] = []
     replies = [_reply("```bash\necho ok\n```"), _reply("TASK_COMPLETE")]
 
-    def fake_run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+    def fake_run(
+        cmd: list[str], extra_env: Any = None, cancelled: Any = None
+    ) -> tuple[int, str, str]:
         seen_cmds.append(list(cmd))
         return replies.pop(0)
 
@@ -99,6 +101,34 @@ def test_run_agent_loop_survives_invalid_env_integers(
     result = asyncio.run(agent._run_agent_loop("do work", env))
     assert result["returncode"] == 0
     assert seen_cmds[0][seen_cmds[0].index("--timeout") + 1] == "600"
+
+
+@pytest.mark.parametrize("limit", ["1", "invalid"])
+def test_trial_limits_bound_agent_loop(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "1" if limit == "invalid" else "3")
+    agent = runner.OpenClawExternalAgent(
+        extra_env={"OPENCLAW_MAX_ITERATIONS": limit, "OPENCLAW_TIMEOUT": "41"}
+    )
+    agent._profile_name = "trial-limits"
+    invoke = AsyncMock(side_effect=[_reply("thinking"), _reply("thinking"), _reply("thinking")])
+    monkeypatch.setattr(agent, "_run_openclaw", invoke)
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    assert result["stderr"] == "Max iterations reached"
+    assert invoke.await_count == 1
+    cmd = invoke.await_args.args[0]
+    assert cmd[cmd.index("--timeout") + 1] == "41"
+    assert os.environ["OPENCLAW_TIMEOUT"] == "6"
+
+
+def test_trial_limits_reach_subprocess_guards(runner: Any) -> None:
+    cmd = [sys.executable, "-c", "print('12345')"]
+    run = runner.OpenClawExternalAgent._sync_run_openclaw
+    rc, _, error = run(cmd, {"OPENCLAW_MAX_STDOUT_BYTES": "4"})
+    assert rc != 0
+    assert "stdout exceeded 4B" in error
+    assert run(cmd)[0] == 0
 
 
 def test_api_hang_with_zero_returncode_triggers_single_retry_and_recovers(
@@ -114,7 +144,9 @@ def test_api_hang_with_zero_returncode_triggers_single_retry_and_recovers(
     ]
     calls = 0
 
-    def fake_run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+    def fake_run(
+        cmd: list[str], extra_env: Any = None, cancelled: Any = None
+    ) -> tuple[int, str, str]:
         nonlocal calls
         calls += 1
         return replies.pop(0)
@@ -139,7 +171,9 @@ def test_repeated_zero_exit_api_hang_fails_with_nonzero_returncode(
     replies = [hang, hang]
     calls = 0
 
-    def fake_run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+    def fake_run(
+        cmd: list[str], extra_env: Any = None, cancelled: Any = None
+    ) -> tuple[int, str, str]:
         nonlocal calls
         calls += 1
         return replies.pop(0)
@@ -240,7 +274,7 @@ def test_host_config_null_fields_bom_and_private_permissions(
     agent._profile_name = "cfg-null"
     agent._harbor_container_id = "cid-1"
     replies = [_reply("```bash\necho hi\n```"), _reply("TASK_COMPLETE")]
-    agent._sync_run_openclaw = lambda cmd, env=None: replies.pop(0)
+    agent._sync_run_openclaw = lambda cmd, env=None, cancelled=None: replies.pop(0)
     agent._env_exec = AsyncMock(
         return_value=types.SimpleNamespace(exit_code=0, stdout="hi", stderr="")
     )
@@ -276,7 +310,7 @@ def test_malformed_host_openclaw_json_falls_back_cleanly(
     agent._profile_name = "cfg-corrupt"
     agent._harbor_container_id = "cid-1"
     replies = [_reply("```bash\necho ok\n```"), _reply("TASK_COMPLETE")]
-    agent._sync_run_openclaw = lambda cmd, env=None: replies.pop(0)
+    agent._sync_run_openclaw = lambda cmd, env=None, cancelled=None: replies.pop(0)
     agent._env_exec = AsyncMock(
         return_value=types.SimpleNamespace(exit_code=0, stdout="ok", stderr="")
     )
@@ -365,6 +399,12 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
         ("The expected marker is `TASK_COMPLETE`. Still testing.", False),
         ("> TASK_COMPLETE", False),
         ("The literal is ``echo `TASK_COMPLETE` ``.", False),
+        ("The log says `status:\nTASK_COMPLETE`. Still testing.", False),
+        ("Read ``status:\n`flag` TASK_COMPLETE`` first.", False),
+        ("Read `TASK_COMPLETE\nexample` first.", False),
+        ("Read `status:\nTASK_COMPLETE` first. TASK_COMPLETE", True),
+        ("Unclosed `sample\n\nTASK_COMPLETE\nend`", True),
+        ("> Example `status:\nTASK_COMPLETE\n> end`", True),
         ("Checked `status`. TASK_COMPLETE", True),
         ("All checks passed.\nTASK_COMPLETE.", True),
         ("Do NOT output TASK_COMPLETE yet, still verifying.", False),
@@ -383,6 +423,7 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
 @pytest.mark.parametrize("intermediate", [
     "Do NOT say TASK_COMPLETE yet; I need to run step 2.",
     "The log contained `TASK_COMPLETE`. I still need to run step 2.",
+    "The log contained `status:\nTASK_COMPLETE`. I still need to run step 2.",
     "> TASK_COMPLETE\nThat was the example. Running step 2 next.",
 ])
 def test_negated_task_complete_reprompts_instead_of_exiting_early(
@@ -398,7 +439,7 @@ def test_negated_task_complete_reprompts_instead_of_exiting_early(
         _reply("```bash\necho step2\n```"),
         _reply("TASK_COMPLETE"),
     ]
-    agent._sync_run_openclaw = lambda cmd, env=None: replies.pop(0)
+    agent._sync_run_openclaw = lambda cmd, env=None, cancelled=None: replies.pop(0)
     agent._env_exec = AsyncMock(
         return_value=types.SimpleNamespace(exit_code=0, stdout="ok", stderr="")
     )
@@ -460,6 +501,36 @@ def test_herestring_is_not_mistaken_for_heredoc(runner: Any, tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("env_name", "expected"),
+    [
+        ("mytask__abc", "current"),
+        ("mytask__absent", None),
+        ("mytask", None),
+    ],
+)
+def test_sessionless_trial_uses_its_own_container(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, env_name: str, expected: str | None
+) -> None:
+    rows = [
+        b"older mytask__abc2-main-1",
+        b"current mytask__abc-main-1",
+    ]
+    agent = runner.OpenClawExternalAgent()
+    agent._task_name = "mytask"
+    environment = types.SimpleNamespace(environment_name=env_name)
+    for order in (rows, rows[::-1]):
+        listing = types.SimpleNamespace(
+            returncode=0, communicate=AsyncMock(return_value=(b"\n".join(order), b""))
+        )
+        inspected = types.SimpleNamespace(
+            returncode=0, communicate=AsyncMock(return_value=(b"", b""))
+        )
+        docker = AsyncMock(side_effect=[listing, inspected])
+        monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
+        assert asyncio.run(agent._detect_harbor_container(environment)) == expected
+
+
 def test_detect_harbor_container_avoids_prefix_and_empty_session_hijack(
     runner: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -505,3 +576,25 @@ def test_detect_harbor_container_avoids_prefix_and_empty_session_hijack(
         agent._detect_harbor_container(types.SimpleNamespace(session_id=""))
     )
     assert fallback == "ddd444"
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        (["trial-1-db-1", "trial-1-main-1"], "trial-1-main-1"),
+        (["trial-1-main-1", "trial-1-db-1"], "trial-1-main-1"),
+        (["trial-1-db-1"], None),
+        (["trial-1-main-1", "trial-1-main-2"], None),
+        (["trial-1_main_1"], "trial-1_main_1"),
+        (["trial-1"], "trial-1"),
+    ],
+)
+def test_session_selects_main_service(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, names: list[str], expected: str | None
+) -> None:
+    rows = "\n".join(f"{name} /{name}" for name in names).encode()
+    listing = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(rows, b"")))
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", AsyncMock(return_value=listing))
+    agent = runner.OpenClawExternalAgent()
+    environment = types.SimpleNamespace(session_id="trial-1")
+    assert asyncio.run(agent._detect_harbor_container(environment)) == expected

@@ -391,16 +391,26 @@ def run_case(
                 assert "native-local-diagnostic" not in json.dumps(report["tool_results"]), report
             native = json.loads((case / "native-input.json").read_text())
             assert native == before[-1], native
-            assert any(
-                record.get("kind") == "native" and record["status"] == "ok" for record in completed
-            )
+            # The Service records command execution before the Adapter checks the reply.
+            commands = [record for record in completed if record["kind"] == "native"]
+            assert len(commands) == expected, commands
+            exit_code = 2 if mode == "native-hook-deny-exit2" else 0
+            assert all(
+                record["status"] == "ok"
+                and record["call"]["method"] == "native_hook"
+                and record["call"]["step_id"] == "native"
+                and record["call"]["process"]["exit_code"] == exit_code
+                for record in commands
+            ), commands
+            rejected = {"native-hook-invalid-chain": 34, "native-hook-rewrite": 1}
+            diagnostic = "AW step failed; query instance audit for metadata"
+            assert stderr.splitlines().count(diagnostic) == rejected.get(mode, 0), stderr
+            assert "invalid_native_response" not in stderr and "aw hook failed:" not in stderr, stderr
             started = [record["step_id"] for record in journals if record.get("phase") == "started"]
             assert ("later" in started) == allowed, started
             if mode == "native-hook-invalid-chain":
                 assert started.count("native") == 35 and started.count("later") == 1, started
-                assert "invalid_native_response" in stderr and "aw hook failed:" in stderr, stderr
             if not allowed:
-                assert "invalid_native_response" not in stderr, stderr
                 assert any(
                     record.get("phase") == "closed" and record["status"] == "closed"
                     for record in journals
@@ -408,7 +418,6 @@ def run_case(
                 if mode != "native-hook-deny-no-reason":
                     assert "native command veto" in json.dumps(report["tool_results"]), report
             if mode == "native-hook-rewrite":
-                assert "invalid_native_response" in stderr, stderr
                 assert not (case / "policy-rewritten").exists()
         if mode in {
             "before-report-failure",

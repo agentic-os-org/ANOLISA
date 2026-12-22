@@ -136,6 +136,61 @@ class TestCheckDocsStatOSError(unittest.TestCase):
         self.assertEqual(out.getvalue().strip().splitlines()[-1], str(self.static_dir))
         crawl_mock.assert_not_called()
 
+    def test_main_degrades_cleanly_when_static_stat_raises_permission_error(self) -> None:
+        for attr in ("is_symlink", "is_dir"):
+            with self.subTest(stat_call=attr):
+                with mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock:
+                    out = io.StringIO()
+                    deny = _deny_matching(getattr(Path, attr), lambda p: p == self.static_dir)
+                    with (
+                        mock.patch.object(check_docs, "STATIC_DIR", self.static_dir),
+                        mock.patch.object(check_docs, "USER_CACHE_DIR", self.user_cache_dir),
+                        mock.patch.object(check_docs, "CACHE_DIR", self.cache_dir),
+                        mock.patch.object(Path, attr, deny),
+                        redirect_stdout(out),
+                    ):
+                        rc = check_docs.main()
+                output = out.getvalue()
+                self.assertEqual(rc, 1, output)
+                self.assertIn("[警告] 无法访问静态文档目录:", output)
+                self.assertIn("[错误] 无法获取文档", output)
+                crawl_mock.assert_called_once_with(self.cache_dir)
+
+    def test_main_uses_fresh_cache_when_static_stat_hits_enametoolong(self) -> None:
+        oversized_static = self.root / ("s" * 300)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for idx in range(13):
+            (self.cache_dir / f"page{idx}.md").write_text(
+                f"# Page {idx}\n\n**爬取时间**: {now_text}\n",
+                encoding="utf-8",
+            )
+        rc, output, crawl_mock = self._run_main(static_dir=oversized_static)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("[警告] 无法访问静态文档目录:", output)
+        self.assertIn("[使用缓存]", output)
+        self.assertEqual(output.strip().splitlines()[-1], str(self.cache_dir))
+        crawl_mock.assert_not_called()
+
+    def test_main_handles_permission_error_on_static_exists_when_missing(self) -> None:
+        missing_static = self.root / "missing-static"
+        with mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock:
+            out = io.StringIO()
+            deny = _deny_matching(Path.exists, lambda p: p == missing_static)
+            with (
+                mock.patch.object(check_docs, "STATIC_DIR", missing_static),
+                mock.patch.object(check_docs, "USER_CACHE_DIR", self.user_cache_dir),
+                mock.patch.object(check_docs, "CACHE_DIR", self.cache_dir),
+                mock.patch.object(Path, "exists", deny),
+                redirect_stdout(out),
+            ):
+                rc = check_docs.main()
+        output = out.getvalue()
+        self.assertEqual(rc, 1, output)
+        self.assertIn("[警告] 无法访问静态文档目录:", output)
+        self.assertIn("[错误] 无法获取文档", output)
+        crawl_mock.assert_called_once_with(self.cache_dir)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

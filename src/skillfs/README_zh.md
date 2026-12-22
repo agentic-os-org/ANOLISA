@@ -48,6 +48,8 @@ SkillFS 是面向 agent skill 的本地 FUSE 文件系统。它解析 `SKILL.md`
 | `mkfifo` | 透传 | 透传 | 仅 FIFO；device/socket node 拒绝。 |
 | `xattr user.*` | 透传 | 透传 | 仅普通 passthrough 路径。 |
 
+在 flat 布局中，`mkdir` 和 `rename` 拒绝以点号开头的 Skill 名称，已配置的安装暂存目录除外。
+
 ## 范围
 
 - 公开 CLI 命令是 `mount`、`stop`、`explain`、`classify`、`validate`、`list` 和 `tools`（实验功能，需安装 mcpfs-fusefs）。
@@ -163,9 +165,9 @@ skillfs mount --config /path/to/skillfs-mount.toml --managed
 TOML 示例、支持的参数和 OpenClaw 接入限制见
 [配置参考](../../docs/user-guide/zh/skillfs/index.md#挂载配置)。
 
-`explain --config` 检查磁盘上的当前配置。对于运行中的 Linux 托管多来源挂载，
-可用 `skillfs explain --mountpoint /mnt/skillfs --skill demo` 查看工作进程选中的来源，
-以及默认目录是否列出该技能。输出和退出码见
+`explain --config` 检查磁盘上的当前配置。对于包含多个源或至少一个包的 Linux 托管挂载，
+可用 `skillfs explain --mountpoint /mnt/skillfs --skill demo` 查看工作进程启动时
+选中的来源，以及当时默认目录是否列出该技能。输出和退出码见
 [诊断参考](../../docs/user-guide/zh/skillfs/index.md#explain)。
 
 ### Managed Mount 模式

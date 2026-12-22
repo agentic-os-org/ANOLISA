@@ -53,6 +53,28 @@ fn take_json_output() -> Option<serde_json::Value> {
     JSON_OUTPUT.with(|buf| buf.borrow_mut().take())
 }
 
+/// Write one already-rendered stdout body through the pipe policy.
+///
+/// A consumer that stops reading (`ws-ckpt status | head`) closes the pipe,
+/// and `println!` panics on that EPIPE with exit 101 and a Rust backtrace.
+/// A closed pipe is the normal end of a pipeline, so it is not an error; any
+/// other write failure (a full disk behind a redirect) still is.
+fn write_body(writer: &mut impl Write, rendered: &str) -> io::Result<()> {
+    match writer
+        .write_all(rendered.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
+/// Write one already-rendered stdout body. See [`write_body`].
+fn write_stdout(rendered: &str) -> Result<()> {
+    write_body(&mut io::stdout().lock(), rendered)
+        .map_err(|error| anyhow::anyhow!("cannot write to stdout: {error}"))
+}
+
 // Parse CLI value for `--auto-cleanup-keep`: integer -> Count mode, duration
 // string (e.g. "30d", units s/m/h/d/w) -> Age mode. Mirrors TOML semantics in
 // `CleanupRetention::deserialize`.
@@ -146,8 +168,8 @@ enum Commands {
         #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
         socket: PathBuf,
 
-        /// Log level (debug/info/warn/error)
-        #[arg(long, default_value = "info")]
+        /// Log level
+        #[arg(long, default_value = "info", value_parser = ["debug", "info", "warn", "error"])]
         log_level: String,
     },
 
@@ -406,14 +428,20 @@ async fn main() {
                     if let serde_json::Value::Object(map) = &mut data {
                         map.insert("elapsed_secs".to_string(), serde_json::json!(elapsed));
                     }
-                    println!("{}", serde_json::to_string_pretty(&data).unwrap());
+                    let rendered = format!("{}\n", serde_json::to_string_pretty(&data).unwrap());
+                    if let Err(error) = write_stdout(&rendered) {
+                        eprintln!("\x1b[31mError: {error:#}\x1b[0m");
+                        process::exit(1);
+                    }
                     if (rollback_json && !rollback::succeeded(&data))
                         || (checkpoint_json && !checkpoint::succeeded(&data))
                     {
                         process::exit(1);
                     }
-                } else {
-                    println!("Completed in {:.3}s", elapsed);
+                } else if let Err(error) = write_stdout(&format!("Completed in {:.3}s\n", elapsed))
+                {
+                    eprintln!("\x1b[31mError: {error:#}\x1b[0m");
+                    process::exit(1);
                 }
             }
             // Post-command soft advisory: best-effort, silent on failure.
@@ -600,7 +628,11 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 emit_json(
                     rollback::run_json(
-                        resolve_workspace_arg(&workspace),
+                        if guarded && check {
+                            resolve_guarded_registration_arg(&workspace)
+                        } else {
+                            resolve_workspace_arg(&workspace)
+                        },
                         to,
                         num_ancestors,
                         guarded,
@@ -1114,15 +1146,61 @@ fn resolve_workspace_arg(workspace: &str) -> Result<String> {
     resolve_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
 }
 
+/// Resolve a guarded check without following registration symlinks.
+fn resolve_guarded_registration_arg(workspace: &str) -> Result<String> {
+    let resolved = resolve_workspace_arg(workspace)?;
+    if std::path::Path::new(workspace).is_absolute() {
+        return Ok(resolved);
+    }
+    // Exact registration lookup compares strings. Remove redundant dots in
+    // caller-relative paths, retaining parents for the daemon to reject.
+    let path: std::path::PathBuf = std::path::Path::new(&resolved).components().collect();
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("workspace path is not valid UTF-8"))
+}
+
 /// [`resolve_workspace_arg`] against an explicit working directory, so the
 /// conversion is testable without depending on the test process's directory.
 fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Result<String> {
-    // Generated workspace IDs are single `ws-...` components. Any other
-    // separator-free argument is a bare relative path, such as `relws`.
-    if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
+    // Only the daemon's generated ID format passes through as an ID. A bare
+    // `ws-` name outside that format (e.g. `ws-project`) is a relative
+    // directory like any other separator-free name such as `relws`; treating
+    // it as an ID would fail daemon lookup for a directory the caller can see.
+    if is_generated_ws_id(workspace) {
         return Ok(workspace.to_string());
     }
     resolve_path_arg_from(cwd, workspace, true)
+}
+
+/// Whether a selector matches the daemon's generated workspace ID format:
+/// `ws-` plus six lowercase hex digits (the SHA-256 path-hash prefix),
+/// optionally followed by a decimal collision suffix (`-2`, `-3`, ...).
+///
+/// Mirrors `generate_ws_id_base` and the collision-counter loop in the
+/// daemon's `workspace_mgr`; CLI and daemon always ship the same version.
+/// The grammar excludes path separators, so a match is a single component.
+fn is_generated_ws_id(workspace: &str) -> bool {
+    let Some(rest) = workspace.strip_prefix("ws-") else {
+        return false;
+    };
+    let (hash, suffix) = match rest.split_once('-') {
+        Some((hash, suffix)) => (hash, Some(suffix)),
+        None => (rest, None),
+    };
+    if hash.len() != 6 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    match suffix {
+        // The collision counter is a u32 rendered without leading zeros.
+        Some(suffix) => {
+            !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+                && (suffix.len() == 1 || !suffix.starts_with('0'))
+                && suffix.parse::<u32>().is_ok()
+        }
+        None => true,
+    }
 }
 
 /// Resolve an init target as a filesystem path, including bare `ws-*` names.
@@ -1274,8 +1352,13 @@ async fn exchange_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<Respons
 }
 
 /// Best-effort pre-view reload. `None` = global only; `Some(ws)` = global + that ws.
+/// Global daemon config reload is root-only, so non-root callers skip it to avoid
+/// spurious permission-denied warnings on read-only workspace config views.
 async fn try_reload_daemon_for_view(workspace: Option<&str>) {
-    silent_reload(&Request::ReloadGlobalConfig).await;
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0) {
+        silent_reload(&Request::ReloadGlobalConfig).await;
+    }
     if let Some(ws) = workspace {
         // The view request below reports an unresolvable selector; the
         // best-effort reload must not send it unresolved.
@@ -1291,7 +1374,7 @@ async fn silent_reload(req: &Request) {
         Ok(Response::Error { message, .. }) => {
             eprintln!(
                 "\x1b[33m\u{26a0} View may be stale: daemon reload failed: {}\x1b[0m",
-                message
+                escape_terminal_text(&message)
             );
         }
         Ok(_) => {}
@@ -1830,33 +1913,49 @@ fn handle_status_response(
                 }
                 emit_json(value);
             } else {
-                println!("\x1b[1mDaemon Status\x1b[0m");
-                println!("  Uptime: {} seconds", report.uptime_secs);
-                println!(
+                // Render the report first: `println!` panics on EPIPE, so
+                // `ws-ckpt status | head` exited 101 with a Rust panic instead
+                // of ending the pipeline.
+                use std::fmt::Write as _;
+                let mut rendered = String::new();
+                let _ = writeln!(&mut rendered, "\x1b[1mDaemon Status\x1b[0m");
+                let _ = writeln!(&mut rendered, "  Uptime: {} seconds", report.uptime_secs);
+                let _ = writeln!(
+                    &mut rendered,
                     "  Filesystem: {:.2} GB used / {:.2} GB total",
                     report.fs_used_bytes as f64 / 1_073_741_824.0,
                     report.fs_total_bytes as f64 / 1_073_741_824.0,
                 );
-                println!();
+                let _ = writeln!(&mut rendered);
                 if report.workspaces.is_empty() {
-                    println!("  No workspaces registered.");
+                    let _ = writeln!(&mut rendered, "  No workspaces registered.");
                 } else {
-                    println!("  {:<25} {:<40} SNAPSHOTS", "WORKSPACE", "PATH");
-                    println!("  {}", "-".repeat(75));
+                    let _ = writeln!(
+                        &mut rendered,
+                        "  {:<25} {:<40} SNAPSHOTS",
+                        "WORKSPACE", "PATH"
+                    );
+                    let _ = writeln!(&mut rendered, "  {}", "-".repeat(75));
                     for ws in &report.workspaces {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "  {:<25} {:<40} {}",
                             escape_terminal_text(&ws.ws_id),
                             escape_terminal_text(&ws.path),
                             ws.snapshot_count
                         );
                     }
-                    println!("\n  Total: {} workspace(s)", report.workspaces.len());
+                    let _ = writeln!(
+                        &mut rendered,
+                        "\n  Total: {} workspace(s)",
+                        report.workspaces.len()
+                    );
                 }
                 if let Some((workspaces_without_watcher, watcher_queue_overflows)) = &watcher_health
                 {
                     if !workspaces_without_watcher.is_empty() {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "\x1b[33m  Watcher: {} workspace(s) run without a live file \
                              watcher (change detection degraded): {}\x1b[0m",
                             workspaces_without_watcher.len(),
@@ -1864,13 +1963,15 @@ fn handle_status_response(
                         );
                     }
                     if *watcher_queue_overflows > 0 {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "\x1b[33m  Watcher: the shared inotify queue overflowed {} \
                              time(s); dropped events forced quiescence re-checks\x1b[0m",
                             watcher_queue_overflows
                         );
                     }
                 }
+                write_stdout(&rendered)?;
             }
         }
         Response::Error { code, message } => {
@@ -2628,7 +2729,11 @@ async fn handle_reload() -> Result<()> {
             Ok(())
         }
         Response::Error { code, message } => {
-            anyhow::bail!("Daemon reload failed [{:?}]: {}", code, message);
+            anyhow::bail!(
+                "Daemon reload failed [{:?}]: {}",
+                code,
+                escape_terminal_text(&message)
+            );
         }
         other => anyhow::bail!("Unexpected response from daemon: {:?}", other),
     }
@@ -2847,6 +2952,39 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use std::io::{self, Write};
+
+    struct Pipe(std::io::Result<usize>);
+
+    impl Write for Pipe {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            match &self.0 {
+                Ok(written) => Ok(*written),
+                Err(error) => Err(io::Error::new(error.kind(), "write failed")),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closed_stdout_is_a_normal_pipeline_end() {
+        let mut pipe = Pipe(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(super::write_body(&mut pipe, "Daemon Status\n").is_ok());
+    }
+
+    #[test]
+    fn other_stdout_failures_stay_errors() {
+        let mut pipe = Pipe(Err(io::Error::from(io::ErrorKind::Other)));
+        let error = super::write_body(&mut pipe, "Daemon Status\n").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+    }
 }
 
 #[cfg(test)]
@@ -3271,6 +3409,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_daemon_accepts_documented_log_levels() {
+        for level in ["debug", "info", "warn", "error"] {
+            let cli = Cli::try_parse_from(["ws-ckpt", "daemon", "--log-level", level]).unwrap();
+            match cli.command {
+                Commands::Daemon { log_level, .. } => assert_eq!(log_level, level),
+                _ => panic!("expected Daemon"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_daemon_rejects_undocumented_log_levels() {
+        for level in ["warning", "3", "trace", "INFO", "", "ws_ckpt=debug"] {
+            let err = Cli::try_parse_from(["ws-ckpt", "daemon", "--log-level", level])
+                .err()
+                .unwrap_or_else(|| panic!("expected parse error for log level {level:?}"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+    }
+
+    #[test]
     fn parse_init() {
         let cli = Cli::try_parse_from(["ws-ckpt", "init", "--workspace", "/tmp/test"]).unwrap();
         match cli.command {
@@ -3409,6 +3568,61 @@ mod tests {
             resolve_workspace_arg_from(None, "ws-abc123").unwrap(),
             "ws-abc123"
         );
+    }
+
+    /// A bare `ws-` name outside the generated ID format is a relative
+    /// directory (#14518): it must resolve against the caller's cwd instead
+    /// of passing through as a workspace ID the daemon cannot find.
+    #[test]
+    fn resolve_workspace_arg_treats_non_id_ws_names_as_paths() {
+        let cwd = std::path::PathBuf::from("/tmp/caller");
+        for name in [
+            "ws-project",
+            "ws-demo",
+            "ws-",
+            "ws-abc12",
+            "ws-abc1234",
+            "ws-ABC123",
+            "ws-abc12g",
+            "ws-abc123-",
+            "ws-abc123-x",
+            "ws-abc123-02",
+            "ws-abc123-4294967296",
+            "ws-abc123/sub",
+        ] {
+            assert_eq!(
+                resolve_workspace_arg_from(Some(&cwd), name).unwrap(),
+                format!("/tmp/caller/{name}"),
+                "{name} should resolve as a relative path"
+            );
+        }
+        // Without a cwd the name takes the relative-path error, not ID
+        // passthrough.
+        let error = resolve_workspace_arg_from(None, "ws-project").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the current directory is unavailable"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_arg_passes_generated_ids_and_collision_suffixes() {
+        let cwd = std::path::PathBuf::from("/tmp/caller");
+        for id in [
+            "ws-abc123",
+            "ws-000000",
+            "ws-abcdef",
+            "ws-abc123-2",
+            "ws-abc123-42",
+        ] {
+            assert_eq!(
+                resolve_workspace_arg_from(Some(&cwd), id).unwrap(),
+                id,
+                "{id} should pass through as a workspace ID"
+            );
+        }
     }
 
     #[test]

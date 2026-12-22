@@ -41,7 +41,13 @@ def _load_script(name: str, path: Path) -> ModuleType:
     return module
 
 
-def _run_script(script: Path, *args: str, env_overrides: dict[str, str] | None = None, stdin_text: str = "") -> subprocess.CompletedProcess[str]:
+def _run_script(
+    script: Path,
+    *args: str,
+    env_overrides: dict[str, str] | None = None,
+    stdin_text: str = "",
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     if env_overrides:
         env.update(env_overrides)
@@ -53,6 +59,7 @@ def _run_script(script: Path, *args: str, env_overrides: dict[str, str] | None =
         encoding="utf-8",
         errors="replace",
         env=env,
+        cwd=cwd,
         timeout=30,
     )
 
@@ -568,3 +575,239 @@ def test_configure_openclaw_exits_cleanly_on_write_oserror(
         module.main()
     assert exc_info.value.code == 1
     assert "failed to write" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Blank config path rejection and transactional multi-file updates
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("blank_dir", ["", "   ", "\t"])
+@pytest.mark.parametrize("cli_mode", [True, False])
+def test_configure_model_rejects_blank_config_dir_before_touching_files(
+    tmp_path: Path, blank_dir: str, cli_mode: bool
+) -> None:
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    args = [CONFIGURE_MODEL_SCRIPT, "--config-dir", blank_dir]
+    if cli_mode:
+        args += ["--api-key", "sk-must-not-be-written"]
+
+    res = _run_script(*args, stdin_text="", cwd=workdir)
+    assert res.returncode == 1
+    assert "--config-dir must not be empty" in res.stderr
+    assert "Traceback" not in res.stderr
+    assert list(workdir.iterdir()) == []
+
+    equals_res = _run_script(
+        CONFIGURE_MODEL_SCRIPT, f"--config-dir={blank_dir}", "--api-key", "sk-must-not-be-written", cwd=workdir
+    )
+    assert equals_res.returncode == 1
+    assert "--config-dir must not be empty" in equals_res.stderr
+    assert list(workdir.iterdir()) == []
+
+
+def test_configure_model_rejects_blank_config_dir_in_module_entrypoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_script("configure_model_blank_dir", CONFIGURE_MODEL_SCRIPT)
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    monkeypatch.setattr(sys, "argv", ["configure_model.py", "--config-dir", "", "--api-key", "sk-secret"])
+    with pytest.raises(SystemExit) as cli_exc:
+        module.main()
+    assert cli_exc.value.code == 1
+    assert "--config-dir must not be empty" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", ["configure_model.py", "--config-dir", "  "])
+    with pytest.raises(SystemExit) as interactive_exc:
+        module.main()
+    assert interactive_exc.value.code == 1
+    assert "--config-dir must not be empty" in capsys.readouterr().err
+    assert list(workdir.iterdir()) == []
+
+
+@pytest.mark.parametrize("blank_args", [["--config", ""], ["--config", "   "], ["--config="]])
+def test_configure_openclaw_rejects_blank_config_without_rewriting_default(
+    tmp_path: Path, blank_args: list[str]
+) -> None:
+    home = tmp_path / "home"
+    default_cfg = home / ".openclaw" / "openclaw.json"
+    default_cfg.parent.mkdir(parents=True)
+    original = '{"models": {"providers": {"p": {"models": [{"id": "m", "contextWindow": 1000}]}}}}\n'
+    default_cfg.write_text(original, encoding="utf-8")
+
+    res = _run_script(
+        CONFIGURE_OPENCLAW_SCRIPT,
+        *blank_args,
+        env_overrides={"HOME": str(home), "USERPROFILE": str(home), "OPENCLAW_CONFIG": ""},
+    )
+    assert res.returncode == 1
+    assert "--config must not be empty" in res.stderr
+    assert "Traceback" not in res.stderr
+    assert default_cfg.read_text(encoding="utf-8") == original
+
+
+def test_configure_openclaw_module_main_rejects_blank_config_without_touching_env_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_script("configure_openclaw_blank", CONFIGURE_OPENCLAW_SCRIPT)
+    env_cfg = tmp_path / "env-openclaw.json"
+    original = '{"gateway": {"port": 19000}}'
+    env_cfg.write_text(original, encoding="utf-8")
+    monkeypatch.setenv("OPENCLAW_CONFIG", str(env_cfg))
+    monkeypatch.setattr(module, "OPENCLAW_CONFIG", module._DEFAULT_OPENCLAW_CONFIG)
+
+    with pytest.raises(SystemExit) as exc_info:
+        module.main(["--config", "  "])
+    assert exc_info.value.code == 1
+    assert "--config must not be empty" in capsys.readouterr().err
+    assert env_cfg.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("blank_args", [["--config", ""], ["--config", "   "], ["--config="]])
+def test_check_judge_multimodal_rejects_blank_config_instead_of_env_fallback(
+    tmp_path: Path, blank_args: list[str]
+) -> None:
+    res = _run_script(
+        SCRIPTS_DIR / "check_judge_multimodal.py",
+        *blank_args,
+        env_overrides={
+            "JUDGE_MODEL_ID": "env-judge",
+            "JUDGE_API_KEY": "sk-env",
+            "JUDGE_BASE_URL": "https://env.example/v1",
+        },
+    )
+    assert res.returncode == 1
+    assert "--config must not be empty" in (res.stdout + res.stderr)
+    assert "Judge model: env-judge" not in res.stdout
+    assert "Traceback" not in (res.stdout + res.stderr)
+
+
+def test_check_judge_multimodal_omitted_config_still_uses_env_fallback(monkeypatch) -> None:
+    module = _load_script("check_judge_multimodal_env", SCRIPTS_DIR / "check_judge_multimodal.py")
+    monkeypatch.setenv("JUDGE_MODEL_ID", "env-judge")
+    monkeypatch.setenv("JUDGE_API_KEY", "sk-env")
+    captured: dict[str, str] = {}
+
+    def fake_check(model, base_url, api_key):
+        captured.update(model=model, base_url=base_url, api_key=api_key)
+        return True
+
+    monkeypatch.setattr(module, "check_multimodal", fake_check)
+    with pytest.raises(SystemExit) as exc_info:
+        module.main([])
+    assert exc_info.value.code == 0
+    assert captured["model"] == "env-judge"
+
+
+def test_configure_model_validates_all_configs_before_writing_any_file(tmp_path: Path) -> None:
+    valid_cfg = tmp_path / "config.yaml"
+    original_valid = "model:\n  api_key: sk-original\n  model_id: old-model\n"
+    valid_cfg.write_text(original_valid, encoding="utf-8")
+    broken_cfg = tmp_path / "config_general.yaml"
+    broken_cfg.write_text("model:\n  api_key: [unclosed\n", encoding="utf-8")
+
+    res = _run_script(
+        CONFIGURE_MODEL_SCRIPT,
+        "--config-dir", str(tmp_path),
+        "--api-key", "sk-new-key",
+    )
+    assert res.returncode == 1
+    assert "Failed to read YAML config" in res.stderr
+    assert "Traceback" not in res.stderr
+    assert valid_cfg.read_text(encoding="utf-8") == original_valid
+    assert broken_cfg.read_text(encoding="utf-8") == "model:\n  api_key: [unclosed\n"
+
+
+def test_configure_model_update_config_files_rolls_back_when_later_save_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script("configure_model_txn", CONFIGURE_MODEL_SCRIPT)
+    first = tmp_path / "config.yaml"
+    second = tmp_path / "config_general.yaml"
+    first_original = b"model:\n  api_key: sk-original\n"
+    second_original = b"model:\n  api_key: sk-original\n  temperature: 0.3\n"
+    first.write_bytes(first_original)
+    second.write_bytes(second_original)
+
+    real_save = module.save_yaml
+    calls: list[Path] = []
+
+    def flaky_save(path, data):
+        target = module._expand_path(path)
+        calls.append(target)
+        if target.name == "config_general.yaml":
+            raise OSError("disk full")
+        return real_save(path, data)
+
+    role = {"api_key": "sk-new", "base_url": "https://api.example/v1", "model_id": "m1"}
+    monkeypatch.setattr(module, "save_yaml", flaky_save)
+    with pytest.raises(OSError, match="disk full"):
+        module.update_config_files([first, second], role, role, role)
+
+    assert [p.name for p in calls] == ["config.yaml", "config_general.yaml"]
+    assert first.read_bytes() == first_original
+    assert second.read_bytes() == second_original
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yaml", "config_general.yaml"]
+
+
+def test_configure_model_update_config_files_rollback_removes_new_first_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script("configure_model_txn_new", CONFIGURE_MODEL_SCRIPT)
+    first = tmp_path / "config.yaml"
+    second = tmp_path / "config_general.yaml"
+    second_original = b"model:\n  temperature: 0.3\n"
+    second.write_bytes(second_original)
+
+    real_save = module.save_yaml
+
+    def flaky_save(path, data):
+        if module._expand_path(path).name == "config_general.yaml":
+            raise OSError("read-only fs")
+        return real_save(path, data)
+
+    role = {"api_key": "sk-new", "base_url": "https://api.example/v1", "model_id": "m1"}
+    monkeypatch.setattr(module, "save_yaml", flaky_save)
+    with pytest.raises(OSError, match="read-only fs"):
+        module.update_config_files([first, second], role, role, role)
+
+    assert not first.exists()
+    assert second.read_bytes() == second_original
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config_general.yaml"]
+
+
+def test_configure_model_cli_multi_file_update_is_all_or_nothing_under_save_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_script("configure_model_cli_txn", CONFIGURE_MODEL_SCRIPT)
+    first = tmp_path / "config.yaml"
+    second = tmp_path / "config_multimodal.yaml"
+    first_original = b"model:\n  api_key: sk-original\n"
+    second_original = b"judge:\n  enabled: false\n"
+    first.write_bytes(first_original)
+    second.write_bytes(second_original)
+
+    real_save = module.save_yaml
+
+    def flaky_save(path, data):
+        if module._expand_path(path).name == "config_multimodal.yaml":
+            raise OSError("disk full")
+        return real_save(path, data)
+
+    monkeypatch.setattr(module, "save_yaml", flaky_save)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["configure_model.py", "--config-dir", str(tmp_path), "--api-key", "sk-new"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        module.main()
+    assert exc_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: disk full" in captured.err
+    assert "Updated:" not in captured.out
+    assert first.read_bytes() == first_original
+    assert second.read_bytes() == second_original

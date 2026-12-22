@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -153,6 +154,130 @@ def test_overall_errors_and_trial_error_counts_are_distinguished(tmp_path: Path)
     assert row["candidate_trials"] == row["candidate_error_trials"] == "1"
 
 
+@pytest.mark.parametrize("trial_error", [None, "new failure"])
+def test_summary_matches_comparison_on_task_errors_with_trials(
+    tmp_path: Path, trial_error: str | None
+) -> None:
+    trials = [{"passed": False, "error": trial_error}, {"passed": True}]
+    batch = [
+        task("a", True, 0.7, trials=trials),
+        task("b", True, 0.7, error="worker failed", trials=trials),
+    ]
+    result, _, candidate = invoke(tmp_path, [], batch)
+    assert result.returncode == 0, result.stderr
+    outcomes = list(csv.DictReader(io.StringIO(result.stdout)))
+    assert [row["candidate_status"] for row in outcomes] == ["pass", "error"]
+
+    def summarize(output_format: str) -> str:
+        summary = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT.with_name("summarize_results.py")),
+                "--input",
+                str(candidate),
+                "--format",
+                output_format,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert summary.returncode == 0, summary.stderr
+        return summary.stdout
+
+    rows = list(csv.DictReader(io.StringIO(summarize("csv"))))
+    assert [row["Task ID"] for row in rows] == ["a", "", "b", ""]
+    assert [row["Overall"] for row in rows] == ["Y", "", "ERROR", ""]
+    assert [row["Passed"] for row in rows] == ["N", "Y", "N", "Y"]
+    assert rows[2]["Avg Score"] == "0.70"
+    assert rows[0]["Failure Reason"] == (trial_error or "N/A")
+    assert rows[2]["Failure Reason"] == (
+        "worker failed | new failure" if trial_error else "worker failed"
+    )
+    assert rows[3]["Failure Reason"] == "N/A"
+
+    table = summarize("table")
+    assert "Summary: 2 tasks, 1 passed (50.0%)" in table
+    assert "Trials: 4 total, 2 passed (50.0%)" in table
+    assert json.loads(candidate.read_text(encoding="utf-8")) == batch
+
+
+@pytest.fixture
+def analyze_module(monkeypatch):
+    # Import the reporting code without constructing a real judge client.
+    openai = Mock()
+    monkeypatch.setitem(sys.modules, "openai", openai)
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    spec = importlib.util.spec_from_file_location(
+        "batch_analysis_test", SCRIPT.with_name("analyze.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    yield module
+    openai.OpenAI.assert_not_called()
+
+
+def test_analyze_archived_batch_summaries(
+    tmp_path: Path, monkeypatch, analyze_module
+) -> None:
+    trace_dir = tmp_path / "archived"
+    trace_dir.mkdir()
+    output_dir = tmp_path / "results"
+    batch = [
+        task("a", True, 0.7, trials=[{"passed": True}]),
+        task("b", True, 0.8, error="worker failed", trials=[{"passed": True}]),
+    ]
+    source = trace_dir / "batch_results.json"
+    source.write_text(json.dumps(batch), encoding="utf-8")
+
+    # Only raw .jsonl traces enable report generation and judge checks.
+    generate_reports = Mock()
+    monkeypatch.setattr(analyze_module, "generate_reports", generate_reports)
+    monkeypatch.setattr(
+        analyze_module,
+        "load_config",
+        Mock(return_value={"trace_dir": str(trace_dir)}),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze.py",
+            "--trace-dir",
+            str(trace_dir),
+            "--output-dir",
+            str(output_dir),
+        ],
+    )
+    analyze_module.main()
+    generate_reports.assert_not_called()
+
+    results = output_dir / trace_dir.name
+    table = (results / "summary.txt").read_text(encoding="utf-8")
+    assert "Summary: 2 tasks, 1 passed (50.0%)" in table
+    assert "Trials: 2 total, 2 passed (100.0%)" in table
+    assert "ERROR" in table
+    assert "worker failed" in table
+
+    with (results / "summary.csv").open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [row["Overall"] for row in rows] == ["Y", "ERROR"]
+    assert [row["Passed"] for row in rows] == ["Y", "Y"]
+    assert rows[1]["Failure Reason"] == "worker failed"
+    assert rows[1]["Avg Score"] == "0.80"
+
+    report = json.loads((results / "report.json").read_text(encoding="utf-8"))
+    assert report["summary"]["passed_tasks"] == 1
+    assert report["summary"]["pass_rate"] == 50.0
+    assert report["summary"]["passed_trials"] == 2
+    assert report["tasks"][1]["overall_passed"] is None
+    assert report["tasks"][1]["error"] == "worker failed"
+    assert report["tasks"][1]["trials"][0]["passed"] is True
+    assert json.loads(source.read_text(encoding="utf-8")) == batch
+
+
 def test_recorded_pass_status_is_not_recomputed_from_score(tmp_path: Path):
     result, _, _ = invoke(tmp_path, [task("t", True, 0.1)], [task("t", False, 0.99)])
     assert result.returncode == 0, result.stderr
@@ -227,6 +352,104 @@ def test_file_export_is_utf8_and_input_bytes_remain_unchanged(tmp_path: Path):
     assert list(output.parent.iterdir()) == [output]
 
 
+def tree(root: Path) -> dict[str, bytes | None]:
+    return {
+        str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("option", ["--baseline", "--candidate", "--output", "-o"])
+@pytest.mark.parametrize("suffix", ["/", "//", "/.", "/./", "/.."])
+def test_directory_style_paths_are_rejected(
+    tmp_path: Path, option: str, suffix: str
+) -> None:
+    output = tmp_path / "report.csv"
+    output.write_bytes(b"previous")
+    paths = {
+        "--baseline": str(tmp_path / "baseline.json"),
+        "--candidate": str(tmp_path / "candidate.json"),
+        "--output": str(output),
+    }
+    for path in ("--baseline", "--candidate"):
+        Path(paths[path]).write_text(json.dumps([task("t", True, 0.8)]))
+    long_option = "--output" if option == "-o" else option
+    # A missing output must not be created as a file, nor its parent directory.
+    targets = [paths[long_option]]
+    if long_option == "--output":
+        targets += [str(tmp_path / "missing.csv"), str(tmp_path / "missing/report.csv")]
+    before = tree(tmp_path)
+
+    for target in targets:
+        arguments = {**paths, long_option: target + suffix}
+        if option == "-o":
+            arguments["-o"] = arguments.pop("--output")
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), *(x for kv in arguments.items() for x in kv)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert result.returncode == 2, result.stderr
+        assert "must name a file, not a directory" in result.stderr
+        assert option in result.stderr.splitlines()[-1]
+        assert "Traceback" not in result.stderr
+        assert result.stdout == ""
+        assert tree(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "report.csv",
+        "./report.csv",
+        "../report.csv",
+        "new/nested/report.csv",
+        "./new/./report.csv",
+        ".report",
+        "report.",
+        "..report..csv",
+        " report 1.csv ",
+    ],
+)
+def test_file_paths_with_dots_and_spaces_are_used_as_given(
+    tmp_path: Path, name: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    for source in (" base.json", "cand..json"):
+        (work / source).write_text(json.dumps([task("t", True, 0.8)]))
+    before = tree(tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--baseline",
+            "./ base.json",
+            "--candidate",
+            "../work/cand..json",
+            "--output",
+            name,
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    output = Path(os.path.normpath(work / name))
+    assert output.read_text(encoding="utf-8").startswith("task_id,")
+    after = tree(tmp_path)
+    assert {path for path, data in after.items() if data is not None} == {
+        *(path for path, data in before.items() if data is not None),
+        str(output.relative_to(tmp_path)),
+    }
+    assert before.items() <= after.items()
+
+
 def test_output_cannot_replace_an_input(tmp_path: Path):
     result, baseline, _ = invoke(
         tmp_path,
@@ -251,6 +474,43 @@ def test_integer_score_difference_above_float_precision_is_retained(tmp_path: Pa
     )
     assert result.returncode == 0, result.stderr
     assert next(csv.DictReader(io.StringIO(result.stdout)))["score_delta"] == "-1"
+
+
+def test_decimal_scores_are_subtracted_before_rounding(tmp_path: Path) -> None:
+    # Keep the original JSON tokens intact through the subprocess boundary.
+    before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    before.write_text(
+        '[{"task_id":"a","avg_score":9007199254740992.0},'
+        '{"task_id":"b","avg_score":0.30000000000000001}]',
+        encoding="utf-8",
+    )
+    after.write_text(
+        '[{"task_id":"a","avg_score":9007199254740993.0},'
+        '{"task_id":"b","avg_score":0.3}]',
+        encoding="utf-8",
+    )
+    result = run_comparison(before, after)
+    assert result.returncode == 0, result.stderr
+    rows = csv.DictReader(io.StringIO(result.stdout))
+    assert [row["score_delta"] for row in rows] == ["1", "-1e-17"]
+
+
+@pytest.mark.parametrize(
+    "score", ["-1e-400", "1e-400", "1e400", "1e9999999999999999999"]
+)
+def test_out_of_range_score_preserves_output(tmp_path: Path, score: str) -> None:
+    before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    before.write_text("[]", encoding="utf-8")
+    after.write_text(f'[{{"task_id":"t","avg_score":{score}}}]', encoding="utf-8")
+    output = tmp_path / "comparison.csv"
+    output.write_bytes(b"previous")
+
+    result = run_comparison(before, after, "--output", str(output))
+    assert result.returncode == 1, result.stderr
+    assert "candidate.json" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.stdout == ""
+    assert output.read_bytes() == b"previous"
 
 
 def test_equal_and_subnormal_score_deltas_are_canonical(tmp_path: Path):

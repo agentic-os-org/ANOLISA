@@ -131,9 +131,22 @@ For an image prompt, the runner checks the gateway stream before accepting
 the session. A top-level error event fails the trial even under HTTP 200.
 A stream that ends before `[DONE]` also fails. The grader skips both cases.
 
+On the first turn, the runner looks for a transcript created or updated during
+the request. If neither the CLI nor the image gateway writes one, the trial
+reports `session_file_missing` and skips grading. An unchanged transcript from
+an earlier trial cannot supply the answer.
+
 Follow-up turns use the OpenClaw session returned by the preceding turn. This
 also applies when an image prompt opens an HTTP session with a gateway-generated
-ID. If the continuation transcript is missing, the runner reports that failure.
+ID. Each follow-up must create or update the transcript for the returned
+ID (or the requested ID if none is returned). A missing or unchanged
+transcript stops the dialogue with `session_file_missing` before grading.
+The runner never substitutes another recently written file on a follow-up.
+
+On initial and follow-up CLI turns, an explicit abort or error in OpenClaw's
+JSON result fails the trial even if the process exits with code zero. The
+runner skips grading the partial transcript and reports `cli_turn_aborted`
+or `cli_turn_error`.
 
 For C tasks, `trace_end.user_agent_rounds` counts replies sent to OpenClaw.
 `user_agent_max_rounds` records the configured limit (default 8), and
@@ -159,7 +172,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--trace-prefix` | `openclaw` | Prefix for trace directory name |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
-| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint, even those without a trial yet. You can reorder tasks or add more. |
+| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
 | `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
 
 Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
@@ -185,6 +198,24 @@ If a reset fails, the runner records a trial error in `batch_results.json`
 and skips the agent and grader for that trial. Later trials attempt their own
 resets. This prevents a previous trial's actions from earning credit again.
 
+Single and batch runs stop before calling the agent if the sandbox receives
+only some or none of the declared `sandbox_files` (or `environment.fixtures`
+when the list is empty). Incomplete `sandbox_grader_files` uploads after the
+agent runs stop the trial before grading. The error names the affected list
+and shows the upload count. After fixing the transfer, use
+`--resume-from DIR --retry-failed` to retry failed batch trials.
+
+If the sandbox cannot return a result for a command in
+`env_snapshot_commands`, the grader leaves the trace unchanged and reports
+the command number in the grader log. Check `env_snapshot.json` for the
+error. Once the sandbox recovers, use `--resume-from DIR --retry-failed`
+to rerun affected batch trials. A completed command with a nonzero exit
+status still goes to the task grader.
+
+Keep one trial per JSONL file when grading or regrading. The grader rejects
+multiple starts, conflicting trace IDs and evidence outside the trial before
+running the judge. It leaves the file and any existing scores unchanged.
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # Converted trace
@@ -197,6 +228,12 @@ another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for
 the active batch to exit and retry. Use a filesystem that supports locking.
 
+If you interrupt a batch during grading, workers finish their submitted
+grades before the runner saves the emergency checkpoint. Resuming keeps
+those results, including valid zeros. Add `--retry-failed` to retry grader
+errors along with unfinished trials. This requires orderly shutdown and
+a successful checkpoint write.
+
 The runner reports `BATCH COMPLETE` after publishing the final checkpoint,
 results, session map and summary. Each JSON file is replaced atomically in
 UTF-8. This applies to individual files. A failed save can leave them at
@@ -207,6 +244,11 @@ For standalone trace conversion, give `--output` a path separate from
 `--session`, `--task-yaml` and `--audit-data`. The converter rejects aliases
 of these inputs and replaces an existing trace only after writing the
 complete JSONL file. A symlink to a separate destination keeps its target.
+
+If a tool result appears before its call in the session file, the converter
+can still match them when the call ID is unique and the timestamps show
+the call happened first. A call without a matching result still counts
+as a failed dispatch.
 
 For each converted trial, `batch_results.json` retains the input and output token
 counts recorded in the trace, including measured zeros. A failed regrade does
@@ -222,6 +264,10 @@ When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml
 the task YAML must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
+
+If a configured judge cannot start or an evaluation returns no result after
+retries, grading fails without replacing the trace. Use `--retry-failed` to
+rerun affected batch trials. A returned score of zero is a valid result.
 
 Grading stages the complete UTF-8 trace beside the destination before replacing
 it. Serialization, write or replacement failures leave the previous trace intact
@@ -242,8 +288,9 @@ The dependency-free command joins the union of exact `task_id` values in sorted
 order. CSV columns are `task_id`, `outcome_change`, `baseline_status`,
 `candidate_status`, `baseline_score`, `candidate_score`, `score_delta`,
 `baseline_trials`, `candidate_trials`, `baseline_error_trials` and
-`candidate_error_trials`. Scores use 12 significant digits; integer deltas retain
-their precision, and missing scores/trial counts are blank.
+`candidate_error_trials`. The command subtracts recorded scores as decimals
+before displaying scores and deltas with up to 12 significant digits. Missing
+scores and trial counts are blank.
 
 Recorded `avg_passed` is authoritative, with a nonempty task `error` taking
 precedence; scores do not recompute pass status. Outcomes are `pass`, `fail`,
@@ -254,6 +301,9 @@ individual errors do not override an otherwise completed task outcome.
 
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
+Nonzero scores must fit the range of a Python float without rounding to zero.
+All three paths must name files. A path that ends in `/`, `/.` or `/..` is
+rejected before any file is read or written.
 Omit `--output` for UTF-8 CSV on stdout. Optional files are published atomically
 through an owned temporary file, preserve prior output on publication failure,
 and cannot alias either input by path or file link. Input evidence is unchanged.
@@ -310,6 +360,17 @@ On POSIX systems, both launchers parse quoted arguments and escaped spaces in a 
 | `claw-eval-mock-<task_id>` | Mock services (email, calendar, etc.) running on host | `gmail_list_messages`, `calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | Sandbox bridge routing to Docker container | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` |
 
+The sandbox bridge retries connection setup failures. If the connection
+resets or the HTTP response breaks after delivery, it only retries `Read`,
+`ReadMedia`, `Glob`, `Grep` and `Download` automatically. For `Bash`, `Edit`,
+`Write` and `BrowserScreenshot`, check the result before repeating the
+operation. The first request may have completed.
+
+For native mock calls, the converted trace records HTTP 4xx and 5xx failures
+in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
+A connection failure counts as 500. The tool still returns the original text.
+An HTTP 200 response with an `error` field alone remains a successful dispatch.
+
 Declared task services start even when `health_check` is omitted or empty.
 Without a health URL, readiness is not probed; include one when the evaluation
 must wait for service readiness. Services with a health URL retain health-based reuse.
@@ -327,14 +388,24 @@ Both are registered via `openclaw mcp set` (persisted, stdio transport). The san
 Parallel workers use the same port offset for health checks, resets, tool calls,
 and audit requests to `localhost`, `127.0.0.1`, or `[::1]`. The offset changes only
 the explicit port on a loopback host. Remote hosts, paths, queries, and fragments
-are preserved. When the converter uses saved data, it records the same worker URL
-in `audit_snapshot` without making another request.
+are preserved. For example, with an offset of 50, a tool configured on
+`localhost:9100` appears on `localhost:9150` in `tool_dispatch.endpoint_url`
+for both native MCP and virtual mcporter calls. With saved audit data,
+`audit_snapshot.audit_url` uses the same offset without another request.
 
-For a single task with mock services, `ce-runner run` saves the audit data in
-`audit_snapshots/` under the trace directory before stopping the services.
-If all audit requests fail, the snapshot contains `{}`. Conversion uses that
-empty snapshot so a later run cannot supply actions for this task. If the
-snapshot cannot be saved, the run stops before grading.
+If a task requires an action in `expected_actions` (`required` defaults to
+`true`), the runner needs that service's audit response to grade the trial.
+Grading stops if the request fails or the response is not a JSON object.
+`ce-runner run` reports the error and exits. `ce-runner batch` records a trial
+error in `batch_results.json`. After the service recovers, resume with
+`--resume-from DIR --retry-failed`. A successful audit with an empty action
+list is still graded and can legitimately score zero.
+
+The runner saves captured audits in `audit_snapshots/` before resetting or
+stopping services. Requests for services without required actions remain
+optional. An empty capture is saved as `{}`. Conversion uses
+the saved data without contacting later trials. A snapshot write failure
+stops grading.
 
 ### Batch Cross-Task Isolation
 
@@ -392,8 +463,8 @@ and preserves its metadata/grouping/order.
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |
 | `scripts/configure_model.py` | Configure model API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
-| `scripts/run_integration_test.py` | End-to-end integration test with timestamp & score checks |
-| `scripts/run_task_compare.py` | Run a task in native + ce-runner modes for comparison |
+| `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. |
+| `scripts/run_task_compare.py` | Compare native and ce-runner traces. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |
 | `scripts/analyze.py` | Analyze batch trace artifacts. With no raw JSONL traces, rebuild summaries from `batch_results.json` and any saved per-trial reports without judge credentials. |
@@ -492,9 +563,10 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --form
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
 
-`scripts/analyze.py` and `scripts/summarize_results.py` select the latest directory containing
-`batch_results.json`, so a newer single-task run or unfinished batch does not hide completed
-batch results. A configured `defaults.trace_dir` can name a batch directory or its parent;
+When given a parent directory, `scripts/analyze.py` and `scripts/summarize_results.py` select
+the child with the most recently modified `batch_results.json`. Ties favor the newer directory,
+then the lexicographically greatest directory name. A newer single-task run or unfinished batch
+without that file does not hide completed batch results. A configured `defaults.trace_dir` can name a batch directory or its parent;
 relative paths are resolved from the configuration file's directory. `--input` remains an
 exact file selection for `summarize_results.py`.
 
@@ -503,6 +575,18 @@ For example, using `--trace-dir . --output-dir results` from a batch directory
 named `run-01` writes to `results/run-01/`. With `--trace-dir ..`,
 the name comes from the parent directory. A filesystem root has no batch name
 and is rejected.
+
+After a resume or retry, `scripts/analyze.py` checks `batch_summary.json` against
+`batch_results.json` before generating reports. If the task count, tasks with
+errors, or tasks passing any or all trials disagree, the command exits with
+status 1 and names the conflicting field. Let the batch finish or restore
+matching files from the same run before trying again. Archived batches can
+still omit the summary or individual counters.
+
+If a task has an error, `scripts/summarize_results.py` and `scripts/analyze.py`
+show `ERROR` in the Overall column and exclude the task from the pass count,
+even if it retains successful trials. In `report.json`, `overall_passed` is
+`null` for that task. Scores and individual trial results stay unchanged.
 
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects

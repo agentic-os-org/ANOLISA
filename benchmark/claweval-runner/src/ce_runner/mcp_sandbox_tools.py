@@ -109,13 +109,16 @@ def _request_timeout_seconds(tool_name: str, payload: dict) -> float:
     return _DEFAULT_HTTP_TIMEOUT_S
 
 
+_LOST_REPLY_ERRORS = (httpx.RemoteProtocolError, ConnectionResetError)
 _TRANSIENT_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
-    httpx.RemoteProtocolError,
     ConnectionRefusedError,
-    ConnectionResetError,
+    *_LOST_REPLY_ERRORS,
 )
+# Screenshot navigates a page and can execute its scripts. Download only reads
+# a file from the sandbox. New tools must opt in to replay after delivery.
+_REPLAYABLE_TOOLS = frozenset({"Read", "ReadMedia", "Glob", "Grep", "Download"})
 
 _MAX_RETRIES = 2
 _BACKOFF_SECONDS = (1, 2)
@@ -124,8 +127,8 @@ _BACKOFF_SECONDS = (1, 2)
 def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     """Call the container HTTP API and return JSON response.
 
-    Retries up to _MAX_RETRIES times on transient connection errors
-    (e.g. container being replaced on same port) with exponential backoff.
+    Retry connection setup with exponential backoff. After a lost reply
+    only repeat requests that cannot change the sandbox.
     """
     import time as _time
 
@@ -156,6 +159,15 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
                     )
                 return json.dumps(body, ensure_ascii=False, indent=2)
         except _TRANSIENT_ERRORS as e:
+            if isinstance(e, _LOST_REPLY_ERRORS) and tool_name not in _REPLAYABLE_TOOLS:
+                return json.dumps(
+                    {
+                        "error": (
+                            f"Lost the container response to {tool_name}. The operation "
+                            "may have completed. Check the result before retrying."
+                        )
+                    }
+                )
             last_error = e
             if attempt < _MAX_RETRIES:
                 wait = _BACKOFF_SECONDS[attempt]

@@ -982,6 +982,29 @@ describe("handleConfig", () => {
     expect(r.text).toContain("daemon unreachable");
   });
 
+  it("view without workspace reports configuration error, not daemon unreachable", async () => {
+    pluginState.resolvedConfig = { workspace: "", autoCheckpoint: false, cronSchedules: [] };
+    const r = await handleConfig("view");
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("autoCheckpoint: false");
+    expect(r.text).toContain("no workspace configured");
+    expect(r.text).toContain("workspace: (not set)");
+    expect(r.text).toContain("plugins.entries.ws-ckpt.config.workspace");
+    expect(r.text).not.toContain("daemon unreachable");
+    expect(r.text).not.toContain("could not query daemon");
+    // The daemon must never be queried when no workspace is configured.
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("view default action without workspace reports configuration error", async () => {
+    pluginState.resolvedConfig = { workspace: "", autoCheckpoint: true };
+    const r = await handleConfig();
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("no workspace configured");
+    expect(r.text).not.toContain("daemon unreachable");
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
   it("view with unparseable daemon response", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "not json", stderr: "" });
     const r = await handleConfig("view");

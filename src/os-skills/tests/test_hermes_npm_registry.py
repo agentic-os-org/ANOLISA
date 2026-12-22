@@ -115,3 +115,32 @@ install_node; install_node_deps; printf 'state=%s|%s\n' "$HAS_NODE" "$npm_config
                 self.assertIn("state=false|https://caller.example.invalid/", result.stdout)
                 self.assertNotIn("UNEXPECTED_NPM", result.stdout)
                 self.assertFalse((home / ".local/bin/node").exists(), "unusable extracted node must not be linked into ~/.local/bin")
+
+    def test_detect_os_preserves_npm_registry_and_install_mode_from_os_release(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        funcs = "\n".join(source[s : source.index("\n}", s) + 2] for s in (source.index("is_termux() {"), source.index("detect_os() {"), source.index("install_node_deps() {")))
+        with tempfile.TemporaryDirectory() as directory:
+            home, project = Path(directory), Path(directory) / "project"
+            project.mkdir()
+            (project / "package.json").write_text("{}", encoding="utf-8")
+            hostile, missing_id = home / "os-release-hostile", home / "os-release-no-id"
+            hostile.write_text('NPM_REGISTRY="https://evil.example.invalid/"\nINSTALL_MINIMAL=true\nHAS_NODE=false\nID="ubuntu"\n', encoding="utf-8")
+            missing_id.write_text('NAME="Custom Linux"\nID_LIKE="debian"\n', encoding="utf-8")
+            tail = r"""
+log_info() { :; }; log_warn() { :; }; log_success() { :; }; log_error() { :; }
+uname() { echo Linux; }; is_termux() { return 1; }
+npm() { echo "npm $*"; }; npx() { bash -c 'echo "npx registry=$npm_config_registry"'; }
+detect_os; install_node_deps
+printf 'state=%s|%s|%s\n' "$DISTRO" "$NPM_REGISTRY" "$npm_config_registry"
+"""
+            for label, os_rel, expected_distro in (("hostile", hostile, "ubuntu"), ("missing_id", missing_id, "unknown")):
+                with self.subTest(case=label):
+                    script = "set -e\n" + funcs.replace("/etc/os-release", str(os_rel)) + tail
+                    env = {"HOME": directory, "PATH": os.environ["PATH"], "INSTALL_DIR": str(project), "INSTALL_MINIMAL": "false", "HAS_NODE": "true",
+                           "NPM_REGISTRY": "https://mirror.example.invalid/", "npm_config_registry": "https://caller.example.invalid/"}
+                    result = subprocess.run(["bash", "-c", script], cwd=home, env=env, text=True, capture_output=True, timeout=10, check=False)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [
+                        "npm install --registry=https://mirror.example.invalid/ --silent", "npx registry=https://mirror.example.invalid/",
+                        f"state={expected_distro}|https://mirror.example.invalid/|https://caller.example.invalid/",
+                    ])

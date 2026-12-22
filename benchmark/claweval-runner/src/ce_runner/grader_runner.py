@@ -65,6 +65,31 @@ def _trace_version(path: Path) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
+    """Check boundaries that load_trace loses when grouping events by type."""
+    started = ended = False
+    for index, event in enumerate(events, 1):
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if event.get("trace_id", trace_id) != trace_id:
+            raise ValueError(
+                f"Cannot grade trace: conflicting trace_id at event {index}"
+            )
+        if kind == "trace_start":
+            if started:
+                raise ValueError(
+                    f"Cannot grade trace: second trace_start at event {index}"
+                )
+            started = True
+        elif not started:
+            raise ValueError(f"Cannot grade trace: {kind} before trace_start")
+        elif ended and kind != "grading_result":
+            raise ValueError(f"Cannot grade trace: {kind} after trace_end")
+        elif kind == "trace_end":
+            ended = True
+
+
 def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
     """Normalize judge config, accepting ``model_id`` or ``model``."""
     if not isinstance(judge_config, dict):
@@ -85,6 +110,33 @@ def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
         "base_url": base_url,
         "api_key": api_key,
     }
+
+
+class _TrialJudge:
+    """Remember a failed evaluation even if the task grader catches it."""
+
+    def __init__(self, judge: LLMJudge) -> None:
+        self._judge = judge
+        self.failed_method: str | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._judge, name)
+        if name not in ("evaluate", "evaluate_actions", "evaluate_visual"):
+            return target
+
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            try:
+                result = target(*args, **kwargs)
+            except Exception:
+                self.failed_method = name
+                raise
+            # The pinned judge falls through after its last retry. A real
+            # zero score still has a result object and must be published.
+            if result is None:
+                self.failed_method = name
+            return result
+
+        return checked
 
 
 def _publish_graded_trace(
@@ -169,6 +221,19 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     if changed:
         raise RuntimeError("trace changed during grading; retry with the latest evidence")
 
+    _validate_single_trial(_existing, start.trace_id)
+
+    # A lost /exec response has no stdout for the task grader to inspect.
+    # A completed command can legitimately report a nonzero exit status.
+    if env_snapshot_data:
+        for index, command in enumerate(task.env_snapshot_commands, start=1):
+            entry = env_snapshot_data.get(f"cmd:{command}")
+            if isinstance(entry, dict) and entry.get("error") is not None:
+                raise RuntimeError(
+                    f"Sandbox snapshot command {index} failed for {task.task_id}. "
+                    "See env_snapshot.json for details."
+                )
+
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
     grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
@@ -179,7 +244,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     normalized_judge = _normalize_judge_config(judge_config)
     if normalized_judge:
         try:
-            judge = LLMJudge(
+            configured = LLMJudge(
                 model_id=normalized_judge["model_id"],
                 api_key=normalized_judge["api_key"],
                 base_url=normalized_judge["base_url"],
@@ -188,8 +253,9 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
                 f"[grader]   judge: {normalized_judge['model_id'] or '?'} @ {normalized_judge['base_url'] or '?'}",
                 file=sys.stderr,
             )
-        except Exception as e:
-            print(f"[grader] WARN: Failed to init judge: {e}", file=sys.stderr)
+        except Exception as exc:
+            raise RuntimeError("Failed to initialize configured judge") from exc
+        judge = _TrialJudge(configured)
 
     # Run grading
     params = inspect.signature(grader.grade).parameters
@@ -200,6 +266,10 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
         kwargs["env_snapshot"] = env_snapshot_data
 
     scores = grader.grade(messages, dispatches, task, **kwargs)
+    if judge is not None and judge.failed_method:
+        raise RuntimeError(
+            f"Judge {judge.failed_method} failed, cannot publish a partial score"
+        )
 
     # Compute final score
     task_score = compute_task_score(scores)

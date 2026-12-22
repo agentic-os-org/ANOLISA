@@ -82,9 +82,9 @@ class BuildKernelScriptTestCase(unittest.TestCase):
                 curl() {{ echo "linux-6.13.4.tar.xz"; }}
                 wget() {{
                     printf '%s' "$2" > "{url_record}"
-                    touch "$WORK_DIR/linux-6.13.4.tar.xz"
+                    printf 'archive' > linux-6.13.4.tar.xz
                 }}
-                tar() {{ mkdir -p "$WORK_DIR/linux-6.13.4"; }}
+                tar() {{ mkdir -p linux-6.13.4; }}
                 command() {{
                     if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
                     builtin command "$@"
@@ -102,6 +102,7 @@ class BuildKernelScriptTestCase(unittest.TestCase):
                 0,
                 msg="build_upstream must fail when make fails inside the | tee pipeline",
             )
+            self.assertIn("simulated compile error", res.stdout)
             self.assertEqual(
                 url_record.read_text(encoding="utf-8"),
                 "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.13.4.tar.xz",

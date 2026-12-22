@@ -43,6 +43,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -144,6 +145,44 @@ def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
     return (0, instant[0], instant[1])
 
 
+def _pairing_order(events: list[dict]) -> Iterator[dict]:
+    """Delay a result row only when its unique call demonstrably ran first."""
+    calls: dict[str, int | None] = {}
+    replies: set[str] = set()
+    for index, event in enumerate(events):
+        if event.get("type") != "message":
+            continue
+        message = event.get("message", {})
+        if message.get("role") == "toolResult":
+            key = message.get("toolCallId")
+            if key in replies:
+                calls[key] = None
+            replies.add(key)
+        elif message.get("role") == "assistant":
+            for block in message.get("content", []):
+                if block.get("type") == "toolCall" and (key := block.get("id")):
+                    # Preserve file order for ambiguous or reused IDs.
+                    calls[key] = index if key not in calls else None
+
+    deferred: dict[int, list[dict]] = {}
+    for index, event in enumerate(events):
+        message = event.get("message")
+        if (
+            event.get("type") == "message"
+            and isinstance(message, dict)
+            and message.get("role") == "toolResult"
+        ):
+            call = calls.get(message.get("toolCallId"))
+            if call is not None and call > index:
+                start = _event_time(_session_timestamp(events[call]))
+                end = _event_time(_session_timestamp(event))
+                if start is not None and end is not None and start < end:
+                    deferred.setdefault(call, []).append(event)
+                    continue
+        yield event
+        yield from deferred.pop(index, ())
+
+
 def _elapsed_seconds(
     start: tuple[datetime, Decimal],
     end: tuple[datetime, Decimal],
@@ -187,13 +226,27 @@ def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
     return _shift_url(audit_url, port_offset)
 
 
+class RequiredAuditError(RuntimeError):
+    """A mock service could not provide evidence for a required action."""
+
+
 def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     """Fetch audit data from all mock services declared in task.yaml.
 
     When running in batch mode, mock services are started with port offsets
     (e.g. port 9100 → 9100 + offset).  Pass the same *port_offset* here so
-    the converter hits the correct audit endpoint.
+    the converter hits the correct audit endpoint. Raise RequiredAuditError
+    when a live request fails for a service with a required action.
     """
+    # ExpectedAction.required defaults to True in claw-eval. A service can
+    # supply evidence for both optional and required actions.
+    required = {
+        action["service"]
+        for action in task.get("expected_actions") or []
+        if isinstance(action, dict)
+        and isinstance(action.get("service"), str)
+        and action.get("required", True)
+    }
     audit_data = {}
     services = task.get("services") or []
 
@@ -207,9 +260,24 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
         try:
             resp = httpx.get(audit_url, timeout=10)
             resp.raise_for_status()
-            audit_data[svc_name] = resp.json()
+            snapshot = resp.json()
         except Exception as e:
-            print(f"[converter] WARN: Failed to fetch audit from {audit_url}: {e}", file=sys.stderr)
+            if svc_name in required:
+                reason = (
+                    f"HTTP {e.response.status_code}"
+                    if isinstance(e, httpx.HTTPStatusError)
+                    else type(e).__name__
+                )
+                raise RequiredAuditError(f"audit {svc_name} failed ({reason})") from e
+            print(
+                f"[converter] WARN: Failed to fetch audit from {audit_url}: {e}",
+                file=sys.stderr,
+            )
+            continue
+
+        if svc_name in required and not isinstance(snapshot, dict):
+            raise RequiredAuditError(f"audit {svc_name} expected a JSON object")
+        audit_data[svc_name] = snapshot
 
     return audit_data
 
@@ -244,6 +312,24 @@ def parse_openclaw_arguments(args_value: Any) -> dict:
     return {}
 
 
+def _mock_error_status(details: Any, call_name: str) -> int | None:
+    """OpenClaw records MCP errors in details even when isError is false."""
+    if not isinstance(details, dict) or details.get("status") != "error":
+        return None
+    server = details.get("mcpServer")
+    tool = details.get("mcpTool")
+    if (
+        not isinstance(server, str)
+        or not server.startswith("ce-mock-")
+        or not isinstance(tool, str)
+        or call_name != f"{server}__{tool}"
+    ):
+        return None
+    data = details.get("structuredContent")
+    status = data.get("clawEvalStatus") if isinstance(data, dict) else None
+    return status if isinstance(status, int) and 400 <= status < 600 else 500
+
+
 def derive_response_status(response_body: Any, is_error: bool) -> int:
     """Derive the HTTP response status for a tool_dispatch event.
 
@@ -258,7 +344,8 @@ def derive_response_status(response_body: Any, is_error: bool) -> int:
     """
     try:
         parsed = response_body
-        if isinstance(parsed, str):
+        # Only a top-level object can contain FastAPI's validation detail.
+        if isinstance(parsed, str) and parsed.lstrip().startswith("{"):
             parsed = json.loads(parsed)
         if isinstance(parsed, dict):
             detail = parsed.get("detail")
@@ -485,7 +572,10 @@ def convert_session_to_trace(
     task_tools = {name for tool in task.get("tools", []) if isinstance(name := tool.get("name"), str)}
     endpoint_urls = {}
     for endpoint in task.get("tool_endpoints", []):
-        endpoint_urls.setdefault(endpoint.get("tool_name"), endpoint.get("url", ""))
+        url = endpoint.get("url", "")
+        if isinstance(url, str):
+            url = _shift_url(url, mock_port_offset)
+        endpoint_urls.setdefault(endpoint.get("tool_name"), url)
 
     # --- mcporter extraction helper ---
     def _try_extract_mcporter_dispatch(
@@ -502,13 +592,14 @@ def convert_session_to_trace(
         endpoint_url = endpoint_urls.get(tool_name, "")
 
         result_body = tc_info.get("result", "")
-        is_error = tc_info.get("is_error", False)
+        status = tc_info["response_status"]
         # mcporter emits diagnostics on their own lines. JSON result fields
         # can contain the same text without indicating a failed call.
         # splitlines() also splits Unicode separators inside valid JSON strings.
-        lines = result_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        if any(line.lstrip().startswith("Error:") for line in lines):
-            is_error = True
+        if status == 200:
+            lines = result_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if any(line.lstrip().startswith("Error:") for line in lines):
+                status = 500
 
         return {
             "type": "tool_dispatch",
@@ -517,10 +608,7 @@ def convert_session_to_trace(
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
             "request_body": input_params,
-            "response_status": (
-                422 if tc_info.get("response_status") == 422
-                else derive_response_status(result_body, is_error)
-            ),
+            "response_status": status,
             "response_body": result_body,
             "latency_ms": 0.0,
             "timestamp": tc_info.get("timestamp", now_iso()),
@@ -543,9 +631,7 @@ def convert_session_to_trace(
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
             "request_body": tc_info.get("input", {}),
-            "response_status": tc_info.get("response_status", derive_response_status(
-                tc_info.get("result", ""), tc_info.get("is_error", False)
-            )),
+            "response_status": tc_info["response_status"],
             "response_body": tc_info.get("result", ""),
             "latency_ms": 0.0,
             "timestamp": tc_info.get("timestamp", now_iso()),
@@ -561,7 +647,7 @@ def convert_session_to_trace(
                 body_events.append(virtual)
                 tool_dispatches += 1
 
-    for event in session_events:
+    for event in _pairing_order(session_events):
         etype = event.get("type", "")
 
         if etype != "message":
@@ -646,7 +732,7 @@ def convert_session_to_trace(
                         "name": tool_name,
                         "input": tool_input,
                         "timestamp": timestamp,
-                        "is_error": True,  # default to error until result proves otherwise
+                        "response_status": 500,  # Unanswered calls count as failures.
                     }
 
                 elif btype == "thinking":
@@ -676,19 +762,16 @@ def convert_session_to_trace(
 
         elif role == "toolResult":
             # Convert tool result to tool_result block in a user message
-            tool_name = msg.get("toolName", "")
             tool_call_id = msg.get("toolCallId", "")
-            is_error = msg.get("isError", False)
+            call_name = tool_call_map.get(tool_call_id, {}).get("name", "")
+            mock_error = _mock_error_status(msg.get("details"), call_name)
+            is_error = msg.get("isError", False) or mock_error is not None
 
             result_content = [
                 {"type": "text", "text": block.get("text", "")}
                 for block in content if block.get("type") == "text"
             ] or [{"type": "text", "text": ""}]
             result_text = "\n".join(block["text"] for block in result_content)
-            response_status = (
-                422 if any(derive_response_status(block["text"], is_error) == 422 for block in result_content)
-                else derive_response_status(result_text, is_error)
-            )
 
             ce_content = [{
                 "type": "tool_result",
@@ -696,13 +779,6 @@ def convert_session_to_trace(
                 "content": result_content,
                 "is_error": is_error,
             }]
-
-            # Update tool_call_map with result
-            if tool_call_id in tool_call_map:
-                tc = tool_call_map[tool_call_id]
-                tc["result"] = result_text
-                tc["is_error"] = is_error
-                tc["response_status"] = response_status
 
             body_events.append({
                 "type": "message",
@@ -718,10 +794,23 @@ def convert_session_to_trace(
 
             # Collect tool_dispatch with assistant timestamp (from tool_use),
             # not tool_result timestamp. Will be sorted into correct position.
-            if tool_call_id in tool_call_map:
-                tc_info = dict(tool_call_map[tool_call_id])
+            tc_info = tool_call_map.pop(tool_call_id, None)
+            if tc_info is not None:
+                tc_info["result"] = result_text
+                # A single block is the joined body. For multiple blocks a
+                # validation error can be in one block or span several.
+                if mock_error is not None:
+                    tc_info["response_status"] = mock_error
+                elif len(result_content) > 1 and any(
+                    derive_response_status(block["text"], is_error) == 422
+                    for block in result_content
+                ):
+                    tc_info["response_status"] = 422
+                else:
+                    tc_info["response_status"] = derive_response_status(
+                        result_text, is_error
+                    )
                 _append_tool_dispatch(tool_call_id, tc_info)
-                del tool_call_map[tool_call_id]
 
     for tool_call_id, tc_info in tool_call_map.items():
         _append_tool_dispatch(tool_call_id, tc_info)
@@ -743,9 +832,9 @@ def convert_session_to_trace(
     ]
     output_events.extend(body_events)
 
-    # Extract final_text from the last assistant message with text content
+    # A session can arrive out of order. Use the same chronology as the trace.
     final_text = ""
-    for event in reversed(session_events):
+    for event in reversed(body_events):
         if event.get("type") != "message":
             continue
         msg = event.get("message", {})

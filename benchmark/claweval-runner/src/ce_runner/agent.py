@@ -20,17 +20,20 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import signal
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
 from ._common import (OPENCLAW_CONFIG, SESSIONS_DIR, _agent_sessions_dir,
                        load_task_yaml, log)
+from .session_files import SessionSnapshot
 
 
 # ── Last-error reporting (per-thread) ────────────────────────────────────────
@@ -107,9 +110,8 @@ def _run_first_turn_via_api(text: str,
 
     Uses POST /v1/chat/completions (OpenAI-compatible) to send images as
     data URIs.  After the call, finds the new session entry in sessions.json
-    by comparing ``updatedAt`` timestamps — the deterministic way to locate
-    the session file created by this request, even when multiple trials
-    share the same agent directory.
+    by comparing ``updatedAt`` timestamps. Verify that the transcript itself
+    changed during this request, even when the index was updated.
 
     *text_attachments* are inlined as additional ``text`` content blocks
     after the prompt text so mixed image/text payloads survive a single
@@ -174,9 +176,6 @@ def _run_first_turn_via_api(text: str,
     agent_prefix = (agent_id or "main").lower()
     key_prefix = f"agent:{agent_prefix}:openai:"
 
-    # Snapshot the highest updatedAt for *openai* entries of this agent
-    max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
-
     body = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
@@ -225,8 +224,10 @@ def _run_first_turn_via_api(text: str,
                 break
             log(f"  [RETRY] attempt {attempt}/{max_retries + 1} after {backoff}s backoff")
             time.sleep(backoff)
-            max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
 
+        # Each retry must exclude transcripts left by a timed-out attempt.
+        max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
+        before = SessionSnapshot(Path(sessions_dir))
         if time.monotonic() > deadline:
             log(f"  [WARNING] Wall-clock timeout ({timeout}s) exceeded")
             break
@@ -312,19 +313,12 @@ def _run_first_turn_via_api(text: str,
         _set_agent_error(reason)
         return ""
 
-    # Find the new session entry via sessions.json timestamps
-    session_file = _find_new_session_by_timestamp(sessions_dir, key_prefix,
-                                                  max_ts_before)
-    if session_file:
-        return session_file
-
-    # Fallback: most recently modified .jsonl session file (exclude trajectory)
-    sdir = Path(sessions_dir)
-    sessions = _session_jsonl_files(sdir)
-    if sessions:
-        return str(max(sessions, key=lambda p: p.stat().st_mtime))
-    _set_agent_error("session_file_missing")
-    return ""
+    session_file = _find_new_session_by_timestamp(before, key_prefix, max_ts_before)
+    if not session_file:
+        session_file = before.latest()
+    if not session_file:
+        _set_agent_error("session_file_missing")
+    return session_file
 
 
 def _max_updated_at_for_prefix(sessions_dir: str, key_prefix: str) -> int:
@@ -345,15 +339,16 @@ def _max_updated_at_for_prefix(sessions_dir: str, key_prefix: str) -> int:
     return max_ts
 
 
-def _find_new_session_by_timestamp(sessions_dir: str, key_prefix: str,
-                                   after_ts: int) -> str:
+def _find_new_session_by_timestamp(
+    before: SessionSnapshot, key_prefix: str, after_ts: int
+) -> str:
     """Find a session file via sessions.json by looking for new entries
     whose ``updatedAt`` is strictly greater than *after_ts*.
 
     Retries briefly because sessions.json may not be flushed to disk
     immediately after the API response is sent.
     """
-    index_path = Path(sessions_dir) / "sessions.json"
+    index_path = before.directory / "sessions.json"
 
     for _ in range(10):
         try:
@@ -373,10 +368,9 @@ def _find_new_session_by_timestamp(sessions_dir: str, key_prefix: str,
                 best_ts = ts
                 best_sid = entry.get("sessionId", "")
 
-        if best_sid:
-            sf = Path(sessions_dir) / f"{best_sid}.jsonl"
-            if sf.exists():
-                return str(sf)
+        session = before.by_id(best_sid)
+        if session:
+            return session
 
         time.sleep(0.1)
 
@@ -473,7 +467,7 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
         message = (
             f"{message}\n\n--- attachment: {att_path.name} ---\n{body}"
         )
-    result_json = f"/tmp/openclaw_agent_result_{session_id}.json"
+    result_path = f"/tmp/openclaw_agent_result_{session_id}.json"
     err_log = f"/tmp/openclaw_agent_{session_id}.err"
 
     # Process timeout = agent timeout + 60s grace for gateway response + cleanup
@@ -490,8 +484,10 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     if agent_id:
         cmd.extend(["--agent", agent_id])
 
+    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
+    before = SessionSnapshot(Path(sessions_dir))
     timed_out = False
-    with open(result_json, "w") as out, open(err_log, "w") as err:
+    with open(result_path, "w") as out, open(err_log, "w") as err:
         proc = subprocess.Popen(cmd, stdout=out, stderr=err,
                                 start_new_session=True)
         try:
@@ -520,52 +516,58 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
         return ""
 
+    result_json = _completed_cli_result(result_path)
+    if result_json is None:
+        return ""
+
     # Extract actual session ID and find the session file
     actual_session_id = _extract_session_id_from_result(result_json)
-    session_file = _find_session_file(actual_session_id or session_id,
-                                      agent_id=agent_id)
+    session_file = _find_session_file(
+        actual_session_id or session_id, before, first_turn=True
+    )
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
 
 
-def _extract_session_id_from_result(result_json: str) -> str:
-    """Extract actual session ID from openclaw agent result JSON."""
+def _completed_cli_result(result_path: str) -> dict[str, Any] | None:
+    """Return None for an explicit turn failure, even when the CLI exited zero."""
     try:
-        with open(result_json) as f:
+        with open(result_path, encoding="utf-8") as f:
             data = json.load(f)
-        return (
-            data.get("result", {})
-                .get("meta", {})
-                .get("agentMeta", {})
-                .get("sessionId", "")
-        )
-    except Exception:
-        return ""
+    except (OSError, ValueError):
+        # Keep transcript lookup for CLI versions without usable JSON.
+        return {}
+
+    # Gateway replies wrap the result. Embedded fallback writes it directly.
+    reply = data.get("result", data) if isinstance(data, dict) else None
+    meta = reply.get("meta") if isinstance(reply, dict) else None
+    if not isinstance(meta, dict):
+        return {}
+
+    reason = meta.get("stopReason")
+    if meta.get("aborted") is True or reason == "aborted":
+        _set_agent_error("cli_turn_aborted")
+        return None
+    error = meta.get("error")
+    kind = error.get("kind") if isinstance(error, dict) else None
+    if reason == "error" or (isinstance(kind, str) and kind.strip()):
+        _set_agent_error("cli_turn_error")
+        return None
+    return reply
 
 
-def _session_jsonl_files(sdir: Path) -> list[Path]:
-    """Return session .jsonl files, excluding .trajectory.jsonl snapshots."""
-    if not sdir.is_dir():
-        return []
-    return [p for p in sdir.glob("*.jsonl")
-            if not p.name.endswith(".trajectory.jsonl")]
+def _extract_session_id_from_result(result_json: dict[str, Any]) -> str:
+    agent_meta = result_json.get("meta", {}).get("agentMeta")
+    sid = agent_meta.get("sessionId") if isinstance(agent_meta, dict) else None
+    return sid if isinstance(sid, str) else ""
 
 
-def _find_session_file(session_id: str, agent_id: str | None = None, *,
-                       allow_latest: bool = True) -> str:
-    """Look up a transcript by ID, with an optional first-turn fallback."""
-    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
-    if session_id:
-        session_file = Path(sessions_dir) / f"{session_id}.jsonl"
-        if session_file.exists():
-            return str(session_file)
-    if not allow_latest:
-        return ""
-    sessions = _session_jsonl_files(Path(sessions_dir))
-    if sessions:
-        return str(max(sessions, key=lambda p: p.stat().st_mtime))
-    return ""
+def _find_session_file(
+    session_id: str, before: SessionSnapshot, *, first_turn: bool = False
+) -> str:
+    """Require fresh evidence on every turn, with fallback only on the first."""
+    return before.by_id(session_id) or (before.latest() if first_turn else "")
 
 
 def _get_last_assistant_has_tool_calls(session_file: str) -> bool:
@@ -747,7 +749,7 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
 
     Returns session file path or empty string on failure.
     """
-    result_json = f"/tmp/openclaw_agent_result_{session_id}_cont.json"
+    result_path = f"/tmp/openclaw_agent_result_{session_id}_cont.json"
     err_log = f"/tmp/openclaw_agent_{session_id}_cont.err"
 
     # The gateway may choose its own session ID. Keep the trial ID for log cleanup.
@@ -766,8 +768,12 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
         cmd.extend(["--agent", agent_id])
 
     _clear_agent_error()
+    # A previous round already created the target. The gateway may also
+    # return a different ID, so take the snapshot before each continuation.
+    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
+    before = SessionSnapshot(Path(sessions_dir))
     timed_out = False
-    with open(result_json, "w") as out, open(err_log, "w") as err:
+    with open(result_path, "w") as out, open(err_log, "w") as err:
         proc = subprocess.Popen(cmd, stdout=out, stderr=err,
                                 start_new_session=True)
         try:
@@ -796,12 +802,18 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
         return ""
 
+    result_json = _completed_cli_result(result_path)
+    if result_json is None:
+        return ""
+
     actual_id = _extract_session_id_from_result(result_json)
-    session_file = _find_session_file(actual_id or target_id, agent_id=agent_id,
-                                      allow_latest=False)
+    session_file = _find_session_file(actual_id or target_id, before)
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
+
+
+_CJK_RUN = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)")
 
 
 def _tokenize(text: str) -> set[str]:
@@ -814,15 +826,20 @@ def _tokenize(text: str) -> set[str]:
     """
     tokens: set[str] = set()
     for word in text.split():
-        cjk_chars = [ch for ch in word if '\u4e00' <= ch <= '\u9fff'
-                     or '\u3400' <= ch <= '\u4dbf' or '\uf900' <= ch <= '\ufaff']
-        if len(cjk_chars) >= 2:
-            for i in range(len(cjk_chars) - 1):
-                tokens.add(cjk_chars[i] + cjk_chars[i + 1])
-        elif len(cjk_chars) == 1:
-            tokens.add(cjk_chars[0])
-        else:
+        parts = _CJK_RUN.split(word)
+        if len(parts) == 1:
             tokens.add(word.lower())
+            continue
+        # Captured runs occupy odd positions. Keep quantities and identifiers
+        # between them without forming bigrams across those boundaries.
+        for run in parts[1::2]:
+            if len(run) == 1:
+                tokens.add(run)
+            else:
+                tokens.update(a + b for a, b in zip(run, run[1:]))
+        for part in parts[::2]:
+            if any(ch.isalnum() for ch in part):
+                tokens.add(part.lower())
     return tokens
 
 

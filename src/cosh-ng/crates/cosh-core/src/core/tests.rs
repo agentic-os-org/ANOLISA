@@ -5773,6 +5773,50 @@ async fn user_prompt_submit_ask_emit_failure_never_waits_for_a_response() {
 }
 
 #[tokio::test]
+async fn user_prompt_submit_ask_interrupt_cancels_the_turn() {
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks.enabled = true;
+    config.hooks.user_prompt_submit = vec![ask_hook("prompt-ask-hook")];
+    let mut core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::text_only("must never be reached")),
+        ToolRegistry::new(),
+    );
+    core.audit = CoreAuditRecorder::test_capture(&core.session_id);
+    let mut reader = BufReader::new(CONTROL_WAIT_INTERRUPT.as_bytes()).lines();
+    let mut writer = Vec::new();
+
+    let outcome = core
+        .handle_user_message("do something", &mut reader, &mut writer)
+        .await
+        .expect("an interrupted prompt approval ends the turn without an error");
+
+    assert_eq!(outcome, AgentTurnOutcome::Cancelled);
+    assert!(
+        String::from_utf8(writer)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|message| message["type"] == "control_request"
+                && message["request"]["subtype"] == "can_use_tool"),
+        "the prompt approval must have been requested before the interrupt"
+    );
+    assert_eq!(core.metrics.api_requests, 0, "the model must not resume");
+    assert!(
+        core.messages.is_empty(),
+        "the prompt was never approved, so it must not enter the transcript"
+    );
+    let resolved = core
+        .audit
+        .captured_events()
+        .iter()
+        .find(|event| event.event_type.as_str() == "approval.resolved")
+        .expect("the prompt approval owes a terminal event");
+    assert_eq!(resolved.outcome.status, AuditOutcomeStatus::Cancelled);
+}
+
+#[tokio::test]
 async fn transport_failure_on_one_call_skips_the_rest_of_the_batch() {
     // The evidence path can only report the failure through the session flag,
     // so without promoting it at the loop boundary the second call would run.
@@ -6075,6 +6119,66 @@ async fn hook_block_releases_staged_call_with_provider_native_result() {
     assert_eq!(
         blocked_results, 1,
         "the LLM must see the blocked result exactly once"
+    );
+}
+
+#[tokio::test]
+async fn hook_block_reports_first_blocking_hook_reason() {
+    let provider = MockProvider::new(vec![
+        vec![
+            GenerateEvent::ToolCallStart {
+                index: 0,
+                id: "call-block".to_string(),
+                name: "shell".to_string(),
+            },
+            GenerateEvent::ToolCallDelta {
+                index: 0,
+                arguments_delta: r#"{"command":"touch /tmp/should-not-exist"}"#.to_string(),
+            },
+            GenerateEvent::ToolCallEnd { index: 0 },
+            GenerateEvent::MessageEnd,
+        ],
+        vec![GenerateEvent::MessageEnd],
+    ]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let blocking_hook = |reason: &str, name: &str| config::HookDefinition {
+        command: format!(r#"echo '{{"decision":"block","reason":"{reason}"}}'"#),
+        name: Some(name.to_string()),
+        matcher: Some("shell".to_string()),
+        timeout: Some(5000),
+        ..Default::default()
+    };
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks = config::HooksConfig {
+        enabled: true,
+        pre_tool_use: vec![
+            blocking_hook("first policy", "block-first"),
+            blocking_hook("second policy", "block-second"),
+        ],
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(CountingShellTool {
+        calls: Arc::clone(&calls),
+    }));
+    let mut core = CoshCore::new_legacy(config, Box::new(provider), tools);
+
+    let mut reader = empty_reader().await;
+    let mut output = Vec::new();
+    core.handle_user_message("touch it", &mut reader, &mut output)
+        .await
+        .unwrap();
+
+    let output_str = String::from_utf8(output).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        output_str.contains("Blocked by hook: first policy"),
+        "the user must see the first blocking hook's reason: {output_str}"
+    );
+    assert!(
+        !output_str.contains("Blocked by hook: second policy"),
+        "a later blocking hook must not replace the first reason: {output_str}"
     );
 }
 

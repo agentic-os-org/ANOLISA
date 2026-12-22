@@ -184,8 +184,8 @@ Result delivery waits up to five seconds for authenticated producers to drain;
 in-flight service acknowledgements settle before their producer exits. Upstream
 connection failures and protocol corruption still latch failure and stop the task.
 Relay shutdown closes admission, cancels and joins handlers, then waits for the
-listener and HTTP client to close within one five-second budget. A timeout keeps
-unfinished cleanup visible and reaches the resident worker's fail-stop path.
+listener and HTTP client to close within one five-second budget. A timeout means
+native work has not drained. Process ownership determines how AW handles it.
 
 Per-client transport bounds: eight authenticated requests and a separate maximum
 of 32 unauthenticated handshakes with a one-second header deadline. A full handshake
@@ -296,13 +296,28 @@ Pi retains its existing audited after-report recovery.
 Normal policy denial and Tokenless retry suggestions remain native denials;
 fresh retries traverse native permissions and PreTool again. Unsupported compression
 classified successfully preserves the result. Security denial keeps precedence.
-Pi fences callbacks/model sends before awaiting abort during close or public
-`session.abort()`. Explicit abort invalidates that session; close it before creating
-a new session. Healthy completed prompts keep the same session. Claude waits at most five seconds for
-interrupt acknowledgement and callback drain. Failed interruption, an undrained
-terminal callback, or unsafe disconnect terminates the AW-owned foreground group,
-including sibling workers/SDK children. A supervisor must restart that group.
-SDK disconnect is bounded at 12 seconds; scope transport release at six seconds.
+
+Pi blocks callbacks and model requests before it awaits native abort during
+close or `session.abort()`. Explicit abort invalidates the session. Close retires
+it even if native abort or disposal fails or the 12-second drain deadline expires.
+The caller receives the native error. The same worker can accept a new
+`createSession` call. After a successful prompt, the session remains usable.
+
+Claude allows five seconds each for interrupt acknowledgement and callback drain.
+During teardown, a failed interrupt still permits SDK disconnect (up to 12 seconds),
+relay shutdown and callback drain. AW retires the client in all cases.
+
+- Managed clients (`aw run` or `prepare_native()`) terminate the dedicated
+  process group only when native work cannot drain. This includes a failed
+  interrupt during active execution, before teardown starts. A supervisor must
+  restart the group, including any sibling workers and SDK children.
+- Cooperative clients (`ResidentClaude`) report native teardown errors to the
+  caller and close only the affected client. AW never signals the host group.
+
+After native work drains, both adapters log unconfirmed session-end or Scope
+cleanup to stderr and preserve the native result or error. Scope release has a
+six-second transport limit. For managed policy updates, the adapters retain the
+reservation until native work drains and Scope cleanup succeeds.
 
 A scope must acknowledge handoff within five seconds. Closing an already reclaimed
 ACK-expired scope succeeds; stale identity and transport failures still fail. Worker/launcher death,
@@ -344,10 +359,12 @@ Claude owns and explicitly closes its response and transport iterators during
 teardown. Dispatch identity is restored only in the reader task that installed
 it. The SDK transport receives cancellation before native process cleanup,
 so its GeneratorExit handler cannot defer closure to process exit. Unexpected
-reader and cleanup failures remain visible within the existing cleanup deadline.
-The native inventory retains both consumers, interrupted EOF, repeated Hook
-failures followed by fresh-client tasks in one worker, Pi cancellation during
-tool execution and worker rejection after teardown timeout.
+reader and native cleanup failures remain visible within the cleanup deadline.
+Claude tests cover both consumers, fresh clients after repeated Hook failures,
+and CLI exit after EOF even when the interrupt fails during disconnect.
+Pi tests cancel a running tool. After a close timeout, they verify that the old
+session rejects model requests and a fresh session on the same worker completes
+a protected prompt while the old tool is still paused.
 
 Task cwd/environment come from trusted integration factories and also configure
 Provider execution. Do not forward tenant-controlled loader variables or executable
@@ -369,7 +386,8 @@ five executions, with 768 calls in one execution. Claude mixes 640 Bash and 640
 managed MCP calls and verifies compressed text in the next request. Reports include
 RSS, FD/thread counts, elapsed time, active state and final zero bindings/events.
 Cancellation barriers verify delayed custom-Hook cleanup, rejection of a new query,
-subsequent reuse, and process-group termination when cleanup never completes.
+subsequent reuse, and termination of the `aw run` group when native callbacks
+never drain.
 These fixtures measure regression behavior; production load targets need actual
 SYSOM traffic, image dependencies and endpoints.
 

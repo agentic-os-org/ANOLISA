@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -48,6 +50,19 @@ def _newer_single(root: Path) -> None:
     directory.mkdir(parents=True)
     (directory / "trial.jsonl").write_text("{}", encoding="utf-8")
     os.utime(directory, (300, 300))
+
+
+def test_summary_ignores_unrelated_files_added_to_older_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    root = tmp_path / "claw-eval" / "traces"
+    old = _batch(root, "old-batch", 100)
+    expected = _batch(root, "new-batch", 200)
+    os.utime(old / "batch_results.json", (100, 100))
+    os.utime(expected / "batch_results.json", (200, 200))
+    (old / "notes.txt").touch()
+    assert module.find_latest_trace_dir(tmp_path) == expected
 
 
 def test_default_summary_ignores_newer_single_task(
@@ -299,3 +314,120 @@ def test_summary_replaces_unrelated_output_beside_reports(
     module.main()
     assert output.read_bytes().startswith(b"Task ID,Task Name,")
     assert batch.read_bytes() == b"[]"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux file size limits")
+@pytest.mark.parametrize("existing", [True, False])
+def test_summary_write_failure_leaves_no_partial_output(
+    tmp_path: Path, existing: bool
+) -> None:
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    output = tmp_path / "summary.csv"
+    if existing:
+        output.write_bytes(b"previous")
+    before = {path: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()}
+    # Limit only the child process. The header alone exceeds the limit.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import resource, runpy, sys; "
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16)); "
+                "sys.argv = sys.argv[1:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')"
+            ),
+            str(SCRIPTS / "summarize_results.py"),
+            "-i",
+            str(batch),
+            "-f",
+            "csv",
+            "-o",
+            str(output),
+        ],
+        cwd=SCRIPTS,
+        check=False,
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode != 0
+    assert f"[Errno {errno.EFBIG}]".encode() in result.stderr
+    assert b"Written to" not in result.stdout
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    assert batch.read_bytes() == b"[]"
+
+
+def test_summary_replaces_symlink_target_and_preserves_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    target = tmp_path / "previous.csv"
+    target.write_bytes(b"old")
+    target.chmod(0o640)
+    mode = target.stat().st_mode
+    output = tmp_path / "latest.csv"
+    try:
+        output.symlink_to(target.name)
+    except OSError as error:
+        pytest.skip(f"symlink unavailable: {error}")
+    argv = ["summarize_results.py", "-i", str(batch), "-f", "csv", "-o", str(output)]
+    monkeypatch.setattr(sys, "argv", argv)
+    module.main()
+    assert output.is_symlink()
+    assert target.read_bytes().startswith(b"Task ID,Task Name,")
+    assert target.stat().st_mode == mode
+
+
+def test_summary_failed_replace_cleans_up_complete_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    output = tmp_path / "summary.txt"
+    output.write_bytes(b"previous")
+    before = set(tmp_path.iterdir())
+
+    def reject(source: Path, destination: Path) -> None:
+        assert destination == output
+        assert b"Summary: 0 tasks" in Path(source).read_bytes()
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", reject)
+    monkeypatch.setattr(sys, "argv", ["summary", "-i", str(batch), "-o", str(output)])
+    with pytest.raises(OSError, match="replace failed"):
+        module.main()
+    assert set(tmp_path.iterdir()) == before
+    assert output.read_bytes() == b"previous"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX character device")
+def test_summary_streams_to_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    monkeypatch.setattr(sys, "argv", ["summary", "-i", str(batch), "-o", os.devnull])
+    module.main()
+    assert batch.read_bytes() == b"[]"
+
+
+def test_summary_refuses_to_leave_a_stale_hard_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    output = tmp_path / "summary.csv"
+    output.write_bytes(b"previous")
+    alias = tmp_path / "published.csv"
+    try:
+        alias.hardlink_to(output)
+    except OSError as error:
+        pytest.skip(f"hard link unavailable: {error}")
+    monkeypatch.setattr(sys, "argv", ["summary", "-i", str(batch), "-o", str(output)])
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
+    assert alias.samefile(output)
+    assert output.read_bytes() == b"previous"

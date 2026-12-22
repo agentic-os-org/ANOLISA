@@ -56,8 +56,8 @@ class RunSession:
         agent_name = self._settings.agent.name
         output_dir = self._settings.output.output_dir
 
-        logger.info("SESSION_ENV_CHECK agent=%s", agent_name)
-        check_agent_environment(agent_name)
+        logger.info("SESSION_ENV_CHECK agent=%s output_dir=%s", agent_name, output_dir)
+        check_agent_environment(agent_name, disk_path=output_dir)
 
         logger.info("SESSION_AGENT_RESOLVE agent=%s", agent_name)
         agent_instance = get_agent(agent_name)

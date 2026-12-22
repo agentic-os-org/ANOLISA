@@ -96,3 +96,57 @@ def test_dialogue_returns_only_completed_cli_trials(
         assert agent.last_agent_error() == (
             "cli_timeout_after_70s" if timed_out else "cli_exit_17: gateway unavailable"
         )
+
+
+@pytest.mark.parametrize("followup", [False, True])
+@pytest.mark.parametrize("gateway", [False, True])
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        ({"aborted": True}, "cli_turn_aborted"),
+        ({"stopReason": "aborted"}, "cli_turn_aborted"),
+        ({"stopReason": "error"}, "cli_turn_error"),
+        ({"error": {"kind": "context_overflow"}}, "cli_turn_error"),
+        ({"aborted": False, "stopReason": "stop", "error": None}, ""),
+    ],
+)
+def test_zero_exit_respects_cli_outcome(
+    tmp_path, monkeypatch, followup, gateway, outcome, error
+):
+    task = tmp_path / "task.yaml"
+    task.write_text("task_id: C01\nprompt: Question\n", encoding="utf-8")
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    monkeypatch.setattr(agent, "SESSIONS_DIR", str(sessions))
+    transcript = sessions / "selected.jsonl"
+    row = {"type": "message", "message": {"role": "assistant", "content": []}}
+    if followup:
+        transcript.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    def local_open(path, *args, **kwargs):
+        path = Path(path)
+        if path.parent == Path("/tmp"):
+            path = tmp_path / path.name
+        return open(path, *args, **kwargs)
+
+    def cli(cmd, *, stdout, **kwargs):
+        # Even an aborted command can write to the requested transcript.
+        with transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+        reply = {"meta": {**outcome, "agentMeta": {"sessionId": "selected"}}}
+        json.dump({"result": reply} if gateway else reply, stdout)
+        return SimpleNamespace(returncode=0, communicate=lambda **kw: None)
+
+    monkeypatch.setattr(agent, "open", local_open, raising=False)
+    monkeypatch.setattr(agent.subprocess, "Popen", cli)
+    monkeypatch.setattr(agent, "_terminate_process_group", lambda proc: None)
+    if followup:
+        result = agent._run_agent_continue("selected", "next", 5)
+    else:
+        result = agent.run_agent("selected", str(task), 5)
+
+    assert len(transcript.read_text(encoding="utf-8").splitlines()) == (
+        2 if followup else 1
+    )
+    assert result == ("" if error else str(transcript))
+    assert agent.last_agent_error() == error

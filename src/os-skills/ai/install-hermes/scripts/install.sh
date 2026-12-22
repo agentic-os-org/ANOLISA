@@ -240,6 +240,8 @@ get_hermes_command_path() {
 # ============================================================================
 
 detect_os() {
+    local os_release="/etc/os-release"
+    local distro_id="" line="" val=""
     case "$(uname -s)" in
         Linux*)
             if is_termux; then
@@ -247,12 +249,32 @@ detect_os() {
                 DISTRO="termux"
             else
                 OS="linux"
-                if [ -f /etc/os-release ]; then
-                    . /etc/os-release
-                    DISTRO="$ID"
-                else
-                    DISTRO="unknown"
+                if [ -f "$os_release" ] && [ -r "$os_release" ]; then
+                    while IFS= read -r line || [ -n "$line" ]; do
+                        line="${line%$'\r'}"
+                        case "$line" in
+                            ID=*)
+                                val="${line#ID=}"
+                                val="${val#"${val%%[![:space:]]*}"}"
+                                val="${val%"${val##*[![:space:]]}"}"
+                                case "$val" in
+                                    \"*\")
+                                        val="${val#\"}"
+                                        val="${val%\"}"
+                                        ;;
+                                    \'*\')
+                                        val="${val#\'}"
+                                        val="${val%\'}"
+                                        ;;
+                                esac
+                                val="${val#"${val%%[![:space:]]*}"}"
+                                val="${val%"${val##*[![:space:]]}"}"
+                                distro_id="$val"
+                                ;;
+                        esac
+                    done 2>/dev/null < "$os_release" || true
                 fi
+                DISTRO="${distro_id:-unknown}"
             fi
             ;;
         Darwin*)
@@ -729,19 +751,51 @@ install_system_packages() {
     local need_ripgrep=false
     local need_ffmpeg=false
 
+    local rg_out rg_ver
     log_info "Checking ripgrep (fast file search)..."
     if command -v rg &> /dev/null; then
-        log_success "$(rg --version | head -1) found"
-        HAS_RIPGREP=true
+        if rg_out="$(rg --version 2>/dev/null)"; then
+            rg_ver="${rg_out%%$'\n'*}"
+            rg_ver="${rg_ver//$'\r'/}"
+            rg_ver="${rg_ver#"${rg_ver%%[![:space:]]*}"}"
+            rg_ver="${rg_ver%"${rg_ver##*[![:space:]]}"}"
+            if [ -n "$rg_ver" ]; then
+                log_success "$rg_ver found"
+                HAS_RIPGREP=true
+            else
+                log_warn "ripgrep on PATH is not usable — will attempt installation"
+                need_ripgrep=true
+            fi
+        else
+            log_warn "ripgrep on PATH is not usable — will attempt installation"
+            need_ripgrep=true
+        fi
     else
         need_ripgrep=true
     fi
 
+    local ffmpeg_out ffmpeg_line ffmpeg_ver
     log_info "Checking ffmpeg (TTS voice messages)..."
     if command -v ffmpeg &> /dev/null; then
-        local ffmpeg_ver=$(ffmpeg -version 2>/dev/null | head -1 | awk '{print $3}')
-        log_success "ffmpeg $ffmpeg_ver found"
-        HAS_FFMPEG=true
+        if ffmpeg_out="$(ffmpeg -version 2>/dev/null)"; then
+            ffmpeg_line="${ffmpeg_out%%$'\n'*}"
+            ffmpeg_line="${ffmpeg_line//$'\r'/}"
+            ffmpeg_line="${ffmpeg_line#"${ffmpeg_line%%[![:space:]]*}"}"
+            ffmpeg_line="${ffmpeg_line%"${ffmpeg_line##*[![:space:]]}"}"
+            if [ -n "$ffmpeg_line" ]; then
+                ffmpeg_ver=""
+                IFS=$' \t' read -r _ _ ffmpeg_ver _ <<< "$ffmpeg_line" || true
+                ffmpeg_ver="${ffmpeg_ver:-$ffmpeg_line}"
+                log_success "ffmpeg $ffmpeg_ver found"
+                HAS_FFMPEG=true
+            else
+                log_warn "ffmpeg on PATH is not usable — will attempt installation"
+                need_ffmpeg=true
+            fi
+        else
+            log_warn "ffmpeg on PATH is not usable — will attempt installation"
+            need_ffmpeg=true
+        fi
     else
         need_ffmpeg=true
     fi
@@ -950,6 +1004,11 @@ check_venv_deps_satisfied() {
     return 0
 }
 
+can_rebuild_venv() {
+    # A failed dependency check alone does not identify a virtual environment.
+    [ -d venv ] && [ ! -L venv ] && [ -f venv/pyvenv.cfg ] && [ ! -L venv/pyvenv.cfg ]
+}
+
 # ============================================================================
 # Installation
 # ============================================================================
@@ -979,10 +1038,14 @@ clone_repo() {
                 autostash_ref="$(git stash list -1 --format=%H --grep-reflog="$stash_name$")"
             fi
 
-            git fetch origin
-            git checkout "$BRANCH"
-            local pull_status=0
-            git pull --ff-only origin "$BRANCH" || pull_status=$?
+            local update_status=0
+            git fetch origin || update_status=$?
+            if [ "$update_status" -eq 0 ]; then
+                git checkout "$BRANCH" || update_status=$?
+            fi
+            if [ "$update_status" -eq 0 ]; then
+                git pull --ff-only origin "$BRANCH" || update_status=$?
+            fi
 
             # Checkout may already have changed the manifest even if pull
             # failed. Record it before a conflicting stash can abort the update.
@@ -991,12 +1054,18 @@ clone_repo() {
                 if [ "$DISTRO" = "termux" ]; then
                     inputs+=(constraints-termux.txt)
                 fi
-                if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}"; then
+                # A retry marker must not be the first write into an unrelated directory.
+                if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}" &&
+                    { can_rebuild_venv || check_venv_deps_satisfied; }; then
                     mkdir -p venv/.hermes-deps-pending
                 fi
             fi
-            if [ "$pull_status" -ne 0 ]; then
-                return "$pull_status"
+            if [ "$update_status" -ne 0 ]; then
+                if [ -n "$autostash_ref" ]; then
+                    log_warn "Update failed; your local changes are preserved in git stash."
+                    log_info "Restore manually with git stash apply --index $autostash_ref"
+                fi
+                return "$update_status"
             fi
 
             if [ -n "$autostash_ref" ]; then
@@ -1022,7 +1091,8 @@ clone_repo() {
 
                 if [ "$restore_now" = "yes" ]; then
                     log_info "Restoring local changes..."
-                    if git stash apply "$autostash_ref"; then
+                    # The index can contain edits absent from the working tree.
+                    if git stash apply --index "$autostash_ref"; then
                         local autostash_selector
                         autostash_selector="$(git stash list --format='%gd %H' |
                             awk -v oid="$autostash_ref" '$2 == oid { print $1; exit }')"
@@ -1032,16 +1102,16 @@ clone_repo() {
                             log_warn "The restored autostash is no longer listed; other stashes were left unchanged."
                         fi
                         log_warn "Local changes were restored on top of the updated codebase."
-                        log_warn "Review git diff / git status if Hermes behaves unexpectedly."
+                        log_warn "Review git status, git diff and git diff --cached if Hermes behaves unexpectedly."
                     else
                         log_error "Update succeeded, but restoring local changes failed. Your changes are still preserved in git stash."
-                        log_info "Resolve manually with: git stash apply $autostash_ref"
+                        log_info "Check git status and resolve conflicts before retrying git stash apply --index $autostash_ref"
                         exit 1
                     fi
                 else
                     log_info "Skipped restoring local changes."
                     log_info "Your changes are still preserved in git stash."
-                    log_info "Restore manually with: git stash apply $autostash_ref"
+                    log_info "Restore manually with git stash apply --index $autostash_ref"
                 fi
             fi
         else
@@ -1086,35 +1156,29 @@ setup_venv() {
         return 0
     fi
 
+    if [ -d venv ] && check_venv_deps_satisfied; then
+        log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
+        VENV_DEPS_OK=true
+        return 0
+    fi
+
+    if [ -e venv ] || [ -L venv ]; then
+        if ! can_rebuild_venv; then
+            log_error "Refusing to replace $INSTALL_DIR/venv. Move it aside or choose another --dir."
+            return 1
+        fi
+        log_info "Virtual environment exists but dependencies need updating, recreating..."
+        rm -rf venv
+    fi
+
     if [ "$DISTRO" = "termux" ]; then
         log_info "Creating virtual environment with Termux Python..."
-
-        if [ -d "venv" ]; then
-            if check_venv_deps_satisfied; then
-                log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
-                VENV_DEPS_OK=true
-                return 0
-            fi
-            log_info "Virtual environment exists but dependencies need updating, recreating..."
-            rm -rf venv
-        fi
-
         "$PYTHON_PATH" -m venv venv
         log_success "Virtual environment ready ($(./venv/bin/python --version 2>/dev/null))"
         return 0
     fi
 
     log_info "Creating virtual environment with Python $PYTHON_VERSION..."
-
-    if [ -d "venv" ]; then
-        if check_venv_deps_satisfied; then
-            log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
-            VENV_DEPS_OK=true
-            return 0
-        fi
-        log_info "Virtual environment exists but dependencies need updating, recreating..."
-        rm -rf venv
-    fi
 
     # Use uv venv for faster creation (no pip bootstrap overhead)
     # --seed installs pip/setuptools/wheel so the pip fallback path works if uv pip fails
@@ -1407,7 +1471,7 @@ setup_path() {
         PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
 
         for SHELL_CONFIG in "${SHELL_CONFIGS[@]}"; do
-            if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE 'PATH=.*\.local/bin'; then
+            if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])PATH=[^#;&|]*/\.local/bin/?($|\\$|[:;"'\''[:space:]&#|)$])'; then
                 echo "" >> "$SHELL_CONFIG"
                 echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$SHELL_CONFIG"
                 if [ "$SHELL_CONFIG" = "$bash_login_extra" ]; then
@@ -1426,7 +1490,7 @@ setup_path() {
 
         # fish uses fish_add_path instead of export PATH=...
         if [ "$IS_FISH" = "true" ]; then
-            if ! grep -q 'fish_add_path.*\.local/bin' "$FISH_CONFIG" 2>/dev/null; then
+            if ! grep -v '^[[:space:]]*#' "$FISH_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])fish_add_path[[:space:]]+[^#;&|]*/\.local/bin/?($|\\$|["'\''[:space:];&#|)$])'; then
                 echo "" >> "$FISH_CONFIG"
                 echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$FISH_CONFIG"
                 echo 'fish_add_path "$HOME/.local/bin"' >> "$FISH_CONFIG"
@@ -1650,14 +1714,17 @@ install_node_deps() {
         export PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
         log_info "Using Playwright mirror: $PLAYWRIGHT_DOWNLOAD_HOST"
         log_info "Installing browser engine (Playwright Chromium)..."
+        local playwright_ok=false
         case "$DISTRO" in
             ubuntu|debian|raspbian|pop|linuxmint|elementary|zorin|kali|parrot)
                 log_info "Playwright may request sudo to install browser system dependencies (shared libraries)."
                 log_info "This is standard Playwright setup — Hermes itself does not require root access."
-                cd "$INSTALL_DIR" && npx --yes playwright install --with-deps chromium 2>/dev/null || {
+                if cd "$INSTALL_DIR" && npx --yes playwright install --with-deps chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
                     log_warn "Playwright browser installation failed — browser tools will not work."
                     log_warn "Try running manually: cd $INSTALL_DIR && npx --yes playwright install --with-deps chromium"
-                }
+                fi
                 ;;
             arch|manjaro)
                 if command -v pacman &> /dev/null; then
@@ -1673,36 +1740,48 @@ install_node_deps() {
                         log_warn "  sudo pacman -S nss atk at-spi2-core cups libdrm libxkbcommon mesa pango cairo alsa-lib"
                     fi
                 fi
-                cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null || {
+                if cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
                     log_warn "Playwright browser installation failed — browser tools will not work."
-                }
+                fi
                 ;;
             fedora|rhel|centos|rocky|alma|alinux)
                 log_warn "Playwright does not support automatic dependency installation on RPM-based systems."
                 log_info "Install Chromium system dependencies manually before using browser tools:"
                 log_info "  sudo dnf install nss atk at-spi2-core cups-libs libdrm libxkbcommon mesa-libgbm pango cairo alsa-lib"
-                cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null || {
+                if cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
                     log_warn "Playwright browser installation failed — install dependencies above and retry."
                     log_info "Retry: export PLAYWRIGHT_DOWNLOAD_HOST=$PLAYWRIGHT_DOWNLOAD_HOST && cd $INSTALL_DIR && npx --yes playwright install chromium"
-                }
+                fi
                 ;;
             opensuse*|sles)
                 log_warn "Playwright does not support automatic dependency installation on zypper-based systems."
                 log_info "Install Chromium system dependencies manually before using browser tools:"
                 log_info "  sudo zypper install mozilla-nss libatk-1_0-0 at-spi2-core cups-libs libdrm2 libxkbcommon0 Mesa-libgbm1 pango cairo libasound2"
-                cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null || {
+                if cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
                     log_warn "Playwright browser installation failed — install dependencies above and retry."
-                }
+                fi
                 ;;
             *)
                 log_warn "Playwright does not support automatic dependency installation on $DISTRO."
                 log_info "Install Chromium/browser system dependencies for your distribution, then run:"
                 log_info "  cd $INSTALL_DIR && npx --yes playwright install chromium"
                 log_info "Browser tools will not work until dependencies are installed."
-                cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null || true
+                if cd "$INSTALL_DIR" && npx --yes playwright install chromium 2>/dev/null; then
+                    playwright_ok=true
+                else
+                    log_warn "Playwright browser installation failed (run 'npx playwright install chromium' manually later)"
+                fi
                 ;;
         esac
-        log_success "Browser engine setup complete"
+        if [ "$playwright_ok" = true ]; then
+            log_success "Browser engine setup complete"
+        fi
     fi
 
     # Install TUI dependencies

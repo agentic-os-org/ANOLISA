@@ -110,6 +110,21 @@ CLI 缺失会在依赖预检阶段退出，模型预检和配置修改都不会�
 
 ## 内核开发环境搭建
 
+在 Debian 或 Ubuntu 上，从仓库根目录运行以下命令，准备内核模块开发环境。
+安装脚本会更新 apt 软件包索引，并安装与运行内核匹配的头文件。
+
+```bash
+sudo bash src/os-skills/devops/kernel-dev/scripts/install-deps.sh
+bash src/os-skills/devops/kernel-dev/scripts/check-env.sh
+```
+
+检查脚本使用 `dpkg-query` 查询软件包，成功时显示 `All dependencies are installed!`。
+如果 dpkg 未报告错误，检查脚本会识别已安装且锁定版本的软件包。无需解除锁定。
+如果 apt 找不到匹配的头文件，请从内核提供方获取。编译模块前，再次运行检查脚本。
+
+编译上游内核时，`build-kernel.sh upstream` 会自行安装编译依赖。
+软件包索引更新或安装失败时，脚本会在编译前退出。SRPM 流程需要 Alinux4。
+
 在 Alinux4 上，从源码检出目录运行内核开发环境搭建脚本：
 
 ```bash

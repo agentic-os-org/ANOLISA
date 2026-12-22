@@ -40,11 +40,13 @@ import json
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 from report_formatting import (
     build_table as build_table,
     col_widths as col_widths,
+    count_passed_tasks,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
@@ -135,6 +137,61 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
     return reports
 
 
+def write_summary(
+    path: str,
+    output: str,
+    newline: str | None,
+    sources: list[Path],
+    parser: argparse.ArgumentParser,
+) -> None:
+    """Publish a regular file only after the complete stream has closed."""
+    # Keep the original path for the OS checks (including a trailing slash).
+    try:
+        destination = os.stat(path)
+    except FileNotFoundError:
+        parent, name = os.path.split(path)
+        if not name or name in (".", "..") or os.path.islink(path):
+            raise
+        target = Path(parent).resolve(strict=True) / name
+        destination = None
+    else:
+        # Require write access as before, and stream directly to pipes/devices.
+        with open(path, "a", encoding="utf-8", newline=newline) as stream:
+            destination = os.fstat(stream.fileno())
+            if not stat.S_ISREG(destination.st_mode):
+                stream.write(output)
+                return
+            for source in sources:
+                if os.path.samestat(destination, source.stat()):
+                    parser.error(f"--output would overwrite input file {source}")
+
+        # Follow an output symlink without replacing the link itself.
+        target = Path(path).resolve(strict=True)
+        if destination.st_nlink > 1:
+            parser.error("--output has multiple hard links; choose a separate file")
+        if not os.path.samestat(destination, target.stat()):
+            parser.error("--output resolves to a different file")
+
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline=newline,
+            dir=target.parent,
+            prefix=".summary-",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(output)
+        if destination is not None:
+            temporary.chmod(destination.st_mode & 0o777)
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Summarize batch evaluation results.")
     parser.add_argument("--input", "-i", default=None,
@@ -171,7 +228,7 @@ def main():
         output = render_table(rows)
         # Summary stats for table mode
         total_tasks = len(data)
-        passed_tasks = sum(1 for t in data if t.get("avg_passed"))
+        passed_tasks = count_passed_tasks(data)
         total_trials = sum(len(t.get("trials", [])) for t in data)
         passed_trials = sum(
             sum(1 for tr in t.get("trials", []) if tr.get("passed"))
@@ -185,20 +242,8 @@ def main():
         output += f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct:.1f}%)\n"
 
     if args.output:
-        # Open without truncating, then check the actual file we will write.
-        with open(
-            args.output,
-            "a",
-            encoding="utf-8",
-            newline="" if args.format == "csv" else None,
-        ) as f:
-            destination = os.fstat(f.fileno())
-            if stat.S_ISREG(destination.st_mode):
-                for source in sources:
-                    if os.path.samestat(destination, source.stat()):
-                        parser.error(f"--output would overwrite input file {source}")
-                f.truncate(0)
-            f.write(output)
+        newline = "" if args.format == "csv" else None
+        write_summary(args.output, output, newline, sources, parser)
         print(f"Written to {args.output}")
     elif args.format == "csv":
         # csv.writer already terminated every record, including the last.

@@ -154,7 +154,8 @@ def discover_tasks(tasks_dir: str, tag: str = None, range_str: str = None,
         filtered = []
         for d in task_dirs:
             td = load_task_yaml(os.path.join(d, "task.yaml"))
-            if tag in td.get("tags", []):
+            tags = td.get("tags")
+            if isinstance(tags, list) and tag in tags:
                 filtered.append(d)
         task_dirs = filtered
 

@@ -706,7 +706,11 @@ fn broken_mappings_keep_admitted_scopes_pending_without_starting_discovery() {
         .unwrap();
 
     let reason = "invalid agent-types.json";
-    let paused = PapService::new(repo).with_automatic_scopes(Err(reason.into()), SELECTORS, || {});
+    let paused = PapService::new(repo).with_automatic_scopes(
+        Err::<BTreeMap<_, _>, _>(reason.into()),
+        SELECTORS,
+        || {},
+    );
     paused.recover_scopes().unwrap();
     paused.sweep_deleting_scopes().unwrap();
     assert_eq!(paused.get_scope(&admitted.scope_id).unwrap(), admitted);

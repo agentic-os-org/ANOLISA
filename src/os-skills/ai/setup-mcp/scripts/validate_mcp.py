@@ -486,6 +486,48 @@ def check(config_path):
     sys.exit(0 if ok else 1)
 
 
+def _check_header_syntax(name: str, headers: dict) -> bool:
+    """Check remote header names and values as Copilot Shell's fetch() does.
+
+    Report entries by position. A pasted "Authorization: Bearer ..." line can
+    put the secret in the name, so neither side of an entry is printed.
+    """
+    ok = True
+    for index, (key, value) in enumerate(headers.items(), 1):
+        # Names are sent as written: $VAR is expanded only in values.
+        if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key):
+            print(
+                f"ERROR: [{name}] headers entry {index} has an invalid name; "
+                "use only letters, digits and !#$%&'*+-.^_`|~ "
+                "(no spaces or colon)",
+                file=sys.stderr,
+            )
+            ok = False
+        if not isinstance(value, str):
+            continue
+        # A variable's name is not sent. Leave a stand-in, so that a line
+        # break next to the variable still counts as inside the value.
+        literal = re.sub(
+            r"\$(?:[0-9A-Za-z_]+|\{[^}\x00-\x1f\x7f]+\})", "x", value
+        )
+        # fetch() trims these at both ends. It accepts tabs and Latin-1 inside.
+        # NUL is left out: #13688 covers it for env and headers together.
+        if re.search(
+            r"[\x01-\x08\x0a-\x1f\x7f]|[^\x00-\xff]", literal.strip("\t\n\r ")
+        ):
+            print(
+                f"ERROR: [{name}] headers entry {index} has an invalid value; "
+                "remove line breaks, control characters and characters "
+                "outside Latin-1",
+                file=sys.stderr,
+            )
+            ok = False
+    return ok
+
+
+_RUNTIME_VARIABLE = r"\$(?:\w+|\{[^}]+\})"
+
+
 def _valid_remote_address(value: str) -> bool:
     """Check the literal HTTP(S) endpoint without resolving or contacting it."""
     if re.search(r"[\x00-\x1f\x7f]", value):
@@ -495,7 +537,7 @@ def _valid_remote_address(value: str) -> bool:
     # supply the entire URL. Use stand-ins for host and port variables so
     # a placeholder in a query cannot hide a malformed literal address.
     value = value.strip()
-    variable = r"\$(?:\w+|\{[^}]+\})"
+    variable = _RUNTIME_VARIABLE
     if re.match(variable, value):
         return True
     value = re.sub(r"\[" + variable + r"\]", "[::1]", value)
@@ -511,6 +553,48 @@ def _valid_remote_address(value: str) -> bool:
         parts.scheme in ("http", "https")
         and bool(parts.hostname)
         and not re.search(r"[\s\\]", parts.netloc)
+    )
+
+
+def _has_invalid_ipv4_host(value: str) -> bool:
+    """Tell whether Node's URL parser would reject the host as a bad IPv4 address.
+
+    A host whose last label is a number is always read as IPv4 there. Short,
+    octal and hexadecimal forms such as 127.1 are valid. Hosts that need a
+    runtime variable or decoding are left alone.
+    """
+    try:
+        parts = urlsplit(re.sub(_RUNTIME_VARIABLE, "$", value.strip()))
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    if "[" in parts.netloc or not host.isascii() or re.search(r"[$%]", host):
+        return False
+
+    labels = host.split(".")
+    if len(labels) > 1 and not labels[-1]:
+        labels.pop()
+    if not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]):
+        return False
+    if len(labels) > 4:
+        return True
+    numbers = []
+    for label in labels:
+        # Ten decimal digits already exceed the largest IPv4 address.
+        match = re.fullmatch(r"0x([0-9a-f]*)|0([0-7]*)|([1-9][0-9]{0,9})", label)
+        if not match:
+            return True
+        hexadecimal, octal, decimal = match.groups()
+        if decimal:
+            numbers.append(int(decimal))
+        elif octal is not None:
+            numbers.append(int(octal or "0", 8))
+        else:
+            numbers.append(int(hexadecimal or "0", 16))
+    # The last number fills every byte that the earlier ones leave open.
+    return (
+        any(number > 255 for number in numbers[:-1])
+        or numbers[-1] >= 256 ** (5 - len(numbers))
     )
 
 
@@ -543,6 +627,19 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
             ):
                 print(f"ERROR: [{name}] args must not contain NUL", file=sys.stderr)
                 ok = False
+            # Copilot Shell hands cwd to Node's spawn, which throws for any
+            # other type or a NUL. null and "" start in the current directory
+            # there, as when cwd is left out, so they stay valid.
+            cwd = cfg.get("cwd")
+            if cwd is not None and not isinstance(cwd, str):
+                print(
+                    f"ERROR: [{name}] cwd must be a string (got {type(cwd).__name__})",
+                    file=sys.stderr,
+                )
+                ok = False
+            elif isinstance(cwd, str) and "\x00" in cwd:
+                print(f"ERROR: [{name}] cwd must not contain NUL", file=sys.stderr)
+                ok = False
         for field in has:
             value = cfg[field]
             if not isinstance(value, str) or not value.strip():
@@ -559,6 +656,18 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                     file=sys.stderr,
                 )
                 ok = False
+            elif field in ("httpUrl", "url") and _has_invalid_ipv4_host(value):
+                print(
+                    f"ERROR: [{name}] {field} has an invalid IPv4 address; each "
+                    "part must be 0-255, and a colon must separate the port",
+                    file=sys.stderr,
+                )
+                ok = False
+
+        if has in (["httpUrl"], ["url"]):
+            headers = cfg.get("headers")
+            if isinstance(headers, dict) and not _check_header_syntax(name, headers):
+                ok = False
 
         if check_args and has == ["command"] and "args" in cfg:
             args = cfg["args"]
@@ -567,6 +676,15 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
             ):
                 print(
                     f"ERROR: [{name}] args must be an array of strings", file=sys.stderr
+                )
+                ok = False
+
+        for field in ("env", "headers"):
+            if field in cfg and not isinstance(cfg[field], dict):
+                print(
+                    f"ERROR: [{name}] {field} must be a JSON object "
+                    f"(got {type(cfg[field]).__name__})",
+                    file=sys.stderr,
                 )
                 ok = False
 
@@ -597,7 +715,8 @@ def main():
 
 
 if __name__ == "__main__":
-    # Preserve the host error policy while changing only the report encoding.
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors=sys.stdout.errors)
+    # Callers decode both pipes as UTF-8. Preserve each stream's error policy.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
     main()

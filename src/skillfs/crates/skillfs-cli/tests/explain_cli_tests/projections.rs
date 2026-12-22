@@ -57,6 +57,23 @@ fn offline_projection_does_not_hold_a_descriptor_per_skill() {
 }
 
 #[test]
+fn package_blocker_reports_the_rejection_after_a_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let package = root.join("pkg");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("plugin.json"), r#"{"name":"abc","mystery":1}"#).unwrap();
+    let path = configure(root, &[], &format!("[[packages]]\nroot = {package:?}\n"));
+    let result = report(root, &path, &[], 1);
+    assert_eq!(result["phase"], "package_loading");
+    let blocker = result["blocker"].as_str().unwrap();
+    assert!(
+        blocker.ends_with("missing or unsupported manifest schema"),
+        "{blocker}"
+    );
+}
+
+#[test]
 fn projections_require_an_unclaimed_valid_skill_name() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -86,6 +103,32 @@ fn projections_require_an_unclaimed_valid_skill_name() {
     let r = report(root, &path, &[], 0);
     assert_eq!(r["skills"].as_array().unwrap().len(), 1);
     assert_eq!(named(&r, "demo")["selected"]["package_id"], "a");
+}
+
+#[test]
+fn managed_projection_reports_its_origin_with_zero_or_one_legacy_source() {
+    if !live_fuse_available() {
+        return;
+    }
+    for count in [1, 0] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let sources = [root.join("legacy")];
+        skill(&sources[0], "ordinary", VALID);
+        let path = configure(
+            root,
+            &sources[..count],
+            &package(root, "reports", &["demo"]),
+        );
+        let mount = root.join("new-mount");
+        let _stop = StopMount(root, &mount);
+        start_mount(root, &path);
+        let live = runtime_report(root, "demo", 0);
+        assert_eq!(live["status"], "available");
+        assert_eq!(live["selected"]["package_id"], "reports");
+        assert_eq!(live["selected"]["version"], "1.2");
+        assert_eq!(live["effective_default"], true);
+    }
 }
 
 #[test]
@@ -201,6 +244,46 @@ fn replacing_a_skill_directory_hides_both_views_until_remount() {
             .unwrap()
             .contains("Updated companion")
     );
+}
+
+#[test]
+fn open_package_documents_survive_an_escaping_replacement() -> std::io::Result<()> {
+    use std::io::{ErrorKind::NotFound, read_to_string};
+
+    if !live_fuse_available() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir_in("/tmp")?;
+    let root = temp.path();
+    let config = configure(root, &[], &package(root, "reports", &["demo"]));
+    let mount = root.join("new-mount");
+    let _stop = StopMount(root, &mount);
+    start_mount(root, &config);
+
+    let source = root.join("reports/skills/demo/SKILL.md");
+    let original = fs::read_to_string(&source)?;
+    let outside = root.join("outside");
+    fs::write(&outside, "outside")?;
+    for dir in ["plugins/reports/skills/demo", "skills/demo"] {
+        let path = mount.join(dir).join("SKILL.md");
+        let first = fs::File::open(&path)?;
+        fs::write(&source, "short")?;
+        let second = fs::File::open(&path)?;
+        assert_eq!(fs::metadata(&path)?.len(), 5);
+        fs::remove_file(&source)?;
+        symlink(&outside, &source)?;
+
+        // Readers such as cat call fstat before the first read.
+        for (file, expected) in [(&first, original.as_str()), (&second, "short")] {
+            assert!(file.metadata()?.len() >= expected.len() as u64);
+            assert_eq!(read_to_string(file)?, expected);
+        }
+        assert_eq!(fs::metadata(&path).unwrap_err().kind(), NotFound);
+        assert_eq!(fs::File::open(&path).unwrap_err().kind(), NotFound);
+        fs::remove_file(&source)?;
+        fs::write(&source, &original)?;
+    }
+    Ok(())
 }
 
 #[test]

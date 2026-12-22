@@ -16,13 +16,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from pathlib import Path
 
 from swe_runner.common.models import SWEInstance
 
-
-_DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+_DOMAIN_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\Z")
 
 
 def safe_docker_name(name: str) -> str:
@@ -56,6 +56,17 @@ def get_docker_image_name(instance: SWEInstance) -> str:
     return f"swebench/sweb.eval.x86_64.{docker_compatible_id}:latest".lower()
 
 
+def _is_valid_port(port_part: str) -> bool:
+    """Return whether *port_part* is a canonical ASCII decimal TCP port (1..65535)."""
+    return (
+        1 <= len(port_part) <= 5
+        and not port_part.startswith("0")
+        and port_part.isascii()
+        and port_part.isdigit()
+        and 1 <= int(port_part) <= 65535
+    )
+
+
 def _is_valid_registry_host(host: str) -> bool:
     if not host or host in (".", ".."):
         return False
@@ -63,7 +74,13 @@ def _is_valid_registry_host(host: str) -> bool:
         return True
     if host.startswith("[") and host.endswith("]"):
         inner = host[1:-1]
-        return bool(inner) and ":" in inner and all(ch in "0123456789abcdefABCDEF:." for ch in inner)
+        if not inner or "%" in inner:
+            return False
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return False
+        return True
     if "." not in host:
         return bool(_DOMAIN_LABEL_RE.match(host))
     labels = host.split(".")
@@ -90,17 +107,13 @@ def image_has_registry(image_name: str) -> bool:
         if not rest.startswith(":"):
             return False
         port_part = rest[1:]
-        return (
-            _is_valid_registry_host(host_part)
-            and port_part.isdigit()
-            and 1 <= int(port_part) <= 65535
-        )
+        return _is_valid_registry_host(host_part) and _is_valid_port(port_part)
 
     if ":" in first_component:
         if first_component.count(":") != 1:
             return False
         host_part, port_part = first_component.split(":", 1)
-        if not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
+        if not _is_valid_port(port_part):
             return False
         return _is_valid_registry_host(host_part)
 
@@ -114,7 +127,7 @@ def image_has_registry(image_name: str) -> bool:
 def build_pull_image_name(image_name: str, pull_registry: str | None) -> str:
     """Return the image reference used for docker pull."""
     image = image_name.strip()
-    if not pull_registry:
+    if not image or not pull_registry:
         return image
 
     normalized_registry = pull_registry.strip().strip("/")

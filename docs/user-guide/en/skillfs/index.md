@@ -227,6 +227,11 @@ The view is exposed at `/mnt/skillfs/skills`, and discovery advertises mounted
 paths. The existing directory-name identity is retained; this does not implement
 OpenClaw's frontmatter-name precedence rules.
 
+Use regular files for `--config` and `skillfs-views.toml`. A symbolic link to
+a regular file also works. SkillFS rejects a named pipe without waiting for a writer.
+If you pipe configuration to `--config /dev/stdin` or use shell process
+substitution (`<(…)`), save the configuration to a regular file first.
+
 Supply `mountpoint` and at least one source or package. Use absolute paths
 (no `~` or environment expansion). Sources must exist and be
 readable; canonical duplicate roots are removed, preserving order. Sources and
@@ -415,6 +420,9 @@ argument parsing still emit the report, provided stdout can be written.
 | `skills[].effective_default`, `default_reason` | Boolean membership or `"unknown"`, plus the reason below |
 | `skills[].configured_views`, `secondary_views` | All configured/secondary view names in configuration order, or `null` while unknown |
 
+If validation rejects a package, `blocker` includes the first `reject-plugin`
+message. Run `skillfs validate --package DIR --format json` to see all diagnostics.
+
 For a projection, `selected.source` is the canonical package root. Both
 configuration and supported runtime reports include `selected.package_id`
 and the declared `selected.version` when present. Skills available only in
@@ -431,8 +439,8 @@ It does not infer whether an undiscovered name was missing or ignored.
 Views status is `unknown` until that phase runs, then `absent`, `loaded`, or
 `invalid_or_unreadable`. Only genuine absence selects the existing no-views
 behavior. Malformed files, permission failures and dangling views symlinks make
-membership unknown and return exit 1 while preserving source evidence. This
-stricter diagnostic does not change the existing mount acceptance behavior.
+membership unknown. The report retains the source evidence and the command
+exits with status 1. The same errors prevent a new mount.
 Only the first source's file contributes; later files are never fallback views.
 
 | `default_reason` | Effective default membership |
@@ -501,9 +509,12 @@ their corresponding `SKILL.md` paths in `path`). After reversing `sources`,
 
 #### Inspect the running mount
 
-For a Linux `--managed` mount with at least two distinct configured sources,
-query one exact skill name as the mounting user, in the same mount namespace
-and with the same runtime directory:
+Use a Linux `--managed` mount with at least two distinct sources or at least
+one `[[packages]]` entry. For package mounts with fewer than two sources,
+start the mount and run the query with a build whose `skillfs explain --help`
+mentions package support.
+Query one exact skill name as the mounting user, in the same mount namespace
+and with the same runtime directory.
 
 ```bash
 skillfs explain --mountpoint /mnt/skillfs --skill demo
@@ -516,8 +527,8 @@ inside the mount can still wait for the worker.
 
 If A and B both provide `demo`, changing the TOML order to put B first can
 make `--config` select B while the existing mount continues to serve A.
-The runtime report uses the read-only worker's observed source selections and
-the default `/skills` listing produced from its loaded views at FUSE startup.
+The report shows the worker's source selections and default `/skills` listing
+at FUSE startup. Later changes to the source do not update the report.
 A secondary skill can still be read by its known path.
 If the winning `SKILL.md` is moved after startup, the report can still show
 `selected` and the directory can still list the skill while opening its
@@ -606,6 +617,12 @@ The command validates Agent Plugins 1.0 manifests, discovers valid skills and
 MCP server configurations, and reports diagnostics. It runs offline and leaves
 the package files untouched. MCP validation checks configuration without
 starting servers or connecting to endpoints.
+
+SkillFS reports `skip-skill` for a link under `skills/` that resolves to
+`skills/` or one of its ancestors. It also reports a missing `SKILL.md` in
+an empty direct child directory with a UTF-8 name. A nonempty directory
+without `SKILL.md` can hold shared resources, so SkillFS ignores it.
+Valid sibling skills remain available.
 
 For stdio servers, each `env` key must be nonempty and must exclude `=` and NUL.
 SkillFS reserves `PLUGIN_ROOT` and `PLUGIN_DATA`. If a key violates these rules,
@@ -732,6 +749,12 @@ Reading `docs/soft-skills/communication/SKILL.md` adds no calls. Counts
 estimate usage from requests, even if a read later fails. The script shipped
 with v0.6.1 only checks shell commands.
 
+For JSON export with the script in this source tree, set `--output` to a
+separate report file. The script replaces an existing report but rejects
+`openclaw.json`, session logs and links to those inputs, including a hard
+link to a log rotated during the scan. If the script reports a conflict,
+choose a different output file and run it again.
+
 For copilot-shell chat logs, `skill_usage_from_chat_logs.py` ranks skills by
 decreasing call count, then by ascending name before applying `--top N`
 (default: 50). The optional `--all-tools` list uses the same rule separately.
@@ -757,6 +780,10 @@ description = "Additional skills accessible through skill-discover"
 skills = ["apple-notes", "blogwatcher"]
 ```
 
+Use only `view` at the top level. Each `[[view]]` accepts `name`, `default`,
+`description` and `skills`. If a key is unknown, `skillfs mount` fails.
+Correct or remove the key before you mount the source.
+
 The default view appears directly in the mounted skill view. Secondary views
 are listed by the virtual `skill-discover` skill, whose `SKILL.md` includes the
 skill names and source paths. When security activation is enabled,
@@ -772,7 +799,8 @@ Hermes reserves the top-level name `skill-discover` for the generated
 `SKILL.md`. If a physical category has this name, its contents are hidden
 from discovery and direct reads through the mount. Rename the category
 in the source and remount to expose its Skills.
-The reserved `.skill-meta` directory stays hidden.
+The reserved `.skill-meta` directory stays hidden from ordinary callers.
+A direct `stat` on this directory returns `ENOENT`, including at the skills root.
 
 Skills not assigned to any view are included in the effective default view
 in memory. Mounting does not rewrite `skillfs-views.toml`; edit it explicitly
@@ -791,6 +819,11 @@ to persist assignments and remount to apply changed view configuration.
 | Read or create a symlink | The target must be relative. Leading `..` steps may ascend within the skill. A `..` after a named component is rejected because that component can itself be a symlink. This applies to pre-existing links too. |
 | Create a hardlink | Restricted to ordinary files within the same skill |
 | `user.*` xattr | Conservative passthrough on ordinary paths |
+
+In the flat layout, use a skill directory name that does not start with a dot.
+SkillFS rejects a leading dot on creation or rename because discovery skips
+these directories. Configured installer staging roots are an exception.
+Ordinary file and directory names inside a skill can still start with a dot.
 
 Installer staging and pending-install roots must be directories. When reading mounted files or listing a staging directory, the daemon follows no directory links beneath the configured source. Discovery also requires `_category.yaml` to be a regular file and uses the directory name if the metadata is unavailable.
 
@@ -1092,6 +1125,10 @@ Agent or installer writes through SkillFS
   -> the skill becomes live, fallback, or hidden
 ```
 
+In `.skill-meta/activation.json`, set a snapshot `target` to
+`.skill-meta/versions/<version>.snapshot`. SkillFS hides the skill if the
+path contains a `.` or `..` component, a repeated slash, or a trailing slash.
+
 `--activation-reload-mode poll` requires `--notify-socket` or
 `--activation-events-log`, because SkillFS needs a trigger source for polling.
 
@@ -1336,10 +1373,16 @@ notify source such as `--notify-socket` or `--activation-events-log`.
 daemon-driven activation flows. Give these options the path to the actual log
 file. If the final name is a symbolic link, the writer refuses to open it and
 mount startup fails. The global `--log-file` option applies the same filename
-rule to process logs. If opening that file fails, the CLI reports the error
-and continues logging to stderr.
+rule to process logs.
 
-These three writers keep their files open. After rename-based rotation, restart
+Use regular files for `--audit-log`, `--activation-events-log`, `--events-log`,
+`--log-file`, and `--pid-file`. A named pipe causes `skillfs mount` to exit
+with status 1, even when a reader is connected. For other errors opening
+the process log, the CLI reports the error and continues logging to stderr.
+SkillFS rejects `--audit-log /dev/null`. To disable audit logging, omit
+`--audit-log` and remove `audit.log_path` from the security configuration.
+
+The log writers keep their files open. After rename-based rotation, restart
 the logging process or remount so it opens the replacement file. For process
 logs, you can also omit `--log-file` and collect stderr.
 
@@ -1387,7 +1430,7 @@ shares the same file for compatibility.
 | `--notify-auth-key-file <PATH>` | Mutually authenticate notify connections with an owner-only shared key file |
 | `--activation-events-log <PATH>` | Write activation protocol events as JSONL |
 | `--audit-log <PATH>` | Write filesystem audit events as JSONL |
-| `--audit-queue-capacity <N>` | Queue size for the audit writer thread; `0` uses the built-in default, and it only applies with `--audit-log` |
+| `--audit-queue-capacity <N>` | Set the audit queue size to 1–65536 events. Use `0` for the default of 1024. Only `--audit-log` uses this queue. |
 | `--events-log <PATH>` | Write legacy security decision events as JSONL; only applies with `--security --decision-command` |
 | `--control-socket <PATH>` | Override the control socket endpoint (default for executable mode: `/run/user/<uid>/skillfs/control.sock`) |
 | `--trusted-peer-exe <PATH>` | Pin the trusted control socket peer (enables the control plane on the default endpoint if no path is given) |

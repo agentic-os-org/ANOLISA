@@ -134,6 +134,14 @@ anolisa update self
 anolisa update --check
 ```
 
+For a short login message on an RPM system, run
+`anolisa --install-mode system update --check --motd`. The message appears
+when a package has an update or ANOLISA must reconcile its RPM records.
+Missing default components alone produce no message. Run
+`anolisa --install-mode system update --check` to see missing components
+and check errors. Use the same `--target` and `--prefix` values as the
+login check if it specifies them.
+
 `update all` does not update the CLI binary. Delegated members are merged into
 one native transaction where possible; each component keeps its own recovery
 journal and record. If you are upgrading a Linux host that previously ran
@@ -411,6 +419,12 @@ unit. `status` reports the collection state and the named-reporting link id.
 `link` and `unlink` attach or remove the named-reporting link and its cached
 identity. When the systemd manager is unavailable, `enable` falls back to
 starting the uploader directly and reports it as a warning.
+
+When ANOLISA prepares the ops channel on Linux, it sets mode `0666` on
+each managed JSONL file in `/var/log/anolisa/sls/ops/`. This restores
+write access for components that run without root privileges and preserves
+existing records. Each log must be a regular file with one hard link.
+ANOLISA rejects symbolic links.
 
 #### Resident worker
 

@@ -56,9 +56,18 @@ def test_default_grouped_output_stays_available(
     assert "Grand total: 3 tasks" in output
 
 
+@pytest.mark.parametrize("quoted_keys", [False, True])
 def test_json_inventory_uses_custom_root_and_metadata(
-    tasks: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tasks: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    quoted_keys: bool,
 ) -> None:
+    if quoted_keys:
+        (tasks / "directory-alpha" / "task.yaml").write_text(
+            '"task_id": T002\n\'difficulty\': hard\n"task_name": 邮件整理\n',
+            encoding="utf-8",
+        )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -110,6 +119,7 @@ def test_names_inventory_selects_exact_directory_names(
         ("category", "'\"bar\"'", '"bar"'),
         ("task_name", "Plain title'", "Plain title'"),
         ("category", "'Single quoted'", "Single quoted"),
+        ("task_name", "'Alice''s inbox'", "Alice's inbox"),
         ("task_name", '"Double quoted"', "Double quoted"),
         ("task_name", '"Foo # one\'" # comment', "Foo # one'"),
     ],

@@ -190,8 +190,11 @@ Runtime rules:
 
 > [!IMPORTANT]
 > Start the dedicated host in its own process group with `setsid python native_host.py`.
-> AW rejects hosts without their own process group before readiness, and sends
-> `SIGKILL` to that process group if SDK cancellation cannot be acknowledged.
+> AW rejects hosts without their own process group before readiness.
+> Like `aw run`, `prepare_native()` uses managed clients. AW can send `SIGKILL`
+> to the dedicated group only if native work cannot drain. During disconnect,
+> AW still tries to stop the CLI and drain callbacks after an interrupt failure.
+> Once they drain, AW logs unconfirmed Scope cleanup and preserves the native result.
 
 1. Add one-time AW preparation to your Python host, keep `aw_claude.create_client`
    for every client, close every client, and release the binding in `finally`:
@@ -235,8 +238,9 @@ Prerequisites:
   to `aw_sdk_claude` when installed), running under the same Linux user as AW.
 - Start standalone workers with `setsid python worker.py`. In Gunicorn, call
   `os.setsid()` in `post_fork` and create `ResidentClaude` inside each worker
-  after fork so fail-closed `SIGKILL` cleanup never kills the master or sibling
-  workers. Processes without their own session fail at factory creation.
+  after fork. Factory creation requires a private session. If native work cannot
+  drain during disconnect, `ResidentClaude` closes the affected client and reports
+  the error. Cooperative cleanup never terminates the host process group.
 - This entrypoint always requires AW (no `native_fallback`).
 
 1. Compile the `claude-resident-hooks` Descriptor at deployment (if

@@ -1625,3 +1625,139 @@ fn suspended_cancel_waits_for_runtime_binding_and_input_dispatch_cleanup() {
         TaskState::Cancelled
     );
 }
+
+#[test]
+fn input_pre_dispatch_lease_expiry_prevents_started_and_resolve() {
+    let (_root, mut scheduler, actor_id, task, probe, _started_at) = setup(false);
+    let request = probe.lock().unwrap().request.clone().unwrap();
+    let waiting = scheduler
+        .coordinator
+        .store
+        .load_task(&task.task_id)
+        .unwrap();
+    let resolved_at = scheduler
+        .coordinator
+        .store
+        .load_runtime_input_request(request.request_id())
+        .unwrap()
+        .updated_at_ms
+        .saturating_add(1);
+    scheduler.expire_lease_before_input_dispatch_start = true;
+
+    assert!(matches!(
+        scheduler.resolve_input(
+            &actor_id,
+            IdempotencyKey::new("input-pre-dispatch-expired").unwrap(),
+            &task.task_id,
+            request.request_id(),
+            selected_main(),
+            Some(waiting.revision()),
+            resolved_at,
+        ),
+        Err(GatewayDaemonError::Store(
+            StoreError::GenerationFenced { .. }
+        ))
+    ));
+    assert!(!scheduler.expire_lease_before_input_dispatch_start);
+    assert!(
+        probe.lock().unwrap().responses.is_empty(),
+        "stale lease must not dispatch Runtime input response"
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_runtime_input_dispatch(request.request_id())
+            .unwrap()
+            .state,
+        RuntimeInputDispatchState::Prepared,
+        "stale lease must not enter Started"
+    );
+}
+
+#[test]
+fn input_post_write_lease_expiry_settles_unknown_and_clears_active() {
+    assert_input_post_write_unknown_cleanup(true);
+}
+
+#[test]
+fn input_post_write_clock_failure_settles_unknown_and_clears_active() {
+    assert_input_post_write_unknown_cleanup(false);
+}
+
+fn assert_input_post_write_unknown_cleanup(expire_lease: bool) {
+    let (_root, mut scheduler, actor_id, task, probe, _started_at) = setup(false);
+    let request = probe.lock().unwrap().request.clone().unwrap();
+    let waiting = scheduler
+        .coordinator
+        .store
+        .load_task(&task.task_id)
+        .unwrap();
+    let run_id = scheduler.active.as_ref().unwrap().scheduled.run_id.clone();
+    let resolved_at = scheduler
+        .coordinator
+        .store
+        .load_runtime_input_request(request.request_id())
+        .unwrap()
+        .updated_at_ms
+        .saturating_add(1);
+    if expire_lease {
+        scheduler.expire_lease_after_input_dispatch_write = true;
+    } else {
+        scheduler.fail_input_post_write_clock = true;
+    }
+
+    let settled = scheduler
+        .resolve_input(
+            &actor_id,
+            IdempotencyKey::new(format!("input-post-write-{expire_lease}")).unwrap(),
+            &task.task_id,
+            request.request_id(),
+            selected_main(),
+            Some(waiting.revision()),
+            resolved_at,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            settled,
+            SchedulerTick::Settled(TaskView {
+                state: TaskState::Suspended,
+                ..
+            })
+        ),
+        "expected Suspended settlement, got {settled:?}"
+    );
+    assert!(
+        scheduler.active.is_none(),
+        "forced input unknown cleanup must clear active run and pending_input"
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_runtime_input_dispatch(request.request_id())
+            .unwrap()
+            .state,
+        RuntimeInputDispatchState::Unknown
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_task(&task.task_id)
+            .unwrap()
+            .state(),
+        TaskState::Suspended
+    );
+    assert!(
+        scheduler
+            .coordinator
+            .store
+            .load_run_lease(&run_id)
+            .unwrap()
+            .expires_at_ms
+            <= resolved_at.saturating_add(5_000),
+        "run lease must be released during forced unknown settlement"
+    );
+}

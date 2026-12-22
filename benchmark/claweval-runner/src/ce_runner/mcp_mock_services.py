@@ -35,7 +35,7 @@ import sys
 import time
 import threading
 from pathlib import Path
-from typing import Any, Awaitable, Callable, List
+from typing import Any, Awaitable, Callable, List, TypeVar
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 
@@ -72,12 +72,15 @@ def _python_type_for(prop_info: dict | None) -> Any:
     return _JSON_TYPE_MAP.get(json_type, str)
 
 
+_Result = TypeVar("_Result")
+
+
 def build_tool_handler(
-    call_fn: Callable[..., Awaitable[str]],
+    call_fn: Callable[..., Awaitable[_Result]],
     tool_name: str,
     props: dict | None,
     req_fields: list | None,
-) -> Callable[..., Awaitable[str]]:
+) -> Callable[..., Awaitable[_Result]]:
     """Build a FastMCP handler whose signature reflects the task schema."""
     props = props if isinstance(props, dict) else {}
     req_fields = req_fields if isinstance(req_fields, list) else list(req_fields or [])
@@ -102,7 +105,7 @@ def build_tool_handler(
             )
         parameters.append(parameter)
 
-    async def handler(**kwargs: Any) -> str:
+    async def handler(**kwargs: Any) -> _Result:
         filtered_kwargs = {
             name: value
             for name, value in kwargs.items()
@@ -441,15 +444,20 @@ class MockServiceManager:
     # ---- Service calls ----
 
     async def call_tool(self, tool_name: str, **kwargs) -> str:
-        """Call a mock service endpoint and return JSON response."""
+        """Keep the JSON text interface for direct callers."""
+        text, _ = await self._call_tool(tool_name, **kwargs)
+        return text
+
+    async def _call_tool(self, tool_name: str, **kwargs: Any) -> tuple[str, int]:
+        """Return the response and status together, even for concurrent calls."""
         ep_map = {t["name"]: t for t in self.tool_endpoints}
         ep = ep_map.get(tool_name)
         if not ep:
-            return json.dumps({"error": f"Unknown tool: {tool_name}"})
+            return json.dumps({"error": f"Unknown tool: {tool_name}"}), 500
 
         url = ep.get("endpoint_url")
         if not url:
-            return json.dumps({"error": f"Tool {tool_name} has no configured endpoint"})
+            return json.dumps({"error": f"Tool {tool_name} has no configured endpoint"}), 500
         method = str(ep.get("endpoint_method") or "POST").upper()
 
         schema = ep.get("input_schema") or {}
@@ -491,8 +499,9 @@ class MockServiceManager:
                     "request": kwargs, "response": result, "status": resp.status_code,
                     "timestamp": time.time(),
                 })
-                return json.dumps(result, ensure_ascii=False, indent=2)
+                return json.dumps(result, ensure_ascii=False, indent=2), resp.status_code
         except Exception as e:
+<<<<<<< fix/benchmark/native-mcp-http-status
             result = {"error": f"Call failed: {e}"}
             self._audit_log.append({
                 "tool": tool_name, "url": url, "method": method,
@@ -500,6 +509,9 @@ class MockServiceManager:
                 "timestamp": time.time(),
             })
             return json.dumps(result, ensure_ascii=False, indent=2)
+=======
+            return json.dumps({"error": f"Call failed: {e}"}), 500
+>>>>>>> main
 
     @property
     def audit_log(self) -> list[dict]:
@@ -626,6 +638,17 @@ def main():
 
         # Now create and run the MCP server
         from mcp.server.fastmcp import FastMCP
+        from mcp.types import CallToolResult, TextContent
+
+        async def call_mock(name: str, /, **kwargs: Any) -> str | CallToolResult:
+            text, status = await manager._call_tool(name, **kwargs)
+            if status < 400:
+                return text
+            return CallToolResult(
+                content=[TextContent(type="text", text=text)],
+                isError=True,
+                structuredContent={"clawEvalStatus": status},
+            )
 
         mcp = FastMCP(
             name=f"claw-eval-{task_id}",
@@ -653,7 +676,7 @@ def main():
             if not isinstance(required, list):
                 required = list(required)
 
-            handler = build_tool_handler(manager.call_tool, name, properties, required)
+            handler = build_tool_handler(call_mock, name, properties, required)
             handler.__doc__ = f"{desc}\n\nEndpoint: {method} {url}"
 
             # Register the tool

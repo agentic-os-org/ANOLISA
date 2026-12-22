@@ -172,10 +172,13 @@ def build_run_settings(
 
     if instances_file is not None and instance_id is not None:
         raise CommandUsageError("--instances-file and --instance-id are mutually exclusive")
-    if instances_file is None:
-        instance_ids = [item.strip() for item in instance_id.split(",")] if instance_id else None
-    else:
+    instance_ids = None
+    if instances_file is not None:
         instance_ids = _read_instance_list(instances_file)
+    elif instance_id is not None:
+        instance_ids = [item.strip() for item in instance_id.split(",")]
+        if not all(instance_ids):
+            raise CommandUsageError("--instance-id cannot contain an empty ID")
     return Settings(
         agent=AgentConfig(
             name=agent,

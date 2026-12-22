@@ -38,10 +38,10 @@ pub(super) fn render_motd(ctx: &CliContext, report: &UpdateCheckReport) {
     }
 }
 
-/// Build the MOTD text, or `None` when no upgrade action is required.
+/// Missing defaults describe possible installs and cannot trigger a banner alone.
 pub(super) fn build_motd(report: &UpdateCheckReport) -> Option<String> {
     let summary = &report.summary;
-    if summary.updates == 0 && summary.reconciliations == 0 && summary.missing_defaults == 0 {
+    if summary.updates == 0 && summary.reconciliations == 0 {
         return None;
     }
     let mut parts = Vec::new();
@@ -54,7 +54,7 @@ pub(super) fn build_motd(report: &UpdateCheckReport) -> Option<String> {
     }
     if summary.missing_defaults > 0 {
         parts.push(format!(
-            "{} new default component{} can be installed",
+            "{} missing default component{}",
             summary.missing_defaults,
             plural(summary.missing_defaults)
         ));
@@ -66,15 +66,18 @@ pub(super) fn build_motd(report: &UpdateCheckReport) -> Option<String> {
             plural(summary.reconciliations)
         ));
     }
-    let headline = if summary.updates == 0 && summary.missing_defaults == 0 {
+    let headline = if summary.updates == 0 {
         "ANOLISA state reconciliation is required."
     } else {
         "ANOLISA toolchain update is available."
     };
-    Some(format!(
-        "{headline}\n{}.\nRun: \"sudo anolisa upgrade\" to apply, or \"anolisa update --check\" for details",
-        parts.join("; ")
-    ))
+    // Errors block the plan. Missing defaults still need an RPM conflict check.
+    let hint = if summary.errors > 0 || summary.missing_defaults > 0 {
+        "Run: \"anolisa --install-mode system update --check\" for details"
+    } else {
+        "Run: \"sudo anolisa upgrade\" to apply, or \"anolisa update --check\" for details"
+    };
+    Some(format!("{headline}\n{}.\n{hint}", parts.join("; ")))
 }
 
 fn render_human(ctx: &CliContext, report: &UpdateCheckReport) {
@@ -238,6 +241,7 @@ mod tests {
             ),
             "{one}"
         );
+        assert!(one.contains("\"sudo anolisa upgrade\" to apply"));
         let two = build_motd(&report(2, 0, 0)).expect("two updates need a MOTD");
         assert!(two.contains("2 components can be upgraded"), "{two}");
     }
@@ -252,14 +256,19 @@ mod tests {
             ),
             "{rec}"
         );
-        // A missing default keeps the update headline even with zero upgrades.
-        let inst = build_motd(&report(0, 0, 1)).expect("a missing default needs a MOTD");
+        let mixed = build_motd(&report(0, 1, 1)).expect("reconciliation needs a MOTD");
         assert!(
-            inst.starts_with(
-                "ANOLISA toolchain update is available.\n1 new default component can be installed.\n"
-            ),
-            "{inst}"
+            mixed.starts_with("ANOLISA state reconciliation is required."),
+            "{mixed}"
         );
+    }
+
+    #[test]
+    fn motd_does_not_recommend_applying_a_blocked_plan() {
+        let mut blocked = report(1, 0, 0);
+        blocked.summary.errors = 1;
+        let text = build_motd(&blocked).expect("an update needs a MOTD");
+        assert!(!text.contains("sudo anolisa upgrade"), "{text}");
     }
 
     #[test]
@@ -273,12 +282,12 @@ mod tests {
         // current (grammatically imperfect) wording against silent drift.
         assert_eq!(
             lines[1],
-            "1 component can be upgraded; 2 new default components can be installed; \
+            "1 component can be upgraded; 2 missing default components; \
              3 components requires state reconciliation."
         );
         assert_eq!(
             lines[2],
-            "Run: \"sudo anolisa upgrade\" to apply, or \"anolisa update --check\" for details"
+            "Run: \"anolisa --install-mode system update --check\" for details"
         );
     }
 }

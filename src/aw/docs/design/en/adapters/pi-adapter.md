@@ -95,12 +95,22 @@ outer prompt even when Pi consumes the callback exception. Before invoking the
 model stream, AW compares user content with the authorized prompt/history
 snapshot again and requires the guarded payload callback.
 
-Abort/dispose fences the scope and cancels the input transport before awaiting
-native teardown. The worker joins the pending prompt before releasing the scope;
-an unsuccessful cleanup poisons the worker. Scope release reclaims input events
-whose callback was interrupted before acknowledgement. Late results cannot cross
-the scope/execution checks into model transport. Ordinary policy denial leaves
-the native session untouched, allowing the next prompt after drain.
+`abort` and `dispose` fence the session's Scope and cancel input transport.
+The worker allows up to 12 seconds for native teardown, including the pending
+prompt, before it closes the Scope. If teardown fails or times out, the caller
+receives the native error. AW retains any resident reservation for that session
+so that undrained work still counts toward the concurrency limit.
+
+After native work drains, AW writes a diagnostic to stderr if it cannot confirm
+`session.end`, Scope closure or reservation release. In either case, AW retires
+only that session. The same worker accepts new `createSession` calls subject to
+the concurrency limit. If creation and cleanup both fail, the caller receives
+both errors in an `AggregateError`.
+
+Scope closure reclaims input events whose callback was interrupted before
+acknowledgement. Scope and execution checks keep late results out of model
+transport. Ordinary policy denial allows the next prompt on the same session
+after the execution drains.
 
 ## Tool semantics
 

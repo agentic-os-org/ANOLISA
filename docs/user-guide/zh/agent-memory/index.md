@@ -62,6 +62,16 @@ RPM 安装到系统级 FHS 路径：
 | OpenClaw 适配器 bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | 文档 | `/usr/share/doc/agent-memory/` |
 
+如果选择启用 `anolisa-memory@.service` 用户服务，请在首次启动前以运行该服务的用户创建状态目录，
+不要使用 `sudo`：
+
+```bash
+mkdir -p -m 700 "$HOME/.anolisa"
+```
+
+如果目录不存在，systemd 无法应用服务的可写路径，可能在启动 Agent Memory 之前报
+`status=226/NAMESPACE`。
+
 ### 源码构建（开发者）
 
 ```bash
@@ -73,6 +83,11 @@ make install       # install to ~/.local
 ```
 
 以普通用户运行上述命令，可执行文件安装到 `~/.local/bin/agent-memory`。
+
+仅 `INSTALL_PROFILE=system` 会安装 tmpfiles 规则，默认路径为
+`$PREFIX/lib/tmpfiles.d/anolisa-memory.conf`。如需更改目录，请在安装和卸载时将
+`TMPFILESDIR` 设为相同的绝对路径。用户服务将会话保存在
+`%t/anolisa/sessions/%i`，启动时允许旧目录 `/run/anolisa` 缺失。
 
 源码安装默认使用 `anolisa` 命名空间。旧源码安装的文件仍保留在原布局中；
 使用 `make install AWPRJ=` 继续管理原布局，或先带上原安装的路径覆盖参数运行
@@ -528,9 +543,14 @@ context/project-overview.md
 
 | 策略 | 适用 | 行为 |
 |------|------|------|
-| `userland`（默认） | 任意环境 | mount 仅普通目录，沙箱由 `openat2` 强制 |
+| `userland` | 任意环境 | mount 仅普通目录，沙箱由 `openat2` 强制 |
 | `userns` | Linux ≥ 4.6 且允许 unprivileged user namespace | `unshare` 进入新 user+mount namespace，挂私有 tmpfs 再 bind-mount backing 目录；宿主侧进程看不到 `/mnt/memory/<ns>/` |
-| `auto` | 运行时探测 | 先尝试 `userns`，任何错误回退 `userland` |
+| `auto`（CLI 默认值） | 运行时探测 | 先尝试 `userns`，遇到可恢复的错误时回退到 `userland` |
+
+可选的用户单元 `anolisa-memory@.service` 设置了 `MEMORY_MOUNT_STRATEGY=userland`。
+该单元的系统调用过滤器可能在 `auto` 探测回退前用 `SIGSYS` 终止进程。
+单元直接使用存储目录。请确保该目录可写，并将客户端连接到标准输入和标准输出。
+使用 stdio MCP 客户端时，建议让客户端直接启动 `agent-memory serve`。
 
 ### 版本控制
 

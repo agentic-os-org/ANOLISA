@@ -132,6 +132,25 @@ This coordination does not cover manual edits or Gateway operations.
 
 ## Kernel development setup
 
+On Debian or Ubuntu, run these commands from the repository root to prepare
+for module development. The installer updates the apt package index and
+installs the headers for the running kernel.
+
+```bash
+sudo bash src/os-skills/devops/kernel-dev/scripts/install-deps.sh
+bash src/os-skills/devops/kernel-dev/scripts/check-env.sh
+```
+
+The check uses `dpkg-query` and shows `All dependencies are installed!` on
+success. Installed packages on hold count as present if dpkg reports no
+error. Leave the hold in place. If apt cannot find matching headers,
+get them from the kernel provider. Run the check again before you build
+a module.
+
+For an upstream kernel build, `build-kernel.sh upstream` installs its own
+build dependencies. If the package index update or installation fails,
+the script stops before compilation. The SRPM workflow requires Alinux4.
+
 From a source checkout on Alinux4, run the kernel development setup script:
 
 ```bash

@@ -39,8 +39,17 @@ def finalize_instance_result(
             instance_id=prepared.instance.instance_id,
             base_revision=prepared.base_revision,
         )
-        agent_result = agent_result.model_copy(update={"patch": patch})
         success = agent_result.success and bool(patch)
+        if agent_result.success and not patch:
+            agent_result = agent_result.model_copy(
+                update={
+                    "patch": patch,
+                    "success": False,
+                    "error": agent_result.error or "No patch produced",
+                }
+            )
+        else:
+            agent_result = agent_result.model_copy(update={"patch": patch})
         prediction = (
             Prediction(
                 instance_id=prepared.instance.instance_id,
@@ -58,6 +67,11 @@ def finalize_instance_result(
         )
     except Exception as exc:
         logger.exception("INSTANCE_POST_FAILED instance=%s agent=%s", prepared.instance.instance_id, agent_name)
+        error_msg = (
+            f"{agent_result.error}; Post-processing error: {exc}"
+            if agent_result.error
+            else f"Post-processing error: {exc}"
+        )
         return InstanceResult(
             instance=prepared.instance,
             prediction=None,
@@ -66,7 +80,7 @@ def finalize_instance_result(
                 patch=None,
                 success=False,
                 duration_seconds=agent_result.duration_seconds,
-                error=f"Post-processing error: {exc}",
+                error=error_msg,
                 metadata=agent_result.metadata,
             ),
             success=False,

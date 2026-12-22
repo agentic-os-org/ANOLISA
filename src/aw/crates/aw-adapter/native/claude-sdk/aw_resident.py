@@ -42,8 +42,7 @@ def fail_stop(group: int) -> None:
     """Terminate the resident worker group when native cleanup cannot be confirmed."""
     if group != os.getpgrp():
         raise RuntimeError("Resident SDK host left its owned process group")
-    # aw run owns its foreground group. Cooperative workers must start a private
-    # session so escalation cannot reach the launcher or sibling workers.
+    # Only aw run owns the foreground group.
     os.killpg(group, signal.SIGKILL)
 
 
@@ -152,18 +151,8 @@ class ResidentBridge(Bridge):
             self.stop_future = asyncio.create_task(self._stop_task())
 
     async def _stop_task(self) -> None:
-        try:
-            async with asyncio.timeout(5):
-                await self.stop()
-            self.stopped = True
-        except BaseException as error:
-            print(
-                f"AW interrupt acknowledgement failed: {type(error).__name__}",
-                file=sys.stderr,
-                flush=True,
-            )
-            fail_stop(self.group)
-            raise
+        await self.stop()
+        self.stopped = True
 
 
 class DetachedClient(ClaudeSDKClient):
@@ -506,7 +495,7 @@ class ManagedClient(ClaudeSDKClient):
             except BaseException as error:
                 self._aw_bridge.failure_reply("tool.after", {})
                 await self._aw_bridge.stop_task()
-                if isinstance(error, TimeoutError) and (
+                if isinstance(error, TimeoutError) and not self._aw_cooperative and (
                     self._aw_bridge.invocations.pending or
                     (self._aw_relay is not None and self._aw_relay.exchanges)
                 ):
@@ -557,12 +546,37 @@ class ManagedClient(ClaudeSDKClient):
             not self._aw_task_started or self._aw_query_finished
         ):
             return
-        await self.interrupt()
+        try:
+            async with asyncio.timeout(5):
+                await self.interrupt()
+        except BaseException as error:
+            print(
+                f"AW interrupt acknowledgement failed: {type(error).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+            # During teardown, disconnect still has a chance to stop the CLI.
+            if not self._aw_cooperative and self._aw_state not in {"closing", "closed"}:
+                fail_stop(self._aw_bridge.group)
+            raise
 
     async def interrupt(self) -> None:
         if self._aw_pid != os.getpid():
             raise RuntimeError("A forked worker cannot interrupt an inherited client")
         await super().interrupt()
+
+    async def _aw_release(self, native_drained: bool) -> None:
+        try:
+            try:
+                if native_drained:
+                    await self._aw_bridge.invocations.retire()
+            finally:
+                await self._aw_bridge.scope.close()
+        finally:
+            for server in self._aw_mcp:
+                server.release()
+        if native_drained and not self._aw_cooperative and self._aw_bridge.config.get("resident_policy_reload"):
+            await self._aw_bridge.scope.release()
 
     async def _aw_cleanup(self) -> None:
         global _poisoned
@@ -578,13 +592,18 @@ class ManagedClient(ClaudeSDKClient):
                         async with asyncio.timeout(5):
                             await asyncio.gather(producer, return_exceptions=True)
                     reason = "disconnected"
+                    cancellation = None
                     if self._aw_task_started and not self._aw_query_finished:
                         try:
                             await self._aw_bridge.stop_task()
                             reason = "cancelled"
-                        except BaseException:
-                            fail_stop(self._aw_bridge.group)
-                            raise
+                        except asyncio.CancelledError as error:
+                            # Preserve caller cancellation after draining the CLI.
+                            if asyncio.current_task().cancelling():
+                                cancellation = error
+                        except Exception:
+                            # The interrupt waiter already reported the failure.
+                            pass
                     try:
                         async with asyncio.timeout(12):
                             await super().disconnect()
@@ -593,31 +612,26 @@ class ManagedClient(ClaudeSDKClient):
                             if self._aw_relay is not None:
                                 await self._aw_relay.close()
                         finally:
-                            await self._aw_bridge.invocations.drain()
+                            await self._aw_bridge.invocations.drain(retire=False)
                     native_drained = True
+                    if cancellation is not None:
+                        raise cancellation
                     if self._aw_observe_sessions:
-                        await self._aw_bridge.session_disconnected(self._aw_cwd, reason)
+                        try:
+                            await self._aw_bridge.session_disconnected(self._aw_cwd, reason)
+                        except Exception as error:
+                            print(f"AW session end failed: {type(error).__name__}", file=sys.stderr)
                 finally:
                     try:
-                        await self._aw_bridge.scope.close()
-                    finally:
-                        for server in self._aw_mcp:
-                            server.release()
-                if self._aw_bridge.config.get("resident_policy_reload") and not self._aw_cooperative:
-                    await self._aw_bridge.scope.release()
+                        await self._aw_release(native_drained)
+                    except Exception as error:
+                        print(f"AW scope cleanup failed: {type(error).__name__}", file=sys.stderr)
         except BaseException:
-            if native_drained:
-                # Service release may need reconciliation. This disconnected client
-                # is unusable, but its CLI and callbacks can no longer execute.
-                self._aw_state = "closed"
-                _active.discard(self)
-                raise
-            _poisoned = True
-            # An undrained callback may still execute caller code. Close the
-            # AW-owned process group rather than returning a reusable host.
-            fail_stop(self._aw_bridge.group)
+            if not native_drained and not self._aw_cooperative:
+                _poisoned = True
+                fail_stop(self._aw_bridge.group)
             raise
-        else:
+        finally:
             _active.discard(self)
             self._aw_state = "closed"
 

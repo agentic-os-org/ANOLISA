@@ -54,6 +54,7 @@ class ProfileBoundaryTests(ProfileFixture):
                 await self.module.run({})
             with self.assertRaisesRegex(AwError, "source_target_call_shape_mismatch"):
                 await asyncio.to_thread(self.module.sync, {})
+        await profile.teardown()
         self.assertTrue(self.tasks[0].closed)
 
     async def test_wrong_loop_first_read_leaves_stream_available_to_owner(self) -> None:
@@ -195,9 +196,7 @@ class ProfileBoundaryTests(ProfileFixture):
         await stopping
         self.assertTrue(session.task.closed)
 
-    async def test_request_closes_sync_stream_with_application_back_reference(
-        self,
-    ) -> None:
+    async def test_request_closes_sync_stream_with_back_reference(self) -> None:
         closed = []
         identity = ContextVar("stream", default="outside")
 
@@ -225,14 +224,13 @@ class ProfileBoundaryTests(ProfileFixture):
             holder.reset(token)
             del chunks, refs
             gc.collect()
+        await profile.teardown()
         gc.collect()
         self.assertIsNone(ref())
         self.assertEqual(closed, ["native"])
         self.assertTrue(session.task.closed)
 
-    async def test_abandoned_sync_cleanup_failure_reaches_request_and_teardown(
-        self,
-    ) -> None:
+    async def test_abandoned_sync_cleanup_failure_reaches_teardown(self) -> None:
         def stream():
             try:
                 yield "item"
@@ -265,17 +263,18 @@ class ProfileBoundaryTests(ProfileFixture):
                     await asyncio.sleep(0)
 
         try:
+            await serve("normal")
+            await self.drain_requests(profile)
+            self.assertTrue(self.tasks[-1].closed)
             for mode, error in (
-                ("normal", ValueError),
                 ("cancel", asyncio.CancelledError),
                 ("timeout", TimeoutError),
                 ("inner_timeout", TimeoutError),
             ):
                 with self.subTest(mode=mode), self.assertRaises(error) as caught:
                     await asyncio.create_task(serve(mode))
+                await self.drain_requests(profile)
                 self.assertTrue(self.tasks[-1].closed)
-                if mode == "normal":
-                    self.assertEqual(str(caught.exception), "cleanup failed")
                 if mode == "cancel":
                     self.assertEqual(str(caught.exception), "request cancelled")
         finally:
@@ -316,14 +315,13 @@ class ProfileBoundaryTests(ProfileFixture):
                 chunks = self.module.stream()
                 self.assertEqual(await asyncio.to_thread(next, chunks), "item")
                 await asyncio.get_running_loop().shutdown_default_executor()
+            await self.drain_requests(profile)
         self.assertEqual(locked_at_drain, [False])
         chunks.close()
         self.assertEqual(closed, [False])
         self.assertTrue(session.task.closed)
 
-    async def test_cancel_drains_all_streams_when_new_threads_cannot_start(
-        self,
-    ) -> None:
+    async def test_cancel_drains_when_new_threads_cannot_start(self) -> None:
         closed = []
 
         def cleanup(payload):
@@ -360,14 +358,13 @@ class ProfileBoundaryTests(ProfileFixture):
         try:
             with self.assertRaisesRegex(asyncio.CancelledError, "business request"):
                 await asyncio.create_task(serve())
+            await self.drain_requests(profile)
             self.assertCountEqual(closed, [(0, False), (1, False)])
             self.assertTrue(self.tasks[0].closed)
         finally:
             disabled.stop()
 
-    async def test_rejected_task_is_cancelled_and_joined_before_scope_release(
-        self,
-    ) -> None:
+    async def test_rejected_task_is_joined_before_scope_release(self) -> None:
         started, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
         workers = []
 
@@ -402,6 +399,7 @@ class ProfileBoundaryTests(ProfileFixture):
         finally:
             finish.set()
             await asyncio.wait_for(owner, 2)
+        await profile.teardown()
         self.assertTrue(workers[0].cancelled())
         self.assertTrue(self.tasks[0].closed)
 
@@ -452,6 +450,7 @@ class ProfileBoundaryTests(ProfileFixture):
         finally:
             finish.set()
         await asyncio.wait_for(owner, 2)
+        await profile.teardown()
         self.assertTrue(self.tasks[-1].closed)
 
     async def test_rejected_task_retains_scope_across_foreign_loop_stop(self) -> None:
@@ -490,6 +489,8 @@ class ProfileBoundaryTests(ProfileFixture):
                     else:
                         await self.module.run({})
                 rejected.set()
+                if sync:
+                    await asyncio.Event().wait()
 
         def stop_loop(stopped, release):
             foreign.stop()
@@ -529,8 +530,7 @@ class ProfileBoundaryTests(ProfileFixture):
                         with self.assertRaises(asyncio.CancelledError):
                             await owner
                     else:
-                        with self.assertRaisesRegex(AwError, "source_close_pending"):
-                            await asyncio.wait_for(owner, 2)
+                        await asyncio.wait_for(owner, 2)
                     self.assertFalse(self.tasks[-1].closed)
                 finally:
                     release.set()
@@ -539,7 +539,7 @@ class ProfileBoundaryTests(ProfileFixture):
                     # Resume the owner loop to deliver the queued cancellation.
                     await asyncio.to_thread(foreign.run_until_complete, join(worker))
                 self.assertTrue(worker.cancelled())
-                await asyncio.wait_for(asyncio.gather(*profile._requests), 2)
+                await self.drain_requests(profile)
                 self.assertTrue(self.tasks[-1].closed)
         self.assertEqual(closed_at_cleanup, [False, False])
 
@@ -603,13 +603,10 @@ class ProfileBoundaryTests(ProfileFixture):
                     foreign.run_until_complete,
                     asyncio.gather(workers[-1], return_exceptions=True),
                 )
-                if fail:
-                    with self.assertRaisesRegex(ValueError, "native cleanup failed"):
-                        await asyncio.wait_for(owner, 2)
-                    self.assertIsInstance(outcomes[0], ValueError)
-                else:
-                    await asyncio.wait_for(owner, 2)
-                    self.assertIsInstance(outcomes[0], asyncio.CancelledError)
+                await asyncio.wait_for(owner, 2)
+                await self.drain_requests(profile)
+                expected = ValueError if fail else asyncio.CancelledError
+                self.assertIsInstance(outcomes[0], expected)
                 self.assertTrue(self.tasks[-1].closed)
                 self.assertEqual(
                     [event for event, _ in self.tasks[-1].events],
@@ -667,6 +664,7 @@ class ProfileBoundaryTests(ProfileFixture):
                     TimeoutError if timeout else asyncio.CancelledError
                 ):
                     await asyncio.wait_for(owner, 2)
+                await self.drain_requests(profile)
                 self.assertTrue(closed.is_set())
                 self.assertTrue(self.tasks[-1].closed)
 

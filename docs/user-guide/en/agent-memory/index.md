@@ -63,6 +63,17 @@ RPM installs to system-level FHS paths:
 | OpenClaw adapter bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | Docs | `/usr/share/doc/agent-memory/` |
 
+If you opt into the `anolisa-memory@.service` user unit, prepare its state
+directory before the first start. Run this as the user who will run the unit,
+not with `sudo`:
+
+```bash
+mkdir -p -m 700 "$HOME/.anolisa"
+```
+
+Without this directory, systemd cannot apply the unit's writable path and may
+fail with `status=226/NAMESPACE` before launching Agent Memory.
+
 ### Source build (developers)
 
 ```bash
@@ -75,6 +86,12 @@ make install       # install to ~/.local
 
 Run these commands as your normal user; the executable is installed to
 `~/.local/bin/agent-memory`.
+
+Only `INSTALL_PROFILE=system` installs the tmpfiles rule at
+`$PREFIX/lib/tmpfiles.d/anolisa-memory.conf`. To change the directory, set
+`TMPFILESDIR` to the same absolute path for installation and removal.
+The user unit stores sessions in `%t/anolisa/sessions/%i` and can start
+without the legacy `/run/anolisa` directory.
 
 Source installs default to the `anolisa` namespace. Existing files from an
 earlier source installation stay in the previous layout; use `make install AWPRJ=`
@@ -594,9 +611,16 @@ Every file open is anchored at the mount root via kernel `openat2(RESOLVE_BENEAT
 
 | Strategy | When | Behavior |
 |------|------|------|
-| `userland` (default) | any environment | mount is just a directory; sandbox enforced by `openat2` |
+| `userland` | any environment | mount is just a directory; sandbox enforced by `openat2` |
 | `userns` | Linux ≥ 4.6 with unprivileged user namespace | `unshare` into a new user+mount namespace, mount a private tmpfs, then bind-mount the backing dir; host-side processes can't see `/mnt/memory/<ns>/` |
-| `auto` | runtime probe | try `userns`; fall back to `userland` on any error |
+| `auto` (CLI default) | runtime probe | try `userns` and fall back to `userland` on recoverable errors |
+
+The optional `anolisa-memory@.service` user unit sets
+`MEMORY_MOUNT_STRATEGY=userland`. Its syscall filter can stop the `auto`
+probe with `SIGSYS` before fallback. The unit uses the backing directory
+directly. It requires a writable memory directory and a client connected
+to stdin and stdout. For a stdio MCP client, let the client launch
+`agent-memory serve` directly.
 
 ### Version control
 

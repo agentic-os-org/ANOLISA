@@ -21,6 +21,7 @@ import threading
 from types import TracebackType
 from typing import Protocol
 
+from rich.markup import escape
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskID, TaskProgressColumn, TextColumn, TimeElapsedColumn
 
 from swe_runner.common.models import InstanceResult
@@ -91,7 +92,7 @@ class RichBatchProgress:
                 self._task_id,
                 description=(
                     f"[{self._completed_count}/{self._total_instances}] "
-                    f"{result.instance.instance_id} {status} ({duration:.1f}s)"
+                    f"{escape(result.instance.instance_id)} {status} ({duration:.1f}s)"
                 ),
             )
             self._progress.advance(self._task_id)

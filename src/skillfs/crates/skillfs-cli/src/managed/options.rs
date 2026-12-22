@@ -25,7 +25,7 @@ pub(super) fn matches(
         if active.fsname.is_none() || !snapshot.try_exists()? {
             return Ok(false);
         }
-        let frozen = std::fs::read_to_string(snapshot)?;
+        let frozen = skillfs_core::startup_io::read_config(snapshot)?;
         let requested: toml::Value = toml::from_str(request)?;
         if requested != toml::from_str::<toml::Value>(&frozen)? {
             return Ok(false);

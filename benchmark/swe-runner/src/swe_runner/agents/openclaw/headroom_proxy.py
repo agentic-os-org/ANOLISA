@@ -66,18 +66,24 @@ def _validate_http_proxy_url(raw_url: object) -> tuple[str | None, str | None]:
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         return None, "proxy_url contains whitespace or control characters"
 
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        hostname = parsed.hostname
+    except ValueError:
+        return None, "proxy_url is not a valid URL"
     if parsed.scheme.lower() not in {"http", "https"}:
         return None, f"unsupported proxy_url scheme: {parsed.scheme or '<missing>'}"
-    if not parsed.hostname:
+    if not hostname:
         return None, "proxy_url must include a host"
     if parsed.username is not None or parsed.password is not None:
         return None, "proxy_url must not include embedded credentials"
     if parsed.query or parsed.fragment:
         return None, "proxy_url must not include query parameters or fragments"
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
+        return None, "proxy_url contains an invalid port"
+    if port is not None and port == 0:
         return None, "proxy_url contains an invalid port"
     return cleaned, None
 
@@ -100,7 +106,7 @@ def resolve_proxy_url(config_path: Path) -> str | None:
     if not safe_is_file(config_path):
         return None
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return None
     if not isinstance(config, dict):
@@ -163,6 +169,10 @@ def fetch_proxy_counters(proxy_url: str) -> dict[str, object]:
         snapshot["error"] = f"{type(exc).__name__}: {exc}"
         return snapshot
 
+    if not isinstance(payload, dict):
+        snapshot["error"] = f"ValueError: expected JSON object from proxy stats, got {type(payload).__name__}"
+        return snapshot
+
     snapshot["reachable"] = True
     snapshot["requests_total"] = _dig(payload, _TOTAL_REQUESTS_PATH)
     snapshot["requests_compressed"] = _dig(payload, _COMPRESSED_REQUESTS_PATH)
@@ -207,7 +217,7 @@ def proxy_compression_delta(
     }
     if not isinstance(before, dict) or not isinstance(after, dict):
         return summary
-    if not (before.get("reachable") and after.get("reachable")):
+    if before.get("reachable") is not True or after.get("reachable") is not True:
         return summary
 
     for key in ("requests_total", "requests_compressed", "tokens_removed", "tokens_before"):
@@ -221,6 +231,8 @@ def proxy_compression_delta(
     # pre-restart count.
     counter_reset = any(
         _is_negative_counter(summary[key])
+        or _is_negative_counter(before.get(key))
+        or _is_negative_counter(after.get(key))
         for key in ("requests_total", "requests_compressed", "tokens_removed", "tokens_before")
     )
     traffic_observed = (not counter_reset) and isinstance(total, int) and not isinstance(total, bool) and total > 0

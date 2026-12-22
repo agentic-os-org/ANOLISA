@@ -73,10 +73,11 @@ CLI 命令与集成 capability surface。
 
 Rust V2 核心通过 `agent-sec-cli skillsec` 命令提供 **SkillSec**：本地扫描、系统密钥签名、版本历史、
 人工决策、回滚及 SkillFS 激活由一个 root daemon 统一处理。所有本地用户均可管理已启用的默认目录、
-管理员配置范围或已认证 SkillFS 挂载内的 Skill。daemon 启动后自动授权并在后台扫描系统默认目录
-及所有本地账户 HOME 下的标准 Skill 目录，这些位置无需用户配置。`enableDefaultSkillDirs: false`
-可关闭默认范围；`managedSkillDirs` 继续支持额外绝对路径、直接子目录（`/*`）和递归子树（`/**`）。
-HOME 来自 `/etc/passwd`，不采信调用者环境变量。账户或配置修改后需重启 daemon；只读的已打包
+管理员配置范围或已认证 SkillFS 挂载内的 Skill。首次安装 V2 RPM 或通过源码安装核心组件时，
+默认关闭系统和用户 Skill 目录的自动发现。使用 Hook 前，请在
+[系统配置](../../docs/user-guide/zh/agent-sec-core/skillsec-v2.md#系统配置与信任) 中设置
+`managedSkillDirs` 或开启 `enableDefaultSkillDirs`。升级保留已有设置，未配置的 raw 部署
+仍开启默认发现。开启时从 `/etc/passwd` 读取 HOME。账户或配置修改后需重启 daemon。只读的已打包
 系统 Skill 保持明确跳过，不视为已经认证。
 扫描或认证成功后将 canonical Skill 路径记入同一配置，已被 `managedSkillDirs` 覆盖的普通目录
 不重复添加；SkillFS 路径添加精确项。移除挂载或关闭默认目录发现后，已保存项仍具有普通目录授权，
@@ -97,9 +98,9 @@ Rust V2 客户端在发送请求前校验连接对端的内核 peer UID 为 0。
 
 源码构建的 Rust `agent-sec-cli` 经 `asc-daemon` 提供 9 条 Policy、Scope、Binding 管理命令。参阅[命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
 和 [V2 workspace](v2/README.md)。PAP 状态保存在 SQLite 中，Binding 受理不代表策略已生效。
-默认 Policy 数据目录 `/var/log/agent-sec` 的祖先不安全时，可回退到 `/var/lib/agent-sec/policy`；
-daemon 自己拥有的叶目录权限会先修复为 `0700`。
-两处都有数据库，或选址会绕过已有数据库时拒绝启动；显式 `AGENT_SEC_DATA_DIR` 仍为固定路径。
+新建 Policy 数据库默认使用 `/var/lib/agent-sec/policy`。daemon 继续使用
+`/var/log/agent-sec` 下安全的旧库。旧库路径不安全或两处都有库时，daemon 拒绝启动。
+显式设置的非空 `AGENT_SEC_DATA_DIR` 仍指定固定目录。
 详见 [Policy 存储](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#policy-数据库位置)。
 PolicyTemplate 是包含通用规则的可复用策略；PEP Translator 对原生 JSON 支持文件删除 block 规则。
 Policy create/update 命令缺省直接读取 Cedar 原文，并携带精确 schema 引用完成准入校验和源码保存；
@@ -590,6 +591,8 @@ agent-sec-cli observability schema
 ## Security Events
 
 安全事件会同时写入 JSONL 与 SQLite 存储。
+V2 daemon 的安全事件写连接沿用 SQLite 默认页缓存预算，管理员可通过
+[`AGENT_SEC_AUDIT_CACHE_KIB`](../../docs/user-guide/zh/agent-sec-core/index.md#security-events安全事件) 调整。
 
 如果追加中断后 JSONL 文件末尾缺少换行，写入器会保留原有字节，并用换行将下一条记录隔开。它不会修复损坏记录，也不会更改独立的 SQLite 存储。
 
@@ -614,6 +617,12 @@ agent-sec-cli events --summary
 [Agent Hook 环境变量](../../docs/user-guide/zh/agent-sec-core/index.md#agent-hook-环境变量)。
 
 ## 开发
+
+`make build-cli-v2` 使用 Cargo 的 `daemon-release` 配置构建 daemon 及其依赖，
+启用 `opt-level = "z"`、Fat LTO 和单代码生成单元，优先降低常驻内存，可能增加授权延迟。
+CLI 和辅助程序沿用标准 release 配置。安装时使用 `target/v2/bin` 下的产物。
+通用 raw 包保留 glibc 2.28 兼容性。ALinux 4 x86_64 原生 RPM 构建先探测链接器和
+加载器，兼容时启用 RELR。构建环境需要 `readelf` 来校验最终 ELF。
 
 ```bash
 # 构建全部组件（沙箱、V2 Rust CLI/daemon、所有 adapter、skills、组件清单）
