@@ -598,3 +598,37 @@ def test_session_selects_main_service(
     agent = runner.OpenClawExternalAgent()
     environment = types.SimpleNamespace(session_id="trial-1")
     assert asyncio.run(agent._detect_harbor_container(environment)) == expected
+
+
+@pytest.mark.parametrize(
+    ("session", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("-task", None),
+        (".trial", None),
+        ("x" * 65, None),
+        ("x" * 64, "x" * 64),
+        ("trial.1", "trial_1"),
+    ],
+)
+def test_setup_produces_valid_cli_profile(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, session: str | None, expected: str | None
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(environment_name="task__abc", session_id=session)
+    detect = AsyncMock(return_value="container")
+    monkeypatch.setattr(agent, "_detect_harbor_container", detect)
+    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd: (0, "", ""))
+    monkeypatch.setattr(agent, "_validate_docker_container", AsyncMock())
+    monkeypatch.setattr(agent, "_setup_container_info", AsyncMock())
+
+    asyncio.run(agent.setup(env))
+
+    detect.assert_awaited_once_with(env)
+    assert env.session_id == session
+    if expected is None:
+        assert agent._profile_name.startswith("task_")
+        assert len(agent._profile_name) == 13
+    else:
+        assert agent._profile_name == expected

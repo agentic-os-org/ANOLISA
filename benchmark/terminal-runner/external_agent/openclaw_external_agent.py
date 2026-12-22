@@ -613,12 +613,14 @@ class OpenClawExternalAgent(BaseAgent):
 
         self._skill_hint = self._load_skill_hint()
 
-        if hasattr(environment, "session_id"):
-            self._profile_name = re.sub(
-                r"[^a-zA-Z0-9_-]", "_", environment.session_id
-            )
-        else:
-            self._profile_name = f"task_{uuid.uuid4().hex[:8]}"
+        # OpenClaw requires an alphanumeric first character and at most
+        # 64 characters. Keep the original session ID for Docker lookup.
+        session = getattr(environment, "session_id", None)
+        profile = re.sub(r"[^a-zA-Z0-9_-]", "_", session) if isinstance(session, str) else ""
+        self._profile_name = (
+            profile if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile)
+            else f"task_{uuid.uuid4().hex[:8]}"
+        )
 
         container_id = await self._detect_harbor_container(environment)
         if not container_id:
