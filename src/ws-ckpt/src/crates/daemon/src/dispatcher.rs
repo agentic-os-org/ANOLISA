@@ -1298,6 +1298,8 @@ async fn commit_policy(
 
         let reset = update.is_none();
         let local = update.unwrap_or_default();
+        #[cfg(test)]
+        daemon.policy_commit_ready.notify_waiters();
         {
             let mut ws = ctx.arc.write().await;
             ws.policy = local.clone();
@@ -3197,22 +3199,25 @@ mod tests {
                 patch
             };
 
-            // Hold the final in-memory commit after the file has changed. A
-            // queued writer prevents new readers from passing this guard.
+            // Subscribe after the setup PATCH. Hold the read lock so the
+            // commit cannot publish to memory before we cancel the handler.
             let reader = workspace.read().await;
+            let ready = state.policy_commit_ready.notified();
             let daemon = state.clone();
-            let handler = tokio::spawn(
+            let mut handler = tokio::spawn(
                 state
                     .pending_writes
                     .track(async move { dispatch(&daemon, request).await }),
             );
-            timeout(Duration::from_secs(5), async {
-                while workspace.try_read().is_ok() {
-                    tokio::task::yield_now().await;
+            tokio::select! {
+                _ = ready => {}
+                result = &mut handler => {
+                    panic!("policy handler exited before commit (reset={reset}): {result:?}")
                 }
-            })
-            .await
-            .unwrap();
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    panic!("timed out waiting for policy persistence (reset={reset})")
+                }
+            }
             let dir = state.index_dir(&id);
             let on_disk = ws_ckpt_common::load_workspace_policy_or_default(&dir).unwrap();
             assert_eq!(on_disk.auto_cleanup, (!reset).then_some(false));
