@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use asc_agentsight_protocol::{
-    FILE_PROTECTION_POLICY_MEDIA_TYPE, FILE_PROTECTION_POLICY_VERSION, FileProtectionPolicy,
-    FileProtectionTargetKind,
+    AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, FILE_PROTECTION_POLICY_MEDIA_TYPE,
+    FILE_PROTECTION_POLICY_VERSION, FileProtectionPolicy, FileProtectionTargetKind,
 };
 use asc_policy_types::identifiers::{ResourceId, Revision};
 use asc_policy_types::target::TargetBindingPlan;
@@ -29,7 +29,6 @@ pub use reconciliation::{
 };
 
 const BINDING_PLAN_FORMAT: &str = "agentsight.actplane.binding.v2";
-const BINDING_PLAN_SCHEMA_VERSION: u16 = 2;
 const ACTPLANE_POLICY_MEDIA_TYPE: &str = "application/vnd.actplane.dsl.v1";
 const MAX_PLAN_BYTES: usize = 1024 * 1024;
 const BINDING_ID_NAME_PREFIX: &str = "urn:agentseccore:agentsight-binding:";
@@ -458,7 +457,7 @@ fn file_policy(content: &str) -> Result<FileProtectionPolicy, AgentSightClientEr
 
 fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClientError> {
     let plan = parse_plan(plan)?;
-    if plan.schema_version != BINDING_PLAN_SCHEMA_VERSION {
+    if plan.schema_version != AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION {
         return Err(rejected("AGENTSIGHT_UNSUPPORTED_PLAN_SCHEMA"));
     }
     let AgentSightSourceBinding {

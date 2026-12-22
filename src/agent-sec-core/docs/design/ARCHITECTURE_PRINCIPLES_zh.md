@@ -20,7 +20,7 @@ Policy 描述可复用的规则。Cedar 的 `principal` 条件决定规则适用
 
 [Scope 与 Binding 契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)中的手工分配示例仅适用于旧模型和内部接口。公开接口对两者[只提供查询](../../v2/apps/asc-daemon/tests/pap_protocol.rs)。
 
-**分支扩展。** `privilege` 的 `8e77a66ff` 引入 `SecCore::Cgroup` 主体。[Kubernetes 容器](KUBERNETES_CONTAINER_CGROUP_PLAN_zh.md#1-用两种身份回答两个问题)是标识目标 cgroup 的一种方式。Pod UID 和容器名确定选择范围，容器重建后要[重新核验实例并建立独立 Binding](../../v2/crates/asc-policy-repository-sqlite/tests/contracts.rs)。该扩展尚未进入上述主线。
+**容器防护。** 文件策略通过 `SecCore::Cgroup` 主体指定保护范围。[Kubernetes 容器](KUBERNETES_CONTAINER_CGROUP_PLAN_zh.md#1-用两种身份回答两个问题)是标识目标 cgroup 的一种方式。Pod UID 和容器名确定选择范围，容器重建后要[重新核验实例并建立独立 Binding](../../v2/crates/asc-policy-repository-sqlite/tests/contracts.rs)。
 
 ## 4. 长期部署与请求授权各有生效条件
 
@@ -52,7 +52,7 @@ Binding 的 `spec` 记录期望，Deployment 记录该 Binding 已经或可能�
 
 只有与该目标匹配的[明确清理回执](../../v2/fixtures/reconciliation/ACCEPTANCE.md#2-固定判定规则)才能消账。[部分成功](../../v2/fixtures/reconciliation/core-cases.json)只移除已确认项，其余保留，即使重试已耗尽。删除意图仍匹配且记录清空后，才能原子移除 Binding。普通 GET 返回 `not_found` 或本地推断未发送都不足以跳过清理，否则迟到的安装可能无人撤销。
 
-**验证缺口。** [本地串行和条件写无法保证远端操作顺序](BINDING_RECONCILER_DESIGN_AND_IMPLEMENTATION_zh.md#74-幂等与远端协作限制)。`privilege` 分支正在用[协议替身](../../v2/crates/asc-agentsight-client/tests/cgroup.rs)验证目标缺失时仍须取得清理确认。[AgentSight 联调版本 `b3175f5`](KUBERNETES_CONTAINER_CGROUP_PLAN_zh.md#42-回执与实例换代)尚缺对应协议。
+**容器清理。** [本地串行和条件写无法保证远端操作顺序](BINDING_RECONCILER_DESIGN_AND_IMPLEMENTATION_zh.md#74-幂等与远端协作限制)。[协议测试](../../v2/crates/asc-agentsight-client/tests/cgroup.rs)验证目标缺失时仍须取得清理确认。实际回收依赖执行端提供与[目标实例及策略代际匹配的回执](KUBERNETES_CONTAINER_CGROUP_PLAN_zh.md#42-回执与实例换代)。
 
 ## 9. 后端能力和失败只影响相关任务
 

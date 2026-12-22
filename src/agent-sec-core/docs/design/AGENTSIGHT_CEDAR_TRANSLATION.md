@@ -31,10 +31,11 @@ and `AgentSightClientFactory`, so both sources use the same deployment lifecycle
 | Sight HTTP request | `POST /api/enforcement/bindings`, `policy_mode: "enforce"`, `file_protection_policy.version: 1` |
 | Prepared request | `agentsight.enforcement.apply.v2` for HTTP. `agentsight.cgroup.apply.v2` keeps the file payload and binds the selected mode to the container reference for replay. |
 
-The v2 deployment plan and the version-1 file-protection payload are different
-contracts. This change does not introduce native authoring `specVersion: "0.2"`
-or change SQLite's version. The Client explicitly supports file-protection
-payload version 1. Its payload types, version and media type are defined once in
+The process-tree and cgroup plans use schema versions 2 and 3 respectively.
+Both use file-protection payload version 1. Native authoring keeps
+`specVersion: "0.1"`, and Cedar stays at revision 3. The policy database
+migrates to SQLite schema version 4 to persist cgroup identities.
+The file payload types, version and media type are defined once in
 SecCore's `asc-agentsight-protocol`, which the Translator and Client both use.
 The crate depends only on `serde`; fixed JSON fixtures check the wire contract.
 Adding a payload version requires an explicit Translator/Client change and

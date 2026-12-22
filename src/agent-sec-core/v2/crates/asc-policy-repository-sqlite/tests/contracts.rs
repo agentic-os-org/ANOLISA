@@ -1732,10 +1732,19 @@ fn check_container_registration_recovery(
     let initial = db.get_binding_snapshot(&first.spec.binding_id).unwrap();
     let mut failed = initial.clone();
     failed.binding.status.phase = BindingStatus::ApplyFailed;
-    failed.binding.status.error = Some(asc_policy_types::target::Failure::new(
+    let error = asc_policy_types::target::Failure::new(
         asc_policy_types::target::FailureKind::Rejected,
-        "AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE",
-    ));
+        asc_policy_types::target::Failure::AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE,
+    );
+    let result = asc_policy_types::binding::DeploymentStatus {
+        route: "agentsight-cgroup".into(),
+        translate: Some(asc_policy_types::binding::TranslateStatus::Succeeded),
+        deploy: Some(asc_policy_types::binding::DeployStatus::Failed {
+            error: error.clone(),
+        }),
+    };
+    failed.binding.status.error = Some(error);
+    failed.binding.status.deployments.push(result.clone());
     assert!(matches!(
         db.compare_exchange_binding_state(&initial, &BindingStateWrite::new(failed))
             .unwrap(),
@@ -1750,6 +1759,12 @@ fn check_container_registration_recovery(
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].spec, first.spec);
     assert_eq!(pending[0].status.phase, BindingStatus::PendingApply);
+    assert!(pending[0].status.error.is_none());
+    assert_eq!(pending[0].status.deployments, [result]);
+    assert_eq!(
+        db.get_binding(&first.spec.binding_id).unwrap().status,
+        pending[0].status
+    );
     assert!(db.recheck_cgroup_bindings(id).unwrap().is_empty());
 }
 

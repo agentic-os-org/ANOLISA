@@ -1176,11 +1176,16 @@ fn migration_preserves_request_effects_and_process_selectors() {
 }
 
 #[test]
-fn cgroup_guards_require_an_explicit_cgroup_header_even_when_negated() {
-    for field in ["kubernetes", "cgroupId"] {
+fn cgroup_references_in_clauses_require_an_explicit_cgroup_header() {
+    for condition in [
+        "!(principal has kubernetes)",
+        "!(principal has cgroupId)",
+        "principal is SecCore::Cgroup",
+        r#"principal == SecCore::Cgroup::"123""#,
+    ] {
         let input = source(&format!(
             r#"forbid(principal, action == SecCore::Action::"file.read", resource)
-               when {{ !(principal has {field}) }};"#
+               when {{ {condition} }};"#
         ));
         assert!(matches!(
             validate(&input),
@@ -1254,6 +1259,8 @@ fn cgroup_subjects_require_one_verifiable_target_and_are_not_sandbox_requests() 
         "true",
         "principal has kubernetes",
         "principal has cgroupId",
+        &format!(r#"{host} && principal has agentType && principal.agentType == "cosh""#),
+        &format!("{pod} && principal has ownerUid && principal.ownerUid == 1000"),
         &format!("{host} && {pod}"),
         &format!("{host} || {pod}"),
         &host.replace("18446744073709551615", "02"),

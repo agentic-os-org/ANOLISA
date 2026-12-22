@@ -4,7 +4,9 @@ mod wire;
 
 use std::path::PathBuf;
 
-use asc_agentsight_protocol::{FileProtectionPolicy, FileProtectionTargetKind};
+use asc_agentsight_protocol::{
+    AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION, FileProtectionPolicy, FileProtectionTargetKind,
+};
 use asc_policy_target_contracts::TargetDeploymentClient;
 use asc_policy_types::Validate;
 use asc_policy_types::binding::{CgroupAttributes, CgroupIdentity};
@@ -639,7 +641,10 @@ impl TargetDeploymentClient for CgroupClient {
         let AgentSightScopePlan::Cgroup { instance } = plan.scope else {
             return Err(reject("AGENTSIGHT_INVALID_SCOPE"));
         };
-        if plan.schema_version != 3 || instance.validate().is_err() || !self.socket.is_absolute() {
+        if plan.schema_version != AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION
+            || instance.validate().is_err()
+            || !self.socket.is_absolute()
+        {
             return Err(reject("AGENTSIGHT_INVALID_CGROUP_PLAN"));
         }
         if plan.policy.media_type != FILE_PROTECTION_POLICY_MEDIA_TYPE {

@@ -35,10 +35,14 @@ pub enum CgroupAttributes {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CgroupIdentity {
+    /// Source-specific evidence identifying the workload instance.
     #[serde(flatten)]
     pub attributes: CgroupAttributes,
+    /// Boot ID of the kernel where the cgroup was observed.
     pub boot_id: String,
+    /// Hierarchy used to resolve and enforce this identity.
     pub hierarchy: CgroupHierarchy,
+    /// Kernel ID of the selected non-root cgroup, including all 64 bits.
     pub cgroup_id: u64,
 }
 
@@ -216,6 +220,9 @@ impl Validate for PreparedBinding {
 /// Only spec changes increment Binding revision. Same-spec Apply retry and all
 /// Delete requests keep the revision. Pending/running Apply and Ready accept an
 /// identical UPDATE as a no-op. `ApplyFailed` allows a same-spec retry.
+/// During recovery PAP may move a cgroup Binding from `Ready` to
+/// `PendingApply` without changing its revision. The last deployment results
+/// remain visible until a worker claims the next Apply.
 /// Delete intent is irreversible: `PendingDelete`, `Deleting` and `DeleteFailed` reject
 /// every UPDATE. DELETE may supersede Applying; previously registered targets
 /// remain responsible for cleanup, and stale results are discarded atomically.

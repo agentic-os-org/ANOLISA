@@ -95,20 +95,20 @@ impl Plan {
     }
 }
 
-fn matches_launch(
+fn launch_mismatch(
     subject: SubjectSelector,
     is_cosh: bool,
     executable: &Path,
     uid: u32,
     label: &str,
-) -> Result<bool, LandlockError> {
+) -> Result<Option<&'static str>, LandlockError> {
     let SubjectSelector::Process {
         agent_type,
         owner_uid,
     } = subject
     else {
         // Only ActPlane can verify a cgroup at the point of a file operation.
-        return Ok(false);
+        return Ok(Some("cgroup identity cannot be verified at launch"));
     };
     if !is_cosh {
         return Err(invalid(format!(
@@ -116,7 +116,10 @@ fn matches_launch(
             executable.display()
         )));
     }
-    Ok(agent_type == "cosh" && owner_uid.is_none_or(|owner| owner == uid))
+    Ok(
+        (agent_type != "cosh" || owner_uid.is_some_and(|owner| owner != uid))
+            .then_some("subject does not match the launch"),
+    )
 }
 
 pub(super) fn compile(
@@ -153,13 +156,9 @@ pub(super) fn compile(
         }
         let (subject, residual) = split_subject(statement)?;
         if let Some(subject) = subject
-            && !matches_launch(subject, is_cosh, executable, uid, label)?
+            && let Some(reason) = launch_mismatch(subject, is_cosh, executable, uid, label)?
         {
-            plan.record(
-                DiagnosticKind::NotApplicable,
-                label,
-                "subject does not match the launch",
-            );
+            plan.record(DiagnosticKind::NotApplicable, label, reason);
             continue;
         }
         // An applicable execution statement must never fall back to ambient

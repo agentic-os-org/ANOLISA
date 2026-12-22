@@ -13,13 +13,20 @@ use crate::CedarError;
 /// One exact subject that the corresponding discovery worker can verify.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubjectSelector {
+    /// Discover matching process trees using the configured agent mapping.
     Process {
+        /// Logical agent type resolved by the deployment configuration.
         agent_type: String,
+        /// Restrict discovery to this owner when present.
         owner_uid: Option<u32>,
     },
+    /// Select a non-root cgroup by kernel ID on a standalone host.
     CgroupId(u64),
+    /// Resolve the named container to its current cgroup in the configured Pod.
     Kubernetes {
+        /// Optional restriction on the configured Pod's immutable UID.
         pod_uid: Option<String>,
+        /// Pod spec name, stable across replacements of this container.
         container_name: String,
     },
 }

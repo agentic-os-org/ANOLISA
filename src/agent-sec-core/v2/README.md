@@ -414,7 +414,7 @@ object.
 Policy create/update accepts native JSON templates and Cedar source envelopes.
 PAP validates Cedar against its exact schema before saving source; the shared
 source decoder reads historical native Policy, Scope and Binding snapshots.
-Native serialization and SQLite storage version 1 are retained. Saved Cedar
+Native serialization is unchanged. SQLite schema version 4 stores cgroup identities. Saved Cedar
 source can be passed to the existing `asc-policy-cedar::pst` entrypoint to
 regenerate the official PST under its saved schema. The PEP Translator supports
 Cedar `forbid` deletion, ordinary-write and file read restrictions. Unsupported semantics reject
@@ -694,6 +694,8 @@ asynchronous I/O and previously authorized in-flight requests remain outside
 that guarantee. Audit and continuity across a full sidecar exit are separate.
 Before downgrading, withdraw these policies and confirm detachment while
 the client and enforcer still understand the stored coverage mode.
+Restore a consistent pre-upgrade database backup before starting a daemon
+that supports only schema version 3. It cannot open a version 4 database.
 
 ## Scope deletion and Binding lifecycle
 
