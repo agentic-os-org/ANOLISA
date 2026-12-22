@@ -217,9 +217,15 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
 
     os.makedirs(report_dir, exist_ok=True)
 
-    succ_count = 0
-    fail_count = 0
-    error_count = 0
+    totals = {"succ": 0, "fail": 0, "error": 0}
+
+    def record_outcome(index: int, status: str) -> None:
+        totals[status] += 1
+        if index % 20 == 0 or index == len(trace_files):
+            print(
+                f"  [{index}/{len(trace_files)}] succ={totals['succ']}, "
+                f"fail={totals['fail']}, err={totals['error']}"
+            )
 
     task_info_by_id = index_report_tasks(tasks_dir, {resolve_task_id(os.path.basename(p)) for p in trace_files})
     for i, trace_path in enumerate(trace_files, 1):
@@ -245,11 +251,13 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                 classification = cached.get("failure_classification", {})
                 if (
                     cached.get("evidence_sha256") == cache_key
+                    and cached.get("status") == ("succ" if grading["passed"] else "fail")
                     and isinstance(classification, dict)
                     and not str(classification.get("key_reason_zh", "")).startswith(
                         "LLM error:"
                     )
                 ):
+                    record_outcome(i, cached["status"])
                     continue
 
         if error:
@@ -290,15 +298,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         with out_path.open("w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
 
-        if report["status"] == "succ":
-            succ_count += 1
-        elif report["status"] == "fail":
-            fail_count += 1
-        else:
-            error_count += 1
-
-        if i % 20 == 0 or i == len(trace_files):
-            print(f"  [{i}/{len(trace_files)}] succ={succ_count}, fail={fail_count}, err={error_count}")
+        record_outcome(i, report["status"])
 
     print(f"Reports generated: {report_dir}")
     return len(trace_files)
