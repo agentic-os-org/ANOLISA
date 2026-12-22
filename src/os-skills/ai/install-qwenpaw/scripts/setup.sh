@@ -153,12 +153,17 @@ echo "  目录创建完成"
 # ── 步骤 4: 写入配置文件 ──────────────────────────────────
 echo "[4/6] 写入配置文件..."
 
-# Verify all required reference Markdown files exist before publishing configs.
+# Verify all required reference Markdown files exist and target paths are not directories before publishing configs.
 REQUIRED_MD_FILES=(AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md)
 for md_file in "${REQUIRED_MD_FILES[@]}"; do
   src="$SKILL_DIR/reference/$md_file"
+  dest="$QWENPAW_DIR/$md_file"
   if [ ! -f "$src" ]; then
     echo "  错误: 找不到参考文件 $src" >&2
+    exit 1
+  fi
+  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
+    echo "  错误: 参考文件目标路径是目录: $dest" >&2
     exit 1
   fi
 done
@@ -313,6 +318,10 @@ echo "  active_model.json 已写入"
 for md_file in "${REQUIRED_MD_FILES[@]}"; do
   src="$SKILL_DIR/reference/$md_file"
   dest="$QWENPAW_DIR/$md_file"
+  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
+    echo "  错误: 参考文件目标路径是目录: $dest" >&2
+    exit 1
+  fi
   if [ -f "$src" ]; then
     tmp_md=$(mktemp "$QWENPAW_DIR/.${md_file}.XXXXXX")
     if cp "$src" "$tmp_md" && chmod 644 "$tmp_md" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_md" "$dest"; then
