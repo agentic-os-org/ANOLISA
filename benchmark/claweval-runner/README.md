@@ -493,6 +493,11 @@ optional. An empty capture is saved as `{}`. Conversion uses
 the saved data without contacting later trials. A snapshot write failure
 stops grading.
 
+When converting with `--audit-data` or regrading an existing trace, include
+an audit object for every service with a required action. A missing or
+invalid object stops the operation before the output is replaced. An empty
+action list in a captured object still counts as evidence.
+
 ### Batch Cross-Task Isolation
 
 In batch mode, each task's deny list also includes other tasks' MCP server names (`claw-eval-mock-<other_task>__*`), preventing one agent from calling another task's mock services.
