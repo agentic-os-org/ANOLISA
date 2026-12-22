@@ -152,11 +152,20 @@ def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> 
     }
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Duplicate trial records have a defined order. Repeated keys within
+    # one object could silently replace the entire checkpoint or a verdict.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in JSON object")
+    return fields
+
+
 def _read_json_file(path: Path) -> Any:
     try:
         with path.open("r", encoding="utf-8-sig") as handle:
-            return json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return json.load(handle, object_pairs_hook=_unique_fields)
+    except (OSError, ValueError) as exc:
         raise ValueError(f"Failed to read {path}: {exc}") from exc
 
 

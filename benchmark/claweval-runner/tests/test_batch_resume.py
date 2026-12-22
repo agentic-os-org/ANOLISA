@@ -357,6 +357,31 @@ def test_load_resume_state_falls_back_to_legacy_batch_results_json(tmp_path: Pat
     assert pending == {"T001": [], "T002": [1], "T003": [1]}
 
 
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        (
+            "batch_checkpoint.json",
+            '{"schema_version":1,"trials_per_task":1,"entries":'
+            '[{"task_id":"T001","trial":{"trial":1}}],"entries":[]}',
+        ),
+        (
+            "batch_results.json",
+            '[{"task_id":"T001","trials":[{"trial":1,"passed":false,"passed":true}]}]',
+        ),
+    ],
+)
+def test_resume_rejects_duplicate_json_fields(
+    tmp_path: Path, filename: str, payload: str
+) -> None:
+    source = tmp_path / filename
+    source.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate") as caught:
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+    assert filename in str(caught.value)
+    assert source.read_text(encoding="utf-8") == payload
+
+
 def test_load_resume_state_deduplicates_keeping_latest_entry(tmp_path: Path) -> None:
     ckpt_payload = {
         "schema_version": 1,
