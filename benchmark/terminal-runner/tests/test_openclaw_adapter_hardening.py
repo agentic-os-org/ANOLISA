@@ -657,3 +657,33 @@ def test_setup_produces_valid_cli_profile(
         assert len(agent._profile_name) == 13
     else:
         assert agent._profile_name == expected
+
+
+@pytest.mark.parametrize(
+    ("session", "project"),
+    [
+        ("task__abc", "task__abc"),
+        ("task__AbC123x", "task__abc123x"),
+        ("Release.2__AbC", "release-2__abc"),
+        ("_Task__Ab", "0_task__ab"),
+    ],
+)
+def test_harbor_compose_project_selection(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, session: str, project: str
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(session_id=session)
+    rows = [
+        f"other prefix-{project}-main-1",
+        f"db {project}-db-1",
+        f"current /{project}-main-1",
+    ]
+    for names, expected in (
+        (rows, "current"),
+        (rows[::-1], "current"),
+        (rows + [f"duplicate {project}-main-2"], None),
+    ):
+        output = "\n".join(names).encode()
+        listing = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(output, b"")))
+        monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", AsyncMock(return_value=listing))
+        assert asyncio.run(agent._detect_harbor_container(env)) == expected
