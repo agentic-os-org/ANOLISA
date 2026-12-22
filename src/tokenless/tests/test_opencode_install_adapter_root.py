@@ -224,6 +224,39 @@ class OpenCodeAdapterRootTests(unittest.TestCase):
             link = config / "plugins" / "tokenless.js"
             self.assertEqual(link.resolve(), plugin.resolve())
 
+    def test_uninstall_after_move_through_symlinked_directory_and_dotdot(self) -> None:
+        # install records the physical path behind the symlink, so uninstall
+        # must still follow the now-dangling symlink before applying "..".
+        for kind in ("absolute", "relative"):
+            with self.subTest(symlink_target=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _, cli, config = self._fixture(root, "physical")
+                (root / "physical" / "child").mkdir()
+                target = root / "physical" / "child"
+                (root / "alias").symlink_to(
+                    target if kind == "absolute" else target.relative_to(root)
+                )
+                env = self._env(root, "./alias/..", cli, config)
+                result = self._run("install.sh", root, env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                link = config / "plugins" / "tokenless.js"
+                (root / "physical").rename(root / "physical moved")
+                result = self._run("uninstall.sh", root, env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(link.is_symlink(), "managed link must be removed")
+
+    def test_uninstall_with_symlink_loop_root_terminates_and_keeps_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, cli, config = self._fixture(root, "adapter")
+            (root / "loop").symlink_to("loop")
+            link = config / "plugins" / "tokenless.js"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(root / "adapter" / "opencode" / "plugin.js")
+            result = self._run("uninstall.sh", root, self._env(root, "./loop", cli, config))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(link.is_symlink(), "foreign link must be kept")
+
 
 if __name__ == "__main__":
     unittest.main()
