@@ -706,10 +706,16 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
         _set_agent_error("user_agent_llm_unavailable: openai package missing")
         return None
 
-    client = OpenAI(
-        api_key=ua_config["api_key"],
-        base_url=ua_config["base_url"],
-    )
+    try:
+        client = OpenAI(
+            api_key=ua_config["api_key"],
+            base_url=ua_config["base_url"],
+        )
+    except Exception as exc:
+        detail = type(exc).__name__
+        log(f"[WARNING] UserAgent OpenAI client initialization failed: {detail}")
+        _set_agent_error(f"user_agent_llm_init_failed: {detail}")
+        return None
 
     max_retries = 10
     last_exc: Exception | None = None
