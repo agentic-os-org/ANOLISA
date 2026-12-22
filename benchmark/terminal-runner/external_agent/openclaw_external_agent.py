@@ -668,7 +668,13 @@ class OpenClawExternalAgent(BaseAgent):
     ) -> dict[str, Any]:
         container_id = self._harbor_container_id
         profile_name = self._profile_name
-        agent_id = os.environ.get("OPENCLAW_AGENT_ID", "main")
+        extra = self._extra_env or {}
+        # Match OpenClaw's agent directory for both models and session usage.
+        agent_id = (
+            extra.get("OPENCLAW_AGENT_ID") or os.environ.get("OPENCLAW_AGENT_ID") or "main"
+        ).strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", agent_id):
+            raise ValueError("Invalid OPENCLAW_AGENT_ID for the trial profile")
 
         profile_config_dir = os.path.expanduser(f"~/.openclaw-{profile_name}")
 
@@ -748,7 +754,6 @@ class OpenClawExternalAgent(BaseAgent):
         elif self.model_name:
             model_id = self.model_name
 
-        extra = self._extra_env or {}
         env_prefix = provider_name.upper().replace("-", "_")
         base_url_env = f"{env_prefix}_BASE_URL"
         api_key_env = f"{env_prefix}_API_KEY"
@@ -830,7 +835,7 @@ class OpenClawExternalAgent(BaseAgent):
         timeout = str(
             _parse_env_int("OPENCLAW_TIMEOUT", self._OPENCLAW_TIMEOUT_SEC, extra_env=extra)
         )
-        thinking = os.environ.get("OPENCLAW_THINKING", "off")
+        thinking = extra.get("OPENCLAW_THINKING") or os.environ.get("OPENCLAW_THINKING", "off")
         max_iterations = _parse_env_int(
             "OPENCLAW_MAX_ITERATIONS", 0, minimum=0, extra_env=extra
         )
