@@ -292,7 +292,7 @@ def _escape_label(text: str) -> str:
 def _convert_guide(html: str) -> str:
     """Preserve table markup and choose code fences before HTML boundaries are lost."""
     options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
-    table_markup = "<table" in html and ("<img" in html or "<br" in html)
+    table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
     if "<pre" not in html and not has_labels and not table_markup:
         return markdownify.markdownify(html, **options)
@@ -346,7 +346,30 @@ def _convert_guide(html: str) -> str:
                 return image.replace("|", r"\|")
             return super().convert_img(el, text, *args, **kwargs)
 
+        def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            return super().convert_td(el, _escape_cell_pipes(text), *args, **kwargs)
+
+        def convert_th(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            return super().convert_th(el, _escape_cell_pipes(text), *args, **kwargs)
+
     return GuideConverter(**options).convert(html)
+
+
+def _escape_cell_pipes(text: str) -> str:
+    """Escape bare pipes inside a table cell so GFM does not split the row.
+
+    GFM treats "|" as a cell separator even inside a code span, so text such
+    as `/mode approval [recommend|auto|trust]` added extra cells and shifted
+    the whole table. A pipe that is already escaped (an odd number of
+    preceding backslashes, as convert_img produces) is left untouched.
+    """
+    pieces = []
+    for index, character in enumerate(text):
+        if character == "|" and _trailing_backslashes(text, index) % 2 == 0:
+            pieces.append("\\|")
+        else:
+            pieces.append(character)
+    return "".join(pieces)
 
 
 def _trailing_backslashes(text: str, end: int) -> int:
