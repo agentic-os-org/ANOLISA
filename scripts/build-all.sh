@@ -259,6 +259,9 @@ parse_args() {
         esac
     done
     if $INTERACTIVE && $NON_INTERACTIVE; then die '--interactive and --non-interactive cannot be combined'; fi
+    validate_dependency_options
+}
+validate_dependency_options() {
     if $DEPS_ONLY && $CHECK_DEPS_ONLY; then die '--deps-only and --check-deps cannot be combined'; fi
     if { $DEPS_ONLY || $CHECK_DEPS_ONLY; } && ! $INSTALL_DEPS; then
         die '--ignore-deps cannot be combined with --deps-only or --check-deps'
@@ -390,7 +393,10 @@ print_output_summary() {
 }
 main() {
     parse_args "$@"
-    if $INTERACTIVE; then run_interactive_wizard; fi
+    if $INTERACTIVE; then
+        run_interactive_wizard
+        validate_dependency_options
+    fi
     select_components
     validate_options
     info "Components: ${COMPONENTS[*]}"

@@ -284,6 +284,38 @@ test_partial_provider_build_does_not_add_backends() {
     contains "$EVENT_LOG" 'make|aw-provider-tokenless|build|'
 }
 
+test_interactive_dependency_options() {
+    local option choice
+    for option in --ignore-deps --deps-only --check-deps; do
+        for choice in 3 4; do
+            if [[ "$option:$choice" == --deps-only:3 || "$option:$choice" == --check-deps:4 ]]; then
+                continue
+            fi
+            setup_case "conflict-$option-$choice"
+            invoke_wizard "$choice" "$option"
+            [[ "$STATUS" -ne 0 ]] || fail "wizard accepted $option with choice $choice"
+            contains "$OUTPUT" 'cannot be combined'
+            [[ ! -s "$EVENT_LOG" ]] || fail 'conflicting wizard options dispatched commands'
+        done
+    done
+
+    for choice in 1 2; do
+        setup_case "build-$choice"
+        invoke_wizard "$choice" --ignore-deps
+        success
+        contains "$EVENT_LOG" 'make|tokenless|build|'
+        absent "$EVENT_LOG" 'prepare'
+    done
+}
+
+invoke_wizard() {
+    STATUS=0
+    # Exercise the terminal-only wizard with the same recorded tools as invoke.
+    printf '%s\ntokenless\n' "$1" | HOME="$TEST_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" \
+        FIXTURE_ROOT="$FIXTURE_ROOT" EVENT_LOG="$EVENT_LOG" RUNNER="$CASE_ROOT/runner" OPTION="$2" \
+        script -qec 'bash "$RUNNER" --interactive "$OPTION"' /dev/null > "$OUTPUT" 2>&1 || STATUS=$?
+}
+
 test_deps_only_does_not_build_or_check_runtime() {
     setup_case deps
     invoke --component tokenless --deps-only
