@@ -30,9 +30,12 @@ export function textToolResult(
   };
 }
 
-async function workspaceCwdError(selector: string): Promise<string | undefined> {
+async function workspaceCwdError(
+  selector: string,
+  options?: { requireAbsolutePathOrId: boolean },
+): Promise<string | undefined> {
   try {
-    const workspace = await new CommandExecutor().resolveWorkspacePath(selector);
+    const workspace = await new CommandExecutor().resolveWorkspacePath(selector, options);
     const check = cwdInsideWorkspace(workspace);
     return check.inside ? cwdInsideWorkspaceReason(check.cwd, workspace) : undefined;
   } catch (error) {
@@ -589,7 +592,7 @@ export async function handleConfig(
       let finishSetup: (() => void) | undefined;
       try {
         // Validate the target before taking ownership of the manager binding.
-        const cwdError = await workspaceCwdError(value);
+        const cwdError = await workspaceCwdError(value, { requireAbsolutePathOrId: true });
         if (cwdError) return { text: cwdError, isError: true };
         if (pluginState.workspaceSetup) return { text: WORKSPACE_UPDATE_BUSY, isError: true };
 

@@ -315,8 +315,11 @@ def get_manager() -> CheckpointManager:
     return _manager
 
 
-def resolve_workspace_path(workspace: str) -> str:
+def resolve_workspace_path(
+    workspace: str, *, require_absolute_path_or_id: bool = False
+) -> str:
     """Resolve bare selectors through the daemon, preserving its registered path."""
+    config_hint = "Use an absolute path or a registered workspace ID."
     if not isinstance(workspace, str) or not workspace.strip():
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: workspace path is empty."
@@ -326,6 +329,8 @@ def resolve_workspace_path(workspace: str) -> str:
             f"Cannot resolve workspace {workspace!r}: workspace path contains NUL or control characters."
         )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
+        if require_absolute_path_or_id and not Path(workspace).is_absolute():
+            raise ValueError(config_hint)
         return workspace
     try:
         output = get_manager()._run(
@@ -335,13 +340,14 @@ def resolve_workspace_path(workspace: str) -> str:
             raise ValueError(output.stderr or output.stdout)
         report = json.loads(output.stdout)
         entries = report.get("workspaces") if isinstance(report, dict) else None
-        resolved_path = (
-            entries[0].get("path")
+        entry = (
+            entries[0]
             if isinstance(entries, list)
             and len(entries) == 1
             and isinstance(entries[0], dict)
-            else None
+            else {}
         )
+        resolved_path = entry.get("path")
         if (
             not isinstance(resolved_path, str)
             or not resolved_path.strip()
@@ -351,12 +357,17 @@ def resolve_workspace_path(workspace: str) -> str:
             or not Path(resolved_path).is_absolute()
         ):
             raise ValueError("expected one registered workspace with an absolute path")
+        # Status can resolve a bare relative directory as well as an ID.
+        if require_absolute_path_or_id and entry.get("ws_id") != workspace:
+            raise ValueError("selector does not match the registered workspace ID")
         return resolved_path
     except (OSError, ValueError, TypeError) as error:
-        raise ValueError(
-            f"Cannot resolve workspace {workspace!r}: {error}. "
-            "Check daemon status or use the registered absolute path."
-        ) from error
+        hint = (
+            config_hint
+            if require_absolute_path_or_id
+            else "Check daemon status or use the registered absolute path."
+        )
+        raise ValueError(f"Cannot resolve workspace {workspace!r}: {error}. {hint}") from error
 
 
 def workspace_registration_path(workspace: str) -> str:

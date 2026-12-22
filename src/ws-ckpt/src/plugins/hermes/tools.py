@@ -75,7 +75,9 @@ def _reject_if_cwd_inside_workspace(workspace: str) -> Optional[str]:
     return None
 
 
-def _resolve_and_check_workspace_cwd(workspace: str) -> Tuple[str, Optional[str]]:
+def _resolve_and_check_workspace_cwd(
+    workspace: str, *, require_absolute_path_or_id: bool = False
+) -> Tuple[str, Optional[str]]:
     """Resolve a workspace selector and refuse when cwd is inside it.
 
     Bare workspace IDs must be resolved through the daemon before checking
@@ -84,7 +86,9 @@ def _resolve_and_check_workspace_cwd(workspace: str) -> Tuple[str, Optional[str]
     bypass the guard.
     """
     try:
-        registration_path = resolve_workspace_path(workspace)
+        registration_path = resolve_workspace_path(
+            workspace, require_absolute_path_or_id=require_absolute_path_or_id
+        )
     except ValueError as error:
         return "", _err(str(error))
     rejection = _reject_if_cwd_inside_workspace(registration_path)
@@ -235,7 +239,8 @@ WS_CKPT_CONFIG_SCHEMA: Dict[str, Any] = {
         "View or update ws-ckpt configuration. "
         "Configurable keys: "
         "autoCheckpoint (whether to auto-snapshot at the end of each conversation turn), "
-        "workspace (default workspace absolute path; used by every command without -w. "
+        "workspace (default workspace absolute path or registered ID; "
+        "used by every command without -w. "
         "If the path is a symlink, use the link itself — do NOT replace it with the "
         "resolved real path; the daemon registers and matches by the exact string you pass), "
         "cronSchedules (scheduled cron snapshots using standard 5-field cron expressions; "
@@ -266,7 +271,7 @@ WS_CKPT_CONFIG_SCHEMA: Dict[str, Any] = {
                 "description": (
                     "New value as a string. Formats: "
                     "autoCheckpoint = \"true\"/\"false\"; "
-                    "workspace = absolute path; "
+                    "workspace = absolute path or registered ID; "
                     "cronSchedules = 'add \"CRON_EXPR\"' / 'remove \"CRON_EXPR\"' / 'set [\"CRON_EXPR\"]'; "
                     "maxSnapshotsNum = positive integer (or \"unset\" to restore inherit-global); "
                     "maxSnapshotsDuration = e.g. \"7d\"/\"24h\" (or \"unset\" to restore inherit-global)."
@@ -657,7 +662,9 @@ def _update_plugin_config(key: str, value: Any) -> str:
         # session would then be refused by the same guard — switching the
         # config now would silently point the plugin at a workspace it
         # cannot operate on. Mirrors the autoCheckpoint branch above.
-        _, rejection = _resolve_and_check_workspace_cwd(new_path)
+        _, rejection = _resolve_and_check_workspace_cwd(
+            new_path, require_absolute_path_or_id=True
+        )
         if rejection:
             return rejection
         mgr = get_manager()

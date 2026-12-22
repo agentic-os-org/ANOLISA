@@ -1547,13 +1547,24 @@ class TestBareWorkspaceIdCwdGuard:
         mock_persist.assert_not_called()
         mock_migrate.assert_not_called()
 
-    def test_config_workspace_fails_closed_when_bare_id_unresolvable(
-        self, tmp_path, monkeypatch
+    @pytest.mark.parametrize(
+        ("workspace", "status_fail"),
+        [
+            ("relative/sub", False),
+            ("./sub", False),
+            ("../sub", False),
+            ("project", False),  # Status resolved a path with a different ID.
+            ("ws-000000", True),
+        ],
+    )
+    def test_config_workspace_rejects_invalid_selector_before_side_effects(
+        self, tmp_path, monkeypatch, workspace, status_fail
     ):
-        mgr, _ws_dir, _sub_dir, outside_dir, _calls = self._setup_daemon_env(
-            tmp_path, monkeypatch, status_fail=True
+        mgr, _ws_dir, _sub_dir, outside_dir, calls = self._setup_daemon_env(
+            tmp_path, monkeypatch, status_fail=status_fail
         )
         mgr.set_workspace(str(outside_dir))
+        mgr.config.cron_schedules = ["0 * * * *"]
         monkeypatch.chdir(outside_dir)
 
         with (
@@ -1562,15 +1573,18 @@ class TestBareWorkspaceIdCwdGuard:
         ):
             result = json.loads(
                 handle_ws_ckpt_config(
-                    {"action": "update", "key": "workspace", "value": "ws-unknown"}
+                    {"action": "update", "key": "workspace", "value": workspace}
                 )
             )
 
         assert result["success"] is False
-        assert "Cannot resolve workspace" in result["error"]
+        assert "absolute path or a registered workspace ID" in result["error"]
         assert mgr.config.workspace == str(outside_dir)
+        assert mgr.config.cron_schedules == ["0 * * * *"]
         mock_persist.assert_not_called()
         mock_migrate.assert_not_called()
+        if "/" in workspace:
+            assert calls == []
 
     def test_config_workspace_allows_bare_id_when_cwd_outside_and_preserves_selector(
         self, tmp_path, monkeypatch
