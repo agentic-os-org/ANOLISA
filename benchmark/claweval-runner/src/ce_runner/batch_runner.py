@@ -1003,8 +1003,9 @@ def _run_batch(
         tr["trials"].sort(key=lambda trial: trial["trial"])
         trials_list = tr["trials"]
         n = len(trials_list)
-        c = sum(1 for t in trials_list if t["passed"])
         errors = [t for t in trials_list if t.get("error")]
+        valid = [t for t in trials_list if not t.get("error")]
+        c = sum(1 for t in valid if t.get("passed"))
 
         for t in trials_list:
             total_wall_time += t["wall_time_s"]
@@ -1012,7 +1013,6 @@ def _run_batch(
         if errors:
             n_errored += 1
 
-        valid = [t for t in trials_list if not t.get("error")]
         avg_score = sum(t["task_score"] for t in valid) / len(valid) if valid else 0.0
         if valid:
             score_sum += avg_score
