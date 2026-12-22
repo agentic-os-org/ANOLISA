@@ -1,5 +1,73 @@
 use crate::detect::SystemInfo;
 
+pub(crate) const DATABASE_SERVICES: &[&str] = &[
+    "postgres",
+    "mysqld",
+    "mariadbd",
+    "tidb-server",
+    "tikv-server",
+    "mongod",
+    "clickhouse",
+    "oracle",
+];
+
+pub(crate) const CACHE_SERVICES: &[&str] = &[
+    "redis-server",
+    "valkey-server",
+    "memcached",
+    "etcd",
+    "zookeeper",
+    "consul",
+];
+
+pub(crate) const SEARCH_SERVICES: &[&str] = &["elasticsearch", "opensearch", "solr"];
+
+pub(crate) const WEB_SERVICES: &[&str] =
+    &["nginx", "httpd", "apache2", "envoy", "haproxy", "caddy"];
+
+fn has_any_service(info: &SystemInfo, names: &[&str]) -> bool {
+    names.iter().any(|name| info.has_process(name))
+}
+
+pub(crate) fn has_database_service(info: &SystemInfo) -> bool {
+    has_any_service(info, DATABASE_SERVICES)
+}
+
+/// Databases eligible for THP advice.
+///
+/// `mongod` is excluded on purpose: MongoDB 8.0's default Google TCMalloc warns
+/// unless THP is `always`, while the legacy allocator and 7.0 warn when it is,
+/// and the process list alone cannot distinguish the two builds.
+pub(crate) fn has_thp_database_service(info: &SystemInfo) -> bool {
+    DATABASE_SERVICES
+        .iter()
+        .any(|name| *name != "mongod" && info.has_process(name))
+}
+
+pub(crate) fn has_cache_service(info: &SystemInfo) -> bool {
+    has_any_service(info, CACHE_SERVICES)
+}
+
+pub(crate) fn has_search_service(info: &SystemInfo) -> bool {
+    has_any_service(info, SEARCH_SERVICES)
+}
+
+pub(crate) fn has_web_service(info: &SystemInfo) -> bool {
+    has_any_service(info, WEB_SERVICES)
+}
+
+pub(crate) fn has_memory_resident_service(info: &SystemInfo) -> bool {
+    has_database_service(info) || has_cache_service(info) || has_search_service(info)
+}
+
+pub(crate) fn has_thp_latency_sensitive_service(info: &SystemInfo) -> bool {
+    has_thp_database_service(info) || has_cache_service(info) || has_search_service(info)
+}
+
+pub(crate) fn has_busy_poll_service(info: &SystemInfo) -> bool {
+    has_memory_resident_service(info) || has_web_service(info)
+}
+
 const KNOWN_SERVICES: &[(&str, &str)] = &[
     ("postgres", "PostgreSQL"),
     ("mysqld", "MySQL"),
@@ -309,5 +377,158 @@ mod tests {
             1,
             "two spellings, one service: {svcs:?}"
         );
+    }
+
+    #[test]
+    fn test_service_group_predicates_match_expected_sets() {
+        for name in DATABASE_SERVICES {
+            let info = info_with(&[name]);
+            assert!(has_database_service(&info), "{name}");
+            assert!(has_memory_resident_service(&info), "{name}");
+            assert!(has_busy_poll_service(&info), "{name}");
+            assert_eq!(
+                has_thp_latency_sensitive_service(&info),
+                *name != "mongod",
+                "{name}"
+            );
+        }
+        for name in CACHE_SERVICES {
+            let info = info_with(&[name]);
+            assert!(has_cache_service(&info), "{name}");
+            assert!(has_memory_resident_service(&info), "{name}");
+            assert!(has_thp_latency_sensitive_service(&info), "{name}");
+            assert!(has_busy_poll_service(&info), "{name}");
+            assert!(!has_database_service(&info), "{name}");
+        }
+        for name in SEARCH_SERVICES {
+            let info = info_with(&[name]);
+            assert!(has_search_service(&info), "{name}");
+            assert!(has_memory_resident_service(&info), "{name}");
+            assert!(has_thp_latency_sensitive_service(&info), "{name}");
+            assert!(has_busy_poll_service(&info), "{name}");
+            assert!(!has_database_service(&info), "{name}");
+        }
+        for name in WEB_SERVICES {
+            let info = info_with(&[name]);
+            assert!(has_web_service(&info), "{name}");
+            assert!(has_busy_poll_service(&info), "{name}");
+            assert!(!has_database_service(&info), "{name}");
+            assert!(!has_memory_resident_service(&info), "{name}");
+            assert!(!has_thp_latency_sensitive_service(&info), "{name}");
+        }
+
+        // Mixed-host rule: MongoDB alone stays excluded from THP, while a
+        // second eligible database or cache service still triggers it.
+        assert!(!has_thp_latency_sensitive_service(&info_with(&["mongod"])));
+        assert!(has_thp_latency_sensitive_service(&info_with(&[
+            "mongod", "postgres"
+        ])));
+        assert!(has_thp_latency_sensitive_service(&info_with(&[
+            "mongod",
+            "redis-server"
+        ])));
+        assert!(has_thp_latency_sensitive_service(&info_with(&[
+            "mongod", "solr"
+        ])));
+        assert!(!has_thp_latency_sensitive_service(&info_with(&[
+            "mongod", "nginx"
+        ])));
+    }
+
+    #[test]
+    fn test_service_group_predicates_two_slot_matrix() {
+        const ALL_PROCS: &[Option<&str>] = &[
+            None,
+            Some("postgres"),
+            Some("mysqld"),
+            Some("mariadbd"),
+            Some("tidb-server"),
+            Some("tikv-server"),
+            Some("mongod"),
+            Some("clickhouse"),
+            Some("oracle"),
+            Some("redis-server"),
+            Some("valkey-server"),
+            Some("memcached"),
+            Some("etcd"),
+            Some("zookeeper"),
+            Some("consul"),
+            Some("elasticsearch"),
+            Some("opensearch"),
+            Some("solr"),
+            Some("nginx"),
+            Some("httpd"),
+            Some("apache2"),
+            Some("envoy"),
+            Some("haproxy"),
+            Some("caddy"),
+            Some("kafka"),
+            Some("flink"),
+            Some("spark"),
+            Some("hadoop"),
+            Some("pulsar"),
+            Some("bookkeeper"),
+            Some("java"),
+            Some("node"),
+            Some("nodejs"),
+            Some("cassandra"),
+            Some("kubelet"),
+        ];
+        assert_eq!(ALL_PROCS.len() * ALL_PROCS.len(), 1225);
+
+        let is_db_name = |p: &str| {
+            matches!(
+                p,
+                "postgres"
+                    | "mysqld"
+                    | "mariadbd"
+                    | "tidb-server"
+                    | "tikv-server"
+                    | "mongod"
+                    | "clickhouse"
+                    | "oracle"
+            )
+        };
+        let is_cache_name = |p: &str| {
+            matches!(
+                p,
+                "redis-server" | "valkey-server" | "memcached" | "etcd" | "zookeeper" | "consul"
+            )
+        };
+        let is_search_name = |p: &str| matches!(p, "elasticsearch" | "opensearch" | "solr");
+        let is_web_name = |p: &str| {
+            matches!(
+                p,
+                "nginx" | "httpd" | "apache2" | "envoy" | "haproxy" | "caddy"
+            )
+        };
+
+        for a in ALL_PROCS {
+            for b in ALL_PROCS {
+                let procs: Vec<&str> = [*a, *b].into_iter().flatten().collect();
+                let info = info_with(&procs);
+                let expect_db = procs.iter().any(|p| is_db_name(p));
+                let expect_cache = procs.iter().any(|p| is_cache_name(p));
+                let expect_search = procs.iter().any(|p| is_search_name(p));
+                let expect_web = procs.iter().any(|p| is_web_name(p));
+                let expect_mem = expect_db || expect_cache || expect_search;
+                let expect_thp = procs.iter().any(|p| is_db_name(p) && *p != "mongod")
+                    || expect_cache
+                    || expect_search;
+                let expect_busy = expect_mem || expect_web;
+
+                assert_eq!(has_database_service(&info), expect_db, "{procs:?}");
+                assert_eq!(has_cache_service(&info), expect_cache, "{procs:?}");
+                assert_eq!(has_search_service(&info), expect_search, "{procs:?}");
+                assert_eq!(has_web_service(&info), expect_web, "{procs:?}");
+                assert_eq!(has_memory_resident_service(&info), expect_mem, "{procs:?}");
+                assert_eq!(
+                    has_thp_latency_sensitive_service(&info),
+                    expect_thp,
+                    "{procs:?}"
+                );
+                assert_eq!(has_busy_poll_service(&info), expect_busy, "{procs:?}");
+            }
+        }
     }
 }
