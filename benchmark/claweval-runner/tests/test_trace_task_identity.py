@@ -156,3 +156,69 @@ def test_batch_accepts_replacement_with_same_mtime_and_size(
     )
     run_task_compare.main()
     assert trace.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize(
+    ("mode", "failed", "expected"),
+    [
+        ("native", "claw-eval", ["claw-eval"]),
+        ("ce-runner", "ce-runner", ["ce-runner"]),
+        ("both", "claw-eval", ["claw-eval", "ce-runner"]),
+        ("both", "ce-runner", ["claw-eval", "ce-runner"]),
+        ("both", None, ["claw-eval", "ce-runner"]),
+    ],
+)
+def test_filtered_batch_checks_each_process_without_explicit_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    failed: str | None,
+    expected: list[str],
+) -> None:
+    calls = []
+
+    def run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess:
+        calls.append(cmd[0])
+        assert cmd[cmd.index("--tag") + 1] == "general"
+        return subprocess.CompletedProcess(cmd, 7 if cmd[0] == failed else 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    argv = ["compare", "--batch", "--tag", "general", "--mode", mode]
+    monkeypatch.setattr(sys, "argv", argv)
+    if failed:
+        with pytest.raises(SystemExit) as error:
+            run_task_compare.main()
+        assert error.value.code == 1
+    else:
+        run_task_compare.main()
+    assert calls == expected
+    output = capsys.readouterr().out
+    assert "0/0 succeeded" not in output
+    if failed:
+        assert "exit code 7" in output
+
+
+@pytest.mark.parametrize("backend", ["native", "ce_runner"])
+def test_failed_batch_keeps_explicit_task_map(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setattr(
+        subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 7))
+    )
+    run = getattr(run_task_compare, f"run_{backend}_batch")
+    assert run(["T001", "T002"]) == {"T001": None, "T002": None}
+
+
+def test_explicit_batch_requires_all_requested_results(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        run_task_compare,
+        "run_native_batch",
+        lambda **kw: {"T001": tmp_path / "a.jsonl"},
+    )
+    argv = ["compare", "--batch", "--mode", "native", "--tasks", "T001", "T002"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        run_task_compare.main()
+    assert error.value.code == 1
