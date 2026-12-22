@@ -35,6 +35,14 @@ class CommandOutputTest(unittest.TestCase):
         with patch.object(INSTALLER.subprocess, "run", side_effect=FileNotFoundError):
             self.assertEqual(INSTALLER.command_output(["openclaw", "--version"]), "")
 
+    def test_oserror_command_has_no_output(self):
+        import errno
+
+        for exc in (PermissionError("permission denied"), OSError(errno.ENOEXEC, "exec format error")):
+            with self.subTest(exc=exc):
+                with patch.object(INSTALLER.subprocess, "run", side_effect=exc):
+                    self.assertEqual(INSTALLER.command_output(["openclaw", "--version"]), "")
+
     def test_subprocess_uses_utf8_replace_decoding_kwargs(self):
         command = ["openclaw", "--version"]
         result = subprocess.CompletedProcess(command, 0, "1.2.3\n", "")

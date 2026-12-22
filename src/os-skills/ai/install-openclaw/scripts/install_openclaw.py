@@ -1332,7 +1332,7 @@ def command_output(cmd, *, require_success=False):
             errors="replace",
             timeout=8,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         return ""
     if result.returncode == 0:
         return (result.stdout or "").strip()
