@@ -233,11 +233,7 @@ where
 pub(super) fn is_workspace_trusted(workspace_root: &Path, home: &Path) -> bool {
     let trust_store = std::env::var_os("COSH_SHELL_PROJECT_TRUST_STORE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            home.join(".copilot-shell")
-                .join("cosh")
-                .join("trusted-project-hooks")
-        });
+        .unwrap_or_else(|| default_trust_store(std::env::var_os("COSH_HOME").as_deref(), home));
     let expected = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
@@ -256,9 +252,35 @@ pub(super) fn is_workspace_trusted(workspace_root: &Path, home: &Path) -> bool {
         .any(|root| root == expected)
 }
 
+/// Mirrors the cosh-shell project trust store: a non-empty `COSH_HOME`
+/// replaces the `~/.copilot-shell` prefix, so both read the same store.
+fn default_trust_store(cosh_home: Option<&std::ffi::OsStr>, home: &Path) -> PathBuf {
+    cosh_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".copilot-shell"))
+        .join("cosh")
+        .join("trusted-project-hooks")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_trust_store_follows_cosh_home() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            default_trust_store(Some(std::ffi::OsStr::new("/srv/cosh")), home),
+            PathBuf::from("/srv/cosh/cosh/trusted-project-hooks")
+        );
+        for cosh_home in [None, Some(std::ffi::OsStr::new(""))] {
+            assert_eq!(
+                default_trust_store(cosh_home, home),
+                home.join(".copilot-shell/cosh/trusted-project-hooks")
+            );
+        }
+    }
 
     #[test]
     fn load_store_strips_utf8_bom() {
