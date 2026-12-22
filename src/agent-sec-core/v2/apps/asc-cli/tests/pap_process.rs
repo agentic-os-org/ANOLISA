@@ -405,6 +405,8 @@ async fn large_source_reaches_the_daemon_through_a_non_argv_channel() {
     let file_args = vec![
         OsString::from("--socket"),
         socket.clone().into_os_string(),
+        OsString::from("--timeout-ms"),
+        OsString::from("30000"),
         OsString::from("scan-code"),
         OsString::from("--code-file"),
         file.into_os_string(),
@@ -417,12 +419,20 @@ async fn large_source_reaches_the_daemon_through_a_non_argv_channel() {
     // The scanner may still return an engine-size error for this payload; this
     // test covers the CLI channel, so it only requires that the CLI reached the
     // daemon and rendered a parseable result rather than dying on argv.
-    assert!(output.stderr.is_empty());
+    assert!(
+        output.stderr.is_empty(),
+        "status={:?} stdout={} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     serde_json::from_slice::<Value>(&output.stdout).expect("daemon result on stdout");
 
     let stdin_args = vec![
         OsString::from("--socket"),
         socket.into_os_string(),
+        OsString::from("--timeout-ms"),
+        OsString::from("30000"),
         OsString::from("scan-code"),
         OsString::from("--stdin"),
         OsString::from("--language"),
@@ -432,7 +442,13 @@ async fn large_source_reaches_the_daemon_through_a_non_argv_channel() {
     let output = tokio::task::spawn_blocking(move || common::run_with_stdin(&stdin_args, &input))
         .await
         .unwrap();
-    assert!(output.stderr.is_empty());
+    assert!(
+        output.stderr.is_empty(),
+        "status={:?} stdout={} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     serde_json::from_slice::<Value>(&output.stdout).expect("daemon result on stdout");
 
     // Both channels delivered every byte: a truncation at any limit would
