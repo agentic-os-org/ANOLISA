@@ -420,6 +420,10 @@ def test_file_paths_with_dots_and_spaces_are_used_as_given(
     work.mkdir()
     for source in (" base.json", "cand..json"):
         (work / source).write_text(json.dumps([task("t", True, 0.8)]))
+    normalized = name.rstrip(" .")
+    ambiguous = os.name == "nt" and normalized != name
+    if ambiguous:
+        (work / normalized).write_bytes(b"previous report")
     before = tree(tmp_path)
     result = subprocess.run(
         [
@@ -438,6 +442,11 @@ def test_file_paths_with_dots_and_spaces_are_used_as_given(
         encoding="utf-8",
         check=False,
     )
+    if ambiguous:
+        assert result.returncode == 2
+        assert "trailing space or dot" in result.stderr
+        assert tree(tmp_path) == before
+        return
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     output = Path(os.path.normpath(work / name))
