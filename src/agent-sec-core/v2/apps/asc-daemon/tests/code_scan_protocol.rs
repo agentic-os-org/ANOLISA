@@ -401,15 +401,72 @@ async fn an_unsupported_language_is_rejected_as_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_parameters_are_rejected_as_invalid_request() {
     let daemon = RunningDaemon::start(PrincipalRole::LocalUser).await;
-    let response = support::request_json(
+    for params in [
+        json!({"code": "echo hello", "language": "bash", "extra": true}),
+        json!({"code": 42, "language": "bash"}),
+    ] {
+        let response = support::request_json(
+            &daemon.socket_path,
+            &json!({"method": "action.code_scan", "params": params}),
+        )
+        .await;
+        assert_eq!(
+            response["error"]["code"],
+            json!("invalid_request"),
+            "{response}"
+        );
+        assert!(response.get("result").is_none());
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn omitted_code_and_language_use_the_documented_wire_defaults() {
+    let daemon = RunningDaemon::start(PrincipalRole::LocalUser).await;
+    let bash = support::request_json(
         &daemon.socket_path,
-        &json!({"method": "action.code_scan", "params": {"language": "bash"}}),
+        &json!({
+            "method": "action.code_scan",
+            "params": {"code": "rm -rf /tmp/test", "language": "bash"}
+        }),
     )
     .await;
+    let defaulted = support::request_json(
+        &daemon.socket_path,
+        &json!({
+            "method": "action.code_scan",
+            "params": {"code": "rm -rf /tmp/test"}
+        }),
+    )
+    .await;
+    assert_eq!(defaulted["result"]["ok"], json!(true), "{defaulted}");
+    assert_eq!(defaulted["result"]["verdict"], json!("warn"), "{defaulted}");
     assert_eq!(
-        response["error"]["code"],
-        json!("invalid_request"),
-        "{response}"
+        defaulted["result"]["language"],
+        json!("bash"),
+        "{defaulted}"
+    );
+    assert_eq!(
+        defaulted["result"]["findings"], bash["result"]["findings"],
+        "{defaulted}"
+    );
+    assert_eq!(
+        defaulted["result"]["summary"], bash["result"]["summary"],
+        "{defaulted}"
+    );
+
+    let empty = support::request_json(
+        &daemon.socket_path,
+        &json!({"method": "action.code_scan", "params": {}}),
+    )
+    .await;
+    assert_eq!(empty["result"]["ok"], json!(false), "{empty}");
+    assert_eq!(empty["result"]["verdict"], json!("error"), "{empty}");
+    assert_eq!(empty["result"]["language"], json!("bash"), "{empty}");
+    assert_eq!(
+        empty["result"]["summary"],
+        json!("scan error: empty input code"),
+        "{empty}"
     );
     daemon.stop().await;
 }
