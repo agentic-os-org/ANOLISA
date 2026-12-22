@@ -43,6 +43,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -142,6 +143,44 @@ def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
     if instant is None:
         return (1, _MIN_UTC, _ZERO_FRACTION)
     return (0, instant[0], instant[1])
+
+
+def _pairing_order(events: list[dict]) -> Iterator[dict]:
+    """Delay a result row only when its unique call demonstrably ran first."""
+    calls: dict[str, int | None] = {}
+    replies: set[str] = set()
+    for index, event in enumerate(events):
+        if event.get("type") != "message":
+            continue
+        message = event.get("message", {})
+        if message.get("role") == "toolResult":
+            key = message.get("toolCallId")
+            if key in replies:
+                calls[key] = None
+            replies.add(key)
+        elif message.get("role") == "assistant":
+            for block in message.get("content", []):
+                if block.get("type") == "toolCall" and (key := block.get("id")):
+                    # Preserve file order for ambiguous or reused IDs.
+                    calls[key] = index if key not in calls else None
+
+    deferred: dict[int, list[dict]] = {}
+    for index, event in enumerate(events):
+        message = event.get("message")
+        if (
+            event.get("type") == "message"
+            and isinstance(message, dict)
+            and message.get("role") == "toolResult"
+        ):
+            call = calls.get(message.get("toolCallId"))
+            if call is not None and call > index:
+                start = _event_time(_session_timestamp(events[call]))
+                end = _event_time(_session_timestamp(event))
+                if start is not None and end is not None and start < end:
+                    deferred.setdefault(call, []).append(event)
+                    continue
+        yield event
+        yield from deferred.pop(index, ())
 
 
 def _elapsed_seconds(
@@ -497,7 +536,7 @@ def convert_session_to_trace(
                 body_events.append(virtual)
                 tool_dispatches += 1
 
-    for event in session_events:
+    for event in _pairing_order(session_events):
         etype = event.get("type", "")
 
         if etype != "message":
