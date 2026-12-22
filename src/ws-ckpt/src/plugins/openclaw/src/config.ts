@@ -148,6 +148,11 @@ export class PluginConfigManager {
       }
       if (skipped.length > 0) {
         console.warn(`[ws-ckpt] Ignoring invalid cron expression(s): ${JSON.stringify(skipped)}`);
+        if (valid.length === 0) {
+          console.warn(
+            "[ws-ckpt] No valid cron schedules remain; previously installed cron entries may still be active until removed by a session start or manually.",
+          );
+        }
       }
       this.config.cronSchedules = dedupeCronSchedules(valid);
     } else if (this.config.cronSchedules !== undefined) {

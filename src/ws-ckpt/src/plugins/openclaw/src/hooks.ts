@@ -122,24 +122,26 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
     const cronWs = pluginState.resolvedConfig?.workspace;
     if (cronWs) {
       const schedules = config.cronSchedules ?? [];
-      if (schedules.length > 0) {
-        try {
-          const diagnostics: CronSyncDiagnostics = {};
-          if (await CrontabManager.syncWithRetry(cronWs, schedules, undefined, {
-            diagnostics,
-            suppressLockWarning: true,
-          })) {
+      try {
+        const diagnostics: CronSyncDiagnostics = {};
+        if (await CrontabManager.syncWithRetry(cronWs, schedules, undefined, {
+          diagnostics,
+          suppressLockWarning: true,
+        })) {
+          if (schedules.length > 0) {
             console.log(`[ws-ckpt] Cron synced: ${schedules.length} schedule(s)`);
-          } else if (diagnostics.lockError) {
-            console.warn(
-              `[ws-ckpt] Cron sync failed due to cron lock failure: ${diagnostics.lockError.message}`,
-            );
-          } else {
-            console.warn("[ws-ckpt] Cron sync failed after 3 attempts");
           }
-        } catch (err) {
-          console.warn("[ws-ckpt] Cron sync error:", err instanceof Error ? err.message : String(err));
+        } else if (diagnostics.lockError) {
+          console.warn(
+            `[ws-ckpt] Cron sync failed due to cron lock failure: ${diagnostics.lockError.message}`,
+          );
+        } else if (schedules.length > 0) {
+          console.warn("[ws-ckpt] Cron sync failed after 3 attempts");
+        } else {
+          console.warn("[ws-ckpt] Failed to remove stale cron entries after 3 attempts");
         }
+      } catch (err) {
+        console.warn("[ws-ckpt] Cron sync error:", err instanceof Error ? err.message : String(err));
       }
     }
 
