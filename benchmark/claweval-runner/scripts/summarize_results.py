@@ -50,6 +50,7 @@ from report_formatting import (
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
+    index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
 )
@@ -108,6 +109,7 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
     Returns dict mapping trace filename (e.g. M001_clock_abc123.jsonl) -> report dict.
     """
     reports = {}
+    conflicts: set[str] = set()
     if not report_dir:
         return reports
     rd = Path(report_dir)
@@ -126,7 +128,7 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
             if not isinstance(trace_file, str) or not trace_file.strip():
                 print(f"Skipping {rp}: invalid trace_file", file=sys.stderr)
                 continue
-            reports[trace_file] = report
+            index_trial_report(reports, conflicts, trace_file, report)
             if sources is not None:
                 sources.append(rp)
         except (OSError, UnicodeDecodeError) as error:
