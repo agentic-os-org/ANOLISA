@@ -247,6 +247,42 @@ def test_repeated_hangs_stop_after_exactly_one_retry(runner: Any) -> None:
     assert len(commands) == 2
 
 
+@pytest.mark.parametrize(
+    ("output", "diagnostic"),
+    [
+        ("", ""),
+        ('{"payloads": [', "truncated"),
+        ("", '{"level":"warn","meta":{"source":"cli"}}'),
+    ],
+)
+def test_missing_cli_reply_stops_without_reprompt(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, output: str, diagnostic: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "0")
+    result, calls = _run_loop(runner, [
+        (0, output, diagnostic),
+        _reply("```bash\nprintf unexpected\n```"),
+        _reply("TASK_COMPLETE"),
+    ])
+    assert len(calls) == 1
+    assert result["returncode"] != 0
+    assert result["stdout"] == output
+    assert result["stderr"].startswith(diagnostic)
+    assert "missing OpenClaw JSON reply" in result["stderr"]
+    assert result["harbor_executions"] == []
+
+
+def test_missing_cli_reply_on_retry_stops_after_second_call(runner: Any) -> None:
+    result, calls = _run_loop(runner, [
+        (-9, "", "no stdout for 1s (likely API hang)"),
+        (0, "", "no response"),
+        _reply("unexpected"),
+    ])
+    assert len(calls) == 2
+    assert result["returncode"] != 0
+    assert "missing OpenClaw JSON reply" in result["stderr"]
+
+
 def test_ordinary_failure_is_not_retried(runner: Any) -> None:
     result, commands = _run_loop(runner, [(2, "", "ordinary failure")])
     assert result["returncode"] == 2

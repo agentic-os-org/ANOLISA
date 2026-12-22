@@ -473,6 +473,19 @@ def _no_output_timeout(stdout: str, stderr: str) -> bool:
     ) is not None
 
 
+def _has_reply_fields(reply: dict[str, Any] | None) -> bool:
+    """Distinguish a reply envelope from standalone JSON log records."""
+    if not reply:
+        return False
+    meta = _dict_or_empty(reply.get("meta"))
+    return isinstance(reply.get("payloads"), list) or any(
+        key in meta for key in (
+            "finalAssistantVisibleText", "finalAssistantRawText",
+            "toolCalls", "tool_calls",
+        )
+    )
+
+
 def _turn_failed(reply: dict[str, Any] | None) -> bool:
     """The local CLI can exit zero even when the agent reports a failed turn."""
     meta = _dict_or_empty((reply or {}).get("meta"))
@@ -897,6 +910,13 @@ class OpenClawExternalAgent(BaseAgent):
                 parsed = self._parse_openclaw_response(stdout_text, stderr_text)
                 if returncode == 0 and _no_output_timeout(stdout_text, stderr_text):
                     returncode = -1
+
+            # A clean exit without a JSON reply is a protocol failure.
+            # Re-prompting here can repeat indefinitely with the default
+            # unlimited iteration budget. Check after the one allowed retry.
+            if returncode == 0 and not _turn_failed(parsed) and not _has_reply_fields(parsed):
+                returncode = 1
+                stderr_text += f"\n{_LOG_PREFIX}: missing OpenClaw JSON reply\n"
 
             # Even an unsuccessful response can identify the trial transcript.
             if not oc_session_id and isinstance(parsed, dict):
@@ -1896,13 +1916,7 @@ class OpenClawExternalAgent(BaseAgent):
     def _select_reply(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Prefer reply fields over generic log metadata on either stream."""
         for data in candidates:
-            meta = _dict_or_empty(data.get("meta"))
-            if isinstance(data.get("payloads"), list) or any(
-                key in meta for key in (
-                    "finalAssistantVisibleText", "finalAssistantRawText",
-                    "toolCalls", "tool_calls",
-                )
-            ):
+            if _has_reply_fields(data):
                 return data
         for data in candidates:
             if "agentMeta" in _dict_or_empty(data.get("meta")):
