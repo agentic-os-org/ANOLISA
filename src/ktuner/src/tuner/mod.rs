@@ -3417,11 +3417,24 @@ pub fn verify_and_report(before: &[BenchResult], after: &[BenchResult]) -> Verif
 
     let mut degraded = Vec::new();
 
-    let after_by_name: HashMap<&str, &BenchResult> =
-        after.iter().map(|a| (a.name.as_str(), a)).collect();
-
+    let mut before_by_name: HashMap<&str, Vec<&BenchResult>> = HashMap::new();
+    let mut before_names: Vec<&str> = Vec::new();
     for b in before {
-        let Some(a) = after_by_name.get(b.name.as_str()) else {
+        let name = b.name.as_str();
+        if !before_by_name.contains_key(name) {
+            before_names.push(name);
+        }
+        before_by_name.entry(name).or_default().push(b);
+    }
+    let mut after_by_name: HashMap<&str, Vec<&BenchResult>> = HashMap::new();
+    for a in after {
+        after_by_name.entry(a.name.as_str()).or_default().push(a);
+    }
+
+    for name in before_names {
+        let before_rows = &before_by_name[name];
+        let b = before_rows[0];
+        let Some(after_rows) = after_by_name.get(name) else {
             // The after-run lost this metric (bench error, partial run). zip
             // truncation used to drop it from the comparison entirely; a
             // metric that cannot be verified must be surfaced instead.
@@ -3437,13 +3450,20 @@ pub fn verify_and_report(before: &[BenchResult], after: &[BenchResult]) -> Verif
             );
             continue;
         };
+        let a = after_rows[0];
+
+        // Repeated samples for one metric must not multiply its verdict or
+        // let their input order pick which after-value wins. Identical
+        // duplicates collapse; conflicting ones are unverifiable.
+        let conflicting_samples = before_rows.iter().skip(1).any(|row| row.value != b.value)
+            || after_rows.iter().skip(1).any(|row| row.value != a.value);
 
         let change = (a.value - b.value) / b.value * 100.0;
 
         // NaN (and the infinities a `b.value == 0.0` division produces)
         // compare false against BOTH thresholds, so without this guard a
         // NaN after-value passes as clean and renders as "↓NaN%".
-        let unverifiable = !change.is_finite() || b.value <= 0.0;
+        let unverifiable = conflicting_samples || !change.is_finite() || b.value <= 0.0;
 
         let is_latency = b.unit.contains("ns") || b.unit.contains("μs");
 
@@ -11766,6 +11786,60 @@ mod tests {
             &[bench("seq_read", 200.0, "MB/s")],
         );
         assert_eq!(result.degraded, vec!["seq_read".to_string()]);
+    }
+
+    #[test]
+    fn verify_counts_repeated_before_metric_once() {
+        let before = vec![
+            bench("seq_read", 100.0, "MiB/s"),
+            bench("seq_read", 100.0, "MiB/s"),
+        ];
+        let after = vec![bench("seq_read", 70.0, "MiB/s")];
+        let result = verify_and_report(&before, &after);
+        assert_eq!(result.degraded, vec!["seq_read".to_string()]);
+    }
+
+    #[test]
+    fn verify_conflicting_after_samples_are_consistently_unverifiable() {
+        let before = vec![
+            bench("seq_read", 100.0, "MiB/s"),
+            bench("syscall", 100.0, "ns/call"),
+        ];
+        let one = vec![
+            bench("seq_read", 70.0, "MiB/s"),
+            bench("seq_read", 130.0, "MiB/s"),
+            bench("syscall", 140.0, "ns/call"),
+        ];
+        let other = vec![
+            bench("seq_read", 130.0, "MiB/s"),
+            bench("seq_read", 70.0, "MiB/s"),
+            bench("syscall", 140.0, "ns/call"),
+        ];
+        let expected = vec!["seq_read".to_string(), "syscall".to_string()];
+        assert_eq!(verify_and_report(&before, &one).degraded, expected);
+        assert_eq!(verify_and_report(&before, &other).degraded, expected);
+    }
+
+    #[test]
+    fn verify_conflicting_before_samples_are_unverifiable_once() {
+        let before = vec![
+            bench("seq_read", 100.0, "MiB/s"),
+            bench("seq_read", 150.0, "MiB/s"),
+        ];
+        let after = vec![bench("seq_read", 120.0, "MiB/s")];
+        let result = verify_and_report(&before, &after);
+        assert_eq!(result.degraded, vec!["seq_read".to_string()]);
+    }
+
+    #[test]
+    fn verify_identical_after_duplicates_do_not_change_verdict() {
+        let before = vec![bench("seq_read", 100.0, "MiB/s")];
+        let after = vec![
+            bench("seq_read", 130.0, "MiB/s"),
+            bench("seq_read", 130.0, "MiB/s"),
+        ];
+        let result = verify_and_report(&before, &after);
+        assert!(result.degraded.is_empty(), "{:?}", result.degraded);
     }
 
     #[test]
