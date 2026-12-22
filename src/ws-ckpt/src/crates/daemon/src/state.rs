@@ -318,6 +318,9 @@ pub struct WorkspaceState {
     /// hence `tokio::sync::Mutex`. The ws write lock itself is taken only to
     /// commit the in-memory result, never across the disk op.
     pub policy_io_mu: Arc<Mutex<()>>,
+    /// Set when a cleanup changed the in-memory index but saving `index.json`
+    /// failed, so the next cleanup retry flushes it even with no new removals.
+    pub cleanup_index_pending_persist: bool,
 }
 
 impl WorkspaceState {
@@ -1173,6 +1176,7 @@ impl DaemonState {
             policy,
             policy_failsafe: failsafe,
             policy_io_mu: Arc::new(Mutex::new(())),
+            cleanup_index_pending_persist: false,
         };
         workspace.rebuild_snapshot_order();
         let state = Arc::new(RwLock::new(workspace));
