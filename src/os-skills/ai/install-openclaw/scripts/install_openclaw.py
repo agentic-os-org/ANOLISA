@@ -1768,11 +1768,17 @@ def clear_openclaw_gateway_port(args):
             if not remaining:
                 break
             time.sleep(0.1)
-        leftover_pids = [pid for pid in gateway_port_listeners(args) if pid in set(remaining)]
+        leftover_pids = gateway_port_listeners(args)
         if leftover_pids:
+            remaining_set = set(remaining)
+            if all(pid in remaining_set for pid in leftover_pids):
+                raise SystemExit(
+                    f"Timed out waiting for stale OpenClaw listener pid(s) {', '.join(leftover_pids)} "
+                    f"to release port {args.gateway_port}. Stop them manually or rerun with --gateway-port."
+                )
             raise SystemExit(
-                f"Timed out waiting for stale OpenClaw listener pid(s) {', '.join(leftover_pids)} "
-                f"to release port {args.gateway_port}. Stop them manually or rerun with --gateway-port."
+                f"Port {args.gateway_port} is still in use by listener pid(s) {', '.join(leftover_pids)} "
+                f"after stopping stale OpenClaw listener(s). Stop them manually or rerun with --gateway-port."
             )
 
 
