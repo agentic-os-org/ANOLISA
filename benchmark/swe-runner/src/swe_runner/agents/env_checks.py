@@ -132,7 +132,13 @@ def check_agent_binary(agent_name: str) -> None:
             )
 
 
-def check_agent_environment(agent_name: str, *, include_agent_specific: bool = True, **kwargs: Any) -> None:
+def check_agent_environment(
+    agent_name: str,
+    *,
+    include_agent_specific: bool = True,
+    disk_path: str | Path | None = None,
+    **kwargs: Any,
+) -> None:
     """Run environment pre-flight checks for the specified agent.
 
     Performs the following checks in order:
@@ -143,6 +149,8 @@ def check_agent_environment(agent_name: str, *, include_agent_specific: bool = T
 
     Args:
         agent_name: Name of the agent to check
+        include_agent_specific: Whether to run registered agent-specific checks
+        disk_path: Optional path whose filesystem is checked for free disk space
         **kwargs: Additional arguments passed to agent-specific checks
 
     Raises:
@@ -155,8 +163,11 @@ def check_agent_environment(agent_name: str, *, include_agent_specific: bool = T
         logger.debug("Checking Docker availability")
         check_docker_available()
 
-        logger.debug("Checking disk space")
-        check_disk_space()
+        logger.debug("Checking disk space for %s", disk_path if disk_path is not None else "/")
+        if disk_path is None:
+            check_disk_space()
+        else:
+            check_disk_space(path=disk_path)
 
         # Agent binary check
         logger.debug("Checking agent binary for %s", agent_name)
