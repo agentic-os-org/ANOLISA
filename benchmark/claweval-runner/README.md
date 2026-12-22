@@ -565,6 +565,11 @@ boolean in `grading_result.passed`. A missing value or a value of another type
 such as `"false"` produces a trial report with `status: "error"`. The scripts skip
 classification for that trial and continue processing the remaining traces.
 
+If events in one trace file contain different `trace_id` values, both scripts
+report an error for that trial even when the task IDs match. They skip cached
+scores and classification for the affected trial. Keep each trial in its own
+file and regenerate the reports. Older events may omit `trace_id`.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default

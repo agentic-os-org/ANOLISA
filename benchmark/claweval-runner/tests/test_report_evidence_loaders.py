@@ -508,3 +508,68 @@ def test_cli_reads_utf8_trace_under_ascii_locale(tmp_path, entry, conversation):
     assert result.returncode == 0, result.stderr
     report = json.loads((report_dir / f"{name}.json").read_text(encoding="utf-8"))
     assert (report["status"], report["task_score"]) == ("succ", 1)
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_conflicting_trial_ids_do_not_reuse_scores_or_call_judge(
+    reporter, tmp_path, monkeypatch, passed
+):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    reports = tmp_path / "reports"
+    trace = traces / "calendar_ab12.jsonl"
+    grade = {
+        "type": "grading_result", "task_id": "calendar", "trace_id": "B",
+        "passed": passed, "task_score": 0.75, "scores": {"accuracy": 1},
+    }
+
+    def write_trial(header_id):
+        events = [
+            {"type": "trace_start", "trace_id": header_id},
+            {"type": "trace_end", "total_turns": 2},
+            grade,
+        ]
+        trace.write_text("".join(json.dumps(event) + "\n" for event in events))
+
+    def report():
+        if hasattr(reporter, "process_one_trace"):
+            settings = {
+                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
+                "judge_base_url": "", "judge_model_id": "fixture",
+            }
+            return reporter.process_one_trace(str(trace), settings)[1]
+        reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
+        return json.loads((reports / "calendar_ab12.json").read_text())
+
+    def unexpected_call(*args):
+        pytest.fail("Conflicting trial evidence must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    if passed:
+        # Prime the analysis cache. Only the header changes, not the grade or end.
+        write_trial("B")
+        assert report()["status"] == "succ"
+
+    write_trial("A")
+    original = trace.read_bytes()
+    result = report()
+    assert result["status"] == "error"
+    assert result["task_score"] == 0 and result["scores"] == {}
+    assert "trace_id" in result["failure_reason"][0]["message"]
+    assert trace.read_bytes() == original
+
+    if passed:
+        write_trial("B")
+        assert report()["task_score"] == 0.75
+
+
+def test_matching_regrade_cannot_hide_a_foreign_trace_end(reporter, tmp_path):
+    trace = tmp_path / "trial.jsonl"
+    events = [
+        {"type": "message", "trace_id": "A"},
+        {"type": "trace_end", "trace_id": "B"},
+        {"type": "grading_result", "trace_id": "A", "passed": True},
+    ]
+    trace.write_text("".join(json.dumps(event) + "\n" for event in events))
+    with pytest.raises(ValueError, match="trace_id at line 2"):
+        reporter.load_grading_result(str(trace))

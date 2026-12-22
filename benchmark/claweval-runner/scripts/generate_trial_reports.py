@@ -50,6 +50,7 @@ from pathlib import Path
 try:
     import yaml
     from report_evidence import (
+        ConflictingTraceId,
         grading_error,
         index_report_tasks,
         load_grading_result,
@@ -275,8 +276,13 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
     if task_info_by_id is None:
         task_info_by_id = index_report_tasks(settings["tasks_dir"], {task_id})
     task_info = load_task_info(task_id, settings["tasks_dir"], selected=task_info_by_id)
-    grading, trace_end = load_grading_result(trace_path)
-    error = grading_error(grading, task_id)
+    try:
+        grading, trace_end = load_grading_result(trace_path)
+    except ConflictingTraceId as exc:
+        grading = trace_end = None
+        error = str(exc)
+    else:
+        error = grading_error(grading, task_id)
 
     if error:
         grading = None

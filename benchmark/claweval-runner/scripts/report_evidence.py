@@ -68,15 +68,27 @@ def project_task(task_id: str, data: dict) -> dict[str, Any]:
     }
 
 
+class ConflictingTraceId(ValueError):
+    """A trial report cannot combine events from different traces."""
+
+
 def load_grading_result(
     trace_path: str,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Read the last grading and trace-end events independently from JSONL."""
+    """Read the last grade and trace end from a single trial."""
     grading = None
     trace_end = None
+    missing = object()
+    trace_id = missing
     with open(trace_path, encoding="utf-8") as file:
-        for line in file:
+        for number, line in enumerate(file, 1):
             event = json.loads(line)
+            # Legacy events may omit the ID. A later grade cannot undo a conflict.
+            if "trace_id" in event:
+                if trace_id is missing:
+                    trace_id = event["trace_id"]
+                elif event["trace_id"] != trace_id:
+                    raise ConflictingTraceId(f"Conflicting trace_id at line {number}")
             if event.get("type") == "grading_result":
                 grading = event
             if event.get("type") == "trace_end":
