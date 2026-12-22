@@ -713,11 +713,66 @@ fn quantified_back(head: &str) -> Option<usize> {
     found
 }
 
+fn is_quote(c: char) -> bool {
+    matches!(c, '`' | '\'' | '"')
+}
+
+/// Quoted tool names may contain annotations and commas; quotes only open at
+/// the start of an entry or after list punctuation, so an apostrophe inside
+/// an unquoted name does not hide later statistics.
+fn starts_quote(prev: Option<char>, quote: char) -> bool {
+    is_quote(quote)
+        && prev
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | '(' | '（'))
+}
+
+/// Byte ranges strictly inside a paired quote, computed once per list line.
+/// An unmatched quote stays an ordinary character so a half-typed quote or
+/// contraction cannot swallow later list separators and statistics.
+fn quoted_content_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    let mut prev = None;
+    while let Some((i, c)) = chars.next() {
+        if starts_quote(prev, c) {
+            let content_start = i + c.len_utf8();
+            if let Some(rel_close) = s[content_start..].find(c) {
+                let close = content_start + rel_close;
+                spans.push((content_start, close));
+                while let Some(&(j, _)) = chars.peek() {
+                    if j <= close {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                prev = Some(c);
+                continue;
+            }
+        }
+        prev = Some(c);
+    }
+    spans
+}
+
+fn inside_spans(spans: &[(usize, usize)], pos: usize) -> bool {
+    spans.iter().any(|&(start, end)| start <= pos && pos < end)
+}
+
+fn find_char_outside_quotes(s: &str, target: char, spans: &[(usize, usize)]) -> Option<usize> {
+    s.char_indices()
+        .find(|&(i, c)| c == target && !inside_spans(spans, i))
+        .map(|(i, _)| i)
+}
+
 /// Recognize a closed parenthetical ASCII count in hand-edited or external
-/// tool lists. A closing quote after the annotation marks it as part of
-/// a tool name.
-fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
+/// tool lists. An annotation inside quotes or followed by a closing quote
+/// belongs to a tool name, not to trailing list statistics.
+fn parenthetical_tool_count_start(rest: &str, spans: &[(usize, usize)]) -> Option<usize> {
     for (start, open) in rest.match_indices(['(', '（']) {
+        if inside_spans(spans, start) {
+            continue;
+        }
         let Some(after_label) = rest[start + open.len()..].strip_prefix('共') else {
             continue;
         };
@@ -729,7 +784,7 @@ fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
         let digit_len = count.bytes().take_while(u8::is_ascii_digit).count();
         if digit_len > 0
             && count[digit_len..].trim_start().starts_with('次')
-            && !continuation.trim_start().starts_with(['`', '\''])
+            && !continuation.trim_start().starts_with(['`', '\'', '"'])
         {
             return Some(start);
         }
@@ -737,33 +792,57 @@ fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
     None
 }
 
+fn parse_list_entries(rest: &str, spans: &[(usize, usize)]) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    for (i, c) in rest.char_indices() {
+        if c == ',' && !inside_spans(spans, i) {
+            entries.push(rest[start..i].trim().to_string());
+            start = i + 1;
+        }
+    }
+    entries.push(rest[start..].trim().to_string());
+    entries
+        .into_iter()
+        .map(|s| {
+            s.trim_matches(|c| matches!(c, '`' | '\'' | '"'))
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn parse_list_from_body(body: &str, prefix: &str) -> Vec<String> {
     for line in body.lines() {
         // ASCII folding preserves byte offsets used to slice the original line;
         // Unicode lowercasing can change lengths and invalidate those offsets.
         let lower = line.to_ascii_lowercase();
-        let rest = if prefix == "tools:" && line.contains("使用工具类型:") {
-            // The built-in generator separates the list from byte statistics
-            // with a full-width comma.
-            line.split_once("使用工具类型:").map(|(_, rest)| {
-                let end = rest
-                    .find('，')
-                    .into_iter()
-                    .chain(parenthetical_tool_count_start(rest))
-                    .min();
-                &rest[..end.unwrap_or(rest.len())]
-            })
+        let (rest, tool_line) = if prefix == "tools:" && line.contains("使用工具类型:") {
+            match line.split_once("使用工具类型:") {
+                Some((_, rest)) => (rest, true),
+                None => continue,
+            }
         } else {
             // Match the list label, not prose such as "across 5 tools".
-            lower.find(prefix).map(|pos| &line[pos + prefix.len()..])
+            match lower.find(prefix) {
+                Some(pos) => (&line[pos + prefix.len()..], false),
+                None => continue,
+            }
         };
-        if let Some(rest) = rest {
-            return rest
-                .split(',')
-                .map(|s| s.trim().trim_matches('`').trim_matches('\'').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
+        let spans = quoted_content_spans(rest);
+        let end = if tool_line {
+            // The built-in generator separates the list from byte statistics
+            // with a full-width comma.
+            find_char_outside_quotes(rest, '，', &spans)
+                .into_iter()
+                .chain(parenthetical_tool_count_start(rest, &spans))
+                .min()
+                .unwrap_or(rest.len())
+        } else {
+            rest.len()
+        };
+        return parse_list_entries(&rest[..end], &spans);
     }
     Vec::new()
 }
@@ -900,13 +979,87 @@ mod tests {
     }
 
     #[test]
+    fn quoted_tool_names_keep_annotations_and_suffixes() {
+        for (body, expected) in [
+            (
+                "工具调用: 使用工具类型: `read(共 42 次) v2`",
+                vec!["read(共 42 次) v2"],
+            ),
+            (
+                "工具调用: 使用工具类型: `read(共 42 次)`",
+                vec!["read(共 42 次)"],
+            ),
+            ("工具调用: 使用工具类型: `read v2`", vec!["read v2"]),
+            (
+                "工具调用: 使用工具类型: \"read(共 42 次) v2\"",
+                vec!["read(共 42 次) v2"],
+            ),
+            (
+                "工具调用: 使用工具类型: 'read(共 42 次) v2'",
+                vec!["read(共 42 次) v2"],
+            ),
+            (
+                "工具调用: 使用工具类型: `read(共 42 次，其中成功 1 次) v2`, `write`",
+                vec!["read(共 42 次，其中成功 1 次) v2", "write"],
+            ),
+            (
+                "工具调用: 使用工具类型: `read(共 42 次, ok) v2`, `write`",
+                vec!["read(共 42 次, ok) v2", "write"],
+            ),
+            (
+                "工具调用: 使用工具类型: `read(共 42 次) v2`, `write` （共 10 次）",
+                vec!["read(共 42 次) v2", "write"],
+            ),
+        ] {
+            assert_eq!(parse_list_from_body(body, "tools:"), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn unterminated_quotes_and_file_lists_keep_expected_entries() {
+        assert_eq!(
+            parse_list_from_body(
+                "使用工具类型: `read, write，总数据量 1234 bytes。",
+                "tools:"
+            ),
+            ["read", "write"]
+        );
+        assert_eq!(
+            parse_list_from_body(
+                "使用工具类型: read, 'write，总数据量 1234 bytes。",
+                "tools:"
+            ),
+            ["read", "write"]
+        );
+        assert_eq!(
+            parse_list_from_body(
+                "使用工具类型: don't, mem_write，总数据量 1234 bytes。",
+                "tools:"
+            ),
+            ["don't", "mem_write"]
+        );
+        assert_eq!(
+            parse_list_from_body("Files: \"a,b\", notes/c.md", "files:"),
+            ["a,b", "notes/c.md"]
+        );
+        assert_eq!(
+            parse_list_from_body("Files: `notes/a,b.md`, `notes/c.md`", "files:"),
+            ["notes/a,b.md", "notes/c.md"]
+        );
+    }
+
+    #[test]
     fn parenthetical_tool_count_requires_ascii_digits_and_a_closing_delimiter() {
         for list in [
             "mem_read（共 1 次",
             "mem_read（共４２次）",
             "mem_read（共 1 次)",
         ] {
-            assert_eq!(parenthetical_tool_count_start(list), None, "{list}");
+            assert_eq!(
+                parenthetical_tool_count_start(list, &quoted_content_spans(list)),
+                None,
+                "{list}"
+            );
         }
     }
 
