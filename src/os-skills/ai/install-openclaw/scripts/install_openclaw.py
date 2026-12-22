@@ -1642,37 +1642,34 @@ def gateway_port_listeners(args):
                 parsed.append(pid)
         return parsed
 
-    fuser = find_command("fuser")
-    fuser_cmd = [fuser, "-n", "tcp", str(args.gateway_port)] if fuser else []
-    try:
-        result = (
-            run_command(
-                fuser_cmd,
+    lsof = find_command("lsof")
+    lsof_failed = False
+    if lsof:
+        try:
+            result = run_command(
+                [lsof, "-tiTCP:" + str(args.gateway_port), "-sTCP:LISTEN"],
                 check=False,
                 timeout=args.gateway_status_timeout,
                 capture_output=True,
             )
-            if fuser_cmd
-            else None
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        result = None
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+            lsof_failed = True
+        if result is not None:
+            if result.returncode in (0, 1):
+                return _parse_pids(result.stdout)
+            lsof_failed = True
 
-    if result is not None:
-        pids = _parse_pids(result.stdout)
-        if pids:
-            return pids
-
-    lsof = find_command("lsof")
-    if not lsof:
-        if fuser:
-            print("  # no listener found by fuser; lsof not found")
+    fuser = find_command("fuser")
+    if not fuser:
+        if lsof_failed:
+            print("  # lsof failed; fuser not found")
         else:
-            print("  # neither fuser nor lsof found; skipped stale gateway port inspection")
+            print("  # neither lsof nor fuser found; skipped stale gateway port inspection")
         return []
     try:
         result = run_command(
-            [lsof, "-tiTCP:" + str(args.gateway_port), "-sTCP:LISTEN"],
+            [fuser, "-n", "tcp", str(args.gateway_port)],
             check=False,
             timeout=args.gateway_status_timeout,
             capture_output=True,

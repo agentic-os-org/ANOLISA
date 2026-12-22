@@ -42,42 +42,42 @@ class OpenClawGatewayHelperOSErrorTests(unittest.TestCase):
         self.addCleanup(getpid_patcher.stop)
         getpid_patcher.start()
 
-    def test_fuser_permission_error_and_enoexec_fall_through_to_lsof(self) -> None:
-        """PermissionError (EACCES) and OSError (ENOEXEC) on fuser must fall through to lsof."""
+    def test_lsof_permission_error_and_enoexec_fall_through_to_fuser(self) -> None:
+        """PermissionError (EACCES) and OSError (ENOEXEC) on lsof must fall through to fuser."""
         fake_find = lambda name, **_: {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
-        lsof_ok = subprocess.CompletedProcess(["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"], 0, stdout="4242\n5353\n", stderr="")
+        fuser_ok = subprocess.CompletedProcess(["/usr/bin/fuser", "-n", "tcp", "18789"], 0, stdout="4242\n5353\n", stderr="")
         for err in (
-            PermissionError(errno.EACCES, "Permission denied", "/usr/bin/fuser"),
-            OSError(errno.ENOEXEC, "Exec format error", "/usr/bin/fuser"),
+            PermissionError(errno.EACCES, "Permission denied", "/usr/bin/lsof"),
+            OSError(errno.ENOEXEC, "Exec format error", "/usr/bin/lsof"),
         ):
-            with self.subTest(fuser_errno=err.errno):
+            with self.subTest(lsof_errno=err.errno):
                 with mock.patch.object(self.installer, "find_command", side_effect=fake_find), \
-                     mock.patch.object(self.installer, "run_command", side_effect=[err, lsof_ok]) as run_mock, \
+                     mock.patch.object(self.installer, "run_command", side_effect=[err, fuser_ok]) as run_mock, \
                      contextlib.redirect_stdout(io.StringIO()):
                     pids = self.installer.gateway_port_listeners(self.args)
-                self.assertEqual(pids, ["4242", "5353"], "gateway_port_listeners() must return lsof PIDs after fuser OSError")
-                self.assertEqual(run_mock.call_args_list[0].args[0], ["/usr/bin/fuser", "-n", "tcp", "18789"])
-                self.assertEqual(run_mock.call_args_list[1].args[0], ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"])
+                self.assertEqual(pids, ["4242", "5353"], "gateway_port_listeners() must return fuser PIDs after lsof OSError")
+                self.assertEqual(run_mock.call_args_list[0].args[0], ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"])
+                self.assertEqual(run_mock.call_args_list[1].args[0], ["/usr/bin/fuser", "-n", "tcp", "18789"])
 
-    def test_both_fuser_and_lsof_oserror_or_missing_lsof_return_empty_list(self) -> None:
-        """When both fuser and lsof raise OSError, or fuser fails with no lsof, return [] cleanly."""
+    def test_both_fuser_and_lsof_oserror_or_missing_fuser_return_empty_list(self) -> None:
+        """When both lsof and fuser raise OSError, or lsof fails with no fuser, return [] cleanly."""
         fake_find = lambda name, **_: {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
-        for fuser_err, lsof_err in (
+        for lsof_err, fuser_err in (
             (PermissionError(errno.EACCES, "Permission denied"), PermissionError(errno.EACCES, "Permission denied")),
             (OSError(errno.ENOEXEC, "Exec format error"), OSError(errno.ENOEXEC, "Exec format error")),
             (PermissionError(errno.EACCES, "Permission denied"), OSError(errno.EIO, "Input/output error")),
         ):
-            with self.subTest(fuser_errno=fuser_err.errno, lsof_errno=lsof_err.errno):
+            with self.subTest(lsof_errno=lsof_err.errno, fuser_errno=fuser_err.errno):
                 with mock.patch.object(self.installer, "find_command", side_effect=fake_find), \
-                     mock.patch.object(self.installer, "run_command", side_effect=[fuser_err, lsof_err]), \
+                     mock.patch.object(self.installer, "run_command", side_effect=[lsof_err, fuser_err]), \
                      contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(self.installer.gateway_port_listeners(self.args), [])
         out_buf = io.StringIO()
-        with mock.patch.object(self.installer, "find_command", side_effect=lambda name, **_: "/usr/bin/fuser" if name == "fuser" else ""), \
+        with mock.patch.object(self.installer, "find_command", side_effect=lambda name, **_: "/usr/bin/lsof" if name == "lsof" else ""), \
              mock.patch.object(self.installer, "run_command", side_effect=PermissionError(errno.EACCES, "Permission denied")), \
              contextlib.redirect_stdout(out_buf):
             self.assertEqual(self.installer.gateway_port_listeners(self.args), [])
-        self.assertIn("lsof not found", out_buf.getvalue())
+        self.assertIn("fuser not found", out_buf.getvalue())
 
     def test_process_command_oserror_returns_empty_string(self) -> None:
         """PermissionError (EACCES), ENOEXEC, and EIO while spawning ps must return '' cleanly."""
@@ -136,13 +136,14 @@ class OpenClawGatewayHelperOSErrorTests(unittest.TestCase):
         """Real 0o644 (EACCES) and invalid-header 0o755 (ENOEXEC) stubs must degrade cleanly."""
         bin_dir = Path(self.tmp.name) / "bin"
         bin_dir.mkdir()
-        no_exec, bad_elf, good_lsof = bin_dir / "helper-noexec", bin_dir / "helper-enoexec", bin_dir / "lsof-good"
+        no_exec, bad_elf = bin_dir / "helper-noexec", bin_dir / "helper-enoexec"
         no_exec.write_text("#!/bin/sh\necho 1111\n", encoding="utf-8"); no_exec.chmod(0o644)
         bad_elf.write_bytes(b"\x7fELF\x00\x00\x00\x00invalid-exec-header\n"); bad_elf.chmod(0o755)
-        good_lsof.write_text("#!/bin/sh\necho 6161\n", encoding="utf-8"); good_lsof.chmod(0o755)
+        good_fuser = bin_dir / "fuser-good"
+        good_fuser.write_text("#!/bin/sh\necho 6161\n", encoding="utf-8"); good_fuser.chmod(0o755)
         for broken in (no_exec, bad_elf):
             with self.subTest(stub=broken.name):
-                with mock.patch.object(self.installer, "find_command", side_effect=lambda name, _f=str(broken), _l=str(good_lsof), **_: {"fuser": _f, "lsof": _l}.get(name, "")), \
+                with mock.patch.object(self.installer, "find_command", side_effect=lambda name, _l=str(broken), _f=str(good_fuser), **_: {"lsof": _l, "fuser": _f}.get(name, "")), \
                      contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(self.installer.gateway_port_listeners(self.args), ["6161"])
                 with mock.patch.object(self.installer, "find_command", side_effect=lambda name, _p=str(broken), **_: _p if name == "ps" else ""):
