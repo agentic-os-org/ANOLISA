@@ -83,10 +83,21 @@ def resolve_input(args) -> Path:
         if yaml is None:
             print("Error: pyyaml is required for --config. Install with: pip install pyyaml", file=sys.stderr)
             sys.exit(1)
-        with open(config_path, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-        defaults = cfg.get("defaults", {})
-        traces = config_path.parent / defaults.get("trace_dir", "traces")
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                cfg = yaml.safe_load(f)
+            if cfg is not None and not isinstance(cfg, dict):
+                raise ValueError("expected a YAML mapping")
+            defaults = (cfg or {}).get("defaults")
+            if defaults is not None and not isinstance(defaults, dict):
+                raise ValueError("defaults must be a mapping or null")
+            directory = (defaults or {}).get("trace_dir")
+            if directory is not None and not isinstance(directory, str):
+                raise ValueError("defaults.trace_dir must be a string or null")
+        except (OSError, ValueError, yaml.YAMLError) as error:
+            print(f"Error reading {config_path}: {error}", file=sys.stderr)
+            sys.exit(1)
+        traces = config_path.parent / (directory or "traces")
 
     latest = find_latest_batch_dir(traces)
     if latest:
