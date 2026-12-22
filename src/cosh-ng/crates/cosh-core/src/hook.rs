@@ -1387,7 +1387,7 @@ impl HookSystem {
         }
 
         PreToolUseResult {
-            decision,
+            decision: finalize_decision(decision),
             tool_input_patch,
             notifications,
             approval_reasons,
@@ -1423,7 +1423,7 @@ impl HookSystem {
         }
 
         PostToolUseResult {
-            decision,
+            decision: finalize_decision(decision),
             additional_context,
             updated_tool_response,
             notifications,
@@ -1449,7 +1449,7 @@ impl HookSystem {
         }
 
         UserPromptResult {
-            decision,
+            decision: finalize_decision(decision),
             additional_context,
             notifications,
         }
@@ -1494,7 +1494,7 @@ impl HookSystem {
         }
 
         StopResult {
-            decision,
+            decision: finalize_decision(decision),
             notifications,
         }
     }
@@ -1581,21 +1581,27 @@ fn fold_hook_failure(current: HookDecision, reason: &str) -> HookDecision {
     }
 }
 
+// Delay the fallback until all hooks have had a chance to supply a reason.
+fn finalize_decision(decision: HookDecision) -> HookDecision {
+    match decision {
+        HookDecision::Block(reason) if reason.trim().is_empty() => {
+            HookDecision::Block("Blocked by hook".to_string())
+        }
+        _ => decision,
+    }
+}
+
 /// Fold a raw hook output decision string into the running `HookDecision`.
 ///
-/// Priority (highest wins): Block > Ask > Allow > Passthrough.
+/// Priority (highest wins): HookFailure > Block > Ask > Allow > Passthrough.
 /// "reject" is treated as equivalent to "block"/"deny" (used by Stop hooks).
 fn fold_decision(current: HookDecision, raw: Option<&str>, reason: Option<String>) -> HookDecision {
     match classify_hook_decision(raw) {
-        HookDecisionClass::Block => {
-            // Preserve the first non-empty block reason; don't let a later
-            // hook without a reason overwrite an existing detailed message.
-            match (&current, &reason) {
-                (HookDecision::HookFailure(_), _) => current,
-                (HookDecision::Block(_), None) => current,
-                _ => HookDecision::Block(reason.unwrap_or_else(|| "Blocked by hook".to_string())),
-            }
-        }
+        HookDecisionClass::Block => match &current {
+            HookDecision::HookFailure(_) => current,
+            HookDecision::Block(first) if !first.trim().is_empty() => current,
+            _ => HookDecision::Block(reason.unwrap_or_default()),
+        },
         HookDecisionClass::Ask => match current {
             HookDecision::Block(_) | HookDecision::HookFailure(_) => current,
             _ => HookDecision::Ask,
@@ -1773,6 +1779,47 @@ mod tests {
     fn parse_hook_output_rejects_null_decision() {
         let json = r#"{"decision":null}"#;
         assert!(decode_hook_output(json.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn first_nonempty_block_reason_survives_later_hooks() {
+        let first = fold_decision(
+            HookDecision::Passthrough,
+            Some("block"),
+            Some("detailed reason".into()),
+        );
+        for action in ["block", "deny", "reject"] {
+            let result = fold_decision(first.clone(), Some(action), Some("vague".into()));
+            assert_eq!(result, first);
+        }
+        let failure = fold_hook_failure(first, "timed out");
+        assert_eq!(
+            fold_decision(failure.clone(), Some("deny"), Some("later".into())),
+            failure
+        );
+    }
+
+    #[test]
+    fn reasonless_blocks_use_the_fallback_only_after_aggregation() {
+        let hook = RegisteredHook {
+            definition: HookDefinition::default(),
+            accepts_empty_output: false,
+        };
+        let block = |reason: Option<&str>| HookExecution {
+            output: HookOutput {
+                decision: Some("block".into()),
+                reason: reason.map(str::to_owned),
+                ..Default::default()
+            },
+            failure: None,
+        };
+        for (reason, expected) in [(None, "Blocked by hook"), (Some("details"), "details")] {
+            let result = HookSystem::new_disabled().aggregate_stop(
+                vec![(0, block(None)), (1, block(reason)), (2, block(Some("  ")))],
+                &[&hook, &hook, &hook],
+            );
+            assert_eq!(result.decision, HookDecision::Block(expected.into()));
+        }
     }
 
     #[test]
