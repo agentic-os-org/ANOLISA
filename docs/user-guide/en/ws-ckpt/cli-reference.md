@@ -40,8 +40,15 @@ from the CLI process's working directory. `init` accepts directory paths only.
 From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
 with the current files. From an immediate child directory, use `-w ..` for the
 same workspace. Both selectors use the CLI process's physical working directory.
-For a guarded check, pass the exact registered path, including any final workspace
-symlink, to `ws-ckpt rollback --guarded --json --check -w <registered_path>`.
+For `checkpoint --guarded --json --check` and `rollback --guarded --json --check`,
+`-w grel` and `-w ./grel` resolve against the CLI process's current directory.
+The resulting path must match the registered path, including any final workspace
+symlink. Standalone `-w .` and `-w ..` retain the CLI's physical-directory
+resolution; they do not discover a registered workspace anchor. Paths that still
+contain parent components after resolution, such as `-w ./..`, are rejected.
+Absolute selectors pass through unchanged. For subsequent guarded rollback
+preview or execution, use the check's returned `registered_path`. Creation and
+`--result` for guarded checkpoints still require the returned workspace ID.
 
 The daemon enforces Unix peer-UID authorization on the IPC socket: root (UID 0)
 has full access, while non-root callers may only operate on workspaces they own

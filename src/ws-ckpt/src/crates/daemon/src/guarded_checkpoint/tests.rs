@@ -343,14 +343,18 @@ async fn identity_uses_exact_absolute_registration_without_bootstrap() {
     }
     assert_eq!(fixture.backend.bootstrap_calls.load(Ordering::SeqCst), 0);
 
-    assert_rejected(
-        workspace_identity(&fixture.state, "workspace").await,
-        GuardedCheckpointRejectionCodeV2::InvalidRegistrationPath,
-    );
-    assert_rejected(
-        workspace_identity(&fixture.state, "/tmp/../workspace").await,
-        GuardedCheckpointRejectionCodeV2::InvalidRegistrationPath,
-    );
+    for invalid_path in [
+        "",
+        "workspace",
+        "./workspace",
+        "/tmp/../workspace",
+        "/tmp/ws\0",
+    ] {
+        assert_rejected(
+            workspace_identity(&fixture.state, invalid_path).await,
+            GuardedCheckpointRejectionCodeV2::InvalidRegistrationPath,
+        );
+    }
 
     let invalid_path = fixture._temp.path().join("invalid-workspace-id");
     std::fs::create_dir(&invalid_path).expect("invalid-id workspace directory");

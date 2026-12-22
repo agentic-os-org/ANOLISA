@@ -37,8 +37,13 @@
 
 在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
 在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
-实际工作目录为准。运行 `ws-ckpt rollback --guarded --json --check -w <registered_path>`
-时，请使用完整的注册路径，包括路径末尾用于注册工作区的符号链接。
+实际工作目录为准。对于 `checkpoint --guarded --json --check` 和
+`rollback --guarded --json --check`，`-w grel` 与 `-w ./grel` 都以 CLI 进程的
+当前目录解析。解析结果必须匹配注册路径，包括路径末尾用于注册工作区的符号链接。
+单独的 `-w .` 和 `-w ..` 沿用 CLI 的物理目录解析，不会自动发现已注册工作区的锚点。
+解析后仍含父目录分量的路径（例如 `-w ./..`）会被拒绝。绝对路径选择器原样传递。
+后续 guarded rollback 的预览或执行请使用检查返回的 `registered_path`。
+guarded checkpoint 的创建和 `--result` 仍要求传入返回的工作区 ID。
 
 守护进程在 IPC 套接字上按 Unix 对端 UID 强制鉴权：root（UID 0）拥有全部权限，
 非 root 调用者只能操作自己属主的工作区，且不能重载全局 daemon 配置
