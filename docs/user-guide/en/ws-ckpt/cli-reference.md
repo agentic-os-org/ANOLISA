@@ -26,7 +26,7 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 | `ws-ckpt recover (-w <workspace> \| --all) [--force]` | Restore a plain directory or an interrupted initialization backup |
 | `ws-ckpt unregister -w <workspace> [--force]` | Remove a registration only when its live subvolume is missing; restore no data |
 | `ws-ckpt reload` | Reload daemon configuration (requires root) |
-| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
+| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level debug\|info\|warn\|error]` | Start the daemon process. The default log level is `info`. Other values are rejected before startup. |
 
 An ordinary checkpoint skips an empty workspace and exits 0. Use
 [`checkpoint --json`](#checkpoint-json-output) to check whether it created a snapshot.

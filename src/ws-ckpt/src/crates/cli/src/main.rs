@@ -168,8 +168,8 @@ enum Commands {
         #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
         socket: PathBuf,
 
-        /// Log level (debug/info/warn/error)
-        #[arg(long, default_value = "info")]
+        /// Log level
+        #[arg(long, default_value = "info", value_parser = ["debug", "info", "warn", "error"])]
         log_level: String,
     },
 
@@ -3405,6 +3405,27 @@ mod tests {
                 assert_eq!(log_level, "info");
             }
             _ => panic!("expected Daemon"),
+        }
+    }
+
+    #[test]
+    fn parse_daemon_accepts_documented_log_levels() {
+        for level in ["debug", "info", "warn", "error"] {
+            let cli = Cli::try_parse_from(["ws-ckpt", "daemon", "--log-level", level]).unwrap();
+            match cli.command {
+                Commands::Daemon { log_level, .. } => assert_eq!(log_level, level),
+                _ => panic!("expected Daemon"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_daemon_rejects_undocumented_log_levels() {
+        for level in ["warning", "3", "trace", "INFO", "", "ws_ckpt=debug"] {
+            let err = Cli::try_parse_from(["ws-ckpt", "daemon", "--log-level", level])
+                .err()
+                .unwrap_or_else(|| panic!("expected parse error for log level {level:?}"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
         }
     }
 
