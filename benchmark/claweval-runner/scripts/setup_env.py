@@ -717,41 +717,12 @@ def _scan_missing_fixtures() -> dict[str, list[str]] | None:
         return {}
 
     scan_script = (
-        "import json, os, yaml\n"
+        "import json, sys\n"
         "from pathlib import Path\n"
-        "tasks_dir = Path({tasks!r})\n"
-        "missing = {{}}\n"
-        "for tyaml in tasks_dir.glob('*/task.yaml'):\n"
-        "    try:\n"
-        "        ty = yaml.safe_load(tyaml.read_text(encoding='utf-8'))\n"
-        "    except Exception:\n"
-        "        continue\n"
-        "    if not isinstance(ty, dict):\n"
-        "        continue\n"
-        "    raw_files = ty.get('sandbox_files')\n"
-        "    file_list = raw_files if isinstance(raw_files, list) else []\n"
-        "    if not file_list:\n"
-        "        env = ty.get('environment')\n"
-        "        if isinstance(env, dict):\n"
-        "            raw_fixtures = env.get('fixtures')\n"
-        "            if isinstance(raw_fixtures, list):\n"
-        "                file_list = raw_fixtures\n"
-        "    if not file_list:\n"
-        "        continue\n"
-        "    task_root = tyaml.parent\n"
-        "    not_found = []\n"
-        "    for rel in file_list:\n"
-        "        if not isinstance(rel, str) or not rel:\n"
-        "            continue\n"
-        "        if (task_root / rel).exists():\n"
-        "            continue\n"
-        "        if (tasks_dir.parent / rel).exists():\n"
-        "            continue\n"
-        "        not_found.append(rel)\n"
-        "    if not_found:\n"
-        "        missing[str(tyaml)] = not_found\n"
-        "print(json.dumps(missing))\n"
-    ).format(tasks=str(CLAW_EVAL_TASKS_DIR))
+        "sys.path.insert(0, {src!r})\n"
+        "from ce_runner.preflight import find_missing_fixtures_in_tasks_dir\n"
+        "print(json.dumps(find_missing_fixtures_in_tasks_dir(Path({tasks!r}))))\n"
+    ).format(src=str(REPO_ROOT / "src"), tasks=str(CLAW_EVAL_TASKS_DIR))
 
     venv_py = _venv_python()
     if not venv_py.exists():
@@ -811,10 +782,17 @@ def _download_fixtures_archive() -> bool:
     )
 
     env = os.environ.copy()
-    result = subprocess.run(
-        [str(venv_py), "-c", download_script],
-        text=True, timeout=7200, cwd=str(REPO_ROOT), env=env,
-    )
+    try:
+        result = subprocess.run(
+            [str(venv_py), "-c", download_script],
+            text=True, timeout=7200, cwd=str(REPO_ROOT), env=env,
+        )
+    except subprocess.TimeoutExpired:
+        log("  ?? fixture download timed out after 7200s; partial file kept for resume")
+        return False
+    except OSError as exc:
+        log(f"  ?? fixture download failed to start: {exc}")
+        return False
     return result.returncode == 0
 
 
@@ -830,48 +808,103 @@ hf_dataset = {hf_dataset!r}
 part = archive.with_suffix(archive.suffix + ".part")
 resume_from = part.stat().st_size if part.exists() else 0
 
-headers = {{}}
+base_headers = {{}}
 token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 if token:
-    headers["Authorization"] = f"Bearer {{token}}"
+    base_headers["Authorization"] = f"Bearer {{token}}"
+headers = dict(base_headers)
 if resume_from:
     headers["Range"] = f"bytes={{resume_from}}-"
     print(f"  Resuming download from {{resume_from / 1e6:.1f}} MB...", flush=True)
 else:
     print(f"  Downloading fixtures archive (~2.7 GB) from {{hf_dataset}}...", flush=True)
 
-mode = "ab" if resume_from else "wb"
-try:
-    with httpx.stream("GET", url, headers=headers,
-                      follow_redirects=True, timeout=60.0) as resp:
-        if resp.status_code == 416:
-            pass  # .part is already complete
-        elif resp.status_code not in (200, 206):
-            print(f"  \\u274c download failed: HTTP {{resp.status_code}}", flush=True)
-            print(f"     URL: {{url}}", flush=True)
-            if resp.status_code in (401, 403):
-                print("     Hint: the dataset may be gated \\u2014 set HF_TOKEN and "
-                      f"accept the terms at "
-                      f"https://huggingface.co/datasets/{{hf_dataset}}", flush=True)
-            sys.exit(1)
 
-        total = int(resp.headers.get("content-length", 0)) + resume_from
-        downloaded = resume_from
-        next_mark = 5
-        with open(part, mode) as f:
-            for chunk in resp.iter_bytes(chunk_size=1 << 20):
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    pct = downloaded * 100 // total
-                    if pct >= next_mark:
-                        print(f"    {{pct:3d}}%  ({{downloaded / 1e9:.2f}}/"
-                              f"{{total / 1e9:.2f}} GB)", flush=True)
-                        next_mark = pct - (pct % 5) + 5
-except httpx.HTTPError as e:
-    print(f"  \\u274c download error: {{e}}", flush=True)
-    print("     Partial file kept for resume; re-run to continue.", flush=True)
-    sys.exit(1)
+def content_length(resp):
+    raw = resp.headers.get("content-length", "")
+    return int(raw) if raw.isdigit() else 0
+
+
+def parse_range_start(value):
+    if not value.startswith("bytes "):
+        return None
+    spec = value[6:].split("/", 1)[0].strip()
+    start, sep, _end = spec.partition("-")
+    return int(start) if sep and start.isdigit() else None
+
+
+def parse_range_total(value):
+    if not value.startswith("bytes "):
+        return None
+    _spec, sep, total = value[6:].partition("/")
+    total = total.strip()
+    return int(total) if sep and total.isdigit() else None
+
+
+for attempt in range(2):
+    try:
+        with httpx.stream("GET", url, headers=headers,
+                          follow_redirects=True, timeout=60.0) as resp:
+            status = resp.status_code
+            if status == 416:
+                total_size = parse_range_total(resp.headers.get("content-range", ""))
+                if attempt == 0 and resume_from and total_size == resume_from:
+                    break
+                if attempt == 0 and resume_from:
+                    print("  Partial file does not match the remote archive; "
+                          "restarting from byte 0...", flush=True)
+                    part.unlink(missing_ok=True)
+                    resume_from = 0
+                    headers = dict(base_headers)
+                    continue
+                print(f"  \\u274c download failed: HTTP {{status}}", flush=True)
+                print(f"     URL: {{url}}", flush=True)
+                sys.exit(1)
+            if status not in (200, 206):
+                print(f"  \\u274c download failed: HTTP {{status}}", flush=True)
+                print(f"     URL: {{url}}", flush=True)
+                if status in (401, 403):
+                    print("     Hint: the dataset may be gated \\u2014 set HF_TOKEN and "
+                          f"accept the terms at "
+                          f"https://huggingface.co/datasets/{{hf_dataset}}", flush=True)
+                sys.exit(1)
+            if status == 206:
+                start = parse_range_start(resp.headers.get("content-range", ""))
+                if start != resume_from:
+                    if attempt == 0 and resume_from:
+                        print("  Server returned an unexpected byte range; "
+                              "restarting from byte 0...", flush=True)
+                        part.unlink(missing_ok=True)
+                        resume_from = 0
+                        headers = dict(base_headers)
+                        continue
+                    print(f"  \\u274c download failed: unexpected HTTP 206 range "
+                          f"({{resp.headers.get('content-range', '')!r}})", flush=True)
+                    sys.exit(1)
+                mode = "ab" if resume_from else "wb"
+                downloaded = resume_from
+                total = content_length(resp) + resume_from
+            else:
+                mode = "wb"
+                downloaded = 0
+                total = content_length(resp)
+
+            next_mark = 5
+            with open(part, mode) as f:
+                for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        pct = downloaded * 100 // total
+                        if pct >= next_mark:
+                            print(f"    {{pct:3d}}%  ({{downloaded / 1e9:.2f}}/"
+                                  f"{{total / 1e9:.2f}} GB)", flush=True)
+                            next_mark = pct - (pct % 5) + 5
+            break
+    except httpx.HTTPError as e:
+        print(f"  \\u274c download error: {{e}}", flush=True)
+        print("     Partial file kept for resume; re-run to continue.", flush=True)
+        sys.exit(1)
 
 part.replace(archive)
 print(f"  \\u2705 downloaded: {{archive}} "
@@ -912,15 +945,30 @@ def _extract_fixtures_archive() -> bool:
             safe_members = []
             for member in tar.getmembers():
                 name = member.name
-                if name.startswith("/") or ".." in Path(name).parts:
+                if not name or "\x00" in name:
+                    log("  ⚠️  skipping invalid archive member")
+                    continue
+                member_path = Path(name)
+                if (
+                    name.startswith(("/", "\\"))
+                    or member_path.is_absolute()
+                    or member_path.drive
+                    or ".." in member_path.parts
+                ):
                     log(f"  ⚠️  skipping unsafe archive member: {name}")
+                    continue
+                if not (member.isfile() or member.isdir()):
+                    log(f"  ⚠️  skipping non-regular archive member: {name}")
                     continue
                 dest = CLAW_EVAL_TASKS_DIR / name
                 if not _is_within_directory(CLAW_EVAL_TASKS_DIR, dest):
                     log(f"  ⚠️  skipping out-of-tree archive member: {name}")
                     continue
                 safe_members.append(member)
-            tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members)
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members, filter="data")
+            else:
+                tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members)
     except (tarfile.TarError, OSError) as e:
         log(f"  ❌ extraction failed: {e}")
         return False
