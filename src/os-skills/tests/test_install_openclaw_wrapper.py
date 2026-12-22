@@ -79,6 +79,8 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
             (["--apikey=sk-eq-8", "--provider=Coding-Plan"], ["--api-key", "sk-eq-8", "--billing", "coding"]),
             (["--apikey=sk-eq-9", "--provider=TOKEN-PLAN"], ["--api-key", "sk-eq-9", "--billing", "token"]),
             (["--apikey=sk-eq-10", "--provider=MyCustomGW"], ["--api-key", "sk-eq-10", "--provider-id", "MyCustomGW"]),
+            (["--apikey=sk-sp-eq-11", "--provider=bailian-coding-plan"], ["--api-key", "sk-sp-eq-11", "--billing", "coding"]),
+            (["--apikey=sk-sp-eq-12", "--provider=bailian-token-plan"], ["--api-key", "sk-sp-eq-12", "--billing", "token"]),
         ]
         for raw_args, expected_tail in cases:
             with self.subTest(raw_args=raw_args):
@@ -158,6 +160,44 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("--billing", proc.stdout)
+
+
+    def _run_real_wrapper(self, provider: str, api_key: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "openclaw.json"
+            env = dict(os.environ)
+            env["HOME"] = str(root)
+            proc = subprocess.run(
+                [
+                    self.bash, str(WRAPPER_SH),
+                    "--provider", provider,
+                    "--apikey", api_key,
+                    "--config", str(config),
+                    "--skip-preflight", "--skip-gateway", "--skip-install-openclaw",
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            return json.loads(config.read_text(encoding="utf-8"))
+
+    def test_bailian_plan_provider_ids_keep_their_plan_base_url(self) -> None:
+        """Documented provider ids must not fall back to the pay-as-you-go URL."""
+        cases = [
+            ("bailian-coding-plan", "sk-sp-{{SECRET_9uap2tx6}}", "https://coding.dashscope.aliyuncs.com/apps/anthropic"),
+            ("bailian-token-plan", "sk-sp-{{SECRET_9uap2tx6}}", "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic"),
+        ]
+        for provider, api_key, expected_base_url in cases:
+            with self.subTest(provider=provider):
+                config = self._run_real_wrapper(provider, api_key)
+                providers = config["models"]["providers"]
+                self.assertEqual(list(providers), [provider])
+                self.assertEqual(providers[provider]["baseUrl"], expected_base_url)
 
 
 if __name__ == "__main__":
