@@ -415,6 +415,38 @@ fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
 }
 
 #[test]
+fn bound_short_policy_allows_only_one_result_replacement_per_target() {
+    let root = tempfile::tempdir().unwrap();
+    let config = initialize(root.path(), true);
+    let binding = config.with_extension("deployment.json");
+    let scan = "    shell_scan: enforce\n";
+    let mask = "    tool_output_mask: best_effort\n";
+    let compress = "  tokenless:\n    tool_output_compression: best_effort\n";
+    let conflict = "multiple result replacement owners for one target";
+    for (capabilities, valid) in [
+        (format!("{scan}{mask}{compress}"), false),
+        (format!("{mask}{compress}"), false),
+        (format!("{scan}{mask}"), true),
+        (format!("{scan}{compress}"), true),
+    ] {
+        let policy = format!("apiVersion: aw/v1alpha2\nproviders:\n  sec-core:\n{capabilities}");
+        fs::write(&config, &policy).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["config", "validate", "--config"])
+            .arg(&config)
+            .arg("--binding")
+            .arg(&binding)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), valid, "{policy}\n{stderr}");
+        if !valid {
+            assert!(stderr.contains(conflict), "{policy}\n{stderr}");
+        }
+    }
+}
+
+#[test]
 fn compression_alone_has_only_optional_after_routes() {
     let root = tempfile::tempdir().unwrap();
     let config = initialize(root.path(), true);
