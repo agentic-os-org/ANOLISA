@@ -123,6 +123,14 @@ cargo test -p agentsight-enforcer -p agentsight-enforcement-protocol --test cgro
 
 隔离真机测试前重建feature产物，不与无此feature的构建并行覆盖。原生普通读写/删除/目录夹具只操作隔离合成目标，不用于替换现有服务。
 
+## PID 进程树隔离
+
+使用 `ACTPLANE_PINNED_PROFILE=pid-tree-file-guard`，可为最多八棵互不重叠的 PID 进程树独立下发结构化文件策略。每棵树只能有一份活动绑定。解绑 A 不影响 B；A 的根进程仍存活时，可以用新的绑定 ID 重新下发。解绑和重新下发之间 A 没有活动策略，这不是原子替换。
+
+内核分别保存进程树归属和当前活动策略。进程身份包含 PID 和内核启动时间，子进程运行前继承所属树。策略暂存成功后才发布活动域，撤销时先取消发布、再清理。精确文件读写快路径的同一个 inode 只能有一个所有者；另一个绑定命中同一 inode 时会被拒绝，不会覆盖已有防护。
+
+此配置需显式启用，要求 BPF LSM 和内核 BTF，仅接受结构化文件策略。旧 DSL 和凭据规则仍用原有配置，默认选择不变。PID 多树配置使用独立的 pin 布局；切换前需停止当前持有者，启动后重新下发所需策略。切换配置不保证守护进程重启期间防护连续。
+
 ## 构建约定
 
 `make build-enforcer` 会调用 `scripts/build-enforcer.sh`。该脚本：
