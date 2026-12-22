@@ -182,6 +182,11 @@ gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials
 执行后 `sandbox_grader_files` 未传齐，该轮会跳过评分。错误信息包含文件列表名称
 和上传数量。解决传输问题后，可用 `--resume-from DIR --retry-failed` 重试出错的批量试次。
 
+如果沙箱未能返回 `env_snapshot_commands` 中某条命令的执行结果，评分器会保留
+原始 trace，并在评分日志中注明命令序号。可在 `env_snapshot.json` 中查看错误。
+沙箱恢复后，用 `--resume-from DIR --retry-failed` 重试受影响的批量试次。
+命令已执行并返回非零退出码时，仍由任务评分器判断结果。
+
 评分或重新评分时，每个 JSONL 文件只存放一轮试验。若有多个起始事件、
 trace ID 不一致，或试验起止范围外出现评测数据，评分器会在调用裁判模型前
 报错，并保留原文件及已有分数。
