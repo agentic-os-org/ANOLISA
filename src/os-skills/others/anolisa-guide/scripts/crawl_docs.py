@@ -203,14 +203,18 @@ def extract_markdown(html, url, final_url=None):
 
     # 提取标题
     title_tag = soup.find('h1')
-    if not title_tag:
+    if title_tag:
+        # <h1> is the authored heading: keep spaced hyphens and the spaces
+        # around inline elements such as <code>.
+        title = re.sub(r'\s+', ' ', title_tag.get_text()).strip()
+    else:
         title_tag = soup.find('title')
-    title = title_tag.get_text(strip=True) if title_tag else "未知标题"
-    # 清理标题中的网页后缀
-    if ' - ' in title:
-        title = title.split(' - ')[0]
-    if 'Alibaba Cloud Linux' in title:
-        title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
+        title = title_tag.get_text(strip=True) if title_tag else "未知标题"
+        # 清理标题中的网页后缀
+        if ' - ' in title:
+            title = title.split(' - ')[0]
+        if 'Alibaba Cloud Linux' in title:
+            title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
 
     # 提取 meta 信息
     meta_modified = soup.find('meta', {'name': 'last-modified'})
