@@ -132,6 +132,7 @@ class CrawlDocsRedirectValidationTests(unittest.TestCase):
             f"https://{user_marker}:{pass_marker}@docs.example.com/page",
             f"https://{user_marker}:{pass_marker}@127.0.0.1/admin",
             f"javascript:{user_marker}:{pass_marker}@evil",
+            f"{user_marker}:{pass_marker}@docs.example.com/page",
         ]
         for target in credentialed_targets:
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
@@ -176,6 +177,53 @@ class CrawlDocsRedirectValidationTests(unittest.TestCase):
                 combined = stdout_buf.getvalue() + stderr_buf.getvalue()
                 self.assertNotIn(user_marker, combined)
                 self.assertNotIn(pass_marker, combined)
+
+    def test_missing_location_after_query_hop_omits_query_marker(self) -> None:
+        query_marker = "redirect-query-sentinel"
+        hop_url = f"https://docs.example.com/v2/faq?token={query_marker}"
+        responses = [
+            _RedirectResponse(302, hop_url),
+            _RedirectResponse(302, None),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            final_urls: dict[str, str] = {}
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(self.crawl_docs.requests, "get", side_effect=responses),
+                mock.patch.object(
+                    self.crawl_docs.socket, "getaddrinfo", side_effect=self._public_addrinfo
+                ),
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                result = self.crawl_docs.get_page_content("/zh/alinux/faq", final_urls)
+            self.assertIsNone(result)
+            self.assertEqual(final_urls, {})
+            combined = stdout_buf.getvalue() + stderr_buf.getvalue()
+            self.assertNotIn(query_marker, combined)
+
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(self.crawl_docs, "DOC_URLS", [("faq", "/zh/alinux/faq")]),
+                mock.patch.object(
+                    self.crawl_docs.requests,
+                    "get",
+                    side_effect=[_RedirectResponse(302, hop_url), _RedirectResponse(302, None)],
+                ),
+                mock.patch.object(
+                    self.crawl_docs.socket, "getaddrinfo", side_effect=self._public_addrinfo
+                ),
+                mock.patch.object(self.crawl_docs.time, "sleep"),
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                summary = self.crawl_docs.crawl_all_docs(directory)
+            self.assertEqual(summary["failed_count"], 1)
+            self.assertFalse((Path(directory) / "faq.md").exists())
+            combined = stdout_buf.getvalue() + stderr_buf.getvalue()
+            self.assertNotIn(query_marker, combined)
 
 
 if __name__ == "__main__":

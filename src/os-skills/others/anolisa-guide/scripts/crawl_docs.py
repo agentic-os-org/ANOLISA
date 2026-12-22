@@ -53,7 +53,7 @@ def _sanitize_redirect_for_log(target_url: str) -> str:
         if not parts.scheme:
             return "<redirect target>"
         if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
-            return f"{parts.scheme}://<redacted>"
+            return "<redacted redirect target>"
         host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
         port = f":{parts.port}" if parts.port is not None else ""
         return f"{parts.scheme}://{host}{port}{parts.path}"
@@ -114,7 +114,8 @@ def get_page_content(url, final_urls=None):
                 location = resp_headers.get('Location') or resp_headers.get('location')
                 if not location:
                     raise ValueError(
-                        f"Redirect HTTP {status_code} missing Location header for {current_url}"
+                        f"Redirect HTTP {status_code} missing Location header for "
+                        f"{_sanitize_redirect_for_log(current_url)}"
                     )
                 next_url = urljoin(current_url, location)
                 _validate_redirect_target(next_url)
