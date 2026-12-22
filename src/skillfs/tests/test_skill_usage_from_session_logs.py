@@ -1097,5 +1097,78 @@ class TestUtf8JsonBoundaries(SessionLogsTestCase):
         self.assertIn(workspace.encode("utf-8"), output.read_bytes())
 
 
+class TestSessionInputFailures(SessionLogsTestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions and links")
+    def test_unreadable_agent_sessions_dir_fails_without_replacing_report(self):
+        self.write_log([tool_call("cat skills/alpha/SKILL.md")])
+        second = self.logs_dir / "agents" / "agent-2" / "sessions"
+        second.mkdir(parents=True)
+        (second / "b.jsonl").write_text(
+            tool_call("cat skills/beta/SKILL.md") + "\n", encoding="utf-8"
+        )
+        output = self.logs_dir / "report.json"
+        first = self.run_cli("--output", str(output))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        before = output.read_bytes()
+        self.assertEqual(
+            sorted(json.loads(before)["by_agent"]), ["agent-1", "agent-2"]
+        )
+
+        second.chmod(0o100)
+        self.addCleanup(lambda: second.chmod(0o700))
+        failed = self.run_cli("--output", str(output))
+
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn(str(second), failed.stderr)
+        self.assertEqual(output.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions and links")
+    def test_unreadable_session_file_fails_and_preserves_report(self):
+        self.write_log([tool_call("cat skills/editor/SKILL.md")])
+        output = self.logs_dir / "report.json"
+        output.write_bytes(b'{"previous": true}')
+        self.log.chmod(0)
+        self.addCleanup(lambda: self.log.chmod(0o600))
+
+        failed = self.run_cli("--output", str(output))
+
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn(str(self.log), failed.stderr)
+        self.assertEqual(output.read_bytes(), b'{"previous": true}')
+
+    def test_missing_logs_root_fails_and_preserves_report(self):
+        missing = self.logs_dir / "missing-root"
+        output = self.logs_dir / "report.json"
+        output.write_bytes(b'{"previous": true}')
+
+        failed = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--logs-dir",
+                str(missing),
+                "--output",
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn(str(missing), failed.stderr)
+        self.assertEqual(output.read_bytes(), b'{"previous": true}')
+
+    def test_readable_empty_sessions_dir_still_succeeds(self):
+        output = self.logs_dir / "report.json"
+
+        result = self.run_cli("--output", str(output))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {})
+        self.assertEqual(report["by_session"], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

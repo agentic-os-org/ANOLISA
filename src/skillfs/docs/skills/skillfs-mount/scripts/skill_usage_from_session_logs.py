@@ -26,6 +26,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+class InputAccessError(Exception):
+    """An input directory or session file could not be read."""
+
+    def __init__(self, path: Path, reason: str):
+        self.path = path
+        self.reason = reason
+        super().__init__(f"{path}: {reason}")
+
+
 class _ExportInputs:
     """Protect both the files read and any replacements at their paths."""
 
@@ -361,15 +370,50 @@ def analyze_session_file(
                                 by_date[session_date][skill_name] += 1
 
     except OSError as e:
-        print(f"Error reading {session_file}: {e}")
+        raise InputAccessError(session_file, f"cannot read session file: {e}") from e
 
     return workspace or "unknown", dict(by_skill), {k: dict(v) for k, v in by_date.items()}
+
+
+def _list_session_files(sessions_dir: Path) -> list[Path]:
+    try:
+        with os.scandir(sessions_dir) as entries:
+            session_files = []
+            for entry in entries:
+                if not entry.name.endswith(".jsonl"):
+                    continue
+                try:
+                    if entry.is_file():
+                        session_files.append(Path(entry.path))
+                except OSError as e:
+                    raise InputAccessError(
+                        Path(entry.path), f"cannot inspect session entry: {e}"
+                    ) from e
+            return session_files
+    except InputAccessError:
+        raise
+    except OSError as e:
+        raise InputAccessError(
+            sessions_dir, f"cannot list session directory: {e}"
+        ) from e
+
+
+def _stat_directory(path: Path, label: str) -> None:
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError as e:
+        raise InputAccessError(path, f"{label} not found") from e
+    except OSError as e:
+        raise InputAccessError(path, f"cannot access {label}: {e}") from e
+    if not stat.S_ISDIR(mode):
+        raise InputAccessError(path, f"{label} is not a directory")
 
 
 def analyze_all_sessions(
     logs_dir: Path, *, sources: _ExportInputs | None = None
 ) -> dict:
     """Walk every agent's session files under logs_dir/agents/*."""
+    _stat_directory(logs_dir, "logs directory")
     agents_dir = logs_dir / "agents"
     config_file = logs_dir / "openclaw.json"
     if sources is not None and config_file.is_file():
@@ -383,21 +427,39 @@ def analyze_all_sessions(
         "workspaces": configured.copy(),
     }
 
-    if not agents_dir.exists():
-        print(f"Agents directory not found: {agents_dir}")
-        return results
+    _stat_directory(agents_dir, "agents directory")
+    try:
+        agent_dirs = list(os.scandir(agents_dir))
+    except OSError as e:
+        raise InputAccessError(
+            agents_dir, f"cannot list agents directory: {e}"
+        ) from e
 
-    for agent_dir in agents_dir.iterdir():
-        if not agent_dir.is_dir():
-            continue
+    for agent_entry in agent_dirs:
+        agent_dir = Path(agent_entry.path)
+        try:
+            if not agent_entry.is_dir():
+                continue
+        except OSError as e:
+            raise InputAccessError(
+                agent_dir, f"cannot inspect agent directory: {e}"
+            ) from e
 
         agent_id = agent_dir.name
         sessions_dir = agent_dir / "sessions"
 
-        if not sessions_dir.exists():
+        try:
+            sessions_mode = sessions_dir.stat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise InputAccessError(
+                sessions_dir, f"cannot access session directory: {e}"
+            ) from e
+        if not stat.S_ISDIR(sessions_mode):
             continue
 
-        session_files = [path for path in sessions_dir.glob("*.jsonl") if path.is_file()]
+        session_files = _list_session_files(sessions_dir)
         if sources is not None:
             # Sessions without skill calls are absent from the report but still inputs.
             sources.paths.extend(session_files)
@@ -564,7 +626,11 @@ def main():
 
     print(f"Analyzing session logs under: {args.logs_dir}")
     sources = _ExportInputs() if args.output else None
-    results = analyze_all_sessions(args.logs_dir, sources=sources)
+    try:
+        results = analyze_all_sessions(args.logs_dir, sources=sources)
+    except InputAccessError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     if sources is not None:
         output = {
@@ -577,7 +643,8 @@ def main():
         print(f"Report saved to: {args.output}")
 
     print_report(results, args.mode)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
