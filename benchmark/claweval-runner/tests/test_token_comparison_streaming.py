@@ -135,6 +135,17 @@ def test_unicode_separators_inside_content_keep_one_record(
         ({"output_tokens": 99}, "trace_end"),
         ({"input_tokens": -1}, "insufficient_evidence"),
         ({"model_input_tokens": 99, "input_tokens": 3}, "trace_end"),
+        ([{"total_tokens": -1}, {"total_tokens": 5}], "insufficient_evidence"),
+        ([{"total_tokens": 5}, {"total_tokens": -1}], "insufficient_evidence"),
+        ([{"total_tokens": 25}, {"total_tokens": 5}], "trace_end"),
+        ([{"total_tokens": 5}, {"total_tokens": 25}], "trace_end"),
+        ([{"total_tokens": 5}, {"total_tokens": 5}], "ok"),
+        ([{"model_input_tokens": 99}, {"input_tokens": 3}], "trace_end"),
+        ([{"output_tokens": 9}, {"total_tokens": 5}], "trace_end"),
+        (
+            [{"output_tokens": 2}, {"output_tokens": 9}, {"model_output_tokens": -1}],
+            "insufficient_evidence",
+        ),
         (
             {
                 "model_input_tokens": 3,
@@ -160,7 +171,7 @@ def test_offline_comparison_csv_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    end_counts: dict[str, int],
+    end_counts: dict[str, int] | list[dict[str, int]],
     status: str,
 ) -> None:
     run = tmp_path / "run-one"
@@ -175,11 +186,11 @@ def test_offline_comparison_csv_contract(
     (sessions / "case-1.session.jsonl").write_text(
         json.dumps(session) + "\n", encoding="utf-8"
     )
+    endings = [end_counts] if isinstance(end_counts, dict) else end_counts
+    events = [_record("trace_totals")]
+    events.extend({"type": "trace_end", **counts} for counts in endings)
     (run / "case-1.jsonl").write_text(
-        json.dumps(_record("trace_totals"))
-        + "\n"
-        + json.dumps({"type": "trace_end", **end_counts}),
-        encoding="utf-8",
+        "\n".join(map(json.dumps, events)), encoding="utf-8"
     )
     output = tmp_path / "comparison.csv"
     monkeypatch.setattr(

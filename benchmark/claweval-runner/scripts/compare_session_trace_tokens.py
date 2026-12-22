@@ -108,7 +108,11 @@ def trace_totals(path: Path) -> dict:
     n_assist = 0
     measured = 0
     in_sum = out_sum = 0
-    end = None
+    end_counts: dict[str, list[int] | None] = {
+        "end_input": [],
+        "end_output": [],
+        "end_total": [],
+    }
     readable = True
     for rec in _iter_jsonl_records(path):
         if rec is None:
@@ -129,7 +133,25 @@ def trace_totals(path: Path) -> dict:
                 in_sum += input_tokens or 0
                 out_sum += output_tokens or 0
         elif t == "trace_end":
-            end = rec
+            # A later record or alias must not hide an earlier discrepancy.
+            # Two distinct counts suffice: at least one will disagree with
+            # the final sum. Still check later values for invalid counts.
+            for source, target in (
+                ("model_input_tokens", "end_input"),
+                ("input_tokens", "end_input"),
+                ("model_output_tokens", "end_output"),
+                ("output_tokens", "end_output"),
+                ("total_tokens", "end_total"),
+            ):
+                if source not in rec:
+                    continue
+                count = _token_count(rec[source])
+                counts = end_counts[target]
+                if count is None:
+                    end_counts[target] = None
+                    readable = False
+                elif counts is not None and len(counts) < 2 and count not in counts:
+                    counts.append(count)
     out = {
         "assistants": n_assist,
         "has_usage_evidence": readable and n_assist > 0 and measured == n_assist,
@@ -139,19 +161,14 @@ def trace_totals(path: Path) -> dict:
         "end_output": None,
         "end_total": None,
     }
-    if end:
-        # The converter writes both spellings. Validate every supplied count
-        # and surface a mismatch in the single CSV column for each direction.
-        for sources, target, expected in (
-            (("model_input_tokens", "input_tokens"), "end_input", in_sum),
-            (("model_output_tokens", "output_tokens"), "end_output", out_sum),
-            (("total_tokens",), "end_total", in_sum + out_sum),
-        ):
-            counts = [_token_count(end[key]) for key in sources if key in end]
-            if None in counts:
-                out["has_usage_evidence"] = False
-            elif counts:
-                out[target] = next((n for n in counts if n != expected), counts[0])
+    for target, expected in (
+        ("end_input", in_sum),
+        ("end_output", out_sum),
+        ("end_total", in_sum + out_sum),
+    ):
+        counts = end_counts[target]
+        if counts:
+            out[target] = next((n for n in counts if n != expected), counts[0])
     return out
 
 
