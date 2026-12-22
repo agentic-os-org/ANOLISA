@@ -483,6 +483,10 @@ and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
 
+The JSONL reader accepts content blocks in both `message.content` and
+top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
+collection and includes tool calls and responses in the trace metrics.
+
 When neither `models` nor `model` provides a name, the exporter uses distinct
 nonblank model names from the `steps` array in first-seen order. If `steps`
 is missing or is not an array, the model cell stays empty and analysis
