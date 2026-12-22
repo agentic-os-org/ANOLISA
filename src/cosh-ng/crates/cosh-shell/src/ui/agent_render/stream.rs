@@ -10,8 +10,7 @@ use ratatui::{
 use super::buffer_to_styled_lines;
 use super::card::StreamingCardFrame;
 use super::markdown::{
-    code_fence_opening, is_closing_code_fence, is_table_row, is_table_separator_row,
-    MarkdownRenderModel,
+    is_table_row, is_table_separator_row, markdown_fence_state, MarkdownRenderModel,
 };
 use super::wrap::{
     char_width, display_width, is_cjk_breakable, is_line_closing_punctuation, line_to_string,
@@ -604,39 +603,6 @@ fn complete_markdown_line_can_flush(line: &str) -> bool {
         || block_quote_line(trimmed)
         || list_item_line(trimmed)
         || indented_code_line(line)
-}
-
-fn markdown_fence_state(text: &str) -> (bool, Option<usize>) {
-    let mut open_len: Option<usize> = None;
-    let mut offset = 0usize;
-    let mut prev_ended_with_newline = false;
-    let mut last_blank_split = None;
-
-    for chunk in text.split_inclusive('\n') {
-        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let next_offset = offset + chunk.len();
-
-        match open_len {
-            None => {
-                if let Some((len, _)) = code_fence_opening(line) {
-                    open_len = Some(len);
-                } else if prev_ended_with_newline && line.is_empty() && chunk.ends_with('\n') {
-                    last_blank_split = Some(next_offset);
-                }
-            }
-            Some(len) => {
-                if is_closing_code_fence(line, len) {
-                    open_len = None;
-                }
-            }
-        }
-
-        prev_ended_with_newline = chunk.ends_with('\n');
-        offset = next_offset;
-    }
-
-    (open_len.is_some(), last_blank_split)
 }
 
 fn table_block_is_open(text: &str) -> bool {
