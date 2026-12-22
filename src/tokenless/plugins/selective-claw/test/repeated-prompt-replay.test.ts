@@ -63,6 +63,31 @@ it("treats equivalent legacy ISO and native epoch timestamps as the same replay"
   expect(engine.getStore().getMessageCount("s")).toBe(2);
 });
 
+it("does not re-import an identical tool turn after every timestamp shifts", async () => {
+  const turn: AgentMessage[] = [
+    initial[0],
+    { role: "assistant", content: "Checking.", toolCallId: "c1", timestamp: firstTime + 1 },
+    { role: "toolResult", content: "Ready", toolCallId: "c1", timestamp: firstTime + 2 },
+    { ...initial[1], timestamp: firstTime + 3 },
+  ];
+  await engine.bootstrap({ sessionId: "s", messages: turn });
+  const before = engine.getStore().getMessages("s");
+  const shifted = turn.map(message => ({ ...message, timestamp: message.timestamp! + 500_000 }));
+  await engine.afterTurn({ sessionId: "s", messages: shifted });
+  expect(engine.getStore().getMessages("s").map(row => row.turnSeq)).toEqual([1, 1, 1, 1]);
+  expect(engine.getStore().getMessages("s")).toEqual(before);
+});
+it("does not re-import an identical window with user timestamps in seconds", async () => {
+  const window: AgentMessage[] = [...initial, { role: "assistant", content: "Done." }];
+  await engine.bootstrap({ sessionId: "s", messages: window });
+  const before = engine.getStore().getMessages("s");
+  const seconds = window.map(message => message.role === "user"
+    ? { ...message, timestamp: Math.floor(message.timestamp! / 1000) }
+    : message);
+  await engine.afterTurn({ sessionId: "s", messages: seconds });
+  expect(engine.getStore().getMessages("s").map(row => row.turnSeq)).toEqual([1, 1, 2, 2, 2]);
+  expect(engine.getStore().getMessages("s")).toEqual(before);
+});
 it("keeps the two occurrences and deduplicates replay after archive reopen", async () => {
   const directory = mkdtempSync(join(tmpdir(), "selective-prompt-replay-"));
   const fileConfig = { ...config, dbPath: join(directory, "archive.db") };
