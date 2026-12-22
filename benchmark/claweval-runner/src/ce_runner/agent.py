@@ -724,7 +724,14 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
                 temperature=0.7,
                 max_tokens=65536,
             )
-            text = (resp.choices[0].message.content or "").strip()
+            choice = resp.choices[0]
+            # Even a partial reply can contain [DONE]. Check the provider's
+            # termination reason before interpreting or forwarding any text.
+            reason = getattr(choice, "finish_reason", None)
+            if reason in ("length", "content_filter"):
+                _set_agent_error(f"user_agent_llm_incomplete: {reason}")
+                return None
+            text = (choice.message.content or "").strip()
             if "[DONE]" in text:
                 return None
             if text:

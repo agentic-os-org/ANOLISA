@@ -134,6 +134,10 @@ ID 的会话时也遵循这一规则。每次追问都必须新建或更新返�
 为零，本次试验也会失败。运行器会跳过不完整会话的评分，并报告
 `cli_turn_aborted` 或 `cli_turn_error`。
 
+若模拟用户的回复因 `length` 或 `content_filter` 中断，ClawEval 会报告
+`user_agent_llm_incomplete` 并跳过评分。残缺的回复不会发送给 Agent，
+其中的 `[DONE]` 也不会被当作对话完成信号。续跑时可用 `--retry-failed` 重试。
+
 C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回复数。
 `user_agent_max_rounds` 记录配置的轮次上限（默认 8 轮）。仅当模拟用户明确结束对话时，
 `user_agent_done` 才为真。达到轮次上限时该字段为假。离线转换会统计会话中带有
