@@ -6,7 +6,7 @@ use anyhow::Context;
 use chrono::Utc;
 use dashmap::DashMap;
 use tokio::sync::{Mutex, Notify, OnceCell, RwLock, Semaphore};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use ws_ckpt_common::backend::BackendType;
 use ws_ckpt_common::backend::StorageBackend;
@@ -24,6 +24,7 @@ use crate::index_store;
 use crate::snapshot_mgr::ListKey;
 
 const HEALTH_ADVISORY_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const UNREGISTERED_INDEX_SUFFIX: &str = ".unregistered";
 
 /// Keep advisory samples available when periodic health diagnostics are disabled.
 pub(crate) fn effective_health_advisory_interval_secs(interval: u64) -> u64 {
@@ -724,7 +725,11 @@ impl DaemonState {
         let ws_id = index_dir
             .file_name()
             .context("index directory has no workspace ID")?;
-        let archive = index_dir.with_file_name(format!("{}.unregistered", ws_id.to_string_lossy()));
+        let archive = index_dir.with_file_name(format!(
+            "{}{}",
+            ws_id.to_string_lossy(),
+            UNREGISTERED_INDEX_SUFFIX
+        ));
         match tokio::fs::symlink_metadata(&archive).await {
             Ok(meta) => anyhow::ensure!(
                 meta.is_dir(),
@@ -1785,55 +1790,67 @@ impl DaemonState {
     ) -> anyhow::Result<Self> {
         let state = Self::new(config.clone(), backend, state_dir);
 
-        // Use backend's snapshots root (not config.mount_path) so BtrfsBase and
-        // BtrfsLoop both point at the correct on-disk location.
+        // Discover workspaces from both `state_dir/indexes` (registered
+        // workspaces, including ones with zero snapshots or no snapshot dir
+        // yet) and `backend.snapshots_root()` (so unindexed buckets still
+        // surface a warning instead of disappearing silently).
+        let indexes_dir = state.state_dir.join(INDEXES_DIR);
         let snapshots_dir = state.backend.snapshots_root().to_path_buf();
+        let mut ws_ids = BTreeSet::new();
 
-        let mut read_dir = match tokio::fs::read_dir(&snapshots_dir).await {
-            Ok(rd) => rd,
-            Err(e) => {
-                warn!(
-                    "Could not read snapshots directory {:?}: {}",
-                    snapshots_dir, e
-                );
-                return Ok(state);
-            }
-        };
+        collect_workspace_dir_ids(
+            &indexes_dir,
+            "indexes",
+            Some(UNREGISTERED_INDEX_SUFFIX),
+            &mut ws_ids,
+        )
+        .await?;
+        collect_workspace_dir_ids(&snapshots_dir, "snapshots", None, &mut ws_ids).await?;
 
-        while let Some(entry) = read_dir.next_entry().await? {
-            let path = entry.path();
-            let file_type = match entry.file_type().await {
-                Ok(ft) => ft,
-                Err(e) => {
-                    warn!("Error reading file type for {:?}: {}", path, e);
-                    continue;
-                }
-            };
-            if !file_type.is_dir() {
-                continue;
-            }
-
-            if let Err(e) = Self::rebuild_single_workspace(&state, &path).await {
-                warn!("Failed to rebuild workspace at {:?}: {}", path, e);
-            }
+        for ws_id in ws_ids {
+            Self::rebuild_single_workspace(&state, &ws_id).await?;
         }
 
         Ok(state)
     }
 
-    async fn rebuild_single_workspace(state: &Self, path: &Path) -> anyhow::Result<()> {
-        let ws_id = path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("Invalid path: missing file name"))?
-            .to_string_lossy()
-            .to_string();
+    async fn rebuild_single_workspace(state: &Self, ws_id: &str) -> anyhow::Result<()> {
+        let index_dir = state.index_dir(ws_id);
+        let snap_dir = state.backend.snapshots_root().join(ws_id);
 
-        let index_path = path.join(INDEX_FILE);
+        let index_path = index_dir.join(INDEX_FILE);
         let index_content = match tokio::fs::read_to_string(&index_path).await {
             Ok(c) => c,
-            Err(e) => {
-                warn!("Failed to read {:?}: {}", index_path, e);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let archive =
+                    index_dir.with_file_name(format!("{ws_id}{UNREGISTERED_INDEX_SUFFIX}"));
+                match tokio::fs::symlink_metadata(&archive).await {
+                    Ok(meta) if meta.is_dir() => {
+                        debug!(
+                            "Skipping unregistered workspace {} (retained archive at {:?})",
+                            ws_id, archive
+                        );
+                    }
+                    Ok(_) => {
+                        warn!("Failed to read {:?}: {}", index_path, e);
+                    }
+                    Err(arch_err) if arch_err.kind() == std::io::ErrorKind::NotFound => {
+                        warn!("Failed to read {:?}: {}", index_path, e);
+                    }
+                    Err(arch_err) => {
+                        return Err(anyhow::Error::new(arch_err).context(format!(
+                            "Failed to inspect archive {:?} while checking missing {:?}",
+                            archive, index_path
+                        )));
+                    }
+                }
                 return Ok(());
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "Failed to read index {:?} for workspace {}",
+                    index_path, ws_id
+                )));
             }
         };
 
@@ -1845,11 +1862,17 @@ impl DaemonState {
             }
         };
 
-        let workspace_path = state.resolve_persisted_registration_path(
-            &ws_id,
+        let workspace_path = match state.resolve_persisted_registration_path(
+            ws_id,
             &index.workspace_path,
             Some(index.workspace_path.as_path()),
-        )?;
+        ) {
+            Ok(path) => path,
+            Err(e) => {
+                warn!("Failed to rebuild workspace {}: {}", ws_id, e);
+                return Ok(());
+            }
+        };
         if validate_persisted_registration_path(&workspace_path).is_ok()
             && index.workspace_path != workspace_path
         {
@@ -1858,7 +1881,7 @@ impl DaemonState {
 
         // If loaded index has no snapshots, try rebuilding from filesystem
         let index = if index.snapshots.is_empty() {
-            match index_store::rebuild_from_fs(path, workspace_path.clone()).await {
+            match index_store::rebuild_from_fs(&snap_dir, workspace_path.clone()).await {
                 Ok(mut rebuilt) if !rebuilt.snapshots.is_empty() => {
                     // Filesystem recovery reconstructs snapshot metadata only;
                     // retained guarded receipts and owner identity must survive the rebuild.
@@ -1874,7 +1897,7 @@ impl DaemonState {
                     // on-disk index diverging from the in-memory one, so the
                     // same rebuild repeats on every restart until it
                     // succeeds — surface it instead of dropping it silently.
-                    if let Err(error) = index_store::save(path, &rebuilt).await {
+                    if let Err(error) = index_store::save(&index_dir, &rebuilt).await {
                         warn!(
                             "Failed to persist rebuilt index for {}: {error:#}; \
                              rebuild will repeat on next restart",
@@ -1883,29 +1906,47 @@ impl DaemonState {
                     }
                     rebuilt
                 }
-                _ => index,
+                Ok(_) => index,
+                Err(e)
+                    if io_error_kind(&e)
+                        .is_some_and(|kind| kind != std::io::ErrorKind::NotFound) =>
+                {
+                    return Err(e.context(format!(
+                        "Failed to scan snapshot directory {:?} for workspace {}",
+                        snap_dir, ws_id
+                    )));
+                }
+                Err(e) if io_error_kind(&e) == Some(std::io::ErrorKind::NotFound) => index,
+                Err(e) => {
+                    warn!(
+                        "Failed to rebuild snapshots from {:?} for {}: {e:#}",
+                        snap_dir, ws_id
+                    );
+                    index
+                }
             }
         } else {
             index
         };
         let mut index = index;
-        backfill_and_persist_legacy_owner_uid(path, &workspace_path, &ws_id, &mut index).await;
+        backfill_and_persist_legacy_owner_uid(&index_dir, &workspace_path, ws_id, &mut index).await;
 
         info!("Restored workspace {} -> {:?}", ws_id, workspace_path);
         // Shared fail-safe helper; same `(policy, failsafe)` semantics as
         // every other register entry. See [[ws-failsafe]].
-        let policy_dir = state.index_dir(&ws_id);
-        let (policy, failsafe) =
-            load_workspace_policy_with_failsafe(&policy_dir, &ws_id, "rebuild");
-        state.register_persisted_workspace_with_policy(
-            ws_id.clone(),
+        let (policy, failsafe) = load_workspace_policy_with_failsafe(&index_dir, ws_id, "rebuild");
+        if let Err(e) = state.register_persisted_workspace_with_policy(
+            ws_id.to_string(),
             workspace_path.clone(),
             index,
             policy,
             failsafe,
-        )?;
+        ) {
+            warn!("Failed to rebuild workspace {}: {}", ws_id, e);
+            return Ok(());
+        }
         // Start file watcher for write-lock detection only when parent has no symlink.
-        let _ = state.start_watcher_if_unredirected(&ws_id, &workspace_path);
+        let _ = state.start_watcher_if_unredirected(ws_id, &workspace_path);
 
         Ok(())
     }
@@ -1955,6 +1996,112 @@ impl DaemonState {
         }
         out
     }
+}
+
+fn io_error_kind(err: &anyhow::Error) -> Option<std::io::ErrorKind> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind)
+}
+
+trait DirEntrySource {
+    async fn next_dir_entry(&mut self) -> anyhow::Result<Option<(std::ffi::OsString, bool)>>;
+}
+
+struct ReadDirSource<'a> {
+    read_dir: tokio::fs::ReadDir,
+    dir: &'a Path,
+    label: &'a str,
+}
+
+impl DirEntrySource for ReadDirSource<'_> {
+    async fn next_dir_entry(&mut self) -> anyhow::Result<Option<(std::ffi::OsString, bool)>> {
+        loop {
+            let entry = match self.read_dir.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "Failed to read {} directory entry in {:?}",
+                        self.label, self.dir
+                    )));
+                }
+            };
+            let path = entry.path();
+            let file_type = match entry.file_type().await {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("Failed to read file type for {:?}", path)));
+                }
+            };
+            return Ok(Some((entry.file_name(), file_type.is_dir())));
+        }
+    }
+}
+
+async fn collect_workspace_dir_ids_from_source(
+    dir: &Path,
+    label: &str,
+    skip_suffix: Option<&str>,
+    ws_ids: &mut BTreeSet<String>,
+    source: &mut impl DirEntrySource,
+) -> anyhow::Result<()> {
+    while let Some((file_name, is_dir)) = source.next_dir_entry().await? {
+        if !is_dir {
+            continue;
+        }
+        match file_name.into_string() {
+            Ok(ws_id) => {
+                if skip_suffix.is_some_and(|suffix| ws_id.ends_with(suffix)) {
+                    debug!(
+                        "Skipping archived {} directory {:?} in {:?}",
+                        label, ws_id, dir
+                    );
+                    continue;
+                }
+                ws_ids.insert(ws_id);
+            }
+            Err(raw) => {
+                warn!(
+                    "Skipping non-UTF-8 workspace directory name {:?} in {:?}",
+                    raw, dir
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect direct child directory names (excluding symlinks and files) from a
+/// workspace root directory into `ws_ids`. Missing roots (`NotFound`) are
+/// skipped; all other directory open or entry-read I/O errors fail closed so
+/// startup aborts instead of committing a partial manifest.
+async fn collect_workspace_dir_ids(
+    dir: &Path,
+    label: &str,
+    skip_suffix: Option<&str>,
+    ws_ids: &mut BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let read_dir = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!("Could not read {} directory {:?}: {}", label, dir, e);
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("Failed to read {} directory {:?}", label, dir)));
+        }
+    };
+
+    let mut source = ReadDirSource {
+        read_dir,
+        dir,
+        label,
+    };
+    collect_workspace_dir_ids_from_source(dir, label, skip_suffix, ws_ids, &mut source).await
 }
 
 /// Backfill `owner_uid` from the live workspace directory for legacy indexes
@@ -2251,7 +2398,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path).unwrap();
-        let index_dir = temp.path().join("indexes").join("ws-abcdef");
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+        let index_dir = state_dir.join(INDEXES_DIR).join("ws-abcdef");
+        let snap_dir = backend.snapshots_root().join("ws-abcdef");
 
         let mut index = SnapshotIndex::new(workspace_path.clone());
         index.governed_evidence.insert(
@@ -2269,10 +2422,10 @@ mod tests {
             },
         );
         crate::index_store::save(&index_dir, &index).await.unwrap();
-        std::fs::create_dir(index_dir.join("orphan-snapshot")).unwrap();
+        std::fs::create_dir_all(snap_dir.join("orphan-snapshot")).unwrap();
 
-        let state = DaemonState::new(test_config(), test_backend(), temp.path().join("state"));
-        DaemonState::rebuild_single_workspace(&state, &index_dir)
+        let state = DaemonState::new(test_config(), backend, state_dir);
+        DaemonState::rebuild_single_workspace(&state, "ws-abcdef")
             .await
             .unwrap();
 
@@ -2280,6 +2433,405 @@ mod tests {
         let restored = restored.read().await;
         assert!(restored.index.snapshots.contains_key("orphan-snapshot"));
         assert!(restored.index.governed_evidence.contains_key("skipped-1"));
+        assert!(!snap_dir.join(INDEX_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_reads_and_persists_split_index_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path).unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+        let ws_id = "ws-abcdef";
+        let index_dir = state_dir.join(INDEXES_DIR).join(ws_id);
+        let snap_dir = backend.snapshots_root().join(ws_id);
+        std::fs::create_dir_all(snap_dir.join("orphan-snapshot")).unwrap();
+
+        let mut index = SnapshotIndex::new(workspace_path.clone());
+        index.governed_evidence.insert(
+            "skipped-1".to_string(),
+            GuardedCheckpointEvidenceV2 {
+                ws_id: ws_id.to_string(),
+                registered_path: workspace_path.to_string_lossy().into_owned(),
+                generation: WorkspaceGenerationTokenV2::from_bytes([1; 32]),
+                checkpoint_id: "skipped-1".to_string(),
+                operation_digest: [2; 32],
+                caller_uid: 1000,
+                outcome: GuardedCheckpointOutcomeV2::Skipped {
+                    reason: "empty".to_string(),
+                },
+            },
+        );
+        index.guarded_rollbacks.insert(
+            "rb-1".to_string(),
+            ws_ckpt_common::GuardedRollbackEvidenceV2 {
+                ws_id: ws_id.to_string(),
+                registered_path: workspace_path.to_string_lossy().into_owned(),
+                expected_generation: WorkspaceGenerationTokenV2::from_bytes([3; 32]),
+                target_snapshot_id: "orphan-snapshot".to_string(),
+                expected_diff_digest: [4; 32],
+                operation_id: "rb-1".to_string(),
+                operation_digest: [5; 32],
+                caller_uid: 1000,
+                outcome: ws_ckpt_common::GuardedRollbackOutcomeV2::Started,
+            },
+        );
+        // Leave owner_uid unset to verify legacy backfill writes to index_dir.
+        index.owner_uid = None;
+        crate::index_store::save(&index_dir, &index).await.unwrap();
+        save_workspace_policy(
+            &index_dir,
+            &WorkspacePolicy {
+                auto_cleanup: Some(false),
+                auto_cleanup_keep: Some(CleanupRetention::Count(7)),
+            },
+        )
+        .unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir.clone())
+            .await
+            .unwrap();
+
+        let restored = state.get_by_wsid(ws_id).expect("rebuilt workspace");
+        let restored = restored.read().await;
+        assert!(restored.index.snapshots.contains_key("orphan-snapshot"));
+        assert!(restored.index.governed_evidence.contains_key("skipped-1"));
+        assert!(restored.index.guarded_rollbacks.contains_key("rb-1"));
+        assert_eq!(restored.policy.auto_cleanup, Some(false));
+        assert_eq!(
+            restored.policy.auto_cleanup_keep,
+            Some(CleanupRetention::Count(7))
+        );
+        #[cfg(unix)]
+        let expected_uid = {
+            use std::os::unix::fs::MetadataExt;
+            Some(std::fs::metadata(&workspace_path).unwrap().uid())
+        };
+        #[cfg(unix)]
+        assert_eq!(restored.index.owner_uid, expected_uid);
+
+        let persisted: SnapshotIndex =
+            serde_json::from_str(&std::fs::read_to_string(index_dir.join(INDEX_FILE)).unwrap())
+                .unwrap();
+        assert!(persisted.snapshots.contains_key("orphan-snapshot"));
+        assert!(persisted.governed_evidence.contains_key("skipped-1"));
+        assert!(persisted.guarded_rollbacks.contains_key("rb-1"));
+        #[cfg(unix)]
+        assert_eq!(persisted.owner_uid, expected_uid);
+        assert!(
+            !snap_dir.join(INDEX_FILE).exists(),
+            "rebuild_from_disk must never write index.json into snapshots_root"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_preserves_workspaces_without_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+
+        let ws_empty_dir = temp.path().join("ws-empty-path");
+        let ws_absent_dir = temp.path().join("ws-absent-path");
+        std::fs::create_dir(&ws_empty_dir).unwrap();
+        std::fs::create_dir(&ws_absent_dir).unwrap();
+
+        let empty_index_dir = state_dir.join(INDEXES_DIR).join("ws-empty");
+        let absent_index_dir = state_dir.join(INDEXES_DIR).join("ws-absent");
+        std::fs::create_dir_all(backend.snapshots_root().join("ws-empty")).unwrap();
+
+        let mut empty_index = SnapshotIndex::new(ws_empty_dir.clone());
+        empty_index.owner_uid = Some(1234);
+        let mut absent_index = SnapshotIndex::new(ws_absent_dir.clone());
+        absent_index.owner_uid = Some(5678);
+
+        crate::index_store::save(&empty_index_dir, &empty_index)
+            .await
+            .unwrap();
+        crate::index_store::save(&absent_index_dir, &absent_index)
+            .await
+            .unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend.clone(), state_dir)
+            .await
+            .unwrap();
+
+        let empty = state
+            .get_by_wsid("ws-empty")
+            .expect("workspace with empty snapshot dir must be preserved");
+        assert!(empty.read().await.index.snapshots.is_empty());
+        assert_eq!(empty.read().await.index.owner_uid, Some(1234));
+        assert!(!backend
+            .snapshots_root()
+            .join("ws-empty")
+            .join(INDEX_FILE)
+            .exists());
+
+        let absent = state
+            .get_by_wsid("ws-absent")
+            .expect("workspace with absent snapshot dir must be preserved");
+        assert!(absent.read().await.index.snapshots.is_empty());
+        assert_eq!(absent.read().await.index.owner_uid, Some(5678));
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_recovers_index_when_snapshots_root_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+        assert!(!backend.snapshots_root().exists());
+
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path).unwrap();
+        let index_dir = state_dir.join(INDEXES_DIR).join("ws-only-index");
+        let mut index = SnapshotIndex::new(workspace_path);
+        index.owner_uid = Some(1000);
+        crate::index_store::save(&index_dir, &index).await.unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir)
+            .await
+            .unwrap();
+
+        let restored = state
+            .get_by_wsid("ws-only-index")
+            .expect("workspace must be recovered even when snapshots_root does not exist");
+        assert_eq!(restored.read().await.index.owner_uid, Some(1000));
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_skips_unregistered_archive_and_preserves_active_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace_path = temp.path().join("shared-workspace");
+        std::fs::create_dir(&workspace_path).unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+
+        let archive_dir = state_dir
+            .join(INDEXES_DIR)
+            .join(format!("ws-old{UNREGISTERED_INDEX_SUFFIX}"));
+        let mut old_index = SnapshotIndex::new(workspace_path.clone());
+        // Leave owner_uid unset to verify rebuild never rewrites archived index.json.
+        old_index.owner_uid = None;
+        crate::index_store::save(&archive_dir, &old_index)
+            .await
+            .unwrap();
+        save_workspace_policy(
+            &archive_dir,
+            &WorkspacePolicy {
+                auto_cleanup: Some(false),
+                auto_cleanup_keep: Some(CleanupRetention::Count(3)),
+            },
+        )
+        .unwrap();
+        let archive_index_path = archive_dir.join(INDEX_FILE);
+        let archive_index_before = std::fs::read(&archive_index_path).unwrap();
+        std::fs::create_dir_all(backend.snapshots_root().join("ws-old").join("snap-old")).unwrap();
+
+        let active_dir = state_dir.join(INDEXES_DIR).join("ws-new");
+        let mut new_index = SnapshotIndex::new(workspace_path.clone());
+        new_index.owner_uid = Some(1000);
+        crate::index_store::save(&active_dir, &new_index)
+            .await
+            .unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir.clone())
+            .await
+            .unwrap();
+
+        assert!(state.get_by_wsid("ws-old").is_none());
+        assert!(state
+            .get_by_wsid(&format!("ws-old{UNREGISTERED_INDEX_SUFFIX}"))
+            .is_none());
+        assert!(!state_dir.join(INDEXES_DIR).join("ws-old").exists());
+        assert_eq!(
+            std::fs::read(&archive_index_path).unwrap(),
+            archive_index_before,
+            "archived index.json must not be modified by rebuild_from_disk"
+        );
+        assert_eq!(state.all_workspaces().len(), 1);
+        let active = state
+            .get_by_wsid("ws-new")
+            .expect("active workspace sharing path with unregistered archive must recover");
+        assert_eq!(active.read().await.index.owner_uid, Some(1000));
+        assert_eq!(active.read().await.index.workspace_path, workspace_path);
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_skips_orphan_snapshot_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+        let orphan_snap_dir = backend.snapshots_root().join("ws-orphan");
+        std::fs::create_dir_all(orphan_snap_dir.join("snap-1")).unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir.clone())
+            .await
+            .unwrap();
+
+        assert!(state.get_by_wsid("ws-orphan").is_none());
+        assert!(state.all_workspaces().is_empty());
+        assert!(!state_dir.join(INDEXES_DIR).join("ws-orphan").exists());
+        assert!(!orphan_snap_dir.join(INDEX_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn collect_workspace_dir_ids_fails_closed_on_mid_scan_entry_error() {
+        struct FailingDirSource {
+            items: std::collections::VecDeque<anyhow::Result<(std::ffi::OsString, bool)>>,
+        }
+
+        impl DirEntrySource for FailingDirSource {
+            async fn next_dir_entry(
+                &mut self,
+            ) -> anyhow::Result<Option<(std::ffi::OsString, bool)>> {
+                match self.items.pop_front() {
+                    Some(Ok(item)) => Ok(Some(item)),
+                    Some(Err(err)) => Err(err),
+                    None => Ok(None),
+                }
+            }
+        }
+
+        let mut source = FailingDirSource {
+            items: std::collections::VecDeque::from([
+                Ok((std::ffi::OsString::from("ws-a"), true)),
+                Err(anyhow::Error::new(std::io::Error::other(
+                    "simulated mid-scan read_dir EIO",
+                ))),
+                Ok((std::ffi::OsString::from("ws-b"), true)),
+            ]),
+        };
+        let mut ws_ids = BTreeSet::new();
+        let err = collect_workspace_dir_ids_from_source(
+            Path::new("/tmp/indexes"),
+            "indexes",
+            Some(UNREGISTERED_INDEX_SUFFIX),
+            &mut ws_ids,
+            &mut source,
+        )
+        .await
+        .expect_err("mid-scan directory entry error must fail closed");
+        assert!(
+            err.to_string().contains("simulated mid-scan read_dir EIO"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_fails_closed_on_unreadable_index_file_and_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+
+        let ws_a_path = temp.path().join("ws-a");
+        let ws_b_path = temp.path().join("ws-b");
+        std::fs::create_dir(&ws_a_path).unwrap();
+        std::fs::create_dir(&ws_b_path).unwrap();
+
+        let mut idx_a = SnapshotIndex::new(ws_a_path);
+        idx_a.owner_uid = Some(1000);
+        idx_a.snapshots.insert(
+            "snap-a1".into(),
+            ws_ckpt_common::SnapshotMeta {
+                message: Some("snap-a1".into()),
+                metadata: None,
+                pinned: false,
+                created_at: chrono::Utc::now(),
+                missing: false,
+                parent_id: None,
+                child_ids: vec![],
+            },
+        );
+        crate::index_store::save(&state_dir.join(INDEXES_DIR).join("ws-a"), &idx_a)
+            .await
+            .unwrap();
+
+        let mut idx_b = SnapshotIndex::new(ws_b_path);
+        idx_b.owner_uid = Some(1000);
+        idx_b.snapshots.insert(
+            "snap-b1".into(),
+            ws_ckpt_common::SnapshotMeta {
+                message: Some("snap-b1".into()),
+                metadata: None,
+                pinned: false,
+                created_at: chrono::Utc::now(),
+                missing: false,
+                parent_id: None,
+                child_ids: vec![],
+            },
+        );
+        let ws_b_index_dir = state_dir.join(INDEXES_DIR).join("ws-b");
+        crate::index_store::save(&ws_b_index_dir, &idx_b)
+            .await
+            .unwrap();
+
+        // Inject a read I/O error on ws-b/index.json (PermissionDenied when non-root;
+        // fall back to an EISDIR directory blocker if running as root with CAP_DAC_OVERRIDE).
+        let ws_b_index_path = ws_b_index_dir.join(INDEX_FILE);
+        let saved_bytes = std::fs::read(&ws_b_index_path).unwrap();
+        #[cfg(unix)]
+        let used_dir_blocker = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ws_b_index_path, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            if std::fs::read_to_string(&ws_b_index_path).is_ok() {
+                std::fs::set_permissions(&ws_b_index_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::remove_file(&ws_b_index_path).unwrap();
+                std::fs::create_dir(&ws_b_index_path).unwrap();
+                true
+            } else {
+                false
+            }
+        };
+
+        let err =
+            match DaemonState::rebuild_from_disk(test_config(), backend.clone(), state_dir.clone())
+                .await
+            {
+                Ok(_) => panic!("transient index.json I/O error must abort rebuild_from_disk"),
+                Err(err) => err,
+            };
+        assert!(
+            err.to_string().contains("ws-b"),
+            "error should identify failing workspace: {err:#}"
+        );
+
+        #[cfg(unix)]
+        if used_dir_blocker {
+            std::fs::remove_dir(&ws_b_index_path).unwrap();
+            std::fs::write(&ws_b_index_path, &saved_bytes).unwrap();
+        } else {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ws_b_index_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir)
+            .await
+            .expect("rebuild_from_disk must recover all workspaces once I/O fault clears");
+        let a = state.get_by_wsid("ws-a").expect("ws-a must be recovered");
+        let b = state.get_by_wsid("ws-b").expect("ws-b must be recovered");
+        assert!(a.read().await.index.snapshots.contains_key("snap-a1"));
+        assert!(b.read().await.index.snapshots.contains_key("snap-b1"));
     }
 
     async fn unregister_restart_fixture(root: &Path) -> DaemonState {
