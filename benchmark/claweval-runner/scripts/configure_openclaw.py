@@ -30,7 +30,9 @@ Sets:
 
 import argparse
 from contextlib import suppress
+from decimal import Decimal, InvalidOperation
 import json
+import math
 import os
 import stat
 import sys
@@ -134,6 +136,26 @@ def _normalize_model_input(model_entry: dict) -> bool:
     return False
 
 
+def _reject_constant(_token: str) -> float:
+    raise ValueError("it contains NaN or Infinity, which standard JSON does not allow")
+
+
+def _parse_exact_float(token: str) -> float:
+    """Parse a JSON number, refusing one that would change when written back."""
+    value = float(token)
+    try:
+        # Compare values, not text: 1.10 and 1e2 may be reformatted safely.
+        exact = math.isfinite(value) and Decimal(token) == Decimal(json.dumps(value))
+    except InvalidOperation:
+        exact = False
+    if not exact:
+        # Do not echo the token: errors may end up in shared setup logs.
+        raise ValueError(
+            "it contains a number that cannot be rewritten without changing its value"
+        )
+    return value
+
+
 def write_config_atomically(config: dict, config_path: Path | str) -> None:
     """Publish a complete config without truncating the current file first."""
     expanded = _expand_path(config_path)
@@ -145,7 +167,9 @@ def write_config_atomically(config: dict, config_path: Path | str) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as temporary_file:
-            json.dump(config, temporary_file, indent=2, ensure_ascii=False)
+            json.dump(
+                config, temporary_file, indent=2, ensure_ascii=False, allow_nan=False
+            )
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
         with suppress(OSError):
@@ -184,8 +208,11 @@ def main(argv: list[str] | None = None) -> None:
     config_path = resolve_config_path(args.config)
     try:
         with open(config_path, encoding="utf-8") as f:
-            config = json.load(f)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            config = json.load(
+                f, parse_float=_parse_exact_float, parse_constant=_reject_constant
+            )
+    except (OSError, ValueError) as exc:
+        # ValueError also covers bad UTF-8, bad JSON and oversized integers.
         print(f"Error: failed to load {config_path}: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -317,6 +344,13 @@ def main(argv: list[str] | None = None) -> None:
         write_config_atomically(config, config_path)
     except OSError as exc:
         print(f"Error: failed to write {config_path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except ValueError:
+        print(
+            f"Error: failed to write {config_path}: "
+            "the config cannot be stored as valid UTF-8 JSON",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     print(f"Updated {config_path}:")

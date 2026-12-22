@@ -230,7 +230,12 @@ def init_config_defaults():
     if not os.path.exists(script):
         log(f"[WARNING] Config init script not found: {script}")
         return
-    subprocess.run([_PYTHON, script], capture_output=True)
+    result = subprocess.run(
+        [_PYTHON, script], capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    if result.returncode != 0:
+        reason = (result.stderr.strip().splitlines() or ["no error output"])[-1]
+        log(f"[WARNING] OpenClaw defaults were not applied: {reason}")
 
 
 def _load_yaml_mapping(path: str, *, allow_empty: bool = False) -> dict:

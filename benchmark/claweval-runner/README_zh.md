@@ -56,6 +56,11 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 
 搭建完成后,给每条命令都加上 `uv run` 前缀(如 `uv run ce-runner --help`、`uv run pytest`、`uv run python scripts/list_tasks.py`)。`ce-runner` 与 `claw-eval` 作为 console script 暴露在 venv 内,由 `uv run` 自动解析。
 
+如果 `openclaw.json` 含有 `NaN`、`Infinity`，或重写后数值会改变的数字（例如 `1e400`
+或位数过多的小数），`scripts/configure_openclaw.py` 会报错退出，并保持文件不变。
+请修正该数字后重新运行。`ce-runner` 在执行任务前也会运行此脚本；如果此时失败，
+日志会给出警告，任务会在未应用 ClawEval 默认设置的情况下继续。
+
 ### 不启动网关，单独运行单元测试
 
 在 `benchmark/claweval-runner` 目录中，下面的任务清单测试只读取临时任务文件，不需要 Docker、模型或 OpenClaw 网关：
