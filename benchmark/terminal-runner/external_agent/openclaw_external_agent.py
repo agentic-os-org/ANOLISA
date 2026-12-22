@@ -240,9 +240,16 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
     return segments
 
 
-def _parse_env_int(name: str, default: int, *, minimum: int = 1) -> int:
+def _parse_env_int(
+    name: str, default: int, *, minimum: int = 1, extra_env: dict[str, str] | None = None,
+) -> int:
     """Parse an integer environment override safely with lower-bound validation."""
-    raw = os.environ.get(name)
+    if extra_env and name in extra_env:
+        # Invalid trial settings must not silently remove a host limit.
+        default = _parse_env_int(name, default, minimum=minimum)
+        raw = extra_env[name]
+    else:
+        raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
     try:
@@ -811,10 +818,12 @@ class OpenClawExternalAgent(BaseAgent):
                 _write_private_json(profile_models_path, models_data)
 
         timeout = str(
-            _parse_env_int("OPENCLAW_TIMEOUT", self._OPENCLAW_TIMEOUT_SEC, minimum=1)
+            _parse_env_int("OPENCLAW_TIMEOUT", self._OPENCLAW_TIMEOUT_SEC, extra_env=extra)
         )
         thinking = os.environ.get("OPENCLAW_THINKING", "off")
-        max_iterations = _parse_env_int("OPENCLAW_MAX_ITERATIONS", 0, minimum=0)
+        max_iterations = _parse_env_int(
+            "OPENCLAW_MAX_ITERATIONS", 0, minimum=0, extra_env=extra
+        )
 
         current_instruction = self._build_initial_instruction(instruction, container_id)
         iteration = 0
@@ -1391,21 +1400,21 @@ class OpenClawExternalAgent(BaseAgent):
         """
         cls = OpenClawExternalAgent
         max_stdout_bytes = _parse_env_int(
-            "OPENCLAW_MAX_STDOUT_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES, minimum=1
+            "OPENCLAW_MAX_STDOUT_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES, extra_env=extra_env
         )
         max_stderr_bytes = _parse_env_int(
-            "OPENCLAW_MAX_STDERR_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES, minimum=1
+            "OPENCLAW_MAX_STDERR_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES, extra_env=extra_env
         )
         # The total-timeout guard follows the configured OPENCLAW_TIMEOUT so
         # that raising the per-call timeout also extends the hard kill guard.
         # _OPENCLAW_TIMEOUT_SEC acts as a floor so the guard is never lower
         # than the compiled-in default.
         configured_timeout = _parse_env_int(
-            "OPENCLAW_TIMEOUT", cls._OPENCLAW_TIMEOUT_SEC, minimum=1
+            "OPENCLAW_TIMEOUT", cls._OPENCLAW_TIMEOUT_SEC, extra_env=extra_env
         )
         total_timeout_sec = max(configured_timeout, cls._OPENCLAW_TIMEOUT_SEC)
         no_output_timeout_sec = _parse_env_int(
-            "OPENCLAW_NO_OUTPUT_TIMEOUT", cls._OPENCLAW_NO_OUTPUT_SEC, minimum=1
+            "OPENCLAW_NO_OUTPUT_TIMEOUT", cls._OPENCLAW_NO_OUTPUT_SEC, extra_env=extra_env
         )
 
         try:
@@ -1736,7 +1745,7 @@ class OpenClawExternalAgent(BaseAgent):
         configurable via ``DOCKER_EXEC_TIMEOUT`` env var (default 600 s).
         """
         timeout = _parse_env_int(
-            "DOCKER_EXEC_TIMEOUT", self._DEFAULT_DOCKER_EXEC_TIMEOUT, minimum=1
+            "DOCKER_EXEC_TIMEOUT", self._DEFAULT_DOCKER_EXEC_TIMEOUT, extra_env=self._extra_env
         )
         start = time.monotonic()
 

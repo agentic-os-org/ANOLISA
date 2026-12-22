@@ -103,6 +103,34 @@ def test_run_agent_loop_survives_invalid_env_integers(
     assert seen_cmds[0][seen_cmds[0].index("--timeout") + 1] == "600"
 
 
+@pytest.mark.parametrize("limit", ["1", "invalid"])
+def test_trial_limits_bound_agent_loop(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "1" if limit == "invalid" else "3")
+    agent = runner.OpenClawExternalAgent(
+        extra_env={"OPENCLAW_MAX_ITERATIONS": limit, "OPENCLAW_TIMEOUT": "41"}
+    )
+    agent._profile_name = "trial-limits"
+    invoke = AsyncMock(side_effect=[_reply("thinking"), _reply("thinking"), _reply("thinking")])
+    monkeypatch.setattr(agent, "_run_openclaw", invoke)
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    assert result["stderr"] == "Max iterations reached"
+    assert invoke.await_count == 1
+    cmd = invoke.await_args.args[0]
+    assert cmd[cmd.index("--timeout") + 1] == "41"
+    assert os.environ["OPENCLAW_TIMEOUT"] == "6"
+
+
+def test_trial_limits_reach_subprocess_guards(runner: Any) -> None:
+    cmd = [sys.executable, "-c", "print('12345')"]
+    run = runner.OpenClawExternalAgent._sync_run_openclaw
+    rc, _, error = run(cmd, {"OPENCLAW_MAX_STDOUT_BYTES": "4"})
+    assert rc != 0
+    assert "stdout exceeded 4B" in error
+    assert run(cmd)[0] == 0
+
+
 def test_api_hang_with_zero_returncode_triggers_single_retry_and_recovers(
     runner: Any,
 ) -> None:
