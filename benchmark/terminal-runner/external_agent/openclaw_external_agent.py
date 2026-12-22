@@ -1449,7 +1449,7 @@ class OpenClawExternalAgent(BaseAgent):
         stderr_chunks: list[bytes] = []
         last_log_time = time.monotonic()
         last_output_time = time.monotonic()
-        limit_error = ""
+        stream_error = ""
         total_stdout_bytes = 0
         total_stderr_bytes = 0
         selector = None
@@ -1469,7 +1469,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 1: total timeout.
                 if elapsed >= total_timeout_sec:
-                    limit_error = f"{_LOG_PREFIX}: total timeout after {total_timeout_sec}s"
+                    stream_error = f"{_LOG_PREFIX}: total timeout after {total_timeout_sec}s"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: subprocess timeout after %ds (limit %ds), killing process",
@@ -1479,7 +1479,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 2: stdout cap (infinite generation).
                 if total_stdout_bytes > max_stdout_bytes:
-                    limit_error = f"{_LOG_PREFIX}: stdout exceeded {max_stdout_bytes}B"
+                    stream_error = f"{_LOG_PREFIX}: stdout exceeded {max_stdout_bytes}B"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: stdout exceeded %dB after %ds, "
@@ -1490,7 +1490,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 2b: stderr cap (runaway error/debug loop).
                 if total_stderr_bytes > max_stderr_bytes:
-                    limit_error = f"{_LOG_PREFIX}: stderr exceeded {max_stderr_bytes}B"
+                    stream_error = f"{_LOG_PREFIX}: stderr exceeded {max_stderr_bytes}B"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: stderr exceeded %dB after %ds, "
@@ -1552,13 +1552,10 @@ class OpenClawExternalAgent(BaseAgent):
                     )
                     last_log_time = now
 
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc, pgid=owned_pgid)
-            _log.warning(
-                "%s: process killed after wait timeout", _LOG_PREFIX,
-            )
-        except Exception:
+        except Exception as exc:
+            # The wrapper may already have exited zero while the pipes
+            # were being drained. Its status cannot certify a partial read.
+            stream_error = f"{_LOG_PREFIX}: output collection failed ({type(exc).__name__})"
             _log.warning(
                 "%s: error during streaming", _LOG_PREFIX, exc_info=True,
             )
@@ -1570,15 +1567,24 @@ class OpenClawExternalAgent(BaseAgent):
                 if stream is not None:
                     stream.close()
 
+        # Reap the direct child after a stream failure as on normal EOF.
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc, pgid=owned_pgid)
+            _log.warning(
+                "%s: process killed after wait timeout", _LOG_PREFIX,
+            )
+
         returncode = proc.returncode if proc.returncode is not None else -1
         stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-        if limit_error:
+        if stream_error:
             # A wrapper can exit successfully before a descendant trips
             # the guard. Never route a partial reply as a successful turn.
             if returncode == 0:
                 returncode = -1
-            stderr_text += f"\n{limit_error}\n"
+            stderr_text += f"\n{stream_error}\n"
         return returncode, stdout_text, stderr_text
 
     # ==================================================================

@@ -260,3 +260,40 @@ def test_timeout_still_kills_running_process(
         assert "total timeout after 1s" in stderr
     else:
         assert "no stdout for 1s (likely API hang)" in stderr
+
+
+@pytest.mark.parametrize("status", [0, 7])
+def test_collection_error_after_exit_cannot_report_success(
+    adapter: ModuleType, processes: list[subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    real_read = os.read
+
+    def fail_on_stdout_eof(fd: int, count: int) -> bytes:
+        chunk = real_read(fd, count)
+        if processes and fd == processes[0].stdout.fileno() and not chunk:
+            processes[0].wait(timeout=2)
+            raise OSError("simulated pipe error")
+        return chunk
+
+    monkeypatch.setattr(adapter.os, "read", fail_on_stdout_eof)
+    code = f"import os; os.write(1, b'partial'); os._exit({status})"
+    rc, out, err = adapter.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    assert rc == (status or -1)
+    assert out == "partial"
+    assert "output collection failed (OSError)" in err
+    assert processes[0].stdout.closed and processes[0].stderr.closed
+
+
+def test_collection_error_reaps_running_child(
+    adapter: ModuleType, processes: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_selector() -> None:
+        raise OSError("simulated selector failure")
+
+    monkeypatch.setattr(adapter.selectors, "DefaultSelector", fail_selector)
+    rc, _, err = adapter.OpenClawExternalAgent._sync_run_openclaw(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    assert processes[0].returncode == rc == -signal.SIGKILL
+    assert "output collection failed" in err
