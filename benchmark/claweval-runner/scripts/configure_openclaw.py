@@ -178,6 +178,9 @@ def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     _configure_stdio()
     args = _parse_cli_args(argv)
+    if args.config is not None and not str(args.config).strip():
+        print("Error: --config must not be empty", file=sys.stderr)
+        sys.exit(1)
     config_path = resolve_config_path(args.config)
     try:
         with open(config_path, encoding="utf-8") as f:

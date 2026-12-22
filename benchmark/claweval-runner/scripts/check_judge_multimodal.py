@@ -197,6 +197,10 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--api-key", help="Judge API key")
     args = parser.parse_args(argv)
 
+    if args.config is not None and not str(args.config).strip():
+        print("[ERROR] --config must not be empty.")
+        sys.exit(1)
+
     if args.config:
         cfg = _load_config_yaml(args.config)
         model = (args.model or "").strip() or cfg["model"]
