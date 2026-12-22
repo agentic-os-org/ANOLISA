@@ -88,7 +88,8 @@ pub fn mount_configured(
 pub type MountedListingObserver = Box<dyn FnOnce(u64, Vec<String>) + Send + Sync>;
 
 /// Mount with an optional observer of the initial served listing. Observation
-/// is available for explicitly flat, read-only, non-in-place Linux mounts.
+/// requires an explicitly flat, non-in-place Linux mount that is read-only
+/// or contains packages. Later writes do not update this listing.
 /// The ordinary mount entry points do not collect a diagnostic listing.
 pub fn mount_configured_observed(
     mountpoint: &Path,
@@ -798,6 +799,13 @@ fn mount_inner_with_outcome(
         // callbacks run.
     }
 
+    // Package projections are read-only even when the legacy source is writable.
+    let observer = observer.filter(|_| {
+        !in_place
+            && skill_layout == Some(SkillLayout::Flat)
+            && (options.read_only || options.packages.iter().next().is_some())
+    });
+
     // Start from an empty pipeline and enable stages from configuration below.
     // This keeps `EnvironmentProfile::detect()` gated on the directive stage
     // actually being enabled, unlike the public `SkillFs::new` default.
@@ -813,8 +821,7 @@ fn mount_inner_with_outcome(
     // This session's readiness signal: FUSE_INIT sets it, the background
     // entry's wait loop polls it, and the lifecycle lock is released on it.
     fs = fs.with_session_signal(outcome.session_signal());
-    fs.mounted_listing_observer = observer
-        .filter(|_| options.read_only && !in_place && skill_layout == Some(SkillLayout::Flat));
+    fs.mounted_listing_observer = observer;
     if let Some(root) = skill_discover_root {
         fs = fs.with_skill_discover_root(root);
     }

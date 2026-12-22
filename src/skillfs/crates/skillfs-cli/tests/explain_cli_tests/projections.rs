@@ -106,6 +106,32 @@ fn projections_require_an_unclaimed_valid_skill_name() {
 }
 
 #[test]
+fn managed_projection_reports_its_origin_with_zero_or_one_legacy_source() {
+    if !live_fuse_available() {
+        return;
+    }
+    for count in [1, 0] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let sources = [root.join("legacy")];
+        skill(&sources[0], "ordinary", VALID);
+        let path = configure(
+            root,
+            &sources[..count],
+            &package(root, "reports", &["demo"]),
+        );
+        let mount = root.join("new-mount");
+        let _stop = StopMount(root, &mount);
+        start_mount(root, &path);
+        let live = runtime_report(root, "demo", 0);
+        assert_eq!(live["status"], "available");
+        assert_eq!(live["selected"]["package_id"], "reports");
+        assert_eq!(live["selected"]["version"], "1.2");
+        assert_eq!(live["effective_default"], true);
+    }
+}
+
+#[test]
 fn secondary_projection_keeps_its_origin_and_mounted_discovery_path() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path();

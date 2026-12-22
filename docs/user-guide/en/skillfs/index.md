@@ -509,9 +509,12 @@ their corresponding `SKILL.md` paths in `path`). After reversing `sources`,
 
 #### Inspect the running mount
 
-For a Linux `--managed` mount with at least two distinct configured sources,
-query one exact skill name as the mounting user, in the same mount namespace
-and with the same runtime directory:
+Use a Linux `--managed` mount with at least two distinct sources or at least
+one `[[packages]]` entry. For package mounts with fewer than two sources,
+start the mount and run the query with a build whose `skillfs explain --help`
+mentions package support.
+Query one exact skill name as the mounting user, in the same mount namespace
+and with the same runtime directory.
 
 ```bash
 skillfs explain --mountpoint /mnt/skillfs --skill demo
@@ -524,8 +527,8 @@ inside the mount can still wait for the worker.
 
 If A and B both provide `demo`, changing the TOML order to put B first can
 make `--config` select B while the existing mount continues to serve A.
-The runtime report uses the read-only worker's observed source selections and
-the default `/skills` listing produced from its loaded views at FUSE startup.
+The report shows the worker's source selections and default `/skills` listing
+at FUSE startup. Later changes to the source do not update the report.
 A secondary skill can still be read by its known path.
 If the winning `SKILL.md` is moved after startup, the report can still show
 `selected` and the directory can still list the skill while opening its

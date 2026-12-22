@@ -228,7 +228,7 @@ enum Commands {
         )]
         config: Option<PathBuf>,
 
-        /// Inspect one skill on a running managed multi-source mount.
+        /// Inspect one skill on a managed mount with multiple sources or at least one package.
         #[arg(
             long,
             value_name = "PATH",
