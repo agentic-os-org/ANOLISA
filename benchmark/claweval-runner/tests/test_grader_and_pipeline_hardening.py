@@ -337,6 +337,78 @@ def test_grader_cannot_publish_partial_judge_scores(
     assert sample_trace.read_bytes() == saved
 
 
+@pytest.mark.parametrize("field", ["GT_FILE", "REFERENCE_IMAGE_PATH"])
+@pytest.mark.parametrize("caught", [False, True])
+def test_missing_visual_reference_preserves_grade(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    caught: bool,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    grader_env.task.local_grader_files = ["fixtures/ref.png"]
+
+    def evaluate(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("sent an incomplete comparison to the judge")
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        if caught:
+            try:
+                judge.evaluate_visual("compare", [], ["candidate"])
+            except RuntimeError:
+                pass
+        else:
+            judge.evaluate_visual(
+                rubric="compare",
+                reference_images_b64=[],
+                candidate_images_b64=["candidate"],
+            )
+        return grader_env.scores
+
+    grader = SimpleNamespace(grade=grade, **{field: "fixtures/ref.png"})
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: grader)
+    monkeypatch.setattr(module.LLMJudge, "evaluate_visual", evaluate, raising=False)
+    with pytest.raises(RuntimeError, match="evaluate_visual"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize("uses_reference", [True, False])
+def test_visual_judge_keeps_complete_and_reference_free_calls(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    uses_reference: bool,
+) -> None:
+    module = grader_env.module
+    refs = ["reference"] if uses_reference else []
+    grader_env.task.local_grader_files = [
+        "ref.png" if uses_reference else "metadata.json"
+    ]
+    calls = []
+
+    def evaluate(
+        self: Any, rubric: str, images: list[str], candidates: list[str]
+    ) -> Any:
+        calls.append((images, candidates))
+        return SimpleNamespace(score=0.0)
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        grader_env.scores.completion = judge.evaluate_visual(
+            "rubric", refs, ["candidate"]
+        ).score
+        return grader_env.scores
+
+    grader = SimpleNamespace(grade=grade, GT_FILE="ref.png" if uses_reference else "")
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: grader)
+    monkeypatch.setattr(module.LLMJudge, "evaluate_visual", evaluate, raising=False)
+    module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert calls == [(refs, ["candidate"])]
+
+
 def test_real_zero_judge_score_keeps_call_log(
     grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

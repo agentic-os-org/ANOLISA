@@ -224,6 +224,12 @@ For `env_snapshot_files`, a failed request or unreadable response from
 An empty match list or a completed read reporting a missing file still
 goes to the task grader.
 
+For visual comparisons such as M084–M086, the reference image comes from
+`local_grader_files` on the host. If the comparison lacks that image, the
+runner stops before sending the candidate to the judge and preserves any
+previous score. Restore the host file and retry with a fresh snapshot.
+Tasks that use a reference-free rubric still accept candidate images alone.
+
 Keep one trial per JSONL file when grading or regrading. The grader rejects
 multiple starts, conflicting trace IDs and evidence outside the trial before
 running the judge. It leaves the file and any existing scores unchanged.
