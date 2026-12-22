@@ -165,7 +165,7 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
     """
     task_data = task_data if isinstance(task_data, dict) else {}
     timeout = _resolve_snapshot_timeout(task_data)
-    client = httpx.Client(timeout=max(timeout + 5.0, 15.0))
+    client = httpx.Client(timeout=max(timeout + 5.0, 15.0), trust_env=False)
     snapshot: dict = {}
 
     raw_commands = task_data.get("env_snapshot_commands")
