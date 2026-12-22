@@ -216,6 +216,11 @@ def test_reject_mixed_batch_directories(tmp_path, monkeypatch):
         ["--tasks-string", " , "],
         ["--range", ""],
         ["--count", "-1"],
+        ["--parallel", "0"],
+        ["--timeout", "-1"],
+        ["--trials", "0"],
+        ["--keep-traces", "-1"],
+        ["--tasks-string", "T001, T002, T001 "],
     ],
 )
 def test_invalid_selection_stops_before_cleanup_or_execution(
@@ -252,6 +257,7 @@ def test_invalid_selection_stops_before_cleanup_or_execution(
         (["--count", "0"], [1, 2, 3, 4, 5, 6]),
         (["--range", "2-3"], [2, 3]),
         (["--tasks-string", "T002"], [2]),
+        (["--tasks-string", "T002", "--trials", "2", "--keep-traces", "0"], [2]),
     ],
 )
 def test_integration_preserves_explicit_and_default_selection(

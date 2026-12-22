@@ -454,6 +454,14 @@ def main():
         parser.error("--range 不能为空")
     if args.count < 0:
         parser.error("--count 必须为非负整数（0 表示全部）")
+    if args.parallel < 1:
+        parser.error("--parallel 必须为正整数")
+    if args.timeout < 1:
+        parser.error("--timeout 必须为正整数")
+    if args.trials < 1:
+        parser.error("--trials 必须为正整数")
+    if args.keep_traces < 0:
+        parser.error("--keep-traces 必须为非负整数")
 
     # When --range is used alone without --type explicitly set, auto-switch to all-types mode
     # argparse has no built-in way to detect "was this explicitly set", so check sys.argv
@@ -483,6 +491,8 @@ def main():
         if not requested:
             print("❌ --tasks-string 为空", file=sys.stderr)
             sys.exit(1)
+        if len(set(requested)) != len(requested):
+            parser.error("--tasks-string 包含重复任务，请使用 --trials 重复执行")
         all_tasks = set(_discover_tasks(None))
         missing = [t for t in requested if t not in all_tasks]
         if missing:
