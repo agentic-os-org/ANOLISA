@@ -843,6 +843,8 @@ class OpenClawExternalAgent(BaseAgent):
         current_instruction = self._build_initial_instruction(instruction, container_id)
         iteration = 0
         oc_session_id: str | None = None
+        stdout_text = stderr_text = ""
+        parsed: dict[str, Any] | None = None
 
         while not max_iterations or iteration < max_iterations:
             iteration += 1
@@ -1020,17 +1022,13 @@ class OpenClawExternalAgent(BaseAgent):
                 "say TASK_COMPLETE if the task is truly finished."
             )
 
-        if not final_result:
-            final_result = {
-                "mode": "hybrid-docker",
-                "returncode": 1,
-                "stdout": "",
-                "stderr": "Max iterations reached",
-                "parsed_json": None,
-                "container_id": container_id,
-                "iterations": iteration,
-                "harbor_executions": all_executions,
-            }
+        if final_result is None:
+            # Reaching the budget fails the trial, not the last CLI call.
+            reason = "Max iterations reached"
+            final_result = self._build_result(
+                1, stdout_text, f"{stderr_text}\n{reason}" if stderr_text else reason,
+                parsed, container_id, iteration, all_executions,
+            )
 
         # Collect per-round token usage from OpenClaw session JSONL.
         session_token_report = self._collect_session_tokens(

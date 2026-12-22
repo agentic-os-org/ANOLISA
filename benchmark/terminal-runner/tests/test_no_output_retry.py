@@ -310,6 +310,45 @@ def test_session_tokens_stay_in_the_literal_trial_directory(
     assert report["total_tokens"] == 6
 
 
+@pytest.mark.parametrize("last_text", ["Still working", "```bash\nprintf last\n```"])
+def test_iteration_budget_preserves_last_turn(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, last_text: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "2")
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "budget"
+    reply = {
+        "meta": {"agentMeta": {"sessionId": "fixture-session", "model": "fixture-model"}},
+        "payloads": [{"text": last_text}],
+    }
+    stdout = json.dumps(reply)
+    invoke = AsyncMock(side_effect=[
+        _reply("First turn"),
+        (0, stdout, "last diagnostic"),
+    ])
+    monkeypatch.setattr(agent, "_run_openclaw", invoke)
+    execute = AsyncMock(return_value=types.SimpleNamespace(return_code=0))
+    context = types.SimpleNamespace()
+
+    with pytest.raises(RuntimeError, match="Max iterations reached"):
+        asyncio.run(agent.run("task", types.SimpleNamespace(exec=execute), context))
+
+    assert invoke.await_count == 2
+    metadata = context.metadata
+    assert metadata["exit_code"] == 1
+    assert metadata["iterations"] == 2
+    assert metadata["stdout"] == stdout
+    assert metadata["stderr"] == "last diagnostic\nMax iterations reached"
+    assert metadata["openclaw"]["session_id"] == "fixture-session"
+    assert metadata["openclaw"]["model"] == "fixture-model"
+    assert metadata["final_message"] == last_text
+    if "printf last" in last_text:
+        execute.assert_awaited_once_with("printf last")
+        assert metadata["harbor_executions"][0]["command"] == "printf last"
+    else:
+        execute.assert_not_awaited()
+
+
 def test_failed_trial_uses_the_session_in_its_response(runner: Any) -> None:
     _, response, _ = _reply("trial failed")
     result, commands = _run_loop(
