@@ -558,6 +558,9 @@ supplied token count is not a non-negative integer. Other trials still appear
 in the summary and CSV. Integer strings and explicit zeros are accepted.
 Omitted session totals and cache counters default to zero; a trace-end record
 and its aggregate counters remain optional.
+If a trace contains several `trace_end` records, the audit checks every
+supplied count. Repeating a correct count is harmless. A later record
+cannot hide an invalid count or a mismatch with the message totals.
 
 For `scripts/compare_session_trace_tokens.py --csv`, choose a separate output
 file. If the destination is a selected session or trace, even through a hard
