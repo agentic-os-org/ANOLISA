@@ -310,8 +310,15 @@ export class BtrfsManager {
     if (!this.workspacePath) {
       return { success: false, text: "Workspace not initialized" };
     }
+    const generation = this.workspaceGeneration;
     try {
       const output = await this.executor.diff(this.workspacePath, from, to);
+      if (generation !== this.workspaceGeneration) {
+        return {
+          success: false,
+          text: "Workspace changed while running diff. Retry with the intended workspace.",
+        };
+      }
       if (output.exitCode !== 0) {
         return { success: false, text: mapErrorToLLMMessage(output.stderr) };
       }
@@ -319,6 +326,12 @@ export class BtrfsManager {
       const target = to ?? "current workspace";
       return { success: true, text: stdout || `No changes between ${from} and ${target}.` };
     } catch (error) {
+      if (generation !== this.workspaceGeneration) {
+        return {
+          success: false,
+          text: "Workspace changed while running diff. Retry with the intended workspace.",
+        };
+      }
       const msg = error instanceof Error ? error.message : String(error);
       return { success: false, text: `Diff error: ${msg}` };
     }
@@ -353,8 +366,17 @@ export class BtrfsManager {
    * @returns A {@link StatusReport}.
    */
   public async getStatus(): Promise<StatusReport> {
+    const workspacePath = this.workspacePath;
+    const generation = this.workspaceGeneration;
     try {
-      const output = await this.executor.status(this.workspacePath ?? undefined);
+      const output = await this.executor.status(workspacePath ?? undefined);
+      if (workspacePath !== null && generation !== this.workspaceGeneration) {
+        return {
+          success: false,
+          daemonRunning: false,
+          message: "Workspace changed while checking status. Retry with the intended workspace.",
+        };
+      }
 
       if (output.exitCode !== 0) {
         return {
@@ -370,6 +392,13 @@ export class BtrfsManager {
         message: output.stdout,
       };
     } catch (error) {
+      if (workspacePath !== null && generation !== this.workspaceGeneration) {
+        return {
+          success: false,
+          daemonRunning: false,
+          message: "Workspace changed while checking status. Retry with the intended workspace.",
+        };
+      }
       const msg = error instanceof Error ? error.message : String(error);
       return {
         success: false,
@@ -438,6 +467,10 @@ export class BtrfsManager {
    */
   public getWorkspacePath(): string | null {
     return this.workspacePath;
+  }
+
+  public getWorkspaceGeneration(): number {
+    return this.workspaceGeneration;
   }
 
   /**

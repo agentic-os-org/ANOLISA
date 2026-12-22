@@ -20,10 +20,15 @@ import {
   handleStatus,
   handleConfig,
 } from "../handlers.js";
-import { pluginState, UNAVAILABLE_MSG, takeRollbackWorkspaces } from "../state.js";
+import {
+  pluginState,
+  UNAVAILABLE_MSG,
+  takeRollbackWorkspaces,
+  beginWorkspaceSetup,
+} from "../state.js";
 import { CrontabManager } from "../cron.js";
 import { registerTools } from "../tool-registry.js";
-import type { BtrfsManager } from "../btrfs-manager.js";
+import { BtrfsManager } from "../btrfs-manager.js";
 import type { OpenClawPluginApi } from "../../types-shim.js";
 
 const promisifiedMock = (execFile as any)[
@@ -1173,5 +1178,264 @@ describe("handleRollback — numAncestors", () => {
     expect(pluginState.resolvedConfig!.workspace).toBe("/ws");
     expect(migrateSpy).not.toHaveBeenCalled();
     migrateSpy.mockRestore();
+  });
+});
+
+describe("handlers — stale read completion checks", () => {
+  type Deferred<T> = {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (error: unknown) => void;
+  };
+  type CmdOut = { exitCode: number; stdout: string; stderr: string };
+
+  function deferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function ok(stdout = ""): CmdOut {
+    return { exitCode: 0, stdout, stderr: "" };
+  }
+
+  let origManager: typeof pluginState.manager;
+  let origReady: typeof pluginState.environmentReady;
+  let origConfig: typeof pluginState.resolvedConfig;
+  let origWorkspaceSetup: typeof pluginState.workspaceSetup;
+  let origRegistrationSetup: typeof pluginState.registrationSetup;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    origManager = pluginState.manager;
+    origReady = pluginState.environmentReady;
+    origConfig = pluginState.resolvedConfig;
+    origWorkspaceSetup = pluginState.workspaceSetup;
+    origRegistrationSetup = pluginState.registrationSetup;
+    pluginState.workspaceSetup = null;
+    pluginState.registrationSetup = null;
+  });
+
+  afterEach(() => {
+    pluginState.manager = origManager;
+    pluginState.environmentReady = origReady;
+    pluginState.resolvedConfig = origConfig;
+    pluginState.workspaceSetup = origWorkspaceSetup;
+    pluginState.registrationSetup = origRegistrationSetup;
+  });
+
+  async function setupManagerFor(workspace: string) {
+    const cfg = { workspace, autoCheckpoint: false };
+    const manager = new BtrfsManager(cfg);
+    const exec = (manager as any).executor;
+    let holdReads = false;
+    const held: {
+      diff?: Deferred<CmdOut>;
+      status?: Deferred<CmdOut>;
+      list?: Deferred<CmdOut>;
+    } = {};
+
+    exec.init = vi.fn().mockResolvedValue(ok("init ok"));
+    exec.status = vi.fn().mockImplementation((ws?: string) => {
+      if (holdReads && ws === workspace && !held.status) {
+        held.status = deferred<CmdOut>();
+        return held.status.promise;
+      }
+      return Promise.resolve(ok(`status:${ws ?? "none"}`));
+    });
+    exec.diff = vi.fn().mockImplementation((ws: string) => {
+      if (holdReads && ws === workspace && !held.diff) {
+        held.diff = deferred<CmdOut>();
+        return held.diff.promise;
+      }
+      return Promise.resolve(ok(`diff:${ws}`));
+    });
+    exec.list = vi.fn().mockImplementation((ws: string) => {
+      if (holdReads && ws === workspace && !held.list) {
+        held.list = deferred<CmdOut>();
+        return held.list.promise;
+      }
+      return Promise.resolve(ok("[]"));
+    });
+
+    expect(await manager.initialize(workspace)).toBe(true);
+    pluginState.manager = manager;
+    pluginState.environmentReady = true;
+    pluginState.resolvedConfig = { ...cfg };
+    holdReads = true;
+
+    return {
+      manager,
+      held,
+      releaseReads: () => {
+        held.diff!.resolve(ok("diff-from-A"));
+        held.status!.resolve(ok("status-from-A"));
+        held.list!.resolve(
+          ok(JSON.stringify([{ snapshot: "snap-from-A", createdAt: "2026-01-01T00:00:00Z" }])),
+        );
+      },
+    };
+  }
+
+  it("discards stale diff, status, and list replies after switching A -> B", async () => {
+    const { manager, releaseReads } = await setupManagerFor("/ws-a");
+
+    const diffP = handleDiff("base", "tip");
+    const statusP = handleStatus();
+    const listP = handleListCheckpoints();
+    await Promise.resolve();
+
+    pluginState.resolvedConfig = { workspace: "/ws-b", autoCheckpoint: false };
+    expect(await manager.initialize("/ws-b")).toBe(true);
+    releaseReads();
+
+    const [diffRes, statusRes, listRes] = await Promise.all([diffP, statusP, listP]);
+    for (const res of [diffRes, statusRes, listRes]) {
+      expect(res.isError).toBe(true);
+      expect(res.text.toLowerCase()).toContain("retry");
+      expect(res.text).not.toContain("from-A");
+    }
+  });
+
+  it("discards stale diff, status, and list replies after switching A -> B -> A", async () => {
+    const { manager, releaseReads } = await setupManagerFor("/ws-a");
+
+    const diffP = handleDiff("base", "tip");
+    const statusP = handleStatus();
+    const listP = handleListCheckpoints();
+    await Promise.resolve();
+
+    pluginState.resolvedConfig = { workspace: "/ws-b", autoCheckpoint: false };
+    expect(await manager.initialize("/ws-b")).toBe(true);
+    pluginState.resolvedConfig = { workspace: "/ws-a", autoCheckpoint: false };
+    expect(await manager.initialize("/ws-a")).toBe(true);
+    releaseReads();
+
+    const [diffRes, statusRes, listRes] = await Promise.all([diffP, statusP, listP]);
+    for (const res of [diffRes, statusRes, listRes]) {
+      expect(res.isError).toBe(true);
+      expect(res.text.toLowerCase()).toContain("retry");
+      expect(res.text).not.toContain("from-A");
+    }
+  });
+
+  it("discards stale diff, status, and list replies when config changes and setup is pending before rebind", async () => {
+    const { releaseReads } = await setupManagerFor("/ws-a");
+
+    const diffP = handleDiff("base", "tip");
+    const statusP = handleStatus();
+    const listP = handleListCheckpoints();
+    await Promise.resolve();
+
+    const finishSetup = beginWorkspaceSetup("config");
+    pluginState.resolvedConfig = { workspace: "/ws-b", autoCheckpoint: false };
+    releaseReads();
+
+    const [diffRes, statusRes, listRes] = await Promise.all([diffP, statusP, listP]);
+    finishSetup();
+    for (const res of [diffRes, statusRes, listRes]) {
+      expect(res.isError).toBe(true);
+      expect(res.text.toLowerCase()).toContain("retry");
+      expect(res.text).not.toContain("from-A");
+    }
+  });
+
+  it("discards stale diff, status, and list replies when a new manager replaces the original at the same path", async () => {
+    const { releaseReads } = await setupManagerFor("/ws-a");
+
+    const diffP = handleDiff("base", "tip");
+    const statusP = handleStatus();
+    const listP = handleListCheckpoints();
+    await Promise.resolve();
+
+    const replacement = new BtrfsManager({ workspace: "/ws-a", autoCheckpoint: false });
+    const replacementExec = (replacement as any).executor;
+    replacementExec.init = vi.fn().mockResolvedValue(ok("init ok"));
+    replacementExec.list = vi.fn().mockResolvedValue(ok("[]"));
+    expect(await replacement.initialize("/ws-a")).toBe(true);
+    pluginState.manager = replacement;
+    releaseReads();
+
+    const [diffRes, statusRes, listRes] = await Promise.all([diffP, statusP, listP]);
+    for (const res of [diffRes, statusRes, listRes]) {
+      expect(res.isError).toBe(true);
+      expect(res.text.toLowerCase()).toContain("retry");
+      expect(res.text).not.toContain("from-A");
+    }
+  });
+
+  it("keeps valid diff, status, and list replies when binding is unchanged or after same-path refresh", async () => {
+    const unchanged = await setupManagerFor("/ws-a");
+    const uDiff = handleDiff("base", "tip");
+    const uStatus = handleStatus();
+    const uList = handleListCheckpoints();
+    await Promise.resolve();
+    unchanged.releaseReads();
+
+    const [uDiffRes, uStatusRes, uListRes] = await Promise.all([uDiff, uStatus, uList]);
+    expect(uDiffRes.isError).toBe(false);
+    expect(uDiffRes.text).toContain("diff-from-A");
+    expect(uStatusRes.isError).toBe(false);
+    expect(uStatusRes.text).toContain("status-from-A");
+    expect(uListRes.isError).toBe(false);
+    expect(uListRes.text).toContain("snap-from-A");
+
+    const refreshed = await setupManagerFor("/ws-a");
+    const rDiff = handleDiff("base", "tip");
+    const rStatus = handleStatus();
+    const rList = handleListCheckpoints();
+    await Promise.resolve();
+    expect(await refreshed.manager.initialize("/ws-a")).toBe(true);
+    refreshed.releaseReads();
+
+    const [rDiffRes, rStatusRes, rListRes] = await Promise.all([rDiff, rStatus, rList]);
+    expect(rDiffRes.isError).toBe(false);
+    expect(rDiffRes.text).toContain("diff-from-A");
+    expect(rStatusRes.isError).toBe(false);
+    expect(rStatusRes.text).toContain("status-from-A");
+    expect(rListRes.isError).toBe(false);
+    expect(rListRes.text).toContain("snap-from-A");
+
+    const ensured = await setupManagerFor("/ws-a");
+    const eDiff = handleDiff("base", "tip");
+    const eStatus = handleStatus();
+    const eList = handleListCheckpoints();
+    await Promise.resolve();
+    expect(await ensured.manager.ensureWorkspace("/ws-a")).toBe(true);
+    ensured.releaseReads();
+
+    const [eDiffRes, eStatusRes, eListRes] = await Promise.all([eDiff, eStatus, eList]);
+    expect(eDiffRes.isError).toBe(false);
+    expect(eDiffRes.text).toContain("diff-from-A");
+    expect(eStatusRes.isError).toBe(false);
+    expect(eStatusRes.text).toContain("status-from-A");
+    expect(eListRes.isError).toBe(false);
+    expect(eListRes.text).toContain("snap-from-A");
+  });
+
+  it("replaces stale failure replies from A with a retry error after workspace change", async () => {
+    const { manager, held } = await setupManagerFor("/ws-a");
+
+    const diffP = handleDiff("base", "tip");
+    const statusP = handleStatus();
+    const listP = handleListCheckpoints();
+    await Promise.resolve();
+
+    pluginState.resolvedConfig = { workspace: "/ws-b", autoCheckpoint: false };
+    expect(await manager.initialize("/ws-b")).toBe(true);
+    held.diff!.resolve({ exitCode: 1, stdout: "", stderr: "stale diff failure from A" });
+    held.status!.resolve({ exitCode: 1, stdout: "", stderr: "stale status failure from A" });
+    held.list!.resolve({ exitCode: 1, stdout: "", stderr: "stale list failure from A" });
+
+    const [diffRes, statusRes, listRes] = await Promise.all([diffP, statusP, listP]);
+    for (const res of [diffRes, statusRes, listRes]) {
+      expect(res.isError).toBe(true);
+      expect(res.text.toLowerCase()).toContain("retry");
+      expect(res.text).not.toContain("from A");
+    }
   });
 });
