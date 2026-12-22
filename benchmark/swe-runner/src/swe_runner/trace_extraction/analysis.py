@@ -17,7 +17,7 @@
 import json
 import logging
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -88,10 +88,14 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
 
 
 def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, Path]]:
-    """Count a selected path once per instance, even across overlapping selections."""
-    seen: set[tuple[str, Path]] = set()
     for trace_file in sorted(trace_files):
-        instance_id = trace_file.absolute().parent.name
+        yield trace_file.absolute().parent.name, trace_file
+
+
+def _unique_trace_files(files: Iterable[tuple[str, Path]]) -> Iterator[tuple[str, Path]]:
+    """Count a resolved path once per instance, regardless of how it was selected."""
+    seen: set[tuple[str, Path]] = set()
+    for instance_id, trace_file in files:
         key = (instance_id, trace_file.resolve())
         if key in seen:
             continue
@@ -146,7 +150,7 @@ def analyze_trace_files(
 
     file_iter = _iter_selected_trace_files(trace_files) if trace_files is not None else _iter_trace_files(trace_root)
 
-    for instance_id, trace_file in file_iter:
+    for instance_id, trace_file in _unique_trace_files(file_iter):
         try:
             trace_data = json.loads(trace_file.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:

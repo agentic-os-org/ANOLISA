@@ -104,3 +104,31 @@ def test_overlapping_selections_count_each_trace_once(tmp_path: Path, monkeypatc
     assert summaries[0]["execution_count"] == 2
     assert summaries[0]["avg_input_tokens"] == "20.00"
     assert json.loads(summaries[0]["tool_call_counts"]) == {"read": 2}
+
+
+def test_root_scan_and_explicit_selection_share_trace_identity(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    case.mkdir()
+    for index, tokens in enumerate((10, 30), start=1):
+        (case / f"trace{index}.json").write_text(
+            json.dumps({"session_id": "shared", "total_input_tokens": tokens, "tool_call_counts": {"read": 1}}),
+            encoding="utf-8",
+        )
+    (case / "trace3.json").symlink_to("trace1.json")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "trace1.json").symlink_to(case / "trace1.json")
+
+    scanned = analysis.analyze_trace_files(tmp_path, include_metrics=True)
+    selected = analysis.analyze_trace_files(
+        tmp_path, trace_files=list(tmp_path.glob("*/trace*.json")), include_metrics=True
+    )
+
+    assert scanned == selected
+    rows, summaries = scanned
+    assert len(rows) == 3
+    assert [(row["instance_id"], row["execution_count"], row["avg_input_tokens"]) for row in summaries] == [
+        ("case", 2, "20.00"),
+        ("other", 1, "10.00"),
+    ]
+    assert [json.loads(row["tool_call_counts"]) for row in summaries] == [{"read": 2}, {"read": 1}]
