@@ -138,7 +138,10 @@ an earlier trial cannot supply the answer.
 
 Follow-up turns use the OpenClaw session returned by the preceding turn. This
 also applies when an image prompt opens an HTTP session with a gateway-generated
-ID. If the continuation transcript is missing, the runner reports that failure.
+ID. Each follow-up must create or update the transcript for the returned
+ID (or the requested ID if none is returned). A missing or unchanged
+transcript stops the dialogue with `session_file_missing` before grading.
+The runner never substitutes another recently written file on a follow-up.
 
 On initial and follow-up CLI turns, an explicit abort or error in OpenClaw's
 JSON result fails the trial even if the process exits with code zero. The

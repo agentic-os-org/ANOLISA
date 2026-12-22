@@ -522,7 +522,9 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
 
     # Extract actual session ID and find the session file
     actual_session_id = _extract_session_id_from_result(result_json)
-    session_file = _find_session_file(actual_session_id or session_id, first_turn=before)
+    session_file = _find_session_file(
+        actual_session_id or session_id, before, first_turn=True
+    )
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
@@ -562,17 +564,10 @@ def _extract_session_id_from_result(result_json: dict[str, Any]) -> str:
 
 
 def _find_session_file(
-    session_id: str,
-    agent_id: str | None = None,
-    *,
-    first_turn: SessionSnapshot | None = None,
+    session_id: str, before: SessionSnapshot, *, first_turn: bool = False
 ) -> str:
-    """Only a first turn may fall back to a different transcript."""
-    if first_turn is not None:
-        return first_turn.by_id(session_id) or first_turn.latest()
-    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
-    session_file = Path(sessions_dir) / f"{session_id}.jsonl"
-    return str(session_file) if session_id and session_file.exists() else ""
+    """Require fresh evidence on every turn, with fallback only on the first."""
+    return before.by_id(session_id) or (before.latest() if first_turn else "")
 
 
 def _get_last_assistant_has_tool_calls(session_file: str) -> bool:
@@ -773,6 +768,10 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
         cmd.extend(["--agent", agent_id])
 
     _clear_agent_error()
+    # A previous round already created the target. The gateway may also
+    # return a different ID, so take the snapshot before each continuation.
+    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
+    before = SessionSnapshot(Path(sessions_dir))
     timed_out = False
     with open(result_path, "w") as out, open(err_log, "w") as err:
         proc = subprocess.Popen(cmd, stdout=out, stderr=err,
@@ -808,7 +807,7 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
         return ""
 
     actual_id = _extract_session_id_from_result(result_json)
-    session_file = _find_session_file(actual_id or target_id, agent_id=agent_id)
+    session_file = _find_session_file(actual_id or target_id, before)
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
