@@ -1082,7 +1082,7 @@ def write_private_bytes(target_path, payload):
     _write_private_file(target_path, "wb", lambda fh: fh.write(payload))
 
 
-def write_private_json(target_path, data, *, before_replace=None, allow_nan=True):
+def write_private_json(target_path, data, *, before_replace=None, allow_nan=False):
     """Atomically serialize ``data`` as UTF-8 JSON to ``target_path`` with mode 0600."""
 
     def _dump(fh):
@@ -2104,10 +2104,19 @@ def _describe_json_write_error(exc):
     return "unserializable JSON value"
 
 
+def _load_strict_json(text):
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_nonfinite,
+        parse_float=_finite_float,
+    )
+
+
 def clear_read_only_operator_pairings(args):
     path = paired_devices_path(args)
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = _load_strict_json(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return
     if not isinstance(data, dict):
@@ -2144,7 +2153,7 @@ def clear_read_only_operator_pairings(args):
 def cached_operator_has_write_scope(args):
     path = device_auth_path(args)
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = _load_strict_json(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return False
     if not isinstance(data, dict):
@@ -2180,7 +2189,7 @@ def clear_cached_operator_device_auth(args):
     except OSError:
         return
     try:
-        data = json.loads(raw.decode("utf-8-sig"))
+        data = _load_strict_json(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         _backup_and_remove_unreadable_device_auth(path, raw)
         return
