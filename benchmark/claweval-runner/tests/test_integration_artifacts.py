@@ -115,6 +115,14 @@ def _write_batch(run, results, summary, task_id="T001"):
     ("results", "summary", "trials", "exit_code"),
     [
         ([{"task_id": "T001", "trials": [{}]}], {"pass_hat_1": 1}, 1, 0),
+        ([{"task_id": "T001", "trials": []}, {"task_id": "T001", "trials": [{}]}],
+         {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [None]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": True}]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 0}]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 1}, {"trial": 1}]}], {"pass_hat_2": 1}, 2, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 1}, {}]}], {"pass_hat_2": 1}, 2, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 2}, {"trial": 1}]}], {"pass_hat_2": 1}, 2, 0),
         (None, {"pass_hat_1": 1}, 1, 1),
         ([{"task_id": "T001", "trials": [{}]}], None, 1, 1),
         (None, None, 1, 1),
@@ -133,6 +141,14 @@ def test_integration_exit_for_batch_artifacts(tmp_path, monkeypatch, results, su
         _write_batch(tmp_path / "traces" / "openclaw_current", results, summary)
 
     assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=trials) == exit_code
+
+
+def test_native_batch_accepts_unnumbered_success_and_zero_based_error(tmp_path, monkeypatch):
+    def produce(command):
+        rows = [{"task_id": "T001", "trials": [{"trial": 0, "error": "timeout"}, {}]}]
+        _write_batch(tmp_path / "traces" / "native", rows, {"pass_hat_2": 0})
+
+    assert _run_cli(tmp_path, monkeypatch, "native", produce, trials=2) == 0
 
 
 RESULTS = [{"task_id": "T001", "trials": [{}]}]
