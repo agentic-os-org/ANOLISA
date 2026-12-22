@@ -72,6 +72,20 @@ mod java_application_argument_regressions {
     }
 
     #[test]
+    fn empty_class_path_still_occupies_one_java_argument() {
+        for option in ["-cp", "-classpath", "--class-path"] {
+            let client = format!("/usr/bin/java\0{option}\0\0Report\0kafka\0");
+            let broker = format!("java\0{option}\0\0kafka.Kafka\0elasticsearch\0");
+            assert_eq!(runtime_service_from_cmdline(&client), None, "{client:?}");
+            assert_eq!(
+                runtime_service_from_cmdline(&broker),
+                Some("kafka"),
+                "{broker:?}"
+            );
+        }
+    }
+
+    #[test]
     fn java_options_argument_file_does_not_hide_the_entrypoint() {
         for cmdline in [
             "java\0@/tmp/jvm-options.txt\0kafka.Kafka",
@@ -2387,12 +2401,19 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
     // Java exposes one entrypoint; retain the existing candidate scan for
     // other runtimes whose launch contracts differ.
     let mut candidates: Vec<&str> = Vec::new();
-    let nonempty: fn(&&str) -> bool = |value| !value.is_empty();
-    let mut args = cmdline.split('\0').filter(nonempty);
-    let is_java = args
-        .clone()
+    // An empty Java class path is still the operand of -cp. Dropping it
+    // consumes the main class instead and promotes an application argument
+    // to the entrypoint. Keep the legacy scan for other runtimes and @files.
+    let arguments = |keep_empty: bool| {
+        cmdline
+            .split_terminator('\0')
+            .skip_while(|arg| arg.is_empty())
+            .filter(move |arg| keep_empty || !arg.is_empty())
+    };
+    let is_java = arguments(false)
         .next()
         .is_some_and(|program| program.rsplit('/').next() == Some("java"));
+    let mut args = arguments(is_java);
     if is_java {
         let _ = args.next();
     }
@@ -2409,7 +2430,7 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
             // on the command line. Preserve the old scan instead of guessing.
             bound_java_entrypoint = false;
             candidates.clear();
-            args = cmdline.split('\0').filter(nonempty);
+            args = arguments(false);
             continue;
         } else if bound_java_entrypoint && arg.starts_with("-D") {
             // An application started by a generic launcher carries its identity
@@ -2422,7 +2443,7 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
                 if bound_java_entrypoint && argument_files_enabled && is_argument_file(entrypoint) {
                     bound_java_entrypoint = false;
                     candidates.clear();
-                    args = cmdline.split('\0').filter(nonempty);
+                    args = arguments(false);
                     continue;
                 }
                 candidates.push(entrypoint);
@@ -2457,7 +2478,7 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
                 if bound_java_entrypoint && argument_files_enabled && is_argument_file(value) {
                     bound_java_entrypoint = false;
                     candidates.clear();
-                    args = cmdline.split('\0').filter(nonempty);
+                    args = arguments(false);
                 }
             }
         } else if !arg.starts_with('-') {
