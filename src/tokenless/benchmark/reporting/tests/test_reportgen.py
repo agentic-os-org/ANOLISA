@@ -415,6 +415,73 @@ def test_l2_rejects_conflicting_inline_and_referenced_text(tmp_path, capsys, fie
     assert not output.exists()
 
 
+@pytest.mark.parametrize(
+    ("extra", "missing"),
+    [
+        (
+            {
+                "sample_id": "skipped",
+                "domain": "unclassified",
+                "entry": None,
+                "disposition": "no-entry",
+            },
+            "当前规则不适用",
+        ),
+        ({"case": {"id": "skipped"}, "mechanism": None}, "未记录/不适用"),
+    ],
+)
+def test_l1_null_operation_keeps_valid_rows_and_both_reports(tmp_path, extra, missing):
+    path = data(tmp_path)["l1"]
+    doc = json.loads(path.read_text())
+    doc["rows"][0]["mechanism"] = "json_cleanup"
+    doc["rows"].append({**extra, "input": "c d", "tokens_before": 2, "tokens_after": None})
+    save(path, doc)
+
+    out = tmp_path / "reports"
+    assert main(["--l1", str(path), "--out", str(out)]) == 0
+    for name in ("tokenless-report_zh.md", "comparison-report_zh.md"):
+        text = (out / name).read_text(encoding="utf-8")
+        assert "10→5 | 50.0%" in text and "结构化文本格式整理" in text
+        assert "c d" not in text and "skipped" not in text
+        if name.startswith("comparison") or "case" in extra:
+            row = next(line for line in text.splitlines() if "2→未知" in line)
+            assert "2→未知 | 未测/不适用" in row and missing in row
+            if "entry" in extra:
+                assert "尚未分类的内容" in row
+            assert "原测量未提供已知处理标记" in row
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, "unknown"),
+        ({"mechanism": None, "entry": None}, "unknown"),
+        ({"entry": "json_cleanup"}, "json_cleanup"),
+        ({"mechanism": None, "entry": "json_cleanup"}, "json_cleanup"),
+        ({"mechanism": "json_cleanup", "entry": "other"}, "json_cleanup"),
+    ],
+)
+def test_l1_operation_precedence(tmp_path, fields, expected):
+    path = save(tmp_path / "rows.json", {"rows": [{"sample_id": "x", **fields}]})
+    assert l1(path)[0].mechanism == expected
+
+
+@pytest.mark.parametrize("field", ["entry", "mechanism"])
+@pytest.mark.parametrize("value", [5, {}, [], "", True])
+def test_l1_rejects_invalid_operations(tmp_path, capsys, field, value):
+    row = {"sample_id": "private-row", "entry": "json_cleanup"}
+    row[field] = value
+    path = save(tmp_path / "rows.json", {"rows": [row]})
+    with pytest.raises(ReportError, match="L1 行 0.*mechanism"):
+        l1(path)
+
+    out = tmp_path / "reports"
+    assert main(["--l1", str(path), "--out", str(out)]) == 2
+    error = capsys.readouterr().err
+    assert "L1 行 0" in error and "mechanism" in error
+    assert "private-row" not in error and not out.exists()
+
+
 def test_group_labels_expose_dataset_and_tokenizer_without_raw_names(tmp_path):
     from reportgen.privacy import anonymous
 
