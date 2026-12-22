@@ -20,27 +20,66 @@ from test_source_mutation import start_aw_service, stop_service, read_provider_l
 
 
 class AcpTests(unittest.TestCase):
-    def test_response_requires_an_aw_request_id(self) -> None:
-        options = [
+    def setUp(self) -> None:
+        self.options = [
             {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
             {"optionId": "no", "name": "Reject", "kind": "reject_once"},
         ]
+
+    def test_response_requires_an_aw_request_id(self) -> None:
         response = {"outcome": {"outcome": "cancelled"}}
         for key in ("", " ", "a b", "a\n", "a\x7f", "é", "x" * 129, 1, None):
             with (
                 self.subTest(key=key),
                 self.assertRaisesRegex(AwError, "invalid_acp_permission"),
             ):
-                resolve_acp_permission_response(key, options, response)
+                resolve_acp_permission_response(key, self.options, response)
         for key in ("req-1", "!", "~" * 128):
             self.assertEqual(
-                resolve_acp_permission_response(key, options, response),
+                resolve_acp_permission_response(key, self.options, response),
                 {
                     "version": "aw-approval/v1alpha1",
                     "requestId": key,
                     "decision": "cancelled",
                 },
             )
+
+    def test_malformed_options_raise_typed_errors(self) -> None:
+        response = {"outcome": {"outcome": "cancelled"}}
+        for options in (
+            None,
+            123,
+            True,
+            "ab",
+            {"a": 1, "b": 2},
+            tuple(self.options),
+            [],
+            [self.options[0]],
+            [*self.options, self.options[0]],
+        ):
+            with self.subTest(native_options=options):
+                with self.assertRaises(AwError) as error:
+                    SingleUseAcpOptions.from_native(options)
+                self.assertEqual(error.exception.code, "invalid_acp_permission")
+            with self.subTest(offered_options=options):
+                with self.assertRaises(AwError) as error:
+                    resolve_acp_permission_response("req-1", options, response)
+                self.assertEqual(error.exception.code, "invalid_acp_permission")
+
+    def test_response_and_outcome_must_be_objects(self) -> None:
+        for response in (
+            None,
+            123,
+            "cancelled",
+            [],
+            {"outcome": None},
+            {"outcome": "cancelled"},
+            {"outcome": []},
+        ):
+            with self.subTest(response=response):
+                with self.assertRaises(AwError) as error:
+                    resolve_acp_permission_response("req-1", self.options, response)
+                self.assertEqual(error.exception.code, "invalid_acp_permission")
 
     def test_lossless_and_single_use(self):
         snapshot = '{"n":9007199254740993,"f":1.0000000000000001}'

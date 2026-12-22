@@ -64,6 +64,8 @@ class SingleUseAcpOptions:
 
     @classmethod
     def from_native(cls, options: list[dict]) -> "SingleUseAcpOptions":
+        if not isinstance(options, list):
+            raise AwError("invalid_acp_permission")
         seen, choices = set(), {}
         for option in options:
             if not isinstance(option, dict):
@@ -99,6 +101,7 @@ def resolve_acp_permission_response(
     if (
         not isinstance(request_id, str)
         or not re.fullmatch(r"[!-~]{1,128}", request_id)
+        or not isinstance(offered_options, list)
         or len(offered_options) != 2
         or not isinstance(response, dict)
         or set(response) - {"outcome", "_meta"}
