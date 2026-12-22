@@ -542,7 +542,7 @@ def test_initial_prompt_matches_harbor_workdir(
     )
     monkeypatch.setattr(agent, "_detect_harbor_container", AsyncMock(return_value="cid"))
     monkeypatch.setattr(agent, "_validate_docker_container", AsyncMock())
-    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd: (0, "", ""))
+    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd, env, cancelled: (0, "", ""))
     image, directory = [
         types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(value, b"")))
         for value in (b"fixture-image\n", b"/image-default\n")
@@ -644,7 +644,7 @@ def test_setup_produces_valid_cli_profile(
     env = types.SimpleNamespace(environment_name="task__abc", session_id=session)
     detect = AsyncMock(return_value="container")
     monkeypatch.setattr(agent, "_detect_harbor_container", detect)
-    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd: (0, "", ""))
+    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd, env, cancelled: (0, "", ""))
     monkeypatch.setattr(agent, "_validate_docker_container", AsyncMock())
     monkeypatch.setattr(agent, "_setup_container_info", AsyncMock())
 

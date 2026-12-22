@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -33,12 +34,12 @@ def _agent(runner: Any) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("retry", "cancel_again"),
-    [(False, False), (True, False), (False, True)],
-    ids=["initial", "retry", "repeated-cancel"],
+    ("retry", "cancel_again", "setup"),
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
+    ids=["initial", "retry", "repeated-cancel", "setup"],
 )
 def test_cancellation_stops_openclaw_before_returning(
-    runner: Any, tmp_path: Path, retry: bool, cancel_again: bool
+    runner: Any, tmp_path: Path, retry: bool, cancel_again: bool, setup: bool
 ) -> None:
     agent = _agent(runner)
     run = agent._sync_run_openclaw
@@ -62,6 +63,8 @@ while not (root / "released").exists() and time.monotonic() < deadline:
     def invoke(cmd: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
         nonlocal calls
         calls += 1
+        if setup:
+            assert cmd == ["openclaw", "--version"]
         if retry and calls == 1:
             return -9, "", "no stdout for 1s (likely API hang)"
         try:
@@ -72,7 +75,11 @@ while not (root / "released").exists() and time.monotonic() < deadline:
     agent._sync_run_openclaw = invoke
 
     async def trial() -> None:
-        task = asyncio.create_task(agent.run("fixture", object(), SimpleNamespace()))
+        if setup:
+            agent._detect_harbor_container = AsyncMock(return_value="fixture")
+            task = asyncio.create_task(agent.setup(SimpleNamespace(environment_name="fixture")))
+        else:
+            task = asyncio.create_task(agent.run("fixture", object(), SimpleNamespace()))
         try:
             for _ in range(400):
                 if (tmp_path / "ready").exists():

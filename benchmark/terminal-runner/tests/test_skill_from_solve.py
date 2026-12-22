@@ -115,7 +115,7 @@ def test_setup_keeps_double_underscore_in_task_hint(
     monkeypatch.setattr(agent, "_detect_harbor_container", AsyncMock(return_value="cid"))
     monkeypatch.setattr(agent, "_validate_docker_container", AsyncMock())
     monkeypatch.setattr(agent, "_setup_container_info", AsyncMock())
-    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd: (0, "", ""))
+    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd, env, cancelled: (0, "", ""))
 
     asyncio.run(agent.setup(env))
 
