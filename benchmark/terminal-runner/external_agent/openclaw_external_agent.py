@@ -667,9 +667,7 @@ class OpenClawExternalAgent(BaseAgent):
 
         self._harbor_container_id = container_id
 
-        returncode, stdout, stderr = await asyncio.get_event_loop().run_in_executor(
-            None, self._sync_run_openclaw, ["openclaw", "--version"]
-        )
+        returncode, stdout, stderr = await self._run_openclaw(["openclaw", "--version"], {})
         if returncode != 0:
             raise RuntimeError(
                 "openclaw not available on host\n"
