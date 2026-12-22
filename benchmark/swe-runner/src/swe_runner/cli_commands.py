@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from swe_runner.agents import agent_supports_run_option
 from swe_runner.common.logging_config import setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, OutputConfig, Settings
@@ -43,6 +45,19 @@ HEADROOM_RUN_OPTION = "headroom"
 
 class CommandUsageError(ValueError):
     """Raised when CLI arguments are valid Typer values but invalid together."""
+
+
+def _format_settings_validation_error(exc: ValidationError) -> str:
+    """Format the first Pydantic settings validation error using CLI flag names."""
+    errors = exc.errors(include_url=False)
+    if not errors:
+        return str(exc)
+    first = errors[0]
+    loc = first.get("loc", ())
+    field = str(loc[-1]) if loc else ""
+    option = "--agent" if field == "name" else (f"--{field.replace('_', '-')}" if field else "")
+    message = str(first.get("msg", exc))
+    return f"Invalid {option}: {message}" if option else message
 
 
 @dataclass(frozen=True)
@@ -179,32 +194,35 @@ def build_run_settings(
         instance_ids = [item.strip() for item in instance_id.split(",")]
         if not all(instance_ids):
             raise CommandUsageError("--instance-id cannot contain an empty ID")
-    return Settings(
-        agent=AgentConfig(
-            name=agent,
-            timeout=timeout,
-            step_limit=step_limit,
-            workers=workers,
-            docker_pull_registry=docker_pull_registry,
-            use_skill=use_skill,
-            skills_dir=skills_dir,
-            tokenless=tokenless,
-            headroom=headroom,
-            per_case_prompt=per_case_prompt,
-            prompts_dir=prompts_dir,
-            base_config=base_config,
-            temperature=temperature,
-            seed=seed,
-        ),
-        dataset=DatasetConfig(
-            subset=subset,
-            split=split,
-            filter_regex=filter_regex,
-            slice_range=slice_range,
-            instance_ids=instance_ids,
-        ),
-        output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
-    )
+    try:
+        return Settings(
+            agent=AgentConfig(
+                name=agent,
+                timeout=timeout,
+                step_limit=step_limit,
+                workers=workers,
+                docker_pull_registry=docker_pull_registry,
+                use_skill=use_skill,
+                skills_dir=skills_dir,
+                tokenless=tokenless,
+                headroom=headroom,
+                per_case_prompt=per_case_prompt,
+                prompts_dir=prompts_dir,
+                base_config=base_config,
+                temperature=temperature,
+                seed=seed,
+            ),
+            dataset=DatasetConfig(
+                subset=subset,
+                split=split,
+                filter_regex=filter_regex,
+                slice_range=slice_range,
+                instance_ids=instance_ids,
+            ),
+            output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
+        )
+    except ValidationError as exc:
+        raise CommandUsageError(_format_settings_validation_error(exc)) from exc
 
 
 def evaluate_patches_command(
