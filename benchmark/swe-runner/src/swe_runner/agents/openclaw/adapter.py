@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import shutil
+import stat
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from swe_runner.agents import AgentAdapter, PreparedAgentRun, register_agent
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
@@ -58,18 +61,61 @@ logger = logging.getLogger(__name__)
 _DEFAULT_LOCAL_AGENT_ID = "swebench"
 
 
+def _make_path_writable(target: Path, root_abs: str, repaired: set[str]) -> bool:
+    """Restore owner permissions for a non-symlink entry inside *root_abs*."""
+    target_abs = os.path.abspath(target)
+    if target_abs in repaired:
+        return False
+    try:
+        if os.path.commonpath([root_abs, target_abs]) != root_abs or target.is_symlink() or target.is_junction():
+            return False
+        mode = os.lstat(target).st_mode
+        current = stat.S_IMODE(mode)
+        new_mode = current | (stat.S_IRWXU if stat.S_ISDIR(mode) else (stat.S_IRUSR | stat.S_IWUSR))
+        if new_mode == current:
+            return False
+        os.chmod(target, new_mode)
+    except (OSError, ValueError):
+        return False
+    repaired.add(target_abs)
+    return True
+
+
 def clean_openclaw_workspace_root(workspace_root: Path) -> None:
     """Remove stale OpenClaw workspace state (directory, file, symlink, or junction)."""
-    if (
-        workspace_root.is_symlink()
-        or workspace_root.is_junction()
-        or (workspace_root.exists() and not workspace_root.is_dir())
-    ):
+    is_link = workspace_root.is_symlink() or workspace_root.is_junction()
+    if is_link or (workspace_root.exists() and not workspace_root.is_dir()):
         with contextlib.suppress(OSError):
-            workspace_root.unlink()
+            try:
+                workspace_root.unlink()
+            except PermissionError:
+                if not is_link:
+                    os.chmod(workspace_root, stat.S_IRUSR | stat.S_IWUSR)
+                    workspace_root.unlink()
         return
-    if workspace_root.exists():
-        shutil.rmtree(workspace_root, ignore_errors=True)
+    if not workspace_root.exists():
+        return
+
+    root_abs, repaired_paths = os.path.abspath(workspace_root), set[str]()
+    while workspace_root.exists():
+        repaired = False
+
+        def _onexc(func: Callable[..., Any], raw_path: str, exc: BaseException) -> None:
+            nonlocal repaired
+            if not isinstance(exc, PermissionError):
+                return
+            target = Path(os.fsdecode(raw_path))
+            if _make_path_writable(target.parent, root_abs, repaired_paths) | _make_path_writable(
+                target, root_abs, repaired_paths
+            ):
+                repaired = True
+                if func in (os.unlink, os.remove, os.rmdir):
+                    with contextlib.suppress(OSError):
+                        func(raw_path)
+
+        shutil.rmtree(workspace_root, onexc=_onexc)
+        if not repaired:
+            break
 
 
 def _agent_id_from_model(model: str) -> str:
