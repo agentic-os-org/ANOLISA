@@ -162,6 +162,8 @@ pub struct DaemonState {
     /// Serializes manifest snapshots and writes across different workspaces.
     manifest_save_lock: Mutex<()>,
     pub(crate) pending_writes: crate::pending_writes::WriteDrain,
+    #[cfg(test)]
+    pub(crate) policy_commit_ready: Notify,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -293,6 +295,8 @@ impl DaemonState {
             init_lock: Arc::new(Mutex::new(())),
             manifest_save_lock: Mutex::new(()),
             pending_writes: crate::pending_writes::WriteDrain::new(),
+            #[cfg(test)]
+            policy_commit_ready: Notify::new(),
         }
     }
 
