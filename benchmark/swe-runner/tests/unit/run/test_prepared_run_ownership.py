@@ -182,3 +182,81 @@ def test_secondary_callback_interrupt_still_releases_remaining_resource(
     assert adapter.cleanup_calls == ["container", "work_dir"]
     assert adapter.prepared.cleanup_callbacks == []
     assert not adapter.work_dir.exists()
+
+
+@pytest.mark.parametrize("interrupt_type", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("diagnostic_fails", [False, True])
+def test_normal_finalization_cleanup_interrupt_releases_remaining_resources(
+    tmp_path: Path,
+    interrupt_type: type[BaseException],
+    diagnostic_fails: bool,
+) -> None:
+    interrupt = interrupt_type("cleanup interrupted")
+    adapter = FixtureAdapter(tmp_path / "workspace")
+
+    def release_container() -> None:
+        adapter.cleanup_calls.append("container")
+        raise interrupt
+
+    adapter.prepared.cleanup_callbacks = [adapter.release_work_dir, release_container]
+    with (
+        patch(
+            "swe_runner.agents.lifecycle.logger.exception",
+            side_effect=OSError("diagnostic failed") if diagnostic_fails else None,
+        ),
+        patch(
+            "swe_runner.run.execution.finalization.patches.extract_patch",
+            return_value="diff --git a/file b/file\nfixture patch\n",
+        ),
+        pytest.raises(interrupt_type) as raised,
+    ):
+        run_instance(adapter, Settings(), adapter.instance, tmp_path / "output")
+    assert raised.value is interrupt
+    assert adapter.cleanup_calls == ["container", "work_dir"]
+    assert adapter.prepared.cleanup_callbacks == []
+    assert not adapter.work_dir.exists()
+
+
+def test_cleanup_preserves_first_interrupt_and_drains_remaining_callbacks(tmp_path: Path) -> None:
+    first = KeyboardInterrupt("first interrupt")
+    adapter = FixtureAdapter(tmp_path / "workspace")
+
+    def release_container() -> None:
+        adapter.cleanup_calls.append("container")
+        raise first
+
+    def remove_profile_link() -> None:
+        adapter.cleanup_calls.append("profile_link")
+        raise SystemExit("second interrupt")
+
+    adapter.prepared.cleanup_callbacks = [adapter.release_work_dir, remove_profile_link, release_container]
+    with pytest.raises(KeyboardInterrupt) as raised:
+        adapter.prepared.cleanup()
+    assert raised.value is first
+    assert adapter.cleanup_calls == ["container", "profile_link", "work_dir"]
+    assert adapter.prepared.cleanup_callbacks == []
+    assert not adapter.work_dir.exists()
+
+
+@pytest.mark.parametrize("log_error", [OSError("log failed"), KeyboardInterrupt("log interrupted")])
+def test_cleanup_continues_after_callback_error_when_diagnostic_logging_fails(
+    tmp_path: Path,
+    log_error: BaseException,
+) -> None:
+    adapter = FixtureAdapter(tmp_path / "workspace")
+
+    def failing_container() -> None:
+        adapter.cleanup_calls.append("container")
+        raise RuntimeError("docker rm failed")
+
+    adapter.prepared.cleanup_callbacks = [adapter.release_work_dir, failing_container]
+    with patch("swe_runner.agents.lifecycle.logger.exception", side_effect=log_error):
+        if isinstance(log_error, KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt) as raised:
+                adapter.prepared.cleanup()
+            assert raised.value is log_error
+        else:
+            adapter.prepared.cleanup()
+    assert adapter.cleanup_calls == ["container", "work_dir"]
+    assert adapter.prepared.cleanup_callbacks == []
+    assert not adapter.work_dir.exists()
