@@ -201,6 +201,113 @@ def test_load_grading_result_skips_non_object_jsonl_lines(tmp_path: Path) -> Non
         report_evidence.load_grading_result(str(malformed))
 
 
+def test_index_report_tasks_enforces_symlink_containment(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_yaml = outside / "task.yaml"
+    outside_yaml.write_text(
+        "task_id: keep\ntask_name: LEAKED\n", encoding="utf-8"
+    )
+
+    good = tasks_dir / "good"
+    good.mkdir()
+    (good / "task.yaml").write_text(
+        "task_id: keep\ntask_name: Valid\n", encoding="utf-8"
+    )
+
+    linked_dir = tasks_dir / "linked_dir"
+    linked_dir.symlink_to(outside)
+
+    linked_file_dir = tasks_dir / "linked_file"
+    linked_file_dir.mkdir()
+    (linked_file_dir / "task.yaml").symlink_to(outside_yaml)
+
+    dangling_dir = tasks_dir / "dangling_file"
+    dangling_dir.mkdir()
+    (dangling_dir / "task.yaml").symlink_to(outside / "missing.yaml")
+
+    outside_empty = tmp_path / "outside_empty"
+    outside_empty.mkdir()
+    outside_secret = tmp_path / "secret.txt"
+    outside_secret.write_text("secret\n", encoding="utf-8")
+
+    (tasks_dir / "dangling_dir").symlink_to(tmp_path / "missing_outside_dir")
+    (tasks_dir / "linked_empty").symlink_to(outside_empty)
+    (tasks_dir / "linked_to_file").symlink_to(outside_secret)
+    (tasks_dir / "cyc_dir").symlink_to(tasks_dir / "cyc_dir")
+    cyc_yaml = tasks_dir / "cyc_yaml"
+    cyc_yaml.mkdir()
+    (cyc_yaml / "task.yaml").symlink_to(cyc_yaml / "task.yaml")
+    (tasks_dir / "README.md").write_text("ignored\n", encoding="utf-8")
+    spaced = tasks_dir / "renamed "
+    spaced.mkdir()
+    (spaced / "task.yaml").write_text(
+        "task_id: spaced_keep\ntask_name: Spaced\n", encoding="utf-8"
+    )
+
+    # Unselected escaping/cyclic siblings are ignored without opening external
+    # files, while renamed directories with valid manifests still index.
+    indexed = report_evidence.index_report_tasks(
+        str(tasks_dir), {"keep", "spaced_keep"}
+    )
+    assert indexed == {
+        "keep": report_evidence.project_task(
+            "keep", {"task_id": "keep", "task_name": "Valid"}
+        ),
+        "spaced_keep": report_evidence.project_task(
+            "spaced_keep", {"task_id": "spaced_keep", "task_name": "Spaced"}
+        ),
+    }
+
+    for bad_dir in ("linked_dir", "dangling_dir", "linked_empty", "linked_to_file"):
+        with pytest.raises(ValueError, match="escapes tasks directory"):
+            report_evidence.index_report_tasks(str(tasks_dir), {bad_dir})
+
+    with pytest.raises(ValueError, match="escapes task directory"):
+        report_evidence.index_report_tasks(str(tasks_dir), {"linked_file"})
+
+    with pytest.raises(ValueError, match="escapes task directory"):
+        report_evidence.index_report_tasks(str(tasks_dir), {"dangling_file"})
+
+    for cyc in ("cyc_dir", "cyc_yaml"):
+        with pytest.raises((ValueError, OSError)):
+            report_evidence.index_report_tasks(str(tasks_dir), {cyc})
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="mkfifo requires POSIX")
+def test_report_task_loaders_skip_non_regular_manifests(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+
+    good = tasks_dir / "good"
+    good.mkdir()
+    (good / "task.yaml").write_text(
+        "task_id: keep\ntask_name: Valid\n", encoding="utf-8"
+    )
+
+    dir_manifest = tasks_dir / "dir_manifest"
+    dir_manifest.mkdir()
+    (dir_manifest / "task.yaml").mkdir()
+
+    fifo_manifest = tasks_dir / "fifo_manifest"
+    fifo_manifest.mkdir()
+    os.mkfifo(fifo_manifest / "task.yaml")
+
+    indexed = report_evidence.index_report_tasks(
+        str(tasks_dir), {"keep", "dir_manifest", "fifo_manifest"}
+    )
+    assert list(indexed) == ["keep"]
+    assert indexed["keep"]["task_name"] == "Valid"
+
+    for task_id in ("dir_manifest", "fifo_manifest"):
+        assert report_evidence.load_task_info(task_id, str(tasks_dir)) == {
+            "task_id": task_id,
+            "error": "task.yaml not found",
+        }
+
+
 def test_index_report_tasks_handles_oserror_by_selection(tmp_path: Path) -> None:
     good = tmp_path / "good"
     good.mkdir()

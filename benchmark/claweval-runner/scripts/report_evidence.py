@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -46,22 +47,56 @@ def _validate_task_id(task_id: str) -> str:
     return task_id
 
 
+def _resolve_task_manifest(
+    task_id: str,
+    tasks_dir: str,
+    *,
+    resolved_root: Path | None = None,
+    validate_id: bool = True,
+) -> Path | None:
+    """Validate task containment and return a regular manifest path if present."""
+    clean_id = _validate_task_id(task_id) if validate_id else task_id
+    root = Path(tasks_dir)
+    if resolved_root is None:
+        resolved_root = root.resolve()
+    candidate_dir = root / clean_id
+    try:
+        resolved_dir = candidate_dir.resolve()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"Symlink loop while resolving task directory for {task_id!r}"
+        ) from exc
+    if resolved_dir.parent != resolved_root:
+        raise ValueError(
+            f"Task directory for {task_id!r} escapes tasks directory {tasks_dir}"
+        )
+    yaml_path = candidate_dir / "task.yaml"
+    try:
+        resolved_yaml = yaml_path.resolve()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"Symlink loop while resolving task manifest for {task_id!r}"
+        ) from exc
+    if resolved_yaml.parent != resolved_dir:
+        raise ValueError(
+            f"Task manifest for {task_id!r} escapes task directory {candidate_dir}"
+        )
+    try:
+        mode = yaml_path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(mode):
+        return None
+    return yaml_path
+
+
 def load_task_info(task_id: str, tasks_dir: str, *, selected: dict | None = None) -> dict[str, Any]:
     """Project task metadata while retaining the reports' fallback and limits."""
     if selected is not None:
         return selected.get(task_id, {"task_id": task_id, "error": "task.yaml not found"})
-    clean_id = _validate_task_id(task_id)
-    root = Path(tasks_dir)
-    resolved_root = root.resolve()
-    candidate_dir = root / clean_id
-    resolved_dir = candidate_dir.resolve()
-    if resolved_dir.parent != resolved_root:
-        raise ValueError(f"Task directory for {task_id!r} escapes tasks directory {tasks_dir}")
-    yaml_path = candidate_dir / "task.yaml"
-    if not yaml_path.is_file():
+    yaml_path = _resolve_task_manifest(task_id, tasks_dir)
+    if yaml_path is None:
         return {"task_id": task_id, "error": "task.yaml not found"}
-    if yaml_path.resolve().parent != resolved_dir:
-        raise ValueError(f"Task manifest for {task_id!r} escapes task directory {candidate_dir}")
     with yaml_path.open(encoding="utf-8") as file:
         data = yaml.safe_load(file)
     if not isinstance(data, dict):
@@ -72,17 +107,41 @@ def load_task_info(task_id: str, tasks_dir: str, *, selected: dict | None = None
 def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
     """Index selected task definitions by the same declared ID used by the runner."""
     selected = {}
-    for path in sorted(Path(tasks_dir).glob("*/task.yaml")):
+    root = Path(tasks_dir)
+    if not root.is_dir():
+        return selected
+    resolved_root = root.resolve()
+    for entry in sorted(root.iterdir()):
+        dir_name = entry.name
         try:
-            with path.open(encoding="utf-8") as stream:
+            if not entry.is_symlink():
+                if not entry.is_dir():
+                    continue
+                candidate_manifest = entry / "task.yaml"
+                # Check is_symlink() before exists() so dangling symlinks are
+                # still validated on Python 3.11 (where glob skips them).
+                if (
+                    not candidate_manifest.is_symlink()
+                    and not candidate_manifest.exists()
+                ):
+                    continue
+            manifest_path = _resolve_task_manifest(
+                dir_name,
+                tasks_dir,
+                resolved_root=resolved_root,
+                validate_id=False,
+            )
+            if manifest_path is None:
+                continue
+            with manifest_path.open(encoding="utf-8") as stream:
                 data = yaml.safe_load(stream)
-        except (yaml.YAMLError, UnicodeDecodeError, OSError):
-            if path.parent.name in task_ids:
+        except (ValueError, RuntimeError, yaml.YAMLError, UnicodeDecodeError, OSError):
+            if dir_name in task_ids:
                 raise
             continue
         if not isinstance(data, dict):
             continue
-        task_id = data.get("task_id", path.parent.name)
+        task_id = data.get("task_id", dir_name)
         if isinstance(task_id, str) and task_id in task_ids:
             if task_id in selected:
                 raise ValueError(f"Multiple task definitions declare {task_id!r}")
