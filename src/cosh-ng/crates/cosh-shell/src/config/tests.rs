@@ -8,7 +8,7 @@ use super::hook_feedback::{
 };
 use super::language::{language_setting_from_config_content, write_language_config_to_path};
 use super::load::{
-    config_read_file_path_for_home, copilot_shell_cosh_dir_at, load_config_file_into,
+    config_read_file_path_for_home, load_config_file_into,
     parse_recommendations_environment_override,
 };
 use super::parse::{parse_simple_config, parse_toml_config};
@@ -151,27 +151,6 @@ fn config_read_path_ignores_legacy_cosh_config() {
     );
 
     let _ = std::fs::remove_dir_all(&home);
-}
-
-#[test]
-fn copilot_shell_cosh_dir_follows_cosh_home_and_falls_back_to_home() {
-    let home = PathBuf::from("/tmp/cosh-shell-home");
-    assert_eq!(
-        copilot_shell_cosh_dir_at(
-            Some(std::ffi::OsStr::new("/tmp/cosh-home")),
-            Some(home.clone())
-        ),
-        Some(PathBuf::from("/tmp/cosh-home/cosh"))
-    );
-    assert_eq!(
-        copilot_shell_cosh_dir_at(Some(std::ffi::OsStr::new("")), Some(home.clone())),
-        Some(home.join(".copilot-shell/cosh"))
-    );
-    assert_eq!(
-        copilot_shell_cosh_dir_at(None, Some(home.clone())),
-        Some(home.join(".copilot-shell/cosh"))
-    );
-    assert_eq!(copilot_shell_cosh_dir_at(None, None), None);
 }
 
 #[test]
