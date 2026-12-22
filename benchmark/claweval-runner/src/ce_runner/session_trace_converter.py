@@ -226,13 +226,27 @@ def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
     return _shift_url(audit_url, port_offset)
 
 
+class RequiredAuditError(RuntimeError):
+    """A mock service could not provide evidence for a required action."""
+
+
 def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     """Fetch audit data from all mock services declared in task.yaml.
 
     When running in batch mode, mock services are started with port offsets
     (e.g. port 9100 → 9100 + offset).  Pass the same *port_offset* here so
-    the converter hits the correct audit endpoint.
+    the converter hits the correct audit endpoint. Raise RequiredAuditError
+    when a live request fails for a service with a required action.
     """
+    # ExpectedAction.required defaults to True in claw-eval. A service can
+    # supply evidence for both optional and required actions.
+    required = {
+        action["service"]
+        for action in task.get("expected_actions") or []
+        if isinstance(action, dict)
+        and isinstance(action.get("service"), str)
+        and action.get("required", True)
+    }
     audit_data = {}
     services = task.get("services") or []
 
@@ -246,9 +260,24 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
         try:
             resp = httpx.get(audit_url, timeout=10)
             resp.raise_for_status()
-            audit_data[svc_name] = resp.json()
+            snapshot = resp.json()
         except Exception as e:
-            print(f"[converter] WARN: Failed to fetch audit from {audit_url}: {e}", file=sys.stderr)
+            if svc_name in required:
+                reason = (
+                    f"HTTP {e.response.status_code}"
+                    if isinstance(e, httpx.HTTPStatusError)
+                    else type(e).__name__
+                )
+                raise RequiredAuditError(f"audit {svc_name} failed ({reason})") from e
+            print(
+                f"[converter] WARN: Failed to fetch audit from {audit_url}: {e}",
+                file=sys.stderr,
+            )
+            continue
+
+        if svc_name in required and not isinstance(snapshot, dict):
+            raise RequiredAuditError(f"audit {svc_name} expected a JSON object")
+        audit_data[svc_name] = snapshot
 
     return audit_data
 

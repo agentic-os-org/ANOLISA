@@ -18,6 +18,7 @@ def _run_sandbox(
     *,
     cli_error: str = "",
     audit_status: int = 200,
+    required: bool | None = None,
 ) -> tuple[dict, list[str]]:
     from ce_runner import infra as infra_mod
     from ce_runner import sandbox as sandbox_mod
@@ -32,6 +33,12 @@ def _run_sandbox(
         "    reset_endpoint: http://localhost:9101/calendar/reset\n",
         encoding="utf-8",
     )
+    if required is not None:
+        with task_yaml.open("a", encoding="utf-8") as f:
+            f.write(
+                "expected_actions:\n  - service: calendar\n    action_key: created_events\n"
+                f"    required: {required}\n"
+            )
     trace_dir = tmp_path / "traces"
     trace_dir.mkdir(exist_ok=True)
 
@@ -173,6 +180,26 @@ def test_single_task_converts_only_its_own_audit(tmp_path, monkeypatch, audit_st
     assert (
         json.loads(Path(res["audit_data_path"]).read_text(encoding="utf-8")) == expected
     )
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_single_task_audit_failure_respects_expected_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: bool
+) -> None:
+    (tmp_path / "session.jsonl").write_text("original answer\n", encoding="utf-8")
+    res, events = _run_sandbox(
+        tmp_path, monkeypatch, audit_status=503, required=required
+    )
+    assert events.count("fetch_audit_data") == 1
+    assert events[-2:] == ["cleanup_mock_services", "stop_container"]
+    if required:
+        assert "calendar" in res["error"] and "503" in res["error"]
+        (saved,) = (tmp_path / "traces" / "sessions").glob("*.session.jsonl")
+        assert saved.read_text(encoding="utf-8") == "original answer\n"
+    else:
+        assert "error" not in res
+        snapshot = Path(res["audit_data_path"]).read_text(encoding="utf-8")
+        assert json.loads(snapshot) == {}
 
 
 def test_unwritable_audit_snapshot_stops_before_conversion(tmp_path, monkeypatch):
