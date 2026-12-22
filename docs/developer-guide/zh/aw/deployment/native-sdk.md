@@ -760,6 +760,95 @@ const result = carrier.runToolSync(task, sessionId, epoch, readFileSync);
 此路径无需 Slot 注册表或策略 RPC。应用提供写入函数，并单独验证防护效果。
 使用现有 Linux 数组 ABI 时，参见 [TidCarrier](../providers/sec-core.md)。
 
+### 在 Node.js 异步回调间传递身份
+
+每个事件循环使用一个 `AsyncSessionCarrier`。提供同步且不会重入的写入函数。
+在返回的 Promise 完成前，保持已确认的 SDK Task 有效。使用可信派发提供的原始 `sessionKey`。
+为每个会话生命周期分配唯一键。同名会话重建时使用新键。排队任务保留原键。
+键必须为非空白字符串，UTF-8 编码不超过 256 字节，且不含控制字符。载体保留键的原值。
+
+写入函数收到冻结的 `{ instanceId, sessionKey }` 时发布标记，收到 `null` 时清除标记。
+每次写入成功后返回 `true`。让工具返回一个原生 Promise，覆盖本次调用的全部异步工作。
+
+```js
+import { AsyncSessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+import { readFile } from "node:fs/promises";
+
+const carrier = new AsyncSessionCarrier(publish);
+const data = await carrier.runTool(task, sessionKey, () => readFile(path));
+```
+
+Node 创建异步资源时，载体记录当前派发。进入回调时，载体发布该身份。
+每次返回时恢复先前的标记，同一资源嵌套调用时逐层恢复。在派发外创建的异步资源按空标记执行。
+操作完成后，脱离该操作的任务失去这份身份。为后台操作单独申请执行周期。
+在每个 Worker 中创建独立载体。避免在同一线程混用多个写入函数。
+
+共享 EventEmitter 在发送方的上下文中调用监听器。如果监听器属于注册它的派发，
+在 `runTool` 内调用 `carrier.bindCallback(onMessage)`。用返回的函数注册和移除监听器。
+下例中，`emitter` 是共享事件源，`onMessage` 处理事件，`drain()` 等待本次派发的全部工作完成。
+
+```js
+await carrier.runTool(task, sessionKey, async () => {
+  const listener = carrier.bindCallback(onMessage);
+  emitter.on("message", listener);
+  try {
+    await drain();
+  } finally {
+    emitter.off("message", listener);
+  }
+});
+```
+
+绑定函数在入口核验原 Task 并发布捕获的键，在监听器返回或抛出异常时恢复发送方标记。
+绑定失效或发布失败时，绑定函数在进入监听器前同步抛出异常。请在调用点处理异常。
+绑定监听器无法延长派发周期。若敏感操作需要入口检查，请在 `await` 后通过绑定函数执行各项操作。
+
+入口写入失败时，工具不会执行。后续写入失败时，载体停止接受新任务，当前调用无法成功返回。
+如果工具和标记恢复同时失败，`runTool` 报告 `tid_carrier_publication_failed`，并在 `cause` 中保留工具异常。
+钩子失败后回调仍可能执行。停止新派发并停用受影响的工作线程。禁止重试效果未知的操作。
+强制隔离需要独立的执行端防护。
+
+#### 可选的 libuv 文件线程池实验
+
+SDK 包含 `examples/libuv`。JavaScript 发布只覆盖调用线程。可选的启动器示例将 v3 摘要传给文件工作线程。
+验证环境为 Linux x86-64、原版 Node 24.14.0 和 libuv 1.51.0。
+使用 libbpf 1.2.2 在具备 BPF 原子操作的 5.10.134 内核和 6.6 内核上通过冒烟测试。
+请核验每个目标内核和 Node 构建。
+
+在初始 PID 命名空间中使用可信启动器和 libbpf 1.2 或更高版本。
+内核须支持 PID 命名空间辅助函数和 64 位 BPF 原子比较交换。
+提供私有、可写、可映射的 BPF 数组，共 1024 行，每行 64 字节。
+核验 AgentSight v3 交付信息。让匹配的写入函数使用同一张表。仅检查布局无法确认摘要格式。
+首次执行受保护操作前，确认派发键对应的策略已就绪。默认的 `createSessionWriter` 使用另一种布局。
+
+1. 核对 Node 构建和私有符号 `uv__work_submit`、`uv__fs_work`、`uv__fs_done`。
+   验证该构建的参数布局与文件调度路径。核验程序对象和表的归属。
+2. 在 exec 前暂停新建的子进程。将 `aw_uv_attachment` 初始化为零。
+   调用 `attach.h` 中的 `aw_uv_attach`，传入宿主机子进程 PID、已核验的 Node FD、表 FD 和程序对象路径。
+   加载或挂载失败时，保持启动门关闭并停止子进程。成功后执行同一个二进制文件。
+   保持挂接至子进程退出。仅启动器持有 BPF 权限。
+3. 完成受控文件操作后调用 `aw_uv_read`。确认错误数为零，进入和清理计数相同且大于零。
+   排空时提交数应等于进入数加取消数。子进程退出后调用 `aw_uv_detach`。
+   对于不支持的构建、槽位冲突或覆盖未确认的情况，拒绝受保护任务准入。
+
+探针跟踪文件线程池提交，回收已取消的请求。探针无法阻止系统调用。
+其他线程池、io_uring 和子进程不在覆盖范围内。在隔离主机上执行特权冒烟测试前，先审查源码。
+进入 `examples/libuv` 的私有副本，将 `NODE_BIN` 设为已核验的 Node 绝对路径。
+在每个目标内核上运行 `--check`。它加载实际的探针程序，检查内核能力和启动器权限。
+预期输出 `libuv session profile loaded without attaching probes`。
+再运行 Node 测试，确认挂载和文件线程池执行，预期输出 `libuv session smoke passed`。
+
+如果验证器对 `enter_file` 报告 `BPF_STX uses reserved fields`，
+请检查内核是否支持 `BPF_CMPXCHG`。仅凭内核版本号无法确认是否回移了该能力。
+检查失败时保持此路径关闭。SDK 写入函数和探针必须以原子操作认领表行。
+
+```sh
+clang -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 -c session.bpf.c -o session.bpf.o
+cc -Wall -Werror -O2 smoke.c -lbpf -o smoke
+timeout 15s sudo ./smoke --check
+timeout 15s sudo ./smoke "$NODE_BIN"
+```
+
 ## 协作式 attach 与 detach
 
 应用调用 `instance.listen()` 即可发布 SDK 监听，可在 AW 启动前运行。后台控制只能在 `start()` 与

@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { AwError, Task } from "./client.mjs";
+import { AsyncPublication } from "./async-publication.mjs";
 import { takeWorkerBinding } from "./profile-call.mjs";
 
 function parseRegistry(fd) {
@@ -50,23 +51,38 @@ function eager(result) {
   return result;
 }
 
+function taskBinding(task) {
+  if (!(task instanceof Task) || !task._activeScope())
+    throw new AwError("tid_carrier_session_unacknowledged");
+  task.signal?.throwIfAborted();
+  return {
+    cwd: task.cwd,
+    adapter: task.instance.options.capabilities.adapter,
+    binding_id: task.instance.options.target,
+    instance_id: task.connection.handle.binding.instance_id,
+  };
+}
+
 function identity(task, sessionId, sessionEpoch) {
-  let binding = takeWorkerBinding(task);
-  if (!binding) {
-    if (!(task instanceof Task) || !task._activeScope())
-      throw new AwError("tid_carrier_session_unacknowledged");
-    task.signal?.throwIfAborted();
-    binding = {
-      cwd: task.cwd,
-      adapter: task.instance.options.capabilities.adapter,
-      binding_id: task.instance.options.target,
-      instance_id: task.connection.handle.binding.instance_id,
-    };
-  }
+  const binding = takeWorkerBinding(task) ?? taskBinding(task);
   const expected = { ...binding, session_epoch: sessionEpoch };
   if ([sessionId, ...Object.values(expected)].some((v) => typeof v !== "string" || !v.trim()))
     throw new AwError("tid_carrier_binding_mismatch");
   return expected;
+}
+
+function checkSessionKey(key) {
+  if (typeof key !== "string" || !/\P{White_Space}/u.test(key) ||
+      /\p{Cc}/u.test(key) || !key.isWellFormed() || Buffer.byteLength(key) > 256)
+    throw new AwError("tid_carrier_binding_mismatch");
+}
+
+function keyIdentity(task, sessionKey) {
+  const binding = taskBinding(task);
+  if (Object.values(binding).some((v) => typeof v !== "string" || !v.trim()))
+    throw new AwError("tid_carrier_binding_mismatch");
+  checkSessionKey(sessionKey);
+  return Object.freeze({ instanceId: binding.instance_id, sessionKey });
 }
 
 function addon() {
@@ -175,6 +191,43 @@ export class TidCarrier {
       if (row[key] !== value) throw new AwError("tid_carrier_binding_mismatch");
     this.#run ??= this.#open();
     return eager(this.#run(row.slot, fn));
+  }
+}
+
+/** One writer per event loop. Dispatch again at every native worker entry. */
+export class AsyncSessionCarrier {
+  #publication;
+
+  constructor(publish) {
+    if (typeof publish !== "function" || types.isProxy(publish) || deferred(publish))
+      throw new AwError("tid_carrier_invalid_writer");
+    this.#publication = new AsyncPublication(publish);
+  }
+
+  /** Bind a listener to the active dispatch until its operation settles. */
+  bindCallback(callback) {
+    if (arguments.length !== 1 || typeof callback !== "function" ||
+        types.isProxy(callback) || types.isGeneratorFunction(callback))
+      throw new AwError("tid_carrier_unsupported_tool");
+    return this.#publication.bind(callback);
+  }
+
+  async runTool(task, sessionKey, operation) {
+    if (arguments.length !== 3 || typeof operation !== "function" ||
+        types.isProxy(operation) || types.isGeneratorFunction(operation))
+      throw new AwError("tid_carrier_unsupported_tool");
+    const marker = keyIdentity(task, sessionKey);
+    // A resumed callback must still own its original Scope and SDK connection.
+    const { binding, connection } = task;
+    const live = () => task.binding === binding && task.connection === connection &&
+      task._activeScope() && !task.signal?.aborted &&
+      connection.handle.binding.instance_id === marker.instanceId;
+    try {
+      return await this.#publication.run(marker, live, operation);
+    } catch (error) {
+      if (error?.code === "tid_carrier_session_unacknowledged") task.signal?.throwIfAborted();
+      throw error;
+    }
   }
 }
 
