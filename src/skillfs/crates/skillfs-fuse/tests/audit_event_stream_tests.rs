@@ -147,6 +147,66 @@ fn skill_meta_denial_records_policy_denied_event_with_attribution() {
 }
 
 #[test]
+fn package_meta_audit_depends_on_mount_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use skillfs_core::plugin::{PackageStore, load_package};
+
+    if !fuse_available() {
+        return Ok(());
+    }
+    let package = tempfile::tempdir()?;
+    create_skill_dir(&package.path().join("skills"), "demo");
+    std::fs::write(
+        package.path().join("plugin.json"),
+        r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"reports"}"#,
+    )?;
+    let mut packages = PackageStore::new();
+    let mut store = SkillStore::new();
+    let loaded = load_package(package.path(), None)
+        .package
+        .ok_or("invalid package")?;
+    packages.register(loaded, None)?;
+    store.upsert(packages.project("reports", "demo", &store)?);
+    let packages = Arc::new(packages);
+    let store = Arc::new(RwLock::new(store));
+    let legacy = tempfile::tempdir()?;
+    for read_only in [true, false] {
+        let mount = tempfile::tempdir()?;
+        let sink = Arc::new(InMemoryEventSink::new());
+        let _handle = mount_background_configured(
+            mount.path(),
+            legacy.path(),
+            store.clone(),
+            MountOptions {
+                packages: packages.clone(),
+                read_only,
+                ..MountOptions::default()
+            },
+            false,
+            MountConfig {
+                event_sink: Some(sink.clone()),
+                ..MountConfig::default()
+            },
+        )?;
+
+        for dir in ["plugins/reports/skills/demo", "skills/demo"] {
+            let result = std::fs::create_dir(mount.path().join(dir).join(".skill-meta"));
+            let errno = if read_only { libc::EROFS } else { libc::EACCES };
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+        }
+        let denied = sink.of_kind(SkillEventKind::PolicyDenied);
+        assert_eq!(denied.len(), if read_only { 0 } else { 2 });
+        for event in denied {
+            assert_eq!(event.errno, Some(libc::EACCES));
+            assert_eq!(
+                event.relative_path.as_deref(),
+                Some(Path::new(".skill-meta"))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn open_create_write_emit_allowed_events_on_passthrough() {
     skip_if_no_fuse!();
 

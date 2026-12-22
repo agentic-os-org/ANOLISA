@@ -5396,12 +5396,12 @@ fn packages_keep_fixed_documents_and_isolate_writable_sources() {
                 .unwrap()
                 .all(|entry| entry.unwrap().file_name() != ".skill-meta")
         );
-        if mixed {
-            assert_eq!(
-                fs::create_dir(&meta).unwrap_err().raw_os_error(),
-                Some(libc::EACCES)
-            );
-        } else {
+        let errno = if mixed { libc::EACCES } else { libc::EROFS };
+        assert_eq!(
+            fs::create_dir(&meta).unwrap_err().raw_os_error(),
+            Some(errno)
+        );
+        if !mixed {
             assert!(!mount.join("skills/skill-discover/extra.md").exists());
         }
         assert!(fs::read_dir(&view).unwrap().all(|entry| {
