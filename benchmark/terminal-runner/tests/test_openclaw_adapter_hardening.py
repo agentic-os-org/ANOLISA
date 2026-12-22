@@ -531,6 +531,31 @@ def test_sessionless_trial_uses_its_own_container(
         assert asyncio.run(agent._detect_harbor_container(environment)) == expected
 
 
+@pytest.mark.parametrize("workdir", ["/workspace/project", None, ""])
+def test_initial_prompt_matches_harbor_workdir(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, workdir: str | None
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(
+        session_id="trial",
+        task_env_config=types.SimpleNamespace(workdir=workdir),
+    )
+    monkeypatch.setattr(agent, "_detect_harbor_container", AsyncMock(return_value="cid"))
+    monkeypatch.setattr(agent, "_validate_docker_container", AsyncMock())
+    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd: (0, "", ""))
+    image, directory = [
+        types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(value, b"")))
+        for value in (b"fixture-image\n", b"/image-default\n")
+    ]
+    inspect = AsyncMock(side_effect=[image, directory])
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", inspect)
+
+    asyncio.run(agent.setup(env))
+
+    prompt = agent._build_initial_instruction("task", "cid")
+    assert f"Image: fixture-image | Workdir: {workdir or '/image-default'}\n" in prompt
+
+
 def test_detect_harbor_container_avoids_prefix_and_empty_session_hijack(
     runner: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
