@@ -58,6 +58,7 @@ fn canonical_cache_model(
             Some(name) => crate::models::canonical_l2_model(name)
                 .map(Some)
                 .ok_or_else(|| {
+                    let name = name.escape_debug();
                     ScannerError::Config(format!("unsupported L2 classifier model: {name}"))
                 }),
         },
@@ -480,24 +481,27 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_model_is_rejected_as_invalid_model() {
-        struct RejectingModelProvider;
-        impl ScannerProvider for RejectingModelProvider {
-            fn scanner(
-                &self,
-                _mode: ScanMode,
-                _model: Option<&str>,
-            ) -> Result<Arc<PromptScanner>, ScannerError> {
-                Err(ScannerError::Config(
-                    "Unsupported L2 model: \"gpt-4o\"".to_owned(),
-                ))
-            }
-        }
-        let executor = PromptScanExecutor::new(Arc::new(RejectingModelProvider));
+    fn unsupported_model_diagnostics_escape_controls_in_scan_and_warmup() {
+        let provider = Arc::new(CachingScannerProvider::default());
+        let executor = PromptScanExecutor::new(provider.clone());
         let mut request = request("hello", Some("standard"), None);
-        request.model = Some("gpt-4o".to_owned());
+        request.model = Some("bad\nline\r\x1b[31mred".to_owned());
+        let expected = r"unsupported L2 classifier model: bad\nline\r\u{1b}[31mred";
+
         let outcome = execute(&executor, &request);
         assert_eq!(outcome.error_type, "ErrInvalidModel");
+        assert_eq!(outcome.exit_code, 1);
+        let error = outcome.error.unwrap();
+        assert!(error.ends_with(expected));
+        assert!(!error.chars().any(char::is_control));
+
+        let warmup = PromptScanWarmup::new(provider);
+        let status = warmup.warmup(&PromptScanWarmupRequest {
+            mode: Some("strict".to_owned()),
+            model: request.model,
+        });
+        let diagnostic = format!("invalid scanner configuration: {expected}");
+        assert_eq!(status, WarmupStatus::InvalidParameter(diagnostic));
     }
 
     #[test]
