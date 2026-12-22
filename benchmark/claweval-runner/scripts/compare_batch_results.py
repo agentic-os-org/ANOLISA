@@ -253,16 +253,31 @@ def write_comparison(
                 )
 
 
+def _file_path(value: str) -> Path:
+    # Path() drops a trailing "/" or "/.", so "report.csv/" would name the file.
+    if os.path.basename(value) in ("", ".", ".."):
+        raise argparse.ArgumentTypeError(
+            f"must name a file, not a directory: {value!r}"
+        )
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--baseline", type=Path, required=True, help="Baseline batch_results.json"
+        "--baseline", type=_file_path, required=True, help="Baseline batch_results.json"
     )
     parser.add_argument(
-        "--candidate", type=Path, required=True, help="Candidate batch_results.json"
+        "--candidate",
+        type=_file_path,
+        required=True,
+        help="Candidate batch_results.json",
     )
     parser.add_argument(
-        "--output", "-o", type=Path, help="Optional CSV path; default: UTF-8 stdout"
+        "--output",
+        "-o",
+        type=_file_path,
+        help="Optional CSV path; default: UTF-8 stdout",
     )
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
