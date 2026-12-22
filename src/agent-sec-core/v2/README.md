@@ -571,16 +571,27 @@ Bindings. Sight b3175f5 admits one active Binding per registration. A second
 Binding reports `AGENTSIGHT_CGROUP_BINDING_CONFLICT` and can retry after
 the active one is removed.
 
-For x86-64 discovery without an extra cgroupfs mount, build the snapshot helper with
-`make -C apps/asc-daemon/cgroup` and stage it with
-`make -C apps/asc-daemon/cgroup install DESTDIR=/path/to/image-root`. The build
-uses clang with the BPF target, libbpf headers and pkg-config. The image needs
-the matching executable, BPF object and runtime libbpf. Discovery requires
-kernel BTF, raw tracepoints and mmap-able BPF array maps. A separate legacy
-memory controller selects `v1_memory`. Otherwise the probe uses the task's
-unified cgroup (`v2_unified`), even when the memory controller points to an
-ancestor. The observer and target must be direct containerd children of the
-same Pod. The probe matches full container IDs or `cri-containerd-<id>.scope`
+The default Kubernetes discovery path (`AGENT_SEC_POD_CGROUP_DIR` unset)
+requires the snapshot helper at runtime. For Linux x86-64 `osharness` images,
+build it from the repository root in the image builder.
+
+```sh
+make -C src/agent-sec-core stage-kubernetes-cgroup-probe BUILD_DIR=/out
+```
+
+The builder needs a C compiler, Clang with the BPF target, libbpf development
+files, pkg-config and `src/agentsight/src/bpf/vmlinux_x86.h`. Copy the contents
+of `/out/v2/cgroup-probe/rootfs/` into the runtime image at `/` and include
+the matching libbpf shared library. The daemon starts the helper on demand.
+The default host build, RPM and raw packages omit the probe. Kubernetes
+deployments using the read-only cgroup v2 directory can also skip this step.
+
+Discovery with the probe requires kernel BTF, raw tracepoints and mmap-able
+BPF array maps. A separate legacy memory controller selects `v1_memory`.
+Otherwise the probe uses the task's unified cgroup (`v2_unified`), even when
+the memory controller points to an ancestor. The observer and target must
+be direct containerd children of the same Pod. The probe matches full
+container IDs or `cri-containerd-<id>.scope`
 under a corresponding Kubernetes Pod slice. Ambiguous, incomplete and
 over-capacity snapshots (more than 64 direct children) cannot admit a target.
 Load with `BPF` and `PERFMON`. On Lifsea with a low locked-memory limit, also
@@ -600,19 +611,19 @@ The `agentsight-cgroup` route uses `AGENTSIGHT_ENFORCER_SOCKET` (default
 `/run/agentsight/enforcer.sock`). Keep the socket private to SecCore and the
 enforcer. Use a matching trusted client UID and an enforcer running as root
 or the daemon UID. This route needs no dashboard token or HTTP server.
-Choose one registration path for the deployment.
+Build the AgentSight enforcer with `cgroup-file-guard` and choose one
+[registration mode](../../agentsight/docs/design/cgroup-file-protection-interface_zh.md)
+for the deployment.
 
-- Leave `AGENT_SEC_POD_CGROUP_DIR` unset for the probe. Use a matching enforcer
-  such as [Sight preview b3175f5, §4.1](https://github.com/Daydreamer-Li/ANOLISA/blob/b3175f5bde477bd23c977c2bef7a613d49a6c0fc/src/agentsight/docs/design/acs-cgroup-seccore-interface_zh.md#L239-L291)
-  built with `cgroup-file-guard`. The older enforcer in this checkout lacks
-  `register_observed_cgroup_target`. SecCore sends the boot ID, hierarchy,
+- Leave `AGENT_SEC_POD_CGROUP_DIR` unset to use the eBPF probe. SecCore calls
+  `register_observed_cgroup_target` with the kernel boot ID, hierarchy,
   cgroup ID and absolute root level, plus `pod_uid` and the full `container_id`
   under `additional_attributes.kubernetes`. The probe reads ID and depth together.
   Registration and Binding receipts must echo the nested instance identity.
   The generic `target_registration` flag alone cannot establish support.
   A rejected command never selects another route.
 
-  **Sight b3175f5 only supports observed registration on `v1_memory`** with
+  AgentSight supports observed registration on `v1_memory` only, with
   `pod<UUID>/<64-hex-container-ID>` siblings. It checks the target with its
   own BPF probe and requires readable `/sys/kernel/security/lsm` and an actual
   BPF-LSM `file_open` callback. Configure an owner-only `AGENTSIGHT_CGROUP_CONFIG`
@@ -622,11 +633,10 @@ Choose one registration path for the deployment.
   within the same Pod and file view needs no edit to that file.
   SecCore rejects a v2 snapshot when Sight advertises only v1.
 - Set `AGENT_SEC_POD_CGROUP_DIR` to a read-only cgroup v2 Pod or QoS directory
-  with its original basename to use `register_cgroup_target`. The
-  [directory-based enforcer](https://github.com/Daydreamer-Li/ANOLISA/blob/206e96a78029faf64c9bed7f11954b2223005430/src/agentsight/docs/design/acs-cgroup-seccore-interface_zh.md#L192)
-  requires the trusted provider to publish current container directories and
-  file views through `AGENTSIGHT_CGROUP_CONFIG`. A v1 probe paired with an old
-  directory-based enforcer requires the earlier matching SecCore build.
+  with its original basename to use `register_cgroup_target`. In the file
+  named by `AGENTSIGHT_CGROUP_CONFIG`, each `targets` entry must specify the
+  target identity (`target`), cgroup directory (`directory`) and trusted file
+  view (`view`).
 
 Both paths require a trusted workload file view at the enforcer. On container
 replacement, the Scope admits the verified new instance in the same transaction

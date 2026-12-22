@@ -77,6 +77,16 @@ build-cli-v2: ## Build V2 Rust CLI and daemon binaries
 		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/asc-sandbox-docker-guard" \
 		$(V2_BIN_BUILD_DIR)/
 
+# Only sidecar images using the Kubernetes snapshot probe need this toolchain.
+.PHONY: stage-kubernetes-cgroup-probe
+stage-kubernetes-cgroup-probe: ## Stage the optional x86-64 cgroup probe for a Kubernetes sidecar image
+	@case "$(TARGET_ARCH)" in x86_64|amd64) ;; \
+		*) echo "The Kubernetes cgroup probe requires x86-64" >&2; exit 1 ;; esac
+	$(MAKE) -C v2/apps/asc-daemon/cgroup install \
+		BUILD="$(abspath $(BUILD_DIR)/v2/cgroup-probe/build)" \
+		DESTDIR="$(abspath $(BUILD_DIR)/v2/cgroup-probe/rootfs)" \
+		PREFIX=/usr/libexec/agent-sec
+
 .PHONY: setup
 setup: ## Install all dependencies (including dev), create .venv
 	cd agent-sec-cli && uv sync
