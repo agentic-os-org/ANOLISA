@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from collections import namedtuple
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -113,3 +115,53 @@ class TestCheckAgentEnvironment:
                 check_agent_environment("failing-agent-test")
         finally:
             AGENT_DESCRIPTOR_REGISTRY.pop("failing-agent-test", None)
+
+    def test_forwards_disk_path_without_leaking_to_agent_checks(self, mocker: MockerFixture, tmp_path: Path) -> None:
+        """disk_path is passed to check_disk_space and not forwarded to agent-specific checks."""
+        mocker.patch("swe_runner.agents.env_checks.check_docker_available")
+        mock_disk = mocker.patch("swe_runner.agents.env_checks.check_disk_space")
+        mocker.patch("swe_runner.agents.env_checks.check_agent_binary")
+
+        mock_check = mocker.MagicMock()
+        register_agent_descriptor(AgentDescriptor(name="disk-path-test-agent", environment_checks=(mock_check,)))
+        target = tmp_path / "custom-output" / "run"
+
+        try:
+            check_agent_environment("disk-path-test-agent", disk_path=target, extra_param="value")
+            mock_disk.assert_called_once_with(path=target)
+            mock_check.assert_called_once_with(extra_param="value")
+        finally:
+            AGENT_DESCRIPTOR_REGISTRY.pop("disk-path-test-agent", None)
+
+    def test_omitted_disk_path_keeps_default_check_disk_space_call(self, mocker: MockerFixture) -> None:
+        """Omitting disk_path preserves check_disk_space()'s default invocation."""
+        mocker.patch("swe_runner.agents.env_checks.check_docker_available")
+        mock_disk = mocker.patch("swe_runner.agents.env_checks.check_disk_space")
+        mocker.patch("swe_runner.agents.env_checks.check_agent_binary")
+
+        check_agent_environment("openclaw")
+
+        mock_disk.assert_called_once_with()
+
+    def test_disk_path_probes_nearest_existing_ancestor_of_output_dir(
+        self, mocker: MockerFixture, tmp_path: Path
+    ) -> None:
+        """Passing a not-yet-created output dir probes its existing ancestor instead of root."""
+        mocker.patch("swe_runner.agents.env_checks.check_docker_available")
+        mocker.patch("swe_runner.agents.env_checks.check_agent_binary")
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        probed: list[str] = []
+
+        def fake_disk_usage(path: str) -> object:
+            probed.append(path)
+            return DiskUsage(total=100 * 1024**3, used=95 * 1024**3, free=5 * 1024**3)
+
+        future_output = tmp_path / "not-yet-created" / "run"
+        with (
+            patch("shutil.disk_usage", side_effect=fake_disk_usage),
+            pytest.raises(AgentEnvironmentError, match="Insufficient disk space"),
+        ):
+            check_agent_environment("openclaw", include_agent_specific=False, disk_path=future_output)
+
+        assert len(probed) == 1
+        assert Path(probed[0]).resolve() == tmp_path.resolve()
