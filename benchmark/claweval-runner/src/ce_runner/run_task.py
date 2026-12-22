@@ -350,6 +350,12 @@ def run_single(args):
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
+def _nonblank_selector(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be blank")
+    return value
+
+
 def _positive_int(value: str) -> int:
     """Parse an execution limit that must be at least one."""
     parsed = int(value)
@@ -440,20 +446,20 @@ Task filtering examples:
 """,
     )
     p_batch.add_argument("--tasks-dir", default=None, help="Tasks directory (default: claw-eval/tasks)")
-    p_batch.add_argument("--tasks-file", default=None,
+    p_batch.add_argument("--tasks-file", type=_nonblank_selector, default=None,
                          help="File with one exact task name per line (e.g. T001zh_email_triage)")
-    p_batch.add_argument("--tasks-string", default=None,
+    p_batch.add_argument("--tasks-string", type=_nonblank_selector, default=None,
                          help="Comma-separated exact task names "
                               "(e.g. 'T091_pinbench_humanize_blog,T096_pinbench_business_metrics_summary'). "
                               "Mutually exclusive with --tasks-file/--prefix/--filter/--tag/--range")
-    p_batch.add_argument("--prefix", default=None,
+    p_batch.add_argument("--prefix", type=_nonblank_selector, default=None,
                          help="Only run tasks whose directory name starts with this prefix "
                               "(e.g. 'C', 'M', 'T'). Use with --range to slice a specific prefix")
-    p_batch.add_argument("--filter", default=None,
+    p_batch.add_argument("--filter", type=_nonblank_selector, default=None,
                          help="Only run tasks matching this substring (e.g. 'en_' or 'T01')")
-    p_batch.add_argument("--tag", default=None,
+    p_batch.add_argument("--tag", type=_nonblank_selector, default=None,
                          help="Only run tasks with this tag (e.g. 'multimodal', 'general')")
-    p_batch.add_argument("--range", default=None,
+    p_batch.add_argument("--range", type=_nonblank_selector, default=None,
                          help="Positional range with optional step (e.g. '1-10' or '1-10:2'). "
                               "Slices the sorted task list by position; step defaults to 1. "
                               "Use --prefix to scope to T/C/M tasks")
