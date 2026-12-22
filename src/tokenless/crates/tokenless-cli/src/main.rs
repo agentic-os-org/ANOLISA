@@ -854,13 +854,15 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                 ),
                 _ => None,
             };
+            let mut rtk_data_dir_error: Option<String> = None;
             let rtk_data_dir = match &request.request {
-                Request::PreTool(_) => Some(
-                    database_paths
-                        .data_dir()
-                        .map_err(|error| (error.to_owned(), 1))?
-                        .to_path_buf(),
-                ),
+                Request::PreTool(_) => match database_paths.data_dir() {
+                    Ok(path) => Some(path.to_path_buf()),
+                    Err(error) => {
+                        rtk_data_dir_error = Some(error.to_owned());
+                        None
+                    }
+                },
                 Request::PostTool(value)
                     if value.output_optimization == tokenless_protocol::OutputOptimization::Rtk =>
                 {
@@ -905,7 +907,17 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                 recorder.as_ref(),
             );
             drop(deadline);
-            let outcome = outcome.map_err(|error| (error.to_string(), 1))?;
+            let outcome = outcome.map_err(|error| {
+                if matches!(
+                    &error,
+                    tokenless_runtime::RuntimeError::RtkDataDirectoryUnavailable
+                ) && let Some(message) = rtk_data_dir_error
+                {
+                    (message, 1)
+                } else {
+                    (error.to_string(), 1)
+                }
+            })?;
             if let Response::PostTool(response) = &outcome.response.response
                 && response.disposition == Disposition::NoSavings
             {

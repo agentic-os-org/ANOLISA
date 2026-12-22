@@ -9311,3 +9311,59 @@ fn rtk_stats_db_is_owner_only_under_permissive_umask_and_hardens_existing() {
         "symlinked sidecar target must not be modified"
     );
 }
+
+#[test]
+fn excluded_pre_tool_ignores_invalid_rtk_data_dir_until_rtk_is_needed() {
+    let request = serde_json::json!({
+        "protocol_version": 2,
+        "operation": "pre_tool",
+        "attribution": {"agent_id": "demo"},
+        "input": {
+            "tool_name": "Bash",
+            "arguments": {"command": "git status", "timeout": 30},
+            "command_field": "command",
+            "capabilities": {
+                "replace_arguments": true,
+                "block_and_suggest": false
+            }
+        }
+    })
+    .to_string();
+
+    let run = |excluded: &str| {
+        spawn_with_stdin(
+            tokenless_bin()
+                .env("TOKENLESS_DATA_DIR", "relative/data")
+                .env("TOKENLESS_STATS_ENABLED", "0")
+                .env("TOKENLESS_SLS_ENABLED", "0")
+                .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                .env("TOKENLESS_RTK_ROLLOUT", r#"{"vcs":"pretool_rtk"}"#)
+                .env("TOKENLESS_EXCLUDE_COMMANDS", excluded),
+            &["compress"],
+            &request,
+        )
+    };
+
+    let excluded = run(r#"["git status"]"#);
+    assert!(
+        excluded.status.success(),
+        "excluded PreTool failed: {}",
+        String::from_utf8_lossy(&excluded.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&excluded.stdout).unwrap();
+    assert_eq!(response["result"]["action"], "passthrough");
+    assert_eq!(response["result"]["output_optimization"], "none");
+    assert_eq!(
+        response["result"]["arguments"],
+        serde_json::json!({"command": "git status", "timeout": 30})
+    );
+
+    let needs_rtk = run("[]");
+    assert_eq!(needs_rtk.status.code(), Some(1));
+    assert!(needs_rtk.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&needs_rtk.stderr).contains("path 'relative/data' is not absolute"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&needs_rtk.stderr)
+    );
+}
