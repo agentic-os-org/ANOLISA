@@ -245,3 +245,14 @@ def find_missing_fixtures(task_dirs: list[str]) -> dict[str, list[str]]:
             missing[task_yaml] = not_found
 
     return missing
+
+
+def find_missing_fixtures_in_tasks_dir(tasks_dir: Path | str) -> dict[str, list[str]]:
+    """Return ``{task_yaml: [missing_rel_paths]}`` for every task under *tasks_dir*.
+
+    This keeps setup-time fixture scanning on the same manifest parsing,
+    whitespace handling, and path-containment rules as batch preflight.
+    """
+    root = Path(tasks_dir)
+    task_dirs = sorted(str(path.parent) for path in root.glob("*/task.yaml"))
+    return find_missing_fixtures(task_dirs)
