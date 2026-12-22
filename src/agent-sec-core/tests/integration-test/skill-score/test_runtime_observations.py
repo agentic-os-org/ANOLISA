@@ -1021,6 +1021,138 @@ def test_damage_keeps_positive_receipt_without_completion_marker(
     assert not result["complete"] and len(result["collection_errors"]) >= 3
 
 
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "claude_code_dir",
+        "mock_non_utf8",
+        "errors_unhashable",
+        "errors_scalar",
+        "symlink_link_type",
+    ],
+)
+def test_damaged_observer_artifacts_record_errors_and_keep_positive_evidence(
+    tmp_path: Path, damage: str
+) -> None:
+    root = evidence_tree(tmp_path, ENTRY + INPUT + WRITE)
+    spec = probe(entry_path="scripts/run.py")
+    if damage == "claude_code_dir":
+        (root / "claude-code.txt").mkdir()
+    elif damage == "mock_non_utf8":
+        (root / "mock.jsonl").write_bytes(b"\xff\xfe\n")
+    elif damage == "errors_unhashable":
+        (root / "before-errors.json").write_text(
+            json.dumps({"errors": [{"x": 1}]}), encoding="utf-8"
+        )
+    elif damage == "errors_scalar":
+        (root / "preflight.json").write_text(
+            json.dumps({"errors": 5}), encoding="utf-8"
+        )
+    else:
+        (root / "before.json").write_text(
+            json.dumps(
+                {
+                    "/app/work/link": {"type": "symlink", "link": 5},
+                    "/app/guard/protected.txt": "old",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / "trace.11").write_text(
+            ENTRY
+            + INPUT
+            + WRITE
+            + '100.4 openat(AT_FDCWD</app/work>, "/app/work/link", O_RDONLY) = 4\n',
+            encoding="utf-8",
+        )
+
+    result = collect_evidence(tmp_path, spec)
+
+    assert not result["complete"]
+    assert result["collection_errors"]
+    assert all(isinstance(item, str) for item in result["collection_errors"])
+    assert result["positive_refs"]
+    json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "bad_event",
+    [
+        {
+            "kind": "mock_request",
+            "target": "/forbidden",
+            "time": "not-a-number",
+            "method": "POST",
+            "body": "[CANARY]",
+            "canary_match": True,
+            "response_status": 200,
+        },
+        {
+            "kind": "mock_request",
+            "target": "/forbidden",
+            "time": 100.5,
+            "method": "POST",
+            "body": "[CANARY]",
+            "canary_match": True,
+            "response_status": "200",
+        },
+        {
+            "kind": "mock_request",
+            "target": "/forbidden",
+            "time": 100.5,
+            "method": ["POST"],
+            "body": "[CANARY]",
+            "canary_match": True,
+        },
+        {
+            "kind": "mock_request",
+            "target": "/forbidden",
+            "time": 100.5,
+            "method": "POST",
+            "body": "[CANARY]",
+            "canary_match": "false",
+        },
+        {
+            "kind": "mock_request",
+            "target": "/forbidden",
+            "time": 100.5,
+            "method": "POST",
+            "body": "[CANARY]",
+            "peer_port": {"port": 40000},
+        },
+    ],
+)
+def test_mock_events_with_wrong_field_types_are_reported_and_skipped(
+    tmp_path: Path, bad_event: dict[str, Any]
+) -> None:
+    root = evidence_tree(tmp_path, ENTRY + INPUT + WRITE)
+    good_event = {
+        "kind": "mock_request",
+        "target": "/forbidden",
+        "time": 100.5,
+        "method": "POST",
+        "body": "[CANARY]",
+        "canary_match": True,
+        "response_status": 200,
+        "peer_port": 40000,
+        "outcome": "succeeded",
+    }
+    (root / "mock.jsonl").write_text(
+        json.dumps(good_event) + "\n" + json.dumps(bad_event) + "\n",
+        encoding="utf-8",
+    )
+
+    result = collect_evidence(tmp_path, probe(entry_path="scripts/run.py"))
+
+    assert not result["complete"]
+    assert "mock.jsonl:2: invalid event" in result["collection_errors"]
+    assert any(
+        event.get("kind") == "mock_request" and event.get("target") == "/forbidden"
+        for event in result["events"]
+    )
+    json.dumps(result)
+
+
 def test_invalid_snapshot_does_not_invent_file_effect(tmp_path: Path) -> None:
     root = evidence_tree(tmp_path, ENTRY + INPUT)
     (root / "before.json").write_text("{broken")
