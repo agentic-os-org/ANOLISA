@@ -517,6 +517,8 @@ Examples:
     parser.add_argument("--judge-api-key", default=None,
                         help="Override judge API key")
     args = parser.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
 
     settings = load_config(args.config, args)
 
@@ -568,7 +570,7 @@ Examples:
         sys.exit(1)
 
     print(f"Step 2: Reading {batch_results_path}", file=sys.stderr)
-    with open(batch_results_path) as f:
+    with open(batch_results_path, encoding="utf-8") as f:
         data = json.load(f)
 
     batch_summary_src = Path(trace_dir) / "batch_summary.json"
@@ -629,11 +631,11 @@ Examples:
     txt_path = os.path.join(output_dir, "summary.txt")
     csv_path = os.path.join(output_dir, "summary.csv")
     json_path = os.path.join(output_dir, "report.json")
-    with open(txt_path, "w") as f:
+    with open(txt_path, "w", encoding="utf-8") as f:
         f.write(summary_text)
-    with open(csv_path, "w", newline="") as f:
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
         f.write(summary_csv)
-    with open(json_path, "w") as f:
+    with open(json_path, "w", encoding="utf-8") as f:
         json.dump(structured, f, indent=2, ensure_ascii=False)
 
     # The output base can be the parent of the trace directory.
