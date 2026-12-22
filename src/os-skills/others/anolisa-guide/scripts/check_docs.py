@@ -35,7 +35,27 @@ TIMEOUT = 420  # 爬取超时时间（秒）；必须大于 crawl_docs 自身最
 # （13 页 × (30 秒请求超时 + 0.5 秒间隔) ≈ 396 秒），否则慢网络下每轮都被杀掉
 
 # 目录常量
-USER_CACHE_DIR = Path(os.path.abspath(Path.home())) / ".cache" / "anolisa"
+def _resolve_user_home() -> Path:
+    """Anchor HOME once so the parent and its cwd-shifted children agree.
+
+    An empty HOME resolved against the parent's working directory while the
+    child (spawned with cwd=SCRIPT_DIR) resolved it against the script
+    directory; the passwd entry keeps both processes on one cache root.
+    """
+    raw = os.environ.get("HOME", "")
+    if raw and os.path.isabs(raw):
+        return Path(raw)
+    if raw:
+        # Relative HOME: anchor it once here and pass the absolute value on.
+        return Path(os.path.abspath(raw))
+    try:
+        import pwd
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return Path(os.path.abspath("~"))
+
+
+USER_CACHE_DIR = _resolve_user_home() / ".cache" / "anolisa"
 CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
 VENV_DIR = USER_CACHE_DIR / ".venv"
 
@@ -51,9 +71,7 @@ ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHO
 def _build_subprocess_env() -> Dict[str, str]:
     """Copy os.environ while anchoring relative HOME and isolating Python startup settings."""
     env = os.environ.copy()
-    raw_home = env.get("HOME")
-    if raw_home and not os.path.isabs(raw_home):
-        env["HOME"] = os.path.abspath(raw_home)
+    env["HOME"] = os.fspath(_resolve_user_home())
     for key in ISOLATED_PYTHON_ENV_VARS:
         env.pop(key, None)
     return env
@@ -139,6 +157,15 @@ def _format_crawl_time(stamp: datetime, fmt: str) -> str:
         return stamp.strftime(fmt) + " UTC"
 
 
+def _list_markdown(directory: Path) -> tuple[list[Path], Optional[OSError]]:
+    """List *.md entries; pathlib.glob() silently swallows PermissionError."""
+    try:
+        with os.scandir(directory) as scan:
+            return [Path(entry.path) for entry in scan if entry.name.endswith(".md")], None
+    except OSError as exc:
+        return [], exc
+
+
 def check_freshness(directory: Path) -> tuple[bool | None, str]:
     """检查目录中文档的时效性"""
     try:
@@ -149,7 +176,11 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
         if not directory.is_dir():
             return None, "路径不是目录"
 
-        entries = list(directory.glob("*.md"))
+        entries, list_err = _list_markdown(directory)
+        if list_err is not None:
+            # glob() swallows PermissionError, which made an unreadable cache
+            # look like an empty one and started a venv build instead.
+            return None, f"无法访问目录（{list_err}）"
         if any(entry.is_symlink() for entry in entries):
             return None, "存在符号链接文档"
 
@@ -536,17 +567,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif has_non_dir:
         print(f"[失败] 缓存路径不是目录: {CACHE_DIR}")
     elif cache_is_dir:
-        fresh, msg = check_freshness(CACHE_DIR)
-        
-        if fresh:
-            # 缓存文档新鲜，使用缓存
-            print(f"[使用缓存] {msg}")
-            print(CACHE_DIR)
-            return 0
-        
-        # 缓存过期，更新缓存
-        print(f"[缓存过期] {msg}")
-        cache_ready = True
+        _, cache_read_err = _list_markdown(CACHE_DIR)
+        if cache_read_err is not None:
+            # A directory this process cannot list is not an empty cache:
+            # report it and fall back instead of rebuilding the venv first.
+            print(f"[警告] 无法读取缓存目录: {CACHE_DIR} ({cache_read_err})")
+        else:
+            fresh, msg = check_freshness(CACHE_DIR)
+
+            if fresh:
+                # 缓存文档新鲜，使用缓存
+                print(f"[使用缓存] {msg}")
+                print(CACHE_DIR)
+                return 0
+
+            # 缓存过期，更新缓存
+            print(f"[缓存过期] {msg}")
+            cache_ready = True
     else:
         # 3. 需要创建缓存并更新
         print("[创建缓存] 正在准备文档...")
