@@ -184,6 +184,13 @@ pub(super) async fn run_json(workspace: &str, check: bool, result: bool) -> Valu
 }
 
 async fn execute(workspace: &str, check: bool, result: bool) -> Result<Value> {
+    let resolved_workspace;
+    let workspace = if check {
+        resolved_workspace = super::resolve_guarded_registration_arg(workspace)?;
+        resolved_workspace.as_str()
+    } else {
+        workspace
+    };
     let uid = effective_uid()?;
     let operation = if check {
         None

@@ -600,7 +600,11 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 emit_json(
                     rollback::run_json(
-                        resolve_workspace_arg(&workspace),
+                        if guarded && check {
+                            resolve_guarded_registration_arg(&workspace)
+                        } else {
+                            resolve_workspace_arg(&workspace)
+                        },
                         to,
                         num_ancestors,
                         guarded,
@@ -1112,6 +1116,20 @@ fn handle_plugin_with_adapter_roots(action: PluginAction, adapter_roots: &[PathB
 /// unresolved name can select a different workspace than the caller meant.
 fn resolve_workspace_arg(workspace: &str) -> Result<String> {
     resolve_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
+}
+
+/// Resolve a guarded check without following registration symlinks.
+fn resolve_guarded_registration_arg(workspace: &str) -> Result<String> {
+    let resolved = resolve_workspace_arg(workspace)?;
+    if std::path::Path::new(workspace).is_absolute() {
+        return Ok(resolved);
+    }
+    // Exact registration lookup compares strings. Remove redundant dots in
+    // caller-relative paths, retaining parents for the daemon to reject.
+    let path: std::path::PathBuf = std::path::Path::new(&resolved).components().collect();
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("workspace path is not valid UTF-8"))
 }
 
 /// [`resolve_workspace_arg`] against an explicit working directory, so the
