@@ -323,9 +323,10 @@ def token_report(
     Exits non-zero when an instance's per-turn sum disagrees with the aggregate the
     agent recorded for the same session: the numbers stay in the report so the
     disagreement can be inspected, but they must not pass as corroborated.
-    If a store contains billed turns from multiple sessions, the command exits
-    non-zero before writing a report. Output must be a regular file distinct
-    from every input store. Failed writes leave the previous report intact.
+    If a store contains billed turns from multiple sessions or two profiles
+    refer to the same SQLite store, the command exits non-zero before writing
+    a report. Output must be a regular file distinct from every input store.
+    Failed writes leave the previous report intact.
     """
     try:
         report = build_usage_report(arm=arm, profiles_root=profiles_dir)
