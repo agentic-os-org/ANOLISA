@@ -155,6 +155,23 @@ def test_failed_regrade_does_not_return_a_previous_score(
     assert trace.read_text(encoding="utf-8") == previous_grade
 
 
+@pytest.mark.parametrize("winner", [0.0, 1.0])
+def test_trace_conflict_does_not_credit_the_competing_regrade(
+    pipeline: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    winner: float,
+) -> None:
+    # The other process published by replacement, so the inode changed
+    # just as it does when our own grader fails during teardown.
+    result = _grade(pipeline, monkeypatch, tmp_path, 75, winner)
+    assert result.get("error") == "grader_rc_75"
+    assert result["passed"] is False
+    assert result["task_score"] == 0.0
+    saved = (tmp_path / "fixture.jsonl").read_text(encoding="utf-8")
+    assert json.loads(saved.splitlines()[-1])["task_score"] == winner
+
+
 def test_result_written_before_teardown_failure_remains_authoritative(
     pipeline: Any,
     monkeypatch: pytest.MonkeyPatch,

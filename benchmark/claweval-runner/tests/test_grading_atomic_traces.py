@@ -342,3 +342,23 @@ def test_grading_preserves_changed_evidence(
         grader_module.grade_trace(str(trace), "task.yaml")
     assert trace.read_bytes() == updated
     assert not list(trace.parent.glob(".ce-grade-*.tmp"))
+
+
+def test_cli_reports_trace_conflict_before_publication(
+    grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def competing_grade(scores: Any) -> float:
+        replacement = trace.with_suffix(".other")
+        replacement.write_bytes(trace.read_bytes())
+        replacement.replace(trace)
+        return 0.25
+
+    monkeypatch.setattr(grader_module, "compute_task_score", competing_grade)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["grader_runner", "--trace", str(trace), "--task-yaml", "task.yaml"],
+    )
+    with pytest.raises(SystemExit) as stopped:
+        grader_module.main()
+    assert stopped.value.code == 75

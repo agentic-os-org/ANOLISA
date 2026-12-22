@@ -59,6 +59,13 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class _TraceChanged(RuntimeError):
+    """The grader detected another writer before publishing its result."""
+
+    def __init__(self) -> None:
+        super().__init__("trace changed during grading; retry with the latest evidence")
+
+
 def _trace_version(path: Path) -> tuple[int, int, int, int, int]:
     """Detect path replacement and in-place changes while the judge runs."""
     info = path.stat()
@@ -159,9 +166,7 @@ def _publish_graded_trace(
     try:
         original_mode = stat.S_IMODE(target.stat().st_mode)
     except FileNotFoundError as exc:
-        raise RuntimeError(
-            "trace changed during grading; retry with the latest evidence"
-        ) from exc
+        raise _TraceChanged() from exc
     temporary: Path | None = None
     try:
         with NamedTemporaryFile(
@@ -180,11 +185,9 @@ def _publish_graded_trace(
         try:
             current_version = _trace_version(trace_path)
         except FileNotFoundError as exc:
-            raise RuntimeError(
-                "trace changed during grading; retry with the latest evidence"
-            ) from exc
+            raise _TraceChanged() from exc
         if current_version != version:
-            raise RuntimeError("trace changed during grading; retry with the latest evidence")
+            raise _TraceChanged()
         os.replace(temporary, target)
     finally:
         if temporary is not None:
@@ -234,7 +237,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
         if not changed:
             raise
     if changed:
-        raise RuntimeError("trace changed during grading; retry with the latest evidence")
+        raise _TraceChanged()
 
     _validate_single_trial(_existing, start.trace_id)
 
@@ -409,7 +412,13 @@ def main():
         with open(args.env_snapshot, encoding="utf-8-sig") as f:
             env_snapshot = json.load(f)
 
-    result = grade_trace(args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot)
+    try:
+        result = grade_trace(
+            args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot
+        )
+    except _TraceChanged as exc:
+        # Distinguish a rejected publication from a post-write failure.
+        parser.exit(getattr(os, "EX_TEMPFAIL", 75), f"[grader] {exc}\n")
     print(json.dumps(result, indent=2))
 
 

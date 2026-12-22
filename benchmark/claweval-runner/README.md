@@ -293,6 +293,11 @@ the task YAML must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 
+If the grader detects that the trace changed while it was scoring, it
+exits with status 75. The runner reports `grader_rc_75` for that attempt
+and leaves the concurrent writer's result in place. Wait for other writers
+to finish, then retry with the current trace and its matching evidence.
+
 For tasks with `env_snapshot_commands`, add `--env-snapshot PATH` and use
 the `env_snapshot.json` saved for that trial. The trace alone does not
 contain the command results. If the snapshot or a declared command record
