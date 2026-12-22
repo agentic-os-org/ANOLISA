@@ -599,8 +599,18 @@ install_node() {
     if [ "$DISTRO" = "termux" ]; then
         log_info "Installing Node.js via pkg..."
         if pkg install -y nodejs >/dev/null; then
-            local installed_ver
-            if installed_ver=$(node --version 2>/dev/null); then
+            # pkg can leave a shim that exits 0 with no version, so trim the
+            # first line like the managed runtimes below and require a value.
+            local installed_ver=""
+            if installed_ver="$(node --version 2>/dev/null)"; then
+                installed_ver="${installed_ver%%$'\n'*}"
+                installed_ver="${installed_ver//$'\r'/}"
+                installed_ver="${installed_ver#"${installed_ver%%[![:space:]]*}"}"
+                installed_ver="${installed_ver%"${installed_ver##*[![:space:]]}"}"
+            else
+                installed_ver=""
+            fi
+            if [ -n "$installed_ver" ]; then
                 log_success "Node.js $installed_ver installed via pkg"
                 HAS_NODE=true
             else
@@ -1270,7 +1280,15 @@ install_python_packages() {
         done
         if [ "$need_build_tools" = true ]; then
             log_info "Some build tools may be needed for Python packages..."
-            if command -v sudo &> /dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                # Containers and CI often run as root without sudo installed.
+                if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq \
+                    && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; then
+                    log_success "Build tools installed"
+                else
+                    log_warn "Failed to install build tools (build-essential, python3-dev, libffi-dev)"
+                fi
+            elif command -v sudo &> /dev/null; then
                 if sudo -n true 2>/dev/null; then
                     if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; then
                         log_success "Build tools installed"
@@ -1288,6 +1306,9 @@ install_python_packages() {
                         fi
                     fi
                 fi
+            else
+                log_warn "Build tools are missing and neither root nor sudo is available."
+                log_info "Install build-essential, python3-dev and libffi-dev manually, then re-run."
             fi
         fi
     fi
@@ -1326,7 +1347,7 @@ install_python_packages() {
             log_warn "Install with extras failed, trying base install..."
             if ! "$PIP_PYTHON" -m pip install -e "." -i https://mirrors.aliyun.com/pypi/simple/; then
                 log_error "Package installation failed."
-                log_info "Check that build tools are installed: sudo apt install build-essential python3-dev"
+                log_info "Check that build tools are installed: apt-get install build-essential python3-dev libffi-dev (prefix with sudo when not root)"
                 log_info "Then re-run: cd $INSTALL_DIR && source venv/bin/activate && pip install -e '.' -i https://mirrors.aliyun.com/pypi/simple/"
                 exit 1
             fi
@@ -2048,6 +2069,16 @@ maybe_start_gateway() {
     fi
 
     if [ "$should_install_gateway" = true ]; then
+        # kill -0 also succeeds for an unreaped zombie, so a launcher that
+        # exited immediately (missing or unusable entry point) would still
+        # look alive.
+        gateway_process_is_live() {
+            local pid="$1" state
+            kill -0 "$pid" 2>/dev/null || return 1
+            state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+            [ -n "$state" ] && [ "${state#Z}" = "$state" ]
+        }
+
         HERMES_CMD="$(get_hermes_command_path)"
 
         if [ "$DISTRO" != "termux" ] && command -v systemctl &> /dev/null; then
@@ -2070,6 +2101,12 @@ maybe_start_gateway() {
             fi
             nohup "$HERMES_CMD" gateway > "$HERMES_HOME/logs/gateway.log" 2>&1 &
             GATEWAY_PID=$!
+            sleep 2
+            if ! gateway_process_is_live "$GATEWAY_PID"; then
+                log_warn "Gateway did not start (PID $GATEWAY_PID). Check ~/.hermes/logs/gateway.log"
+                log_info "Start it later with: hermes gateway"
+                return 0
+            fi
             log_success "Gateway started (PID $GATEWAY_PID). Logs: ~/.hermes/logs/gateway.log"
             log_info "To stop: kill $GATEWAY_PID"
             log_info "To restart later: hermes gateway"

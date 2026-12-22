@@ -27,6 +27,7 @@ log_success() { echo "SUCCESS: $*"; }
 log_error() { echo "ERROR: $*"; }
 prompt_yes_no() { return 0; }
 dpkg() { return 1; }
+id() { if [ "$1" = "-u" ]; then echo 1000; else builtin command id "$@"; fi; }
 command() {
     if [ "$1" = "-v" ] && [ "$2" = "sudo" ]; then return 0; fi
     builtin command "$@"

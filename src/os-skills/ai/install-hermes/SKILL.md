@@ -308,6 +308,9 @@ hermes gateway status  # 6. 检查网关
 **内置脚本**：
 - 默认改用 `uv pip install`
 - `install_uv()` 会校验 `PATH`、`~/.local/bin/uv` 与 `~/.cargo/bin/uv` 的 `--version` 退出码及非空版本输出；遇到损坏、空输出或非可执行路径时自动回退到下一个候选位置或官方安装脚本，并在安装后再次校验可用性
+- `install_node()` 的 Termux `pkg` 分支会像托管运行时一样 trim `node --version` 的首行/CR/首尾空白并要求非空版本；只有空白或换行输出的损坏 shim 只告警并保持 `HAS_NODE=false`，不创建软链、不修改 `PATH`
+- 网关后台启动（无 systemd 场景）改为先校验进程存活（含僵尸进程判定）：`nohup hermes gateway` 启动后若进程已退出（例如入口脚本缺失或不可执行），只告警并提示 `hermes gateway`，不再打印 `Gateway started`
+- Debian/Ubuntu 的构建工具（build-essential、python3-dev、libffi-dev）安装：以 root 运行（常见于无 `sudo` 的容器/CI）时直接调用 `apt-get`，失败仅告警；既非 root 又无 `sudo` 时输出手动安装提示；依赖安装失败的提示不再固定要求 `sudo apt install`
 - 默认最小安装（不含重型 extras），需要完整功能时加 `--full`：
 - `setup_path()` 追加 PATH 前检查 shell 配置可写性（`[ -e ] && [ ! -w ]`），不存在时再检查父目录可写性，写入仍失败（磁盘满等）只告警：只读配置、不可写目录下的缺失配置和失败写入都会跳过并继续处理其它可写配置，不再因 `set -e` 中断后续配置、向导与网关步骤；全部未能更新时打印 `Add manually:` 提示
   ```bash

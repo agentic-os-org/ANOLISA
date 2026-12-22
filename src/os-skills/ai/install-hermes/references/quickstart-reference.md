@@ -21,6 +21,8 @@
 - **Node.js 可用性探测**：`check_node()` 会先校验 `PATH` 上的 `node --version` 正常退出且输出非空版本后再标记 `HAS_NODE=true`；遇到损坏的 `node` shim 或不可用的 `$HERMES_HOME/node/bin/node` 时不会污染 `PATH`，而是依次回退至健康的托管运行时或 `install_node()`（Termux 走 `pkg` 分支）。
 - **Python 可用性探测**：`check_python()` 会先校验 `uv python find` 返回的候选路径为可执行普通文件且 `--version` 正常退出并输出非空版本后再直接复用；遇到损坏、空输出或非可执行路径时仅告警并回退至 `uv python install`，安装后再次探测（Termux 分支同样校验 `pkg install` 后的 `python` 版本 `>= 3.11` 与 `--version` 非空输出），失败时输出明确错误与手动安装提示并退出 `1`。
 - **只读 shell 配置容错**：`setup_path()` 在追加 `~/.local/bin` 前检查配置可写性（`[ -e ] && [ ! -w ]`），目标不存在时再检查父目录（`[ ! -e ] && [ ! -w "$(dirname ...)" ]`），写入本身失败（磁盘满、只读挂载等）也只告警；只读的 `~/.bashrc`、`~/.profile`、`~/.zshrc` 或 fish 配置仅告警并跳过，继续尝试其它可写配置；全部不可写时给出 `Add manually:` 提示而不是因 `set -e` 中止，后续 `copy_config_templates`/`run_setup_wizard`/`maybe_start_gateway` 仍会执行，包括全新 Bash home 且家目录不可写的场景。
+- **网关启动存活校验**：无 systemd 的后台启动分支在 `nohup hermes gateway` 后校验进程存活（含僵尸进程判定），入口缺失/不可执行时仅告警并提示手动 `hermes gateway`，避免把「未启动」报告为 `Gateway started`。
+- **Termux Node 探测与 root 构建工具**：`install_node()` 的 Termux 分支会 trim `node --version` 输出并要求非空版本（空白/CR 只告警，`HAS_NODE=false`）；Debian/Ubuntu 构建工具在 root 且无 `sudo` 时直接经 `apt-get` 安装，失败仅告警，既非 root 又无 `sudo` 时给出手动安装提示。
 - **系统可选工具可用性探测**：`install_system_packages()` 会校验 `PATH` 上的 `rg --version` 与 `ffmpeg -version` 均正常退出且输出非空版本后再标记 `HAS_RIPGREP=true`/`HAS_FFMPEG=true`；遇到损坏或空输出 shim 时仅告警并继续触发包管理器安装（含 `cargo` 回退或手动安装提示），避免误报已安装或泄露错误输出。
 
 ## config.yaml 配置结构
