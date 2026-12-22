@@ -65,7 +65,9 @@ def test_single_trial_stops_at_failed_transfer(
     monkeypatch.setattr(
         infra, "configure_tools", Mock(return_value=("agent", injector, "ctx"))
     )
-    agent = Mock(return_value="session.jsonl")
+    session = tmp_path / "session.jsonl"
+    session.write_bytes(b'{"answer":"done"}\n')
+    agent = Mock(return_value=str(session))
     snapshot = Mock(return_value={})
     monkeypatch.setattr(sandbox, "run_agent", agent)
     monkeypatch.setattr(sandbox, "collect_env_snapshot", snapshot)
@@ -80,6 +82,10 @@ def test_single_trial_stops_at_failed_transfer(
     assert agent.call_count == (1 if stage == "sandbox_grader_files" else 0)
     if stage == "sandbox_grader_files":
         injector.cleanup.assert_called_once_with("ctx")
+        (saved,) = (tmp_path / "sessions").glob("*.session.jsonl")
+        assert saved.read_bytes() == session.read_bytes()
+    else:
+        assert not (tmp_path / "sessions").exists()
     snapshot.assert_not_called()
     runner.stop_container.assert_called_once_with(runner.start_container.return_value)
 

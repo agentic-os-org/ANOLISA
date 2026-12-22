@@ -234,6 +234,13 @@ def run_single(args):
     import atexit
     _cleanup_done = {"done": False}
 
+    cleanup_options = {"config_path": openclaw_config_path}
+
+    def preserve_session(path: str) -> None:
+        # If injector cleanup cannot unregister the agent, the outer cleanup
+        # can still find its directory on error or during interpreter exit.
+        cleanup_options["preserve_session_file"] = path
+
     def _emergency_cleanup():
         if _cleanup_done["done"]:
             return
@@ -249,7 +256,7 @@ def run_single(args):
         except Exception as e:
             log(f"[atexit-cleanup] kill_mcp_bridges failed: {e}")
         try:
-            cleanup_config(config_path=openclaw_config_path, skip_dirs=False)
+            cleanup_config(**cleanup_options, skip_dirs=False)
             log("[atexit-cleanup] cleanup_config succeeded")
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_config failed: {e}")
@@ -266,13 +273,11 @@ def run_single(args):
         ua_config=ua_config,
         config_path=openclaw_config_path,
         skip_cleanup_dirs=skip_cleanup_dirs,
+        on_unarchived_session=preserve_session,
     )
     if exec_result.get("error"):
         log(f"[ERROR] {exec_result['error']}")
-        cleanup_config(
-            config_path=openclaw_config_path,
-            skip_dirs=skip_cleanup_dirs,
-        )
+        cleanup_config(**cleanup_options, skip_dirs=skip_cleanup_dirs)
         _cleanup_done["done"] = True
         atexit.unregister(_emergency_cleanup)
         sys.exit(1)

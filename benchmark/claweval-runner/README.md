@@ -206,6 +206,12 @@ the same `--timeout` values and use the same default.
 
 ## Output
 
+If a single task finishes the agent run but grader setup, snapshot capture
+or sandbox shutdown is interrupted, check the logged session path. The runner
+also saves the raw answer when grader uploads or snapshot writes fail. Look
+under `sessions/` in the trace directory. If the archive cannot be written,
+copy the original JSONL from the agent directory before rerunning the task.
+
 If conversion fails or you interrupt it after a single `ce-runner run` task
 finishes, the runner prints the path to the original session JSONL. Copy it
 before running the task again. You can inspect the answer or retry conversion

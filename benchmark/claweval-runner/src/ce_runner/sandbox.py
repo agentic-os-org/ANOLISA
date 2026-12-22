@@ -24,7 +24,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import httpx
 
@@ -358,7 +358,8 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                          gateway_port: int = 0,
                          ua_config: dict = None,
                          config_path: str | None = None,
-                         skip_cleanup_dirs: bool = False) -> dict:
+                         skip_cleanup_dirs: bool = False,
+                         *, on_unarchived_session: Callable[[str], None] | None = None) -> dict:
     """Execute a sandbox task using openclaw agent with Docker container."""
     from .infra import (_resolve_config_path, cleanup_mock_services,
                         configure_tools, kill_mcp_bridges, reset_services,
@@ -385,6 +386,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         injector = None
         tool_ctx = None
         succeeded = False
+        session_file = None
 
         try:
             sandbox_url = handle.sandbox_url
@@ -412,6 +414,10 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                     return {"task_id": task_id, "error": "Gateway restart timed out"}
             except RuntimeError as e:
                 return {"task_id": task_id, "error": f"Gateway user-bus check failed: {e}"}
+
+            # Reserve a common stem for snapshots and any pre-conversion archive.
+            snapshot_stem = f"{task_id}_{os.urandom(4).hex()}"
+            temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
 
             # --- Run openclaw agent ---
             session_id = f"claweval-{task_id}-{int(time.time())}-{os.getpid()}"
@@ -441,32 +447,15 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             # --- Collect env snapshot + host local grader files before destroying container ---
             env_snapshot = collect_env_snapshot(sandbox_url, task_data)
             attach_local_grader_files(env_snapshot, task_def, task_dir)
-            # Use a temp path for snapshot (will be updated with actual trace path later)
-            snapshot_stem = f"{task_id}_{os.urandom(4).hex()}"
-            temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
             env_snapshot_path = save_env_snapshot(env_snapshot, temp_trace_path, task_id)
 
             # An empty capture still belongs to this run. Without a path the
             # converter would query the service again after teardown.
             audit_data_path = ""
             if task_data.get("services"):
-                from .session_trace_converter import (
-                    RequiredAuditError,
-                    fetch_audit_data,
-                )
+                from .session_trace_converter import fetch_audit_data
 
-                try:
-                    audit = fetch_audit_data(task_data)
-                except RequiredAuditError:
-                    # Grading normally archives the session before cleanup.
-                    from .pipeline import archive_session_alongside_trace
-
-                    archive = archive_session_alongside_trace(
-                        session_file, temp_trace_path
-                    )
-                    if not archive:
-                        skip_cleanup_dirs = True
-                    raise
+                audit = fetch_audit_data(task_data)
                 audit_path = (
                     Path(trace_dir) / "audit_snapshots" / f"{snapshot_stem}.json"
                 )
@@ -478,20 +467,36 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
 
         finally:
             cleanup_interrupt: BaseException | None = None
+
+            def cleanup_failed_task():
+                # Until conversion takes ownership, this may be the only copy.
+                archive = None
+                try:
+                    if session_file:
+                        from .pipeline import archive_session_alongside_trace
+
+                        archive = archive_session_alongside_trace(session_file, temp_trace_path)
+                        log(f"  [sandbox] Retained session: {archive or session_file}")
+                finally:
+                    if session_file and not archive and on_unarchived_session is not None:
+                        on_unarchived_session(session_file)
+                    if injector is not None and tool_ctx is not None:
+                        if skip_cleanup_dirs or (session_file and not archive):
+                            injector.cleanup(tool_ctx, skip_dirs=True)
+                        else:
+                            injector.cleanup(tool_ctx)
+
+            def cleanup_interrupted_handoff():
+                if succeeded and cleanup_interrupt is not None:
+                    cleanup_failed_task()
+
             teardown_steps = (
                 ("cleanup_mock_services", cleanup_mock_services),
                 ("kill_mcp_bridges", lambda: kill_mcp_bridges(task_yaml)),
-                (
-                    "injector.cleanup",
-                    (
-                        (lambda: injector.cleanup(tool_ctx, skip_dirs=True))
-                        if skip_cleanup_dirs
-                        else (lambda: injector.cleanup(tool_ctx))
-                    )
-                    if (not succeeded and injector is not None and tool_ctx is not None)
-                    else None,
-                ),
+                ("injector.cleanup", cleanup_failed_task if not succeeded else None),
                 ("stop_container", lambda: runner.stop_container(handle)),
+                # An interrupt during teardown also prevents handoff to conversion.
+                ("interrupted handoff", cleanup_interrupted_handoff),
             )
             for step_name, step_fn in teardown_steps:
                 if step_fn is None:
