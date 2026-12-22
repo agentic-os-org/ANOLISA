@@ -2098,6 +2098,14 @@ class OpenClawExternalAgent(BaseAgent):
             except json.JSONDecodeError:
                 pos = brace + 1
                 continue
+            except (ValueError, RecursionError):
+                # Decoder limits (integer digits or nesting) can reject a
+                # whole log record. Do not promote its nested objects.
+                newline = cleaned.find("\n", brace)
+                if newline == -1:
+                    break
+                pos = newline + 1
+                continue
             if isinstance(parsed, dict):
                 results.append(parsed)
             pos = max(end, brace + 1)
