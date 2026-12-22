@@ -175,6 +175,41 @@ def _warned_trials(results: Any) -> dict[str, list]:
     }
 
 
+def _relocate_evidence(
+    root: Path, recorded_dir: Any, entries: list[dict[str, Any]]
+) -> None:
+    """Keep retained evidence local when the entire batch directory moves."""
+    if recorded_dir is None:
+        # Older checkpoints and legacy results only record the root in the map.
+        try:
+            session_map = _read_json_file(root / "session_map.json")
+        except ValueError:
+            return
+        if isinstance(session_map, dict):
+            recorded_dir = session_map.get("trace_dir")
+    if not isinstance(recorded_dir, str):
+        return
+    previous = Path(recorded_dir)
+    current = root.absolute()
+    if not previous.is_absolute() or previous == current:
+        return
+
+    for entry in entries:
+        trial = entry["trial"]
+        # Match the writer's exact layout. A basename alone can also match
+        # an external trace, and session_origin_file records provenance.
+        for field, folder in (("trace_file", ""), ("session_archive_file", "sessions")):
+            value = trial.get(field)
+            if not isinstance(value, str):
+                continue
+            source = Path(value)
+            if source.parent != previous / folder:
+                continue
+            local = current / folder / source.name
+            if local.is_file():
+                trial[field] = str(local)
+
+
 def load_resume_state(
     resume_dir: str | Path,
     selected_task_ids: list[str],
@@ -198,11 +233,13 @@ def load_resume_state(
 
     recorded_task_ids: set[str] = set()
     raw_entries: list[dict[str, Any]] = []
+    recorded_dir = None
     legacy_warnings = {}
     if checkpoint_path.is_file():
         data = _read_json_file(checkpoint_path)
         if not isinstance(data, dict):
             raise ValueError(f"{checkpoint_path}: expected JSON object")
+        recorded_dir = data.get("trace_dir")
         version = data.get("schema_version")
         if version != CHECKPOINT_SCHEMA_VERSION:
             raise ValueError(
@@ -324,6 +361,7 @@ def load_resume_state(
             if (tid, trial_num) not in retained_keys
         ]
 
+    _relocate_evidence(root, recorded_dir, retained_entries)
     return retained_entries, pending_trials_by_task
 
 
@@ -426,6 +464,7 @@ def write_batch_checkpoint(
 
     checkpoint_payload = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "trace_dir": str(Path(trace_dir).absolute()),
         "updated_at": round(time.time(), 3),
         "trials_per_task": trials_per_task,
         "chunk_size": chunk_size,
