@@ -217,7 +217,8 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     Uses only parameters supported by both claw-eval and ce-runner:
     --filter, --tag, --range, --trials
 
-    Returns dict mapping task_id -> trace_path.
+    Returns dict mapping task_id -> trace_path. A failed command with no
+    explicit task IDs raises CalledProcessError because no row can carry it.
     """
     cmd = [
         "claw-eval", "batch",
@@ -264,6 +265,8 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     result = subprocess.run(cmd, cwd=str(CLAW_EVAL_DIR))
     if result.returncode != 0:
         print(f"\n[native-batch] ❌ Failed with exit code {result.returncode}")
+        if not task_ids:
+            raise subprocess.CalledProcessError(result.returncode, cmd)
         return {tid: None for tid in task_ids}
 
     return _changed_traces(task_ids, before)
@@ -278,7 +281,8 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
                         tasks_file: str = None) -> dict[str, Path | None]:
     """Run ce-runner batch mode.
 
-    Returns dict mapping task_id -> trace_path.
+    Returns dict mapping task_id -> trace_path. A failed command with no
+    explicit task IDs raises CalledProcessError because no row can carry it.
     """
     cmd = [
         "ce-runner", "batch",
@@ -330,6 +334,8 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
     if result.returncode != 0:
         print(f"\n[ce-runner-batch] ❌ Failed with exit code {result.returncode}")
+        if not task_ids:
+            raise subprocess.CalledProcessError(result.returncode, cmd)
         return {tid: None for tid in task_ids}
 
     return _changed_traces(task_ids, before)
@@ -475,30 +481,43 @@ def _run_batch_mode(args) -> None:
     start_time = time.time()
     results: dict[str, dict[str, Path | None]] = {}
 
-    if args.mode in ("native", "both"):
-        native_results = run_native_batch(
-            task_ids=task_ids, config=args.config, sandbox=args.sandbox,
-            sandbox_image=args.sandbox_image, timeout=args.timeout,
-            parallel=args.parallel, tag=args.tag, range_str=args.range_str,
-            prefix=args.prefix, filter_str=args.filter_str,
-            tasks_file=args.tasks_file,
-        )
-        for tid, path in native_results.items():
-            results.setdefault(tid, {})["native"] = path
-        print(f"\n  [native-batch] {sum(1 for v in results.values() if v.get('native') is not None)}/{len(native_results)} succeeded")
+    failed = False
+    for mode, runner in (
+        ("native", run_native_batch),
+        ("ce-runner", run_ce_runner_batch),
+    ):
+        if args.mode not in (mode, "both"):
+            continue
+        try:
+            traces = runner(
+                task_ids=task_ids,
+                config=args.config,
+                sandbox=args.sandbox,
+                sandbox_image=args.sandbox_image,
+                timeout=args.timeout,
+                parallel=args.parallel,
+                tag=args.tag,
+                range_str=args.range_str,
+                prefix=args.prefix,
+                filter_str=args.filter_str,
+                tasks_file=args.tasks_file,
+            )
+        except subprocess.CalledProcessError:
+            # The other backend should still run in comparison mode.
+            failed = True
+            continue
+        if not task_ids:
+            print(f"\n  [{mode}-batch] Command completed without explicit task IDs")
+            continue
+        for tid, path in traces.items():
+            results.setdefault(tid, {})[mode] = path
+        succeeded = sum(path is not None for path in traces.values())
+        print(f"\n  [{mode}-batch] {succeeded}/{len(traces)} succeeded")
 
-    # Run ce-runner batch
-    if args.mode in ("ce-runner", "both"):
-        ce_results = run_ce_runner_batch(
-            task_ids=task_ids, config=args.config, sandbox=args.sandbox,
-            sandbox_image=args.sandbox_image, timeout=args.timeout,
-            parallel=args.parallel, tag=args.tag, range_str=args.range_str,
-            prefix=args.prefix, filter_str=args.filter_str,
-            tasks_file=args.tasks_file,
-        )
-        for tid, path in ce_results.items():
-            results.setdefault(tid, {})["ce-runner"] = path
-        print(f"\n  [ce-runner-batch] {sum(1 for v in results.values() if v.get('ce-runner') is not None)}/{len(ce_results)} succeeded")
+    if not task_ids:
+        if failed:
+            sys.exit(1)
+        return
 
     elapsed = time.time() - start_time
 
@@ -521,9 +540,9 @@ def _run_batch_mode(args) -> None:
         print(f"    pytest tests/test_trace_timestamps.py -v")
 
     expected_modes = ["native", "ce-runner"] if args.mode == "both" else [args.mode]
-    if any(
-        results[tid].get(mode) is None
-        for tid in results
+    if failed or any(
+        results.get(tid, {}).get(mode) is None
+        for tid in task_ids
         for mode in expected_modes
     ):
         sys.exit(1)
