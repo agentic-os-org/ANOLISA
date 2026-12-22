@@ -1007,6 +1007,120 @@ This path requires no slot registry or policy RPC. The application supplies the
 writer and verifies enforcement separately. For the existing Linux array ABI,
 use [TidCarrier](../providers/sec-core.md#attribute-custom-sdk-tools).
 
+### Publish a Node.js identity across asynchronous callbacks
+
+Use one `AsyncSessionCarrier` per event loop with a synchronous, non-reentrant
+writer. Keep the acknowledged SDK Task open until the returned Promise settles.
+Use the original `sessionKey` from the trusted dispatch. Allocate a unique key
+for each session lifetime. Give a recreated session a new key. Queued work
+keeps its original key. Supply a nonblank string of at most 256 UTF-8 bytes
+without control characters. The carrier preserves the exact key.
+
+The writer receives a frozen `{ instanceId, sessionKey }` or `null` to clear
+the marker. Return `true` after each successful write. The tool must return a
+native Promise that covers all asynchronous work owned by the call.
+
+```js
+import { AsyncSessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+import { readFile } from "node:fs/promises";
+
+const carrier = new AsyncSessionCarrier(publish);
+const data = await carrier.runTool(task, sessionKey, () => readFile(path));
+```
+
+The carrier records the active dispatch when Node creates an asynchronous
+resource. It publishes that identity on callback entry and restores the
+previous marker at each return, including nested calls on the same resource.
+A resource created outside a dispatch runs without a marker. Work detached
+after settlement loses that identity. Give background operations their own
+admitted lifetime. Create a separate carrier in each Worker. Do not mix
+writers on the same thread.
+
+A shared EventEmitter calls listeners in the sender's context. For a listener
+owned by the registering dispatch, call `carrier.bindCallback(onMessage)`
+inside `runTool`. Use the returned function for registration and removal.
+In this example, `emitter` is shared, `onMessage` handles the event, and
+`drain()` waits for all work that belongs to this dispatch.
+
+```js
+await carrier.runTool(task, sessionKey, async () => {
+  const listener = carrier.bindCallback(onMessage);
+  emitter.on("message", listener);
+  try {
+    await drain();
+  } finally {
+    emitter.off("message", listener);
+  }
+});
+```
+
+The bound function checks the original Task and publishes the captured key
+before entry. It restores the sender's marker on return or throw. An expired
+binding or a failed publication causes a synchronous exception before the
+listener runs. Handle this at the call site. A bound listener cannot extend
+the dispatch lifetime. After an `await`, call a bound function at each
+sensitive operation that needs this entry check.
+
+A failed entry prevents the operation. A later write failure retires the carrier
+and prevents successful completion. If the tool and marker restoration both
+fail, `runTool` reports `tid_carrier_publication_failed` and preserves the
+tool error in `cause`. A callback can still execute after a hook failure.
+Stop new dispatches and retire the affected worker. Never retry an
+operation whose effects are unknown. Require independent enforcement for
+mandatory isolation.
+
+#### Optional libuv file pool experiment
+
+The SDK package includes `examples/libuv`. JavaScript publication alone covers
+the calling thread. The optional launcher example transfers a v3 digest to the
+file worker on an unmodified Linux x86-64 Node 24.14.0 build with libuv 1.51.0.
+The smoke test passed on a 5.10.134 kernel with BPF atomic support and on
+a 6.6 kernel with libbpf 1.2.2. Check each target kernel and Node build.
+
+Use a trusted launcher in the initial PID namespace and libbpf 1.2 or later.
+The kernel must support PID namespace helpers and 64-bit BPF atomic
+compare-and-exchange. Supply a private, writable, mmapable BPF array of
+1024 rows of 64 bytes. Verify the AgentSight v3 handoff and use a
+matching writer with the same table. A layout check alone cannot verify the
+digest format. Confirm policy readiness for the dispatched key before the
+first protected operation. The default `createSessionWriter` uses a different
+layout.
+
+1. Verify the exact Node build and its private `uv__work_submit`,
+   `uv__fs_work` and `uv__fs_done` symbols. Check the argument layout and
+   file scheduling path on that build. Verify the program object and table owner.
+2. Hold the newly created child before exec. Zero-initialize an
+   `aw_uv_attachment` and call `aw_uv_attach` from `attach.h` with its host PID,
+   the verified Node FD, table FD and object path. On a load or attach error,
+   keep the barrier closed and stop the child. On success, execute that binary.
+   Keep the links until the child exits. Keep BPF privileges in the launcher.
+3. Read `aw_uv_read` after a controlled file operation. Require zero errors and
+   positive, matching enter and clear counts. At drain, submissions must equal
+   entries plus cancellations. Call `aw_uv_detach` after exit. Reject unsupported
+   builds, collisions or unverified coverage before admitting protected work.
+
+The probe follows file pool submissions and releases cancelled requests. It
+cannot block a syscall. It does not cover other pools, io_uring or subprocesses.
+For a privileged smoke test on an isolated host, review the source and run the
+following commands from a private copy of `examples/libuv`. Set `NODE_BIN` to
+the verified absolute Node path. Run `--check` on each target kernel.
+It loads the actual profile and reports
+`libuv session profile loaded without attaching probes`. This checks the
+kernel and launcher permissions. Use the subsequent Node test to verify
+attachment and file pool execution. Expect `libuv session smoke passed`.
+
+If the verifier reports `BPF_STX uses reserved fields` for `enter_file`,
+check whether the kernel supports `BPF_CMPXCHG`. The release number alone
+cannot confirm a backport. Keep this path disabled if the check fails.
+The SDK writer and the probe must claim rows atomically.
+
+```sh
+clang -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 -c session.bpf.c -o session.bpf.o
+cc -Wall -Werror -O2 smoke.c -lbpf -o smoke
+timeout 15s sudo ./smoke --check
+timeout 15s sudo ./smoke "$NODE_BIN"
+```
+
 ## Cooperative attach and detach
 
 An application can publish its installed SDK listener with `instance.listen()`

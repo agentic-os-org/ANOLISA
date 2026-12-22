@@ -34,6 +34,16 @@ export interface SessionIdentity {
   readonly sessionEpoch: string;
 }
 
+/** Publish while the operation runs and while its Promise callbacks resume. */
+export class AsyncSessionCarrier {
+  constructor(publish: (identity: { readonly instanceId: string; readonly sessionKey: string } | null) => boolean);
+  /** Call inside runTool. Invocation throws if the dispatch or publication is lost. */
+  bindCallback<This, Args extends unknown[], Result>(
+    callback: (this: This, ...args: Args) => Result,
+  ): (this: This, ...args: Args) => Result;
+  runTool<T>(task: Task, sessionKey: string, operation: () => T): Promise<Awaited<T>>;
+}
+
 /** A synchronous writer must return true after it sets or clears the marker. */
 export class SessionCarrier {
   constructor(publish: (identity: SessionIdentity | null) => boolean);
