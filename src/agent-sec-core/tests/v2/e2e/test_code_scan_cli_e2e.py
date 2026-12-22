@@ -9,6 +9,8 @@ import pytest
     "code, language, command",
     [
         ('os.system("rm -rf /")', "python", "rm -rf /"),
+        (r'os.system("cat /etc/shadow\n")', "python", r"cat /etc/shadow\n"),
+        ("os.system('''rm -rf /''')", "python", "rm -rf /"),
         ("os.popen('mkfs.ext4 /dev/sda1')", "python", "mkfs.ext4 /dev/sda1"),
         ('subprocess.run("rm -rf /", check=True)', "python", "rm -rf /"),
         ("subprocess.call('rm -rf /', shell=True)", "python", "rm -rf /"),
@@ -140,7 +142,6 @@ def test_python_commands_reuse_native_shell_findings(daemon, code, language, com
         'os.system("rm -rf /" "tmp")',
         'os.system(f"rm -rf {path}")',
         'os.system(r"rm -rf /")',
-        r'os.system("rm -rf /\n")',
         'os.system("rm -f build-release.log")',
         'subprocess.run("ls")\nprint("rm -rf /")',
         '# os.system("rm -rf /")',
