@@ -26,6 +26,11 @@ from .config import (
 # Allows the daemon's 180 s bounded reclamation plus RPC overhead.
 DEFAULT_TIMEOUT_S = 240
 
+_TIMEOUT_ERROR_RE = re.compile(
+    r"\b(?:timed\s+out|command\s+timeout|"
+    r"timeout\s+(?:occurred|reached|expired|exceeded))\b"
+)
+
 WS_CKPT_BIN = "ws-ckpt"
 
 
@@ -71,23 +76,34 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
         ctx_str = f" (context: {json.dumps(context)})"
 
     lowered = stderr.lower()
+    diagnostic = re.sub(r"\x1b\[[0-9;]*m", "", stderr)
 
     # A filename may itself contain words such as "timeout" or "active write".
     if "cannot be represented as utf-8" in lowered:
-        diagnostic = re.sub(r"\x1b\[[0-9;]*m", "", stderr).strip()
         return (
             "A workspace path cannot be represented as UTF-8. "
             "This is NOT retryable until the filename is fixed. "
             "Use a valid UTF-8 name for the affected file or directory. "
             "The operation and escaped path token are shown in this diagnostic:\n"
-            f"{diagnostic}{ctx_str}"
+            f"{diagnostic.strip()}{ctx_str}"
         )
+
+    # Typed or structured SnapshotNotFound errors take priority over generic
+    # substring heuristics: the snapshot ID itself may contain words like
+    # "active write", "already exists", or " timeout ". Strip only the
+    # diagnostic separator through the regex and let [^\r\n]* drop line endings.
+    snapshot_not_found = re.search(
+        r"snapshot not found: ([^\r\n]*)", diagnostic, re.IGNORECASE
+    )
+    if "[snapshotnotfound]" in lowered or snapshot_not_found:
+        snapshot_id = snapshot_not_found.group(1) if snapshot_not_found else ""
+        if snapshot_id:
+            return f"Snapshot '{snapshot_id}' not found.{ctx_str}"
+        return f"Snapshot not found.{ctx_str}"
 
     # CLI environment issues take priority over generic "not found" (snapshot)
     if "binary not found" in lowered or "not found on path" in lowered:
         return f"ws-ckpt CLI not found on PATH.{ctx_str}"
-    if "timeout" in lowered:
-        return f"Command timed out.{ctx_str}"
     if "already exists" in lowered:
         return f"Snapshot already exists in this workspace. Use a different ID.{ctx_str}"
     if "active write" in lowered or "write operations" in lowered:
@@ -115,8 +131,10 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
         return f"Snapshot not found.{ctx_str}"
     if "not found" in lowered and "workspace" in lowered:
         return f"Workspace not found.{ctx_str}"
+    if _TIMEOUT_ERROR_RE.search(lowered):
+        return f"Command timed out.{ctx_str}"
 
-    return f"ws-ckpt error: {stderr.strip()}{ctx_str}"
+    return f"ws-ckpt error: {diagnostic.strip()}{ctx_str}"
 
 
 class CheckpointManager:
