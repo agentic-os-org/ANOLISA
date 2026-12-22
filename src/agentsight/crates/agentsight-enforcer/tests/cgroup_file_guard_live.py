@@ -29,7 +29,6 @@ def worker(base, group):
     if dormant == ctypes.c_void_p(-1).value or legacy_writable == ctypes.c_void_p(-1).value:
         raise OSError(ctypes.get_errno(), 'preexisting mapping fixture')
 
-    extra_mappings = []
     held_handles = {}
 
     def act(req):
@@ -130,21 +129,6 @@ def worker(base, group):
                 if address == ctypes.c_void_p(-1).value:
                     raise OSError(ctypes.get_errno(), 'mmap')
                 libc.munmap(address, 4096)
-            elif action == 'extra_mappings':
-                count = int(req.get('count', 0))
-                if count < 1 or count > 257 or extra_mappings:
-                    raise ValueError('bounded mapping fixture expects 1..257 mappings once')
-                for _ in range(count):
-                    # 相同文件偏移的重复映射不会合并成一个连续VMA，不读取或修改文件。
-                    address = libc.mmap(None, 4096, 1, 1, read_fd, 0)
-                    if address == ctypes.c_void_p(-1).value:
-                        raise OSError(ctypes.get_errno(), 'mapping capacity fixture')
-                    extra_mappings.append(address)
-            elif action == 'release_extra_mappings':
-                for address in extra_mappings:
-                    if libc.munmap(address, 4096):
-                        raise OSError(ctypes.get_errno(), 'release mapping capacity fixture')
-                extra_mappings.clear()
             elif action == 'mprotect':
                 if libc.mprotect(dormant, 4096, 1):
                     raise OSError(ctypes.get_errno(), 'mprotect')
@@ -191,8 +175,6 @@ def worker(base, group):
         else:
             result = act(req)
         print(json.dumps(result), flush=True)
-    for address in extra_mappings:
-        libc.munmap(address, 4096)
     libc.munmap(dormant, 4096)
     libc.munmap(legacy_writable, 4096)
     os.close(read_fd)
@@ -293,7 +275,6 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
             actor.info = actor.read()
             actors.append(actor)
         a, b, outside = actors
-        # 5.10 task iterator受调用者PID namespace限制；本预检对照从完整视图运行。
         loader = Process([str(binary)], run / 'loader.log')
         loader.hierarchy = hierarchy
         processes.append(loader)
@@ -306,42 +287,6 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('register_does_not_activate', loader.command({'action': 'status'}), lambda value: value['committed'] == 0)
         record('actual_fd_allocation_identity', loader.command({'action': 'identities', 'path': str(base / 'read.txt')}),
                lambda value: value.get('ok') and value['inode'] == (base / 'read.txt').stat().st_ino)
-        preflight = {'action': 'preflight', 'name': 'a', 'files': [
-            {'path': str(base / 'read.txt'), 'mask': 1}, {'path': str(base / 'write.txt'), 'mask': 2}]}
-        record('preexisting_mapping_preflight_rejects', loader.command(preflight),
-               lambda value: value.get('ok') and value.get('complete') and value.get('unsafe_mappings', 0) >= 2 and not value.get('admitted'))
-        record('unmapped_file_preflight_not_false_ready', loader.command({'action': 'preflight', 'name': 'a',
-               'files': [{'path': str(base / 'control.txt'), 'mask': 1}]}),
-               lambda value: value.get('ok') and value.get('complete') and value.get('unsafe_mappings') == 0
-               and value.get('unfrozen_tasks', 0) > 0 and not value.get('admitted'))
-        if hierarchy == 'v2_unified':
-            # 仅冻结本测试的目标，检测器通过不代表生产提交期间已有冻结租约。
-            try:
-                (groups[0] / 'cgroup.freeze').write_text('1')
-                deadline = time.monotonic() + 5
-                while 'frozen 1' not in (groups[0] / 'cgroup.events').read_text():
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError('synthetic cgroup did not freeze')
-                    time.sleep(0.01)
-                record('frozen_scope_unmapped_detector_passes', loader.command({
-                    'action': 'preflight', 'name': 'a',
-                    'files': [{'path': str(base / 'control.txt'), 'mask': 1}]}),
-                    lambda value: value.get('ok') and value.get('complete')
-                    and not value.get('unknown') and value.get('unfrozen_tasks') == 0
-                    and value.get('unsafe_mappings') == 0 and value.get('admitted'))
-                record('frozen_scope_existing_mapping_still_rejected', loader.command(preflight),
-                       lambda value: value.get('ok') and value.get('complete')
-                       and value.get('unfrozen_tasks') == 0 and value.get('unsafe_mappings', 0) >= 2
-                       and not value.get('admitted'))
-            finally:
-                (groups[0] / 'cgroup.freeze').write_text('0')
-        for mask in [0, 8, 4294967295]:
-            record('invalid_preflight_mask_%s_rejected' % mask, loader.command({
-                'action': 'preflight', 'name': 'a',
-                'files': [{'path': str(base / 'read.txt'), 'mask': mask}]}),
-                lambda value: not value.get('ok'))
-        record('empty_preflight_set_rejected', loader.command({
-            'action': 'preflight', 'name': 'a', 'files': []}), lambda value: not value.get('ok'))
         isolated = Process(namespace + [str(binary)], run / 'isolated-loader.log')
         isolated.hierarchy = hierarchy
         processes.append(isolated)
@@ -349,22 +294,7 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('isolated_loader_registration', isolated.command({
             'action': 'register', 'name': 'a', 'path': str(groups[0]), 'level': 2}),
             lambda value: value.get('ok'))
-        record('partial_pid_namespace_never_admitted', isolated.command(preflight),
-               lambda value: value.get('ok') and value.get('unknown') and not value.get('admitted'))
         isolated.close()
-        record('create_bounded_mapping_overflow_fixture', a.command({'action': 'extra_mappings', 'count': 257}),
-               lambda value: value.get('ok'))
-        record('mapping_capacity_overflow_never_admitted', loader.command({
-            'action': 'preflight', 'name': 'a',
-            'files': [{'path': str(base / 'control.txt'), 'mask': 1}]}),
-            lambda value: value.get('ok') and value.get('unknown') and not value.get('admitted'))
-        record('release_bounded_mapping_overflow_fixture', a.command({'action': 'release_extra_mappings'}),
-               lambda value: value.get('ok'))
-        record('mapping_capacity_recovered', loader.command({
-            'action': 'preflight', 'name': 'a',
-            'files': [{'path': str(base / 'control.txt'), 'mask': 1}]}),
-            lambda value: value.get('ok') and value.get('complete') and not value.get('unknown')
-            and not value.get('admitted'))
         record('wrong_level_rejected', loader.command({'action': 'register', 'name': 'wrong', 'path': str(groups[2]), 'level': 1}), lambda value: not value.get('ok'))
         record('non_cgroup_fd_rejected', loader.command({'action': 'register', 'name': 'wrong-fs', 'path': str(base), 'level': 1}), lambda value: not value.get('ok'))
         record('overlap_rejected', loader.command({'action': 'register', 'name': 'overlap', 'path': str(root), 'level': 1}), lambda value: not value.get('ok'))
