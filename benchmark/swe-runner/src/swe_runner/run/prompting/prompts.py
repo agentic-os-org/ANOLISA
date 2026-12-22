@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shlex
 from pathlib import Path, PurePosixPath
 
 from swe_runner.common.models import SWEInstance
@@ -81,6 +82,8 @@ def build_prompt(
         else:
             logger.warning("SKILL_GUIDANCE_SKIPPED reason=builtin_skill_missing")
     custom_section = f"<custom_instructions>\n\n{custom_prompt}\n\n</custom_instructions>\n\n" if custom_prompt else ""
+    docker_exec = f"docker exec -w {shlex.quote(str(work_dir))} {container_name} bash -c"
+    activate_testbed = "source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed"
     return f"""{custom_section}{skill_instruction}<pr_description>
 
 Repository: {instance.repo}
@@ -117,9 +120,9 @@ There are two different execution contexts:
 ## Hard rules
 - NEVER run shell commands on the host against `{work_dir}`.
 - ALWAYS run shell commands with:
-  `docker exec -w {work_dir} {container_name} bash -c '<command>'`
+  `{docker_exec} '<command>'`
 - For Python or pytest commands, prefer:
-  `docker exec -w {work_dir} {container_name} bash -c 'source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed && <command>'`
+  `{docker_exec} '{activate_testbed} && <command>'`
 - Paths are identical on host and in container.
 - If a command prints a path like `{work_dir}/foo/bar.py`, use that exact same path with host-side file tools.
 - Do NOT translate paths.
@@ -146,9 +149,9 @@ Before every action, apply this rule:
 
 Valid:
 - Read/edit `{work_dir}/pkg/module.py` with host-side file tools
-- `docker exec -w {work_dir} {container_name} bash -c 'source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed && python -m pytest path/to/test.py -x -v'`
-- `docker exec -w {work_dir} {container_name} bash -c 'pytest path/to/test.py -x -v'`
-- `docker exec -w {work_dir} {container_name} bash -c 'git diff'`
+- `{docker_exec} '{activate_testbed} && python -m pytest path/to/test.py -x -v'`
+- `{docker_exec} 'pytest path/to/test.py -x -v'`
+- `{docker_exec} 'git diff'`
 
 Invalid:
 - Running `pytest`, `python`, or `git` directly on the host
