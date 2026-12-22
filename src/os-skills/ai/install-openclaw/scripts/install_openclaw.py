@@ -467,6 +467,9 @@ def resolve_api_key(args, plan):
     )
 
 
+_FORBIDDEN_HOST_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
+
+
 def validate_base_url(value, flag="--base-url"):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty http:// or https:// URL, got {value!r}.")
@@ -493,6 +496,11 @@ def validate_base_url(value, flag="--base-url"):
         raise SystemExit(
             f"Invalid value for {flag}: base URL {display_url!r} must use http:// or https:// with a non-empty host."
         )
+    if "\\" in parsed.netloc:
+        raise SystemExit(
+            f"Invalid value for {flag}: could not parse URL {display_url!r} (backslash in URL authority). "
+            "Pass a valid http:// or https:// endpoint URL."
+        )
     userinfo, _, hostport = parsed.netloc.rpartition("@")
     if "[" in userinfo or "]" in userinfo:
         raise SystemExit(
@@ -510,6 +518,11 @@ def validate_base_url(value, flag="--base-url"):
         if not bracket_host or "[" in bracket_host or "[" in rest or "]" in rest or (rest and not rest.startswith(":")):
             raise SystemExit(
                 f"Invalid value for {flag}: could not parse URL {display_url!r} (malformed bracketed host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            )
+        if "%" in bracket_host:
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (IPv6 zone identifier is not allowed). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
         try:
@@ -535,6 +548,19 @@ def validate_base_url(value, flag="--base-url"):
         raise SystemExit(
             f"Invalid value for {flag}: base URL {display_url!r} must use http:// or https:// with a non-empty host."
         )
+    if not hostport.startswith("["):
+        try:
+            decoded_host = urllib.parse.unquote(hostname, errors="strict")
+        except UnicodeDecodeError as exc:
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (invalid percent-encoding in host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            ) from exc
+        if _FORBIDDEN_HOST_CHAR.search(decoded_host):
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (forbidden character in host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            )
     try:
         _ = parsed.port
     except ValueError as exc:
