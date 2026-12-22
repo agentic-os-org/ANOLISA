@@ -87,14 +87,22 @@ echo ""
 echo "Kernel Build Directory:"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 BUILD_DIR_MISSING=false
-if [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ]; then
+if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} $BUILD_DIR -> $REAL_PATH"
 else
-    if [ -d "$BUILD_DIR" ]; then
+    if [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
+        echo -e "  ${RED}✗${NC} $BUILD_DIR (not accessible)"
+    elif [ -d "$BUILD_DIR" ] && [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
+        echo -e "  ${RED}✗${NC} $BUILD_DIR (broken Makefile symlink)"
+    elif [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ ! -r "$BUILD_DIR/Makefile" ]; then
+        echo -e "  ${RED}✗${NC} $BUILD_DIR (Makefile is not readable)"
+    elif [ -d "$BUILD_DIR" ]; then
         echo -e "  ${RED}✗${NC} $BUILD_DIR (incomplete: missing Makefile)"
     elif [ -L "$BUILD_DIR" ]; then
         echo -e "  ${RED}✗${NC} $BUILD_DIR (broken or non-directory link)"
+    elif [ -e "$BUILD_DIR" ]; then
+        echo -e "  ${RED}✗${NC} $BUILD_DIR (not a directory)"
     else
         echo -e "  ${RED}✗${NC} $BUILD_DIR (not found)"
     fi
