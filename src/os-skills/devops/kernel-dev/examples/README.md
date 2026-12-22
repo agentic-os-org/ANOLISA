@@ -82,7 +82,7 @@ make test
 
 **特性：**
 - `greeting` (string) - 问候语
-- `repeat_count` (int) - 重复次数
+- `repeat_count` (int) - 重复次数（范围 0-100，默认 1）
 
 **编译和测试：**
 ```bash
