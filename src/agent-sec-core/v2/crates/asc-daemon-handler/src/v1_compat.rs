@@ -74,6 +74,20 @@ fn handle(dispatcher: &DaemonDispatcher, request: &DispatchRequest) -> DaemonRes
     if request.control.is_cancelled() || Instant::now() >= request.control.deadline() {
         return DaemonResponse::error(id, error_code::DEADLINE_EXCEEDED, "query deadline expired");
     }
+    // V1 requires nonempty query IDs even though V2 can look up empty ingestion keys.
+    if method::OBS_QUERY_METHODS.contains(&decoded.method.as_str())
+        && ["session_id", "run_id"].iter().any(|key| {
+            decoded.params[*key]
+                .as_str()
+                .is_some_and(|id| id.trim().is_empty())
+        })
+    {
+        return DaemonResponse::error(
+            id,
+            error_code::INVALID_ARGUMENT,
+            &asc_daemon_core::query::QueryError::InvalidArgument.to_string(),
+        );
+    }
     let method = decoded.method.clone();
     let result = dispatcher.handle_with_control_and_peer_pidfd(
         id,

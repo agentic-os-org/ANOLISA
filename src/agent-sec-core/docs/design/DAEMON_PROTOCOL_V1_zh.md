@@ -417,6 +417,11 @@ SQL `NULL` 桶以 `value: null` 交付（客户端按 v1 的 SQL 拼写渲染为
 
 参数：time range 和 pagination。
 
+[TARGET V2] 原生 V2 的 §6.8–6.10 按写入时的字符串原值匹配 `session_id` 和
+`run_id`，包括空串和纯空白。§6.8 可选的 `session_id` 省略或为 `null` 时不限定会话；
+§6.9–6.10 的必填 ID 省略或为 `null` 时仍返回 `invalid_argument`。UID 范围和同名会话
+消歧规则保持不变。`caller="agentsight"` 的 V1 兼容入口继续拒绝空串和纯空白 ID。
+
 ```json
 {
   "items": [

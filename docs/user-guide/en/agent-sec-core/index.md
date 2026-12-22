@@ -536,6 +536,10 @@ agent-sec-cli observability report --last
 agent-sec-cli observability report --session-id <id> --format json
 ```
 
+V2 reports include records with an empty `runId`. Use `--session-id ""` to
+select a session with an empty `sessionId`. The `--last` option can also select
+that session.
+
 ### Security Events
 
 To reduce the SQLite page cache budget for the security event writer, set
