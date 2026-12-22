@@ -700,6 +700,13 @@ status 1 and names the conflicting field. Let the batch finish or restore
 matching files from the same run before trying again. Archived batches can
 still omit the summary or individual counters.
 
+For runner summaries with `mean_pass_at_1` and complete trial verdicts,
+the check also compares that rate. An errored trial counts as an attempt
+but cannot count as a pass, even if it retains a positive verdict.
+With complete trial scores, the script verifies `avg_score` using the
+mean of each task's valid scores. This catches retries that change
+the metrics while leaving counts unchanged.
+
 In `batch_results.json`, use JSON booleans for each task's `avg_passed` and
 trial's `passed`. Missing or `null` values remain unknown. Both summary tools
 reject other values, such as `"false"` or `1`, before writing reports. Correct

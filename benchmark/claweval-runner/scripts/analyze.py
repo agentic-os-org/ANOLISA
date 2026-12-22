@@ -41,6 +41,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -341,8 +342,44 @@ def load_reports(report_dir: str) -> dict:
     return reports
 
 
+def _count_passes(trials: list[dict]) -> int:
+    """Match the runner even when a retained error still carries a pass."""
+    return sum(1 for t in trials if not t.get("error") and t.get("passed"))
+
+
+def _check_runner_means(summary: dict, groups: list, passes: list[int], k: int) -> None:
+    """Verify a complete runner batch even when a retry leaves counts unchanged."""
+    # Older and native archives can use different score denominators.
+    if "mean_pass_at_1" not in summary:
+        return
+    rate = summary["mean_pass_at_1"]
+    expected_rate = sum(passes) / (len(groups) * k)
+    if (
+        type(rate) not in (int, float)
+        or not 0 <= rate <= 1
+        or not math.isclose(rate, expected_rate)
+    ):
+        raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
+
+    if "avg_score" not in summary:
+        return
+    # Mirror batch_runner: average valid trials within each task, then
+    # average the unrounded task scores, excluding entirely errored tasks.
+    means = []
+    for group in groups:
+        scores = [trial.get("task_score") for trial in group if not trial.get("error")]
+        if any(type(score) not in (int, float) for score in scores):
+            return  # A partial archive cannot establish the score.
+        if scores:
+            means.append(sum(scores) / len(scores))
+    expected = round(sum(means) / len(means), 4) if means else 0.0
+    average = summary["avg_score"]
+    if type(average) not in (int, float) or average != expected:
+        raise ValueError("avg_score disagrees with batch_results.json")
+
+
 def checked_batch_summary(path: Path, data: list) -> bytes | None:
-    """Check only counters supported by the recorded trial evidence."""
+    """Check only metrics supported by the recorded trial evidence."""
     try:
         payload = path.read_bytes()
     except FileNotFoundError:
@@ -371,13 +408,15 @@ def checked_batch_summary(path: Path, data: list) -> bytes | None:
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
         passes = [
-            sum(t["passed"] for t in group)
+            _count_passes(group)
             for group in groups
             if all(isinstance(t.get("passed"), bool) for t in group)
         ]
         unknown = len(data) - len(passes)
         check(f"pass_at_{k}", sum(n > 0 for n in passes), unknown)
         check(f"pass_hat_{k}", passes.count(k), unknown)
+        if groups and not unknown:
+            _check_runner_means(summary, groups, passes, k)
     return payload
 
 
@@ -388,10 +427,7 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
     total_tasks = len(data)
     passed_tasks = count_passed_tasks(data)
     total_trials = sum(len(t.get("trials", [])) for t in data)
-    passed_trials = sum(
-        sum(1 for tr in t.get("trials", []) if tr.get("passed"))
-        for t in data
-    )
+    passed_trials = sum(_count_passes(t.get("trials", [])) for t in data)
 
     # Aggregate token/time stats from batch data
     total_input = sum(tr.get("input_tokens", 0) for t in data for tr in t.get("trials", []))
@@ -613,10 +649,7 @@ Examples:
     total_tasks = len(data)
     passed_tasks = count_passed_tasks(data)
     total_trials = sum(len(t.get("trials", [])) for t in data)
-    passed_trials = sum(
-        sum(1 for tr in t.get("trials", []) if tr.get("passed"))
-        for t in data
-    )
+    passed_trials = sum(_count_passes(t.get("trials", [])) for t in data)
     # 空/零试次批次（batch_results.json 为 [] 或 trials 全空）不得在报表
     # 生成后以 ZeroDivisionError 毁掉输出——守卫与 build_structured_data
     # 及 batch_runner 的既有写法一致
