@@ -694,6 +694,18 @@ class OpenClawExternalAgent(BaseAgent):
                 model_cfg = _dict_or_empty(defaults.get("model"))
                 model_cfg["primary"] = self.model_name
                 defaults["model"] = model_cfg
+            agents = agents_config.get("list")
+            if isinstance(agents, list):
+                for entry in agents:
+                    if not isinstance(entry, dict) or entry.get("id") != agent_id:
+                        continue
+                    # A per-agent model takes precedence over the profile default.
+                    model_cfg = entry.get("model")
+                    if isinstance(model_cfg, str):
+                        entry["model"] = self.model_name
+                    elif isinstance(model_cfg, dict):
+                        model_cfg["primary"] = self.model_name
+                    break
             allowed = _dict_or_empty(defaults.get("models"))
             defaults["models"] = allowed
             allowed[self.model_name] = allowed.get(self.model_name, {})
@@ -807,6 +819,7 @@ class OpenClawExternalAgent(BaseAgent):
         current_instruction = self._build_initial_instruction(instruction, container_id)
         iteration = 0
         oc_session_id: str | None = None
+        model_option = ["--model", self.model_name] if self.model_name else []
 
         while not max_iterations or iteration < max_iterations:
             iteration += 1
@@ -818,9 +831,8 @@ class OpenClawExternalAgent(BaseAgent):
                 "--timeout", timeout,
                 "--thinking", thinking,
             ]
-            # Pass the model from harbor's -m flag to OpenClaw.
-            if self.model_name:
-                cmd.extend(["--model", self.model_name])
+            model_option_index = len(cmd)
+            cmd.extend(model_option)
 
             # Resume existing session for context continuity.
             if oc_session_id:
@@ -842,6 +854,20 @@ class OpenClawExternalAgent(BaseAgent):
             )
 
             parsed = self._parse_openclaw_response(stdout_text, stderr_text)
+            if (
+                iteration == 1 and model_option and returncode == 1
+                and not stdout_text.strip() and parsed is None
+                and self._strip_ansi(stderr_text).strip() == "error: unknown option '--model'"
+            ):
+                # Only a known argument-parser rejection is safe to retry.
+                # The isolated trial profile already has the requested model.
+                cmd = cmd[:model_option_index] + cmd[model_option_index + len(model_option):]
+                model_option = []
+                returncode, stdout_text, stderr_text = await loop.run_in_executor(
+                    None, partial(self._sync_run_openclaw, cmd, self._extra_env)
+                )
+                parsed = self._parse_openclaw_response(stdout_text, stderr_text)
+
             parsed_label = "dict" if isinstance(parsed, dict) else type(parsed).__name__
             self.logger.info(
                 "%s: iteration %d | returncode=%d | parsed=%s",
