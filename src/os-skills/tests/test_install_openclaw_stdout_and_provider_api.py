@@ -112,6 +112,50 @@ class ProviderApiValidationTests(unittest.TestCase):
                     "an invalid provider API must be rejected before the config is written",
                 )
 
+    def test_unsupported_api_preflight_message_uses_the_normalized_value(self) -> None:
+        """The pre-flight branch reads metadata['api'], so it must see the trimmed value."""
+        result = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT),
+                "--config", str(self.config),
+                "--api-key", "provider-api-validation-placeholder",
+                "--provider-api", "  openai-completions  ",
+                "--skip-install-openclaw", "--skip-gateway",
+            ],
+            env=self.env,
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("unsupported provider api: openai-completions", result.stdout)
+        self.assertNotIn("  openai-completions  ", result.stdout, result.stdout)
+
+    def test_padded_value_is_normalized_for_config_preflight_and_summary(self) -> None:
+        """A padded --provider-api must not desync the config, pre-flight and summary."""
+        self.config.unlink(missing_ok=True)
+        result = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT),
+                "--config", str(self.config),
+                "--api-key", "provider-api-validation-placeholder",
+                "--provider-api", "  anthropic-messages  ",
+                *SKIP_FLAGS,
+            ],
+            env=self.env,
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = json.loads(self.config.read_text(encoding="utf-8"))
+        for provider in written["models"]["providers"].values():
+            self.assertEqual(provider["api"], "anthropic-messages")
+        self.assertNotIn("  anthropic-messages  ", result.stdout, result.stdout)
+        self.assertIn("api: anthropic-messages", result.stdout, result.stdout)
+
     def test_supported_values_are_written_verbatim(self) -> None:
         for value in ("anthropic-messages", "openai-completions"):
             with self.subTest(value=value):
