@@ -5,7 +5,7 @@
  * They access shared state via the pluginState singleton.
  */
 
-import { CommandExecutor, extractTiming } from "./commands.js";
+import { CommandExecutor, extractTiming, NO_WORKSPACE_SPECIFIED_MSG } from "./commands.js";
 import { mapErrorToLLMMessage } from "./btrfs-manager.js";
 import type { AgentToolResult, OpenClawSessionContext } from "../types-shim.js";
 import {
@@ -388,6 +388,20 @@ export async function handleConfig(
     const cfg = pluginState.resolvedConfig;
     const lines: string[] = ["Current ws-ckpt configuration:\n"];
     lines.push(`  autoCheckpoint: ${cfg.autoCheckpoint}`);
+
+    // A missing workspace is a usage error, not a connectivity failure:
+    // cmd.config() would synthesize the refusal without ever querying the
+    // daemon. Short-circuit here (mirrors hermes's _require_workspace
+    // pre-check) and quote the same guidance the CLI path surfaces, so
+    // operators fix the workspace config instead of troubleshooting daemon
+    // reachability.
+    if (!cfg.workspace) {
+      lines.push(`  maxSnapshotsNum: (unknown — no workspace configured)`);
+      lines.push(`  maxSnapshotsDuration: (unknown — no workspace configured)`);
+      lines.push(`  workspace: (not set)`);
+      lines.push(`\n(${NO_WORKSPACE_SPECIFIED_MSG})`);
+      return { text: lines.join("\n"), isError: false };
+    }
 
     // Always query daemon via `--format json` (stable versioned wire shape;
     // text format isn't a contract). No module-level cache — render
