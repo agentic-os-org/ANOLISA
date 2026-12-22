@@ -43,7 +43,7 @@ class GatewayPortListenersTest(unittest.TestCase):
         self.addCleanup(getpid_patcher.stop)
         getpid_patcher.start()
 
-    def test_fuser_timeout_falls_back_to_lsof(self) -> None:
+    def test_lsof_preferred_over_fuser_and_no_listener_does_not_fall_back(self) -> None:
         def fake_find(name: str) -> str:
             return {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
 
@@ -55,15 +55,58 @@ class GatewayPortListenersTest(unittest.TestCase):
         )
         with (
             mock.patch.object(self.module, "find_command", side_effect=fake_find),
+            mock.patch.object(self.module, "run_command", return_value=lsof_result) as run_mock,
+            redirect_stdout(io.StringIO()),
+        ):
+            pids = self.module.gateway_port_listeners(self.args)
+
+        self.assertEqual(pids, ["4242"])
+        run_mock.assert_called_once_with(
+            ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+            check=False,
+            timeout=8,
+            capture_output=True,
+        )
+
+        # Exit 1 with empty stdout means lsof confirmed no LISTEN socket;
+        # do not fall back to fuser -n tcp which also reports client connections.
+        lsof_none = subprocess.CompletedProcess(
+            ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+            1,
+            stdout="",
+            stderr="",
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find),
+            mock.patch.object(self.module, "run_command", return_value=lsof_none) as run_mock,
+            redirect_stdout(io.StringIO()),
+        ):
+            pids = self.module.gateway_port_listeners(self.args)
+
+        self.assertEqual(pids, [])
+        run_mock.assert_called_once()
+
+    def test_lsof_timeout_falls_back_to_fuser(self) -> None:
+        def fake_find(name: str) -> str:
+            return {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
+
+        fuser_result = subprocess.CompletedProcess(
+            ["/usr/bin/fuser", "-n", "tcp", "18789"],
+            0,
+            stdout="4242\n",
+            stderr="",
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find),
             mock.patch.object(
                 self.module,
                 "run_command",
                 side_effect=[
                     subprocess.TimeoutExpired(
-                        cmd=["/usr/bin/fuser", "-n", "tcp", "18789"],
+                        cmd=["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
                         timeout=8,
                     ),
-                    lsof_result,
+                    fuser_result,
                 ],
             ) as run_mock,
             redirect_stdout(io.StringIO()),
@@ -73,11 +116,11 @@ class GatewayPortListenersTest(unittest.TestCase):
         self.assertEqual(pids, ["4242"])
         self.assertEqual(
             run_mock.call_args_list[0].args[0],
-            ["/usr/bin/fuser", "-n", "tcp", "18789"],
+            ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
         )
         self.assertEqual(
             run_mock.call_args_list[1].args[0],
-            ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+            ["/usr/bin/fuser", "-n", "tcp", "18789"],
         )
 
     def test_fuser_stdout_not_concatenated_with_stderr(self) -> None:
@@ -147,22 +190,11 @@ class GatewayPortListenersTest(unittest.TestCase):
         )
         with (
             mock.patch.object(self.module, "find_command", side_effect=fake_find_both),
-            mock.patch.object(
-                self.module,
-                "run_command",
-                side_effect=[
-                    subprocess.CompletedProcess(
-                        ["/usr/bin/fuser", "-n", "tcp", "18789"],
-                        1,
-                        stdout="",
-                        stderr="18789/tcp: 1000\n",
-                    ),
-                    lsof_with_warning,
-                ],
-            ),
+            mock.patch.object(self.module, "run_command", return_value=lsof_with_warning) as run_mock,
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(self.module.gateway_port_listeners(self.args), ["5150"])
+        run_mock.assert_called_once()
 
     def test_filters_self_pid_and_non_positive_pids(self) -> None:
         def fake_find_fuser_only(name: str) -> str:
@@ -207,16 +239,16 @@ class GatewayPortListenersTest(unittest.TestCase):
                 "run_command",
                 side_effect=[
                     subprocess.CompletedProcess(
-                        ["/usr/bin/fuser", "-n", "tcp", "18789"],
-                        0,
-                        stdout="0 7777\n",
-                        stderr="18789/tcp:\n",
+                        ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+                        2,
+                        stdout="",
+                        stderr="lsof failed\n",
                     ),
                     subprocess.CompletedProcess(
-                        ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+                        ["/usr/bin/fuser", "-n", "tcp", "18789"],
                         0,
                         stdout="9191\n",
-                        stderr="",
+                        stderr="18789/tcp:\n",
                     ),
                 ],
             ),
@@ -224,11 +256,11 @@ class GatewayPortListenersTest(unittest.TestCase):
         ):
             self.assertEqual(self.module.gateway_port_listeners(self.args), ["9191"])
 
-    def test_fuser_oserror_falls_back_to_lsof_and_both_oserror_return_empty(self) -> None:
+    def test_lsof_oserror_falls_back_to_fuser_and_both_oserror_return_empty(self) -> None:
         fake_find = lambda name, **_: {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
-        lsof_ok = subprocess.CompletedProcess(["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"], 0, stdout="7373\n", stderr="")
+        fuser_ok = subprocess.CompletedProcess(["/usr/bin/fuser", "-n", "tcp", "18789"], 0, stdout="7373\n", stderr="")
         with mock.patch.object(self.module, "find_command", side_effect=fake_find), \
-             mock.patch.object(self.module, "run_command", side_effect=[PermissionError(13, "Permission denied"), lsof_ok]), \
+             mock.patch.object(self.module, "run_command", side_effect=[PermissionError(13, "Permission denied"), fuser_ok]), \
              redirect_stdout(io.StringIO()):
             self.assertEqual(self.module.gateway_port_listeners(self.args), ["7373"])
         with mock.patch.object(self.module, "find_command", side_effect=fake_find), \
