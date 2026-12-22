@@ -70,6 +70,28 @@ def test_save_instance_result_writes_result_and_prediction(tmp_path: Path) -> No
     assert predictions["inst-1"]["model_patch"] == "diff"
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_resume_finds_saved_namespaced_instance(tmp_path: Path, success: bool) -> None:
+    store = RunOutputStore(tmp_path)
+    name = "team/project/case-1"
+    result = InstanceResult(
+        instance=_instance(name),
+        agent_result=AgentResult(raw_output="done", patch=None, success=success, duration_seconds=1.0),
+        prediction=None,
+        success=success,
+    )
+    store.write_instance_result_file(result)
+    nested = tmp_path / "results/team/project"
+    assert (nested / "case-1.json").is_file()
+    # A nested backup must not cause an unrelated task to be skipped.
+    (nested / "backup.json").write_text('{"instance_id":"other","success":true}', encoding="utf-8")
+    (nested / "partial.json").write_text("{", encoding="utf-8")
+
+    resumed = RunOutputStore(tmp_path)
+    assert resumed.load_attempted_instance_ids() == {name}
+    assert resumed.load_attempted_instance_ids(successful_only=True) == ({name} if success else set())
+
+
 def test_load_attempted_instance_ids_ignores_invalid_result_files(tmp_path: Path) -> None:
     results_dir = tmp_path / "results"
     results_dir.mkdir()
