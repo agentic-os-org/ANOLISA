@@ -127,6 +127,37 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     return normalized
 
 
+def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split: str) -> None:
+    """Check the run-wide grading source before SWE-bench overwrites its metadata."""
+    from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
+
+    # SWE-bench 5 records this once per run, not per model or instance.
+    # Older harnesses may have reports but no run.json or LOG_RUN_METADATA.
+    path = output_dir / RUN_EVALUATION_LOG_DIR / run_id / "run.json"
+    error = f"Cannot verify run.json for run {run_id}. Use a fresh --run-id."
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PredictionInputError(error) from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise PredictionInputError(error)
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PredictionInputError(error) from exc
+    if not isinstance(saved, dict):
+        raise PredictionInputError(error)
+    # A task repository overrides the dataset in the harness. This wrapper
+    # only evaluates datasets, so it cannot resume a task-repository run.
+    if saved.get("dataset") != dataset_name or saved.get("split") != split or saved.get("task_repo") is not None:
+        raise PredictionInputError(
+            f"The grading source in run.json for run {run_id} does not match --subset and --split. "
+            "Use a fresh --run-id."
+        )
+
+
 def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict]) -> None:
     """Verify both the verdict and the patch before SWE-bench skips an instance."""
     from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
@@ -308,17 +339,6 @@ def run_evaluation(
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
     instance_ids = list(predictions)
     output_dir = output_dir.resolve()
-    _verify_completed_patches(output_dir, run_id, predictions)
-
-    from swebench import run_evaluation as swebench_run_evaluation
-
-    _install_swebench_rootless_copy_patch()
-    _ensure_docker_host_for_rootless_context()
-
-    # Use the validated in-memory data once; the content-addressed snapshot
-    # keeps concurrent evaluations from changing the harness input.
-    normalized_path = _save_normalized_predictions(output_dir, predictions)
-    logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
 
     # run/dataset.py passes custom subset paths straight through; the
     # evaluator must resolve the same way so a dataset the run command
@@ -337,6 +357,19 @@ def run_evaluation(
             or subset.startswith(("./", "../", f".{os.sep}", f"..{os.sep}"))
         )
         dataset_name = str(source.resolve()) if is_local else subset
+
+    _verify_run_dataset(output_dir, run_id, dataset_name, split)
+    _verify_completed_patches(output_dir, run_id, predictions)
+
+    from swebench import run_evaluation as swebench_run_evaluation
+
+    _install_swebench_rootless_copy_patch()
+    _ensure_docker_host_for_rootless_context()
+
+    # Use the validated in-memory data once; the content-addressed snapshot
+    # keeps concurrent evaluations from changing the harness input.
+    normalized_path = _save_normalized_predictions(output_dir, predictions)
+    logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
 
     # swebench's entry point is not a stable API: 5.x dropped cache_level,
     # force_rebuild, clean and namespace, and passing any of them raises TypeError
