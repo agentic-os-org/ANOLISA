@@ -271,6 +271,8 @@ individual errors do not override an otherwise completed task outcome.
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
 Nonzero scores must fit the range of a Python float without rounding to zero.
+All three paths must name files. A path that ends in `/`, `/.` or `/..` is
+rejected before any file is read or written.
 Omit `--output` for UTF-8 CSV on stdout. Optional files are published atomically
 through an owned temporary file, preserve prior output on publication failure,
 and cannot alias either input by path or file link. Input evidence is unchanged.

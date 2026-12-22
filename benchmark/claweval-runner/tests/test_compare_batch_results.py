@@ -352,6 +352,104 @@ def test_file_export_is_utf8_and_input_bytes_remain_unchanged(tmp_path: Path):
     assert list(output.parent.iterdir()) == [output]
 
 
+def tree(root: Path) -> dict[str, bytes | None]:
+    return {
+        str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("option", ["--baseline", "--candidate", "--output", "-o"])
+@pytest.mark.parametrize("suffix", ["/", "//", "/.", "/./", "/.."])
+def test_directory_style_paths_are_rejected(
+    tmp_path: Path, option: str, suffix: str
+) -> None:
+    output = tmp_path / "report.csv"
+    output.write_bytes(b"previous")
+    paths = {
+        "--baseline": str(tmp_path / "baseline.json"),
+        "--candidate": str(tmp_path / "candidate.json"),
+        "--output": str(output),
+    }
+    for path in ("--baseline", "--candidate"):
+        Path(paths[path]).write_text(json.dumps([task("t", True, 0.8)]))
+    long_option = "--output" if option == "-o" else option
+    # A missing output must not be created as a file, nor its parent directory.
+    targets = [paths[long_option]]
+    if long_option == "--output":
+        targets += [str(tmp_path / "missing.csv"), str(tmp_path / "missing/report.csv")]
+    before = tree(tmp_path)
+
+    for target in targets:
+        arguments = {**paths, long_option: target + suffix}
+        if option == "-o":
+            arguments["-o"] = arguments.pop("--output")
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), *(x for kv in arguments.items() for x in kv)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert result.returncode == 2, result.stderr
+        assert "must name a file, not a directory" in result.stderr
+        assert option in result.stderr.splitlines()[-1]
+        assert "Traceback" not in result.stderr
+        assert result.stdout == ""
+        assert tree(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "report.csv",
+        "./report.csv",
+        "../report.csv",
+        "new/nested/report.csv",
+        "./new/./report.csv",
+        ".report",
+        "report.",
+        "..report..csv",
+        " report 1.csv ",
+    ],
+)
+def test_file_paths_with_dots_and_spaces_are_used_as_given(
+    tmp_path: Path, name: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    for source in (" base.json", "cand..json"):
+        (work / source).write_text(json.dumps([task("t", True, 0.8)]))
+    before = tree(tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--baseline",
+            "./ base.json",
+            "--candidate",
+            "../work/cand..json",
+            "--output",
+            name,
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    output = Path(os.path.normpath(work / name))
+    assert output.read_text(encoding="utf-8").startswith("task_id,")
+    after = tree(tmp_path)
+    assert {path for path, data in after.items() if data is not None} == {
+        *(path for path, data in before.items() if data is not None),
+        str(output.relative_to(tmp_path)),
+    }
+    assert before.items() <= after.items()
+
+
 def test_output_cannot_replace_an_input(tmp_path: Path):
     result, baseline, _ = invoke(
         tmp_path,
