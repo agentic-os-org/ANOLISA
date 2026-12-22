@@ -180,9 +180,10 @@ then start again with `--config ... --managed`.
 See the [configuration reference](../../docs/user-guide/en/skillfs/index.md#mount-configuration)
 for the TOML example, supported flags, and OpenClaw integration limits.
 
-`explain --config` inspects the current files. For a running Linux managed
-multi-source mount, use `skillfs explain --mountpoint /mnt/skillfs --skill demo`
-to see the worker's selected source and default directory membership.
+`explain --config` inspects the current files. For a Linux managed mount with
+multiple sources or at least one package, use
+`skillfs explain --mountpoint /mnt/skillfs --skill demo` to see the selected
+source and default directory membership at worker startup.
 See the [diagnostic reference](../../docs/user-guide/en/skillfs/index.md#explain)
 for output and exit codes.
 

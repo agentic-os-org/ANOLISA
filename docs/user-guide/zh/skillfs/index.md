@@ -453,8 +453,9 @@ rm -rf "$tmp"
 
 #### 查询运行中的挂载
 
-对于至少有两个不同配置来源的 Linux `--managed` 挂载，使用挂载者的用户身份、
-挂载命名空间和运行目录，按精确技能名查询：
+要查询 Linux `--managed` 挂载，配置中需有至少两个不同的源或至少一个 `[[packages]]` 条目。
+如果包挂载的源少于两个，请使用 `skillfs explain --help` 中注明支持包的版本启动挂载并查询。
+使用挂载者的用户身份、挂载命名空间和运行目录，按精确技能名查询。
 
 ```bash
 skillfs explain --mountpoint /mnt/skillfs --skill demo
@@ -465,8 +466,8 @@ skillfs explain --mountpoint /mnt/skillfs --skill demo --format json
 先前保存的选源结果。如果传入挂载内的子路径，查找该路径时仍可能等待工作进程。
 
 如果 A 和 B 都提供 `demo`，调整 TOML 优先级后，`--config` 可能选中 B，
-而已有挂载仍提供 A。运行报告使用只读工作进程实际观察到的选源结果，以及 FUSE
-启动时根据已加载视图生成的默认 `/skills` 目录列表。次级技能仍可能通过已知路径读取。
+而已有挂载仍提供 A。运行报告显示 FUSE 启动时工作进程的选源结果和默认 `/skills`
+目录列表。后续对源的修改不会更新报告。次级技能仍可能通过已知路径读取。
 如果挂载后移走赢家的 `SKILL.md`，报告仍可显示 `selected`，技能名也可能仍在目录中，
 而读取正文会返回 `ENOENT`。排查内容可读性时，请从挂载路径读取该文件。
 
