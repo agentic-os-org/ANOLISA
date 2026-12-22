@@ -79,39 +79,37 @@ pub fn run_consolidation_owned(
     let mut facts = Vec::new();
 
     // Rule 1: file write patterns → working-context
-    facts.extend(rule_working_context(entries, session_id));
+    facts.extend(accepted_facts(rule_working_context(entries, session_id)));
 
     // Rule 2: search queries → interest
-    facts.extend(rule_interest(entries, session_id));
+    facts.extend(accepted_facts(rule_interest(entries, session_id)));
 
     // Rule 3: edit patterns → change
-    facts.extend(rule_change(entries, session_id));
+    facts.extend(accepted_facts(rule_change(entries, session_id)));
 
     // Rule 4: error patterns → lesson
-    facts.extend(rule_lesson(entries, session_id));
+    let lessons = rule_lesson(entries, session_id);
+    facts.extend(fixed_confidence_prefix(lessons, config.max_facts));
 
     // Rule 5: promote events → promoted
-    facts.extend(rule_promoted(entries, session_id));
+    let promotions = rule_promoted(entries, session_id);
+    facts.extend(fixed_confidence_prefix(promotions, config.max_facts));
 
     // Rule 6: session stats → summary
-    facts.extend(rule_session_summary(entries, session_id));
+    facts.extend(accepted_facts(rule_session_summary(entries, session_id)));
 
     // Rule 7: episodic memory → task chains
-    if config.episodic_enabled {
-        let episodes = super::episode::extract_episodes(
+    let episodes = if config.episodic_enabled {
+        super::episode::extract_episodes(
             entries,
             session_id,
             config.min_episode_steps,
             config.max_episodes_per_session,
-        );
-        facts.extend(episodes.iter().map(|e| e.to_fact()));
-    }
-
-    // Filter out facts that look like prompt injection attempts.
-    facts.retain(|f| {
-        !crate::safety::looks_like_prompt_injection(&f.title)
-            && !crate::safety::looks_like_prompt_injection(&f.content)
-    });
+        )
+    } else {
+        Vec::new()
+    };
+    facts.extend(accepted_facts(episodes.iter().map(|e| e.to_fact())));
 
     // Sort by confidence descending, truncate to max_facts.
     facts.sort_by(|a, b| {
@@ -129,6 +127,26 @@ pub fn run_consolidation_owned(
     );
 
     facts
+}
+
+// Apply the same title and content checks to every rule.
+fn accepted_facts(
+    candidates: impl IntoIterator<Item = ConsolidatedFact>,
+) -> impl Iterator<Item = ConsolidatedFact> {
+    candidates.into_iter().filter(|f| {
+        !crate::safety::looks_like_prompt_injection(&f.title)
+            && !crate::safety::looks_like_prompt_injection(&f.content)
+    })
+}
+
+// Within a rule that assigns every fact the same confidence, the stable
+// sort keeps earlier ties. Only the first max_facts accepted entries from
+// each such rule can survive. Rejected entries must not consume slots.
+fn fixed_confidence_prefix(
+    candidates: impl Iterator<Item = ConsolidatedFact>,
+    limit: usize,
+) -> impl Iterator<Item = ConsolidatedFact> {
+    accepted_facts(candidates).take(limit)
 }
 
 // ── Rule 1: Working Context ─────────────────────────────────────
@@ -322,7 +340,10 @@ fn rule_change(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Consolidate
 // ── Rule 4: Lesson ──────────────────────────────────────────────
 // Trigger: Failed tool calls, except sanitized searches with no actionable query or path.
 
-fn rule_lesson(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<ConsolidatedFact> {
+fn rule_lesson(
+    entries: &[OwnedAuditEntry],
+    session_id: &str,
+) -> impl Iterator<Item = ConsolidatedFact> {
     entries
         .iter()
         .filter(|e| {
@@ -330,7 +351,7 @@ fn rule_lesson(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Consolidate
                 && e.error.is_some()
                 && !(e.tool == "memory_search" && crate::audit::is_sanitized_query_path(&e.path))
         })
-        .map(|e| {
+        .map(move |e| {
             let error = e.error.as_deref().unwrap_or("(unknown error)");
             let path = if e.path.is_empty() {
                 "(no path)".to_string()
@@ -365,7 +386,6 @@ fn rule_lesson(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Consolidate
                 0.6, // Errors are always worth remembering.
             )
         })
-        .collect()
 }
 
 /// Classify an error message into a human-readable category.
@@ -393,11 +413,14 @@ fn classify_error(error: &str) -> &str {
 // Trigger: mem_promote succeeded.
 // Extracts: "Agent promoted <path> to persistent memory"
 
-fn rule_promoted(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<ConsolidatedFact> {
+fn rule_promoted(
+    entries: &[OwnedAuditEntry],
+    session_id: &str,
+) -> impl Iterator<Item = ConsolidatedFact> {
     entries
         .iter()
         .filter(|e| e.tool == "mem_promote" && e.ok && !e.path.is_empty())
-        .map(|e| {
+        .map(move |e| {
             // Path format: "scratch/<file> -> <store_path>"
             let title = format!("提升为持久记忆: {}", e.path);
             let content = format!(
@@ -415,7 +438,6 @@ fn rule_promoted(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Consolida
                 0.95,
             )
         })
-        .collect()
 }
 
 // ── Rule 6: Session Summary ─────────────────────────────────────
@@ -676,7 +698,7 @@ mod tests {
             false,
             Some("missing `config.toml entry, deployed yesterday"),
         )];
-        let facts = rule_lesson(&entries, "sid");
+        let facts: Vec<_> = rule_lesson(&entries, "sid").collect();
         assert_eq!(facts.len(), 1);
         assert!(
             facts[0].content.contains("'config.toml"),
@@ -725,7 +747,7 @@ mod tests {
             false,
             Some("file not found"),
         )];
-        let facts = rule_lesson(&entries, "sid");
+        let facts: Vec<_> = rule_lesson(&entries, "sid").collect();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].category, FactCategory::Lesson);
         assert!(facts[0].content.contains("文件不存在"));
@@ -741,9 +763,70 @@ mod tests {
             false,
             Some("file not found"),
         ));
-        let facts = rule_lesson(&entries, "sid");
+        let facts: Vec<_> = rule_lesson(&entries, "sid").collect();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].related_paths, ["notes/missing.md"]);
+    }
+
+    #[test]
+    fn fixed_confidence_prefix_stops_after_enough_accepted_facts() {
+        let mut entries = vec![make_entry("mem_promote", "<tool>", true, None)];
+        entries.extend(vec![make_entry("mem_promote", "saved.md", true, None); 200]);
+
+        for (limit, expected, visits) in [(0, 0, 0), (3, 3, 4), (usize::MAX, 200, 201)] {
+            let mut visited = 0;
+            let candidates = rule_promoted(&entries, "sid").inspect(|_| visited += 1);
+            assert_eq!(fixed_confidence_prefix(candidates, limit).count(), expected);
+            assert_eq!(visited, visits, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn fixed_confidence_rules_skip_filtered_facts_before_counting_slots() {
+        let mut config = default_config();
+        config.episodic_enabled = false;
+        config.max_facts = 3;
+        let rejected = "<tool>";
+        assert!(crate::safety::looks_like_prompt_injection(rejected));
+        for (tool, ok, error, category) in [
+            ("mem_read", false, Some("missing"), FactCategory::Lesson),
+            ("mem_promote", true, None, FactCategory::Promoted),
+        ] {
+            let mut entries = vec![make_entry(tool, rejected, ok, error)];
+            if !ok {
+                entries.push(make_entry(tool, "clean.md", false, Some(rejected)));
+            }
+            for path in ["b.md", "b.md", "a.md", "last.md"] {
+                entries.push(make_entry(tool, path, ok, error));
+            }
+
+            let facts = run_consolidation_owned(&entries, "sid", &config);
+            assert!(facts.iter().all(|fact| fact.category == category));
+            let paths: Vec<_> = facts
+                .iter()
+                .map(|fact| fact.related_paths.first().map(String::as_str))
+                .collect();
+            assert_eq!(paths, [Some("b.md"), Some("b.md"), Some("a.md")]);
+        }
+    }
+
+    #[test]
+    fn later_promotions_outrank_a_full_batch_of_lessons() {
+        let mut config = default_config();
+        config.episodic_enabled = false;
+        config.max_facts = 3;
+        let mut entries = vec![make_entry("mem_read", "missing", false, Some("error")); 200];
+        entries.push(make_entry("mem_promote", "second", true, None));
+        entries.push(make_entry("mem_promote", "first", true, None));
+
+        let facts = run_consolidation_owned(&entries, "sid", &config);
+        assert_eq!(facts.len(), 3);
+        assert_eq!(facts[0].related_paths, ["second"]);
+        assert_eq!(facts[1].related_paths, ["first"]);
+        assert_eq!(facts[2].category, FactCategory::Lesson);
+
+        config.max_facts = 0;
+        assert!(run_consolidation_owned(&entries, "sid", &config).is_empty());
     }
 
     #[test]
@@ -754,7 +837,7 @@ mod tests {
             true,
             None,
         )];
-        let facts = rule_promoted(&entries, "sid");
+        let facts: Vec<_> = rule_promoted(&entries, "sid").collect();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].category, FactCategory::Promoted);
         assert!(facts[0].confidence >= 0.9);
