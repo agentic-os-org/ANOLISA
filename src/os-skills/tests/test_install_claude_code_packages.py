@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the Claude Code installer with an isolated package database and PATH."""
 
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
@@ -49,18 +51,36 @@ class ClaudeCodePackageTests(unittest.TestCase):
         self.stub(
             "dpkg-query",
             r"""echo "$3" >> "$HOME/log"
-[ "$1" = -W ] && [ "$2" = '-f=${Status}\n' ] || exit 2
+[ "$1" = -W ] && [ "$2" = '-f=${db:Status-Eflag} ${db:Status-Status}\n' ] || exit 2
 case "$3" in
     git) [ -f "$HOME/missing" ] && exit 1 ;;
-    libstdc++6) if [ -f "$HOME/missing" ]; then echo 'deinstall ok config-files'; exit 0; fi ;;
+    tar) if [ -f "$HOME/badstate" ]; then echo 'ok half-configured'; exit 0; fi ;;
+    gzip) if [ -f "$HOME/badstate" ]; then echo 'reinstreq installed'; exit 0; fi ;;
+    libc6) if [ -f "$HOME/badstate" ]; then echo 'ok installed'; exit 1; fi ;;
+    libstdc++6) if [ -f "$HOME/missing" ]; then echo 'ok config-files'; exit 0; fi ;;
 esac
-echo 'install ok installed'""",
+echo 'ok installed'""",
         )
         self.stub(
             "apt-get",
             'echo "$* ${DEBIAN_FRONTEND:-}" >> "$HOME/log"\n'
             f'if [ "$1" = update ]; then exit {update_status}; fi',
         )
+
+    def _write_dpkg_status(self, statuses: dict[str, str]) -> Path:
+        admindir = self.home / "dpkg-admin"
+        admindir.mkdir(exist_ok=True)
+        with (admindir / "status").open("w", encoding="utf-8") as status_file:
+            for package, status_line in sorted(statuses.items()):
+                status_file.write(
+                    f"Package: {package}\n"
+                    f"Status: {status_line}\n"
+                    "Architecture: all\n"
+                    "Version: 1.0\n"
+                    "Maintainer: Test <test@example.org>\n"
+                    "Description: test prerequisite\n\n"
+                )
+        return admindir
 
     def test_installed_debian_packages_skip_apt_and_sudo(self) -> None:
         self.stub_debian()
@@ -73,6 +93,67 @@ echo 'install ok installed'""",
         (self.home / "missing").touch()
         calls = self.install()
         self.assertEqual(calls.count("sudo"), 0 if os.geteuid() == 0 else 2)
+        self.assertEqual(
+            [line.strip() for line in calls if line.startswith(("update", "install"))],
+            ["update noninteractive", "install -y git libstdc++6 noninteractive"],
+        )
+
+    def test_debian_reinstalls_incomplete_reinstreq_and_failed_queries(self) -> None:
+        self.stub_debian()
+        (self.home / "badstate").touch()
+        calls = self.install()
+        self.assertEqual(
+            [line.strip() for line in calls if line.startswith(("update", "install"))],
+            ["update noninteractive", "install -y tar gzip libc6 noninteractive"],
+        )
+
+    @unittest.skipUnless(shutil.which("dpkg-query"), "requires dpkg-query")
+    def test_held_debian_packages_skip_apt_and_sudo(self) -> None:
+        admindir = self._write_dpkg_status(
+            {
+                "curl": "install ok installed",
+                "git": "install ok installed",
+                "tar": "install ok installed",
+                "gzip": "install ok installed",
+                "libc6": "hold ok installed",
+                "libstdc++6": "hold ok installed",
+            }
+        )
+        self.stub(
+            "dpkg-query",
+            f'echo "$3" >> "$HOME/log"\n'
+            f'exec "{shutil.which("dpkg-query")}" --admindir="{admindir}" "$@"',
+        )
+        self.stub(
+            "apt-get",
+            'echo "$* ${DEBIAN_FRONTEND:-}" >> "$HOME/log"\nexit 1',
+        )
+        self.assertCountEqual(
+            self.install(), ["curl", "git", "tar", "gzip", "libc6", "libstdc++6"]
+        )
+
+    @unittest.skipUnless(shutil.which("dpkg-query"), "requires dpkg-query")
+    def test_held_broken_debian_packages_are_still_flagged(self) -> None:
+        admindir = self._write_dpkg_status(
+            {
+                "curl": "install ok installed",
+                "git": "hold ok half-configured",
+                "tar": "install ok installed",
+                "gzip": "install ok installed",
+                "libc6": "hold ok installed",
+                "libstdc++6": "hold reinstreq installed",
+            }
+        )
+        self.stub(
+            "dpkg-query",
+            f'echo "$3" >> "$HOME/log"\n'
+            f'exec "{shutil.which("dpkg-query")}" --admindir="{admindir}" "$@"',
+        )
+        self.stub(
+            "apt-get",
+            'echo "$* ${DEBIAN_FRONTEND:-}" >> "$HOME/log"',
+        )
+        calls = self.install()
         self.assertEqual(
             [line.strip() for line in calls if line.startswith(("update", "install"))],
             ["update noninteractive", "install -y git libstdc++6 noninteractive"],

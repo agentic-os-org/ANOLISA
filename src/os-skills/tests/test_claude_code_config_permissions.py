@@ -56,7 +56,7 @@ echo ':'
 """
 
 STUBS = {
-    "dpkg-query": "#!/bin/sh\necho 'install ok installed'\n",
+    "dpkg-query": "#!/bin/sh\necho 'ok installed'\n",
     "apt-get": "#!/bin/sh\nexit 1\n",
     "rpm": "#!/usr/bin/env bash\nexit 0\n",   # every prerequisite looks installed
     "sudo": "#!/usr/bin/env bash\nexit 0\n",  # never touch the package manager

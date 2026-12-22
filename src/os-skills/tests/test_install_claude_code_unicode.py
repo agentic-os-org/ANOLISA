@@ -35,7 +35,7 @@ class ClaudeCodeSettingsUnicodeTests(unittest.TestCase):
         self.settings = self.home / ".claude" / "settings.json"
         for name, body in (
             ("rpm", "exit 0"),
-            ("dpkg-query", "echo 'install ok installed'"),
+            ("dpkg-query", "echo 'ok installed'"),
             ("apt-get", "exit 1"),
             ("curl", "exit 1"),
             ("node", "echo v22.0.0"),
