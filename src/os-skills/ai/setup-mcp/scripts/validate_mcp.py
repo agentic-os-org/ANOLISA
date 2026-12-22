@@ -525,6 +525,9 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
     return ok
 
 
+_RUNTIME_VARIABLE = r"\$(?:\w+|\{[^}]+\})"
+
+
 def _valid_remote_address(value: str) -> bool:
     """Check the literal HTTP(S) endpoint without resolving or contacting it."""
     if re.search(r"[\x00-\x1f\x7f]", value):
@@ -534,7 +537,7 @@ def _valid_remote_address(value: str) -> bool:
     # supply the entire URL. Use stand-ins for host and port variables so
     # a placeholder in a query cannot hide a malformed literal address.
     value = value.strip()
-    variable = r"\$(?:\w+|\{[^}]+\})"
+    variable = _RUNTIME_VARIABLE
     if re.match(variable, value):
         return True
     value = re.sub(r"\[" + variable + r"\]", "[::1]", value)
@@ -550,6 +553,48 @@ def _valid_remote_address(value: str) -> bool:
         parts.scheme in ("http", "https")
         and bool(parts.hostname)
         and not re.search(r"[\s\\]", parts.netloc)
+    )
+
+
+def _has_invalid_ipv4_host(value: str) -> bool:
+    """Tell whether Node's URL parser would reject the host as a bad IPv4 address.
+
+    A host whose last label is a number is always read as IPv4 there. Short,
+    octal and hexadecimal forms such as 127.1 are valid. Hosts that need a
+    runtime variable or decoding are left alone.
+    """
+    try:
+        parts = urlsplit(re.sub(_RUNTIME_VARIABLE, "$", value.strip()))
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    if "[" in parts.netloc or not host.isascii() or re.search(r"[$%]", host):
+        return False
+
+    labels = host.split(".")
+    if len(labels) > 1 and not labels[-1]:
+        labels.pop()
+    if not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]):
+        return False
+    if len(labels) > 4:
+        return True
+    numbers = []
+    for label in labels:
+        # Ten decimal digits already exceed the largest IPv4 address.
+        match = re.fullmatch(r"0x([0-9a-f]*)|0([0-7]*)|([1-9][0-9]{0,9})", label)
+        if not match:
+            return True
+        hexadecimal, octal, decimal = match.groups()
+        if decimal:
+            numbers.append(int(decimal))
+        elif octal is not None:
+            numbers.append(int(octal or "0", 8))
+        else:
+            numbers.append(int(hexadecimal or "0", 16))
+    # The last number fills every byte that the earlier ones leave open.
+    return (
+        any(number > 255 for number in numbers[:-1])
+        or numbers[-1] >= 256 ** (5 - len(numbers))
     )
 
 
@@ -608,6 +653,13 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 print(
                     f"ERROR: [{name}] {field} must be an absolute HTTP(S) URL "
                     "with a host and a valid optional port",
+                    file=sys.stderr,
+                )
+                ok = False
+            elif field in ("httpUrl", "url") and _has_invalid_ipv4_host(value):
+                print(
+                    f"ERROR: [{name}] {field} has an invalid IPv4 address; each "
+                    "part must be 0-255, and a colon must separate the port",
                     file=sys.stderr,
                 )
                 ok = False
