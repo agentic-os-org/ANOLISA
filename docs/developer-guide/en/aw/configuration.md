@@ -68,7 +68,8 @@ Key short-policy compilation rules:
 - **Capability bindings and ordering**
   - `shell_scan` calls `scan_code` at `tool.before`. At `tool.after`, `sec-core.tool_output_mask` calls `scan_tool_output` and `tokenless.tool_output_compression` calls `post_tool`. Compression accepts only `best_effort`.
   - Both output capabilities claim `replace_result` at `tool.after`. AW permits only one result replacement step per target. If you enable masking and compression on the same target, `aw config validate` rejects the policy when it reads the deployment binding. It reports `multiple result replacement owners for one target`.
-  - AW marks events with enforced steps as required. Policies with only optional steps use native fallback. AW runs the result replacement step last. Before that step, AW runs enforced Provider steps, enforced custom steps, and optional steps in that order.
+  - AW runs the result replacement step last. Before that step, AW runs enforced Provider steps, enforced custom steps, and optional steps in that order.
+- AW sets **`required: true`** in the expanded policy only if the event has an `enforce` step and every target that matches a step also matches an `enforce` step. If Pi matches an `enforce` step and OpenClaw matches only a `best_effort` step, the shared flag is `false`. Pi still requires the event.
 - **Step IDs & revisions**: Step IDs default to `<provider>.<capability>.<binding>` (or a digest when ambiguous/long/split); inspect with `aw config show --agent TARGET`. When a binding is present, `aw config validate` validates expansion and reports `policy_source_sha256`, `policy_mapping_sha256`, `provider_versions`, and `config_revision`.
 
 ## Document fields
@@ -95,7 +96,7 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 | `providers.<id>.max_output_bytes` | Positive stdout ceiling |
 | `providers.<id>.config` | Required opaque JSON object for structured Providers; `{}` for native Hooks; omit or `{}` for boolean Hooks |
 | `events.<name>.enabled` | Required boolean for declared events (omitted = disabled) |
-| `events.<name>.required` | Default `false` (disabled events cannot be required) |
+| `events.<name>.required` | Defaults to `false`. A disabled event cannot be required. An applicable enabled event is required for a target if this flag is `true` or any applicable step has `assurance: enforce`. |
 | `events.<name>.budget_ms` | Optional positive override of default event budget |
 | `events.<name>.approval_timeout_ms` | Human approval wait on `tool.before` / `permission.request`: `100..300000` ms, default `60000` |
 | `events.<name>.steps` | Required ordered array (`[]` invokes no Provider) |

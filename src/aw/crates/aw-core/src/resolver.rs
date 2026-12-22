@@ -420,10 +420,14 @@ pub fn resolve_shadow_preflight(
     let requirements = aw_config::requirements::project(config, target)?;
     let mut checked = Vec::with_capacity(requirements.len());
     for req in &requirements {
-        checked.push(crate::admission::validate_requirement(spec, req)?);
-        if source.hook(req.event).is_none() && !req.best_effort_only() {
+        let (gate, handoff) = crate::admission::validate_requirement(spec, req)?;
+        if source.hook(req.event).is_none() {
+            if req.best_effort_only() {
+                continue;
+            }
             return Err(Reject(ERR_EVT));
         }
+        checked.push((req, gate, handoff));
     }
 
     let single_source = std::slice::from_ref(&source);
@@ -433,19 +437,12 @@ pub fn resolve_shadow_preflight(
     }
 
     let mut steps = Vec::new();
-    for (req, (gate, handoff)) in requirements.iter().zip(checked) {
-        if req.best_effort_only()
-            && resolved.as_ref().is_ok_and(|plan| {
-                plan.coverage()
-                    .gaps
-                    .iter()
-                    .any(|gap| gap.event == req.event)
-            })
-        {
-            continue;
-        }
+    for (req, gate, handoff) in checked {
         let handoff = crate::admission::admitted_handoff(handoff, req.event, caps)?;
         for s in &req.steps {
+            if source.kind() != SourceKind::Native && s.configuration().get("native").is_some() {
+                return Err(Reject("native hook step is required"));
+            }
             if s.configuration()["assurance"] == "best_effort"
                 && resolved.as_ref().is_ok_and(|plan| {
                     plan.hooks().get(req.event).is_none_or(|point| {

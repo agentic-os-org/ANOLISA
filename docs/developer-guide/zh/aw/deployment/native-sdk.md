@@ -63,8 +63,8 @@ aw config descriptor --config /absolute/aw.yaml --agent pi \
 - 在 `aw.yaml` 中把 `spec.daemon.endpoint` 或 `spec.daemon.state_dir` 设为明确的私有绝对路径；
   两项同时为 `auto` 时桥接会拒绝初始化。
 - 如果 `aw.yaml` 包含多个 `qoder-sdk` 目标，显式传入 `target`；仅有一个目标时自动选中。
-- 明确选择 `availability`：默认为 `native_fallback`，要求目标下每个已启用事件均为
-  `required: false`；存在必需事件时显式传入 `availability: "required"`。配置冲突会在初始化阶段失败。
+- 桥接默认使用 `native_fallback`。如果所选目标有必需事件，请传入
+  `availability: "required"`。配置冲突会导致初始化失败。
 
 1. 导入 `createQoderBridge`（从 `@anolisa/aw-sdk-qoder` 直接导入，或经由兼容转发路径
    `@anolisa/aw-sdk/qoder` 导入）并包装原生 `query`：
@@ -683,8 +683,9 @@ npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.1.tgz
 aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 ```
 
-   SDK 从不启动 Service 或 Agent。选择 `native_fallback` 时，目标下所有已启用事件均须设 `required: false`；
-   Provider 的明确拒绝仍会生效。
+   SDK 从不启动 Service 或 Agent。只有目标没有必需事件时，才能选择 `native_fallback`。
+   检查目标下适用的已启用事件。只要事件设为 `required: true`，或任一适用步骤声明了
+   `assurance: enforce`，该事件就是必需的。Provider 的明确拒绝仍会生效。
 
 3. 如需显式控制 Qoder 生命周期（配置式桥接示例见 `@anolisa/aw-sdk-qoder` 内的 `examples/qoder.mjs`）：
    - 构造 `Instance` 时显式传入 `endpoint`、`target` 和 `availability`。配合使用 `qoderProfile`、

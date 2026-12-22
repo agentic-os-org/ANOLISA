@@ -75,10 +75,8 @@ Prerequisites before calling `createQoderBridge`:
   values are `auto`.
 - If `aw.yaml` defines more than one `qoder-sdk` target, pass `target`
   explicitly. A single target is selected automatically.
-- Choose `availability`. The bridge defaults to `native_fallback`, which
-  requires `required: false` on every enabled event for the target. If any
-  event is required, pass `availability: "required"` explicitly. Conflicting
-  settings fail initialization.
+- The bridge defaults to `native_fallback`. If any event is required for the
+  selected target, pass `availability: "required"`. A conflict prevents initialization.
 
 1. Import `createQoderBridge` (from `@anolisa/aw-sdk-qoder` or the compatibility
    forwarder `@anolisa/aw-sdk/qoder`) and wrap the native `query` function:
@@ -896,9 +894,10 @@ npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.1.tgz
 aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 ```
 
-   The SDK never starts a Service or an Agent. For `native_fallback`, set
-   `required: false` on every enabled event for the target; explicit Provider
-   denials still apply.
+   The SDK never starts a Service or an Agent. Use `native_fallback` only
+   if the target has no required events. An enabled event that applies to the
+   target is required if it has `required: true` or any applicable step has
+   `assurance: enforce`. Explicit Provider denials still apply.
 
 3. For explicit Qoder lifecycle control (see `examples/qoder.mjs` inside
    `@anolisa/aw-sdk-qoder` for the bridge path):
