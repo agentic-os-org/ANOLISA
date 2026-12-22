@@ -569,7 +569,7 @@ fn sensitive_assignment_pattern() -> &'static Regex {
                    access[_-]?token|github[_-]?token|id[_-]?token|
                    password|passphrase|passwd|api[_-]?key|apikey|token|secret)
                 ["']?
-                \s*(?:=|:)\s*
+                \s*(?:\+?=|:)\s*
             )
             (?:
                 "(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|
@@ -662,6 +662,20 @@ mod tests {
             "url-password",
         ] {
             assert!(!redacted.contains(secret), "{redacted}");
+        }
+    }
+
+    library_tests! {
+        #[test]
+        fn redacts_shell_append_assignments() {
+            for input in [
+                "API_KEY+=append-secret",
+                "TOKEN+=\"append-secret\"",
+                "PASSWORD+='append-secret'",
+            ] {
+                let redacted = redact_text(input);
+                assert!(!redacted.contains("append-secret"), "{redacted}");
+            }
         }
     }
 
