@@ -657,15 +657,86 @@ pub(crate) async fn cleanup_init_storage_pinned(
     fs_root: &Path,
 ) {
     if let Some(backup) = owned_backup {
-        restore_original_from_backup_pinned(original_path, backup).await;
+        restore_original_from_backup_pinned(original_path, subvol_path, backup).await;
     } else {
-        cleanup_leftover_symlink(original_path, None).await;
+        cleanup_leftover_symlink(original_path, subvol_path, None).await;
     }
     cleanup_init_subvol_and_snaps(subvol_path, snap_dir, fs_root).await;
 }
 
-async fn cleanup_leftover_symlink(original_path: &str, pinned: Option<Arc<PinnedParent>>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubvolSymlinkCleanup {
+    Removed,
+    Absent,
+    Preserved,
+}
+
+/// Unlink `pinned.ws_name` only when `readlinkat` returns raw bytes equal to
+/// `subvol_path`. Foreign or unreadable symlinks are preserved and logged
+/// (subject to the inherent POSIX `readlinkat`-to-`unlinkat` race window if a
+/// concurrent writer mutates the parent directory).
+fn unlink_if_symlink_targets_subvol(
+    pinned: &PinnedParent,
+    subvol_path: &Path,
+    orig: &str,
+) -> SubvolSymlinkCleanup {
+    let st = match fstatat(
+        Some(pinned.fd.as_raw_fd()),
+        pinned.ws_name.as_os_str(),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(st) => st,
+        Err(Errno::ENOENT) => return SubvolSymlinkCleanup::Absent,
+        Err(e) => {
+            warn!(
+                "cleanup: failed to stat entry {} ({}); preserving entry",
+                orig, e
+            );
+            return SubvolSymlinkCleanup::Preserved;
+        }
+    };
+    if !SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFLNK) {
+        return SubvolSymlinkCleanup::Preserved;
+    }
+    let link_target = match readlinkat(Some(pinned.fd.as_raw_fd()), pinned.ws_name.as_os_str()) {
+        Ok(target) => target,
+        Err(Errno::ENOENT) => return SubvolSymlinkCleanup::Absent,
+        Err(e) => {
+            warn!(
+                "cleanup: failed to read symlink {} ({}); preserving entry",
+                orig, e
+            );
+            return SubvolSymlinkCleanup::Preserved;
+        }
+    };
+    if link_target.as_os_str() != subvol_path.as_os_str() {
+        warn!(
+            "cleanup: preserving foreign symlink {} -> {:?} (expected {:?})",
+            orig, link_target, subvol_path
+        );
+        return SubvolSymlinkCleanup::Preserved;
+    }
+    match unlinkat(
+        Some(pinned.fd.as_raw_fd()),
+        pinned.ws_name.as_os_str(),
+        UnlinkatFlags::NoRemoveDir,
+    ) {
+        Ok(()) => SubvolSymlinkCleanup::Removed,
+        Err(Errno::ENOENT) => SubvolSymlinkCleanup::Absent,
+        Err(e) => {
+            warn!("cleanup: failed to unlink symlink {} ({})", orig, e);
+            SubvolSymlinkCleanup::Preserved
+        }
+    }
+}
+
+async fn cleanup_leftover_symlink(
+    original_path: &str,
+    subvol_path: &Path,
+    pinned: Option<Arc<PinnedParent>>,
+) {
     let orig = original_path.to_string();
+    let subvol = subvol_path.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
         let pinned = match pinned {
             Some(p) => p,
@@ -674,19 +745,7 @@ async fn cleanup_leftover_symlink(original_path: &str, pinned: Option<Arc<Pinned
                 Err(_) => return,
             },
         };
-        if let Ok(st) = fstatat(
-            Some(pinned.fd.as_raw_fd()),
-            pinned.ws_name.as_os_str(),
-            AtFlags::AT_SYMLINK_NOFOLLOW,
-        ) {
-            if SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFLNK) {
-                let _ = unlinkat(
-                    Some(pinned.fd.as_raw_fd()),
-                    pinned.ws_name.as_os_str(),
-                    UnlinkatFlags::NoRemoveDir,
-                );
-            }
-        }
+        let _ = unlink_if_symlink_targets_subvol(&pinned, &subvol, &orig);
     })
     .await;
 }
@@ -703,9 +762,14 @@ async fn cleanup_init_subvol_and_snaps(subvol_path: &Path, snap_dir: &Path, fs_r
 }
 
 /// Rename our verified `.pre-init-bak` back over original_path using the pinned
-/// parent fd; foreign data at original is preserved.
-async fn restore_original_from_backup_pinned(original_path: &str, owned_backup: PinnedInitBackup) {
+/// parent fd; foreign data (including foreign symlinks) at original is preserved.
+async fn restore_original_from_backup_pinned(
+    original_path: &str,
+    subvol_path: &Path,
+    owned_backup: PinnedInitBackup,
+) {
     let orig = original_path.to_string();
+    let subvol = subvol_path.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
         let pinned = owned_backup.parent;
         let expected_identity = owned_backup.identity;
@@ -728,22 +792,10 @@ async fn restore_original_from_backup_pinned(original_path: &str, owned_backup: 
                 .is_err_and(|err| err == Errno::ENOENT);
                 if missing {
                     warn!(
-                        "cleanup: backup {:?} unexpectedly missing; dropping leftover symlink at {}",
+                        "cleanup: backup {:?} unexpectedly missing; checking leftover symlink at {}",
                         pinned.backup_display, orig
                     );
-                    if let Ok(st) = fstatat(
-                        Some(pinned.fd.as_raw_fd()),
-                        pinned.ws_name.as_os_str(),
-                        AtFlags::AT_SYMLINK_NOFOLLOW,
-                    ) {
-                        if SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFLNK) {
-                            let _ = unlinkat(
-                                Some(pinned.fd.as_raw_fd()),
-                                pinned.ws_name.as_os_str(),
-                                UnlinkatFlags::NoRemoveDir,
-                            );
-                        }
-                    }
+                    let _ = unlink_if_symlink_targets_subvol(&pinned, &subvol, &orig);
                 } else {
                     error!(
                         "cleanup: refusing to restore backup {:?}: {e:#}",
@@ -761,11 +813,15 @@ async fn restore_original_from_backup_pinned(original_path: &str, owned_backup: 
         ) {
             let ft = SFlag::from_bits_truncate(st.st_mode);
             if ft.contains(SFlag::S_IFLNK) {
-                let _ = unlinkat(
-                    Some(pinned.fd.as_raw_fd()),
-                    pinned.ws_name.as_os_str(),
-                    UnlinkatFlags::NoRemoveDir,
-                );
+                if unlink_if_symlink_targets_subvol(&pinned, &subvol, &orig)
+                    == SubvolSymlinkCleanup::Preserved
+                {
+                    error!(
+                        "cleanup: refusing to replace symlink at {}; backup {:?} retained for manual recovery",
+                        orig, pinned.backup_display
+                    );
+                    return;
+                }
             } else if ft.contains(SFlag::S_IFDIR) {
                 let _ = unlinkat(
                     Some(pinned.fd.as_raw_fd()),
@@ -4512,6 +4568,7 @@ mod tests {
         let (_fd, identity) = pinned.open_backup_dir().unwrap();
         restore_original_from_backup_pinned(
             orig.to_str().unwrap(),
+            &target,
             PinnedInitBackup::new(pinned, identity),
         )
         .await;
@@ -4540,8 +4597,10 @@ mod tests {
 
         let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
         let (_fd, identity) = pinned.open_backup_dir().unwrap();
+        let subvol = tmp.path().join("subvol");
         restore_original_from_backup_pinned(
             orig.to_str().unwrap(),
+            &subvol,
             PinnedInitBackup::new(pinned, identity),
         )
         .await;
@@ -4568,8 +4627,10 @@ mod tests {
 
         let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
         let (_fd, identity) = pinned.open_backup_dir().unwrap();
+        let subvol = tmp.path().join("subvol");
         restore_original_from_backup_pinned(
             orig.to_str().unwrap(),
+            &subvol,
             PinnedInitBackup::new(pinned, identity),
         )
         .await;
@@ -4589,8 +4650,10 @@ mod tests {
 
         let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
         let (_, _, identity) = pinned.inspect_original_dir().unwrap();
+        let subvol = tmp.path().join("subvol");
         restore_original_from_backup_pinned(
             orig.to_str().unwrap(),
+            &subvol,
             PinnedInitBackup::new(pinned, identity),
         )
         .await;
@@ -4642,6 +4705,108 @@ mod tests {
         cleanup_init_storage_pinned(orig.to_str().unwrap(), &target, &snap, None, tmp.path()).await;
 
         assert!(!orig.exists(), "leftover symlink dropped");
+    }
+
+    /// cleanup with owned_backup=None must preserve a foreign symlink whose
+    /// target does not match subvol_path.
+    #[tokio::test]
+    async fn cleanup_preserves_foreign_symlink_when_unowned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orig = tmp.path().join("ws");
+        let subvol = tmp.path().join("subvol");
+        let foreign = tmp.path().join("foreign-live");
+        let snap = tmp.path().join("snap");
+
+        tokio::fs::create_dir(&subvol).await.unwrap();
+        tokio::fs::create_dir(&foreign).await.unwrap();
+        tokio::fs::write(foreign.join("keep.txt"), b"user-data")
+            .await
+            .unwrap();
+        tokio::fs::symlink(&foreign, &orig).await.unwrap();
+        tokio::fs::create_dir(&snap).await.unwrap();
+
+        cleanup_init_storage_pinned(orig.to_str().unwrap(), &subvol, &snap, None, tmp.path()).await;
+
+        let meta = tokio::fs::symlink_metadata(&orig).await;
+        assert!(
+            meta.is_ok_and(|m| m.file_type().is_symlink()),
+            "foreign symlink must be preserved"
+        );
+        assert_eq!(tokio::fs::read_link(&orig).await.unwrap(), foreign);
+        assert!(foreign.join("keep.txt").exists());
+        assert!(!snap.exists(), "snap dir cleaned");
+    }
+
+    /// Foreign symlink at original must NOT be deleted when restoring a backup;
+    /// both the foreign symlink and .pre-init-bak must remain intact.
+    #[tokio::test]
+    async fn restore_preserves_foreign_symlink_and_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orig = tmp.path().join("ws");
+        let bak = tmp.path().join("ws.pre-init-bak");
+        let subvol = tmp.path().join("subvol");
+        let foreign = tmp.path().join("foreign-live");
+
+        tokio::fs::create_dir(&bak).await.unwrap();
+        tokio::fs::write(bak.join("foo.txt"), b"keep")
+            .await
+            .unwrap();
+        tokio::fs::create_dir(&foreign).await.unwrap();
+        tokio::fs::write(foreign.join("live.txt"), b"foreign")
+            .await
+            .unwrap();
+        tokio::fs::symlink(&foreign, &orig).await.unwrap();
+
+        let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
+        let (_fd, identity) = pinned.open_backup_dir().unwrap();
+        restore_original_from_backup_pinned(
+            orig.to_str().unwrap(),
+            &subvol,
+            PinnedInitBackup::new(pinned, identity),
+        )
+        .await;
+
+        let meta = tokio::fs::symlink_metadata(&orig).await;
+        assert!(
+            meta.is_ok_and(|m| m.file_type().is_symlink()),
+            "foreign symlink must be preserved"
+        );
+        assert_eq!(tokio::fs::read_link(&orig).await.unwrap(), foreign);
+        assert!(bak.exists(), "backup must be retained for manual recovery");
+        assert!(bak.join("foo.txt").exists());
+        assert!(foreign.join("live.txt").exists());
+    }
+
+    /// Missing-backup cleanup branch must NOT delete a foreign symlink at original.
+    #[tokio::test]
+    async fn restore_missing_backup_preserves_foreign_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orig = tmp.path().join("ws");
+        let bak = tmp.path().join("ws.pre-init-bak");
+        let subvol = tmp.path().join("subvol");
+        let foreign = tmp.path().join("foreign-live");
+
+        tokio::fs::create_dir(&bak).await.unwrap();
+        let pinned = Arc::new(PinnedParent::open_for_workspace(orig.to_str().unwrap()).unwrap());
+        let (_fd, identity) = pinned.open_backup_dir().unwrap();
+        tokio::fs::remove_dir(&bak).await.unwrap();
+
+        tokio::fs::create_dir(&foreign).await.unwrap();
+        tokio::fs::symlink(&foreign, &orig).await.unwrap();
+
+        restore_original_from_backup_pinned(
+            orig.to_str().unwrap(),
+            &subvol,
+            PinnedInitBackup::new(pinned, identity),
+        )
+        .await;
+
+        let meta = tokio::fs::symlink_metadata(&orig).await;
+        assert!(
+            meta.is_ok_and(|m| m.file_type().is_symlink()),
+            "foreign symlink must be preserved when backup is missing"
+        );
+        assert_eq!(tokio::fs::read_link(&orig).await.unwrap(), foreign);
     }
 
     /// owned_backup=Some(..) restores the verified backup over original (legit happy path).
