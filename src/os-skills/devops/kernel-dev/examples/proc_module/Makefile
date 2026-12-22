@@ -22,10 +22,10 @@ check-deps:
 	@echo "✓ Kernel build directory: $(KERNEL_DIR)"
 
 modules:
-	make -C $(KERNEL_DIR) M=$(MODULE_DIR) modules
+	$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" modules
 
 clean:
-	make -C $(KERNEL_DIR) M=$(MODULE_DIR) clean
+	$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" clean
 
 rebuild: clean all
 
