@@ -307,20 +307,29 @@ def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> b
     return ok
 
 
-def _print_summary(phase1_ok: bool, phase2_ok: bool, phase3_ok: bool, elapsed: float):
-    """Print final summary."""
+def _print_summary(
+    phase1_ok: bool | None, phase2_ok: bool | None, phase3_ok: bool | None, elapsed: float
+) -> bool:
+    """Report skipped phases separately from the ones that actually passed."""
+
+    def outcome(value: bool | None) -> str:
+        if value is None:
+            return "⏭️ 跳过"
+        return "✅ 通过" if value else "❌ 失败"
+
     print(f"\n{'='*72}")
     print("  📊 集成测试总结")
     print(f"{'='*72}")
-    print(f"  Phase 1 (批量执行):   {'✅ 通过' if phase1_ok else '❌ 失败'}")
-    print(f"  Phase 2 (产物检查):   {'✅ 通过' if phase2_ok else '❌ 失败'}")
-    print(f"  Phase 3 (全量测试):   {'✅ 通过' if phase3_ok else '❌ 失败'}")
+    print(f"  Phase 1 (批量执行):   {outcome(phase1_ok)}")
+    print(f"  Phase 2 (产物检查):   {outcome(phase2_ok)}")
+    print(f"  Phase 3 (全量测试):   {outcome(phase3_ok)}")
     print(f"  总耗时:               {elapsed:.1f}s")
     print(f"{'='*72}")
 
-    all_ok = phase1_ok and phase2_ok and phase3_ok
+    ran = [ok for ok in (phase1_ok, phase2_ok, phase3_ok) if ok is not None]
+    all_ok = bool(ran) and all(ran)
     if all_ok:
-        print("\n🎉 全部通过！")
+        print("\n🎉 全部通过！" if len(ran) == 3 else "\n🎉 已执行阶段全部通过！")
     else:
         print("\n❌ 存在失败项，请检查上方输出")
 
@@ -401,10 +410,9 @@ def main():
                         help="不清理旧trace (默认)")
     parser.add_argument("--keep-traces", type=int, default=1,
                         help="清理时保留最新的N个trace目录 (默认: 1)")
-    parser.add_argument("--no-pytest", action="store_true",
-                        help="跳过pytest测试")
-    parser.add_argument("--pytest-only", action="store_true",
-                        help="仅执行pytest，跳过任务运行")
+    test_mode = parser.add_mutually_exclusive_group()
+    test_mode.add_argument("--no-pytest", action="store_true", help="跳过pytest测试")
+    test_mode.add_argument("--pytest-only", action="store_true", help="仅执行pytest，跳过任务运行")
     parser.add_argument("--verbose", action="store_true",
                         help="pytest详细输出")
     parser.add_argument("--report", type=str, default=None,
@@ -455,9 +463,12 @@ def main():
         print(f"📋 按 --tasks-string 选择 {len(task_ids)} 个任务:")
         for i, tid in enumerate(task_ids, 1):
             print(f"   {i}. {tid}")
+    elif args.pytest_only:
+        # A tests-only checkout does not need the external task corpus.
+        task_ids = []
     else:
         task_ids = _select_tasks(task_type, args.count, range_str=args.range_str, mode=args.mode)
-    if not task_ids:
+    if not args.pytest_only and not task_ids:
         print("❌ 未选择任何任务", file=sys.stderr)
         sys.exit(1)
 
@@ -468,7 +479,7 @@ def main():
     # =====================================================================
     # Phase 1: Batch task execution
     # =====================================================================
-    phase1_ok = True
+    phase1_ok = None if args.pytest_only else True
 
     if not args.pytest_only:
         print(f"\n{'='*72}")
@@ -565,7 +576,7 @@ def main():
     # =====================================================================
     # Phase 2: Output artifact checks
     # =====================================================================
-    phase2_ok = True
+    phase2_ok = None if args.pytest_only else True
 
     if not args.pytest_only and trace_results:
         print(f"\n{'='*72}")
@@ -597,12 +608,13 @@ def main():
     # =====================================================================
     if args.no_pytest:
         print("\n⏭️  跳过pytest测试 (--no-pytest)")
-        phase3_ok = True
+        phase3_ok = None
     else:
-        # Give gateway time to stabilise after batch cleanup restart
-        STABILISE_WAIT = 10
-        print(f"\n⏳ 等待 {STABILISE_WAIT}s 让 gateway 稳定...")
-        time.sleep(STABILISE_WAIT)
+        if not args.pytest_only:
+            # Only a batch may have restarted the gateway during cleanup.
+            stabilise_wait = 10
+            print(f"\n⏳ 等待 {stabilise_wait}s 让 gateway 稳定...")
+            time.sleep(stabilise_wait)
         phase3_ok = _run_pytest(
             verbose=args.verbose,
             report_file=args.report,

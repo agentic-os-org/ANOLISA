@@ -20,6 +20,51 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize("passed", [True, False])
+def test_pytest_only_works_without_a_task_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    passed: bool,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    monkeypatch.setattr(integration, "CLAW_EVAL_DIR", tmp_path / "missing")
+    monkeypatch.setattr(integration.time, "sleep", lambda _: pytest.fail("no gateway"))
+    calls = []
+
+    def run(verbose, report_file):
+        calls.append((verbose, report_file))
+        return passed
+
+    monkeypatch.setattr(integration, "_run_pytest", run)
+    argv = ["integration", "--pytest-only", "--verbose", "--report", "run.json"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+    assert calls == [(True, "run.json")]
+    assert error.value.code == (0 if passed else 1)
+    output = capsys.readouterr().out
+    skipped = [line for line in output.splitlines() if "Phase 1 (" in line or "Phase 2 (" in line]
+    assert len(skipped) == 2
+    assert all("跳过" in line for line in skipped)
+
+
+def test_integration_rejects_skipping_every_phase(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001"])
+    monkeypatch.setattr(sys, "argv", ["integration", "--pytest-only", "--no-pytest"])
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+    assert error.value.code == 2
+    assert "全部通过" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("results", "summary", "trials", "exit_code"),
     [
