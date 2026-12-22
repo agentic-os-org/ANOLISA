@@ -333,7 +333,9 @@ retries, grading fails without replacing the trace. Use `--retry-failed` to
 rerun affected batch trials. A returned score of zero is a valid result.
 
 Grading stages the complete UTF-8 trace beside the destination before replacing
-it. Serialization, write or replacement failures leave the previous trace intact
+it. If an event contains a non-finite number (`NaN`, `Infinity` or `-Infinity`),
+grading stops and reports the event number in the proposed output (starting at 1).
+Serialization, write or replacement failures leave the previous trace intact
 and report an error so grading can be retried. Existing permissions and symlink
 targets are preserved. This provides atomic visibility on local filesystems;
 it does not guarantee power-loss durability or coordinate concurrent graders.

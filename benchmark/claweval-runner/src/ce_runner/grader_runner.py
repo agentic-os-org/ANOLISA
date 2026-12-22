@@ -200,8 +200,14 @@ def _publish_graded_trace(
             delete=False,
         ) as output:
             temporary = Path(output.name)
-            for event in events:
-                output.write(json.dumps(event, ensure_ascii=False) + "\n")
+            for index, event in enumerate(events, 1):
+                try:
+                    line = json.dumps(event, ensure_ascii=False, allow_nan=False)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Cannot serialize graded trace event {index}: {exc}"
+                    ) from exc
+                output.write(line + "\n")
         temporary.chmod(original_mode)
         # Check as late as possible, including changes during serialization.
         try:
