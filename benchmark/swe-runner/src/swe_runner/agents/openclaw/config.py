@@ -25,6 +25,26 @@ import json5
 # ---------------------------------------------------------------------------
 
 
+def resolve_openclaw_state_dir_from_env() -> Path | None:
+    """Return the OpenClaw state dir selected by env vars, or None for the default."""
+    for env_name in ("OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):
+        raw = (os.getenv(env_name) or "").strip()
+        if not raw:
+            continue
+        if "\x00" in raw:
+            raise RuntimeError(f"Invalid {env_name}: path must not contain NUL bytes")
+        return Path(raw).expanduser()
+    return None
+
+
+def resolve_openclaw_state_dir() -> Path:
+    """Resolve the OpenClaw state dir: OPENCLAW_STATE_DIR, OPENCLAW_HOME, or ~/.openclaw."""
+    override = resolve_openclaw_state_dir_from_env()
+    if override is not None:
+        return override
+    return Path.home() / ".openclaw"
+
+
 def resolve_openclaw_config_path(config_path: Path | None = None) -> Path:
     """Resolve the host OpenClaw config used as the per-case profile template."""
     if config_path is not None:
@@ -37,7 +57,7 @@ def resolve_openclaw_config_path(config_path: Path | None = None) -> Path:
         if "\x00" in env_config_path:
             raise RuntimeError("Invalid OPENCLAW_CONFIG_PATH: path must not contain NUL bytes")
         return Path(env_config_path).expanduser()
-    return Path.home() / ".openclaw" / "openclaw.json"
+    return resolve_openclaw_state_dir() / "openclaw.json"
 
 
 def load_openclaw_config(config_path: Path | None = None) -> dict[str, Any]:

@@ -30,7 +30,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from swe_runner.agents.openclaw.config import load_openclaw_config
+from swe_runner.agents.openclaw.config import (
+    load_openclaw_config,
+    resolve_openclaw_state_dir_from_env,
+)
 from swe_runner.common.commands import run_command
 
 logger = logging.getLogger(__name__)
@@ -235,6 +238,29 @@ def _write_agents(workspace: Path, agents_text: str | None) -> Path | None:
     return agents_path
 
 
+def _host_openclaw_extensions_dirs() -> tuple[Path, ...]:
+    """Extension roots to search: env-selected state dir first, then the default."""
+    dirs: list[Path] = []
+    env_state_dir = resolve_openclaw_state_dir_from_env()
+    if env_state_dir is not None:
+        dirs.append(env_state_dir / "extensions")
+    if _HOST_OPENCLAW_EXTENSIONS_DIR not in dirs:
+        dirs.append(_HOST_OPENCLAW_EXTENSIONS_DIR)
+    return tuple(dirs)
+
+
+def _host_tokenless_extra_bin_dirs() -> tuple[Path, ...]:
+    dirs: list[Path] = []
+    env_state_dir = resolve_openclaw_state_dir_from_env()
+    if env_state_dir is not None:
+        extensions_dir = env_state_dir / "extensions"
+        dirs.extend((extensions_dir / _TOKENLESS_PLUGIN_ID / "bin", extensions_dir / _TOKENLESS_PLUGIN_ID))
+    for candidate in _HOST_TOKENLESS_EXTRA_BIN_DIRS:
+        if candidate not in dirs:
+            dirs.append(candidate)
+    return tuple(dirs)
+
+
 def _iter_host_tokenless_binary_candidates(binary_name: str) -> Iterator[Path]:
     seen: set[Path] = set()
 
@@ -244,27 +270,28 @@ def _iter_host_tokenless_binary_candidates(binary_name: str) -> Iterator[Path]:
         seen.add(candidate)
         yield candidate
 
-    for candidate_dir in (_HOST_TOKENLESS_BIN_DIR, *_HOST_TOKENLESS_EXTRA_BIN_DIRS):
+    for candidate_dir in (_HOST_TOKENLESS_BIN_DIR, *_host_tokenless_extra_bin_dirs()):
         candidate = candidate_dir / binary_name
         if candidate not in seen:
             seen.add(candidate)
             yield candidate
 
-    if not _safe_is_dir(_HOST_OPENCLAW_EXTENSIONS_DIR):
-        return
-
-    try:
-        extension_entries = sorted(_HOST_OPENCLAW_EXTENSIONS_DIR.iterdir())
-    except OSError:
-        return
-
-    for plugin_dir in extension_entries:
-        if not _safe_is_dir(plugin_dir):
+    for extensions_dir in _host_openclaw_extensions_dirs():
+        if not _safe_is_dir(extensions_dir):
             continue
-        for candidate in (plugin_dir / "bin" / binary_name, plugin_dir / binary_name):
-            if candidate not in seen:
-                seen.add(candidate)
-                yield candidate
+
+        try:
+            extension_entries = sorted(extensions_dir.iterdir())
+        except OSError:
+            continue
+
+        for plugin_dir in extension_entries:
+            if not _safe_is_dir(plugin_dir):
+                continue
+            for candidate in (plugin_dir / "bin" / binary_name, plugin_dir / binary_name):
+                if candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
 
 
 def _resolve_host_tokenless_binary(binary_name: str) -> Path:
@@ -281,12 +308,14 @@ def _resolve_host_tokenless_binary(binary_name: str) -> Path:
 
 
 def _resolve_host_plugin_extension(plugin_id: str, cli_flag: str) -> Path:
-    extension_dir = _HOST_OPENCLAW_EXTENSIONS_DIR / plugin_id
-    if _safe_is_file(extension_dir / "openclaw.plugin.json") or _safe_is_file(extension_dir / "package.json"):
-        return extension_dir
+    extension_dirs = [extensions_dir / plugin_id for extensions_dir in _host_openclaw_extensions_dirs()]
+    for extension_dir in extension_dirs:
+        if _safe_is_file(extension_dir / "openclaw.plugin.json") or _safe_is_file(extension_dir / "package.json"):
+            return extension_dir
 
+    searched = ", ".join(str(extension_dir) for extension_dir in extension_dirs)
     raise RuntimeError(
-        f"OpenClaw plugin extension {plugin_id!r} not found on host: {extension_dir}. "
+        f"OpenClaw plugin extension {plugin_id!r} not found on host: {searched}. "
         f"Install it before running with {cli_flag}."
     )
 
