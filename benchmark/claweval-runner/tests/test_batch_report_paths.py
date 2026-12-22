@@ -97,6 +97,32 @@ def test_config_summary_resolves_usable_batch(
     assert module.resolve_input(args) == expected / "batch_results.json"
 
 
+@pytest.mark.parametrize("settings", ["defaults: null", "defaults:\n  trace_dir: null", "defaults:\n  trace_dir: ''"])
+def test_summary_uses_default_trace_root_for_unset_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: str
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    config = tmp_path / "config.yaml"
+    config.write_text(settings, encoding="utf-8")
+    expected = _batch(tmp_path / "traces", "campaign", 100)
+    _batch(tmp_path, "unrelated", 200)
+
+    assert module.resolve_input(Namespace(input=None, config=str(config))) == expected / "batch_results.json"
+
+
+@pytest.mark.parametrize("settings", ["- bad", "defaults: []", "defaults:\n  trace_dir: false", "defaults:\n  trace_dir: 1"])
+def test_summary_explains_invalid_trace_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], settings: str
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    config = tmp_path / "config.yaml"
+    config.write_text(settings, encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        module.resolve_input(Namespace(input=None, config=str(config)))
+    assert error.value.code == 1
+    assert str(config) in capsys.readouterr().err
+
+
 def test_explicit_input_remains_authoritative(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
