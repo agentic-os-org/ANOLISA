@@ -59,9 +59,9 @@ const MAX_EPOCH_MS = 9_223_372_036_854;
 function parseEpochMs(raw: string | null): number | null {
   if (raw === null) return null;
   const trimmed = raw.trim();
-  if (trimmed === '') return null;
+  if (!/^\d+$/.test(trimmed)) return null;
   const n = Number(trimmed);
-  if (!Number.isFinite(n) || n < 1 || n > MAX_EPOCH_MS) return null;
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1 || n > MAX_EPOCH_MS) return null;
   return n;
 }
 
