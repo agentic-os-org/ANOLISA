@@ -454,6 +454,100 @@ mod tests {
         assert!(command.run(&failing_second_page, &mut output).is_err());
         assert!(output.is_empty());
     }
+
+    #[test]
+    fn report_accepts_empty_run_id_and_empty_session_id_from_last() {
+        let mixed_run_client = |method: &str, params: Value| -> io::Result<Value> {
+            match method {
+                method::OBS_SESSIONS_LIST => {
+                    assert_eq!(params["session_id"], "mixed-session");
+                    Ok(json!({
+                        "items": [{
+                            "session_id": "mixed-session",
+                            "uid": 1000,
+                            "first_seen_epoch": 1_893_456_001.0,
+                            "last_seen_epoch": 1_893_456_002.0,
+                            "turn_count": 2,
+                            "security_by_category_result": {}
+                        }],
+                        "total": 1,
+                        "next_offset": null
+                    }))
+                }
+                method::OBS_RUNS_LIST => Ok(json!({
+                    "items": [{"run_id": "r1"}, {"run_id": ""}],
+                    "total": 2,
+                    "next_offset": null
+                })),
+                method::OBS_TIMELINE_GET => {
+                    assert!(matches!(params["run_id"].as_str(), Some("r1" | "")));
+                    Ok(json!({
+                        "items": [{"hook": "after_llm_call", "metrics": {}}],
+                        "total": 1,
+                        "next_offset": null
+                    }))
+                }
+                _ => panic!("unexpected method"),
+            }
+        };
+        let mut mixed_output = Vec::new();
+        ReportCommand {
+            session_id: Some("mixed-session".into()),
+            last: false,
+            format: "json".into(),
+        }
+        .run(&mixed_run_client, &mut mixed_output)
+        .unwrap();
+        let mixed_report: Value = serde_json::from_slice(&mixed_output).unwrap();
+        assert_eq!(mixed_report["session_id"], "mixed-session");
+        assert_eq!(mixed_report["llm_calls"], 2);
+
+        let empty_session_client = |method: &str, params: Value| -> io::Result<Value> {
+            match method {
+                method::OBS_SESSIONS_LIST => Ok(json!({
+                    "items": [{
+                        "session_id": "",
+                        "uid": 1000,
+                        "first_seen_epoch": 1_893_456_004.0,
+                        "last_seen_epoch": 1_893_456_004.0,
+                        "turn_count": 1,
+                        "security_by_category_result": {}
+                    }],
+                    "total": 1,
+                    "next_offset": null
+                })),
+                method::OBS_RUNS_LIST => {
+                    assert_eq!(params["session_id"], "");
+                    Ok(json!({
+                        "items": [{"run_id": "r1"}],
+                        "total": 1,
+                        "next_offset": null
+                    }))
+                }
+                method::OBS_TIMELINE_GET => {
+                    assert_eq!(params["session_id"], "");
+                    assert_eq!(params["run_id"], "r1");
+                    Ok(json!({
+                        "items": [{"hook": "before_agent_run", "metrics": {}}],
+                        "total": 1,
+                        "next_offset": null
+                    }))
+                }
+                _ => panic!("unexpected method"),
+            }
+        };
+        let mut last_output = Vec::new();
+        ReportCommand {
+            session_id: None,
+            last: true,
+            format: "json".into(),
+        }
+        .run(&empty_session_client, &mut last_output)
+        .unwrap();
+        let last_report: Value = serde_json::from_slice(&last_output).unwrap();
+        assert_eq!(last_report["session_id"], "");
+        assert_eq!(last_report["turn_count"], 1);
+    }
 }
 
 #[cfg(test)]

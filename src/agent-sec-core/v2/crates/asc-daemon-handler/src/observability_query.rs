@@ -124,7 +124,7 @@ fn execute(
 
 fn required(value: Option<&str>) -> Result<&str, QueryError> {
     value
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| s.is_empty() || !s.trim().is_empty())
         .ok_or(QueryError::InvalidArgument)
 }
 
@@ -242,6 +242,67 @@ mod tests {
             ),
             Err(QueryError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn accepts_empty_session_and_run_identifiers_while_rejecting_missing_or_blank() {
+        let control = DispatchControl::new(Instant::now() + Duration::from_secs(5));
+        for (method, params) in [
+            (ObservabilityQueryMethod::Sessions, json!({"session_id":""})),
+            (ObservabilityQueryMethod::Runs, json!({"session_id":""})),
+            (
+                ObservabilityQueryMethod::Timeline,
+                json!({"session_id":"s","run_id":""}),
+            ),
+            (
+                ObservabilityQueryMethod::Timeline,
+                json!({"session_id":"","run_id":""}),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    execute(
+                        PeerCredentials::new(1000, 1000, 1),
+                        &control,
+                        None,
+                        method,
+                        params.clone(),
+                    ),
+                    Err(QueryError::Unavailable)
+                ),
+                "{params}"
+            );
+        }
+        for (method, params) in [
+            (ObservabilityQueryMethod::Runs, json!({"session_id": null})),
+            (ObservabilityQueryMethod::Runs, json!({"session_id": " "})),
+            (
+                ObservabilityQueryMethod::Timeline,
+                json!({"session_id":"s","run_id":" "}),
+            ),
+            (
+                ObservabilityQueryMethod::Timeline,
+                json!({"session_id":"s","run_id":null}),
+            ),
+            (
+                ObservabilityQueryMethod::Timeline,
+                json!({"session_id":"s"}),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    execute(
+                        PeerCredentials::new(1000, 1000, 1),
+                        &control,
+                        None,
+                        method,
+                        params.clone(),
+                    ),
+                    Err(QueryError::InvalidArgument)
+                ),
+                "{params}"
+            );
+        }
     }
 
     #[test]

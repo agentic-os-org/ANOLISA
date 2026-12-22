@@ -598,6 +598,135 @@ fn unique_sessions_keep_their_ids_and_ambiguous_qualified_names_fail() {
     ));
 }
 
+#[test]
+fn empty_session_and_run_ids_remain_queryable() {
+    let directory = TempDir::new().unwrap();
+    let obs_path = directory.path().join("obs.db");
+    let sec_path = directory.path().join("sec.db");
+    let writer = ObservabilitySqliteWriter::new(&obs_path).unwrap();
+    let security = SqliteEventWriter::new(&sec_path).unwrap();
+    security.probe().unwrap();
+    security.prepare_query_indexes().unwrap();
+    let make_record = |session: &str, run: &str, second: u32| {
+        ObservabilityRecord::from_json_value(&json!({
+            "hook": "before_agent_run",
+            "observedAt": format!("2030-01-01T00:00:{second:02}Z"),
+            "metadata": { "sessionId": session, "runId": run },
+            "metrics": { "user_input": "hello" }
+        }))
+        .unwrap()
+    };
+
+    // Variant A: mixed non-empty and empty runId in one session.
+    writer
+        .write_or_raise(&make_record("mixed-session", "r1", 1), 1000)
+        .unwrap();
+    writer
+        .write_or_raise(&make_record("mixed-session", "", 2), 1000)
+        .unwrap();
+    // Variant B: session with only empty runId.
+    writer
+        .write_or_raise(&make_record("only-empty-run", "", 3), 1000)
+        .unwrap();
+    // Variant C: empty sessionId with non-empty runId.
+    writer
+        .write_or_raise(&make_record("", "r1", 4), 1000)
+        .unwrap();
+
+    let service = ObservabilityQueryService::new(
+        SqliteObservabilityQueries::new(obs_path),
+        SqliteSecurityQueries::new(sec_path),
+    );
+    let scope = QueryScope::Own(1000);
+    let full_page = QueryPage {
+        limit: 10,
+        offset: 0,
+    };
+
+    let all_sessions = service
+        .sessions(scope, None, QueryWindow::default(), full_page, &control())
+        .unwrap();
+    assert_eq!(all_sessions["total"], 3);
+    assert_eq!(all_sessions["items"][0]["session_id"], "");
+
+    let mixed_runs = service
+        .runs(
+            scope,
+            "mixed-session",
+            QueryWindow::default(),
+            full_page,
+            &control(),
+        )
+        .unwrap();
+    assert_eq!(mixed_runs["total"], 2);
+    for run in ["r1", ""] {
+        let timeline = service
+            .timeline(
+                scope,
+                "mixed-session",
+                run,
+                QueryWindow::default(),
+                full_page,
+                false,
+                &control(),
+            )
+            .unwrap();
+        assert_eq!(timeline["total"], 1);
+    }
+
+    let only_empty_runs = service
+        .runs(
+            scope,
+            "only-empty-run",
+            QueryWindow::default(),
+            full_page,
+            &control(),
+        )
+        .unwrap();
+    assert_eq!(only_empty_runs["total"], 1);
+    assert_eq!(only_empty_runs["items"][0]["run_id"], "");
+    let only_empty_timeline = service
+        .timeline(
+            scope,
+            "only-empty-run",
+            "",
+            QueryWindow::default(),
+            full_page,
+            false,
+            &control(),
+        )
+        .unwrap();
+    assert_eq!(only_empty_timeline["total"], 1);
+
+    let empty_session = service
+        .sessions(
+            scope,
+            Some(""),
+            QueryWindow::default(),
+            full_page,
+            &control(),
+        )
+        .unwrap();
+    assert_eq!(empty_session["total"], 1);
+    assert_eq!(empty_session["items"][0]["session_id"], "");
+    let empty_session_runs = service
+        .runs(scope, "", QueryWindow::default(), full_page, &control())
+        .unwrap();
+    assert_eq!(empty_session_runs["total"], 1);
+    let empty_session_timeline = service
+        .timeline(
+            scope,
+            "",
+            "r1",
+            QueryWindow::default(),
+            full_page,
+            false,
+            &control(),
+        )
+        .unwrap();
+    assert_eq!(empty_session_timeline["total"], 1);
+}
+
 /// QRY-008: V1 reads the first 1000 candidates without rejecting a larger match set.
 #[test]
 fn correlation_candidates_keep_v1_order_and_limit_without_failing_timeline() {
