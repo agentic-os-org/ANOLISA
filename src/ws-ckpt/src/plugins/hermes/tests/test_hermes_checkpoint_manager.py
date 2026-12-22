@@ -61,6 +61,56 @@ class TestMapErrorToMessage:
         assert "snap1" in msg
         assert "\x1b" not in msg
 
+    def test_snapshot_not_found_keeps_id_even_when_id_contains_timeout(self):
+        stderr = "Error [SnapshotNotFound]: snapshot not found: timeout-fix"
+        msg = map_error_to_message(stderr)
+        assert "Snapshot 'timeout-fix' not found." in msg
+        assert "timed out" not in msg.lower()
+
+    def test_workspace_not_found_keeps_path_containing_timeout(self):
+        stderr = "Error [WorkspaceNotFound]: workspace not found: /tmp/timeout-ws"
+        msg = map_error_to_message(stderr)
+        assert "Workspace not found." in msg
+        assert "timed out" not in msg.lower()
+
+    def test_generic_error_with_timeout_in_path_is_not_misclassified(self):
+        msg = map_error_to_message("failed to read /tmp/timeout-fix/config.toml")
+        assert "timed out" not in msg.lower()
+        assert "/tmp/timeout-fix/config.toml" in msg
+
+    @pytest.mark.parametrize(
+        "snapshot_id",
+        ["timeout-fix", "active write", "already exists", "timeout", " timeout "],
+    )
+    @pytest.mark.parametrize("typed", [True, False])
+    def test_snapshot_not_found_id_takes_priority_over_generic_keywords(
+        self, snapshot_id, typed
+    ):
+        prefix = "Error [SnapshotNotFound]: " if typed else ""
+        stderr = f"{prefix}snapshot not found: {snapshot_id}"
+        msg = map_error_to_message(stderr)
+        assert msg == f"Snapshot '{snapshot_id}' not found."
+        assert "timed out" not in msg.lower()
+
+    def test_typed_snapshot_not_found_drops_only_line_endings(self):
+        for ending in ("", "\n", "\r\n"):
+            stderr = (
+                "Error [SnapshotNotFound]: snapshot not found:  timeout " + ending
+            )
+            assert (
+                map_error_to_message(stderr)
+                == "Snapshot ' timeout ' not found."
+            )
+
+    def test_real_timeout_diagnostics_still_map(self):
+        for stderr in (
+            "Command timed out after 240 seconds",
+            "Timed out reading frame payload after 30s",
+            "Command timeout reached",
+            "timeout occurred",
+        ):
+            assert "timed out" in map_error_to_message(stderr).lower()
+
     def test_have_cwd_inside_workspace(self):
         msg = map_error_to_message("processes have cwd inside workspace")
         assert "NOT retryable" in msg
