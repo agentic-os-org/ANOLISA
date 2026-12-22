@@ -77,7 +77,7 @@ def _logical_records(physical_line: str) -> Iterable[str]:
 def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
     """Yield decoded records without retaining the entire raw transcript."""
     line_number = 0
-    with path.open("r", encoding="utf-8", errors="surrogateescape") as handle:
+    with path.open("r", encoding="utf-8-sig", errors="surrogateescape") as handle:
         for physical_line in handle:
             for raw_line in _logical_records(physical_line):
                 line_number += 1

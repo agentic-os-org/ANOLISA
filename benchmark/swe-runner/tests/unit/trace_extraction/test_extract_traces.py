@@ -113,6 +113,31 @@ class TestSanitizePathComponent:
 
 
 class TestRecordOpenClawJsonlTracesInWindow:
+
+    def test_bom_session_header_survives_explicit_selection(self, tmp_path: Path) -> None:
+        profiles = tmp_path / "profiles"
+        sessions = profiles / "profile" / "agents" / "main" / "sessions"
+        sessions.mkdir(parents=True)
+        path = sessions / "renamed.jsonl"
+        entries = [
+            {"type": "session", "id": "original"},
+            {"role": "user", "content": "Issue ID: demo__case-1"},
+            {"role": "assistant", "content": "answer\ufefftext", "usage": {"input": 10, "output": 3}},
+        ]
+        payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in entries).encode("utf-8-sig")
+        path.write_bytes(payload)
+
+        recorded = record_openclaw_jsonl_traces_in_window(
+            0, 1, profiles_root=profiles, trace_root=tmp_path / "traces", session_ids={"original"}
+        )
+
+        assert len(recorded) == 1
+        trace = json.loads(recorded[0].read_text(encoding="utf-8"))
+        assert trace["session_id"] == "original"
+        assert trace["steps"][0]["assistant_output"][0]["content"] == "answer\ufefftext"
+        assert trace["total_input_tokens"] == 10
+        assert path.read_bytes() == payload
+
     @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
     @pytest.mark.parametrize("damage", [b"\xe4\xb8", b'{"text":"\xff"}'])
     @pytest.mark.parametrize("position", ["middle", "tail"])
