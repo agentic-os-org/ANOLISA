@@ -412,6 +412,12 @@ unit. `status` reports the collection state and the named-reporting link id.
 identity. When the systemd manager is unavailable, `enable` falls back to
 starting the uploader directly and reports it as a warning.
 
+When ANOLISA prepares the ops channel on Linux, it sets mode `0666` on
+each managed JSONL file in `/var/log/anolisa/sls/ops/`. This restores
+write access for components that run without root privileges and preserves
+existing records. Each log must be a regular file with one hard link.
+ANOLISA rejects symbolic links.
+
 #### Resident worker
 
 Installations ship a resident worker, `bin/anolisa-telemetry`, next to the
