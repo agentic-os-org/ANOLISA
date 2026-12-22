@@ -90,6 +90,18 @@ validate_parallel_jobs() {
     fi
 }
 
+# Reject unsupported upstream configuration targets before touching build inputs.
+validate_config_type() {
+    local config_type="${1-$CONFIG_TYPE}"
+    case "$config_type" in
+        defconfig|tinyconfig|menuconfig|current) ;;
+        *)
+            error "Unknown config type: $config_type (expected defconfig|tinyconfig|menuconfig|current)" >&2
+            exit 1
+            ;;
+    esac
+}
+
 # Install build dependencies
 install_deps() {
     step "Installing Build Dependencies"
@@ -298,6 +310,7 @@ prepare_upstream_source() (
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
+    validate_config_type
     validate_log_file
     validate_parallel_jobs
     
@@ -352,8 +365,8 @@ build_upstream() {
             fi
             ;;
         *)
-            warn "Unknown config type: $CONFIG_TYPE, using defconfig"
-            make defconfig 2>&1 | tee -a "$LOG_FILE"
+            error "Unknown config type: $CONFIG_TYPE (expected defconfig|tinyconfig|menuconfig|current)" >&2
+            return 1
             ;;
     esac
     
@@ -508,6 +521,10 @@ main() {
             exit 0
             ;;
     esac
+
+    if [ "$BUILD_METHOD" = upstream ]; then
+        validate_config_type
+    fi
 
     echo "========================================"
     echo "  Alinux4 Kernel Build Automation"

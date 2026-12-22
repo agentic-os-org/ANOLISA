@@ -63,6 +63,54 @@ class BuildKernelScriptTestCase(unittest.TestCase):
         self.assertNotIn("\x1b", offline.stdout)
         self.assertIn("using fallback: 6.12.9", offline.stderr)
 
+    def test_cli_rejects_unknown_config_type_before_starting_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            marker = tmp / "invoked.log"
+            res = self._run_bash(
+                f"""
+                set -eo pipefail
+                source "{SCRIPT}" upstream 6.13.4 2 bogusconfig
+                install_deps() {{ echo install-deps >> "{marker}"; }}
+                build_upstream() {{ echo build-upstream >> "{marker}"; }}
+                install_kernel() {{ echo install-kernel >> "{marker}"; }}
+                main
+                """
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Unknown config type: bogusconfig", res.stderr)
+            self.assertFalse(marker.exists())
+
+    def test_build_upstream_rejects_unknown_config_before_download_or_make(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            marker = tmp / "invoked.log"
+            res = self._run_bash(
+                f"""
+                set -eo pipefail
+                source "{SCRIPT}"
+                WORK_DIR="{tmp}/work"
+                LOG_FILE="{tmp}/build.log"
+                CONFIG_TYPE="bogusconfig"
+                get_latest_kernel() {{ echo latest-called >> "{marker}"; }}
+                wget() {{ echo wget-called >> "{marker}"; }}
+                make() {{ echo make-called >> "{marker}"; }}
+                build_upstream
+                """
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Unknown config type: bogusconfig", res.stderr)
+            self.assertFalse(marker.exists())
+            self.assertFalse((tmp / "work").exists())
+
+    def test_validate_config_type_accepts_all_documented_values(self):
+        for config_type in ("defconfig", "tinyconfig", "menuconfig", "current"):
+            with self.subTest(config_type=config_type):
+                res = self._run_bash(
+                    f'source "{SCRIPT}"; validate_config_type "{config_type}"'
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+
     def test_build_upstream_uses_clean_url_and_propagates_make_failure(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
