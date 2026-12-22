@@ -3,6 +3,7 @@ obj-m += hello_module.o
 KERNEL_DIR := /lib/modules/$(shell uname -r)/build
 MODULE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 MODULE_NAME := hello_module
+MODULE_KO := $(MODULE_DIR)/$(MODULE_NAME).ko
 
 # Check if kernel build directory exists
 ifeq ($(wildcard $(KERNEL_DIR)),)
@@ -33,7 +34,7 @@ check-deps modules: | clean
 endif
 
 install:
-	sudo insmod $(MODULE_NAME).ko
+	sudo insmod "$(MODULE_KO)"
 
 unload:
 	sudo rmmod $(MODULE_NAME) || true
@@ -59,7 +60,7 @@ status status-after-unload:
 
 info:
 	@echo "=== Module Information ==="
-	modinfo $(MODULE_NAME).ko 2>/dev/null || echo "Module not compiled yet"
+	modinfo "$(MODULE_KO)" 2>/dev/null || echo "Module not compiled yet"
 
 log:
 	@echo "=== Kernel Logs ==="

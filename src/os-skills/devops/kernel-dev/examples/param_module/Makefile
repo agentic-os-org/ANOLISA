@@ -3,6 +3,7 @@ obj-m += param_module.o
 KERNEL_DIR := /lib/modules/$(shell uname -r)/build
 MODULE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 MODULE_NAME := param_module
+MODULE_KO := $(MODULE_DIR)/$(MODULE_NAME).ko
 
 ifeq ($(wildcard $(KERNEL_DIR)),)
 $(error Kernel build directory not found: $(KERNEL_DIR). Please run: sudo yum install kernel-devel-$(shell uname -r))
@@ -32,7 +33,7 @@ check-deps modules: | clean
 endif
 
 install:
-	sudo insmod $(MODULE_NAME).ko
+	sudo insmod "$(MODULE_KO)"
 
 unload:
 	sudo rmmod $(MODULE_NAME) || true
@@ -58,10 +59,10 @@ status status-after-unload:
 
 info:
 	@echo "=== Module Information ==="
-	modinfo $(MODULE_NAME).ko 2>/dev/null || echo "Module not compiled yet"
+	modinfo "$(MODULE_KO)" 2>/dev/null || echo "Module not compiled yet"
 	@echo ""
 	@echo "=== Module Parameters ==="
-	@modinfo -p $(MODULE_NAME).ko 2>/dev/null || echo "No parameters"
+	@modinfo -p "$(MODULE_KO)" 2>/dev/null || echo "No parameters"
 
 log:
 	@echo "=== Kernel Logs ==="
@@ -79,6 +80,6 @@ endif
 
 # Load with custom parameters
 load-custom:
-	sudo insmod $(MODULE_NAME).ko greeting="Welcome" repeat_count=3
+	sudo insmod "$(MODULE_KO)" greeting="Welcome" repeat_count=3
 
 .PHONY: all check-deps modules clean rebuild install unload reload status status-after-unload info log test load-custom

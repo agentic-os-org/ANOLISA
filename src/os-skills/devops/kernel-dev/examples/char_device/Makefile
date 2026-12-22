@@ -4,6 +4,7 @@ KERNEL_DIR := /lib/modules/$(shell uname -r)/build
 MODULE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 MAKEFILE_PATH := $(abspath $(lastword $(MAKEFILE_LIST)))
 MODULE_NAME := char_device
+MODULE_KO := $(MODULE_DIR)/$(MODULE_NAME).ko
 DEVICE_NAME := chardev
 
 ifeq ($(wildcard $(KERNEL_DIR)),)
@@ -34,7 +35,7 @@ check-deps modules: | clean
 endif
 
 install:
-	sudo insmod $(MODULE_NAME).ko
+	sudo insmod "$(MODULE_KO)"
 
 unload:
 	sudo rmmod $(MODULE_NAME) || true
@@ -68,7 +69,7 @@ status status-after-unload:
 
 info:
 	@echo "=== Module Information ==="
-	modinfo $(MODULE_NAME).ko 2>/dev/null || echo "Module not compiled yet"
+	modinfo "$(MODULE_KO)" 2>/dev/null || echo "Module not compiled yet"
 
 log:
 	@echo "=== Kernel Logs ==="
