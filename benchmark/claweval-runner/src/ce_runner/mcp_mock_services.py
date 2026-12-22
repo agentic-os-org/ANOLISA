@@ -501,17 +501,13 @@ class MockServiceManager:
                 })
                 return json.dumps(result, ensure_ascii=False, indent=2), resp.status_code
         except Exception as e:
-<<<<<<< fix/benchmark/native-mcp-http-status
             result = {"error": f"Call failed: {e}"}
             self._audit_log.append({
                 "tool": tool_name, "url": url, "method": method,
                 "request": kwargs, "response": result, "status": 500,
                 "timestamp": time.time(),
             })
-            return json.dumps(result, ensure_ascii=False, indent=2)
-=======
-            return json.dumps({"error": f"Call failed: {e}"}), 500
->>>>>>> main
+            return json.dumps(result, ensure_ascii=False, indent=2), 500
 
     @property
     def audit_log(self) -> list[dict]:

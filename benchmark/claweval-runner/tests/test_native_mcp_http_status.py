@@ -17,7 +17,6 @@
 import json
 
 import pytest
-
 from ce_runner.session_trace_converter import convert_session_to_trace
 
 

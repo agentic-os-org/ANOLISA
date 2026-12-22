@@ -308,7 +308,7 @@ services:
     monkeypatch.setattr(
         parallel.httpx,
         "post",
-        lambda url, json=None, timeout=None: (posted.append((url, json)), MagicMock(status_code=200))[1],
+        lambda url, json=None, timeout=None, **kwargs: (posted.append((url, json)), MagicMock(status_code=200))[1],
     )
 
     parallel.reset_services_with_offset(str(task_yaml), 100)
