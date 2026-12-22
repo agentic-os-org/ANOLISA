@@ -352,10 +352,16 @@ def tokenless_activation(runs, hosts_map):
         fs = glob_under(
             arm_dir(runs, hosts_map, host, "b"), "run/openclaw-tokenless-evidence/*.json"
         )
-        out[host] = {
-            "instances": len(fs),
-            "strong": sum(bool(json.load(open(f)).get("strong")) for f in fs),
-        }
+        strong = 0
+        for path in fs:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(doc, dict) and doc.get("strong") is True:
+                strong += 1
+        out[host] = {"instances": len(fs), "strong": strong}
     return out
 
 
