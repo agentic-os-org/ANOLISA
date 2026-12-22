@@ -68,6 +68,15 @@ class TestCheckMultimodal:
 
     # ── Failure cases ──────────────────────────────────────────────
 
+    @pytest.mark.parametrize("value", [False, 0, [], {}])
+    def test_non_text_part_is_not_a_vision_answer(self, value):
+        factory, _ = self._mock_client([{"type": "text", "text": value}])
+        assert check_multimodal("test-model", "http://x", "k", factory) is False
+
+    def test_ignore_malformed_part_beside_real_text(self):
+        factory, _ = self._mock_client([{"text": {"error": "NO_IMAGE"}}, {"text": "red"}])
+        assert check_multimodal("test-model", "http://x", "k", factory) is True
+
     def test_model_reports_no_image(self):
         """Model explicitly reports NO_IMAGE -> not vision capable."""
         factory, _ = self._mock_client("NO_IMAGE")
