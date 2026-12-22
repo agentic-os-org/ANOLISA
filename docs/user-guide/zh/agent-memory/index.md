@@ -533,9 +533,14 @@ context/project-overview.md
 
 | 策略 | 适用 | 行为 |
 |------|------|------|
-| `userland`（默认） | 任意环境 | mount 仅普通目录，沙箱由 `openat2` 强制 |
+| `userland` | 任意环境 | mount 仅普通目录，沙箱由 `openat2` 强制 |
 | `userns` | Linux ≥ 4.6 且允许 unprivileged user namespace | `unshare` 进入新 user+mount namespace，挂私有 tmpfs 再 bind-mount backing 目录；宿主侧进程看不到 `/mnt/memory/<ns>/` |
-| `auto` | 运行时探测 | 先尝试 `userns`，任何错误回退 `userland` |
+| `auto`（CLI 默认值） | 运行时探测 | 先尝试 `userns`，遇到可恢复的错误时回退到 `userland` |
+
+可选的用户单元 `anolisa-memory@.service` 设置了 `MEMORY_MOUNT_STRATEGY=userland`。
+该单元的系统调用过滤器可能在 `auto` 探测回退前用 `SIGSYS` 终止进程。
+单元直接使用存储目录。请确保该目录可写，并将客户端连接到标准输入和标准输出。
+使用 stdio MCP 客户端时，建议让客户端直接启动 `agent-memory serve`。
 
 ### 版本控制
 
