@@ -1079,3 +1079,58 @@ fn markdown_stream_does_not_flush_early_on_indented_closing_fence() {
     assert!(text.contains("still inside"), "{text}");
     assert!(text.contains("outside"), "{text}");
 }
+
+#[test]
+fn markdown_stream_does_not_split_inside_completed_fence_in_single_delta() {
+    let renderer = RatatuiInlineRenderer::with_width(60);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+
+    stream
+        .write_delta(
+            &mut output,
+            "```markdown\n```rust\n\nstill inside\n````\nafter",
+        )
+        .unwrap();
+    assert!(
+        output.is_empty(),
+        "blank line inside completed fence must not split stream: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text.matches("│ ┌ code:").count(), 1, "{text}");
+    assert!(text.contains("│ │ ```rust"), "{text}");
+    assert!(text.contains("│ │ still inside"), "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert!(!text.contains("│ │ after"), "{text}");
+    let code_end = text.find("│ └").expect("closing code block border");
+    let after_pos = text.find("│ after").expect("outside trailing paragraph");
+    assert!(after_pos > code_end, "{text}");
+}
+
+#[test]
+fn markdown_stream_flushes_blank_line_after_completed_fence_in_single_delta() {
+    let renderer = RatatuiInlineRenderer::with_width(60);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+
+    stream
+        .write_delta(
+            &mut output,
+            "```markdown\n```rust\n\nstill inside\n````\n\nafter",
+        )
+        .unwrap();
+    let flushed = String::from_utf8(output.clone()).unwrap();
+    assert_eq!(flushed.matches("│ ┌ code:").count(), 1, "{flushed}");
+    assert!(flushed.contains("│ │ ```rust"), "{flushed}");
+    assert!(flushed.contains("│ │ still inside"), "{flushed}");
+    assert!(!flushed.contains("after"), "{flushed}");
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text.matches("│ ┌ code:").count(), 1, "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert!(!text.contains("│ │ after"), "{text}");
+}

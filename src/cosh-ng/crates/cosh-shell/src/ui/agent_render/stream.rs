@@ -568,12 +568,13 @@ fn stable_markdown_split(text: &str) -> Option<usize> {
         return None;
     }
 
-    if markdown_fence_is_open(text) {
+    let (fence_open, blank_split) = markdown_fence_state(text);
+    if fence_open {
         return None;
     }
 
-    if let Some(idx) = text.rfind("\n\n") {
-        return Some(idx + 2);
+    if let Some(idx) = blank_split {
+        return Some(idx);
     }
 
     if table_block_is_open(text) {
@@ -605,13 +606,23 @@ fn complete_markdown_line_can_flush(line: &str) -> bool {
         || indented_code_line(line)
 }
 
-fn markdown_fence_is_open(text: &str) -> bool {
+fn markdown_fence_state(text: &str) -> (bool, Option<usize>) {
     let mut open_len: Option<usize> = None;
-    for line in text.lines() {
+    let mut offset = 0usize;
+    let mut prev_ended_with_newline = false;
+    let mut last_blank_split = None;
+
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let next_offset = offset + chunk.len();
+
         match open_len {
             None => {
                 if let Some((len, _)) = code_fence_opening(line) {
                     open_len = Some(len);
+                } else if prev_ended_with_newline && line.is_empty() && chunk.ends_with('\n') {
+                    last_blank_split = Some(next_offset);
                 }
             }
             Some(len) => {
@@ -620,8 +631,12 @@ fn markdown_fence_is_open(text: &str) -> bool {
                 }
             }
         }
+
+        prev_ended_with_newline = chunk.ends_with('\n');
+        offset = next_offset;
     }
-    open_len.is_some()
+
+    (open_len.is_some(), last_blank_split)
 }
 
 fn table_block_is_open(text: &str) -> bool {
