@@ -53,6 +53,7 @@ from report_formatting import (
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
+    index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
 )
@@ -314,6 +315,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
 
 def load_reports(report_dir: str) -> dict:
     reports = {}
+    conflicts: set[str] = set()
     rd = Path(report_dir)
     if not rd.is_dir():
         return reports
@@ -329,7 +331,7 @@ def load_reports(report_dir: str) -> dict:
             if not isinstance(trace_file, str) or not trace_file.strip():
                 print(f"Skipping {rp}: invalid trace_file", file=sys.stderr)
                 continue
-            reports[trace_file] = report
+            index_trial_report(reports, conflicts, trace_file, report)
         except (OSError, UnicodeDecodeError) as error:
             print(f"Skipping {rp}: {error}", file=sys.stderr)
             continue

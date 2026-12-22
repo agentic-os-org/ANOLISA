@@ -64,6 +64,30 @@ class ReportFailureTextTests(unittest.TestCase):
             cls.summarize = load_script("summarize_results")
             cls.analyze = load_script("analyze")
 
+    def test_conflicting_reports_do_not_choose_a_verdict_by_file_order(self) -> None:
+        good = failure_report()
+        contradicts = {"trace_file": TRACE, "status": "succ"}
+        other = {"trace_file": "other.jsonl", "status": "succ"}
+        for module in (self.summarize, self.analyze):
+            for first, second in ((good, contradicts), (contradicts, good)):
+                with (
+                    self.subTest(script=module.__name__, first=first["status"]),
+                    tempfile.TemporaryDirectory() as root,
+                ):
+                    for i, report in enumerate((first, second, first, other, other)):
+                        (Path(root) / f"{i}.json").write_text(
+                            json.dumps(report), encoding="utf-8"
+                        )
+                    with patch.object(
+                        sys, "stderr", new_callable=io.StringIO
+                    ) as errors:
+                        reports = module.load_reports(root)
+                    self.assertEqual(reports, {"other.jsonl": other})
+                    self.assertEqual(errors.getvalue().count(TRACE), 1)
+                    self.assertEqual(
+                        module.extract_failure_info(reports.get(TRACE)), "N/A"
+                    )
+
     def test_both_csv_reports_preserve_classified_reason(self) -> None:
         for module, builder in (
             (self.summarize, self.summarize.build_table),

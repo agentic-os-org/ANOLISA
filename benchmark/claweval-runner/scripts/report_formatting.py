@@ -17,7 +17,25 @@
 import csv
 import io
 import os
+import sys
 from typing import Any
+
+
+def index_trial_report(
+    reports: dict[str, dict],
+    conflicts: set[str],
+    trace_file: str,
+    report: dict,
+) -> None:
+    """Keep identical copies but never pick conflicting evidence by file order."""
+    if trace_file in conflicts:
+        return
+    if trace_file in reports and reports[trace_file] != report:
+        del reports[trace_file]
+        conflicts.add(trace_file)
+        print(f"Skipping conflicting reports for {trace_file}", file=sys.stderr)
+        return
+    reports[trace_file] = report
 
 
 def classification_error(report: dict[str, Any]) -> str | None:
