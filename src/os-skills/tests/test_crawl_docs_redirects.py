@@ -7,7 +7,9 @@ import contextlib
 import io
 import socket
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -120,6 +122,60 @@ class CrawlDocsRedirectValidationTests(unittest.TestCase):
         ):
             self.assertIsNone(self.crawl_docs.get_page_content("/zh/alinux/faq"))
         self.assertEqual(get_mock.call_count, self.crawl_docs.MAX_REDIRECTS + 1)
+
+    def test_rejected_redirect_credentials_never_appear_in_output_or_write_page(self) -> None:
+        user_marker = "redirect-user-sentinel"
+        pass_marker = "redirect-pass-sentinel"
+        credentialed_targets = [
+            f"https://{user_marker}:{pass_marker}@docs.example.com/page\n",
+            f"http://{user_marker}:{pass_marker}@docs.example.com/page",
+            f"https://{user_marker}:{pass_marker}@docs.example.com/page",
+            f"https://{user_marker}:{pass_marker}@127.0.0.1/admin",
+            f"javascript:{user_marker}:{pass_marker}@evil",
+        ]
+        for target in credentialed_targets:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                final_urls: dict[str, str] = {}
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(
+                        self.crawl_docs.requests,
+                        "get",
+                        return_value=_RedirectResponse(302, target),
+                    ),
+                    contextlib.redirect_stdout(stdout_buf),
+                    contextlib.redirect_stderr(stderr_buf),
+                ):
+                    result = self.crawl_docs.get_page_content("/zh/alinux/faq", final_urls)
+                self.assertIsNone(result)
+                self.assertEqual(final_urls, {})
+                combined = stdout_buf.getvalue() + stderr_buf.getvalue()
+                self.assertNotIn(user_marker, combined)
+                self.assertNotIn(pass_marker, combined)
+
+                # Also verify through crawl_all_docs() that no page is written.
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(
+                        self.crawl_docs, "DOC_URLS", [("faq", "/zh/alinux/faq")]
+                    ),
+                    mock.patch.object(
+                        self.crawl_docs.requests,
+                        "get",
+                        return_value=_RedirectResponse(302, target),
+                    ),
+                    mock.patch.object(self.crawl_docs.time, "sleep"),
+                    contextlib.redirect_stdout(stdout_buf),
+                    contextlib.redirect_stderr(stderr_buf),
+                ):
+                    summary = self.crawl_docs.crawl_all_docs(directory)
+                self.assertEqual(summary["failed_count"], 1)
+                self.assertFalse((Path(directory) / "faq.md").exists())
+                combined = stdout_buf.getvalue() + stderr_buf.getvalue()
+                self.assertNotIn(user_marker, combined)
+                self.assertNotIn(pass_marker, combined)
 
 
 if __name__ == "__main__":

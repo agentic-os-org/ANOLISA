@@ -44,15 +44,33 @@ DOC_URLS = [
 MAX_REDIRECTS = 5
 
 
+def _sanitize_redirect_for_log(target_url: str) -> str:
+    """Format a redirect URL for diagnostics without exposing userinfo or queries."""
+    if not isinstance(target_url, str) or re.search(r"[\x00-\x1f\x7f]", target_url):
+        return "<invalid redirect target>"
+    try:
+        parts = urlsplit(target_url)
+        if not parts.scheme:
+            return "<redirect target>"
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return f"{parts.scheme}://<redacted>"
+        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        port = f":{parts.port}" if parts.port is not None else ""
+        return f"{parts.scheme}://{host}{port}{parts.path}"
+    except ValueError:
+        return "<invalid redirect target>"
+
+
 def _validate_redirect_target(target_url: str) -> None:
     """Allow only HTTPS redirects resolving to global (public) IP addresses."""
     if not isinstance(target_url, str) or re.search(r"[\x00-\x1f\x7f]", target_url):
-        raise ValueError(f"Unsafe redirect target: {target_url!r}")
+        raise ValueError("Unsafe redirect target (invalid or contains control characters)")
     parts = urlsplit(target_url)
+    safe_target = _sanitize_redirect_for_log(target_url)
     if parts.scheme.lower() != "https" or not parts.hostname:
-        raise ValueError(f"Refusing non-HTTPS redirect target: {target_url}")
+        raise ValueError(f"Refusing non-HTTPS redirect target: {safe_target}")
     if parts.username is not None or parts.password is not None:
-        raise ValueError(f"Refusing redirect target with credentials: {target_url}")
+        raise ValueError(f"Refusing redirect target with credentials: {safe_target}")
     host = parts.hostname
     port = parts.port or 443
     try:
@@ -61,13 +79,13 @@ def _validate_redirect_target(target_url: str) -> None:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         addresses = [ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos]
         if not addresses:
-            raise ValueError(f"Redirect target resolved to no addresses: {target_url}")
+            raise ValueError(f"Redirect target resolved to no addresses: {safe_target}")
     else:
         addresses = [ip]
     for addr in addresses:
         addr = getattr(addr, "ipv4_mapped", None) or addr
         if not addr.is_global:
-            raise ValueError(f"Refusing redirect to non-public address {addr}: {target_url}")
+            raise ValueError(f"Refusing redirect to non-public address {addr}: {safe_target}")
 
 
 def get_page_content(url, final_urls=None):
