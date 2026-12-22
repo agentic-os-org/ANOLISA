@@ -219,6 +219,8 @@ Skill 提示按优先级从高到低加载：
 | `DATASET_DIR` | `dataset` | 任务数据集目录路径（用于定位 `skill.md` / `solution/solve.sh`）。 |
 | `SKILL_FROM_SOLUTION` | `0` | 设为 `1` 启用从 `solution/solve.sh` 自动生成 skill 提示。 |
 
+数值限制优先使用 Harbor 通过 `--agent-env` 传入的有效值，仅影响当前试验。无效值会回退到宿主机设置。
+
 ---
 
 ## 许可证
