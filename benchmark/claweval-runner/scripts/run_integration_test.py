@@ -273,7 +273,9 @@ def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
     return result.returncode == 0
 
 
-def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> bool:
+def _check_batch_artifacts(
+    run_dir: Path, task_ids: list[str], trials: int, *, native: bool = False
+) -> bool:
     """Check both required files even if one is missing or malformed."""
     ok = True
     results = run_dir / "batch_results.json"
@@ -282,13 +284,37 @@ def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> b
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
-        by_id = {row["task_id"]: row for row in data}
+        requested = set(task_ids)
+        by_id = {}
+        for row in data:
+            task_id = row["task_id"]
+            if task_id in requested:
+                if task_id in by_id:
+                    raise ValueError(f"duplicate task {task_id}")
+                by_id[task_id] = row
         for task_id in task_ids:
             if task_id not in by_id:
                 raise ValueError(f"missing task {task_id}")
             entries = by_id[task_id].get("trials")
             if not isinstance(entries, list) or len(entries) != trials:
                 raise ValueError(f"{task_id}: expected {trials} trials")
+            # Native successes omit the number and native errors count from
+            # zero. ce-runner numbers from one. Keep legacy unnumbered rows.
+            numbers = set()
+            first = 0 if native else 1
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"{task_id}: expected a trial object")
+                if "trial" not in entry:
+                    continue
+                number = entry["trial"]
+                if type(number) is not int or not first <= number < first + trials:
+                    raise ValueError(f"{task_id}: invalid trial number {number!r}")
+                if number in numbers:
+                    raise ValueError(f"{task_id}: duplicate trial {number}")
+                numbers.add(number)
+            if not native and numbers and len(numbers) != trials:
+                raise ValueError(f"{task_id}: incomplete trial numbering")
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"   ❌ {results}: {error}")
@@ -597,7 +623,7 @@ def main():
 
             run_dir = run_dirs.pop()
             print(f"\n📁 {mode} trace 目录: {run_dir.name}")
-            if not _check_batch_artifacts(run_dir, task_ids, args.trials):
+            if not _check_batch_artifacts(run_dir, task_ids, args.trials, native=mode == "native"):
                 phase2_ok = False
     else:
         print("\n⏭️  跳过产物检查 (--pytest-only)")
