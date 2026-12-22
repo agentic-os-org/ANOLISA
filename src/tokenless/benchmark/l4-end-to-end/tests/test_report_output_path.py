@@ -43,7 +43,7 @@ def report_inputs(tmp_path: Path) -> tuple[Path, Path]:
         ),
         encoding="utf-8",
     )
-    predictions = b"{}"
+    predictions = b'{"case":{"instance_id":"case","model_patch":"patch"}}'
     (run / "preds.json").write_bytes(predictions)
     evaluation = evals / "host1" / "repeat-1-arm-a"
     (evaluation / "evaluate").mkdir(parents=True)
