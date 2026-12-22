@@ -227,6 +227,13 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict | None,
     except OSError:
         pass
 
+    # On an explicit conflict any replacement belongs to another writer.
+    # Do not import its grade or token counts into this trial.
+    if rc == getattr(os, "EX_TEMPFAIL", 75):
+        scores, _ = _read_grading_scores(None)
+        scores["error"] = f"grader_rc_{rc}"
+        return scores
+
     # The grader publishes by replacing the file. A failed regrade may leave
     # an older result in place, even if the original file's timestamp changed.
     previous_result = rc != 0 and _trace_identity(trace_file) == trace_before
