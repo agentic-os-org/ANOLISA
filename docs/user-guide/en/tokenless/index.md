@@ -647,6 +647,16 @@ can still use retrievable Generic progress reduction when Stash and recovery are
 available. Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is
 unchanged.
 
+### Cargo JSON build output
+
+PostTool can share repeated `profile` objects in native Cargo `compiler-artifact` records emitted by `--message-format=json`. The lossless `build_log_reduction` operation keeps package IDs, artifact paths, compiler diagnostics, and other Cargo messages in their original order. It uses no Stash or recovery channel.
+
+A compact block starts with `Cargo artifact profiles (1-based profile IDs): ` followed by a JSON dictionary with `rows` and `profiles`. To restore the original JSONL, remove the header and replace each numeric `profile` in a `compiler-artifact` record in the next `rows` lines with the raw JSON object at that position in `profiles`. Preserve the literal spelling of that object. Other fields and line endings remain as written.
+
+Detection requires at least two complete events, including an artifact with a nonempty string `package_id`. When stderr is merged into stdout, plain Cargo `Checking` and `Compiling` package progress lines stay verbatim and do not count toward the two events. JSON escapes in the package ID are preserved. A leading byte-order mark stays on the first event, which is copied verbatim. Diagnostic lines and terminal control sequences between blocks keep their original bytes. Expand the dictionary before passing events to a Cargo consumer that expects `profile` to be an object.
+
+A block can contain up to 256 complete rows and 64 KiB of input. PostTool applies it only when the host accepts text replacement and the block reduces both the character count and the estimated token count. Failed commands require a host-provided `exit_code`.
+
 ### CTest output
 
 Recognized successful CTest output compacts contiguous non-failing test-progress runs through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CTest templates (kind<TAB>fields; SP/SK/SD=start+result, P/K/D=result, s/S=start, B=blank): ` and a JSON header of fixed counts, column widths, and shared `/` or `::` test-name prefixes; expanding each row reconstructs serial `Start`/`Result` pairs (`SP`, `SK`, `SD`), `-j` parallel interleaved streams (`s`/`S` plus `P`/`K`/`D`), dot-leader columns, status suffixes (`   Passed`, `***Skipped`, `***Not Run (Disabled)`), and elapsed times after SGR color cleanup.

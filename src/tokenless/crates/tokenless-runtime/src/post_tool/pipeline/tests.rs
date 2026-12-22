@@ -1722,6 +1722,82 @@ fn applied_build_log_with_duplicate_payloads_commits_one_row() {
 }
 
 #[test]
+fn cargo_jsonl_artifacts_share_profiles_without_rewriting_diagnostics() {
+    let artifact = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"cargo-demo","profile":{"opt_level":"0","debuginfo":0,"debug_assertions":true,"overflow_checks":true,"test":false},"filenames":["target/demo"]}"#,
+        "\n"
+    );
+    let diagnostic = concat!(
+        r#"{"reason":"compiler-message","message":{"level":"error","rendered":"error[E0308]: src/main.rs:9\n"}}"#,
+        "\n"
+    );
+    let events = artifact.repeat(16)
+        + diagnostic
+        + &artifact.repeat(16)
+        + "{\"reason\":\"build-finished\",\"success\":false}\n";
+    for prefix in ["", "   Compiling cargo-demo v0.1.0 (/work/demo)\n"] {
+        let input = format!("{prefix}{events}");
+        let mut req = request(&input);
+        req.command = Some("cargo build --message-format=json".into());
+        req.status = ToolResultStatus::Error;
+        req.exit_code = Some(101);
+        req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+        let config = build_log_config();
+        let run = PostToolPipeline::run(&req, &config, None);
+        assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+        assert_eq!(run.response.disposition, Disposition::Applied);
+        assert_eq!(run.operations, [AppliedOperation::BuildLogReduction]);
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.stash_keys.is_empty());
+        assert!(run.response.output.starts_with(prefix));
+        assert!(run.response.output.contains(diagnostic));
+
+        req.capabilities.replace_with_text = false;
+        let unchanged = PostToolPipeline::run(&req, &config, None);
+        assert_eq!(unchanged.response.output, input);
+        assert!(unchanged.operations.is_empty());
+    }
+}
+
+#[test]
+fn cargo_jsonl_without_text_replacement_preserves_marked_output() {
+    let artifact = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"demo","profile":{"test":false},"filenames":[]}"#,
+        "\n"
+    );
+    // Even terminal cleanup would change the host's original bytes.
+    let input = format!("\u{feff}{}{}", artifact.repeat(8), "\x1b[0m".repeat(64));
+    let mut req = request(&input);
+    req.capabilities.replace_with_text = false;
+    let run = PostToolPipeline::run(&req, &build_log_config(), None);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(run.response.output, input);
+    assert!(run.operations.is_empty());
+}
+
+#[test]
+fn cargo_jsonl_cannot_be_enabled_by_cleaning_a_colored_prefix() {
+    let artifact = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"demo","profile":{"test":false,"opt_level":"0","debug_assertions":true},"filenames":[]}"#,
+        "\n"
+    );
+    // The trailing progress selects BuildLog even without a JSONL prefix.
+    // Removing SGR must not manufacture a dictionary the host cannot accept.
+    let input = format!(
+        "\x1b[0m{}{}",
+        artifact.repeat(24),
+        "   Compiling example v1.0.0\n".repeat(8)
+    );
+    let mut req = request(&input);
+    req.capabilities.replace_with_text = false;
+    let run = PostToolPipeline::run(&req, &build_log_config(), None);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(run.response.output, input);
+    assert!(run.operations.is_empty());
+    assert!(run.response.stash_keys.is_empty());
+}
+
+#[test]
 fn native_go_test_rows_reach_build_log_reduction() {
     let concrete = Arc::new(CountingStore::default());
     let store: Arc<dyn StashStore> = concrete.clone();
