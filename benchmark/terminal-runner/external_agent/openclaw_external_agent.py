@@ -635,15 +635,24 @@ class OpenClawExternalAgent(BaseAgent):
         return os.environ.get("OPENCLAW_VERSION", "2026.4.14")
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        # Extract task name (e.g. "crack-7z-hash__abc123" -> "crack-7z-hash")
+        # Harbor supplies the task short name separately from the trial ID.
+        # A double underscore can be part of that short name. Older callers
+        # put the trial name itself in environment_name.
         env_name = getattr(environment, "environment_name", "")
-        self._task_name = env_name.split("__")[0] if "__" in env_name else env_name
+        session = getattr(environment, "session_id", None)
+        self._task_name = env_name
+        if (
+            not isinstance(session, str)
+            or not session.strip()
+            or session == env_name
+            or env_name.endswith(f"__{session}")
+        ):
+            self._task_name = env_name.rsplit("__", 1)[0]
 
         self._skill_hint = self._load_skill_hint()
 
         # OpenClaw requires an alphanumeric first character and at most
         # 64 characters. Keep the original session ID for Docker lookup.
-        session = getattr(environment, "session_id", None)
         profile = re.sub(r"[^a-zA-Z0-9_-]", "_", session) if isinstance(session, str) else ""
         self._profile_name = (
             profile if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile)
