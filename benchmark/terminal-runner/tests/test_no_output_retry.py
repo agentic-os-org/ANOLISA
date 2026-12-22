@@ -251,6 +251,9 @@ def test_repeated_hangs_stop_after_exactly_one_retry(runner: Any) -> None:
     ("output", "diagnostic"),
     [
         ("", ""),
+        ('{"payloads": []}', ""),
+        ('{"payloads": [null, {}]}', ""),
+        ('{"meta":{"finalAssistantVisibleText":null,"toolCalls":[]}}', ""),
         ('{"payloads": [', "truncated"),
         ("", '{"level":"warn","meta":{"source":"cli"}}'),
     ],
@@ -270,6 +273,25 @@ def test_missing_cli_reply_stops_without_reprompt(
     assert result["stderr"].startswith(diagnostic)
     assert "missing OpenClaw JSON reply" in result["stderr"]
     assert result["harbor_executions"] == []
+
+
+def test_empty_payloads_preserve_explicit_failure(runner: Any) -> None:
+    failure = {"payloads": [], "meta": {"stopReason": "error"}}
+    _, stale, _ = _reply("```bash\nprintf stale\n```")
+    result, calls = _run_loop(runner, [(0, json.dumps(failure), stale)])
+    assert len(calls) == 1
+    assert result["returncode"] != 0
+    assert result["parsed_json"] == failure
+
+
+def test_empty_envelope_does_not_shadow_stderr_reply(runner: Any) -> None:
+    _, reply, _ = _reply("```bash\nprintf ok\n```")
+    result, calls = _run_loop(runner, [
+        (0, '{"payloads":[]}', reply),
+        _reply("TASK_COMPLETE"),
+    ])
+    assert len(calls) == 2
+    assert result["returncode"] == 0
 
 
 def test_missing_cli_reply_on_retry_stops_after_second_call(runner: Any) -> None:
