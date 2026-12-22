@@ -143,6 +143,17 @@ class BashLoginPathTests(unittest.TestCase):
         self.assertEqual(self.login()[0], "profile")
         self.assertFalse((self.home / ".bash_profile").exists())
 
+    @unittest.skipIf(os.geteuid() == 0, "root can update a read-only fixture")
+    def test_read_only_bashrc_keeps_working_through_profile(self):
+        self.script(".profile", "export PROFILE_SENTINEL=profile\n")
+        bashrc = self.script(".bashrc", "export PROFILE_SENTINEL=bashrc\n")
+        before = bashrc.read_bytes()
+        bashrc.chmod(0o444)
+        self.install()
+        self.assertEqual(bashrc.read_bytes(), before)
+        self.assertIn('export PATH="$HOME/.local/bin:$PATH"', (self.home / ".profile").read_text(encoding="utf-8"))
+        self.login()
+
     def test_no_venv_python_sibling_persists_hermes_for_login(self):
         (self.home / "code/venv/bin/hermes").unlink()
         self.executable("managed/bin/python3.11")

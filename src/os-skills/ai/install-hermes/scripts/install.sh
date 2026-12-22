@@ -1430,8 +1430,11 @@ setup_path() {
                 [ -f "$HOME/.zprofile" ] && SHELL_CONFIGS+=("$HOME/.zprofile")
                 # If neither exists, create ~/.zshrc (common on fresh macOS installs)
                 if [ ${#SHELL_CONFIGS[@]} -eq 0 ]; then
-                    touch "$HOME/.zshrc"
-                    SHELL_CONFIGS+=("$HOME/.zshrc")
+                    if touch "$HOME/.zshrc" 2>/dev/null; then
+                        SHELL_CONFIGS+=("$HOME/.zshrc")
+                    else
+                        log_warn "Could not create ~/.zshrc; add ~/.local/bin to PATH there if needed."
+                    fi
                 fi
                 ;;
             bash)
@@ -1456,8 +1459,8 @@ setup_path() {
                 # fish uses ~/.config/fish/config.fish and fish_add_path — not export PATH=
                 IS_FISH=true
                 FISH_CONFIG="$HOME/.config/fish/config.fish"
-                mkdir -p "$(dirname "$FISH_CONFIG")"
-                touch "$FISH_CONFIG"
+                mkdir -p "$(dirname "$FISH_CONFIG")" 2>/dev/null || true
+                touch "$FISH_CONFIG" 2>/dev/null || true
                 ;;
             *)
                 [ -f "$HOME/.bashrc" ] && SHELL_CONFIGS+=("$HOME/.bashrc")
@@ -1469,9 +1472,14 @@ setup_path() {
         [ "$IS_FISH" = "false" ] && [ -f "$HOME/.profile" ] && SHELL_CONFIGS+=("$HOME/.profile")
 
         PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
+        PATH_HANDLED=false
 
         for SHELL_CONFIG in "${SHELL_CONFIGS[@]}"; do
             if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])PATH=[^#;&|]*/\.local/bin/?($|\\$|[:;"'\''[:space:]&#|)$])'; then
+                if [ -e "$SHELL_CONFIG" ] && [ ! -w "$SHELL_CONFIG" ]; then
+                    log_warn "Could not update $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
+                    continue
+                fi
                 echo "" >> "$SHELL_CONFIG"
                 echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$SHELL_CONFIG"
                 if [ "$SHELL_CONFIG" = "$bash_login_extra" ]; then
@@ -1486,20 +1494,28 @@ setup_path() {
                 fi
                 log_success "Added ~/.local/bin to PATH in $SHELL_CONFIG"
             fi
+            PATH_HANDLED=true
         done
 
         # fish uses fish_add_path instead of export PATH=...
         if [ "$IS_FISH" = "true" ]; then
             if ! grep -v '^[[:space:]]*#' "$FISH_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])fish_add_path[[:space:]]+[^#;&|]*/\.local/bin/?($|\\$|["'\''[:space:];&#|)$])'; then
-                echo "" >> "$FISH_CONFIG"
-                echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$FISH_CONFIG"
-                echo 'fish_add_path "$HOME/.local/bin"' >> "$FISH_CONFIG"
-                log_success "Added ~/.local/bin to PATH in $FISH_CONFIG"
+                if [ ! -w "$FISH_CONFIG" ]; then
+                    log_warn "Could not update $FISH_CONFIG; add fish_add_path manually."
+                else
+                    echo "" >> "$FISH_CONFIG"
+                    echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$FISH_CONFIG"
+                    echo 'fish_add_path "$HOME/.local/bin"' >> "$FISH_CONFIG"
+                    log_success "Added ~/.local/bin to PATH in $FISH_CONFIG"
+                    PATH_HANDLED=true
+                fi
+            else
+                PATH_HANDLED=true
             fi
         fi
 
-        if [ "$IS_FISH" = "false" ] && [ ${#SHELL_CONFIGS[@]} -eq 0 ]; then
-            log_warn "Could not detect shell config file to add ~/.local/bin to PATH"
+        if [ "$PATH_HANDLED" != true ]; then
+            log_warn "Could not update any shell config to add ~/.local/bin to PATH"
             log_info "Add manually: $PATH_LINE"
         fi
     else
