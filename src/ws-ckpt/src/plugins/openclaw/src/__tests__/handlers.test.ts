@@ -717,14 +717,59 @@ describe("handleConfig", () => {
     expect(r.isError).toBe(true);
   });
 
-  it("update workspace", async () => {
+  it.each(["/new/path", "ws-abc123"])("updates workspace to %s", async (workspace) => {
     const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
-    const r = await handleConfig("update", "workspace", "/new/path");
-    expect(r.isError).toBe(false);
-    expect(pluginState.resolvedConfig!.workspace).toBe("/new/path");
-    migrateSpy.mockRestore();
-    persistSpy.mockRestore();
+    promisifiedMock.mockResolvedValue({
+      stdout: JSON.stringify({ workspaces: [{ ws_id: "ws-abc123", path: "/new/path" }] }),
+      stderr: "",
+    });
+    const schedules = ["0 * * * *"];
+    pluginState.resolvedConfig!.cronSchedules = schedules;
+    try {
+      const r = await handleConfig("update", "workspace", workspace);
+      expect(r.isError).toBe(false);
+      expect(pluginState.resolvedConfig!.workspace).toBe(workspace);
+      expect(persistSpy).toHaveBeenCalledExactlyOnceWith({ workspace });
+      expect(migrateSpy).toHaveBeenCalledExactlyOnceWith("/ws", workspace, schedules);
+      if (workspace === "/new/path") {
+        expect(promisifiedMock).not.toHaveBeenCalled();
+      } else {
+        expect(promisifiedMock).toHaveBeenCalledExactlyOnceWith(
+          "ws-ckpt", ["status", "--workspace", workspace, "--format", "json"], expect.any(Object),
+        );
+      }
+    } finally {
+      migrateSpy.mockRestore();
+      persistSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ["relative/sub", []],
+    ["./sub", []],
+    ["../sub", []],
+    ["project", [{ ws_id: "ws-abc123", path: "/outside/project" }]],
+    ["ws-000000", []],
+  ])("rejects workspace %s before changing the default or cron schedules", async (workspace, workspaces) => {
+    const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
+    const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
+    promisifiedMock.mockResolvedValue({ stdout: JSON.stringify({ workspaces }), stderr: "" });
+    const schedules = ["0 * * * *"];
+    pluginState.resolvedConfig!.cronSchedules = schedules;
+    try {
+      const r = await handleConfig("update", "workspace", workspace);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("absolute path or a registered workspace ID");
+      expect(pluginState.resolvedConfig!.workspace).toBe("/ws");
+      expect(pluginState.resolvedConfig!.cronSchedules).toEqual(["0 * * * *"]);
+      expect(pluginState.workspaceSetup).toBeNull();
+      expect(persistSpy).not.toHaveBeenCalled();
+      expect(migrateSpy).not.toHaveBeenCalled();
+    } finally {
+      migrateSpy.mockRestore();
+      persistSpy.mockRestore();
+    }
   });
 
   it("update workspace refuses when cwd is inside the new workspace", async () => {
