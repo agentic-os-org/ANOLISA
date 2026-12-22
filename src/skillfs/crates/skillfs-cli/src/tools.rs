@@ -60,7 +60,8 @@ impl Server {
         Err(format!("cannot start mcpfs-fusefs from PATH: {error}").into())
     }
 
-    pub(super) fn exec_stdio(self) -> Result<(), Box<dyn Error>> {
+    pub(super) fn exec_stdio(mut self) -> Result<(), Box<dyn Error>> {
+        self.data_dir = std::path::absolute(&self.data_dir)?;
         let mut command = load_stdio_command(&self.package, &self.server, &self.data_dir)
             .ok_or_else(|| {
                 format!(

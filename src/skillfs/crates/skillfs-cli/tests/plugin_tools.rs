@@ -101,6 +101,25 @@ fn expands_once_and_keeps_the_plugin_environment_out_of_the_backend() {
 }
 
 #[test]
+fn direct_stdio_resolves_relative_data_before_changing_to_the_server_cwd() {
+    let dir = fixture();
+    let out = Command::new(env!("CARGO_BIN_EXE_skillfs"))
+        .current_dir(dir.path())
+        .args(["tools-stdio", "my plugin", "docs", "--data-dir", "state"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("state/started")).unwrap(),
+        "ok\n"
+    );
+}
+
+#[test]
 fn validate_and_tools_skip_the_same_invalid_env_names() {
     let dir = fixture();
     let out = Command::new(env!("CARGO_BIN_EXE_skillfs"))
