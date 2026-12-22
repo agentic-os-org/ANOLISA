@@ -103,21 +103,32 @@ class Orchestrator:
 
         results: list[InstanceResult] = []
         with self._progress_factory(len(instances)) as progress:
+            stop_requested = threading.Event()
 
-            def _process(instance: SWEInstance) -> InstanceResult:
+            def _process(instance: SWEInstance) -> InstanceResult | None:
+                if stop_requested.is_set():
+                    return None
                 logger.info(
                     "BATCH_WORKER_PICK instance=%s workers=%s thread=%s",
                     instance.instance_id,
                     workers,
                     threading.current_thread().name,
                 )
-                result = self.run_single(instance, output_dir)
-                progress.record_completion(result, workers=workers)
-                return result
+                try:
+                    result = self.run_single(instance, output_dir)
+                    progress.record_completion(result, workers=workers)
+                    return result
+                except BaseException:
+                    stop_requested.set()
+                    raise
 
-            with ThreadPoolExecutor(max_workers=workers) as executor:
+            executor = ThreadPoolExecutor(max_workers=workers)
+            aborted = False
+            try:
                 futures = []
                 for instance in instances:
+                    if stop_requested.is_set():
+                        break
                     logger.info(
                         "BATCH_SUBMIT instance=%s workers=%s",
                         instance.instance_id,
@@ -126,6 +137,13 @@ class Orchestrator:
                     futures.append(executor.submit(_process, instance))
                 for future in as_completed(futures):
                     result = future.result()
-                    results.append(result)
+                    if result is not None:
+                        results.append(result)
+            except BaseException:
+                aborted = True
+                stop_requested.set()
+                raise
+            finally:
+                executor.shutdown(wait=True, cancel_futures=aborted)
         logger.info("BATCH_END instance=global completed_results=%s", len(results))
         return results
