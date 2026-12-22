@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for forbidden host characters and IPv6 zones in OpenClaw --base-url."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "ai"
+    / "install-openclaw"
+    / "scripts"
+    / "install_openclaw.py"
+)
+
+
+def _load_installer():
+    spec = importlib.util.spec_from_file_location("install_openclaw_base_url_host", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class OpenClawBaseUrlHostTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.installer = _load_installer()
+
+    def test_rejects_forbidden_host_chars_backslashes_and_ipv6_zones(self) -> None:
+        bad_urls = (
+            "https://<your-host>/apps/anthropic",
+            "https://<your-host>:8443/apps/anthropic",
+            "https://gateway.example.invalid|backup/apps/anthropic",
+            "https://gateway^example.invalid/apps/anthropic",
+            "https://example.invalid\\evil.invalid/apps/anthropic",
+            "https://gwuser:s3cr3tpass@example.invalid\\evil.invalid/apps/anthropic",
+            "https://gwuser\\s3cr3tpass@gateway.example.invalid/apps/anthropic",
+            "https://example%20host/apps/anthropic",
+            "https://example%3chost/apps/anthropic",
+            "https://example%2fhost/apps/anthropic",
+            "https://example%25com/apps/anthropic",
+            "https://example%zzhost/apps/anthropic",
+            "https://example%ff.invalid/apps/anthropic",
+            "https://[fe80::1%25eth0]:8443/apps/anthropic",
+            "https://[::1%eth0]:8443/apps/anthropic",
+            "https://gwuser:s3cr3tpass@[fe80::1%25eth0]:8443/apps/anthropic",
+            "https://gwuser:s3cr3tpass@<your-host>/apps/anthropic",
+        )
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(SystemExit) as raised:
+                    self.installer.validate_base_url(bad_url)
+                msg = str(raised.exception)
+                self.assertIn("--base-url", msg)
+                self.assertIn("could not parse URL", msg)
+                self.assertNotIn("gwuser", msg)
+                self.assertNotIn("s3cr3tpass", msg)
+                if "gwuser" in bad_url:
+                    self.assertIn("//***@", msg)
+
+    def test_preserves_valid_hosts_and_non_host_delimiters(self) -> None:
+        valid_urls = (
+            "https://gateway.example.invalid/<path>?a=<foo>&b=c|d#frag^1",
+            "https://user:p|s^s@gateway.example.invalid:8443/apps/anthropic",
+            "https://example%2einvalid/apps/anthropic",
+            "https://%e4%be%8b%e3%81%88.jp/apps/anthropic",
+            "https://[::1]:8443/apps/anthropic",
+            "http://[2001:db8::1]/apps/anthropic",
+            "https://[::ffff:192.168.1.10]:8443/apps/anthropic",
+        )
+        for valid_url in valid_urls:
+            with self.subTest(valid_url=valid_url):
+                self.assertEqual(self.installer.validate_base_url(valid_url), valid_url)
+
+    def test_cli_refuses_invalid_hosts_without_mutating_config(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="openclaw-url-host-") as td:
+            root = Path(td)
+            config_path = root / "openclaw.json"
+            backup_path = root / "openclaw.json.bak"
+            original = json.dumps({"gateway": {"port": 18789}}, indent=2) + "\n"
+            config_path.write_text(original, encoding="utf-8")
+            env = {"HOME": str(root), "PATH": os.defpath, "PYTHONUTF8": "1"}
+            base_cmd = [
+                sys.executable, "-B", str(SCRIPT),
+                "--config", str(config_path),
+                "--api-key", "test-placeholder-key",
+                "--skip-install-openclaw", "--skip-gateway",
+            ]
+            cases = (
+                ("--skip-preflight", "--base-url", "https://<your-host>/apps/anthropic"),
+                ("--skip-preflight", "--base-url", "https://example.invalid\\evil/apps/anthropic"),
+                ("--skip-preflight", "--base-url", "https://example%20host/apps/anthropic"),
+                ("--skip-preflight", "--base-url", "https://[fe80::1%25eth0]:8443/apps/anthropic"),
+                ("--provider-api", "openai-completions", "--base-url", "https://bad^host/v1"),
+            )
+            for extra_flags in cases:
+                with self.subTest(extra_flags=extra_flags):
+                    proc = subprocess.run(
+                        [*base_cmd, *extra_flags],
+                        env=env, capture_output=True, text=True, check=False, timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertIn("--base-url", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertEqual(config_path.read_text(encoding="utf-8"), original)
+                    self.assertFalse(backup_path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
