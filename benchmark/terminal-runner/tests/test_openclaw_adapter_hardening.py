@@ -548,3 +548,25 @@ def test_detect_harbor_container_avoids_prefix_and_empty_session_hijack(
         agent._detect_harbor_container(types.SimpleNamespace(session_id=""))
     )
     assert fallback == "ddd444"
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        (["trial-1-db-1", "trial-1-main-1"], "trial-1-main-1"),
+        (["trial-1-main-1", "trial-1-db-1"], "trial-1-main-1"),
+        (["trial-1-db-1"], None),
+        (["trial-1-main-1", "trial-1-main-2"], None),
+        (["trial-1_main_1"], "trial-1_main_1"),
+        (["trial-1"], "trial-1"),
+    ],
+)
+def test_session_selects_main_service(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, names: list[str], expected: str | None
+) -> None:
+    rows = "\n".join(f"{name} /{name}" for name in names).encode()
+    listing = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(rows, b"")))
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", AsyncMock(return_value=listing))
+    agent = runner.OpenClawExternalAgent()
+    environment = types.SimpleNamespace(session_id="trial-1")
+    assert asyncio.run(agent._detect_harbor_container(environment)) == expected
