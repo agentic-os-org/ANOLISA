@@ -148,6 +148,11 @@ JSON result fails the trial even if the process exits with code zero. The
 runner skips grading the partial transcript and reports `cli_turn_aborted`
 or `cli_turn_error`.
 
+If the simulated user's response ends with `finish_reason` set to
+`length` or `content_filter`, ClawEval reports `user_agent_llm_incomplete`
+and skips grading. It neither forwards the partial reply nor accepts a
+`[DONE]` marker in that reply. Use `--retry-failed` when resuming the batch.
+
 For C tasks, `trace_end.user_agent_rounds` counts replies sent to OpenClaw.
 `user_agent_max_rounds` records the configured limit (default 8), and
 `user_agent_done` is true only when the simulated user explicitly ends the
