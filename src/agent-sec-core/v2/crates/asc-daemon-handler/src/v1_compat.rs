@@ -19,7 +19,14 @@ pub(crate) fn dispatch(
     if value.get("caller")?.as_str()? != "agentsight" {
         return None;
     }
-    let legacy = match handle(dispatcher, request) {
+    Some(write_response(response, handle(dispatcher, request)))
+}
+
+pub(crate) fn write_response(
+    response: &mut dyn Write,
+    result: DaemonResponse,
+) -> Result<ResponseDisposition, DispatchError> {
+    let legacy = match result {
         DaemonResponse::Success(result) => json!({
             "request_id":result.request_id, "ok":true, "data":result.result,
             "stdout":"", "stderr":"", "exit_code":0
@@ -37,11 +44,9 @@ pub(crate) fn dispatch(
                 "error":{"code":code,"message":result.error.message()}})
         }
     };
-    Some(
-        serde_json::to_writer(response, &legacy)
-            .map(|()| ResponseDisposition::Send)
-            .map_err(|_| DispatchError),
-    )
+    serde_json::to_writer(response, &legacy)
+        .map(|()| ResponseDisposition::Send)
+        .map_err(|_| DispatchError)
 }
 
 fn handle(dispatcher: &DaemonDispatcher, request: &DispatchRequest) -> DaemonResponse {

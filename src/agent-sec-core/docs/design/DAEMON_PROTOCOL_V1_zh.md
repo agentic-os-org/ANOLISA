@@ -129,6 +129,10 @@ request ID 仍然存在，但二者不能混用。
 首帧读取超时是 transport 配置，和 `timeout_ms` 无关。当前默认二者均为 5000 ms，
 但语义不同。
 
+[TARGET V2] 服务端从完整请求识别出顶层 `caller="agentsight"` 后，外层 dispatch
+超时也返回 V1 错误信封（`ok=false`、`error.code="timeout"`）。普通 V2 请求
+仍返回 `deadline_exceeded`。识别前的连接拒绝和首帧读取错误沿用 transport 默认信封。
+
 ## 4. Response envelope
 
 ### 4.1 成功 dispatch
