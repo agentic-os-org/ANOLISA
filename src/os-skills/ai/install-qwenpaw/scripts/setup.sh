@@ -150,6 +150,16 @@ echo "  目录创建完成"
 # ── 步骤 4: 写入配置文件 ──────────────────────────────────
 echo "[4/6] 写入配置文件..."
 
+# Verify all required reference Markdown files exist before publishing configs.
+REQUIRED_MD_FILES=(AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md)
+for md_file in "${REQUIRED_MD_FILES[@]}"; do
+  src="$SKILL_DIR/reference/$md_file"
+  if [ ! -f "$src" ]; then
+    echo "  错误: 找不到参考文件 $src" >&2
+    exit 1
+  fi
+done
+
 # Stage all three files before replacing any working configuration.
 QP_DINGTALK_CLIENT_ID="$DINGTALK_CLIENT_ID" \
 QP_DINGTALK_CLIENT_SECRET="$DINGTALK_CLIENT_SECRET" \
@@ -297,7 +307,7 @@ echo "  dashscope.json 已写入"
 echo "  active_model.json 已写入"
 
 # 3d: Markdown 文件 — 复制到 ~/.qwenpaw/（原子替换避免写穿已有符号链接）
-for md_file in AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md; do
+for md_file in "${REQUIRED_MD_FILES[@]}"; do
   src="$SKILL_DIR/reference/$md_file"
   dest="$QWENPAW_DIR/$md_file"
   if [ -f "$src" ]; then
@@ -309,7 +319,8 @@ for md_file in AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md;
       exit 1
     fi
   else
-    echo "  警告: 找不到 $src，跳过"
+    echo "  错误: 找不到参考文件 $src" >&2
+    exit 1
   fi
 done
 echo "  Markdown 文件已复制"

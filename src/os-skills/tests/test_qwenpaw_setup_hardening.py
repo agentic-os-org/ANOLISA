@@ -391,6 +391,43 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             for path, original in previous.items():
                 self.assertEqual((path.read_bytes(), _mode_of(path), list(path.parent.glob(f".{path.name}.*"))), (original, 0o600, []))
 
+    def test_missing_reference_markdown_preserves_existing_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            skill = tmp / "install-qwenpaw"
+            shutil.copytree(SKILL_DIR, skill)
+            (skill / "reference" / "HEARTBEAT.md").unlink()
+
+            home = tmp / "home"
+            providers = home / ".qwenpaw.secret" / "providers"
+            previous = {
+                home / ".qwenpaw" / "config.json": b'{"channels": {"dingtalk": {"client_id": "keep"}}}\n',
+                providers / "builtin" / "dashscope.json": b'{"api_key": "sk-keep"}\n',
+                providers / "active_model.json": b'{"model": "keep"}\n',
+            }
+            for path, original in previous.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(original)
+                path.chmod(0o600)
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+            res = self._run_setup(
+                home,
+                stubs,
+                "sk-new",
+                "ding-new",
+                "sec-new",
+                script=skill / "scripts" / "setup.sh",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("HEARTBEAT.md", res.stderr)
+            self.assertNotIn("Markdown 文件已复制", res.stdout)
+            for path, original in previous.items():
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(_mode_of(path), 0o600)
+                self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
