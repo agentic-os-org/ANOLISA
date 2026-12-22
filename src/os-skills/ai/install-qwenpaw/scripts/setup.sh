@@ -363,8 +363,8 @@ if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
   echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
   exit 1
 fi
-if [ -L "$QWENPAW_DIR/qwenpaw.log" ]; then
-  echo "错误: 日志文件不能是符号链接: $QWENPAW_DIR/qwenpaw.log" >&2
+if [ -L "$QWENPAW_DIR/qwenpaw.log" ] || [ -d "$QWENPAW_DIR/qwenpaw.log" ]; then
+  echo "错误: 日志文件不能是符号链接或目录: $QWENPAW_DIR/qwenpaw.log" >&2
   exit 1
 fi
 # 仅停掉上一次由本脚本启动且通过 UID 与命令行校验的 QwenPaw 进程（如果有）
