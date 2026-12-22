@@ -1061,14 +1061,20 @@ fn ansi_c_quoted_escapes_decode_to_the_plain_spelling() {
     // `rm -rf /` and hit shell-recursive-delete if the guard were removed.
     let control = scan("rm -rf /", Language::Bash, None, "regex");
     assert!(
-        control.findings.iter().any(|f| f.rule_id == "shell-recursive-delete"),
+        control
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "shell-recursive-delete"),
         "control must hit shell-recursive-delete: {:?}",
         control.findings
     );
     let guarded = scan("rm$'\\x20'-rf /", Language::Bash, None, "regex");
     assert!(guarded.ok, "{}", guarded.summary);
     assert!(
-        guarded.findings.iter().all(|f| f.rule_id != "shell-recursive-delete"),
+        guarded
+            .findings
+            .iter()
+            .all(|f| f.rule_id != "shell-recursive-delete"),
         "a decoded space must not form rule-visible syntax: {:?}",
         guarded.findings
     );
