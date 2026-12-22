@@ -735,4 +735,47 @@ mod tests {
         assert_eq!(non_matching.verdict, Verdict::Pass);
         assert_eq!(non_matching.findings, []);
     }
+
+    #[test]
+    fn escaped_and_triple_quoted_python_commands_match_control_scans() {
+        for (code, control, expected_rule) in [
+            (
+                "import os\nos.system(\"cat /etc/shadow\\n\")",
+                "import os\nos.system(\"cat /etc/shadow\")",
+                "shell-read-sensitive-file",
+            ),
+            (
+                "import os\nos.system('''rm -rf /''')",
+                "import os\nos.system(\"rm -rf /\")",
+                "shell-recursive-delete",
+            ),
+        ] {
+            let baseline = scan(control, Language::Python, None, "regex");
+            let actual = scan(code, Language::Python, None, "regex");
+            assert!(actual.ok, "{code}: {}", actual.summary);
+            assert_eq!(actual.language, Language::Python, "{code}");
+            assert_eq!(actual.verdict, Verdict::Warn, "{code}");
+            assert_eq!(actual.verdict, baseline.verdict, "{code}");
+            // Raw escape spelling stays in the extracted command, so evidence can differ from the control.
+            let profile = |findings: &[Finding]| {
+                findings
+                    .iter()
+                    .map(|f| (f.rule_id.clone(), f.severity, f.desc_zh.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                profile(&actual.findings),
+                profile(&baseline.findings),
+                "{code}"
+            );
+            assert_eq!(actual.summary, baseline.summary, "{code}");
+            assert!(
+                actual
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == expected_rule),
+                "{code}: missing {expected_rule}"
+            );
+        }
+    }
 }

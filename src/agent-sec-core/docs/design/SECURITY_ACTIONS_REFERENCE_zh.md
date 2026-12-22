@@ -336,7 +336,9 @@ regex 模式扫描 Python 时，除 Python 规则外，还从 `os.system`、`os.
 `subprocess` 执行 API 中提取通过第一个位置参数或任意位置对应关键字参数传入的直接
 字符串命令，并复用 Bash 规则扫描该命令。关键字参数按 API 的 Python 签名匹配：`os.system` 使用
 `command`，`os.popen`、`subprocess.getoutput` 和 `subprocess.getstatusoutput` 使用 `cmd`，
-其余受支持的 `subprocess` API 使用 `args`。结果保留 Bash 规则原生的 `rule_id`、severity、
+其余受支持的 `subprocess` API 使用 `args`。直接字符串包括无前缀的单引号、双引号和三引号
+字面量，含反斜杠转义时同样提取，三引号字面量跨行时也提取，提取内容保留源码中的字面
+拼写（不展开转义序列）。结果保留 Bash 规则原生的 `rule_id`、severity、
 描述和 evidence，顶层 `language` 仍为 `python`。变量、拼接字符串、带前缀字符串、argv
 列表、别名调用和其它动态表达式不执行 Shell 规则复用。
 
