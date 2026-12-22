@@ -788,6 +788,13 @@ class OpenClawExternalAgent(BaseAgent):
             "agents": agents_config,
         }
         _write_private_json(profile_config_path, hybrid_config)
+        # OpenClaw --profile only fills unset paths. Pin both to the
+        # directory actually reserved for this trial, including on retry.
+        trial_env = {
+            **extra,
+            "OPENCLAW_STATE_DIR": profile_config_dir,
+            "OPENCLAW_CONFIG_PATH": profile_config_path,
+        }
 
         main_models_path = os.path.expanduser(
             f"~/.openclaw/agents/{agent_id}/agent/models.json"
@@ -846,7 +853,7 @@ class OpenClawExternalAgent(BaseAgent):
                 "new" if not oc_session_id else oc_session_id[:8],
             )
 
-            returncode, stdout_text, stderr_text = await self._run_openclaw(cmd)
+            returncode, stdout_text, stderr_text = await self._run_openclaw(cmd, trial_env)
 
             parsed = self._parse_openclaw_response(stdout_text, stderr_text)
             parsed_label = "dict" if isinstance(parsed, dict) else type(parsed).__name__
@@ -874,7 +881,7 @@ class OpenClawExternalAgent(BaseAgent):
                     "%s: iteration %d | API hang detected, retrying",
                     _LOG_PREFIX, iteration,
                 )
-                returncode, stdout_text, stderr_text = await self._run_openclaw(cmd)
+                returncode, stdout_text, stderr_text = await self._run_openclaw(cmd, trial_env)
                 parsed = self._parse_openclaw_response(stdout_text, stderr_text)
                 if returncode == 0 and _no_output_timeout(stdout_text, stderr_text):
                     returncode = -1
@@ -1339,7 +1346,9 @@ class OpenClawExternalAgent(BaseAgent):
     # OpenClaw subprocess runner
     # ==================================================================
 
-    async def _run_openclaw(self, cmd: list[str]) -> tuple[int, str, str]:
+    async def _run_openclaw(
+        self, cmd: list[str], trial_env: dict[str, str],
+    ) -> tuple[int, str, str]:
         """Keep cancellation scoped to one invocation, including a retry."""
         started = threading.Event()
         cancelled = threading.Event()
@@ -1348,7 +1357,7 @@ class OpenClawExternalAgent(BaseAgent):
             started.set()
             if cancelled.is_set():
                 return -1, "", ""
-            return self._sync_run_openclaw(cmd, self._extra_env, cancelled)
+            return self._sync_run_openclaw(cmd, trial_env, cancelled)
 
         worker = asyncio.get_running_loop().run_in_executor(None, invoke)
         try:
