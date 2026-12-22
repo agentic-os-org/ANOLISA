@@ -344,7 +344,7 @@ install_uv() {
 
     # Install uv (scope pipefail to a subshell so curl failures are not masked by sh exiting 0 on EOF)
     log_info "Installing uv (fast Python package manager)..."
-    if (set -o pipefail; curl -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null); then
+    if (set -o pipefail; curl --proto '=https' --proto-redir '=https' -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null); then
         hash -r 2>/dev/null || true
         local post_path_uv="" saw_candidate=false
         post_path_uv="$(command -v uv 2>/dev/null || true)"
