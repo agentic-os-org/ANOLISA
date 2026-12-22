@@ -517,8 +517,9 @@ inspection.
 | `--version` | Show the CLI version |
 | `--help` | Show command help |
 
-For `anolisa env`, `--quiet` suppresses human output. When combined with
-`--json`, the command still emits its JSON envelope.
+For `anolisa env`, `anolisa telemetry status`, and `anolisa register status`,
+`--quiet` suppresses human-readable output. If you also specify `--json`,
+each command still prints its JSON response.
 
 ---
 

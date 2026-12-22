@@ -82,7 +82,7 @@ pub enum TelemetryCommands {
 /// Dispatch `telemetry` subcommands.
 pub fn handle(args: TelemetryArgs, ctx: &CliContext) -> Result<(), CliError> {
     match args.command {
-        TelemetryCommands::Status { json } => handle_status(json),
+        TelemetryCommands::Status { json } => handle_status(json, ctx.quiet),
         command => handle_mutation(command, ctx),
     }
 }
@@ -304,12 +304,12 @@ struct TelemetryStatusObservation {
     link_id: Option<String>,
 }
 
-fn handle_status(json: bool) -> Result<(), CliError> {
+fn handle_status(json: bool, quiet: bool) -> Result<(), CliError> {
     let observation = collect_status_with(
         || TelemetryChannel::new().is_enabled(),
         || RegistrationManager::new().read_link_id(),
     );
-    render_status(json, observation)
+    render_status(json, quiet, observation)
 }
 
 fn collect_status_with<F, L>(collection_enabled: F, read_link_id: L) -> TelemetryStatusObservation
@@ -325,7 +325,11 @@ where
     }
 }
 
-fn render_status(json: bool, observation: TelemetryStatusObservation) -> Result<(), CliError> {
+fn render_status(
+    json: bool,
+    quiet: bool,
+    observation: TelemetryStatusObservation,
+) -> Result<(), CliError> {
     let TelemetryStatusObservation {
         collection_enabled,
         link_id,
@@ -341,6 +345,10 @@ fn render_status(json: bool, observation: TelemetryStatusObservation) -> Result<
                 "link_id": link_id,
             }),
         );
+    }
+
+    if quiet {
+        return Ok(());
     }
 
     println!(
@@ -659,6 +667,8 @@ mod tests {
                                 "warnings": [],
                             })
                         );
+                    } else if mode == "quiet" {
+                        assert!(rendered.is_empty(), "{rendered}");
                     } else {
                         let collection = if enabled { "enabled" } else { "disabled" };
                         let linked = match link {
@@ -752,7 +762,7 @@ mod tests {
         println!("STATUS_OUTPUT_BEGIN");
         let observation = fixture.collect();
         assert_eq!(observation.collection_enabled, enabled);
-        render_status(json, observation).unwrap();
+        render_status(json, cli.quiet, observation).unwrap();
         println!("STATUS_OUTPUT_END");
         assert_eq!(status_files(fixture.tmp.path()), before);
     }

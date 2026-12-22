@@ -451,8 +451,8 @@ journal 会有意保持 pending，等待人工检查。
 | `--version` | 显示 CLI 版本 |
 | `--help` | 显示命令帮助 |
 
-对于 `anolisa env`，`--quiet` 会隐藏面向用户的输出。与 `--json` 同时使用时，
-命令仍会输出 JSON envelope。
+`anolisa env`、`anolisa telemetry status` 和 `anolisa register status`
+使用 `--quiet` 时会隐藏文本输出。同时指定 `--json` 时，命令仍会输出 JSON 响应。
 
 ---
 
