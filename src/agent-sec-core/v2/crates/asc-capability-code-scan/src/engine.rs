@@ -466,7 +466,11 @@ fn compile(pattern: &str, rule_id: &str, input_len: usize) -> Result<CompiledReg
         .map_err(|_| CodeScanError::RegexCompile(rule_id.to_owned()))
 }
 
-fn backtrack_limit(input_len: usize) -> usize {
+/// Work budget for one backtracking match over `input_len` bytes.
+///
+/// Shared with the inline interpreter extractor, whose pattern also runs on the
+/// backtracking VM and is similarly bounded by the 4 MiB request limit.
+pub(crate) fn backtrack_limit(input_len: usize) -> usize {
     input_len
         .saturating_mul(BACKTRACK_STEPS_PER_BYTE)
         .clamp(MIN_BACKTRACK_LIMIT, MAX_BACKTRACK_LIMIT)
