@@ -130,8 +130,25 @@ pub(super) fn config_read_file_path_for_home(home: &Path) -> PathBuf {
     home.join(".copilot-shell/config.toml")
 }
 
+/// User state root, `<COSH_HOME>/cosh` or `~/.copilot-shell/cosh`. `COSH_HOME`
+/// relocates the root the same way `cosh-core::state::states_dir` does, so one
+/// state root never shares guide, trust or hook-feedback state with another.
+/// An empty value falls back to HOME.
 pub(super) fn copilot_shell_cosh_dir() -> Option<PathBuf> {
-    dirs_next_or_home().map(|d| d.join(".copilot-shell/cosh"))
+    copilot_shell_cosh_dir_at(
+        std::env::var_os("COSH_HOME").as_deref(),
+        dirs_next_or_home(),
+    )
+}
+
+pub(super) fn copilot_shell_cosh_dir_at(
+    cosh_home: Option<&std::ffi::OsStr>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match cosh_home.filter(|value| !value.is_empty()) {
+        Some(value) => Some(PathBuf::from(value).join("cosh")),
+        None => home.map(|d| d.join(".copilot-shell/cosh")),
+    }
 }
 
 pub(super) fn dirs_next_or_home() -> Option<PathBuf> {
