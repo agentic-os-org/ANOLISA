@@ -247,6 +247,46 @@ fn replacing_a_skill_directory_hides_both_views_until_remount() {
 }
 
 #[test]
+fn open_package_documents_survive_an_escaping_replacement() -> std::io::Result<()> {
+    use std::io::{ErrorKind::NotFound, read_to_string};
+
+    if !live_fuse_available() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir_in("/tmp")?;
+    let root = temp.path();
+    let config = configure(root, &[], &package(root, "reports", &["demo"]));
+    let mount = root.join("new-mount");
+    let _stop = StopMount(root, &mount);
+    start_mount(root, &config);
+
+    let source = root.join("reports/skills/demo/SKILL.md");
+    let original = fs::read_to_string(&source)?;
+    let outside = root.join("outside");
+    fs::write(&outside, "outside")?;
+    for dir in ["plugins/reports/skills/demo", "skills/demo"] {
+        let path = mount.join(dir).join("SKILL.md");
+        let first = fs::File::open(&path)?;
+        fs::write(&source, "short")?;
+        let second = fs::File::open(&path)?;
+        assert_eq!(fs::metadata(&path)?.len(), 5);
+        fs::remove_file(&source)?;
+        symlink(&outside, &source)?;
+
+        // Readers such as cat call fstat before the first read.
+        for (file, expected) in [(&first, original.as_str()), (&second, "short")] {
+            assert!(file.metadata()?.len() >= expected.len() as u64);
+            assert_eq!(read_to_string(file)?, expected);
+        }
+        assert_eq!(fs::metadata(&path).unwrap_err().kind(), NotFound);
+        assert_eq!(fs::File::open(&path).unwrap_err().kind(), NotFound);
+        fs::remove_file(&source)?;
+        fs::write(&source, &original)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn projected_metadata_and_listing_do_not_require_readable_contents() {
     if !live_fuse_available() {
         return;

@@ -228,6 +228,11 @@ its open-time bytes through close, including after source replacement or
 activation change. With `Snapshot`, a new open reads the selected approved
 snapshot, and an unavailable snapshot fails the read. `Hidden` returns
 `ENOENT` before transformation.
+If the package path returns `ENOENT`, a reader can still call `fstat` on
+a captured document before it reads. When Linux supplies only the inode,
+SkillFS reports the largest captured length for that inode as an upper
+bound. Each handle keeps its own bytes and end of file. New path lookups
+and opens still return `ENOENT`.
 [Pinned open handles](read-time-transform-pipeline.md#pinned-open-handles)
 
 ## 2. Validation and discovery

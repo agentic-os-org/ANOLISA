@@ -555,7 +555,17 @@ impl SkillFs {
         };
 
         if let Some(key) = self.package_path(&path) {
-            return match self.package_attr(key) {
+            // A vanished document can still have readers that fstat before
+            // reading. Keep lookup and new opens tied to the live package.
+            let attr = match self.package_attr(key) {
+                Err(libc::ENOENT) => self
+                    .handles
+                    .captured_size(ino, fh)
+                    .map(|size| self.virtual_file_attr(size))
+                    .ok_or(libc::ENOENT),
+                result => result,
+            };
+            return match attr {
                 Ok(mut attr) => {
                     attr.ino = ino;
                     reply.attr(&Duration::ZERO, &attr);
