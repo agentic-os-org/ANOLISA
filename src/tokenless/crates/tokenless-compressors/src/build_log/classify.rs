@@ -439,9 +439,23 @@ fn is_unittest_run_summary(line: &str) -> bool {
 }
 
 fn pytest_progress_prefix(line: &str) -> Option<&str> {
-    let (prefix, percent) = line.rsplit_once('[')?;
-    let number = percent.strip_suffix(']')?.trim().strip_suffix('%')?;
-    (number.parse::<u8>().ok()? <= 100).then(|| prefix.trim_end())
+    let (prefix, progress) = line.rsplit_once('[')?;
+    let progress = progress.strip_suffix(']')?.trim();
+    let valid = match progress.strip_suffix('%') {
+        Some(number) => number.parse::<u8>().is_ok_and(|number| number <= 100),
+        None => progress.split_once('/').is_some_and(|(current, total)| {
+            !current.is_empty()
+                && !total.is_empty()
+                && current.bytes().all(|byte| byte.is_ascii_digit())
+                && total.bytes().all(|byte| byte.is_ascii_digit())
+                && current
+                    .parse::<u64>()
+                    .ok()
+                    .zip(total.parse::<u64>().ok())
+                    .is_some_and(|(current, total)| total > 0 && current <= total)
+        }),
+    };
+    valid.then(|| prefix.trim_end())
 }
 
 fn is_pytest_progress(line: &str) -> bool {

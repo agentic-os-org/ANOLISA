@@ -129,6 +129,71 @@ fn pytest_parameterized_node_id_with_spaces_still_counts_as_passed() {
 }
 
 #[test]
+fn pytest_count_progress_suffix_still_classifies_outcomes() {
+    let templates = HashSet::new();
+    for line in [
+        "tests/test_mod.py::test_example[0] PASSED      [ 1/30]",
+        "tests/test_mod.py::test_example[0] PASSED [30/30]",
+        "tests/test_mod.py::test_example[0] PASSED",
+    ] {
+        assert_eq!(
+            classify(
+                line,
+                BuildLogFormat::Pytest,
+                &templates,
+                BuildLogMode::Success,
+            ),
+            LineRole::Routine(RoutineFamily::PytestPass),
+            "line: {line}"
+        );
+    }
+    assert_eq!(
+        classify(
+            "tests/test_mod.py ........ [ 1/30]",
+            BuildLogFormat::Pytest,
+            &templates,
+            BuildLogMode::Success,
+        ),
+        LineRole::Routine(RoutineFamily::PytestProgress),
+    );
+    assert_eq!(
+        classify(
+            "tests/test_mod.py::test_example[0] SKIPPED (requires PASSED status) [ 2/30]",
+            BuildLogFormat::Pytest,
+            &templates,
+            BuildLogMode::Success,
+        ),
+        LineRole::Unknown,
+    );
+    assert_eq!(
+        classify(
+            "tests/test_mod.py::test_example[0] FAILED [ 3/30]",
+            BuildLogFormat::Pytest,
+            &templates,
+            BuildLogMode::Success,
+        ),
+        LineRole::Diagnostic,
+    );
+    for line in [
+        "tests/test_mod.py::test_example[0] PASSED [ 0/0]",
+        "tests/test_mod.py::test_example[0] PASSED [31/30]",
+        "tests/test_mod.py::test_example[0] PASSED [1/x]",
+        "tests/test_mod.py::test_example[0] PASSED [1/30",
+    ] {
+        assert_eq!(
+            classify(
+                line,
+                BuildLogFormat::Pytest,
+                &templates,
+                BuildLogMode::Success,
+            ),
+            LineRole::Unknown,
+            "line: {line}"
+        );
+    }
+}
+
+#[test]
 fn pytest_outcome_scanner_fails_open_for_unknown_and_short_tails() {
     let templates = HashSet::new();
     for line in [

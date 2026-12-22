@@ -488,6 +488,71 @@ fn pytest_verbose_parameterized_pass_log() -> String {
     log
 }
 
+fn pytest_verbose_count_log(skip_indices: &[usize]) -> String {
+    let mut log = String::new();
+    for index in 0..30 {
+        let status = if skip_indices.contains(&index) {
+            "SKIPPED (requires PASSED status)"
+        } else {
+            "PASSED"
+        };
+        log.push_str(&format!(
+            "tests/test_mod.py::test_{index:02} {status} [{:>3}/30]\n",
+            index + 1
+        ));
+    }
+    if skip_indices.is_empty() {
+        log.push_str("30 passed in 0.12s\n");
+    } else {
+        log.push_str(&format!(
+            "{} passed, {} skipped in 0.12s\n",
+            30 - skip_indices.len(),
+            skip_indices.len()
+        ));
+    }
+    log
+}
+
+#[test]
+fn pytest_count_progress_suffix_compresses_with_shell_recovery() {
+    let input = pytest_verbose_count_log(&[]);
+    let store = InMemoryStore::new();
+    let outcome =
+        BuildLogCompressor.compress_with_recovery(&input, Some(&store), &RecoveryMethod::Shell);
+
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(outcome.metrics.omitted_lines, 26);
+    assert!(outcome.output.contains("tests/test_mod.py::test_00 PASSED"));
+    assert!(outcome.output.contains("tests/test_mod.py::test_29 PASSED"));
+    assert!(outcome.output.contains("26 passing test lines omitted"));
+    assert!(outcome.output.ends_with("30 passed in 0.12s\n"));
+    assert_eq!(
+        tokenless_ccr::recovery_hashes(&outcome.output, &RecoveryMethod::Shell).len(),
+        1
+    );
+    let write = &outcome.stash_writes[0];
+    let payload = store.retrieve(&write.key).unwrap().unwrap();
+    assert_eq!(
+        replace_marker_line(&outcome.output, &write.key, &payload),
+        input
+    );
+}
+
+#[test]
+fn pytest_count_progress_suffix_keeps_skips_and_reasons() {
+    let input = pytest_verbose_count_log(&[10, 20]);
+    let store = InMemoryStore::new();
+    let outcome =
+        BuildLogCompressor.compress_with_recovery(&input, Some(&store), &RecoveryMethod::Shell);
+
+    for line in input.lines().filter(|line| line.contains(" SKIPPED")) {
+        assert!(outcome.output.lines().any(|kept| kept == line), "{line}");
+    }
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(outcome.metrics.omitted_lines, 16);
+    assert!(outcome.output.ends_with("28 passed, 2 skipped in 0.12s\n"));
+}
+
 #[test]
 fn pytest_verbose_parameterized_node_ids_still_compress() {
     let input = pytest_verbose_parameterized_pass_log();
