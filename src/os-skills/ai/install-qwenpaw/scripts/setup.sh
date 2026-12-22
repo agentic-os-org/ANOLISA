@@ -387,24 +387,127 @@ from pathlib import Path
 def _is_qwenpaw_app(args_str, argv):
     tokens = argv if argv is not None else args_str.split()
     while tokens and os.path.basename(tokens[0]) in ("nohup", "env"):
+        is_env = os.path.basename(tokens[0]) == "env"
         tokens = tokens[1:]
-        while tokens and (tokens[0].startswith("-") or "=" in tokens[0]):
-            stop, tokens = tokens[0] == "--", tokens[2 if tokens[0] in ("-u", "-C", "-S") else 1 :]
-            if stop:
+        after_dd = False
+        while tokens:
+            tok = tokens[0]
+            if after_dd:
+                if "=" in tok and not tok.startswith("=") and "/" not in tok.split("=", 1)[0]:
+                    tokens = tokens[1:]
+                    continue
+                break
+            if tok == "--":
+                tokens = tokens[1:]
+                if is_env:
+                    after_dd = True
+                    continue
+                break
+            if not is_env:
+                break
+            if tok in ("--unset", "--chdir", "--argv0", "--env0-from"):
+                tokens = tokens[2:]
+            elif tok.startswith(("--unset=", "--chdir=", "--argv0=", "--env0-from=")):
+                tokens = tokens[1:]
+            elif tok == "--split-string" or tok.startswith("--split-string="):
+                return False
+            elif tok == "-" or tok in ("--ignore-environment", "--null", "--debug", "--list-signal-handling", "--block-signal", "--default-signal", "--ignore-signal") or tok.startswith(("--block-signal=", "--default-signal=", "--ignore-signal=")):
+                tokens = tokens[1:]
+            elif tok.startswith("--"):
+                return False
+            elif tok.startswith("-"):
+                step = 1
+                for k, ch in enumerate(tok[1:]):
+                    if ch == "S":
+                        return False
+                    if ch in ("u", "C", "a"):
+                        if k + 1 == len(tok[1:]):
+                            step = 2
+                        break
+                    if ch not in ("i", "0", "v"):
+                        return False
+                tokens = tokens[step:]
+            elif "=" in tok and not tok.startswith("=") and "/" not in tok.split("=", 1)[0]:
+                tokens = tokens[1:]
+            else:
                 break
     if len(tokens) < 2:
         return False
     exe = os.path.basename(tokens[0])
     if exe == "qwenpaw":
         return tokens[1] == "app"
-    is_py, is_sh = (exe.lower() in ("python", "pypy3") or exe.lower().startswith("python3")), exe in ("sh", "bash", "dash", "zsh")
+    is_py = exe.lower() in ("python", "pypy3") or exe.lower().startswith("python3")
+    is_sh = exe in ("sh", "bash", "dash", "zsh")
     idx = 1 if (is_py or is_sh) else None
-    while idx is not None and idx < len(tokens) and tokens[idx].startswith("-"):
+    while idx is not None and idx < len(tokens):
         flag = tokens[idx]
         if flag == "--":
             idx += 1
             break
-        idx = None if ((is_py and flag.startswith(("-c", "-m"))) or (is_sh and "c" in flag[1:])) else idx + (2 if ((is_py and flag in ("-W", "-X", "-Q")) or (is_sh and flag == "-o")) else 1)
+        if flag == "-":
+            return False
+        if is_py:
+            if not flag.startswith("-"):
+                break
+            if flag == "--check-hash-based-pycs":
+                idx += 2
+            elif flag.startswith("--"):
+                return False
+            else:
+                step = 1
+                for k, ch in enumerate(flag[1:]):
+                    if ch in ("c", "m"):
+                        return False
+                    if ch in ("W", "X", "Q"):
+                        if k + 1 == len(flag[1:]):
+                            step = 2
+                        break
+                    if ch not in ("b", "B", "d", "E", "i", "I", "O", "P", "q", "s", "S", "u", "v", "x", "t"):
+                        return False
+                idx += step
+        else:
+            if not flag.startswith(("-", "+")):
+                break
+            if flag == "+":
+                return False
+            if flag in ("--init-file", "--rcfile"):
+                idx += 2
+            elif flag.startswith(("--init-file=", "--rcfile=")):
+                idx += 1
+            elif flag in ("--debug", "--debugger", "--login", "--noediting", "--noprofile", "--norc", "--no-rcs", "--posix", "--restricted", "--verbose"):
+                idx += 1
+            elif flag.startswith("--"):
+                return False
+            else:
+                cluster = flag[1:]
+                step = 1
+                for k, ch in enumerate(cluster):
+                    if ch in ("c", "s", "D") or (flag.startswith("-") and ch == "n"):
+                        return False
+                    if ch == "o":
+                        glued = exe == "zsh" and k + 1 < len(cluster)
+                        if glued:
+                            opt_name = cluster[k + 1:]
+                        else:
+                            if idx + step >= len(tokens):
+                                return False
+                            opt_name = tokens[idx + step]
+                        if exe == "zsh":
+                            norm = opt_name.lower().replace("_", "").replace("-", "")
+                            neg = flag.startswith("+")
+                            if norm.startswith("no") and norm[2:] in ("shinstdin", "stdin", "exec"):
+                                neg = not neg
+                                norm = norm[2:]
+                            if (norm in ("shinstdin", "stdin") and not neg) or (norm == "exec" and neg):
+                                return False
+                        elif flag.startswith("-") and opt_name == "noexec":
+                            return False
+                        if glued:
+                            break
+                        step += 1
+                    elif ch == "O" and exe == "bash":
+                        step += 1
+                idx += step
     if idx is not None and idx + 1 < len(tokens) and os.path.basename(tokens[idx]) == "qwenpaw" and tokens[idx + 1] == "app":
         return True
     if argv is None:
