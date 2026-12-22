@@ -82,7 +82,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-安装脚本追加 `export PATH=...` 前会补齐 `~/.bashrc` 末尾缺失的换行（避免把导出语句粘到上一条命令上），只把非注释的 `PATH=` 行视为已存在，并在 `~/.bashrc` 不可写时给出警告而不中断安装。
+安装脚本追加 `export PATH=...` 前会补齐 `~/.bashrc` 末尾缺失的换行（避免把导出语句粘到上一条命令上），只把非注释且精确包含该目录的 `PATH=` 赋值视为已存在（忽略同名后缀变量、近似路径、行尾注释或同行其他命令），并在 `~/.bashrc` 不可写时给出警告而不中断安装。
 
 **Method B: npm Global Install (Fallback)**
 
