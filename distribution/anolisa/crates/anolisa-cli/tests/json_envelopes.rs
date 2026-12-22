@@ -45,3 +45,15 @@ fn register_status_json_uses_standard_envelope() {
         "registration payload must be nested under data"
     );
 }
+
+#[test]
+fn quiet_status_suppresses_text_and_preserves_json() {
+    for group in ["telemetry", "register"] {
+        let output = common::run(&["--quiet", group, "status"]);
+        assert!(output.status.success(), "{group}: {output:?}");
+        assert!(output.stdout.is_empty(), "{group}: {output:?}");
+
+        let value = run_json(&[group, "status", "--quiet", "--json"]);
+        assert_success_envelope(&value, &format!("{group} status"));
+    }
+}

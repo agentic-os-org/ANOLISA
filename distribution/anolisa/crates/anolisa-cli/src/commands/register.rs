@@ -46,7 +46,9 @@ pub fn handle_register_group(args: RegisterArgs, ctx: &CliContext) -> Result<(),
             let _ = args.yes;
             handle_register(ctx)
         }
-        Some(RegisterCommands::Status { json }) => handle_status(&RegistrationManager::new(), json),
+        Some(RegisterCommands::Status { json }) => {
+            handle_status(&RegistrationManager::new(), json, ctx.quiet)
+        }
     }
 }
 
@@ -175,13 +177,14 @@ fn decommission_legacy_ilogtail() {
 
 // ── status ────────────────────────────────────────────────────────────────────
 
-fn handle_status(mgr: &RegistrationManager, json: bool) -> Result<(), CliError> {
-    handle_status_with(mgr, json, || mgr.is_sysom_registered())
+fn handle_status(mgr: &RegistrationManager, json: bool, quiet: bool) -> Result<(), CliError> {
+    handle_status_with(mgr, json, quiet, || mgr.is_sysom_registered())
 }
 
 fn handle_status_with(
     mgr: &RegistrationManager,
     json: bool,
+    quiet: bool,
     is_sysom_registered: impl FnOnce() -> bool,
 ) -> Result<(), CliError> {
     let (state, rec) = mgr.read_state_and_record();
@@ -190,6 +193,10 @@ fn handle_status_with(
 
     if json {
         return print_status_json(&state, &rec, &product_type, sysom_active);
+    }
+
+    if quiet {
+        return Ok(());
     }
 
     println!(
@@ -491,7 +498,7 @@ mod tests {
         let permissions = fs::metadata(&mgr.register_path).unwrap().permissions();
         let mut calls = 0;
         println!("REGISTER_OUTPUT_BEGIN");
-        handle_status_with(&mgr, json, || {
+        handle_status_with(&mgr, json, false, || {
             calls += 1;
             active
         })
