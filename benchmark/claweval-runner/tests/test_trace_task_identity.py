@@ -198,6 +198,61 @@ def test_filtered_batch_checks_each_process_without_explicit_ids(
         assert "exit code 7" in output
 
 
+@pytest.mark.parametrize(
+    ("local_range", "native_range"),
+    [(None, "3-5"), ("2-2", "4-4"), ("2-10", "4-5")],
+)
+def test_native_prefix_uses_positions_in_full_task_inventory(
+    tmp_path, monkeypatch, local_range, native_range
+):
+    tasks = tmp_path / "tasks"
+    for name in ("T03", "T01", "AT", "T02", "M", "t04", "T00"):
+        folder = tasks / name
+        folder.mkdir(parents=True)
+        if name != "T00":
+            (folder / "task.yaml").touch()
+    monkeypatch.setattr(run_task_compare, "TASKS_DIR", tasks)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(subprocess, "run", run)
+    argv = ["compare", "--batch", "--prefix", "T"]
+    if local_range:
+        argv.extend(["--range", local_range])
+    monkeypatch.setattr(sys, "argv", argv)
+    run_task_compare.main()
+    native, ce = [call.args[0] for call in run.call_args_list]
+    assert "--prefix" not in native and "--filter" not in native
+    assert native[native.index("--range") + 1] == native_range
+    assert ce[ce.index("--prefix") + 1] == "T"
+    if local_range:
+        assert ce[ce.index("--range") + 1] == local_range
+
+
+@pytest.mark.parametrize("selection", ["2-3", "0-1", "1-4:2", "3-1"])
+def test_invalid_native_prefix_slice_launches_neither_backend(tmp_path, monkeypatch, selection):
+    task = tmp_path / "T001"
+    task.mkdir()
+    (task / "task.yaml").touch()
+    monkeypatch.setattr(run_task_compare, "TASKS_DIR", tmp_path)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(sys, "argv", ["compare", "--batch", "--prefix", "T", "--range", selection])
+    with pytest.raises(SystemExit) as error:
+        run_task_compare.main()
+    assert error.value.code == 1
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("option", ["--tag", "--filter", "--tasks-file", "--tasks"])
+def test_native_prefix_rejects_conflicting_selectors(monkeypatch, option):
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(sys, "argv", ["compare", "--batch", "--prefix", "T", option, "T1"])
+    with pytest.raises(SystemExit) as error:
+        run_task_compare.main()
+    assert error.value.code == 1
+    run.assert_not_called()
+
+
 @pytest.mark.parametrize("backend", ["native", "ce_runner"])
 def test_failed_batch_keeps_explicit_task_map(
     monkeypatch: pytest.MonkeyPatch, backend: str
