@@ -141,7 +141,7 @@ pub(super) fn copilot_shell_cosh_dir() -> Option<PathBuf> {
     )
 }
 
-pub(super) fn copilot_shell_cosh_dir_at(
+fn copilot_shell_cosh_dir_at(
     cosh_home: Option<&std::ffi::OsStr>,
     home: Option<PathBuf>,
 ) -> Option<PathBuf> {
