@@ -36,8 +36,28 @@ def _abspath_path(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
 
 
+def _resolve_user_home() -> Path:
+    """Anchor HOME once so the parent and its cwd-shifted children agree.
+
+    An empty HOME resolved against the parent's working directory while the
+    child (spawned with cwd=SCRIPT_DIR) resolved it against the script
+    directory; the passwd entry keeps both processes on one cache root.
+    """
+    raw = os.environ.get("HOME", "")
+    if raw and os.path.isabs(raw):
+        return Path(raw)
+    if raw:
+        # Relative HOME: anchor it once here and pass the absolute value on.
+        return Path(os.path.abspath(raw))
+    try:
+        import pwd
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return Path(os.path.abspath("~"))
+
+
 # 用户缓存目录
-USER_CACHE_DIR = _abspath_path(Path.home()) / ".cache" / "anolisa"
+USER_CACHE_DIR = _resolve_user_home() / ".cache" / "anolisa"
 
 # 文档缓存目录
 CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
