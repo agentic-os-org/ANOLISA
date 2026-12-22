@@ -2089,7 +2089,10 @@ class OpenClawExternalAgent(BaseAgent):
                 "workspace_dir": prompt_report.get("workspaceDir"),
             }
 
-            final_message = self._extract_final_text(parsed)
+            # Successful turns must report the same text used for routing.
+            # Keep failure diagnostics and the original streams intact.
+            message = _routing_reply(parsed) if execution.get("returncode") == 0 else parsed
+            final_message = self._extract_final_text(message)
             if final_message:
                 metadata["final_message"] = final_message
 

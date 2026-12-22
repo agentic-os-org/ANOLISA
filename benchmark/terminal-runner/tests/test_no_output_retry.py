@@ -660,6 +660,25 @@ def test_error_payload_cannot_direct_trial(
     assert result["returncode"] == 0
 
 
+def test_final_message_uses_only_the_successful_payload(runner: Any) -> None:
+    mixed = {
+        "payloads": [
+            {"isError": True, "text": "retry failed"},
+            {"text": "TASK_COMPLETE"},
+        ],
+        "meta": {"finalAssistantVisibleText": "retry failed"},
+    }
+    result, _ = _run_loop(runner, [
+        _reply("```bash\nprintf ok\n```"),
+        (0, json.dumps(mixed), ""),
+    ])
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+    assert result["returncode"] == 0
+    assert context.metadata["final_message"] == "TASK_COMPLETE"
+    assert json.loads(context.metadata["stdout"]) == mixed
+
+
 def test_error_payload_keeps_successful_sibling(runner: Any) -> None:
     stale = {"type": "toolCall", "name": "exec", "arguments": {"command": "printf stale"}}
     mixed = {
