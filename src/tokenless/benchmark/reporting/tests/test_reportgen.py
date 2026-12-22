@@ -71,6 +71,48 @@ def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     assert "| 10.0% | 2 | 0/7 |" in comparison
 
 
+@pytest.mark.parametrize("side", ["tokenless", "headroom"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"compression_mean": 0.8},
+        {"n": 7},
+        {"retention_passed": 1},
+        {"retention_total": 4},
+        {"n": None},
+    ],
+)
+def test_conflicting_l2_aggregates_preserve_reports(tmp_path, capsys, side, change):
+    values = {"compression_mean": 0.4, "n": 3, "retention_passed": 2, "retention_total": 3}
+    entries = [{"category": "private-category", side: row} for row in (values, values | change)]
+    out = tmp_path / "reports"
+    out.mkdir()
+    targets = [out / name for name in ("tokenless-report_zh.md", "comparison-report_zh.md")]
+    for target in targets:
+        target.write_bytes(b"previous report")
+
+    for order in (entries, entries[::-1]):
+        path = save(tmp_path / "report.json", {"categories": order})
+        assert main(["--l2", str(path), "--out", str(out)]) == 2
+        error = capsys.readouterr().err
+        assert "L2" in error and side in error and "源汇总" in error
+        assert "private-category" not in error
+        assert all(target.read_bytes() == b"previous report" for target in targets)
+
+
+def test_matching_l2_aggregates_collapse_only_within_one_product_and_document(tmp_path):
+    first = {"category": "json", "tokenless": {"n": 3}, "headroom": {"n": 7}}
+    second = {"category": "json", "tokenless": {"n": 5}}
+    a = save(tmp_path / "a.json", {"categories": [first, first]})
+    b = save(tmp_path / "b.json", {"categories": [second]})
+    rows = combine(l2(a) + l2(b))
+    assert sorted((row.side, row.source_aggregate["n"]) for row in rows) == [
+        ("headroom", 7),
+        ("tokenless", 3),
+        ("tokenless", 5),
+    ]
+
+
 @pytest.mark.parametrize("field", ["input", "output"])
 def test_declared_hash_cannot_override_verified_text(tmp_path, field):
     path = data(tmp_path)["l2"]
