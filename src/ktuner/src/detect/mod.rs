@@ -2594,7 +2594,7 @@ impl SystemInfo {
     pub fn has_process(&self, pattern: &str) -> bool {
         self.processes
             .iter()
-            .any(|p| !is_monitoring_helper_name(&p.name) && process_name_matches(&p.name, pattern))
+            .any(|p| process_name_matches(&p.name, pattern) && !is_monitoring_helper_name(&p.name))
     }
 
     /// Exact process-name match. Use this for short names that are substrings of
