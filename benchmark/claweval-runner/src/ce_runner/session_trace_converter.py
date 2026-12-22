@@ -45,7 +45,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -65,85 +65,14 @@ except ImportError:
 
 if __package__:
     from .mcp_mock_services import _shift_url
+    from .session_order import _event_sort_key, _event_time, _session_timestamp, normalize_timestamp
 else:  # Also support running session_trace_converter.py directly.
     from mcp_mock_services import _shift_url
+    from session_order import _event_sort_key, _event_time, _session_timestamp, normalize_timestamp
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def normalize_timestamp(ts: str) -> str:
-    """Normalize timestamp format: convert 'Z' suffix to '+00:00'."""
-    if ts and ts.endswith("Z"):
-        ts = ts[:-1] + "+00:00"
-    return ts
-
-
-def _session_timestamp(event: dict) -> str:
-    ts = event.get("timestamp")
-    if not ts and isinstance(event.get("message"), dict):
-        ts = event["message"].get("timestamp")
-    return ts if isinstance(ts, str) else ""
-
-
-_ISO_TIME_AND_TZ_RE = re.compile(
-    r"^\d{4}(?:-\d{2}-\d{2}|\d{4}|-?W\d{2}-?\d)[^\d]([^Zz+-]+)"
-)
-_ZERO_FRACTION = Decimal(0)
-_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
-
-
-def _event_time(ts: str) -> tuple[datetime, Decimal] | None:
-    """Return a full-precision UTC ordering key for an ISO timestamp.
-
-    Offset-free timestamps are interpreted as UTC, independent of the host.
-    Retains arbitrary fractional-second digits beyond datetime's microsecond
-    truncation so sub-microsecond instants never collapse into ties.
-    """
-    if not ts:
-        return None
-    normalized = normalize_timestamp(ts)
-    try:
-        instant = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-
-    frac = _ZERO_FRACTION
-    match = _ISO_TIME_AND_TZ_RE.match(normalized)
-    if match is not None:
-        time_part = match.group(1)
-        sep_idx = time_part.find(".")
-        if sep_idx == -1:
-            sep_idx = time_part.find(",")
-        if sep_idx != -1:
-            frac = Decimal("0." + time_part[sep_idx + 1 :])
-    elif instant.microsecond:
-        frac = Decimal(instant.microsecond) / Decimal(1_000_000)
-
-    try:
-        if instant.tzinfo is not None:
-            offset = instant.utcoffset() or timedelta(0)
-            whole_offset = timedelta(days=offset.days, seconds=offset.seconds)
-            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc) - whole_offset
-            if offset.microseconds:
-                frac -= Decimal(offset.microseconds) / Decimal(1_000_000)
-                if frac < 0:
-                    utc_whole -= timedelta(seconds=1)
-                    frac += Decimal(1)
-        else:
-            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc)
-    except OverflowError:
-        return None
-    return utc_whole, frac
-
-
-def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
-    """Order timed events by full-precision UTC instant, untimed events last."""
-    instant = _event_time(event["timestamp"])
-    if instant is None:
-        return (1, _MIN_UTC, _ZERO_FRACTION)
-    return (0, instant[0], instant[1])
 
 
 class _PendingCalls:
