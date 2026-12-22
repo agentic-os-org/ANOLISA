@@ -345,7 +345,9 @@ fn checkpoint_json_reports_the_final_auto_id_and_never_retries_a_lost_reply() {
                 "checkpoint",
                 "--json",
                 "-w",
-                "ws-demo",
+                // A generated-format ID passes through unchanged; a bare
+                // `ws-demo` would resolve as a relative directory path.
+                "ws-abc123",
                 "-m",
                 "note",
                 "--metadata",
@@ -365,7 +367,7 @@ fn checkpoint_json_reports_the_final_auto_id_and_never_retries_a_lost_reply() {
     assert!(ids.contains(&attempts[2].id));
     assert!(ids.contains(&attempts[3].id));
     for req in attempts {
-        assert_eq!(req.workspace, "ws-demo");
+        assert_eq!(req.workspace, "ws-abc123");
         assert_eq!(req.message.as_deref(), Some("note"));
         assert_eq!(req.metadata.as_deref(), Some(r#"{"k":1}"#));
     }

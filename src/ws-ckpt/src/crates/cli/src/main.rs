@@ -1117,12 +1117,44 @@ fn resolve_workspace_arg(workspace: &str) -> Result<String> {
 /// [`resolve_workspace_arg`] against an explicit working directory, so the
 /// conversion is testable without depending on the test process's directory.
 fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Result<String> {
-    // Generated workspace IDs are single `ws-...` components. Any other
-    // separator-free argument is a bare relative path, such as `relws`.
-    if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
+    // Only the daemon's generated ID format passes through as an ID. A bare
+    // `ws-` name outside that format (e.g. `ws-project`) is a relative
+    // directory like any other separator-free name such as `relws`; treating
+    // it as an ID would fail daemon lookup for a directory the caller can see.
+    if is_generated_ws_id(workspace) {
         return Ok(workspace.to_string());
     }
     resolve_path_arg_from(cwd, workspace, true)
+}
+
+/// Whether a selector matches the daemon's generated workspace ID format:
+/// `ws-` plus six lowercase hex digits (the SHA-256 path-hash prefix),
+/// optionally followed by a decimal collision suffix (`-2`, `-3`, ...).
+///
+/// Mirrors `generate_ws_id_base` and the collision-counter loop in the
+/// daemon's `workspace_mgr`; CLI and daemon always ship the same version.
+/// The grammar excludes path separators, so a match is a single component.
+fn is_generated_ws_id(workspace: &str) -> bool {
+    let Some(rest) = workspace.strip_prefix("ws-") else {
+        return false;
+    };
+    let (hash, suffix) = match rest.split_once('-') {
+        Some((hash, suffix)) => (hash, Some(suffix)),
+        None => (rest, None),
+    };
+    if hash.len() != 6 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    match suffix {
+        // The collision counter is a u32 rendered without leading zeros.
+        Some(suffix) => {
+            !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+                && (suffix.len() == 1 || !suffix.starts_with('0'))
+                && suffix.parse::<u32>().is_ok()
+        }
+        None => true,
+    }
 }
 
 /// Resolve an init target as a filesystem path, including bare `ws-*` names.
@@ -3414,6 +3446,61 @@ mod tests {
             resolve_workspace_arg_from(None, "ws-abc123").unwrap(),
             "ws-abc123"
         );
+    }
+
+    /// A bare `ws-` name outside the generated ID format is a relative
+    /// directory (#14518): it must resolve against the caller's cwd instead
+    /// of passing through as a workspace ID the daemon cannot find.
+    #[test]
+    fn resolve_workspace_arg_treats_non_id_ws_names_as_paths() {
+        let cwd = std::path::PathBuf::from("/tmp/caller");
+        for name in [
+            "ws-project",
+            "ws-demo",
+            "ws-",
+            "ws-abc12",
+            "ws-abc1234",
+            "ws-ABC123",
+            "ws-abc12g",
+            "ws-abc123-",
+            "ws-abc123-x",
+            "ws-abc123-02",
+            "ws-abc123-4294967296",
+            "ws-abc123/sub",
+        ] {
+            assert_eq!(
+                resolve_workspace_arg_from(Some(&cwd), name).unwrap(),
+                format!("/tmp/caller/{name}"),
+                "{name} should resolve as a relative path"
+            );
+        }
+        // Without a cwd the name takes the relative-path error, not ID
+        // passthrough.
+        let error = resolve_workspace_arg_from(None, "ws-project").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the current directory is unavailable"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_arg_passes_generated_ids_and_collision_suffixes() {
+        let cwd = std::path::PathBuf::from("/tmp/caller");
+        for id in [
+            "ws-abc123",
+            "ws-000000",
+            "ws-abcdef",
+            "ws-abc123-2",
+            "ws-abc123-42",
+        ] {
+            assert_eq!(
+                resolve_workspace_arg_from(Some(&cwd), id).unwrap(),
+                id,
+                "{id} should pass through as a workspace ID"
+            );
+        }
     }
 
     #[test]

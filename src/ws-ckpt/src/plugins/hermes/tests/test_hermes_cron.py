@@ -339,7 +339,10 @@ class TestCrontabManagerSync:
             ("a\\b", "/launch/session/a\\b"),
             (".", "/launch/session"),
             ("..", "/launch"),
-            ("ws-abc", "ws-abc"),
+            ("ws-abc123", "ws-abc123"),
+            ("ws-abc123-2", "ws-abc123-2"),
+            ("ws-project", "/launch/session/ws-project"),
+            ("ws-abc", "/launch/session/ws-abc"),
             ("/project", "/project"),
         ],
     )
@@ -379,9 +382,9 @@ class TestCrontabManagerSync:
             lock.assert_not_called()
             read.assert_not_called()
 
-    @pytest.mark.parametrize("workspace", ["./app", "ws-existing"])
+    @pytest.mark.parametrize("workspace", ["./app", "ws-abc123"])
     def test_non_utf8_cwd_is_rejected_before_reading_crontab(self, workspace, caplog):
-        binary = "bin/ws-ckpt" if workspace == "ws-existing" else "/usr/bin/ws-ckpt"
+        binary = "bin/ws-ckpt" if workspace == "ws-abc123" else "/usr/bin/ws-ckpt"
         with (
             patch("hermes.cron.os.getcwd", return_value=os.fsdecode(b"/session-\xff")),
             patch("hermes.cron.shutil.which", return_value=binary),
@@ -392,6 +395,32 @@ class TestCrontabManagerSync:
             read.assert_not_called()
             write.assert_not_called()
             assert "UTF-8" in caplog.text
+
+    @pytest.mark.parametrize(
+        "selector,is_id",
+        [
+            ("ws-abc123", True),
+            ("ws-000000", True),
+            ("ws-abcdef", True),
+            ("ws-abc123-2", True),
+            ("ws-abc123-4294967295", True),
+            ("ws-project", False),
+            ("ws-", False),
+            ("ws-abc12", False),
+            ("ws-abc1234", False),
+            ("ws-ABC123", False),
+            ("ws-abc12g", False),
+            ("ws-abc123-", False),
+            ("ws-abc123-x", False),
+            ("ws-abc123-02", False),
+            ("ws-abc123-4294967296", False),
+            ("ws-abc123/sub", False),
+            ("relws", False),
+            ("/abs/ws-abc123", False),
+        ],
+    )
+    def test_is_generated_ws_id_matches_the_cli_format(self, selector, is_id):
+        assert cron_mod._is_generated_ws_id(selector) is is_id
 
     @pytest.mark.parametrize("cwd", ["/bad\nname", "/bad\\%name", OSError("cwd unavailable")])
     def test_unusable_launch_directory_leaves_table_untouched(self, cwd):

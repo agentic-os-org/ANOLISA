@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { accessSync, constants, mkdirSync, realpathSync, rmdirSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { delimiter, dirname, isAbsolute, join } from "path";
-import { isWorkspacePathSelector, runCrontab } from "./commands.js";
+import { runCrontab } from "./commands.js";
 
 const CRON_RE = /^\S+(?:[ \t]+\S+){4}$/;
 const LINE_BREAK_RE = /[\n\r]/;
@@ -82,12 +82,22 @@ function resolveCronBinary(): string | null {
   return null;
 }
 
+// Mirrors the CLI's generated-ID grammar: ws- plus six lowercase hex digits,
+// optionally a u32 collision suffix without leading zeros (ws-abc123-2).
+const WS_ID_RE = /^ws-[0-9a-f]{6}(?:-(0|[1-9][0-9]*))?$/;
+
+function isGeneratedWsId(workspace: string): boolean {
+  const match = WS_ID_RE.exec(workspace);
+  if (match === null) return false;
+  const suffix = match[1];
+  return suffix === undefined || Number(suffix) <= 0xffffffff;
+}
+
 // Match the CLI's selector in the plugin's cwd, before cron changes it.
 function cronWorkspace(workspace: string): string | null {
   // Match Rust's Unicode whitespace check. JS trim() misses U+0085 (NEL).
   if (!/\P{White_Space}/u.test(workspace)) return null;
-  const isId = workspace.startsWith("ws-") && !isWorkspacePathSelector(workspace);
-  if (isAbsolute(workspace) || isId) return workspace;
+  if (isAbsolute(workspace) || isGeneratedWsId(workspace)) return workspace;
   const cwd = physicalCwd();
   if (cwd === null) return null;
   if (workspace === ".") return cwd;

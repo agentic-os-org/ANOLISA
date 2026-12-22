@@ -31,6 +31,12 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 An ordinary checkpoint skips an empty workspace and exits 0. Use
 [`checkpoint --json`](#checkpoint-json-output) to check whether it created a snapshot.
 
+The `-w` selector accepts an absolute path, a relative path, or a generated
+workspace ID. Only the generated ID format (`ws-` plus six lowercase hex
+digits, optionally with a collision suffix such as `-2`) is looked up as an
+ID; any other bare name, including `ws-project`, resolves as a relative path
+from the CLI process's working directory. `init` accepts directory paths only.
+
 From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
 with the current files. From an immediate child directory, use `-w ..` for the
 same workspace. Both selectors use the CLI process's physical working directory.
