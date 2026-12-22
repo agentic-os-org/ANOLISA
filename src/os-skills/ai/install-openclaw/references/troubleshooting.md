@@ -144,6 +144,8 @@ Expected OpenClaw provider config:
 
 Do not mix `/compatible-mode/v1` endpoints into OpenClaw's Alibaba Cloud Model Studio Anthropic config. Those endpoints are for OpenAI-compatible clients, not the documented OpenClaw provider shape.
 
+- The compatibility wrapper `install-openclaw.sh --provider` maps `bailian-coding-plan` and `bailian-token-plan` to the Coding/Token billing modes, so the provider ID and Base URL above stay paired. A custom ID is forwarded as `--provider-id` and keeps the pay-as-you-go Base URL.
+
 ## Wrong Default Model
 
 Symptoms:

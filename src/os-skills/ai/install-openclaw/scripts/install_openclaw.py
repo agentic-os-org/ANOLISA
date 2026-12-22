@@ -558,6 +558,47 @@ def resolve_base_url(args, plan, region):
     return base_urls[region]
 
 
+def harden_output_streams():
+    """Keep diagnostics printable when the caller's stdout/stderr is not UTF-8.
+
+    A non-UTF-8 stdout (PYTHONIOENCODING=ascii, or LC_ALL=C without
+    PYTHONUTF8 on older hosts) turned any non-ASCII path in the progress
+    output into an uncaught UnicodeEncodeError -- after the config had
+    already been merged and written. The sibling guide scripts degrade the
+    same way with backslashreplace.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            continue
+
+
+def validate_provider_api(value, flag="--provider-api"):
+    """Reject empty, whitespace-only, or control-character provider API values.
+
+    A typo such as "anthropic" silently disabled the model pre-flight check
+    while the empty value was written to models.providers.<id>.api.
+    """
+    if not isinstance(value, str):
+        raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
+    normalized = value.strip()
+    if not normalized:
+        raise SystemExit(
+            f"Invalid value for {flag}: provider API must not be empty or whitespace-only. "
+            f"Pass 'anthropic-messages' (default) or 'openai-completions'."
+        )
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+        raise SystemExit(
+            f"Invalid value for {flag}: provider API {normalized!r} must not contain "
+            "control characters."
+        )
+    return normalized
+
+
 def validate_api_key_for_billing(billing, api_key, plan):
     api_key = api_key.strip()
     if billing == "coding" and api_key.startswith("sk-") and not api_key.startswith("sk-sp-"):
@@ -647,7 +688,7 @@ def build_config(args):
                 provider_id: {
                     "baseUrl": base_url,
                     "apiKey": api_key,
-                    "api": args.provider_api,
+                    "api": validate_provider_api(args.provider_api),
                     "models": [build_model(model, args) for model in model_refs],
                 },
             },
@@ -2417,6 +2458,7 @@ def parse_args():
 
 
 def main():
+    harden_output_streams()
     args = parse_args()
     config_path = resolved_config_path(args)
 

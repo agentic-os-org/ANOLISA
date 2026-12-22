@@ -13,10 +13,10 @@ append_provider() {
     aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go|standard|postpaid)
       args+=(--billing payg)
       ;;
-    coding|coding-plan)
+    coding|coding-plan|bailian-coding-plan)
       args+=(--billing coding)
       ;;
-    token|token-plan)
+    token|token-plan|bailian-token-plan)
       args+=(--billing token)
       ;;
     *)

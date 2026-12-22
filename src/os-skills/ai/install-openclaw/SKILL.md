@@ -132,7 +132,8 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - Writes only OpenClaw schema-supported config fields.
 - Validates `--context-window` and `--max-tokens` as positive integers and requires `--max-tokens <= --context-window` for custom models not in the built-in catalog; built-in models always keep their catalog defaults.
 - Serializes config merges between local installer processes. If the script reports `OpenClaw config busy`, wait for the other installer to finish before retrying the same command. The busy attempt leaves the config and its backup untouched.
-- Writes Alibaba Cloud Model Studio config with `api = anthropic-messages`.
+- Writes Alibaba Cloud Model Studio config with `api = anthropic-messages`; an empty, whitespace-only, or control-character `--provider-api` value is rejected before any config is written instead of silently disabling the model pre-flight check.
+- Hardens its own output against non-UTF-8 terminal encodings (`PYTHONIOENCODING=ascii`, or `LC_ALL=C` without `PYTHONUTF8`): progress output and the resolved config path degrade to backslash escapes instead of an uncaught `UnicodeEncodeError` after the config was already written.
 - Sets `gateway.mode = local`, `gateway.bind = loopback`, and `gateway.auth.mode = none` for local single-machine setup.
 - Starts OpenClaw through `openclaw gateway install` and `openclaw gateway restart` unless `--skip-gateway` is passed.
 - Runs every `openclaw` child command it launches (plugin installs, `doctor --fix`, `gateway stop`/`install`/`restart`/`status --deep`, and the `agent` write-scope smoke test) with `OPENCLAW_CONFIG_PATH` set to the resolved `--config` path, so those commands act on the configuration the script just wrote instead of the default config or an override inherited from the environment.
