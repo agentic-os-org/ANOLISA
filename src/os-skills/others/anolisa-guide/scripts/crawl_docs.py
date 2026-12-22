@@ -4,9 +4,11 @@ ANOLISA 文档爬取脚本
 使用 markdownify 将 HTML 转换为标准 Markdown 格式
 """
 import copy
+import ipaddress
 import json
 import os
 import re
+import socket
 import stat
 import sys
 import tempfile
@@ -14,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import markdownify
 import requests
@@ -39,15 +41,68 @@ DOC_URLS = [
     ("faq", "/zh/alinux/faq"),
 ]
 
+MAX_REDIRECTS = 5
+
+
+def _validate_redirect_target(target_url: str) -> None:
+    """Allow only HTTPS redirects resolving to global (public) IP addresses."""
+    if not isinstance(target_url, str) or re.search(r"[\x00-\x1f\x7f]", target_url):
+        raise ValueError(f"Unsafe redirect target: {target_url!r}")
+    parts = urlsplit(target_url)
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        raise ValueError(f"Refusing non-HTTPS redirect target: {target_url}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"Refusing redirect target with credentials: {target_url}")
+    host = parts.hostname
+    port = parts.port or 443
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        addresses = [ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos]
+        if not addresses:
+            raise ValueError(f"Redirect target resolved to no addresses: {target_url}")
+    else:
+        addresses = [ip]
+    for addr in addresses:
+        addr = getattr(addr, "ipv4_mapped", None) or addr
+        if not addr.is_global:
+            raise ValueError(f"Refusing redirect to non-public address {addr}: {target_url}")
+
+
 def get_page_content(url, final_urls=None):
-    """获取页面 HTML 内容，并在 final_urls 中记录跟随重定向后的地址"""
+    """获取页面 HTML 内容，并在 final_urls 中记录校验后的重定向目标地址"""
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
         }
-        response = requests.get(BASE_URL + url, headers=headers, timeout=30)
+        current_url = BASE_URL + url
+        response = None
+        for hop in range(MAX_REDIRECTS + 1):
+            response = requests.get(
+                current_url, headers=headers, timeout=30, allow_redirects=False
+            )
+            status_code = getattr(response, 'status_code', None)
+            if (
+                isinstance(status_code, int)
+                and not isinstance(status_code, bool)
+                and status_code in (301, 302, 303, 307, 308)
+            ):
+                if hop >= MAX_REDIRECTS:
+                    raise ValueError(f"Too many redirects for {BASE_URL + url}")
+                resp_headers = getattr(response, 'headers', None) or {}
+                location = resp_headers.get('Location') or resp_headers.get('location')
+                if not location:
+                    raise ValueError(
+                        f"Redirect HTTP {status_code} missing Location header for {current_url}"
+                    )
+                next_url = urljoin(current_url, location)
+                _validate_redirect_target(next_url)
+                current_url = next_url
+                continue
+            break
         response.raise_for_status()
         if final_urls is not None:
             final_urls[url] = response.url
