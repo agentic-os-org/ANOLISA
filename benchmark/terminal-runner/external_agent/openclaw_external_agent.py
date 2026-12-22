@@ -114,6 +114,9 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
+_FALSE_TASK_COMPLETE_RE = re.compile(
+    r"""\bTASK_COMPLETE\b["']?[ \t]*[:=][ \t]*["']?false\b""", re.IGNORECASE
+)
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 _SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell"})
@@ -355,6 +358,8 @@ def _has_affirmative_task_complete(text: str) -> bool:
         # end the paragraph so unmatched backticks cannot hide a later signal.
         for paragraph in re.split(r"(?m)^[ \t]*(?:>.*)?$", segment.content):
             for line in _INLINE_CODE_RE.sub(" ", paragraph).splitlines():
+                # A status field can explicitly deny completion after the marker.
+                line = _FALSE_TASK_COMPLETE_RE.sub(" ", line)
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
                     continue
                 if _NEGATED_TASK_COMPLETE_RE.search(line):
