@@ -41,6 +41,11 @@ INVALID = [
     ("non-Latin-1 value", "Authorization", "Bearer private-令牌", VALUE),
     ("curly quotes", "X-Example", "“private-a”", VALUE),
     ("non-ASCII unbraced variable", "X-Example", "$令牌", VALUE),
+    ("list value", "X-Example", ["private-a\r\nX-Other: b"], VALUE),
+    ("dict value", "X-Example", {"token": "private-a"}, VALUE),
+    ("int value", "X-Example", 12345, VALUE),
+    ("bool value", "X-Example", True, VALUE),
+    ("null value", "X-Example", None, VALUE),
 ]
 
 # fetch() sends each of these. It trims whitespace and line breaks at the ends.

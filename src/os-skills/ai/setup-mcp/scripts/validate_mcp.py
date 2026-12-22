@@ -504,6 +504,12 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
             )
             ok = False
         if not isinstance(value, str):
+            print(
+                f"ERROR: [{name}] headers entry {index} has an invalid value; "
+                f"must be a string (got {type(value).__name__})",
+                file=sys.stderr,
+            )
+            ok = False
             continue
         # A variable's name is not sent. Leave a stand-in, so that a line
         # break next to the variable still counts as inside the value.
