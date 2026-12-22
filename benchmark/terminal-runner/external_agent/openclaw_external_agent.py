@@ -393,10 +393,13 @@ def _container_matches_session(container_name: str, session_id: str) -> bool:
     cleaned = container_name.lstrip("/")
     if not cleaned or not session_id:
         return False
-    return (
-        re.search(rf"(?:^|[/_-]){re.escape(session_id)}(?:$|[/_-])", cleaned)
-        is not None
-    )
+    if cleaned == session_id:
+        return True
+    # Compose sidecars share the session prefix with the task container.
+    main = re.fullmatch(r"(.+)(?:-main-|_main_)[0-9]+", cleaned)
+    return bool(main and re.search(
+        rf"(?:^|[/_-]){re.escape(session_id)}(?:$|[/_-])", main.group(1)
+    ))
 
 
 def _strip_trailing_shell_comment(line: str) -> str:
@@ -1636,7 +1639,7 @@ class OpenClawExternalAgent(BaseAgent):
 
         Tries two strategies:
 
-        1. Filter by ``session_id`` (preferred).
+        1. Require one main container for an explicit ``session_id``.
         2. Without a session, use the full Harbor trial name when
            available. A task-only match must identify a single main
            container, regardless of Docker's listing order.
@@ -1662,10 +1665,10 @@ class OpenClawExternalAgent(BaseAgent):
             ]
 
             if session_id:
-                for candidate_id, cname in rows:
-                    if _container_matches_session(cname, session_id):
-                        return candidate_id
-                return None
+                matches = [
+                    cid for cid, name in rows if _container_matches_session(name, session_id)
+                ]
+                return matches[0] if len(matches) == 1 else None
 
             # setup() strips the trial suffix for skill lookup. Keep it
             # here so parallel trials do not share image/workdir metadata.
