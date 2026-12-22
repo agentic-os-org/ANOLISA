@@ -200,10 +200,15 @@ explicitly.
 
 In system mode, `doctor <component>` reports an RPM installed outside ANOLISA
 as `observed`, from the same rpmdb fact and package resolver `status` uses.
-Such a component is installed, so it is not reported as missing and `install`
-is not suggested; run `adopt` to record it. A quarantined state record for the
-same name is still reported as a finding with `repair`/`forget` guidance, and
-the `adopt` hint only appears when the observation has no findings.
+If the check finds no problems, `doctor` suggests `adopt` to record the package.
+
+If a legacy record is quarantined, `doctor <component>` reports
+`component_quarantined` even when the system has no matching RPM.
+Use `repair` to rebuild a component record from the installed package or
+its recorded files. If recovery fails, review the diagnostic before using
+`forget` to drop the record. If quarantined records share a name, `doctor`
+suggests `repair` first when one of them is a component. For legacy types
+that `repair` cannot rebuild, `doctor` suggests only `forget`.
 
 For raw installations, `status` and `doctor` allow content edits to files
 declared as `type = "config"`. Missing files, unsafe paths, unexpected symlinks,
