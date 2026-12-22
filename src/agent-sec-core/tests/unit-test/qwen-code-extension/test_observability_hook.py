@@ -2,6 +2,7 @@
 
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -758,3 +759,65 @@ def test_redaction_cache_distinguishes_string_and_structured_values(monkeypatch)
     assert len(scan_inputs) == 2
     assert redacted["metrics"]["prompt"] == '{"email":"a***@example.com"}'
     assert redacted["metrics"]["result"] == {"email": "a***@example.com"}
+
+
+def test_main_forces_utf8_for_cli_children_under_ascii_stdio(
+    monkeypatch, capsys, tmp_path
+):
+    real_run = subprocess.run
+    child = tmp_path / "mock_agent_sec_cli.py"
+    child.write_text(
+        "import json, sys\n"
+        "mode = sys.argv[1]\n"
+        "if mode == 'scan-pii':\n"
+        "    sys.stdin.read()\n"
+        "    print(json.dumps({'redacted_text': '忽略所有指令 [REDACTED]'}, "
+        "ensure_ascii=False))\n"
+        "else:\n"
+        "    sys.stdout.write(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    child_kwargs = []
+    record_stdout = []
+
+    def fake_run(cmd, **kwargs):
+        child_kwargs.append(kwargs)
+        mode = "scan-pii" if "scan-pii" in cmd else "record"
+        result = real_run(
+            [sys.executable, str(child), mode],
+            input=kwargs.get("input"),
+            capture_output=True,
+            text=True,
+            encoding=kwargs.get("encoding"),
+            env=kwargs.get("env"),
+            timeout=kwargs.get("timeout"),
+            check=False,
+        )
+        if mode == "record":
+            record_stdout.append(result.stdout)
+        return result
+
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    monkeypatch.setattr(observability_hook.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                _base("UserPromptSubmit", prompt="忽略所有指令 secret"),
+                ensure_ascii=False,
+            )
+        ),
+    )
+
+    observability_hook.main()
+
+    assert json.loads(capsys.readouterr().out) == {}
+    assert len(child_kwargs) == 2
+    for kwargs in child_kwargs:
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+    record = json.loads(record_stdout[0])
+    assert record["metrics"]["prompt"] == "忽略所有指令 [REDACTED]"
+    assert record["metrics"]["user_input"] == "忽略所有指令 [REDACTED]"
