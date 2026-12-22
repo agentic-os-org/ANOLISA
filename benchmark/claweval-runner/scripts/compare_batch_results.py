@@ -255,9 +255,20 @@ def write_comparison(
 
 def _file_path(value: str) -> Path:
     # Path() drops a trailing "/" or "/.", so "report.csv/" would name the file.
-    if os.path.basename(value) in ("", ".", ".."):
+    name = os.path.basename(value)
+    if name in ("", ".", ".."):
         raise argparse.ArgumentTypeError(
             f"must name a file, not a directory: {value!r}"
+        )
+    # Win32 strips these characters before opening or replacing a file.
+    # Explicit extended-length paths preserve the caller's literal name.
+    if (
+        os.name == "nt"
+        and not value.startswith("\\\\?\\")
+        and name.endswith((" ", "."))
+    ):
+        raise argparse.ArgumentTypeError(
+            f"trailing space or dot in Windows file name: {value!r}"
         )
     return Path(value)
 
