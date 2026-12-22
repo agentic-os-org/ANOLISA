@@ -124,7 +124,7 @@ impl Cli {
         // Clap propagates global values across subcommands using last-wins.
         // Scan text/code accept hyphen values, so their next token is data even
         // when it happens to spell a global option.
-        for option in ["--socket", "--timeout-ms", "--otel-context"] {
+        for option in context::GLOBAL_VALUE_OPTIONS {
             let mut tokens = argv.iter().skip(1);
             let mut count = 0;
             while let Some(argument) = tokens.next() {
