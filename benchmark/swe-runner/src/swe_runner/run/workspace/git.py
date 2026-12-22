@@ -33,6 +33,9 @@ class GitCommandError(RuntimeError):
         details = f"git command failed: {' '.join(self.command)}"
         if returncode is not None:
             details = f"{details} (exit {returncode})"
+        detail_output = output.strip()
+        if detail_output:
+            details = f"{details}: {detail_output}"
         super().__init__(details)
 
 
@@ -65,7 +68,7 @@ def run_git(
     try:
         result = run_command(command, timeout=timeout, preserve_newlines=preserve_newlines)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise GitCommandError(command, output=str(exc)) from exc
+        raise GitCommandError(command, output=str(exc).strip() or type(exc).__name__) from exc
     if check and result.returncode != 0:
         raise GitCommandError(command, returncode=result.returncode, output=result.output)
     return result
