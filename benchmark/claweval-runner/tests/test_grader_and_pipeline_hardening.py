@@ -94,8 +94,9 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     modules["claw_eval.graders.llm_judge"].LLMJudge = FakeLLMJudge
     modules["claw_eval.models.scoring"].compute_task_score = lambda value: 0.85
     modules["claw_eval.models.scoring"].is_pass = lambda value: True
+    task = SimpleNamespace(task_id="T001", env_snapshot_commands=[])
     modules["claw_eval.models.task"].TaskDefinition = SimpleNamespace(
-        from_yaml=lambda path: SimpleNamespace(task_id="T001")
+        from_yaml=lambda path: task
     )
     modules["claw_eval.trace.reader"].load_trace = lambda path: (
         SimpleNamespace(trace_id="trace-1", task_id="T001"),
@@ -114,6 +115,7 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     spec.loader.exec_module(module)
     return SimpleNamespace(
         module=module,
+        task=task,
         judge_inits=judge_inits,
         grade_calls=grade_calls,
         scores=scores,
@@ -213,6 +215,42 @@ def test_normalize_judge_config_prefers_model_id_and_handles_none_key(
         "base_url": "",
         "api_key": "",
     }
+
+
+@pytest.mark.parametrize("error", ["/exec returned HTTP 503", ""])
+def test_snapshot_command_error_preserves_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, error: str
+) -> None:
+    grader_env.task.env_snapshot_commands = ["count", "verify"]
+    snapshot = {"cmd:count": {"stdout": "11"}, "cmd:verify": {"stdout": "ok"}}
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    # A transport exception can have an empty message.
+    snapshot["cmd:verify"] = {"error": error}
+    with pytest.raises(RuntimeError, match="snapshot command 2"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+
+    assert not grader_env.judge_inits
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+def test_completed_snapshot_command_can_report_missing_output(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grader_env.task.env_snapshot_commands = ["verify"]
+    snapshot = {
+        "cmd:verify": {"exit_code": 1, "stdout": "", "stderr": "missing output"},
+        "file:output": {"error": "File not found"},
+        "cmd:unrelated": {"error": "unavailable"},
+    }
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
 
 
 def test_judge_init_failure_preserves_grade(

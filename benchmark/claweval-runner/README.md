@@ -202,6 +202,13 @@ agent runs stop the trial before grading. The error names the affected list
 and shows the upload count. After fixing the transfer, use
 `--resume-from DIR --retry-failed` to retry failed batch trials.
 
+If the sandbox cannot return a result for a command in
+`env_snapshot_commands`, the grader leaves the trace unchanged and reports
+the command number in the grader log. Check `env_snapshot.json` for the
+error. Once the sandbox recovers, use `--resume-from DIR --retry-failed`
+to rerun affected batch trials. A completed command with a nonzero exit
+status still goes to the task grader.
+
 Keep one trial per JSONL file when grading or regrading. The grader rejects
 multiple starts, conflicting trace IDs and evidence outside the trial before
 running the judge. It leaves the file and any existing scores unchanged.

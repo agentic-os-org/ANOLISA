@@ -223,6 +223,17 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
 
     _validate_single_trial(_existing, start.trace_id)
 
+    # A lost /exec response has no stdout for the task grader to inspect.
+    # A completed command can legitimately report a nonzero exit status.
+    if env_snapshot_data:
+        for index, command in enumerate(task.env_snapshot_commands, start=1):
+            entry = env_snapshot_data.get(f"cmd:{command}")
+            if isinstance(entry, dict) and entry.get("error") is not None:
+                raise RuntimeError(
+                    f"Sandbox snapshot command {index} failed for {task.task_id}. "
+                    "See env_snapshot.json for details."
+                )
+
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
     grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
