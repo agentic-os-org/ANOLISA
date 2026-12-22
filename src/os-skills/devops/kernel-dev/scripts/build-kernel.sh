@@ -146,6 +146,19 @@ validate_log_file() {
     fi
 }
 
+validate_srpm_version() {
+    local kernel_ver="$1"
+    local release="$kernel_ver"
+    case "$release" in
+        *.x86_64|*.aarch64) release="${release%.*}" ;;
+    esac
+    if [[ ! "$kernel_ver" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
+        [[ ! "$release" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+        error "Invalid kernel version: $kernel_ver"
+        exit 1
+    fi
+}
+
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
     validate_log_file
@@ -155,6 +168,7 @@ build_srpm() {
     if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
         kernel_ver="$(uname -r)"
     fi
+    validate_srpm_version "$kernel_ver"
     # uname -r includes the binary architecture, but a source RPM normally
     # uses just the version and release. Also accept the old cache spelling.
     local release="$kernel_ver"
@@ -506,11 +520,17 @@ main() {
     case "$BUILD_METHOD" in
         srpm)
             validate_parallel_jobs
+            if [ -n "$KERNEL_VERSION" ] && [ "$KERNEL_VERSION" != "latest" ]; then
+                validate_srpm_version "$KERNEL_VERSION"
+            fi
             install_deps
             build_srpm
             ;;
         upstream)
             validate_parallel_jobs
+            if [ -n "$KERNEL_VERSION" ] && [ "$KERNEL_VERSION" != "latest" ]; then
+                validate_upstream_version "$KERNEL_VERSION"
+            fi
             install_deps
             build_upstream
             ;;
