@@ -180,6 +180,40 @@ def test_mismatched_task_preserves_trace_before_grader_lookup(
     assert trace.read_bytes() == original
 
 
+def test_overflow_in_tool_response_preserves_original_trace(
+    grader_module: ModuleType, trace: Path
+) -> None:
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    # This JSON number overflows a Python float when the runner reads it.
+    lines[1] = (
+        '{"type":"tool_dispatch","trace_id":"trace-1","tool_use_id":"u",'
+        '"tool_name":"query","endpoint_url":"local","response_body":{"delta":1e400}}'
+    )
+    trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    original = trace.read_bytes()
+
+    with pytest.raises(ValueError, match="Cannot serialize graded trace event 2"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+    assert not list(trace.parent.glob(".ce-grade-*.tmp"))
+
+
+@pytest.mark.parametrize("score", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_grade_preserves_original_trace(
+    grader_module: ModuleType,
+    trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    score: float,
+) -> None:
+    original = trace.read_bytes()
+    monkeypatch.setattr(grader_module, "compute_task_score", lambda _: score)
+
+    with pytest.raises(ValueError, match="Cannot serialize graded trace event 3"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+    assert not list(trace.parent.glob(".ce-grade-*.tmp"))
+
+
 def test_serialization_failure_preserves_original_trace(
     grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
