@@ -195,9 +195,10 @@ def _references_path(command: str, skill_path: str) -> bool:
 
 
 def find_skill_in_command(command: str,
-                          skill_paths: dict | None = None) -> str | None:
+                          skill_paths: dict | None = None,
+                          sorted_items: list[tuple[str, str]] | None = None) -> str | None:
     """Identify which skill (if any) is referenced by a shell command."""
-    if not command:
+    if not command or "skills/" not in command:
         return None
 
     # Longest (most specific) path first. With the boundary check above a
@@ -205,9 +206,11 @@ def find_skill_in_command(command: str,
     # dict order; when a command genuinely references several skills, the
     # most specific path wins so the attribution stays deterministic
     # across readdir orders.
-    for skill_name, skill_path in sorted(
-        (skill_paths or {}).items(), key=lambda item: (-len(item[1]), item[0])
-    ):
+    if sorted_items is None:
+        sorted_items = sorted(
+            (skill_paths or {}).items(), key=lambda item: (-len(item[1]), item[0])
+        )
+    for skill_name, skill_path in sorted_items:
         if _references_path(command, skill_path):
             return skill_name
 
@@ -217,13 +220,14 @@ def find_skill_in_command(command: str,
 def extract_skill_from_command_direct(command: str,
                                       skill_paths: dict | None = None) -> str | None:
     """Fallback: extract skill name purely from /skills/<name>/ in the command."""
-    if not command:
+    if not command or "skills/" not in command:
         return None
 
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 
-def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
+def _skill_from_tool_call(item: dict, skill_paths: dict | None,
+                          sorted_items: list[tuple[str, str]] | None = None) -> str | None:
     args = item.get("arguments")
     if not isinstance(args, dict):
         return None
@@ -245,7 +249,7 @@ def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
     command = args.get("command")
     if not isinstance(command, str):
         return None
-    skill = find_skill_in_command(command, skill_paths)
+    skill = find_skill_in_command(command, skill_paths, sorted_items)
     return skill or extract_skill_from_command_direct(command, skill_paths)
 
 
@@ -276,12 +280,17 @@ def analyze_session_file(
     # answered and there are no skill directories.  The difference decides
     # whether a bare ``skills/<name>`` may be taken on shape alone.
     skill_paths = None
+    sorted_skill_paths = None
     if workspace:
         try:
             skill_paths = get_skill_paths(workspace)
         except (OSError, RuntimeError, ValueError):
             # A stale or malformed workspace must not discard the rest of a session.
             skill_paths = None
+    if skill_paths is not None:
+        sorted_skill_paths = sorted(
+            skill_paths.items(), key=lambda item: (-len(item[1]), item[0])
+        )
 
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
@@ -316,7 +325,9 @@ def analyze_session_file(
                         if not isinstance(item, dict):
                             continue
                         if item.get("type") == "toolCall":
-                            skill_name = _skill_from_tool_call(item, skill_paths)
+                            skill_name = _skill_from_tool_call(
+                                item, skill_paths, sorted_skill_paths
+                            )
                             if skill_name:
                                 by_skill[skill_name] += 1
                                 by_date[session_date][skill_name] += 1

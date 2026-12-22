@@ -526,6 +526,30 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         sys.path.pop(0)
         sys.modules.pop("skill_usage_from_session_logs", None)
 
+    def test_unrelated_commands_skip_skill_catalog_lookups(self):
+        skill_usage = self.import_script()
+        try:
+            paths = {
+                f"topic-{i:04}": str(self.logs_dir / "skills" / f"topic-{i:04}")
+                for i in range(100)
+            }
+            with mock.patch.object(
+                skill_usage, "_references_path", wraps=skill_usage._references_path
+            ) as references:
+                for command in ("pwd", "git status", "python -V", "ls docs"):
+                    self.assertIsNone(
+                        skill_usage.find_skill_in_command(command, paths)
+                    )
+                self.assertEqual(references.call_count, 0)
+            self.assertEqual(
+                skill_usage.find_skill_in_command(
+                    "ls /ws/skills/web", {"web": "/ws/skills/web"}
+                ),
+                "web",
+            )
+        finally:
+            self.release_script()
+
     def test_prefixed_skill_path_is_not_misattributed(self):
         skill_usage = self.import_script()
         try:
