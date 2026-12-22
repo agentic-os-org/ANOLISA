@@ -4,8 +4,7 @@ use serde_json::Value;
 
 mod common;
 
-fn run_json(arguments: &[&str]) -> Value {
-    let output = common::run(arguments);
+fn parse_json(output: std::process::Output) -> Value {
     assert_eq!(
         Some(0),
         output.status.code(),
@@ -30,7 +29,7 @@ fn assert_success_envelope<'a>(value: &'a Value, command: &str) -> &'a Value {
 
 #[test]
 fn register_status_json_uses_standard_envelope() {
-    let value = run_json(&["--json", "register", "status"]);
+    let value = parse_json(common::run(&["--json", "register", "status"]));
     let data = assert_success_envelope(&value, "register status");
 
     // These fields are stable business data, while their values depend on the
@@ -48,12 +47,25 @@ fn register_status_json_uses_standard_envelope() {
 
 #[test]
 fn quiet_status_suppresses_text_and_preserves_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Exercise the same noisy probe with either host init system.
+    let bin = tempfile::tempdir().unwrap();
+    for program in ["service", "systemctl"] {
+        let path = bin.path().join(program);
+        std::fs::write(&path, "#!/bin/sh\necho noisy service status\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| common::run_with_path_env(args, &[("PATH", bin.path())]);
     for group in ["telemetry", "register"] {
-        let output = common::run(&["--quiet", group, "status"]);
+        let output = run(&["--quiet", group, "status"]);
         assert!(output.status.success(), "{group}: {output:?}");
         assert!(output.stdout.is_empty(), "{group}: {output:?}");
 
-        let value = run_json(&[group, "status", "--quiet", "--json"]);
-        assert_success_envelope(&value, &format!("{group} status"));
+        let value = parse_json(run(&[group, "status", "--quiet", "--json"]));
+        let data = assert_success_envelope(&value, &format!("{group} status"));
+        if group == "register" {
+            assert_eq!(data["sysom_services_active"], true);
+        }
     }
 }
