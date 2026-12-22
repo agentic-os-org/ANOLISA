@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 
 import pytest
 
 from swe_runner.run.io.run_metadata import _safe_int as metadata_safe_int
 from swe_runner.run.io.run_metadata import merge_run_metadata
+from swe_runner.trace_extraction import analyze_trace_files
 from swe_runner.trace_extraction.helpers import _safe_int
 from swe_runner.trace_extraction.openclaw_jsonl import (
     _normalize_usage,
@@ -88,3 +90,38 @@ def test_merge_run_metadata_does_not_count_bool_as_one() -> None:
     assert merged["succeeded"] == 2
     assert merged["failed"] == 0
     assert merged["run_count"] == 1
+
+
+@pytest.mark.parametrize("invalid", [[], {"count": 12}])
+def test_structured_measurements_do_not_bias_trace_statistics(tmp_path: Path, invalid: object) -> None:
+    directory = tmp_path / "instance"
+    directory.mkdir()
+    for idx, value in enumerate((invalid, 30)):
+        trace = {
+            "total_input_tokens": value,
+            "total_output_tokens": 5,
+            "total_steps": value,
+            "tool_call_count": value,
+        }
+        (directory / f"trace-{idx}.json").write_text(json.dumps(trace), encoding="utf-8")
+
+    rows, (summary,) = analyze_trace_files(tmp_path, include_metrics=True)
+    assert summary["execution_count"] == 2
+    assert summary["avg_input_tokens"] == "30.00"
+    assert summary["avg_output_tokens"] == "5.00"
+    assert summary["trimmed_avg_total_tokens"] == "35.00"
+    assert summary["min_total_tokens"] == 35
+    assert summary["min_steps"] == 30
+    assert summary["avg_tool_call_count"] == "30.00"
+    assert rows[0]["total_input_tokens"] == str(invalid)
+
+
+def test_measured_zero_still_counts_in_trace_statistics(tmp_path: Path) -> None:
+    directory = tmp_path / "instance"
+    directory.mkdir()
+    for idx, value in enumerate((0, 30)):
+        (directory / f"trace-{idx}.json").write_text(json.dumps({"total_steps": value}), encoding="utf-8")
+
+    _, (summary,) = analyze_trace_files(tmp_path)
+    assert summary["avg_steps"] == "15.00"
+    assert summary["min_steps"] == 0

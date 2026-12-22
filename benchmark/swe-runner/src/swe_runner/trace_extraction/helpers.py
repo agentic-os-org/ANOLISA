@@ -160,7 +160,8 @@ def _safe_int(value: object) -> int | None:
     zero ({"n/a", "30"} must not average to 15) or crashing on int()."""
     if value is None:
         return 0
-    if isinstance(value, bool):
+    # A JSON array or object is an invalid measurement, not a measured zero.
+    if isinstance(value, (bool, list, dict)):
         return None
     if isinstance(value, int):
         return value
