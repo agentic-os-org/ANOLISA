@@ -85,3 +85,15 @@ if grep -q 'pack-relative-relocs' "$bin/agent-sec-daemon"; then exit 1; fi
 export BROKEN_ELF="$tmp/target/daemon-release/agent-sec-daemon"
 if build V2_RPM_TARGET=x86_64.alnx4 2>"$tmp/errors"; then exit 1; fi
 grep -q 'refusing to package' "$tmp/errors"
+
+# Only the explicit sidecar target should stage the probe. Reuse the fixture
+# compiler so host packaging tests do not require Clang or libbpf.
+[[ ! -e "$tmp/stage/v2/cgroup-probe" ]]
+printf '#!/bin/sh\nexit 0\n' > "$tmp/pkg-config"
+chmod +x "$tmp/pkg-config"
+touch "$tmp/vmlinux_x86.h"
+make -s stage-kubernetes-cgroup-probe BUILD_DIR="$tmp/stage" TARGET_ARCH=x86_64 \
+    CC="$tmp/rustc" CLANG="$tmp/rustc" BPF_HEADERS="$tmp" \
+    PREFIX=/opt/vendor DESTDIR="$tmp/host" </dev/null
+probe="$tmp/stage/v2/cgroup-probe/rootfs/usr/libexec/agent-sec/kubernetes-memory-cgroup"
+[[ -x "$probe" && -s "$probe.bpf.o" && ! -e "$tmp/host" ]]
