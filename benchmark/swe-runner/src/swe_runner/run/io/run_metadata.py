@@ -73,13 +73,22 @@ class RunMetadataSnapshot:
         return payload
 
 
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+_MAX_ISO_DELTA = dt.datetime.max.replace(tzinfo=dt.UTC) - _EPOCH
+# Largest nanosecond timestamp that ``ns_to_iso`` can round half-up to
+# microseconds without overflowing ``datetime.max``.
+_MAX_TIMESTAMP_NS = (
+    (_MAX_ISO_DELTA.days * 86_400 + _MAX_ISO_DELTA.seconds) * 1_000_000 + _MAX_ISO_DELTA.microseconds
+) * 1_000 + 499
+
+
 def ns_to_iso(ns: int) -> str:
     """Convert a nanosecond timestamp to UTC ISO-8601."""
     seconds, remainder = divmod(ns, 1_000_000_000)
     # Integer arithmetic only; see trace_extraction.helpers.ns_to_iso for why
     # the float conversion is not safe near the supported timestamp bounds.
     micros = (remainder + 500) // 1_000
-    instant = dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=seconds, microseconds=micros)
+    instant = _EPOCH + dt.timedelta(seconds=seconds, microseconds=micros)
     return instant.isoformat()
 
 
@@ -142,15 +151,23 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
     return merged
 
 
+def _valid_timestamp_ns(value: object) -> int | None:
+    """Return *value* when it is a positive timestamp representable by ``ns_to_iso``."""
+    candidate = _safe_int(value)
+    if 0 < candidate <= _MAX_TIMESTAMP_NS:
+        return candidate
+    return None
+
+
 def _earliest_timestamp(*values: object) -> int:
-    """Return the smallest *known* timestamp, ignoring absent ones."""
-    known = [candidate for candidate in map(_safe_int, values) if candidate > 0]
+    """Return the smallest valid timestamp, ignoring absent or unrepresentable ones."""
+    known = [candidate for value in values if (candidate := _valid_timestamp_ns(value)) is not None]
     return min(known) if known else 0
 
 
 def _latest_timestamp(*values: object) -> int:
-    """Return the largest *known* timestamp, ignoring absent ones."""
-    known = [candidate for candidate in map(_safe_int, values) if candidate > 0]
+    """Return the largest valid timestamp, ignoring absent or unrepresentable ones."""
+    known = [candidate for value in values if (candidate := _valid_timestamp_ns(value)) is not None]
     return max(known) if known else 0
 
 
