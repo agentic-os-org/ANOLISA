@@ -184,10 +184,14 @@ system root 时，它会在修复建议中补全
 显式执行输出的 `fix_plan`。
 
 在 system mode 下，`doctor <component>` 会把绕过 ANOLISA 安装的 RPM 报告为
-`observed`，依据的是与 `status` 相同的 rpmdb 事实和 package resolver。该组件
-已经安装，因此不会被报告为缺失，也不会建议 `install`；如需纳管请执行 `adopt`。
-若同名记录处于 quarantine 状态，doctor 仍会给出 finding 与 `repair`/`forget`
-建议；只有在没有 finding 时才显示 `adopt` 提示。
+`observed`，依据的是与 `status` 相同的 rpmdb 事实和 package resolver。
+如果检查未发现问题，`doctor` 会建议执行 `adopt` 记录该软件包。
+
+如果旧记录已隔离，即使系统中没有匹配的 RPM，`doctor <component>` 也会报告
+`component_quarantined`。执行 `repair` 可根据已安装的软件包或记录中的文件
+重建组件记录。如果恢复失败，请先检查诊断信息，再用 `forget` 删除记录。
+如果多条同名隔离记录中有组件记录，`doctor` 会优先建议执行 `repair`。
+如果同名隔离记录都属于无法重建的旧对象类型，`doctor` 只建议执行 `forget`。
 
 对于 raw 安装，`status` 和 `doctor` 允许修改声明为 `type = "config"` 的文件
 内容。文件缺失、不安全路径、意外符号链接、权限或 capability 偏移仍会检查失败；

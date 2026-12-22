@@ -21,7 +21,7 @@ use anolisa_core::{
     CheckEnv, CheckOutcome, CheckSpec, CheckStatus, ComponentManifest, ComponentSnapshot,
     DependencyKind, DependencyResolution, DependencyResolver, DependencyStatus, HealthEntry,
     IntegrityStatus, ManifestHealthProvenance, ManifestHealthSnapshot, NativePackageProvenance,
-    NativePackageSnapshot, ProbeEvidence, ResolutionPlan, ResolverEnv, ResolverError,
+    NativePackageSnapshot, ObjectKind, ProbeEvidence, ResolutionPlan, ResolverEnv, ResolverError,
     ServiceManager, ServiceRef, ServiceScope, ServiceState, StateRootScope, StateSnapshot,
     check_owned_file, run_check, service_for_install_mode, user_service_for_install_mode,
 };
@@ -454,29 +454,19 @@ fn diagnose_from_view(
     if components.is_empty()
         && let Some(component) = component
     {
-        let mut diagnosed = match (view_ctx.resolve_observed_rpm)(component) {
-            // The package is installed even though state has no record, so
-            // this is the observed row `status` reports — not a missing
-            // component, and `install` is not the exit.
-            Some(observed) => {
-                let mut diagnosed = observed_component(
-                    &observed,
-                    view.writable.scope,
-                    remediation_prefix_for_root(view.writable.scope, &view.writable.layout),
-                );
-                // `ActiveOnly` selection hides quarantined records, so an empty
-                // component list does not mean state is silent. A record awaiting
-                // recovery outranks the healthy RPM fact: reporting only the
-                // latter would let callers skip the repair `adopt` refuses without.
-                if let Some((root, quarantined)) = quarantined_record(view, component) {
-                    diagnosed.remediation_scope = root.scope;
-                    diagnosed.remediation_prefix =
-                        remediation_prefix_for_root(root.scope, &root.layout);
-                    add_quarantine_finding(&mut diagnosed, quarantined);
-                }
-                diagnosed
-            }
-            None => {
+        // Visible installations exclude quarantine. Only a name with neither
+        // a quarantined record nor an observed RPM can use the install fallback.
+        let quarantine = quarantined_record(view, component);
+        let root = quarantine.map_or(&view.writable, |(root, _)| root);
+        let prefix = remediation_prefix_for_root(root.scope, &root.layout);
+        let mut diagnosed = match ((view_ctx.resolve_observed_rpm)(component), quarantine) {
+            (Some(observed), _) => observed_component(&observed, root.scope, prefix),
+            (None, Some((_, entry))) => DoctorComponent {
+                state_status: Some("needs-attention".to_string()),
+                version: Some(entry.record.version.clone()),
+                ..inactive_component(component, root.scope, prefix)
+            },
+            (None, None) => {
                 let scope = installation_scope_for_root(view.writable.scope);
                 let snapshot = component_observation::absent_snapshot(
                     component,
@@ -503,6 +493,11 @@ fn diagnose_from_view(
                 )?
             }
         };
+        if let Some((root, entry)) = quarantine {
+            diagnosed.state_path = Some(root.state_path.display().to_string());
+            add_quarantine_finding(&mut diagnosed, entry);
+            apply_component_journal_guard(&journal_roots, &mut diagnosed, &mut claimed_journals);
+        }
         dedupe_fix_plan(&mut diagnosed.fix_plan);
         diagnosed.status = component_status(&diagnosed);
         components.push(diagnosed);
@@ -539,6 +534,30 @@ fn remediation_prefix_for_root(scope: StateScope, layout: &FsLayout) -> Option<P
     (scope == StateScope::System).then(|| layout.prefix.clone())
 }
 
+fn inactive_component(
+    name: &str,
+    scope: StateScope,
+    remediation_prefix: Option<PathBuf>,
+) -> DoctorComponent {
+    DoctorComponent {
+        name: name.to_string(),
+        status: "ok".to_string(),
+        scope: scope.label().to_string(),
+        remediation_scope: scope,
+        remediation_prefix,
+        active: false,
+        mutable_by_current_invocation: false,
+        shadowed_by: None,
+        state_path: None,
+        state_status: None,
+        version: None,
+        findings: Vec::new(),
+        health_checks: Vec::new(),
+        dependencies: Vec::new(),
+        fix_plan: Vec::new(),
+    }
+}
+
 /// Project an RPM installed outside ANOLISA state into a diagnosed component.
 ///
 /// Mirrors the `observed` row `status` reports for the same fact: no state
@@ -551,18 +570,8 @@ fn observed_component(
     remediation_prefix: Option<PathBuf>,
 ) -> DoctorComponent {
     DoctorComponent {
-        name: observed.component.clone(),
-        status: "ok".to_string(),
-        scope: scope.label().to_string(),
-        remediation_scope: scope,
-        remediation_prefix,
-        active: false,
-        mutable_by_current_invocation: false,
-        shadowed_by: None,
-        state_path: None,
         state_status: Some("observed".to_string()),
         version: Some(observed.evr.clone()),
-        findings: Vec::new(),
         health_checks: vec![DoctorHealthCheck {
             name: format!("rpmdb:{}", observed.package),
             status: "ok".to_string(),
@@ -570,8 +579,7 @@ fn observed_component(
             detail: None,
             checked_at: None,
         }],
-        dependencies: Vec::new(),
-        fix_plan: Vec::new(),
+        ..inactive_component(&observed.component, scope, remediation_prefix)
     }
 }
 
@@ -583,21 +591,21 @@ fn quarantined_record<'a>(
     view: &'a StateView,
     component: &str,
 ) -> Option<(&'a ScopedStateRoot, &'a QuarantinedObject)> {
-    view.visible_roots.iter().find_map(|root| {
-        root.state
-            .quarantined
-            .iter()
-            .find(|entry| entry.record.name == component)
-            .map(|entry| (root, entry))
-    })
+    // Match repair's component precedence, keeping visible-root order for ties.
+    view.visible_roots
+        .iter()
+        .flat_map(|root| {
+            root.state
+                .quarantined
+                .iter()
+                .map(move |entry| (root, entry))
+        })
+        .filter(|(_, entry)| entry.record.name == component)
+        .min_by_key(|(_, entry)| entry.record.kind != ObjectKind::Component)
 }
 
-/// Account for a quarantined record alongside an installed RPM.
-///
-/// The facts are independent — rpmdb says the package is present, state says its
-/// record needs recovery — so the RPM observation is preserved while the
-/// quarantine drives the verdict and the repair/forget exit, matching what
-/// `status` reports and what `adopt` requires before it will record the package.
+/// A quarantined record blocks installation and adoption even if rpmdb
+/// independently confirms that the package is installed.
 fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &QuarantinedObject) {
     component.findings.push(finding(
         FindingSeverity::Error,
@@ -610,14 +618,16 @@ fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &Quarant
         "state",
         None,
     ));
-    component.fix_plan.push(component_suggestion(
-        component.remediation_scope,
-        component.remediation_prefix.as_deref(),
-        "repair_component",
-        "repair",
-        &component.name,
-        "rebuild the quarantined record from system reality",
-    ));
+    if quarantined.record.kind == ObjectKind::Component {
+        component.fix_plan.push(component_suggestion(
+            component.remediation_scope,
+            component.remediation_prefix.as_deref(),
+            "repair_component",
+            "repair",
+            &component.name,
+            "rebuild the quarantined record from system reality",
+        ));
+    }
     component.fix_plan.push(component_suggestion(
         component.remediation_scope,
         component.remediation_prefix.as_deref(),
@@ -829,7 +839,7 @@ fn lookup_component_name_from_view(
     view: &StateView,
     identity_from_index: impl FnOnce() -> Result<String, CliError>,
 ) -> Result<String, CliError> {
-    if view.has_exact_component(input) {
+    if view.has_exact_component(input) || quarantined_record(view, input).is_some() {
         return Ok(input.to_string());
     }
     common::lookup_component_name_with_identity(input, &view.writable.state, identity_from_index)
@@ -2808,8 +2818,7 @@ mod tests {
     use anolisa_core::state_store::StateStore;
     use anolisa_core::transaction::Transaction;
     use anolisa_core::{
-        DependencyStatus, FakeServiceManager, HealthEntry, NotSupportedServiceManager, ObjectKind,
-        ServiceOp,
+        DependencyStatus, FakeServiceManager, HealthEntry, NotSupportedServiceManager, ServiceOp,
     };
     use anolisa_platform::pkg_query::{PackageInfo, PackageQueryError, PackageVersion};
     use std::cell::Cell;
@@ -3354,6 +3363,7 @@ mod tests {
         assert_eq!(component.state_path, None);
         assert_eq!(component.state_status.as_deref(), Some("not_installed"));
         assert_eq!(component.status, "not_installed");
+        assert_eq!(component.fix_plan[0].action, "install_component");
     }
 
     /// An RPM baked into the image is installed even though state has no
@@ -3406,6 +3416,73 @@ mod tests {
             observed_adopt_command(&default_payload.components[0]).as_deref(),
             Some("sudo anolisa --install-mode system adopt os-skills")
         );
+    }
+
+    #[test]
+    fn quarantined_record_without_rpm_uses_the_owning_root_for_recovery() {
+        let view = scoped_doctor_view(StateStore::empty(), quarantined_state("legacy"));
+        let payload = diagnose_test_view_with_observed_rpm(&view, Some("legacy"), &no_observed_rpm);
+
+        assert_eq!(payload.summary.failed, 1);
+        let component = &payload.components[0];
+        assert_eq!(component.status, "failed");
+        assert_eq!(component.state_status.as_deref(), Some("needs-attention"));
+        assert_eq!(component.scope, "system");
+        assert_eq!(component.findings.len(), 1);
+        assert_eq!(component.findings[0].code, "component_quarantined");
+        assert!(component.health_checks.is_empty());
+        let commands: Vec<_> = component
+            .fix_plan
+            .iter()
+            .map(|fix| fix.command.as_deref())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                Some(
+                    "sudo anolisa --install-mode system repair legacy --prefix '/tmp/anolisa-system'"
+                ),
+                Some(
+                    "sudo anolisa --install-mode system forget legacy --prefix '/tmp/anolisa-system'"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn quarantined_component_precedes_a_same_name_legacy_kind() {
+        let component = quarantined_state("dual");
+        let mut legacy = quarantined_state("dual");
+        legacy.quarantined[0].record.kind = ObjectKind::Osbase;
+        let mut combined = legacy.clone();
+        combined.quarantined.extend(component.quarantined.clone());
+        let legacy_first = system_only_doctor_view(combined.clone());
+        combined.quarantined.reverse();
+        for view in [
+            legacy_first,
+            system_only_doctor_view(combined),
+            scoped_doctor_view(legacy, component),
+        ] {
+            let payload =
+                diagnose_test_view_with_observed_rpm(&view, Some("dual"), &no_observed_rpm);
+            let diagnosed = &payload.components[0];
+            assert_eq!(diagnosed.scope, "system");
+            assert_eq!(diagnosed.fix_plan[0].action, "repair_component");
+        }
+    }
+
+    #[test]
+    fn quarantined_legacy_kind_only_recommends_forget() {
+        let mut state = quarantined_state("legacy");
+        state.quarantined[0].record.kind = ObjectKind::Osbase;
+        let view = system_only_doctor_view(state);
+        let name = lookup_component_name_from_view("legacy", &view, || panic!("unexpected lookup"))
+            .expect("quarantined name");
+        let payload = diagnose_test_view_with_observed_rpm(&view, Some(&name), &no_observed_rpm);
+
+        let fixes = &payload.components[0].fix_plan;
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes[0].action, "forget_component");
     }
 
     /// Quarantine is state evidence that `ActiveOnly` selection hides, so an
@@ -4996,6 +5073,15 @@ package = "tokenless-runtime"
             let path = journal_dir.join("broken.journal.toml");
             std::fs::write(&path, "invalid = [").expect("corrupt journal");
             let view = system_view_with_layout(layout, state);
+
+            if !view.writable.state.quarantined.is_empty() {
+                let named = diagnose_test_view(&view, Some("legacy-name"));
+                assert_eq!(
+                    named.components[0].findings[0].code,
+                    "component_quarantined"
+                );
+                assert!(named.components[0].fix_plan.is_empty());
+            }
 
             let payload = diagnose_test_view(&view, None);
 
