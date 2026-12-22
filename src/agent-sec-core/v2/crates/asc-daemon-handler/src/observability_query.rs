@@ -11,9 +11,7 @@ use asc_daemon_protocol::{
     method::ObservabilityQueryMethod,
 };
 use asc_daemon_service::DispatchControl;
-use asc_security_events::timestamp::{
-    NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch_and_rank,
-};
+use asc_security_events::timestamp::{NaivePolicy, iso_to_epoch_and_rank};
 use serde_json::Value;
 
 impl crate::QueryHandler {
@@ -62,8 +60,8 @@ fn execute(
     if !(1..=1000).contains(&page.limit) || page.offset < 0 {
         return Err(QueryError::InvalidArgument);
     }
-    // Sub-microsecond input truncates to the stored precision in `bound`, so
-    // an inverted nanosecond pair would otherwise collapse onto one point.
+    // An exact inversion on raw nanoseconds would otherwise be missed when two
+    // sub-microsecond values round to one rank.
     if let (Some(start), Some(end)) = (params.start_ns, params.end_ns)
         && start > end
     {
@@ -133,9 +131,7 @@ fn bound(iso: Option<&str>, nanos: Option<u64>) -> Result<Option<(f64, i64)>, Qu
         return Err(QueryError::InvalidArgument);
     }
     if let Some(iso) = iso {
-        let value = normalize_iso_to_utc_iso(iso, "time", NaivePolicy::Local)
-            .map_err(|_| QueryError::InvalidArgument)?;
-        return utc_iso_to_epoch_and_rank(&value, "time")
+        return iso_to_epoch_and_rank(iso, "time", NaivePolicy::Local)
             .map(Some)
             .map_err(|_| QueryError::InvalidArgument);
     }
@@ -185,6 +181,7 @@ mod tests {
             json!({"since":"bad"}),
             json!({"since":"2030-01-01T00:00:00Z","start_ns":1}),
             json!({"start_ns":2,"end_ns":1}),
+            json!({"since":"2030-01-01T00:00:00.123456001Z","until":"2030-01-01T00:00:00.123456Z"}),
             json!({"session_id":" "}),
         ] {
             assert!(
@@ -275,6 +272,27 @@ mod tests {
         assert!(
             (stored_epoch, stored_rank) < (epoch, rank),
             "a stored earlier microsecond stays below the absolute boundary"
+        );
+
+        let iso = bound(Some("2030-01-01T00:00:00.123456900Z"), None)
+            .unwrap()
+            .unwrap();
+        let iso_stored = bound(Some("2030-01-01T00:00:00.123456Z"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(iso, (epoch, rank), "ISO and nanoseconds agree");
+        assert_eq!(iso_stored, (stored_epoch, stored_rank));
+        assert!(iso_stored < iso);
+
+        let inverted_since = bound(Some("2030-01-01T00:00:00.123456001Z"), None)
+            .unwrap()
+            .unwrap();
+        let inverted_until = bound(Some("2030-01-01T00:00:00.123456Z"), None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            inverted_since > inverted_until,
+            "a 1ns inversion stays observable"
         );
     }
 }
