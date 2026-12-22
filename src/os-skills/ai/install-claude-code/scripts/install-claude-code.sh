@@ -308,10 +308,73 @@ try_npm_install() {
   return 1
 }
 
+_resolve_npmrc_target() {
+  local path="$1"
+  local max_hops=40 hops=0 target_dir raw_dir dir base safe_cur raw_link link
+
+  [[ "$path" == *$'\n'* ]] && return 1
+
+  while [[ -L "$path" ]]; do
+    (( hops >= max_hops )) && return 1
+    command_exists readlink || return 2
+    safe_cur="$path"
+    [[ "$safe_cur" == -* ]] && safe_cur="./$safe_cur"
+    raw_link="$(readlink "$safe_cur" 2>/dev/null && printf 'x')" || return 1
+    [[ "$raw_link" == *$'\n'x ]] || return 1
+    link="${raw_link%$'\n'x}"
+    [[ -n "$link" && "$link" != *$'\n'* ]] || return 1
+    if [[ "$link" == /* ]]; then
+      path="$link"
+    else
+      case "$path" in
+        */*) target_dir="${path%/*}"; [[ -z "$target_dir" ]] && target_dir="/" ;;
+        *)   target_dir="." ;;
+      esac
+      raw_dir="$(CDPATH="" cd -P -- "$target_dir" 2>/dev/null && pwd -P && printf 'x')" || return 1
+      [[ "$raw_dir" == *$'\n'x ]] || return 1
+      dir="${raw_dir%$'\n'x}"
+      [[ "$dir" != *$'\n'* ]] || return 1
+      path="${dir%/}/${link}"
+    fi
+    hops=$((hops + 1))
+  done
+
+  [[ "$path" == */ ]] && return 1
+  case "$path" in
+    */*) target_dir="${path%/*}"; [[ -z "$target_dir" ]] && target_dir="/" ;;
+    *)   target_dir="." ;;
+  esac
+  raw_dir="$(CDPATH="" cd -P -- "$target_dir" 2>/dev/null && pwd -P && printf 'x')" || return 1
+  [[ "$raw_dir" == *$'\n'x ]] || return 1
+  dir="${raw_dir%$'\n'x}"
+  [[ "$dir" != *$'\n'* ]] || return 1
+  base="${path##*/}"
+  [[ -n "$base" && "$base" != "." && "$base" != ".." && "$base" != *$'\n'* ]] || return 1
+  printf '%s/%s\n' "${dir%/}" "$base"
+}
+
 clear_nvm_conflicting_npm_prefix() {
   unset NPM_CONFIG_PREFIX npm_config_prefix
   local npmrc="${NPM_CONFIG_USERCONFIG:-${npm_config_userconfig:-$HOME/.npmrc}}"
-  [[ -f "$npmrc" ]] || return 0
+  [[ -e "$npmrc" || -L "$npmrc" ]] || return 0
+
+  local is_symlink=false
+  [[ -L "$npmrc" ]] && is_symlink=true
+
+  local resolved_target="" resolve_rc=0
+  resolved_target="$(_resolve_npmrc_target "$npmrc")" || resolve_rc=$?
+  if [[ "$resolve_rc" -ne 0 ]] || [[ ! "$npmrc" -ef "$resolved_target" ]]; then
+    warn "Cannot safely resolve $npmrc — leaving it untouched."
+    return 0
+  fi
+  if [[ ! -f "$resolved_target" || -L "$resolved_target" ]]; then
+    warn "$npmrc does not resolve to a regular file — leaving it untouched."
+    return 0
+  fi
+  if [[ ! -r "$resolved_target" ]]; then
+    warn "$resolved_target is not readable — leaving it untouched."
+    return 0
+  fi
 
   local line val conflicting=false
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -323,18 +386,96 @@ clear_nvm_conflicting_npm_prefix() {
         conflicting=true
       fi
     fi
-  done < "$npmrc"
+  done < "$resolved_target"
   [[ "$conflicting" == true ]] || return 0
 
   warn "Clearing conflicting npm prefix from $npmrc before running nvm."
-  command_exists npm && { npm config delete prefix 2>/dev/null || true; }
-  if [[ -f "$npmrc" ]] && grep -iEq '^[[:space:]]*prefix[[:space:]]*=' "$npmrc" 2>/dev/null; then
-    local tmp_npmrc="${npmrc}.tmp.$$" grep_rc=0
-    ( umask 077; grep -iEv '^[[:space:]]*prefix[[:space:]]*=' "$npmrc" > "$tmp_npmrc" 2>/dev/null ) || grep_rc=$?
-    if [[ "$grep_rc" -eq 0 || "$grep_rc" -eq 1 ]]; then
-      if [[ ! -L "$npmrc" ]] && command_exists mv; then mv -f "$tmp_npmrc" "$npmrc"; else cat "$tmp_npmrc" > "$npmrc" && rm -f "$tmp_npmrc"; fi
-    else
-      rm -f "$tmp_npmrc"
+  if [[ "$is_symlink" == false ]] && command_exists npm; then
+    npm config delete prefix 2>/dev/null || true
+    # Re-resolve in case npm removed or replaced the file.
+    if [[ ! -e "$npmrc" && ! -L "$npmrc" ]]; then
+      return 0
+    fi
+    resolve_rc=0
+    resolved_target="$(_resolve_npmrc_target "$npmrc")" || resolve_rc=$?
+    if [[ "$resolve_rc" -ne 0 ]] || [[ ! "$npmrc" -ef "$resolved_target" ]] || [[ ! -f "$resolved_target" || -L "$resolved_target" || ! -r "$resolved_target" ]]; then
+      warn "Cannot safely re-check $npmrc after npm config delete prefix — leaving it untouched."
+      return 0
+    fi
+  fi
+
+  local match_rc=0
+  grep -iEq '^[[:space:]]*prefix[[:space:]]*=' -- "$resolved_target" 2>/dev/null || match_rc=$?
+  if [[ "$match_rc" -ne 0 ]]; then
+    [[ "$match_rc" -eq 1 ]] || warn "Failed to inspect $resolved_target — leaving it untouched."
+    return 0
+  fi
+
+  local target_dir="${resolved_target%/*}"
+  [[ -z "$target_dir" ]] && target_dir="/"
+
+  local tmp_npmrc=""
+  if command_exists mktemp; then
+    tmp_npmrc="$(umask 077 && mktemp "${target_dir%/}/.npmrc.tmp.XXXXXXXXXX" 2>/dev/null)" || {
+      warn "Failed to create temporary file in $target_dir — leaving $resolved_target untouched."
+      return 0
+    }
+  else
+    local attempt candidate
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      candidate="${target_dir%/}/.npmrc.tmp.$$.${RANDOM}.${attempt}"
+      if ( umask 077; set -C; : > "$candidate" ) 2>/dev/null; then
+        tmp_npmrc="$candidate"
+        break
+      fi
+    done
+    if [[ -z "$tmp_npmrc" ]]; then
+      warn "Failed to create temporary file in $target_dir — leaving $resolved_target untouched."
+      return 0
+    fi
+  fi
+
+  local grep_rc=0
+  (
+    umask 077
+    [[ ! -L "$tmp_npmrc" && -f "$tmp_npmrc" ]] || exit 2
+    grep_status=0
+    {
+      grep -iEv '^[[:space:]]*prefix[[:space:]]*=' -- "$resolved_target" || grep_status=$?
+    } >| "$tmp_npmrc" 2>/dev/null || exit 2
+    exit "$grep_status"
+  ) || grep_rc=$?
+  if [[ "$grep_rc" -ne 0 && "$grep_rc" -ne 1 ]]; then
+    rm -f -- "$tmp_npmrc"
+    warn "Failed to filter $resolved_target (grep exited $grep_rc) — leaving it untouched."
+    return 0
+  fi
+
+  if command_exists mv; then
+    if ! mv -f -- "$tmp_npmrc" "$resolved_target" 2>/dev/null; then
+      rm -f -- "$tmp_npmrc"
+      warn "Failed to replace $resolved_target — leaving it untouched."
+      return 0
+    fi
+  elif ! command_exists cat; then
+    rm -f -- "$tmp_npmrc"
+    warn "Failed to update $resolved_target (neither mv nor cat found) — leaving it untouched."
+    return 0
+  else
+    if [[ -L "$resolved_target" || ! -f "$resolved_target" ]]; then
+      rm -f -- "$tmp_npmrc"
+      warn "Failed to update $resolved_target — leaving it untouched."
+      return 0
+    fi
+    local cat_rc=0
+    cat -- "$tmp_npmrc" >| "$resolved_target" 2>/dev/null || cat_rc=$?
+    rm -f -- "$tmp_npmrc"
+    if [[ "$cat_rc" -ne 0 ]]; then
+      warn "Failed to update $resolved_target — check its contents before retrying."
+      return 0
+    fi
+    if command_exists chmod; then
+      chmod 600 "$resolved_target" 2>/dev/null || true
     fi
   fi
 }
