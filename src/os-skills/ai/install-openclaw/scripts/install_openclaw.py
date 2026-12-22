@@ -666,6 +666,7 @@ def build_dingtalk_channel(args):
 
 def build_config(args):
     billing = normalize_billing(args.billing)
+    provider_api = validate_provider_api(args.provider_api)
     region = normalize_region(args.region)
     plan = BILLING_PLANS[billing]
     provider_id = validate_provider_id(plan["provider_id"] if args.provider_id is None or args.provider_id == "" else args.provider_id)
@@ -688,7 +689,7 @@ def build_config(args):
                 provider_id: {
                     "baseUrl": base_url,
                     "apiKey": api_key,
-                    "api": validate_provider_api(args.provider_api),
+                    "api": provider_api,
                     "models": [build_model(model, args) for model in model_refs],
                 },
             },
@@ -753,7 +754,7 @@ def build_config(args):
         "region": region,
         "provider_id": provider_id,
         "base_url": base_url,
-        "api": args.provider_api,
+        "api": provider_api,
         "primary_model": primary_ref,
         "model_id": model_id,
         "api_key": api_key,
