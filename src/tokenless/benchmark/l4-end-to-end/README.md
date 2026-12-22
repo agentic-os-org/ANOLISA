@@ -62,9 +62,55 @@ l4-end-to-end/
 sweep under a spending cap), `remote_fleet.sh` (the multi-host driver),
 `run_repeats.sh`, `clean_between_repeats.sh`, `evaluate_all.sh`, and the analysis
 scripts `analyze_runs.py`, `analyze_solve_rate.py`, `analyze_reproducibility.py`,
-and `audit_prompt_disclosure.py`. `l4_env.sh` is the private environment every
-on-host script sources, and `extract_tool_results.py` collects each arm's
-pre/post-compression tool results.
+`analyze_paired_outcomes.py`, and `audit_prompt_disclosure.py`.
+`l4_env.sh` is the private environment every on-host script sources, and
+`extract_tool_results.py` collects each arm's pre/post-compression tool results.
+
+## Offline A/B outcomes
+
+Run the comparison from this directory after grading the collected patches.
+
+```bash
+python3 assets/scripts/analyze_paired_outcomes.py --runs ./runs --repeat 1
+```
+
+The command pairs baseline A and Tokenless B by selected task within each host
+for one repeat. Keep each host's `out/` and `eval/` trees together. It writes
+aggregate JSON to stdout or to a new file with `--out <new-file>`. The JSON
+omits host names, task IDs, patches and model responses.
+
+Check `hosts_verified` against `hosts_total` first. Each entry in
+`excluded_hosts` gives a reason and the number of selected tasks on that host.
+For example, an appended second sweep or a missing model snapshot excludes
+that host from the rates. The command fails if no host verifies, if shards
+overlap or if verified hosts have incompatible model or configuration snapshots.
+
+`selected_union` includes tasks selected by either arm. Tasks selected by just
+one arm are `unmatched`. For pairs with an unknown outcome, `unknown_reasons`
+counts the first applicable cause across both arms in this order.
+
+1. `sweep_unverified` — the host failed sweep verification.
+2. `attempt_incomplete` — an attempt failed or its selection is inconsistent.
+3. `activation_missing` — B lacks a single, readable, strong activation record.
+4. `verdict_missing` — predictions or current grades are missing or ambiguous.
+
+A grade must match the current prediction digest and evaluation run ID.
+The evaluation report's `submitted_instances` must match the prediction count.
+A completed attempt with an explicit empty prediction list counts as a failure.
+
+Only `scored` pairs on verified hosts enter `a_rate_pct` and `b_rate_pct`.
+Exclusions can depend on B's activation and bias both rates. Compare
+`improved` and `regressed` alongside `delta_pp`, the percentage point change
+from A to B. This descriptive difference carries no confidence estimate.
+The original all-selected solve rate remains in `analyze_solve_rate.py`.
+
+Each outcome group reports measured and missing pairs. A missing, unreadable
+or misplaced `report.json` leaves verdicts intact and marks usage as missing
+for that arm. Repeated entries in the dispute list exclude the named task's
+counters only once. Savings compare summed usage on pairs with valid counters
+in both arms. A zero baseline gives `null`.
+`prompt_tokens` includes cache reads. `input_tokens` excludes them.
+Token savings alone cannot determine cost savings.
 
 ## Running
 
