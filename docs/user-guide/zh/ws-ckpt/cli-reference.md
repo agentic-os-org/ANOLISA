@@ -25,7 +25,7 @@
 | `ws-ckpt recover (-w <workspace> \| --all) [--force]` | 将工作区恢复为普通目录，或还原中断初始化的备份 |
 | `ws-ckpt unregister -w <workspace> [--force]` | 仅在子卷丢失时解除注册；不恢复数据 |
 | `ws-ckpt reload` | 重载 daemon 配置（需 root 权限） |
-| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
+| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level debug\|info\|warn\|error]` | 启动 daemon 进程。默认日志级别为 `info`，其余取值会在启动前被拒绝。 |
 
 普通检查点遇到空工作区会跳过创建，退出码仍为 0。可通过
 [`checkpoint --json`](#检查点的-json-输出) 判断是否创建了快照。
