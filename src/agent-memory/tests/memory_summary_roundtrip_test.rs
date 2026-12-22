@@ -9,6 +9,7 @@ use agent_memory::tools::memory_export::{AmaArchive, ExportFilter, memory_export
 use agent_memory::tools::memory_import::{ImportStrategy, memory_import};
 use agent_memory::tools::memory_sovereignty::memory_auto_created;
 use agent_memory::tools::memory_summary_tool::{MemorySummary, memory_summary};
+use agent_memory::tools::memory_task::memory_task_save;
 use tempfile::{TempDir, tempdir};
 
 fn service() -> (TempDir, MemoryService) {
@@ -29,6 +30,123 @@ fn rankings(summary: &MemorySummary) -> (BTreeMap<String, usize>, BTreeMap<Strin
         summary.top_concepts.iter().cloned().collect(),
         summary.top_files.iter().cloned().collect(),
     )
+}
+
+#[test]
+fn summary_categories_follow_fact_layout_and_explicit_metadata_for_every_limit() {
+    let (_tmp, svc) = service();
+    memory_task_save(
+        &svc,
+        "Build",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("build-01"),
+    )
+    .unwrap();
+    svc.write("notes/lesson/draft.md", "draft", false).unwrap();
+    svc.write("facts/lesson/one.md", "fact", false).unwrap();
+    svc.write(
+        "notes/status.md",
+        "---\ncategory: project\n---\nupdate",
+        false,
+    )
+    .unwrap();
+
+    for limit in [0, 1, 4] {
+        let summary = memory_summary(&svc, limit).unwrap();
+        assert_eq!(summary.total_memories, 4, "recent_limit={limit}");
+        assert_eq!(
+            summary.by_category,
+            BTreeMap::from([
+                ("lesson".to_string(), 1),
+                ("project".to_string(), 1),
+                ("uncategorized".to_string(), 2),
+            ])
+            .into_iter()
+            .collect(),
+            "recent_limit={limit}"
+        );
+        assert_eq!(summary.recent_memories.len(), limit.min(4));
+        assert!(summary.recent_memories.iter().all(|entry| {
+            !entry.category.ends_with(".md") && !entry.category.starts_with("lesson/")
+        }));
+    }
+}
+
+#[test]
+fn summary_category_fallback_requires_a_facts_category_directory() {
+    let (_tmp, svc) = service();
+    memory_task_save(
+        &svc,
+        "Build",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("build-01"),
+    )
+    .unwrap();
+    memory_task_save(
+        &svc,
+        "Test",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("test-02"),
+    )
+    .unwrap();
+    let entries = [
+        ("facts/lesson/one.md", "---\ntitle: fact\n---\n"),
+        ("facts/top_level.md", "---\ntitle: top-level\n---\n"),
+        ("notes/lesson/draft.md", "---\ntitle: note\n---\n"),
+        (
+            "facts/lesson/override.md",
+            "---\ntitle: override\ncategory: project\n---\n",
+        ),
+    ];
+    for (path, content) in entries {
+        svc.write(path, content, false).unwrap();
+    }
+
+    let full = memory_summary(&svc, usize::MAX).unwrap();
+    assert_eq!(
+        full.by_category,
+        BTreeMap::from([
+            ("lesson".to_string(), 1),
+            ("project".to_string(), 1),
+            ("uncategorized".to_string(), 4),
+        ])
+        .into_iter()
+        .collect()
+    );
+    for limit in [0, 1, 2, 6] {
+        let summary = memory_summary(&svc, limit).unwrap();
+        assert_eq!(
+            summary.by_category, full.by_category,
+            "recent_limit={limit}"
+        );
+        assert_eq!(summary.recent_memories.len(), limit.min(6));
+        for entry in &summary.recent_memories {
+            let expected = match entry.path.as_str() {
+                "facts/lesson/one.md" => "lesson",
+                "facts/lesson/override.md" => "project",
+                _ => "uncategorized",
+            };
+            assert_eq!(entry.category, expected, "path={}", entry.path);
+        }
+    }
 }
 
 #[test]
