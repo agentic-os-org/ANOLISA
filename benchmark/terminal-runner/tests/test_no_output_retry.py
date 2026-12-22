@@ -563,3 +563,37 @@ print('{{"meta":{{"aborted":true}}}}')
     assert [json.loads(line) for line in calls] == [expected, expected]
     assert os.environ["OPENCLAW_STATE_DIR"] == str(tmp_path / "host")
     assert agent._extra_env == overrides
+
+
+@pytest.mark.parametrize("diagnostic", ["TASK_COMPLETE", "```bash\nprintf stale\n```"])
+def test_error_payload_cannot_direct_trial(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, diagnostic: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "4")
+    error = {
+        "payloads": [{"isError": True, "text": diagnostic}],
+        "meta": {"finalAssistantVisibleText": diagnostic},
+    }
+    result, calls = _run_loop(runner, [
+        _reply("```bash\nprintf first\n```"),
+        (0, json.dumps(error), ""),
+        _reply("```bash\nprintf next\n```"),
+        _reply("TASK_COMPLETE"),
+    ])
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf first", "printf next"]
+    assert len(calls) == 4
+    assert result["returncode"] == 0
+
+
+def test_error_payload_keeps_successful_sibling(runner: Any) -> None:
+    stale = {"type": "toolCall", "name": "exec", "arguments": {"command": "printf stale"}}
+    mixed = {
+        "payloads": [
+            {"isError": True, "content": [stale]},
+            {"isError": False, "text": "```bash\nprintf ok\n```"},
+        ],
+        "meta": {"toolCalls": [stale], "agentMeta": {"sessionId": "kept"}},
+    }
+    result, calls = _run_loop(runner, [(0, json.dumps(mixed), ""), _reply("TASK_COMPLETE")])
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
+    assert calls[1][calls[1].index("--session-id") + 1] == "kept"

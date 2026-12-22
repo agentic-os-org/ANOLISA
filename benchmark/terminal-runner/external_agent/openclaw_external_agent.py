@@ -484,6 +484,21 @@ def _turn_failed(reply: dict[str, Any] | None) -> bool:
     )
 
 
+def _routing_reply(reply: dict[str, Any] | None) -> dict[str, Any]:
+    """Route only successful payloads when a turn includes diagnostics."""
+    if not reply:
+        return {}
+    payloads = reply.get("payloads")
+    if not isinstance(payloads, list):
+        return reply
+    usable = [item for item in payloads if _dict_or_empty(item).get("isError") is not True]
+    if len(usable) == len(payloads):
+        return reply
+    # Aggregate metadata can mirror failed text or tool calls without
+    # carrying their per-payload error flag.
+    return {"payloads": usable}
+
+
 def _token_count(value: object) -> int | None:
     """Accept whole JSON numbers, excluding booleans and negative counts."""
     if isinstance(value, float) and value.is_integer():
@@ -923,10 +938,12 @@ class OpenClawExternalAgent(BaseAgent):
                 )
                 break
 
-            # Extract commands from parsed response.
-            commands = self._extract_commands(parsed)
-            extracted_text = self._extract_final_text(parsed) or ""
-            tool_cmds = self._extract_toolcall_commands(parsed) if parsed else []
+            # Error payloads may quote commands or completion markers. Keep
+            # the original envelope for diagnostics and session accounting.
+            routing = _routing_reply(parsed)
+            commands = self._extract_commands(routing)
+            extracted_text = self._extract_final_text(routing) or ""
+            tool_cmds = self._extract_toolcall_commands(routing)
             bash_cmds = (
                 self._extract_commands_from_text(extracted_text)
                 if extracted_text else []
@@ -977,8 +994,7 @@ class OpenClawExternalAgent(BaseAgent):
                 continue
 
             # No commands extracted – check if task is complete.
-            oc_text = self._extract_final_text(parsed) or ""
-            is_complete = _has_affirmative_task_complete(oc_text)
+            is_complete = _has_affirmative_task_complete(extracted_text)
             if is_complete and all_executions:
                 self.logger.info(
                     "%s: iteration %d | TASK_COMPLETE received",
