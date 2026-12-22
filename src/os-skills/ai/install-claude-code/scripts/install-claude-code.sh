@@ -163,8 +163,9 @@ install_sys_deps() {
   if command_exists apt-get && command_exists dpkg-query; then
     manager=apt-get
     for pkg in curl git tar gzip libc6 libstdc++6; do
-      if ! status=$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null) ||
-         [[ "$status" != "install ok installed" ]]; then
+      # A hold changes the requested action, not the installed state.
+      if ! status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) ||
+         [[ "$status" != "ok installed" ]]; then
         pkgs_to_install+=("$pkg")
       fi
     done

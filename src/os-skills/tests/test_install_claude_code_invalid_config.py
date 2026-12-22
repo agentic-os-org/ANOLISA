@@ -32,7 +32,7 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         (self.prefix / "bin").mkdir(parents=True)
         self.settings = self.home / ".claude/settings.json"
         self._stub("rpm", "exit 0")
-        self._stub("dpkg-query", "echo 'install ok installed'")
+        self._stub("dpkg-query", "echo 'ok installed'")
         self._stub("apt-get", "exit 1")
         self._stub("curl", "exit 1")
         self._stub("node", "echo v22.0.0")
