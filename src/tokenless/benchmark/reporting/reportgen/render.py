@@ -136,7 +136,7 @@ def data_rows(rows):
                 condition, "模型测题未运行或不能绑定输入"
             )
             evidence = checked_facts(row.facts) if row.applicable else "不适用"
-            if len(row.output_hashes) > 1:
+            if row.has_multiple_outputs:
                 evidence += "；同输入输出不一致"
             lines.append(
                 [
@@ -347,7 +347,7 @@ def comparisons(rows):
             row.layer != "l4"
             and row.input_hash is not None
             and row.rate is not None
-            and len(row.output_hashes) <= 1
+            and not row.has_multiple_outputs
         ):
             groups[
                 row.layer,

@@ -186,6 +186,12 @@ def l1(path):
             latency_ms=measured_latency,
             facts=facts(raw.get("facts")),
         )
+        # The worker retains only the final output, even when earlier calls differed.
+        distinct = raw.get("unique_output_hashes")
+        if distinct is not None:
+            if not count(distinct):
+                raise ReportError(f"L1 行 {index} 的 unique_output_hashes 必须是正整数")
+            row.worker_output_varies = distinct > 1
         row.notes.append("单组件尝试结果，不是生产入口最终结果")
         result.append(row)
     return result

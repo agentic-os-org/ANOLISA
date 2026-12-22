@@ -1468,6 +1468,63 @@ def test_repeat_timing_does_not_increase_independent_samples():
     assert "同输入输出不一致" in report(combined)
 
 
+@pytest.mark.parametrize("last", [2, 8])
+def test_l1_worker_output_variation_cannot_decide_a_pair(tmp_path, last):
+    path = data(tmp_path)["l1"]
+    doc = json.loads(path.read_text())
+    worker = {
+        "sample_id": "ref",
+        "domain": "json",
+        "mode": "default",
+        "input": "original",
+        "output": "x" * last,
+        "tokens_before": 10,
+        "tokens_after": last,
+        "unique_output_hashes": 2,
+    }
+    doc["rows"].append(worker)
+    save(path, doc)
+    out = tmp_path / "reports"
+    assert main(["--l1", str(path), "--out", str(out)]) == 0
+    text = (out / "comparison-report_zh.md").read_text(encoding="utf-8")
+    assert f"10→{last}" in text and "同输入输出不一致" in text
+    assert "| L1 |" not in text
+    assert summary(l1(path))["measured"] == 1  # Only the Tokenless side remains.
+
+    worker["unique_output_hashes"] = 1
+    save(path, doc)
+    stable = combine(l1(path))
+    assert summary(stable)["measured"] == 2
+    assert any(line.startswith("| L1 |") for line in comparisons(stable))
+
+
+@pytest.mark.parametrize("alias", ["same", "other"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_l1_worker_variation_survives_duplicate_imports(tmp_path, alias, reverse):
+    stable = {
+        "sample_id": "same",
+        "input": "a b",
+        "output": "a",
+        "tokens_before": 2,
+        "tokens_after": 1,
+    }
+    varying = {**stable, "sample_id": alias, "unique_output_hashes": 2}
+    rows = [varying, stable] if reverse else [stable, varying]
+    rows.append({**stable, "sample_id": "control", "input": "c d", "output": "c"})
+    loaded = combine(l1(save(tmp_path / "worker.json", {"rows": rows})))
+    assert summary(loaded)["measured"] == 1
+    assert "同输入输出不一致" in report(loaded, comparison=True)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "2"])
+def test_l1_rejects_invalid_worker_output_counts(tmp_path, value):
+    path = save(
+        tmp_path / "worker.json", {"rows": [{"sample_id": "x", "unique_output_hashes": value}]}
+    )
+    with pytest.raises(ReportError, match="L1 行 0.*unique_output_hashes"):
+        l1(path)
+
+
 def test_missing_or_empty_inputs_fail_without_output(tmp_path):
     args = parser().parse_args(["--out", str(tmp_path / "output")])
     with pytest.raises(ReportError, match="至少"):
