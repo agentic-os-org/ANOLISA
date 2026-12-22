@@ -1460,6 +1460,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 1: total timeout.
                 if elapsed >= total_timeout_sec:
+                    limit_error = f"{_LOG_PREFIX}: total timeout after {total_timeout_sec}s"
                     _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: subprocess timeout after %ds (limit %ds), killing process",

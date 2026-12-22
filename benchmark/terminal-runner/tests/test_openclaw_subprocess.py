@@ -117,7 +117,11 @@ os._exit(0)
     elapsed = time.monotonic() - start
     assert elapsed < 2.5, f"inherited pipe blocked for {elapsed:.2f}s"
     assert "subprocess timeout" in caplog.text
-    assert result == (0, "parent stdout\n", "parent stderr\n")
+    returncode, stdout, stderr = result
+    assert returncode != 0
+    assert stdout == "parent stdout\n"
+    assert stderr.startswith("parent stderr\n")
+    assert "total timeout after 1s" in stderr
     assert processes[0].stdout.closed
     assert processes[0].stderr.closed
 
@@ -231,6 +235,6 @@ def test_timeout_still_kills_running_process(
     assert returncode == -signal.SIGKILL
     assert stdout == ("hello" if has_output else "")
     if has_output:
-        assert stderr == ""
+        assert "total timeout after 1s" in stderr
     else:
         assert "no stdout for 1s (likely API hang)" in stderr
