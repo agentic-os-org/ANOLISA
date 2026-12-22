@@ -370,7 +370,9 @@ def check_docker_containers() -> list[str]:
         return [f"docker container ls failed: {exc}"]
 
     if result.returncode != 0:
-        return []
+        detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+        detail = detail.splitlines()[-1][:300] if detail else f"exit code {result.returncode}"
+        return [f"docker container ls failed (status {result.returncode}): {detail}"]
 
     containers = []
     for line in (result.stdout or "").strip().splitlines():
@@ -546,7 +548,12 @@ def _fix_docker_containers() -> list[str]:
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return removed
 
-    if result.returncode != 0 or not (result.stdout or "").strip():
+    if result.returncode != 0:
+        detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+        detail = detail.splitlines()[-1][:300] if detail else f"exit code {result.returncode}"
+        print(f"  ⚠️  docker container ls failed (status {result.returncode}): {detail}")
+        return removed
+    if not (result.stdout or "").strip():
         return removed
 
     seen: set[str] = set()

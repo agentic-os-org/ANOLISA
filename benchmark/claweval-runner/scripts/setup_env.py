@@ -111,6 +111,15 @@ def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
         return _expand_path(env_config)
     return _safe_home() / ".openclaw" / "openclaw.json"
 
+
+def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
+    """Return a child environment pinned to the resolved OpenClaw config."""
+    resolved_config = resolve_openclaw_config_path(config_path)
+    env = os.environ.copy()
+    env["OPENCLAW_CONFIG"] = str(resolved_config)
+    env["OPENCLAW_CONFIG_PATH"] = str(resolved_config)
+    return env
+
 # claw-eval upstream repo and pinned revision. In the anolisa monorepo claw-eval
 # is not tracked as a git submodule, so the pin lives here explicitly to keep
 # setups reproducible (previously recorded via the submodule gitlink).
@@ -194,12 +203,17 @@ def log_verbose(msg: str):
         print(f"[setup][DEBUG] {msg}")
 
 
-def run(cmd: list[str], check: bool = True, timeout: int = 300) -> subprocess.CompletedProcess:
+def run(
+    cmd: list[str],
+    check: bool = True,
+    timeout: int = 300,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     cmd_str = " ".join(cmd)
     log_verbose(f"$ {cmd_str}")
     t0 = time.time()
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         elapsed = time.time() - t0
         log(f"TIMEOUT after {elapsed:.1f}s (limit {timeout}s): {cmd_str}")
@@ -494,20 +508,22 @@ def _setup_claw_eval_venv(main_reqs: Path, sandbox_reqs: Path) -> None:
         run(claw_pip + ["-r", str(sandbox_reqs), "-q"])
 
 
-def _gateway_is_running() -> bool:
+def _gateway_is_running(config_path: str | Path | None = None) -> bool:
     """Check if openclaw gateway is currently running."""
     try:
-        status = run(["openclaw", "gateway", "status"], check=False)
+        status = run(["openclaw", "gateway", "status"], check=False, env=_gateway_env(config_path))
     except FileNotFoundError:
         return False
     combined = (status.stdout + "\n" + status.stderr).lower()
     return ("runtime: running" in combined) or ("runtime running" in combined)
 
 
-def _start_gateway() -> bool:
+def _start_gateway(config_path: str | Path | None = None) -> bool:
     """Attempt to install (if needed) and start the gateway. Returns True if running."""
+    resolved_config = resolve_openclaw_config_path(config_path)
+    env = _gateway_env(resolved_config)
     try:
-        status = run(["openclaw", "gateway", "status"], check=False)
+        status = run(["openclaw", "gateway", "status"], check=False, env=env)
     except FileNotFoundError:
         return False
 
@@ -520,21 +536,21 @@ def _start_gateway() -> bool:
     )
     if any(m in combined for m in install_markers):
         log("  Gateway service missing/disabled, running 'openclaw gateway install'...")
-        install = run(["openclaw", "gateway", "install"], check=False)
+        install = run(["openclaw", "gateway", "install"], check=False, env=env)
         if install.returncode != 0:
             return False
         log("  ✅ gateway service installed")
 
     # Already running?
-    if _gateway_is_running():
+    if _gateway_is_running(resolved_config):
         return True
 
     # Start
-    start = run(["openclaw", "gateway", "start"], check=False)
+    start = run(["openclaw", "gateway", "start"], check=False, env=env)
     if start.returncode != 0:
         return False
 
-    return _gateway_is_running()
+    return _gateway_is_running(resolved_config)
 
 
 def setup_openclaw_config(config_path: str | Path | None = None):
@@ -552,7 +568,7 @@ def setup_openclaw_config(config_path: str | Path | None = None):
 
     # Pre-config health check: gateway must be startable with current config
     log("Verifying gateway health before config changes...")
-    if not _start_gateway():
+    if not _start_gateway(resolved_config):
         log("ERROR: openclaw gateway cannot start with current (unmodified) config")
         log("  Fix your openclaw installation before running setup_env.")
         log("  Try: openclaw gateway status / openclaw gateway install")
@@ -570,9 +586,9 @@ def setup_openclaw_config(config_path: str | Path | None = None):
 
     # Post-config health check: restart gateway with new config
     log("Restarting gateway to verify new config...")
-    run(["openclaw", "gateway", "restart"], check=False)
+    run(["openclaw", "gateway", "restart"], check=False, env=_gateway_env(resolved_config))
 
-    if _gateway_is_running():
+    if _gateway_is_running(resolved_config):
         log("  ✅ gateway healthy (post-config)")
     else:
         log("ERROR: gateway failed to start after config changes")
@@ -582,14 +598,14 @@ def setup_openclaw_config(config_path: str | Path | None = None):
         sys.exit(1)
 
 
-def ensure_openclaw_gateway():
+def ensure_openclaw_gateway(config_path: str | Path | None = None):
     """Final gateway check — ensure it's running before proceeding."""
     log("Checking openclaw gateway status...")
-    if _gateway_is_running():
+    if _gateway_is_running(config_path):
         log("  ✅ openclaw gateway running")
         return
 
-    if _start_gateway():
+    if _start_gateway(config_path):
         log("  ✅ openclaw gateway started")
     else:
         log("ERROR: openclaw gateway cannot start")
@@ -1051,7 +1067,7 @@ def verify_installation(config_path: str | Path | None = None):
 
     # Check openclaw gateway
     try:
-        result = run(["openclaw", "gateway", "status"], check=False)
+        result = run(["openclaw", "gateway", "status"], check=False, env=_gateway_env(resolved_config))
         if "running" in result.stdout.lower():
             log("  ✅ openclaw gateway running")
         else:
@@ -1214,6 +1230,17 @@ def run_check_mode(config_path: str | Path | None = None):
                 gateway = gateway if isinstance(gateway, dict) else {}
                 if "port" not in gateway or gateway.get("port") is None:
                     cfg_errors.append("openclaw.json missing gateway.port")
+                else:
+                    port = gateway.get("port")
+                    if (
+                        isinstance(port, bool)
+                        or not isinstance(port, int)
+                        or not (1 <= port <= 65535)
+                    ):
+                        cfg_errors.append(
+                            "openclaw.json gateway.port must be an integer "
+                            "between 1 and 65535"
+                        )
                 auth = gateway.get("auth")
                 auth = auth if isinstance(auth, dict) else {}
                 if not auth.get("token"):
@@ -1296,13 +1323,17 @@ def run_check_mode(config_path: str | Path | None = None):
                 oc_config = json.load(f)
             gateway = oc_config.get("gateway") if isinstance(oc_config, dict) else None
             port = gateway.get("port") if isinstance(gateway, dict) else None
-            if port:
+            port_valid = (
+                isinstance(port, int)
+                and not isinstance(port, bool)
+                and 1 <= port <= 65535
+            )
+            if port_valid:
                 try:
                     import httpx
                 except ImportError:
                     log("  (skipped gateway health check — httpx not available)")
-                    port = None
-                if port:
+                else:
                     try:
                         r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=5)
                         if r.status_code == 200:
@@ -1553,7 +1584,7 @@ def main(config_path: str | Path | None = None):
     # Step 7: ensure openclaw gateway is running
     log("Step 7: Ensure openclaw gateway...")
     t0 = time.time()
-    ensure_openclaw_gateway()
+    ensure_openclaw_gateway(config_path=config_path)
     log(f"  ({time.time() - t0:.1f}s)")
     print()
 
