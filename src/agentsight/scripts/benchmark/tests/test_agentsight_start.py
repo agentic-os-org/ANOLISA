@@ -202,3 +202,29 @@ def test_raw_launcher_uses_sibling_binary_instead_of_path(tmp_path: Path) -> Non
             process.communicate()
             raise
     assert process.returncode == 0, stderr
+
+
+def test_enforcer_rejects_whitespace_only_kernel_release(tmp_path: Path) -> None:
+    """An undeterminable kernel release must fail safe and skip the enforcer."""
+    env, launcher = write_fake_agentsight(tmp_path, "#!/bin/sh\nexit 0\n")
+    sentinel = tmp_path / "enforcer-executed"
+    enforcer = tmp_path / "agentsight-enforcer"
+    enforcer.write_text(f'#!/bin/sh\n: > "{sentinel}"\n', encoding="utf-8")
+    enforcer.chmod(0o755)
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    uname = stub_bin / "uname"
+    uname.write_text('#!/bin/sh\nprintf "   \\n"\n', encoding="utf-8")
+    uname.chmod(0o755)
+    env["PATH"] = f"{stub_bin}:{env['PATH']}"
+    result = subprocess.run(
+        ["bash", str(launcher), "--enforcer"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "cannot determine kernel release; enforcer not started." in result.stderr
+    assert not sentinel.exists(), "enforcer must not run for a blank kernel release"
