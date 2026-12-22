@@ -396,6 +396,12 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
     ("text", "expected"),
     [
         ("TASK_COMPLETE", True),
+        ("TASK_COMPLETE: false", False),
+        ("Status: task_complete = FALSE", False),
+        ('{"TASK_COMPLETE": false}', False),
+        ('TASK_COMPLETE: "false"', False),
+        ("TASK_COMPLETE: true", True),
+        ("TASK_COMPLETE: false. Checked again. TASK_COMPLETE", True),
         ("The expected marker is `TASK_COMPLETE`. Still testing.", False),
         ("> TASK_COMPLETE", False),
         ("The literal is ``echo `TASK_COMPLETE` ``.", False),
@@ -421,6 +427,8 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
 
 
 @pytest.mark.parametrize("intermediate", [
+    "TASK_COMPLETE: false",
+    "TASK_COMPLETE = FALSE",
     "Do NOT say TASK_COMPLETE yet; I need to run step 2.",
     "The log contained `TASK_COMPLETE`. I still need to run step 2.",
     "The log contained `status:\nTASK_COMPLETE`. I still need to run step 2.",
