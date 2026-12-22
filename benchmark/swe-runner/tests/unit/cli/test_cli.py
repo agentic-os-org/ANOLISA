@@ -924,7 +924,7 @@ def _write_token_store(profiles_root: Path, instance_id: str, *, aggregate_input
                 (
                     "s1",
                     seq,
-                    json_mod.dumps({"message": {"usage": {"input": 50, "output": 5, "cacheRead": 500}}}),
+                    json_mod.dumps({"message": {"role": "assistant", "usage": {"input": 50, "output": 5, "cacheRead": 500}}}),
                 ),
             )
         connection.execute(
