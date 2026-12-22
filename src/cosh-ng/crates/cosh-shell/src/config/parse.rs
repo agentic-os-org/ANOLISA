@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::language::apply_language_value;
 use super::readonly::{parse_disabled_rules, parse_runtime_spec, string_array};
+use super::shell_prefs::parse_analysis_mode;
 use super::{CoshConfig, HealthServiceConfig, HealthServiceExpectedState};
 use crate::types::CoshApprovalMode;
 
@@ -47,7 +48,9 @@ fn apply_simple_config_line(
         "shell.integration" => config.shell_integration = value.into(),
         "shell.status_symbols" => config.status_symbols = parse_bool_value(value),
         "shell.login_identity" => config.login_identity = parse_bool_value(value),
-        "shell.analysis_mode" => config.analysis_mode = value.into(),
+        "shell.analysis_mode" => {
+            config.analysis_mode = parse_analysis_mode(value).map_or(value, |m| m).into();
+        }
         "shell.approval_mode" => {
             config.approval_mode = CoshApprovalMode::from_config(value);
         }
@@ -227,7 +230,8 @@ fn parse_shell_toml_config(value: &toml::Value, config: &mut CoshConfig) {
         config.login_identity = login_identity;
     }
     if let Some(analysis_mode) = shell.get("analysis_mode").and_then(toml::Value::as_str) {
-        config.analysis_mode = analysis_mode.to_string();
+        let mode = parse_analysis_mode(analysis_mode).map_or(analysis_mode, |m| m);
+        config.analysis_mode = mode.to_string();
     }
     if let Some(approval_mode) = shell.get("approval_mode").and_then(toml::Value::as_str) {
         config.approval_mode = CoshApprovalMode::from_config(approval_mode);
