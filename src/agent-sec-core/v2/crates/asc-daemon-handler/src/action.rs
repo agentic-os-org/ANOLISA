@@ -307,11 +307,39 @@ mod tests {
     }
 
     #[test]
-    fn missing_required_fields_are_invalid_request() {
-        assert_eq!(
-            error_code_of(response(serde_json::json!({"language": "bash"}))),
-            error_code::INVALID_REQUEST
+    fn omitted_language_scans_code_as_bash() {
+        let value = success_value(response(serde_json::json!({"code": "rm -rf /"})));
+        assert_eq!(value["ok"], serde_json::json!(true));
+        assert_eq!(value["verdict"], serde_json::json!("warn"));
+        assert_eq!(value["language"], serde_json::json!("bash"));
+        assert!(
+            value["findings"].as_array().is_some_and(|findings| findings
+                .iter()
+                .any(|finding| finding["rule_id"] == "shell-recursive-delete")),
+            "expected recursive-delete finding: {value}"
         );
+    }
+
+    #[test]
+    fn omitted_code_yields_an_error_verdict() {
+        let value = success_value(response(serde_json::json!({})));
+        assert_eq!(value["ok"], serde_json::json!(false));
+        assert_eq!(value["verdict"], serde_json::json!("error"));
+        assert_eq!(value["language"], serde_json::json!("bash"));
+        assert_eq!(
+            value["summary"],
+            serde_json::json!("scan error: empty input code")
+        );
+    }
+
+    #[test]
+    fn malformed_parameters_are_invalid_request() {
+        for params in [
+            serde_json::json!({"code": 42, "language": "bash"}),
+            serde_json::json!({"code": "echo hi", "language": "bash", "extra": true}),
+        ] {
+            assert_eq!(error_code_of(response(params)), error_code::INVALID_REQUEST);
+        }
     }
 
     #[test]
