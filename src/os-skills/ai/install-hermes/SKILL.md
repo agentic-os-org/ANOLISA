@@ -309,7 +309,7 @@ hermes gateway status  # 6. 检查网关
 - 默认改用 `uv pip install`
 - `install_uv()` 会校验 `PATH`、`~/.local/bin/uv` 与 `~/.cargo/bin/uv` 的 `--version` 退出码及非空版本输出；遇到损坏、空输出或非可执行路径时自动回退到下一个候选位置或官方安装脚本，并在安装后再次校验可用性
 - 默认最小安装（不含重型 extras），需要完整功能时加 `--full`：
-- `setup_path()` 追加 PATH 前检查 shell 配置是否可写；只读的 `~/.bashrc`/`~/.profile`/`~/.zshrc`/fish 配置仅告警并跳过，继续尝试其他可写配置，不再因 `set -e` 中断后续配置、向导与网关步骤
+- `setup_path()` 追加 PATH 前检查 shell 配置可写性（`[ -e ] && [ ! -w ]`），不存在时再检查父目录可写性，写入仍失败（磁盘满等）只告警：只读配置、不可写目录下的缺失配置和失败写入都会跳过并继续处理其它可写配置，不再因 `set -e` 中断后续配置、向导与网关步骤；全部未能更新时打印 `Add manually:` 提示
   ```bash
   bash install.sh --full
   ```

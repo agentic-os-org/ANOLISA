@@ -175,6 +175,14 @@ class ReadOnlyShellConfigTests(unittest.TestCase):
         self.assertIn("REACHED_AFTER_SETUP_PATH", result.stdout)
         self.assertIn("WARN Could not update", result.stdout)
 
+    def test_invalid_home_for_bash_profile_warns_but_does_not_abort(self):
+        result = self._run_hostile("/bin/bash")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("REACHED_AFTER_SETUP_PATH", result.stdout)
+        self.assertIn("WARN Could not create", result.stdout)
+        self.assertIn("Could not update any shell config", result.stdout)
+        self.assertIn(PATH_LINE, result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
