@@ -53,6 +53,7 @@ from report_formatting import (
     index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    validate_pass_flags,
 )
 
 from report_paths import find_latest_batch_dir
@@ -233,6 +234,10 @@ def main():
         print(f"Loaded {len(reports)} trial reports from: {args.report_dir}", file=sys.stderr)
 
     data = load_data(input_file)
+    try:
+        validate_pass_flags(data)
+    except ValueError as error:
+        sys.exit(f"Error: batch_results.json: {error}")
     rows = build_table(data, reports)
 
     if args.format == "csv":

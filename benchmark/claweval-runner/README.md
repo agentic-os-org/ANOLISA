@@ -674,6 +674,11 @@ status 1 and names the conflicting field. Let the batch finish or restore
 matching files from the same run before trying again. Archived batches can
 still omit the summary or individual counters.
 
+In `batch_results.json`, use JSON booleans for each task's `avg_passed` and
+trial's `passed`. Missing or `null` values remain unknown. Both summary tools
+reject other values, such as `"false"` or `1`, before writing reports. Correct
+the field named in the error and rerun the command.
+
 If a task has an error, `scripts/summarize_results.py` and `scripts/analyze.py`
 show `ERROR` in the Overall column and exclude the task from the pass count,
 even if it retains successful trials. In `report.json`, `overall_passed` is
