@@ -458,6 +458,10 @@ swe-runner evaluate --namespace none
 只有 SQLite transcript 而没有 session JSONL 时，补录会报错并提示使用 SQLite
 reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 
+当 `models` 和 `model` 都没有可用名称时，导出器按首次出现的顺序提取
+`steps` 数组中的非空白模型名并去重。如果 `steps` 缺失或类型不是数组，
+模型列留空，其他指标继续统计。
+
 如果 OpenClaw JSONL 记录超出 Python 的整数转换或 JSON 嵌套深度限制，
 读取器会记录文件名和记录序号，跳过该条记录并继续读取。被跳过的轮次不计入
 报告，比较 token 总量前请先检查这些警告。

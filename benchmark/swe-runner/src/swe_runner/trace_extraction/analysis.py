@@ -69,13 +69,15 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
     if isinstance(single_model, str) and single_model.strip():
         return single_model
 
-    steps = trace_data.get("steps") or []
+    steps = trace_data.get("steps")
+    if not isinstance(steps, list):
+        return ""
     step_models: list[str] = []
     for step in steps:
         if not isinstance(step, dict):
             continue
         model = step.get("model")
-        if isinstance(model, str) and model and model not in step_models:
+        if isinstance(model, str) and model.strip() and model not in step_models:
             step_models.append(model)
     return ";".join(step_models)
 

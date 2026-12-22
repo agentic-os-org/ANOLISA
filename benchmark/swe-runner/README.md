@@ -483,6 +483,11 @@ and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
 
+When neither `models` nor `model` provides a name, the exporter uses distinct
+nonblank model names from the `steps` array in first-seen order. If `steps`
+is missing or is not an array, the model cell stays empty and analysis
+continues with the other metrics.
+
 If an OpenClaw JSONL record exceeds Python's integer conversion or JSON
 nesting limit, the reader logs the file and record number, skips that record,
 and continues. Check these warnings before comparing token totals because
