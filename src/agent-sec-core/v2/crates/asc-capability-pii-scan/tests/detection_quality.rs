@@ -1,6 +1,6 @@
 //! Labeled synthetic positives and hard negatives for the supported detector scope.
 
-use asc_capability_pii_scan::{CoverageStatus, PiiScanOptions, PiiScanner, Verdict};
+use asc_capability_pii_scan::{CoverageStatus, PiiScanOptions, PiiScanner, Severity, Verdict};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
 // HMAC-SHA256 signed with the synthetic key "independent-review-synthetic-key"; no live secret.
@@ -668,6 +668,14 @@ fn token_prefixes_respect_word_boundaries_and_minima() {
         "wordglpat-abcdefghijklmnopqrstuvwxyz",
         "xnpm_abcdefghijklmnopqrstuvwxyz",
         "myAKIAIOSFODNN7EXAMPLE",
+        "ASIAshort",
+        "ASIA123456789012345",
+        "myASIAA1B2C3D4E5F6G7H8",
+        "_ASIAA1B2C3D4E5F6G7H8",
+        "ASIAa1b2c3d4e5f6g7h8",
+        "ASIAA1B2C3D4E5F6g7h8",
+        "ABIA1234567890ABCDEF",
+        "ASIB1234567890ABCDEF",
         "glpat-abc",
     ] {
         let report = scanner.scan(embedded, &PiiScanOptions::default()).unwrap();
@@ -859,4 +867,37 @@ fn compound_prefix_scanning_is_bounded_on_segmented_hyphen_runs() {
             .any(|f| f.pii_type == "generic_secret_field"),
         "segmented names inside the bound stay detected"
     );
+}
+
+#[test]
+fn aws_access_key_ids_are_denied_and_redacted() {
+    let scanner = PiiScanner::new().unwrap();
+    let options = PiiScanOptions {
+        redact_output: true,
+        ..Default::default()
+    };
+    for (token, masked) in [
+        ("ASIAA1B2C3D4E5F6G7H8", "ASIA...[REDACTED]...G7H8"),
+        ("ASIAIOSFODNN7EXAMPLE", "ASIA...[REDACTED]...MPLE"),
+        ("AKIAIOSFODNN7EXAMPLE", "AKIA...[REDACTED]...MPLE"),
+    ] {
+        for label in ["", "AWS_ACCESS_KEY_ID=", "API_KEY_ID="] {
+            let report = scanner.scan(&format!("{label}{token}"), &options).unwrap();
+            assert_eq!(report.summary.coverage.status, CoverageStatus::Complete);
+            assert_eq!(report.verdict, Verdict::Deny);
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.pii_type == "api_key")
+                .unwrap();
+            assert_eq!(finding.category, "credential");
+            assert_eq!(finding.severity, Severity::Deny);
+            assert_eq!(
+                finding.metadata.get("pattern"),
+                Some(&serde_json::json!("token_prefix"))
+            );
+            assert_eq!(finding.evidence_redacted, masked);
+            assert_eq!(report.redacted_text.unwrap(), format!("{label}{masked}"));
+        }
+    }
 }

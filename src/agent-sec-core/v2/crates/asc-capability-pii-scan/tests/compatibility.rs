@@ -19,7 +19,7 @@ fn frozen_v1_builtin_responses_match() {
         let result = scanner
             .scan(case["text"].as_str().unwrap(), &options)
             .unwrap();
-        assert_eq!(result.summary.scanner_version, "2.2.2");
+        assert_eq!(result.summary.scanner_version, "2.2.3");
         assert!(
             result
                 .findings
@@ -350,18 +350,16 @@ fn mixed_unicode_positions_and_overlapping_credentials_are_redacted() {
 
 #[test]
 fn scanner_version_reflects_detection_semantics() {
-    // CJK token boundaries change findings and spans; version the report and
-    // ruleset digest while retaining the previously added token prefixes.
-    assert_eq!(SCANNER_VERSION, "2.2.2");
-    let report = PiiScanner::new()
-        .unwrap()
-        .scan(
-            "github_pat_11ABCDEFG0abcdefghijabcdefghij1234567890ABCDEFGHIJKL",
-            &PiiScanOptions::default(),
-        )
-        .unwrap();
-    assert_eq!(report.summary.scanner_version, "2.2.2");
-    assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
+    assert_eq!(SCANNER_VERSION, "2.2.3");
+    let scanner = PiiScanner::new().unwrap();
+    for token in [
+        "github_pat_11ABCDEFG0abcdefghijabcdefghij1234567890ABCDEFGHIJKL",
+        "ASIAA1B2C3D4E5F6G7H8",
+    ] {
+        let report = scanner.scan(token, &PiiScanOptions::default()).unwrap();
+        assert_eq!(report.summary.scanner_version, "2.2.3");
+        assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
+    }
 }
 
 #[test]
