@@ -1169,7 +1169,12 @@ class OpenClawExternalAgent(BaseAgent):
         if not self._task_name:
             return ""
 
-        dataset_dir = os.environ.get("DATASET_DIR", self._DEFAULT_DATASET_DIR)
+        # Resolve hints before launching the CLI, using the same trial
+        # overrides. An explicit opt-out must win over the host setting.
+        extra = self._extra_env or {}
+        dataset_dir = extra.get(
+            "DATASET_DIR", os.environ.get("DATASET_DIR", self._DEFAULT_DATASET_DIR)
+        )
         task_dir = os.path.join(dataset_dir, self._task_name)
 
         # 1. Try manual skill.md first.
@@ -1200,7 +1205,7 @@ class OpenClawExternalAgent(BaseAgent):
                 pass
 
         # 2. Auto-generate from solution/solve.sh (opt-in via SKILL_FROM_SOLUTION=1).
-        if os.environ.get("SKILL_FROM_SOLUTION", "0") != "1":
+        if extra.get("SKILL_FROM_SOLUTION", os.environ.get("SKILL_FROM_SOLUTION")) != "1":
             return ""
 
         solve_path = os.path.join(task_dir, "solution", "solve.sh")
