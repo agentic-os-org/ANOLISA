@@ -6,6 +6,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/errno.h>
+#include <linux/mutex.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
@@ -23,6 +24,7 @@ static dev_t dev_number;
 static struct cdev char_cdev;
 static struct class *char_class;
 static struct device *char_device;
+static DEFINE_MUTEX(message_lock);
 static char message_buffer[BUFFER_SIZE] = "Hello from char_device!";
 static size_t message_size = sizeof("Hello from char_device!") - 1;
 
@@ -58,28 +60,39 @@ static int chardev_release(struct inode *inode, struct file *file)
 /* Read function */
 static ssize_t chardev_read(struct file *file, char __user *buf, size_t count, loff_t *offset)
 {
+    char tmp[BUFFER_SIZE];
     size_t available;
     size_t bytes_to_read;
+    loff_t pos;
 
     if (!offset || *offset < 0) {
         return -EINVAL;
     }
 
-    if ((unsigned long long)*offset >= (unsigned long long)message_size) {
+    if (count == 0) {
         return 0;
     }
 
-    available = message_size - (size_t)*offset;
+    if (mutex_lock_interruptible(&message_lock) != 0) {
+        return -ERESTARTSYS;
+    }
+
+    pos = *offset;
+    if ((unsigned long long)pos >= (unsigned long long)message_size) {
+        mutex_unlock(&message_lock);
+        return 0;
+    }
+
+    available = message_size - (size_t)pos;
     bytes_to_read = count < available ? count : available;
-    if (bytes_to_read == 0) {
-        return 0;
-    }
+    memcpy(tmp, message_buffer + (size_t)pos, bytes_to_read);
+    mutex_unlock(&message_lock);
 
-    if (copy_to_user(buf, message_buffer + (size_t)*offset, bytes_to_read) != 0) {
+    if (copy_to_user(buf, tmp, bytes_to_read) != 0) {
         return -EFAULT;
     }
 
-    *offset += (loff_t)bytes_to_read;
+    *offset = pos + (loff_t)bytes_to_read;
 
     printk(KERN_INFO "char_device: Sent %zu bytes to user\n", bytes_to_read);
     return (ssize_t)bytes_to_read;
@@ -96,11 +109,18 @@ static ssize_t chardev_write(struct file *file, const char __user *buf, size_t c
         if (copy_from_user(tmp, buf, bytes_to_write) != 0) {
             return -EFAULT;
         }
-        memcpy(message_buffer, tmp, bytes_to_write);
     }
 
+    if (mutex_lock_interruptible(&message_lock) != 0) {
+        return -ERESTARTSYS;
+    }
+
+    if (bytes_to_write > 0) {
+        memcpy(message_buffer, tmp, bytes_to_write);
+    }
     message_buffer[bytes_to_write] = '\0';
     message_size = bytes_to_write;
+    mutex_unlock(&message_lock);
 
     printk(KERN_INFO "char_device: Received %zu bytes from user\n", bytes_to_write);
     return (ssize_t)bytes_to_write;
