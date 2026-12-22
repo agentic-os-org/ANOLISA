@@ -56,6 +56,13 @@ These must be installed **before** running `setup_env.py`:
 
 After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.
 
+`scripts/configure_openclaw.py` exits with an error and leaves `openclaw.json`
+unchanged if the file contains `NaN`, `Infinity` or a number that would change
+when rewritten, such as `1e400` or a decimal with too many digits. Correct that
+number and run the script again. `ce-runner` also runs this script before a task;
+if it fails there, the log shows a warning and the task continues without the
+ClawEval defaults.
+
 ### Running a unit test without a gateway
 
 From `benchmark/claweval-runner`, this task-inventory test uses temporary task
