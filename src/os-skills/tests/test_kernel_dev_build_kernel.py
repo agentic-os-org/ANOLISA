@@ -211,6 +211,33 @@ class TestBuildKernelScript(unittest.TestCase):
             self.assertIn("Invalid parallel jobs", proc.stdout + proc.stderr)
             self.assertEqual(call_log.read_text(encoding="utf-8"), "")
 
+    def test_invalid_kernel_version_stops_before_installing_dependencies(self) -> None:
+        for method, bad_version in (
+            ("srpm", "../evil"),
+            ("srpm", "6.6.102/../../evil"),
+            ("srpm", ".x86_64"),
+            ("srpm", "-bad"),
+            ("srpm", "6.6.102*"),
+            ("upstream", "../evil"),
+        ):
+            with self.subTest(method=method, version=bad_version), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                patched, fake_bin, call_log = self._prepare(root, arch="x86_64")
+                _write_exe(
+                    fake_bin / "yum",
+                    f'#!/bin/sh\necho "yum $*" >> "{call_log}"\nexit 0\n',
+                )
+                env = {**os.environ, "PATH": str(fake_bin)}
+                proc = subprocess.run(
+                    ["bash", str(patched), method, bad_version, "2"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("Invalid kernel version", proc.stdout + proc.stderr)
+                self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -417,6 +417,42 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
             self.assertEqual(present.returncode, 0, msg=present.stdout + present.stderr)
             self.assertEqual(rpm_log.read_text(encoding="utf-8").splitlines(), ["-ivh", str(pkg)])
 
+    def test_build_srpm_rejects_invalid_and_traversal_versions_before_download(self):
+        cases = (
+            ("../evil", "6.6.102-5.2.alnx4.x86_64"),
+            ("6.6.102/../../evil", "6.6.102-5.2.alnx4.x86_64"),
+            (".x86_64", "6.6.102-5.2.alnx4.x86_64"),
+            (".aarch64", "6.6.102-5.2.alnx4.x86_64"),
+            ("-6.6.102", "6.6.102-5.2.alnx4.x86_64"),
+            ("6.6.102;id", "6.6.102-5.2.alnx4.x86_64"),
+            ("6.6.102*", "6.6.102-5.2.alnx4.x86_64"),
+            ("latest", ""),
+            ("latest", "../evil"),
+        )
+        for kernel_ver, uname_ver in cases:
+            with self.subTest(kernel_ver=kernel_ver, uname_ver=uname_ver), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                called = tmp / "called"
+                res = self._run_bash(
+                    f"""
+                    set -eo pipefail
+                    source "{SCRIPT}"
+                    OUTPUT_DIR="{tmp}/rpmbuild"
+                    LOG_FILE="{tmp}/srpm.log"
+                    KERNEL_VERSION={kernel_ver!r}
+                    PARALLEL_JOBS="2"
+                    uname() {{ printf '%s\\n' {uname_ver!r}; }}
+                    yumdownloader() {{ echo yumdownloader >> "{called}"; return 0; }}
+                    rpm() {{ echo rpm >> "{called}"; return 0; }}
+                    rpmbuild() {{ echo rpmbuild >> "{called}"; return 0; }}
+                    build_srpm
+                    """
+                )
+                self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+                self.assertIn("Invalid kernel version", res.stdout + res.stderr)
+                self.assertFalse(called.exists())
+                self.assertFalse((tmp / "rpmbuild").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
