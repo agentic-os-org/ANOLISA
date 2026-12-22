@@ -361,17 +361,24 @@ export class SelectiveContextEngine implements ContextEngine {
       !message.compareTimestamp || message.userTimestamp !== null;
     const compareTimes = stored.every(canCompareTime) && incoming.every(canCompareTime);
 
-    let matchLen = 0;
-    const minLen = Math.min(stored.length, messages.length);
-    for (let i = 0; i < minLen; i++) {
-      if (messagesMatch(stored[i], incoming[i], compareTimes)) {
-        matchLen++;
-      } else {
-        break;
+    const scan = (compareWindowTimes: boolean) => {
+      let prefix = 0;
+      const minLen = Math.min(stored.length, incoming.length);
+      while (prefix < minLen && messagesMatch(stored[prefix], incoming[prefix], compareWindowTimes)) {
+        prefix++;
       }
-    }
-
-    const overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen), compareTimes);
+      return {
+        prefix,
+        overlap: suffixOverlap(stored.slice(prefix), incoming.slice(prefix), compareWindowTimes),
+      };
+    };
+    // A complete content match is a replay even if the gateway re-stamped it.
+    // Only use timestamps to resolve the overlap when content leaves new work.
+    const contentOnly = scan(false);
+    const { prefix: matchLen, overlap } =
+      compareTimes && contentOnly.prefix + contentOnly.overlap < incoming.length
+        ? scan(true)
+        : contentOnly;
     const toImport = messages.slice(matchLen + overlap);
     this.importMessages(sessionId, toImport);
     const imported = this.store.getMessages(sessionId).slice(stored.length);
