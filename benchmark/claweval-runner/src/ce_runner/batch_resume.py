@@ -388,9 +388,9 @@ def _build_incremental_results(
     for tid, trials_list in grouped.items():
         trials_list.sort(key=lambda t: t.get("trial", 0))
         n = len(trials_list)
-        c = sum(1 for t in trials_list if t.get("passed"))
         errors = [t for t in trials_list if t.get("error")]
         valid = [t for t in trials_list if not t.get("error")]
+        c = sum(1 for t in valid if t.get("passed"))
         # Match final reports, which apply the threshold to the published score.
         avg_score = (
             round(sum(t.get("task_score", 0.0) for t in valid) / len(valid), 4)
