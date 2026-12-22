@@ -481,64 +481,65 @@ def validate_base_url(value, flag="--base-url"):
             f"Invalid value for {flag}: base URL must not contain internal whitespace or control characters. "
             "Pass a clean http:// or https:// endpoint URL."
         )
+    display_url = _redact_url_userinfo(normalized)
     try:
         parsed = urllib.parse.urlsplit(normalized)
     except ValueError as exc:
         raise SystemExit(
-            f"Invalid value for {flag}: could not parse URL {normalized!r} ({exc}). "
+            f"Invalid value for {flag}: could not parse URL {display_url!r} ({_redact_url_userinfo(str(exc))}). "
             "Pass a valid http:// or https:// endpoint URL."
         ) from exc
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise SystemExit(
-            f"Invalid value for {flag}: base URL {normalized!r} must use http:// or https:// with a non-empty host."
+            f"Invalid value for {flag}: base URL {display_url!r} must use http:// or https:// with a non-empty host."
         )
     userinfo, _, hostport = parsed.netloc.rpartition("@")
     if "[" in userinfo or "]" in userinfo:
         raise SystemExit(
-            f"Invalid value for {flag}: could not parse URL {normalized!r} (invalid brackets in userinfo). "
+            f"Invalid value for {flag}: could not parse URL {display_url!r} (invalid brackets in userinfo). "
             "Pass a valid http:// or https:// endpoint URL."
         )
     if hostport.startswith("["):
         end = hostport.find("]")
         if end == -1:
             raise SystemExit(
-                f"Invalid value for {flag}: could not parse URL {normalized!r} (unmatched '[' in host). "
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (unmatched '[' in host). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
         bracket_host, rest = hostport[1:end], hostport[end + 1:]
         if not bracket_host or "[" in bracket_host or "[" in rest or "]" in rest or (rest and not rest.startswith(":")):
             raise SystemExit(
-                f"Invalid value for {flag}: could not parse URL {normalized!r} (malformed bracketed host). "
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (malformed bracketed host). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
         try:
             ipaddress.IPv6Address(bracket_host)
         except ValueError as exc:
             raise SystemExit(
-                f"Invalid value for {flag}: could not parse URL {normalized!r} (invalid IPv6 host: {exc}). "
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (invalid IPv6 host: {exc}). "
                 "Pass a valid http:// or https:// endpoint URL."
             ) from exc
     elif "[" in hostport or "]" in hostport:
         raise SystemExit(
-            f"Invalid value for {flag}: could not parse URL {normalized!r} (unexpected bracket in host). "
+            f"Invalid value for {flag}: could not parse URL {display_url!r} (unexpected bracket in host). "
             "Pass a valid http:// or https:// endpoint URL."
         )
     try:
         hostname = parsed.hostname
     except ValueError as exc:
         raise SystemExit(
-            f"Invalid value for {flag}: could not parse URL {normalized!r} ({exc}). "
+            f"Invalid value for {flag}: could not parse URL {display_url!r} ({_redact_url_userinfo(str(exc))}). "
             "Pass a valid http:// or https:// endpoint URL."
         ) from exc
     if not hostname:
         raise SystemExit(
-            f"Invalid value for {flag}: base URL {normalized!r} must use http:// or https:// with a non-empty host."
+            f"Invalid value for {flag}: base URL {display_url!r} must use http:// or https:// with a non-empty host."
         )
     try:
         _ = parsed.port
     except ValueError as exc:
         raise SystemExit(
-            f"Invalid value for {flag}: base URL {normalized!r} has an invalid port ({exc}). "
+            f"Invalid value for {flag}: base URL {display_url!r} has an invalid port ({exc}). "
             "Pass a valid http:// or https:// endpoint URL."
         ) from exc
     return normalized
@@ -724,7 +725,7 @@ def anthropic_messages_url(base_url: str) -> str:
     parsed = urllib.parse.urlsplit(base_url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ValueError(
-            f"endpoint URL must use http:// or https:// with a host: {base_url}"
+            f"endpoint URL must use http:// or https:// with a host: {_redact_url_userinfo(base_url)}"
         )
     path = parsed.path.rstrip("/")
     if path.endswith("/v1"):
@@ -783,7 +784,7 @@ def preflight_hint(status, metadata):
     if status in (401, 403):
         return (
             "Authentication failed. Check that the API key belongs to "
-            f"{plan_name} and matches baseUrl {metadata['base_url']}. "
+            f"{plan_name} and matches baseUrl {_redact_url_userinfo(metadata['base_url'])}. "
             f"Get the correct key from: {metadata['api_key_url']}"
         )
     if status == 404:
@@ -817,6 +818,7 @@ def preflight_model_call(args, metadata):
 
     print("\n--- Model endpoint pre-flight check ---\n")
     url = metadata["base_url"]
+    display_url = _redact_url_userinfo(url)
     payload = {
         "model": metadata["model_id"],
         "max_tokens": 1,
@@ -825,7 +827,8 @@ def preflight_model_call(args, metadata):
     body = json.dumps(payload).encode("utf-8")
     try:
         url = anthropic_messages_url(url)
-        print(f"  endpoint={url}")
+        display_url = _redact_url_userinfo(url)
+        print(f"  endpoint={display_url}")
         print(f"  model={metadata['model_id']}")
         request = urllib.request.Request(
             url,
@@ -852,7 +855,7 @@ def preflight_model_call(args, metadata):
         detail = f"\n  provider message: {message}" if message else ""
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
-            f"  HTTP {exc.code} from {url}{detail}\n"
+            f"  HTTP {exc.code} from {display_url}{detail}\n"
             f"  hint: {hint}\n"
             "Fix the values or rerun with --skip-preflight only if you want "
             "to defer validation to OpenClaw Gateway startup."
@@ -863,10 +866,10 @@ def preflight_model_call(args, metadata):
         # the response is read raises HTTPException, and a --base-url without
         # a scheme or with a non-numeric port is rejected with ValueError or
         # InvalidURL. None of them reached this message before.
-        reason = getattr(exc, "reason", exc)
+        reason = _redact_url_userinfo(str(getattr(exc, "reason", exc)))
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
-            f"  endpoint: {url}\n"
+            f"  endpoint: {display_url}\n"
             f"  error: {reason}\n"
             "Check --base-url, DNS/proxy/network access, or rerun with "
             "--skip-preflight to defer validation."
@@ -2241,7 +2244,7 @@ def print_summary(metadata, args):
     print(f"  region: {metadata['region']}")
     print(f"  provider: {metadata['provider_id']}")
     print(f"  api: {metadata['api']}")
-    print(f"  baseUrl: {metadata['base_url']}")
+    print(f"  baseUrl: {_redact_url_userinfo(metadata['base_url'])}")
     print(f"  primary: {metadata['primary_model']}")
     print(f"  API key source: {metadata['api_key_url']}")
     print(f"  model catalog: {metadata['model_catalog_url']}")
