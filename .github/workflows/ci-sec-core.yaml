@@ -249,7 +249,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          key: sec-core-v2
+          # Set repository variable SEC_CORE_V2_CACHE_TRIAL=true for the isolated dependencies-only trial.
+          cache-targets: ${{ vars.SEC_CORE_V2_CACHE_TRIAL == 'true' && 'false' || 'true' }}
+          key: ${{ vars.SEC_CORE_V2_CACHE_TRIAL == 'true' && 'sec-core-v2-deps-trial' || 'sec-core-v2' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src/agent-sec-core/v2
       - name: Install build dependencies
