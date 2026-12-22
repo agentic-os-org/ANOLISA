@@ -25,7 +25,12 @@ from unittest.mock import patch
 import pytest
 
 from swe_runner.agents import AgentEnvironmentError
-from swe_runner.agents.openclaw.config import load_openclaw_config, resolve_openclaw_config_path
+from swe_runner.agents.openclaw import config as openclaw_config
+from swe_runner.agents.openclaw.config import (
+    load_openclaw_config,
+    resolve_openclaw_config_path,
+    resolve_openclaw_config_path_from_env,
+)
 from swe_runner.agents.openclaw.profile import OpenClawCaseProfileManager
 from swe_runner.agents.openclaw.sandbox import (
     OpenClawSandboxManager,
@@ -91,6 +96,29 @@ def test_resolve_openclaw_config_path_strips_surrounding_env_whitespace(
     assert resolve_openclaw_config_path() == cfg
 
 
+def test_resolve_openclaw_config_path_from_env_handles_blank_tilde_and_nul(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("OPENCLAW_CONFIG_PATH", raising=False)
+    assert resolve_openclaw_config_path_from_env() is None
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "  \t\n  ")
+    assert resolve_openclaw_config_path_from_env() is None
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "  ~/env-openclaw.json  ")
+    assert resolve_openclaw_config_path_from_env() == home / "env-openclaw.json"
+    real_getenv = openclaw_config.os.getenv
+    monkeypatch.setattr(
+        openclaw_config.os,
+        "getenv",
+        lambda name, default=None: "bad\x00cfg" if name == "OPENCLAW_CONFIG_PATH" else real_getenv(name, default),
+    )
+    with pytest.raises(RuntimeError, match="Invalid OPENCLAW_CONFIG_PATH"):
+        resolve_openclaw_config_path_from_env()
+
+
 def test_load_openclaw_config_wraps_invalid_utf8_and_directory_in_runtime_error(tmp_path: Path) -> None:
     bad_utf8 = tmp_path / "bad.json"
     bad_utf8.write_bytes(b"\xff\xfe{}")
@@ -145,6 +173,47 @@ def test_profile_manager_creates_missing_profile_link_root_directory(tmp_path: P
     assert missing_link_root.is_dir()
     assert profile.link_path.is_symlink()
     assert profile.link_path.resolve() == profile.directory.resolve()
+
+
+def test_profile_manager_rejects_missing_env_base_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", f"  {tmp_path / 'missing-env-openclaw.json'}  ")
+    manager = OpenClawCaseProfileManager(output_dir=tmp_path / "runs", profile_link_root=tmp_path / "links")
+    with pytest.raises(AgentEnvironmentError, match="OpenClaw base config not found"):
+        manager.prepare("case-env-missing")
+    assert not (tmp_path / "runs" / "openclaw-profiles" / "case-env-missing").exists()
+
+
+def test_profile_manager_uses_empty_config_when_env_base_config_is_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "   ")
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", str(tmp_path / "empty-state"))
+    manager = OpenClawCaseProfileManager(output_dir=tmp_path / "runs", profile_link_root=tmp_path / "links")
+    monkeypatch.setattr(manager, "_ensure_profile_link", lambda _link, _target: False)
+    profile = manager.prepare("case-blank-env")
+    assert json.loads(profile.config_path.read_text(encoding="utf-8")) == {}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation requires platform privileges")
+@pytest.mark.parametrize("source_mode", ["default", "env", "explicit"])
+def test_profile_manager_rejects_broken_symlink_base_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_mode: str
+) -> None:
+    monkeypatch.delenv("OPENCLAW_CONFIG_PATH", raising=False)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", str(state_dir))
+    broken_link = state_dir / "openclaw.json" if source_mode == "default" else tmp_path / f"{source_mode}-broken.json"
+    broken_link.symlink_to(tmp_path / "does-not-exist.json")
+    base_config_path = broken_link if source_mode == "explicit" else None
+    if source_mode == "env":
+        monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(broken_link))
+    manager = OpenClawCaseProfileManager(
+        output_dir=tmp_path / "runs", base_config_path=base_config_path, profile_link_root=tmp_path / "links"
+    )
+    with pytest.raises(AgentEnvironmentError, match="broken symlink"):
+        manager.prepare(f"case-broken-{source_mode}")
+    assert not (tmp_path / "runs" / "openclaw-profiles" / f"case-broken-{source_mode}").exists()
 
 
 # ---------------------------------------------------------------------------
