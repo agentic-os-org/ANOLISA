@@ -86,6 +86,14 @@ def _expand_path(path: str | Path) -> Path:
         return Path(raw)
 
 
+def _resolve_config_dir(config_dir: str | Path) -> Path:
+    """Resolve a non-blank config directory before any file is read or written."""
+    raw = os.fspath(config_dir)
+    if not raw.strip():
+        raise ConfigFileError("--config-dir must not be empty")
+    return _expand_path(raw)
+
+
 def load_yaml(path: Path | str) -> dict:
     expanded = _expand_path(path)
     if not expanded.exists() and not expanded.is_symlink():
@@ -140,10 +148,9 @@ def prompt_input(label: str, default: str = "", hide_default: bool = False) -> s
     return val if val else default
 
 
-def update_config_file(path: Path | str, model: dict, judge: dict,
-                       user_agent_model: dict = None):
-    """Update a single YAML config file with new model settings."""
-    expanded_path = _expand_path(path)
+def _updated_config_data(expanded_path: Path, model: dict, judge: dict,
+                         user_agent_model: dict | None = None) -> dict:
+    """Return updated YAML data without writing it to disk."""
     data = load_yaml(expanded_path)
 
     # YAML aliases can share mappings across roles; each update needs its own copy.
@@ -188,12 +195,77 @@ def update_config_file(path: Path | str, model: dict, judge: dict,
             )
             data["user_agent_model"] = user_agent_config
 
+    return data
+
+
+def update_config_file(path: Path | str, model: dict, judge: dict,
+                       user_agent_model: dict = None):
+    """Update a single YAML config file with new model settings."""
+    expanded_path = _expand_path(path)
+    data = _updated_config_data(expanded_path, model, judge, user_agent_model)
     save_yaml(expanded_path, data)
+
+
+def _restore_target(target: Path, existed: bool, content: bytes | None, mode: int | None) -> None:
+    """Restore one snapshot produced by update_config_files."""
+    if not existed:
+        with suppress(FileNotFoundError):
+            target.unlink()
+        return
+    assert content is not None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".restore", dir=target.parent
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            with suppress(OSError):
+                os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def update_config_files(paths: list[Path | str], model: dict, judge: dict,
+                        user_agent_model: dict | None = None) -> None:
+    """Validate every config file before writing, and roll back on a later failure."""
+    prepared: list[tuple[Path, dict, Path, bool, bytes | None, int | None]] = []
+    for path in paths:
+        expanded_path = _expand_path(path)
+        data = _updated_config_data(expanded_path, model, judge, user_agent_model)
+        target = expanded_path.resolve() if expanded_path.is_symlink() else expanded_path
+        existed = target.exists()
+        content = target.read_bytes() if existed else None
+        mode = stat.S_IMODE(target.stat().st_mode) if existed else None
+        prepared.append((expanded_path, data, target, existed, content, mode))
+
+    written: list[tuple[Path, bool, bytes | None, int | None]] = []
+    try:
+        for expanded_path, data, target, existed, content, mode in prepared:
+            save_yaml(expanded_path, data)
+            written.append((target, existed, content, mode))
+    except BaseException:
+        for target, existed, content, mode in reversed(written):
+            try:
+                _restore_target(target, existed, content, mode)
+            except OSError:
+                pass
+        raise
 
 
 def run_interactive(config_dir: Path | str, api_key: str = None):
     """Run interactive configuration."""
-    config_dir = _expand_path(config_dir)
+    try:
+        config_dir = _resolve_config_dir(config_dir)
+    except ConfigFileError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     print("=" * 60)
     print(" claw-eval Model Configuration")
     print("=" * 60)
@@ -252,17 +324,23 @@ def run_interactive(config_dir: Path | str, api_key: str = None):
 
     # Apply to all config files
     print(f"\nUpdating config files in {config_dir}...")
+    selected: list[Path] = []
+    skipped: list[str] = []
+    for fname in CONFIG_FILES:
+        fpath = config_dir / fname
+        if fpath.exists() or fpath.is_symlink() or fname == "config.yaml":
+            selected.append(fpath)
+        else:
+            skipped.append(fname)
     try:
-        for fname in CONFIG_FILES:
-            fpath = config_dir / fname
-            if fpath.exists() or fpath.is_symlink() or fname == "config.yaml":
-                update_config_file(fpath, model, judge, ua_model)
-                print(f"  Updated: {fname}")
-            else:
-                print(f"  Skipped (not found): {fname}")
+        update_config_files(selected, model, judge, ua_model)
     except (ConfigFileError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
+    for fpath in selected:
+        print(f"  Updated: {fpath.name}")
+    for fname in skipped:
+        print(f"  Skipped (not found): {fname}")
 
     print("\nConfiguration complete.")
     print_summary(model, judge, ua_model)
@@ -270,7 +348,11 @@ def run_interactive(config_dir: Path | str, api_key: str = None):
 
 def run_cli(args):
     """Run CLI-based configuration."""
-    config_dir = _expand_path(args.config_dir)
+    try:
+        config_dir = _resolve_config_dir(args.config_dir)
+    except ConfigFileError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     api_key = _clean_optional_str(args.api_key)
     if not api_key:
@@ -305,21 +387,22 @@ def run_cli(args):
     }
 
     # Apply
-    updated = 0
+    selected = [
+        config_dir / fname
+        for fname in CONFIG_FILES
+        if (config_dir / fname).exists() or (config_dir / fname).is_symlink() or fname == "config.yaml"
+    ]
+    if not selected:
+        print(f"No config files found in {config_dir}", file=sys.stderr)
+        sys.exit(1)
     try:
-        for fname in CONFIG_FILES:
-            fpath = config_dir / fname
-            if fpath.exists() or fpath.is_symlink() or fname == "config.yaml":
-                update_config_file(fpath, model, judge, ua_model)
-                updated += 1
-                print(f"Updated: {fpath}")
+        update_config_files(selected, model, judge, ua_model)
     except (ConfigFileError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    if updated == 0:
-        print(f"No config files found in {config_dir}", file=sys.stderr)
-        sys.exit(1)
+    for fpath in selected:
+        print(f"Updated: {fpath}")
 
     print_summary(model, judge, ua_model)
 
@@ -367,7 +450,7 @@ Examples:
     if has_cli_args:
         run_cli(args)
     else:
-        run_interactive(_expand_path(args.config_dir), api_key=args.api_key)
+        run_interactive(args.config_dir, api_key=args.api_key)
 
 
 if __name__ == "__main__":
