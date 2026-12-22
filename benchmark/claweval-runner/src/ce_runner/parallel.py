@@ -162,7 +162,6 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
             env = os.environ.copy()
             env["no_proxy"] = "localhost,127.0.0.1"
             env["NO_PROXY"] = "localhost,127.0.0.1"
-            env["PORT"] = str(port)
             for k, v in raw_env.items():
                 if v is None:
                     continue
@@ -170,6 +169,10 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                 if v_str.startswith("tasks/"):
                     v_str = _resolve_task_env_path(project_root, v_str, name, str(k))
                 env[str(k)] = v_str
+
+            # The child must bind the same shifted port used by this worker's
+            # health check, even when the task repeats the base PORT in env.
+            env["PORT"] = str(port)
 
             # Apply limits in a fresh interpreter. A preexec_fn can deadlock
             # between fork and exec when the batch runner has active threads.
