@@ -9,15 +9,15 @@ use ratatui::{
 
 use super::buffer_to_styled_lines;
 use super::card::StreamingCardFrame;
-use super::markdown::{
-    is_table_row, is_table_separator_row, markdown_fence_state, MarkdownRenderModel,
-};
+use super::markdown::MarkdownRenderModel;
 use super::wrap::{
     char_width, display_width, is_cjk_breakable, is_line_closing_punctuation, line_to_string,
     should_buffer_word_char, strip_ansi_escape, wrap_plain_line,
 };
 use super::RatatuiInlineRenderer;
 use crate::types::CardKind;
+
+mod split;
 
 pub struct StreamingAgentBlock {
     width: usize,
@@ -369,7 +369,7 @@ impl MarkdownStreamBlock {
         }
 
         self.pending.push_str(&strip_ansi_escape(text));
-        while let Some(split_at) = stable_markdown_split(&self.pending) {
+        while let Some(split_at) = split::stable_markdown_split(&self.pending) {
             let stable = self.pending[..split_at].to_string();
             self.pending.replace_range(..split_at, "");
             self.write_markdown_fragment(output, &stable)?;
@@ -560,117 +560,4 @@ fn styled_frame_line(content_width: usize, content: &str) -> String {
     let visible_width = display_width(&strip_ansi_escape(content));
     let padding = " ".repeat(content_width.saturating_sub(visible_width));
     format!("│ {content}{padding} │")
-}
-
-fn stable_markdown_split(text: &str) -> Option<usize> {
-    if text.trim().is_empty() {
-        return None;
-    }
-
-    let (fence_open, blank_split) = markdown_fence_state(text);
-    if fence_open {
-        return None;
-    }
-
-    if let Some(idx) = blank_split {
-        return Some(idx);
-    }
-
-    if table_block_is_open(text) {
-        return None;
-    }
-
-    if let Some(idx) = stable_complete_markdown_line_split(text) {
-        return Some(idx);
-    }
-
-    sentence_boundary(text)
-}
-
-fn stable_complete_markdown_line_split(text: &str) -> Option<usize> {
-    let split_at = text.rfind('\n')? + 1;
-    let line = text[..split_at].lines().last()?.trim_end();
-    if complete_markdown_line_can_flush(line) {
-        Some(split_at)
-    } else {
-        None
-    }
-}
-
-fn complete_markdown_line_can_flush(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    heading_line(trimmed)
-        || block_quote_line(trimmed)
-        || list_item_line(trimmed)
-        || indented_code_line(line)
-}
-
-fn table_block_is_open(text: &str) -> bool {
-    let tail = text
-        .rsplit_once("\n\n")
-        .map(|(_, tail)| tail)
-        .unwrap_or(text);
-    let rows = tail
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>();
-    if rows.is_empty() {
-        return false;
-    }
-
-    for line in &rows {
-        if !is_table_row(line) {
-            return false;
-        }
-    }
-
-    match rows.len() {
-        1 => true,
-        _ => is_table_separator_row(rows[1]),
-    }
-}
-
-fn heading_line(line: &str) -> bool {
-    let level = line.chars().take_while(|ch| *ch == '#').count();
-    level > 0 && level <= 6 && line[level..].starts_with(' ')
-}
-
-fn block_quote_line(line: &str) -> bool {
-    line.starts_with('>')
-}
-
-fn list_item_line(line: &str) -> bool {
-    line.strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "))
-        .is_some()
-        || ordered_list_item_line(line)
-}
-
-fn ordered_list_item_line(line: &str) -> bool {
-    let Some((digits, rest)) = line.split_once('.') else {
-        return false;
-    };
-    !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()) && rest.starts_with(' ')
-}
-
-fn indented_code_line(line: &str) -> bool {
-    line.starts_with("    ") || line.starts_with('\t')
-}
-
-fn sentence_boundary(text: &str) -> Option<usize> {
-    let mut last_boundary = None;
-    for (idx, ch) in text.char_indices() {
-        if matches!(ch, '。' | '！' | '？') {
-            last_boundary = Some(idx + ch.len_utf8());
-        }
-    }
-
-    let boundary = last_boundary?;
-    if boundary < 24 {
-        return None;
-    }
-    if text[boundary..].chars().count() > 16 {
-        return None;
-    }
-    Some(boundary)
 }
