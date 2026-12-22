@@ -172,6 +172,95 @@ def test_orphan_cannot_displace_an_existing_match(tmp_path: Path) -> None:
     assert dispatch["response_body"] == "actual"
 
 
+@pytest.mark.parametrize("order", ["list-first", "read-first", "missing", "duplicate"])
+def test_overlapping_id_keeps_each_tools_result(tmp_path: Path, order: str) -> None:
+    calls = [
+        {"type": "toolCall", "id": "shared", "name": name, "arguments": {"n": i}}
+        for i, name in enumerate(["list", "ce-mock-T001__lookup"])
+    ]
+    listing = _message("toolResult", [{"type": "text", "text": "inbox"}], 1)
+    listing["message"].update(toolCallId="shared", toolName="list")
+    read = _message("toolResult", [{"type": "text", "text": "unavailable"}], 2)
+    read["message"].update(
+        toolCallId="shared",
+        toolName="ce-mock-T001__lookup",
+        isError=False,
+        details={
+            "status": "error",
+            "mcpServer": "ce-mock-T001",
+            "mcpTool": "lookup",
+            "structuredContent": {"clawEvalStatus": 503},
+        },
+    )
+    replies = {
+        "list-first": [listing, read],
+        "read-first": [read, listing],
+        "missing": [listing],
+        "duplicate": [listing, listing, read],
+    }[order]
+    rows = [_message("assistant", calls, 0), *replies]
+    expected = {
+        "list": ({"n": 0}, 200, "inbox"),
+        "lookup": ({"n": 1}, 503, "unavailable"),
+    }
+    if order == "missing":
+        expected["lookup"] = ({"n": 1}, 500, "")
+    if order == "duplicate":
+        # Once both replies arrive, a later call can reuse the ID on its own.
+        rows.append(_message("assistant", [dict(calls[0], name="next")], 3))
+        reply = _message("toolResult", [{"type": "text", "text": "done"}], 4)
+        reply["message"]["toolCallId"] = "shared"
+        rows.append(reply)
+        expected["next"] = ({"n": 0}, 200, "done")
+    events, meta = _convert(tmp_path, rows)
+    assert meta["tool_dispatches"] == len(expected)
+    assert {
+        e["tool_name"]: (e["request_body"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    } == expected
+
+
+@pytest.mark.parametrize(
+    "other, reply_name",
+    [("lookup", "lookup"), ("list", ""), ("list", "other"), ("list", ["lookup"])],
+)
+def test_overlapping_id_does_not_guess_between_calls(
+    tmp_path: Path, other: str, reply_name: object
+) -> None:
+    rows = [
+        _message(
+            "assistant",
+            [{"type": "toolCall", "id": "x", "name": name, "arguments": {"n": i}}],
+            i,
+        )
+        for i, name in enumerate(["lookup", other])
+    ]
+    reply = _message("toolResult", [{"type": "text", "text": "unknown"}], 2)
+    reply["message"].update(toolCallId="x", toolName=reply_name)
+    events, _ = _convert(tmp_path, [*rows, reply])
+    assert [
+        (e["request_body"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [({"n": 0}, 500, ""), ({"n": 1}, 500, "")]
+
+
+def test_sequential_id_reuse_still_matches_unnamed_replies(tmp_path: Path) -> None:
+    rows = []
+    for i, name in enumerate(["list", "lookup"]):
+        call = {"type": "toolCall", "id": "x", "name": name, "arguments": {}}
+        result = _message("toolResult", [{"type": "text", "text": name}], 2 * i + 1)
+        result["message"]["toolCallId"] = "x"
+        rows.extend([_message("assistant", [call], 2 * i), result])
+    events, _ = _convert(tmp_path, rows)
+    assert [
+        (e["tool_name"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [("list", "list"), ("lookup", "lookup")]
+
+
 def _message(role: str, content: list[dict[str, Any]], second: int) -> dict[str, Any]:
     return {
         "type": "message",

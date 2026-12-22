@@ -43,6 +43,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import defaultdict
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -143,6 +144,34 @@ def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
     if instant is None:
         return (1, _MIN_UTC, _ZERO_FRACTION)
     return (0, instant[0], instant[1])
+
+
+class _PendingCalls:
+    """Outstanding attempts sharing one OpenClaw call ID."""
+
+    def __init__(self) -> None:
+        self.by_name: dict[str, list[dict[str, Any]]] = {}
+        self.overlapping = False
+
+    def add(self, call: dict[str, Any]) -> None:
+        if self.by_name:
+            self.overlapping = True
+        self.by_name.setdefault(call["name"], []).append(call)
+
+    def take(self, name: object) -> dict[str, Any] | None:
+        if not self.overlapping:
+            # A single call needs only its ID. Older results may omit toolName.
+            name = next(iter(self.by_name))
+        elif not isinstance(name, str) or not name:
+            return None
+
+        # Require a match even for the last call in an overlapping group.
+        # A duplicate reply for a completed tool must not consume it.
+        matches = self.by_name.get(name)
+        if not matches or len(matches) != 1:
+            return None
+        del self.by_name[name]
+        return matches[0]
 
 
 def _pairing_order(events: list[dict]) -> Iterator[dict]:
@@ -492,7 +521,7 @@ def convert_session_to_trace(
 
     # 2. Convert messages — collect into body_events, sort by timestamp later
     # Track tool calls for tool_dispatch events
-    tool_call_map = {}  # tool_call_id -> tool_call_info
+    tool_call_map: dict[str, _PendingCalls] = defaultdict(_PendingCalls)
     tool_dispatches = 0
     total_input_tokens = 0
     total_output_tokens = 0
@@ -667,12 +696,14 @@ def convert_session_to_trace(
                     })
 
                     # Track for tool_dispatch — timestamp from assistant message
-                    tool_call_map[tool_id] = {
-                        "name": tool_name,
-                        "input": tool_input,
-                        "timestamp": timestamp,
-                        "response_status": 500,  # Unanswered calls count as failures.
-                    }
+                    tool_call_map[tool_id].add(
+                        {
+                            "name": tool_name,
+                            "input": tool_input,
+                            "timestamp": timestamp,
+                            "response_status": 500,  # Unanswered calls count as failures.
+                        }
+                    )
 
                 elif btype == "thinking":
                     pass  # We'll add it to the message level
@@ -702,7 +733,11 @@ def convert_session_to_trace(
         elif role == "toolResult":
             # Convert tool result to tool_result block in a user message
             tool_call_id = msg.get("toolCallId", "")
-            call_name = tool_call_map.get(tool_call_id, {}).get("name", "")
+            pending = tool_call_map.get(tool_call_id)
+            tc_info = pending.take(msg.get("toolName", "")) if pending else None
+            if pending and not pending.by_name:
+                del tool_call_map[tool_call_id]
+            call_name = tc_info["name"] if tc_info else ""
             mock_error = _mock_error_status(msg.get("details"), call_name)
             is_error = msg.get("isError", False) or mock_error is not None
 
@@ -733,7 +768,6 @@ def convert_session_to_trace(
 
             # Collect tool_dispatch with assistant timestamp (from tool_use),
             # not tool_result timestamp. Will be sorted into correct position.
-            tc_info = tool_call_map.pop(tool_call_id, None)
             if tc_info is not None:
                 tc_info["result"] = result_text
                 # A single block is the joined body. For multiple blocks a
@@ -751,8 +785,10 @@ def convert_session_to_trace(
                     )
                 _append_tool_dispatch(tool_call_id, tc_info)
 
-    for tool_call_id, tc_info in tool_call_map.items():
-        _append_tool_dispatch(tool_call_id, tc_info)
+    for tool_call_id, pending in tool_call_map.items():
+        for calls in pending.by_name.values():
+            for tc_info in calls:
+                _append_tool_dispatch(tool_call_id, tc_info)
 
     # Sort body events by timestamp (stable sort preserves original order for ties)
     # Keep unparseable events in source order after the timed events.
