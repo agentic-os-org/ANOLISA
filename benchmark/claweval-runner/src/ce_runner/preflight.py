@@ -254,5 +254,7 @@ def find_missing_fixtures_in_tasks_dir(tasks_dir: Path | str) -> dict[str, list[
     whitespace handling, and path-containment rules as batch preflight.
     """
     root = Path(tasks_dir)
-    task_dirs = sorted(str(path.parent) for path in root.glob("*/task.yaml"))
+    task_dirs = sorted(
+        str(path.parent) for path in root.glob("*/task.yaml") if path.is_file()
+    )
     return find_missing_fixtures(task_dirs)

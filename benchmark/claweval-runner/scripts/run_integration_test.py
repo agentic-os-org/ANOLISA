@@ -104,8 +104,11 @@ def _discover_tasks(task_type: str | None) -> list[str]:
         sys.exit(1)
 
     all_tasks = sorted(
-        d.name for d in tasks_base.iterdir()
-        if d.is_dir() and (task_type is None or d.name.startswith(task_type)) and (d / "task.yaml").exists()
+        d.name
+        for d in tasks_base.iterdir()
+        if d.is_dir()
+        and (task_type is None or d.name.startswith(task_type))
+        and (d / "task.yaml").is_file()
     )
 
     type_label = task_type or "ALL"

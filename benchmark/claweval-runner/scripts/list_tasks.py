@@ -134,7 +134,7 @@ def scan_tasks(prefix_filter: str | None = None,
         if not d.is_dir():
             continue
         task_yaml = d / "task.yaml"
-        if not task_yaml.exists():
+        if not task_yaml.is_file():
             continue
 
         meta = _load_yaml_simple(task_yaml)

@@ -53,12 +53,16 @@ def find_task_dir(task_id: str) -> Path | None:
     """Find task directory by task ID."""
     # Try exact match
     task_dir = TASKS_DIR / task_id
-    if task_dir.is_dir() and (task_dir / "task.yaml").exists():
+    if task_dir.is_dir() and (task_dir / "task.yaml").is_file():
         return task_dir
 
     # Try fuzzy match (case-insensitive)
     for d in TASKS_DIR.iterdir():
-        if d.is_dir() and d.name.lower() == task_id.lower():
+        if (
+            d.is_dir()
+            and d.name.lower() == task_id.lower()
+            and (d / "task.yaml").is_file()
+        ):
             return d
 
     return None
@@ -425,7 +429,7 @@ Batch mode:
         print(f"❌ Task not found: {args.task}", file=sys.stderr)
         print(f"\nAvailable tasks (first 20):")
         for i, d in enumerate(sorted(TASKS_DIR.iterdir())):
-            if d.is_dir() and (d / "task.yaml").exists():
+            if d.is_dir() and (d / "task.yaml").is_file():
                 print(f"  {d.name}")
                 if i >= 19:
                     print(f"  ...")
