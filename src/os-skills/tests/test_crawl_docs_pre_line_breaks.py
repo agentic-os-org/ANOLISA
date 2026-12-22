@@ -96,6 +96,17 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
                 )
                 self.assertEqual((result.returncode, result.stdout), (0, "guide-ok"))
 
+    def test_explicit_cell_breaks_survive_without_a_pre_or_image(self) -> None:
+        content = self._saved(
+            "<table><tr><th>Action<br>Command</th><th>Unit</th></tr>"
+            "<tr><td><code>stop</code><br/><code>start</code></td>"
+            "<td>demo</td></tr></table>"
+        )
+        rows = [line for line in content.splitlines() if line.startswith("|")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0], "| Action<br>Command | Unit |")
+        self.assertEqual(rows[2], "| `stop`<br>`start` | demo |")
+
     def test_prose_tables_and_long_fences_keep_their_layout(self) -> None:
         content = self._saved(
             "<p>note<br>line</p>"
@@ -104,7 +115,7 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             "<pre><code>```<br>    x<br>```</code></pre>"
         )
         self.assertIn("note  \nline", content)
-        self.assertIn("| a b | ``` c d ``` |", content)
+        self.assertIn("| a<br>b | ``` c d ``` |", content)
         self.assertIn("````\n```\n    x\n```\n````", content)
 
 
