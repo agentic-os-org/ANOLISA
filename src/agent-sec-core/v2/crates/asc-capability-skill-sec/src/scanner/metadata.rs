@@ -1,4 +1,4 @@
-//! Bounded YAML metadata decoding with V1 boolean and duplicate-key semantics.
+//! Bounded YAML metadata decoding for the scanner and Qwen skill lookup.
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -11,7 +11,16 @@ const MAX_NODES: usize = 10_000;
 const MAX_DEPTH: usize = 32;
 
 pub(super) fn parse(source: &str) -> Result<Value, ()> {
+    parse_with_schema(source, false)
+}
+
+pub(super) fn parse_qwen(source: &str) -> Result<Value, ()> {
+    parse_with_schema(source, true)
+}
+
+fn parse_with_schema(source: &str, qwen_core: bool) -> Result<Value, ()> {
     let mut reader = Reader {
+        qwen_core,
         parser: Parser::new_from_str(source),
         anchors: BTreeMap::new(),
         remaining: MAX_NODES,
@@ -39,10 +48,14 @@ struct Reader<'a> {
     anchors: BTreeMap<usize, (Value, bool)>,
     remaining: usize,
     bytes: usize,
+    qwen_core: bool,
 }
 
 impl Reader<'_> {
     fn is_merge_key(&self, event: &Event) -> bool {
+        if self.qwen_core {
+            return false;
+        }
         match event {
             Event::Scalar(value, style, _, tag) => match tag {
                 Some(tag) => is_merge_tag(tag),
@@ -69,7 +82,12 @@ impl Reader<'_> {
         let (value, anchor) = match event {
             Event::Scalar(value, style, anchor, tag) => {
                 self.bytes = self.bytes.checked_sub(value.len()).ok_or(())?;
-                (scalar(&value, style, tag.as_ref())?, anchor)
+                let value = if self.qwen_core {
+                    core_scalar(&value, style, tag.as_ref())
+                } else {
+                    scalar(&value, style, tag.as_ref())?
+                };
+                (value, anchor)
             }
             Event::SequenceStart(anchor, _) => {
                 let mut values = Vec::new();
@@ -172,6 +190,48 @@ fn merge_values(target: &mut Map<String, Value>, value: Value) -> Result<(), ()>
 
 fn is_merge_tag(tag: &Tag) -> bool {
     tag.handle == "tag:yaml.org,2002:" && tag.suffix == "merge"
+}
+
+#[cfg(test)]
+#[test]
+fn qwen_uses_core_schema_without_changing_legacy_scanner_scalars() {
+    let text = "word: yes\ntext: 'true'\nflag: true\n";
+    assert_eq!(
+        parse_qwen(text).unwrap(),
+        json!({"word":"yes","text":"true","flag":true})
+    );
+    assert_eq!(parse(text).unwrap()["word"], true);
+    let too_deep = format!(
+        "{}null{}",
+        "[".repeat(MAX_DEPTH + 1),
+        "]".repeat(MAX_DEPTH + 1)
+    );
+    assert!(parse_qwen(&too_deep).is_err());
+}
+
+fn core_scalar(value: &str, style: TScalarStyle, tag: Option<&Tag>) -> Value {
+    if tag.is_some_and(|tag| tag.suffix == "str") || (tag.is_none() && style != TScalarStyle::Plain)
+    {
+        return json!(value);
+    }
+    match value {
+        "true" | "True" | "TRUE" => return json!(true),
+        "false" | "False" | "FALSE" => return json!(false),
+        "" | "~" | "null" | "Null" | "NULL" => return Value::Null,
+        _ => {}
+    }
+    if let Ok(number) = value.parse::<i64>() {
+        return json!(number);
+    }
+    match Yaml::from_str(value) {
+        Yaml::Integer(number) => json!(number),
+        Yaml::Real(number) => number
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map_or_else(|| json!(value), |n| json!(n)),
+        _ => json!(value),
+    }
 }
 
 fn scalar(value: &str, style: TScalarStyle, tag: Option<&Tag>) -> Result<Value, ()> {

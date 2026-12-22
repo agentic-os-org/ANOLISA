@@ -27,6 +27,7 @@ signal-hook = { workspace = true }
 unicode-width = { workspace = true }
 asc-action-types = { workspace = true }
 asc-capability-prompt-scan = { workspace = true }
+asc-capability-skill-sec = { workspace = true }
 asc-model-client = { workspace = true }
 asc-intent = { workspace = true }
 asc-skill-score = { workspace = true }
@@ -61,7 +62,6 @@ seccompiler = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 asc-persistence-sqlite = { workspace = true }
-asc-capability-skill-sec = { workspace = true }
 asc-action-runtime = { workspace = true, features = ["testing"] }
 asc-capability-pii-scan = { workspace = true }
 asc-daemon = { workspace = true }
