@@ -174,14 +174,15 @@ def test_resume_checks_completed_patch_before_publishing(tmp_path: Path, evidenc
     assert all(path.read_bytes() == contents for path, contents in before.items())
 
 
-def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path) -> None:
+@pytest.mark.parametrize("resolved", [True, False])
+def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path, resolved: bool) -> None:
     output = tmp_path / "out/evaluate"
     model = output / "logs/run_evaluation/manual/model"
     for name in ("example-1", "pending", "unrequested"):
         directory = model / name
         directory.mkdir(parents=True)
         if name != "pending":
-            (directory / "report.json").write_text(json.dumps({name: {"resolved": True}}), encoding="utf-8")
+            (directory / "report.json").write_text(json.dumps({name: {"resolved": resolved}}), encoding="utf-8")
         label = "same" if name == "example-1" else "old"
         (directory / "patch.diff").write_bytes(prediction(label)["model_patch"].encode())
 
@@ -196,3 +197,43 @@ def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path) -
     assert result.exit_code == 0, result.exception
     assert backend.call_args.kwargs["instance_ids"] == ["example-1", "pending"]
     assert backend.call_args.kwargs["run_id"] == "manual"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        b"",
+        b"\xff",
+        b'{"example-1":',
+        b'{"example-1":{"resolved":1}}',
+        b'{"other":{"resolved":true}}',
+        b'{"example-1":{"resolved":"false"}}',
+        b'{"example-1":null}',
+        b'{"example-1":{}}',
+    ],
+)
+def test_resume_refuses_unusable_completion_before_dispatch(tmp_path: Path, record: bytes) -> None:
+    output = tmp_path / "out/evaluate"
+    directory = output / "logs/run_evaluation/manual/model/example-1"
+    directory.mkdir(parents=True)
+    report = directory / "report.json"
+    report.write_bytes(record)
+    row = prediction("same")
+    (directory / "patch.diff").write_text(row["model_patch"], encoding="utf-8", newline="")
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"{}")
+    source = tmp_path / "preds.json"
+    source.write_text(json.dumps([row]), encoding="utf-8")
+
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(
+            app, ["evaluate", "-p", str(source), "-o", str(output.parent), "--run-id", "manual"]
+        )
+
+    assert result.exit_code == 1, result.output
+    assert "example-1" in result.output and "--run-id" in result.output
+    assert "report.json" in result.output
+    backend.assert_not_called()
+    assert latest.read_bytes() == b"{}"
+    assert report.read_bytes() == record
+    assert not (output / "prediction-inputs").exists()

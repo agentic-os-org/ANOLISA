@@ -128,7 +128,7 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
 
 
 def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict]) -> None:
-    """SWE-bench skips completed instances by path, without checking the patch."""
+    """Verify both the verdict and the patch before SWE-bench skips an instance."""
     from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
 
     logs = output_dir / RUN_EVALUATION_LOG_DIR
@@ -141,16 +141,30 @@ def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[s
         directory = logs / run_id / model.replace("/", "__") / instance
         message = f"Cannot verify the completed patch for {instance} in run {run_id}. Use a fresh --run-id."
         try:
-            (directory / LOG_REPORT).stat()
+            report_path = directory / LOG_REPORT
+            report_info = report_path.lstat()
         except FileNotFoundError:
             continue  # An interrupted instance may have a patch but no result yet.
         except OSError as exc:
             raise PredictionInputError(message) from exc
 
+        # SWE-bench skips the instance based on the report's existence.
+        # Require the verdict the harness will later read from that file.
+        report_error = f"Cannot verify {LOG_REPORT} for {instance} in run {run_id}. Use a fresh --run-id."
+        try:
+            if not stat.S_ISREG(report_info.st_mode) or not directory.resolve().is_relative_to(logs.resolve()):
+                raise PredictionInputError(report_error)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise PredictionInputError(report_error) from exc
+        verdict = report.get(instance) if isinstance(report, dict) else None
+        if not isinstance(verdict, dict) or not isinstance(verdict.get("resolved"), bool):
+            raise PredictionInputError(report_error)
+
         patch = directory / "patch.diff"
         try:
             info = patch.lstat()
-            if not stat.S_ISREG(info.st_mode) or not directory.resolve().is_relative_to(logs.resolve()):
+            if not stat.S_ISREG(info.st_mode):
                 raise PredictionInputError(message)
             # Text mode would silently equate LF and CRLF patches.
             expected = prediction["model_patch"].encode("utf-8")
