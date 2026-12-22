@@ -56,6 +56,7 @@ from report_formatting import (
     index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    validate_pass_flags,
 )
 
 from report_paths import find_latest_batch_dir
@@ -570,6 +571,10 @@ Examples:
     print(f"Step 2: Reading {batch_results_path}", file=sys.stderr)
     with open(batch_results_path) as f:
         data = json.load(f)
+    try:
+        validate_pass_flags(data)
+    except ValueError as error:
+        sys.exit(f"Error: batch_results.json: {error}")
 
     batch_summary_src = Path(trace_dir) / "batch_summary.json"
     try:

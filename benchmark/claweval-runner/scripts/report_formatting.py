@@ -122,6 +122,21 @@ def fmt(val: Any) -> str:
     return str(val)
 
 
+def validate_pass_flags(data: list[dict[str, Any]]) -> None:
+    """Reject ambiguous verdicts before either CLI publishes a batch report."""
+    for index, task in enumerate(data):
+        # Archives may omit unknown outcomes or record them as JSON null.
+        overall = task.get("avg_passed")
+        if overall is not None and not isinstance(overall, bool):
+            raise ValueError(f"task[{index}].avg_passed must be a boolean or null")
+        for trial_index, trial in enumerate(task.get("trials", [])):
+            passed = trial.get("passed")
+            if passed is not None and not isinstance(passed, bool):
+                raise ValueError(
+                    f"task[{index}].trials[{trial_index}].passed must be a boolean or null"
+                )
+
+
 def count_passed_tasks(data: list[dict[str, Any]]) -> int:
     """Count recorded passes unless a task-level error takes precedence."""
     return sum(1 for t in data if t.get("avg_passed") and not t.get("error"))

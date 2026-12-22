@@ -229,6 +229,68 @@ def test_failure_fallbacks_remain_stable(
     assert entrypoint.extract_failure_info(report) == expected
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [("avg_passed", "false"), ("avg_passed", 1), ("passed", "false"), ("passed", 0)],
+)
+def test_invalid_batch_pass_flags_preserve_previous_summary(
+    entrypoint: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    invalid: object,
+) -> None:
+    trace = tmp_path / "batch"
+    trace.mkdir()
+    trial = {"passed": False, "task_score": 0}
+    task = {"task_id": "second", "avg_passed": False, "trials": [trial]}
+    if field == "avg_passed":
+        task[field] = invalid
+    else:
+        trial[field] = invalid
+    batch = [
+        {"task_id": "first", "avg_passed": True, "trials": [{"passed": True}]},
+        task,
+    ]
+    source = trace / "batch_results.json"
+    source.write_text(json.dumps(batch), encoding="utf-8")
+    output = tmp_path / "results"
+    previous = output / trace.name / "summary.csv"
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"previous summary")
+    if hasattr(entrypoint, "build_summary_table"):
+        argv = ["analyze.py", "--trace-dir", str(trace), "--output-dir", str(output)]
+    else:
+        argv = [
+            "summarize_results.py",
+            "--input",
+            str(source),
+            "--format",
+            "csv",
+            "--output",
+            str(previous),
+        ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match=field):
+        entrypoint.main()
+    assert previous.read_bytes() == b"previous summary"
+    assert list(previous.parent.iterdir()) == [previous]
+    assert json.loads(source.read_text(encoding="utf-8")) == batch
+
+
+def test_archive_keeps_unknown_and_boolean_pass_flags(
+    entrypoint: ModuleType,
+) -> None:
+    data = [
+        {"trials": [{}]},
+        {"avg_passed": None, "trials": [{"passed": None}]},
+        {"avg_passed": False, "trials": [{"passed": False}]},
+        {"avg_passed": True, "trials": [{"passed": True}]},
+    ]
+    entrypoint.validate_pass_flags(data)
+    assert entrypoint.count_passed_tasks(data) == 1
+
+
 def test_offline_report_cli_uses_shared_formats(
     entrypoint: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
