@@ -1474,23 +1474,43 @@ setup_path() {
         PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
         PATH_HANDLED=false
 
+        # Grouped so a failing redirect (read-only file, missing parent
+        # directory, full disk) only warns instead of aborting under set -e.
+        _append_path_entry() {
+            local config_file="$1"
+            if [ "$config_file" = "$bash_login_extra" ]; then
+                # An earlier sourced config may already have added this entry.
+                {
+                    echo "" >> "$config_file" \
+                        && echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$config_file" \
+                        && printf '%s\n' \
+                            'case ":$PATH:" in' \
+                            '    *":$HOME/.local/bin:"*) ;;' \
+                            "    *) $PATH_LINE ;;" \
+                            'esac' >> "$config_file"
+                } 2>/dev/null
+            else
+                {
+                    echo "" >> "$config_file" \
+                        && echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$config_file" \
+                        && echo "$PATH_LINE" >> "$config_file"
+                } 2>/dev/null
+            fi
+        }
+
         for SHELL_CONFIG in "${SHELL_CONFIGS[@]}"; do
             if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])PATH=[^#;&|]*/\.local/bin/?($|\\$|[:;"'\''[:space:]&#|)$])'; then
                 if [ -e "$SHELL_CONFIG" ] && [ ! -w "$SHELL_CONFIG" ]; then
                     log_warn "Could not update $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
                     continue
                 fi
-                echo "" >> "$SHELL_CONFIG"
-                echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$SHELL_CONFIG"
-                if [ "$SHELL_CONFIG" = "$bash_login_extra" ]; then
-                    # An earlier sourced config may already have added this entry.
-                    printf '%s\n' \
-                        'case ":$PATH:" in' \
-                        '    *":$HOME/.local/bin:"*) ;;' \
-                        "    *) $PATH_LINE ;;" \
-                        'esac' >> "$SHELL_CONFIG"
-                else
-                    echo "$PATH_LINE" >> "$SHELL_CONFIG"
+                if [ ! -e "$SHELL_CONFIG" ] && [ ! -w "$(dirname "$SHELL_CONFIG")" ]; then
+                    log_warn "Could not create $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
+                    continue
+                fi
+                if ! _append_path_entry "$SHELL_CONFIG"; then
+                    log_warn "Could not update $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
+                    continue
                 fi
                 log_success "Added ~/.local/bin to PATH in $SHELL_CONFIG"
             fi
@@ -1500,12 +1520,15 @@ setup_path() {
         # fish uses fish_add_path instead of export PATH=...
         if [ "$IS_FISH" = "true" ]; then
             if ! grep -v '^[[:space:]]*#' "$FISH_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])fish_add_path[[:space:]]+[^#;&|]*/\.local/bin/?($|\\$|["'\''[:space:];&#|)$])'; then
-                if [ ! -w "$FISH_CONFIG" ]; then
+                if [ ! -w "$FISH_CONFIG" ] || [ ! -w "$(dirname "$FISH_CONFIG")" ]; then
+                    log_warn "Could not update $FISH_CONFIG; add fish_add_path manually."
+                elif ! {
+                    echo "" >> "$FISH_CONFIG" \
+                        && echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$FISH_CONFIG" \
+                        && echo 'fish_add_path "$HOME/.local/bin"' >> "$FISH_CONFIG"
+                } 2>/dev/null; then
                     log_warn "Could not update $FISH_CONFIG; add fish_add_path manually."
                 else
-                    echo "" >> "$FISH_CONFIG"
-                    echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$FISH_CONFIG"
-                    echo 'fish_add_path "$HOME/.local/bin"' >> "$FISH_CONFIG"
                     log_success "Added ~/.local/bin to PATH in $FISH_CONFIG"
                     PATH_HANDLED=true
                 fi
