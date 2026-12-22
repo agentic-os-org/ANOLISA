@@ -1280,6 +1280,29 @@ def test_l4_zero_prediction_tasks_stay_in_denominator(tmp_path):
     assert "计量不完整" in text
 
 
+def test_l4_metadata_only_attempt_complete_without_ended_at_stays_unscored(tmp_path):
+    root = tmp_path / "input"
+    metadata = root / "out/repeat-1/arm-b/run/run_metadata.json"
+    save(metadata, {"instance_ids": ["fixture", "timeout"], "attempt_complete": True})
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")])
+    text = generate(args)["tokenless-report_zh.md"]
+    assert "未评分" in text
+    assert "已完成且无补丁（由记录推断）" not in text
+    assert "0.0%" not in text
+
+    save(
+        metadata,
+        {
+            "instance_ids": ["fixture", "timeout"],
+            "attempt_complete": True,
+            "ended_at": "2026-12-01T00:00:00Z",
+        },
+    )
+    finished = generate(args)["tokenless-report_zh.md"]
+    assert "已完成且无补丁（由记录推断）" in finished
+    assert "0.0%" in finished
+
+
 @pytest.mark.parametrize(
     ("capture", "display"),
     [

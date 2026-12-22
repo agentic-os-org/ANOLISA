@@ -23,10 +23,12 @@ def selected_ids(arm):
                 or len(set(ids)) != len(ids)
             ):
                 raise ReportError("L4 选定任务集缺失、重复或格式错误")
-            return set(ids), (
+            finished = (
                 doc.get("attempt_complete") is True
-                or (path.name == "run_metadata.json" and bool(doc.get("ended_at")))
+                if path.name == "selection.json"
+                else bool(doc.get("ended_at"))
             )
+            return set(ids), finished
     return None, False
 
 
