@@ -405,7 +405,7 @@ class TestTokenConsistency:
         from ce_runner.session_trace_converter import convert_session_to_trace
 
         session_file = tmp_path / "session.jsonl"
-        session_file.write_text("".join(lines))
+        session_file.write_text("".join(lines), encoding="utf-8")
         task_yaml = tmp_path / "task.yaml"
         task_yaml.write_text("task_id: T001\nservices: []\ntools: []\n")
         task = load_task_yaml(str(task_yaml))
@@ -450,6 +450,13 @@ class TestTokenConsistency:
         assert trace_end["input_tokens"] == in_sum
         assert trace_end["output_tokens"] == out_sum
         assert trace_end["total_tokens"] == in_sum + out_sum
+
+    def test_first_assistant_usage_after_bom(self, tmp_path):
+        ts = "2024-01-15T10:00:00.000Z"
+        events = self._run(tmp_path, ["\ufeff" + self._assistant_msg(ts, 13, 7)])
+        end = events[-1]
+        assert end["final_text"] == f"reply@{ts}"
+        assert (end["model_input_tokens"], end["model_output_tokens"]) == (13, 7)
 
     def test_zero_token_session(self, tmp_path):
         """A session with no assistant turns yields zero totals (and no NaN)."""

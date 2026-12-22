@@ -461,7 +461,7 @@ def convert_session_to_trace(
 
     # Read session events
     session_events = []
-    with open(session_path, encoding="utf-8") as f:
+    with open(session_path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if line:

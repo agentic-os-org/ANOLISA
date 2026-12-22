@@ -232,6 +232,33 @@ class ReaderUtf8TestCase(unittest.TestCase):
         return json.loads(result.stdout.decode("utf-8"))["result"]
 
 
+class TestSessionSignature(ReaderUtf8TestCase):
+    def test_first_assistant_reply_and_tool_call(self):
+        message = {"role": "assistant", "content": [
+            {"type": "text", "text": FINAL_TEXT},
+            {"type": "toolCall", "id": "call_1", "name": "lookup", "arguments": {}},
+        ]}
+        self.session.write_text(
+            json.dumps({"type": "message", "message": message}, ensure_ascii=False),
+            encoding="utf-8-sig",
+        )
+        self.assertEqual(self.run_reader(PROMPT_TASK, "parse_final_reply"), FINAL_TEXT)
+        self.assertTrue(self.run_reader(AGENT, "has_tool_calls"))
+
+    def test_only_the_file_signature_is_removed(self):
+        def turn(text):
+            return json.dumps({"type": "message", "message": {"role": "user", "content": text}})
+
+        self.session.write_text(
+            turn(USER_TEXT) + "\n\ufeff" + turn("invalid line") + "\n" + turn("next"),
+            encoding="utf-8-sig",
+        )
+        self.assertEqual(self.run_reader(AGENT, "conversation"), [
+            {"role": "user", "text": USER_TEXT},
+            {"role": "user", "text": "next"},
+        ])
+
+
 class TestParseAssistantResponseUtf8(ReaderUtf8TestCase):
     """scripts/prompt_task.py -- the final-reply reader from issue #10399."""
 

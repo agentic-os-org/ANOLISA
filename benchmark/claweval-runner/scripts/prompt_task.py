@@ -85,7 +85,7 @@ def _parse_assistant_response(session_file: str) -> str:
     """Extract the last assistant text from the latest OpenClaw turn."""
     last_text = ""
     try:
-        with open(session_file, encoding="utf-8") as f:
+        with open(session_file, encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if not line:
