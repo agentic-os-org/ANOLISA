@@ -117,7 +117,7 @@ def _wait_healthy(url: str, timeout: float = 30.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            r = httpx.get(url, timeout=3)
+            r = httpx.get(url, timeout=3, trust_env=False)
             if 200 <= r.status_code < 400:
                 return
         except Exception:
@@ -159,7 +159,7 @@ def _probe_exec(sandbox_url: str, max_attempts: int = 5) -> None:
 
     for attempt in range(max_attempts):
         try:
-            r = httpx.post(endpoint, json=payload, timeout=10)
+            r = httpx.post(endpoint, json=payload, timeout=10, trust_env=False)
             if r.status_code == 200 and _exec_probe_succeeded(r.json()):
                 return
         except (httpx.HTTPError, ValueError):
