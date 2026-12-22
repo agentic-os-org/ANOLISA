@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 from swe_runner.trace_extraction.helpers import ExtractionError
-from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces, reconstruct_openclaw_jsonl_session
 
 
 def events(header_position: str = "late") -> list[dict]:
@@ -81,6 +81,43 @@ def events(header_position: str = "late") -> list[dict]:
 
 def write_events(path: Path, rows: list[dict], ending: str = "\n") -> None:
     path.write_bytes((ending.join(json.dumps(row, ensure_ascii=False) for row in rows) + ending).encode("utf-8"))
+
+
+def test_flat_content_blocks_preserve_the_selected_trace(tmp_path: Path) -> None:
+    path = tmp_path / "agents/main/sessions/trial.jsonl"
+    path.parent.mkdir(parents=True)
+    rows = events("first")
+    rows[1]["message"]["content"] = [{"type": "text", "text": "Issue ID: owner__repo-17"}]
+    rows[3]["message"]["content"] = [{"type": "text", "text": "file contents"}]
+    write_events(path, rows)
+    expected = reconstruct_openclaw_jsonl_session(path)
+    assert expected is not None and expected["issue_id"] == "owner__repo-17"
+    assert expected["file_read_tool_count"] == 1
+    assert expected["steps"][1]["tool_responses"][0]["response"] == "file contents"
+
+    for row in rows:
+        if "message" in row:
+            row.update(row.pop("message"))
+    write_events(path, rows)
+    selected = iter_openclaw_jsonl_traces(
+        profile_dirs=[tmp_path], instance_ids={"owner__repo-17"}, start_ns=0, end_ns=50
+    )
+    assert selected == [expected]
+
+
+@pytest.mark.parametrize("empty_content", [[], [None, "ignored"]])
+def test_flat_content_preserves_other_message_sources(tmp_path: Path, empty_content: list) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = events("first")
+    rows[1] = {"role": "user", "content": empty_content, "text": "Issue ID: owner__repo-17"}
+    rows[2]["content"] = [{"type": "toolCall", "name": "edit"}]
+    rows[4]["parts"] = [{"type": "text", "text": "explicit parts"}]
+    rows[4]["content"] = [{"type": "text", "text": "duplicate"}]
+    write_events(path, rows)
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None and trace["issue_id"] == "owner__repo-17"
+    assert trace["tool_call_counts"] == {"read": 1}
+    assert trace["steps"][1]["assistant_output"] == [{"type": "text", "content": "explicit parts"}]
 
 
 @pytest.mark.parametrize("position", ["first", "late", "absent"])

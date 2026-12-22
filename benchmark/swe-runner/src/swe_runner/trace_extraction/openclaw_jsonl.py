@@ -162,6 +162,10 @@ def _format_assistant_part(part: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _normalize_parts(parts: list[Any]) -> list[dict[str, Any]]:
+    return [_normalize_part(part) for part in parts if isinstance(part, dict)]
+
+
 def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
     parts = entry.get("parts")
     if not isinstance(parts, list):
@@ -171,9 +175,14 @@ def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(parts, list):
                 parts = message.get("content")
     if isinstance(parts, list):
-        return [_normalize_part(part) for part in parts if isinstance(part, dict)]
+        return _normalize_parts(parts)
 
     content = entry.get("content")
+    if isinstance(content, list):
+        # Flat messages may also carry fallback text when the list is empty.
+        blocks = _normalize_parts(content)
+        if blocks:
+            return blocks
     if isinstance(content, str) and content:
         return [{"type": "text", "content": content}]
 
