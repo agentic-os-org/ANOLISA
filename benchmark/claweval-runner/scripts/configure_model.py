@@ -33,6 +33,7 @@ import os
 import stat
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 try:
@@ -57,6 +58,9 @@ CONFIG_FILES = [
     "config_multimodal.yaml",
     "config_user_agent.yaml",
 ]
+
+# These configs always get a user_agent_model section.
+_USER_AGENT_CONFIG_FILES = {"config.yaml", "config_user_agent.yaml"}
 
 
 class ConfigFileError(ValueError):
@@ -149,8 +153,14 @@ def prompt_input(label: str, default: str = "", hide_default: bool = False) -> s
 
 
 def _updated_config_data(expanded_path: Path, model: dict, judge: dict,
-                         user_agent_model: dict | None = None) -> dict:
-    """Return updated YAML data without writing it to disk."""
+                         user_agent_model: dict | None = None,
+                         names: Iterable[str] = ()) -> dict:
+    """Return updated YAML data without writing it to disk.
+
+    ``names`` lists every config name that shares this file; by default only
+    the name of ``expanded_path`` decides whether to add ``user_agent_model``.
+    """
+    config_names = set(names) or {expanded_path.name}
     data = load_yaml(expanded_path)
 
     # YAML aliases can share mappings across roles; each update needs its own copy.
@@ -181,7 +191,7 @@ def _updated_config_data(expanded_path: Path, model: dict, judge: dict,
     data["judge"] = judge_config
 
     if user_agent_model:
-        if "user_agent_model" in data or expanded_path.name in ("config.yaml", "config_user_agent.yaml"):
+        if "user_agent_model" in data or config_names & _USER_AGENT_CONFIG_FILES:
             user_agent_config = data.get("user_agent_model")
             user_agent_config = (
                 dict(user_agent_config) if isinstance(user_agent_config, dict) else {}
@@ -234,11 +244,23 @@ def _restore_target(target: Path, existed: bool, content: bytes | None, mode: in
 
 def update_config_files(paths: list[Path | str], model: dict, judge: dict,
                         user_agent_model: dict | None = None) -> None:
-    """Validate every config file before writing, and roll back on a later failure."""
-    prepared: list[tuple[Path, dict, Path, bool, bytes | None, int | None]] = []
+    """Validate every config file before writing, and roll back on a later failure.
+
+    Paths that resolve to the same file are updated together and written once.
+    """
+    shared: dict[str, list[Path]] = {}
     for path in paths:
         expanded_path = _expand_path(path)
-        data = _updated_config_data(expanded_path, model, judge, user_agent_model)
+        # realpath() also accepts a symlink loop, which load_yaml() then reports.
+        shared.setdefault(os.path.realpath(expanded_path), []).append(expanded_path)
+
+    prepared: list[tuple[Path, dict, Path, bool, bytes | None, int | None]] = []
+    for aliases in shared.values():
+        expanded_path = aliases[0]
+        data = _updated_config_data(
+            expanded_path, model, judge, user_agent_model,
+            names=[alias.name for alias in aliases],
+        )
         target = expanded_path.resolve() if expanded_path.is_symlink() else expanded_path
         existed = target.exists()
         content = target.read_bytes() if existed else None
