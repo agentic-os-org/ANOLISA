@@ -531,6 +531,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_marker_temp_file_is_removed_before_the_next_pass() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = dir.path().join("events.db");
+        let marker = maintenance_marker_path(&db);
+        let tmp = suffixed(&marker, &format!(".{}.tmp", std::process::id()));
+        fs::write(&tmp, "partial timestamp").expect("leave a regular temp file after a crash");
+
+        let first = run_sqlite_maintenance_detailed(&db, Some(3600.0), Some(1000.0), always_ok);
+        assert!(matches!(first, MaintenanceOutcome::Failed(_)));
+        assert!(
+            !marker.exists(),
+            "the failed pass must not advance the gate"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&tmp)
+                .expect_err("the failed pass must remove the stale temp file")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        assert_eq!(
+            run_sqlite_maintenance_detailed(&db, Some(3600.0), Some(1001.0), always_ok),
+            MaintenanceOutcome::Ran
+        );
+        assert_eq!(read_last_maintenance(&marker), Some(1001.0));
+    }
+
+    #[test]
     fn a_symlinked_marker_fails_open_and_self_heals() {
         let dir = TempDir::new().expect("temp dir");
         let db = dir.path().join("events.db");
