@@ -15,9 +15,12 @@ Install the Rust V2 CLI using the [component guide](index.md#installation).
 The default Linux backend requires Linux, unprivileged user namespaces, and non-setuid system
 bubblewrap with `--bind-fd`, `--ro-bind-fd`, `--cap-add` and `--unshare-user`.
 Distribution backports of these options are supported. The statically linked
-`linux-sandbox` must be installed beside `agent-sec-cli`. A noexec rule also
-requires working recursive `mount_setattr` support. Missing prerequisites stop
-execution; there is no host-execution fallback.
+`linux-sandbox` must be installed beside `agent-sec-cli`. For visible
+`execution.deny_paths`, the helper creates a private user and mount namespace
+before starting bubblewrap. It uses `open_tree`, recursive `mount_setattr` and
+`move_mount` to mark the requested trees noexec. It verifies the resulting
+bind mounts inside the sandbox before starting the command. If any prerequisite
+is missing, the helper stops without running the command on the host.
 
 On hosts with AppArmor user namespace restrictions, the system bubblewrap
 profile must allow namespace setup. If AppArmor denies a bounding set drop,
@@ -25,9 +28,12 @@ the helper can continue only with `no_new_privs` enabled. It still clears
 all ambient, effective, permitted and inheritable capabilities before launch.
 If AppArmor blocks UID mapping or a required noexec mount, setup fails.
 
-Debian packagers can stage the optional AppArmor 4 user namespace exception
-for `/usr/bin/linux-sandbox`. This profile uses `flags=(unconfined)` with
-one explicit rule, `userns,`. Set `pkgdir` to the package root.
+On Debian hosts that restrict unprivileged user namespaces, allow the outer
+`/usr/bin/linux-sandbox` helper to create its namespace for noexec rules.
+If the helper reports `cannot map noexec namespace UID`, check the loaded
+AppArmor profiles and kernel audit log. Debian packagers can stage the
+AppArmor 4 profile below. It uses `flags=(unconfined)` with one explicit
+rule, `userns,`. Set `pkgdir` to the package root.
 From `src/agent-sec-core`, run
 `make stage-sandbox-apparmor PREFIX=/usr DESTDIR="$pkgdir"`.
 The target writes `etc/apparmor.d/anolisa-linux-sandbox`
@@ -221,8 +227,10 @@ it does not produce a bound execution plan.
 Paths must be existing, normalized absolute paths, without wildcards, dot
 components or a trailing slash except for `/`. Files select one object;
 directories select their subtrees. Filesystem rules and their excluded paths
-together accept at most 1,024 boundaries; `execution.deny_paths` accepts at most
-1,024 entries. New files can be created
+together accept at most 1,024 boundaries. `execution.deny_paths` accepts at most
+1,024 entries. The Linux helper also limits the resulting noexec mount plan to
+1,024 paths. Each visible subtree restored under an unreadable directory can
+add a separate path to that plan. New files can be created
 inside a writable directory. Include the executable, loader, libraries, working
 directory and application data needed by the command; the runtime adds no grants.
 `/proc` and `/dev` are reserved for sandbox infrastructure and cannot be explicit
