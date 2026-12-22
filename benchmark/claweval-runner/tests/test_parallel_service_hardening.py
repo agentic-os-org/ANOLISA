@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -101,6 +102,24 @@ def test_start_rejects_env_tasks_path_traversal(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="escapes tasks directory"):
             parallel.start_mock_services_with_offset(str(path), str(path.parent), 0)
     popen.assert_not_called()
+
+
+def test_workers_keep_distinct_ports_with_an_explicit_service_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PORT", "8000")
+    path = _write_task(tmp_path, [_base_service(env={"PORT": "9100", "MODE": "test"})])
+    with patch("subprocess.Popen") as popen:
+        popen.return_value.poll.return_value = None
+        for offset in (0, parallel.PORT_STRIDE, 2 * parallel.PORT_STRIDE):
+            parallel.start_mock_services_with_offset(str(path), str(path.parent), offset)
+
+    environments = [call.kwargs["env"] for call in popen.call_args_list]
+    assert [env["PORT"] for env in environments] == [
+        str(9100 + slot * parallel.PORT_STRIDE) for slot in range(3)
+    ]
+    assert all(env["MODE"] == "test" for env in environments)
+    assert os.environ["PORT"] == "8000"
 
 
 def test_start_resolves_contained_env_tasks_path(tmp_path: Path) -> None:
