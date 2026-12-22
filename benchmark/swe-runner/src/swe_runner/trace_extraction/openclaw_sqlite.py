@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote_from_bytes
@@ -234,7 +235,8 @@ def read_store_usage(store_path: Path) -> SessionUsage:
     """
     uri = f"file:{quote_from_bytes(bytes(store_path))}?mode=ro"
     try:
-        with sqlite3.connect(uri, uri=True) as connection:
+        # SQLite's transaction context does not close the underlying file.
+        with closing(sqlite3.connect(uri, uri=True)) as connection, connection:
             # In legacy mode sqlite3 releases the snapshot when the first
             # cursor is exhausted. Pin it until we have read the aggregate.
             if not connection.in_transaction:
