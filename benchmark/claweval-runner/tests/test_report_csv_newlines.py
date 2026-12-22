@@ -297,6 +297,109 @@ class TestReportCsvNewlines(unittest.TestCase):
             (self.run_output / summary.name).read_bytes(), summary.read_bytes()
         )
 
+    def test_analyze_rejects_stale_retry_metrics_with_matching_counts(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        trials = data[0]["trials"]
+        trials.append(
+            {"trial": 3, "passed": False, "task_score": 0, "error": "timeout"}
+        )
+        summary = self.trace_dir / "batch_summary.json"
+        old = {
+            "tasks": 1,
+            "trials_per_task": 3,
+            "errored": 1,
+            "pass_at_3": 1,
+            "pass_hat_3": 0,
+            "mean_pass_at_1": 1 / 3,
+            "avg_score": 1.0,
+        }
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        self.run_output.mkdir(parents=True)
+        previous = self.run_output / "report.json"
+        for passed, field, metric in (
+            (True, "mean_pass_at_1", 2 / 3),
+            (False, "avg_score", 0.5),
+        ):
+            with self.subTest(field=field):
+                trials[1].update(passed=passed, task_score=int(passed))
+                data[0].update(
+                    pass_at_1=(1 + passed) / 3,
+                    avg_score=(1 + passed) / 2,
+                    avg_passed=passed,
+                )
+                self.input_file.write_text(json.dumps(data), encoding="utf-8")
+                previous.write_bytes(b"previous")
+                summary.write_text(json.dumps(old), encoding="utf-8")
+                result = self.run_cli("analyze.py", *args, expected_returncode=1)
+                self.assertIn(field.encode(), result.stderr)
+                self.assertEqual(previous.read_bytes(), b"previous")
+
+                summary.write_text(json.dumps({**old, field: metric}), encoding="utf-8")
+                self.run_cli("analyze.py", *args)
+                self.assertEqual(
+                    (self.run_output / summary.name).read_bytes(), summary.read_bytes()
+                )
+
+    def test_analyze_excludes_errored_pass_from_retry_rate(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        data[0]["trials"].append(
+            {"trial": 3, "passed": True, "task_score": 1, "error": "timeout"}
+        )
+        data[0]["pass_at_1"] = 1 / 3
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        metrics = {
+            "trials_per_task": 3,
+            "mean_pass_at_1": 1 / 3,
+            "avg_score": 0.75,
+            "pass_at_3": 1,
+            "pass_hat_3": 0,
+            "errored": 1,
+        }
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        self.run_cli("analyze.py", *args)
+        report = self.run_output / "report.json"
+        saved = report.read_bytes()
+        self.assertEqual(json.loads(saved)["summary"]["passed_trials"], 1)
+        text = (self.run_output / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn("Trials: 3 total, 1 passed (33.3%)", text)
+
+        metrics["mean_pass_at_1"] = 2 / 3
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        result = self.run_cli("analyze.py", *args, expected_returncode=1)
+        self.assertIn(b"mean_pass_at_1", result.stderr)
+        self.assertEqual(report.read_bytes(), saved)
+
+    def test_analyze_retry_means_weight_tasks_and_skip_ungraded_scores(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        data.extend(
+            [
+                {
+                    "task_id": "T002",
+                    "trials": [
+                        {"passed": False, "task_score": 0.0},
+                        {"passed": False, "error": "timeout"},
+                    ],
+                },
+                {
+                    "task_id": "T003",
+                    "error": "timeout",
+                    "trials": [
+                        {"passed": False, "error": "timeout"},
+                        {"passed": False, "error": "timeout"},
+                    ],
+                },
+            ]
+        )
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        metrics = {"trials_per_task": 2, "mean_pass_at_1": 1 / 6, "avg_score": 0.375}
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        self.run_cli(
+            "analyze.py", "-t", str(self.trace_dir), "-o", str(self.output_base)
+        )
+
     def test_analyze_counts_partial_trial_errors_once_per_task(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         data[0]["trials"][1]["error"] = "timeout"
