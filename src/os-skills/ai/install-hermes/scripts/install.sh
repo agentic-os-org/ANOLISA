@@ -1405,7 +1405,7 @@ setup_path() {
     if [ "$HERMES_BIN" -ef "$command_link_dir/hermes" ]; then
         log_info "hermes is already available at $command_link_display_dir/hermes"
     else
-        ln -sf "$HERMES_BIN" "$command_link_dir/hermes"
+        ln -sfn "$HERMES_BIN" "$command_link_dir/hermes"
         log_success "Symlinked hermes → $command_link_display_dir/hermes"
     fi
 
