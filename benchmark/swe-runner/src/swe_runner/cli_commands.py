@@ -126,6 +126,10 @@ def run_instances_command(
         temperature=temperature,
         seed=seed,
     )
+    try:
+        settings.dataset.get_slice()
+    except ValueError as exc:
+        raise CommandUsageError(f"--slice: {exc}") from exc
     setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
     return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
 

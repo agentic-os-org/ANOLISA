@@ -16,6 +16,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from swe_runner.common.models import AgentConfig, DatasetConfig, OutputConfig, Settings
 
 
@@ -108,6 +110,15 @@ class TestDatasetConfig:
         # None -> None
         config = DatasetConfig()
         assert config.get_slice() is None
+
+    @pytest.mark.parametrize("text", ["", "5", "0:2:3", "x:5", "0:x", "-1:5", "0:-1", "5:2"])
+    def test_malformed_dataset_slice_is_rejected(self, text: str) -> None:
+        with pytest.raises(ValueError, match="slice_range"):
+            DatasetConfig(slice_range=text).get_slice()
+
+    @pytest.mark.parametrize("text,expected", [(":", (0, -1)), ("2:2", (2, 2))])
+    def test_full_and_empty_slices_are_explicit(self, text: str, expected: tuple[int, int]) -> None:
+        assert DatasetConfig(slice_range=text).get_slice() == expected
 
 
 class TestOutputConfig:
