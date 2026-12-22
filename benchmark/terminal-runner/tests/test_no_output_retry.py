@@ -579,6 +579,18 @@ def test_json_warning_on_retry_still_recovers_reply_and_session(runner: Any) -> 
     assert commands[2][commands[2].index("--session-id") + 1] == "fixture-session"
 
 
+@pytest.mark.parametrize("value", ["9" * 5000, "[" * 1500 + "]" * 1500])
+@pytest.mark.parametrize("same_stream", [True, False])
+def test_unreadable_log_does_not_discard_valid_reply(runner: Any, value: str, same_stream: bool) -> None:
+    _, reply, _ = _reply("```bash\nprintf ok\n```")
+    log = '{"level":"warn","data":' + value + '}'
+    turn = (0, log + "\n" + reply, "") if same_stream else (0, reply, log)
+    result, calls = _run_loop(runner, [turn, _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert len(calls) == 2
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
+
+
 def test_log_metadata_does_not_hide_commands_or_session(runner: Any) -> None:
     warning = '{"level":"warn","meta":{"retry":1},"message":"retrying"}'
     _, reply, _ = _reply("```bash\nprintf done\n```")
