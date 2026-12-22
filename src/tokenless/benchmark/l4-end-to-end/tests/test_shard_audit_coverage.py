@@ -15,6 +15,57 @@ SCRIPT = (
 )
 
 
+def load_campaign():
+    spec = importlib.util.spec_from_file_location(
+        "campaign", SCRIPT.with_name("analyze_runs.py")
+    )
+    assert spec and spec.loader
+    analysis = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analysis)
+    return analysis
+
+
+@pytest.mark.parametrize(
+    "second, definition, agrees",
+    [
+        ({"disclosed_pct_overall": 50, "instances": 2}, "full path", True),
+        ({"instances": 2, "disclosed_pct_overall": 100}, "full path", False),
+        (None, "full path", False),
+        ({"instances": 2, "disclosed_pct_overall": 50}, "basename", False),
+    ],
+)
+def test_campaign_audit_summary_agreement(tmp_path, second, definition, agrees):
+    analysis = load_campaign()
+    first = {"instances": 2, "disclosed_pct_overall": 50}
+    for index, corpus in enumerate((first, second), 1):
+        host = tmp_path / f"host{index}"
+        host.mkdir()
+        summary = {
+            "named_definition": "full path" if index == 1 else definition,
+            "measured_shard": {"instances": index},
+            "shard_coverage": {"requested": index},
+        }
+        if corpus is not None:
+            summary["all_corpus"] = corpus
+        rows = [
+            {"instance_id": str(i), "in_shard": i <= index, "gold_files_named": 1}
+            for i in (1, 2)
+        ]
+        (host / "prompt_disclosure_audit.json").write_text(
+            json.dumps({"instances": rows, "summary": summary}), encoding="utf-8"
+        )
+
+    for order in (("host1", "host2"), ("host2", "host1")):
+        result = analysis.prompt_guidance(str(tmp_path), {h: h for h in order})
+        report = result["fix_disclosure"]
+        assert report["consistent_across_hosts"] is agrees
+        assert report["all_corpus"] == (first if agrees else None)
+        assert report["measured_shard_by_host"]["host1"] == {"instances": 1}
+        assert report["shard_coverage_by_host"]["host2"] == {"requested": 2}
+        hist = result["named_source_files"]["prompts_by_files_named"]
+        assert (hist is not None) is agrees
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_shard_metrics_require_prompts_and_gold_for_every_requested_id(
     tmp_path: Path, missing: bool
@@ -90,13 +141,7 @@ def test_shard_metrics_require_prompts_and_gold_for_every_requested_id(
             }
         )
     )
-    spec = importlib.util.spec_from_file_location(
-        "campaign", SCRIPT.with_name("analyze_runs.py")
-    )
-    assert spec and spec.loader
-    analysis = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(analysis)
-    report = analysis.prompt_guidance(
+    report = load_campaign().prompt_guidance(
         str(tmp_path), {"host1": "host1", "host2": "host2"}
     )["fix_disclosure"]
     assert report["measured_shard_by_host"] == {
