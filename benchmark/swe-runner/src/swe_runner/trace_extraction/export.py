@@ -89,7 +89,7 @@ def _detail_filenames(instance_ids: Iterable[str]) -> dict[str, str]:
     names: dict[str, str] = {}
     used: set[str] = set()
     next_suffix: dict[str, int] = {}
-    for key in sorted(stems, key=lambda k: (k != stems[k], k)):
+    for key in sorted(stems, key=lambda k: (k != stems[k], len(stems[k]) > limit, k)):
         stem = stems[key]
         # The sanitizer never emits "~", so a suffix cannot claim a plain ID.
         base = stem[:limit]

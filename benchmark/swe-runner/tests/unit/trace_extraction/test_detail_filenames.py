@@ -50,3 +50,11 @@ def test_names_handle_case_aliases_and_full_length_ids():
     assert len({name.casefold() for name in files.values()}) == len(ids)
     assert all(len(name) <= 255 and name.endswith(".csv") for name in files.values())
     assert files == _detail_filenames(reversed(ids))
+
+
+def test_detail_csv_reserves_untruncated_instance_name():
+    exact = "case-" + "a" * 246
+    longer = exact.capitalize() + "-v2"
+    names = _detail_filenames([longer, exact])
+    assert names[exact] == f"{exact}.csv"
+    assert names[longer].casefold() != names[exact].casefold()
