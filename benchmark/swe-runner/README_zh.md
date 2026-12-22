@@ -400,6 +400,11 @@ OpenClaw profile、session 和 sandbox agent。
 `evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
 可以用 `--output` 指向新目录继续评测，再核查旧快照。
 
+复用 `--run-id` 时，请保持数据集和分区不变。如果 SWE-bench 已保存 `run.json`，
+工具会在发布预测前核对解析后的数据集和分区。评测来源不同或元数据无法读取时，
+请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。此检查无法识别
+同一路径或 Hub ID 下的数据集内容变更。
+
 复用 `--run-id` 时，已完成实例的补丁必须保持不变。SWE-bench 会跳过已有
 `report.json` 的实例，因此工具在发布新预测之前，会逐字节比对这些实例的
 `patch.diff` 和本次补丁。如果内容不符或无法核验，请使用新的 `--run-id`

@@ -422,6 +422,12 @@ SHA-256 of the current normalized predictions. If the file has changed,
 published `predictions.normalized.json`. Use a fresh `--output` directory to
 continue while you inspect the old snapshot.
 
+Keep the same dataset and split when reusing `--run-id`. If SWE-bench saved
+`run.json`, the runner checks the resolved dataset and split before publishing
+predictions. Use a fresh ID for a different grading source or unreadable
+metadata. Older runs without `run.json` still use the per-instance checks.
+This does not detect changes to a dataset at the same path or Hub ID.
+
 When reusing `--run-id`, keep the same patch for each completed instance.
 SWE-bench skips instances with a saved `report.json`. Before publishing new
 predictions, the runner compares each such instance's `patch.diff` with the
