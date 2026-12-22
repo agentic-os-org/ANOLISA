@@ -246,6 +246,65 @@ def test_overlapping_id_does_not_guess_between_calls(
     ] == [({"n": 0}, 500, ""), ({"n": 1}, 500, "")]
 
 
+@pytest.mark.parametrize(
+    "reply, status, body",
+    [
+        ("success", 200, "mail"),
+        ("error", 500, "unavailable"),
+        ("missing", 500, ""),
+        ("unnamed", 200, "mail"),
+    ],
+)
+def test_late_reply_after_sequential_id_reuse(
+    tmp_path: Path, reply: str, status: int, body: str
+) -> None:
+    listing = {"type": "toolCall", "id": "x", "name": "list", "arguments": {}}
+    read = dict(listing, name="lookup")
+    old = _message("toolResult", [{"type": "text", "text": "inbox"}], 1)
+    old["message"].update(toolCallId="x", toolName="list")
+    rows = [
+        _message("assistant", [listing], 0),
+        old,
+        _message("assistant", [read], 2),
+        old,
+    ]
+    if reply != "missing":
+        actual = _message("toolResult", [{"type": "text", "text": body}], 3)
+        actual["message"].update(toolCallId="x", isError=reply == "error")
+        if reply != "unnamed":
+            actual["message"]["toolName"] = "lookup"
+        rows.append(actual)
+
+    events, meta = _convert(tmp_path, rows)
+    assert len([e for e in events if e["type"] == "message"]) == len(rows)
+    assert meta["tool_dispatches"] == 2
+    assert [
+        (e["tool_name"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [("list", 200, "inbox"), ("lookup", status, body)]
+
+
+def test_late_reply_does_not_block_same_tool_reuse(tmp_path: Path) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    first = _message("toolResult", [{"type": "text", "text": "one"}], 1)
+    second = _message("toolResult", [{"type": "text", "text": "two"}], 3)
+    for reply in (first, second):
+        reply["message"].update(toolCallId="x", toolName="lookup")
+    rows = [
+        _message("assistant", [call], 0),
+        first,
+        first,
+        _message("assistant", [call], 2),
+        second,
+    ]
+    events, _ = _convert(tmp_path, rows)
+    assert [e["response_body"] for e in events if e["type"] == "tool_dispatch"] == [
+        "one",
+        "two",
+    ]
+
+
 def test_sequential_id_reuse_still_matches_unnamed_replies(tmp_path: Path) -> None:
     rows = []
     for i, name in enumerate(["list", "lookup"]):

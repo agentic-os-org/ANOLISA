@@ -289,7 +289,9 @@ If several calls are still waiting for a result under the same ID, the
 converter keeps each attempt. A reply must name exactly one of those tools
 to count toward its dispatch. Ambiguous replies remain in the conversation
 without crediting an attempt. Once all calls for that ID finish, the ID
-can be reused without a tool name in the reply.
+can be reused without a tool name in the reply. If a late reply explicitly
+names a previous tool for that ID, it stays in the conversation but cannot
+answer a different tool that now uses the ID.
 
 For each converted trial, `batch_results.json` retains the input and output token
 counts recorded in the trace, including measured zeros. A failed regrade does

@@ -147,21 +147,32 @@ def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
 
 
 class _PendingCalls:
-    """Outstanding attempts sharing one OpenClaw call ID."""
+    """Match replies across successive uses of one OpenClaw call ID."""
 
     def __init__(self) -> None:
         self.by_name: dict[str, list[dict[str, Any]]] = {}
+        self.completed: set[str] = set()
         self.overlapping = False
 
     def add(self, call: dict[str, Any]) -> None:
-        if self.by_name:
-            self.overlapping = True
+        self.overlapping = bool(self.by_name)
         self.by_name.setdefault(call["name"], []).append(call)
 
     def take(self, name: object) -> dict[str, Any] | None:
+        if not self.by_name:
+            return None
         if not self.overlapping:
-            # A single call needs only its ID. Older results may omit toolName.
-            name = next(iter(self.by_name))
+            # A late reply naming a previous tool cannot answer the new one.
+            # Older results without toolName still match by ID alone.
+            current = next(iter(self.by_name))
+            if (
+                isinstance(name, str)
+                and name
+                and name != current
+                and name in self.completed
+            ):
+                return None
+            name = current
         elif not isinstance(name, str) or not name:
             return None
 
@@ -171,6 +182,7 @@ class _PendingCalls:
         if not matches or len(matches) != 1:
             return None
         del self.by_name[name]
+        self.completed.add(name)
         return matches[0]
 
 
@@ -735,8 +747,6 @@ def convert_session_to_trace(
             tool_call_id = msg.get("toolCallId", "")
             pending = tool_call_map.get(tool_call_id)
             tc_info = pending.take(msg.get("toolName", "")) if pending else None
-            if pending and not pending.by_name:
-                del tool_call_map[tool_call_id]
             call_name = tc_info["name"] if tc_info else ""
             mock_error = _mock_error_status(msg.get("details"), call_name)
             is_error = msg.get("isError", False) or mock_error is not None
