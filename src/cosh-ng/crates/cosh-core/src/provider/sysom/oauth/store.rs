@@ -528,7 +528,10 @@ impl OAuthStore {
             starting_sha256: state_digest(starting, &salt)?,
             candidate_sha256: state_digest(&next, &salt)?,
         })?;
-        self.backend.set(&candidate, refresh_token)?;
+        if let Err(error) = self.backend.set(&candidate, refresh_token) {
+            let _ = self.backend.delete(&candidate);
+            return Err(error);
+        }
         let result = (|| {
             let _config_guard = if let Some(grant) = confirmed.as_ref() {
                 let guard = crate::config_file::lock(&self.dir, false)
@@ -981,6 +984,7 @@ mod tests {
         slots: Mutex<std::collections::HashMap<String, String>>,
         log: Mutex<Vec<String>>,
         fail_set: std::sync::atomic::AtomicBool,
+        fail_set_after_write: std::sync::atomic::AtomicBool,
     }
 
     impl OAuthSecretBackend for MemoryBackend {
@@ -993,6 +997,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(slot.to_owned(), refresh_token.to_owned());
+            if self
+                .fail_set_after_write
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(OAuthError::SecretStoreUnavailable);
+            }
             Ok(())
         }
         fn get(&self, slot: &str) -> Result<Option<String>, OAuthError> {
@@ -1294,6 +1304,38 @@ mod tests {
                 .client_id,
             "client-1"
         );
+    }
+
+    #[test]
+    fn failed_set_after_partial_write_cleans_the_candidate_slot() {
+        let (_dir, backend, store) = store();
+        let starting = store.read_state().unwrap();
+        store
+            .commit_login(&starting, "client-1", "refresh-1", None)
+            .unwrap();
+        backend
+            .fail_set_after_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let current = store.read_state().unwrap();
+        assert_eq!(
+            store
+                .commit_login(&current, "client-2", "refresh-2", None)
+                .unwrap_err(),
+            OAuthError::SecretStoreUnavailable
+        );
+        assert_eq!(
+            backend.slots.lock().unwrap().len(),
+            1,
+            "candidate slot leaked after a partial write"
+        );
+        assert_eq!(store.read_state().unwrap(), current);
+        assert_eq!(
+            store.load_refresh(1).unwrap().as_deref(),
+            Some("refresh-1")
+        );
+        let log = backend.log.lock().unwrap();
+        let set = &log[log.len() - 2];
+        assert_eq!(log.last().unwrap(), &format!("delete:{}", &set["set:".len()..]));
     }
 
     #[test]
