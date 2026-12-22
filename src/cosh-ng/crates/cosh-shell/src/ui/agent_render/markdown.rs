@@ -514,3 +514,36 @@ pub(super) fn is_closing_code_fence(line: &str, opening_len: usize) -> bool {
     let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
     backticks >= opening_len && trimmed[backticks..].trim().is_empty()
 }
+
+pub(super) fn markdown_fence_state(text: &str) -> (bool, Option<usize>) {
+    let mut open_len: Option<usize> = None;
+    let mut offset = 0usize;
+    let mut prev_ended_with_newline = false;
+    let mut last_blank_split = None;
+
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let next_offset = offset + chunk.len();
+
+        match open_len {
+            None => {
+                if let Some((len, _)) = code_fence_opening(line) {
+                    open_len = Some(len);
+                } else if prev_ended_with_newline && line.is_empty() && chunk.ends_with('\n') {
+                    last_blank_split = Some(next_offset);
+                }
+            }
+            Some(len) => {
+                if is_closing_code_fence(line, len) {
+                    open_len = None;
+                }
+            }
+        }
+
+        prev_ended_with_newline = chunk.ends_with('\n');
+        offset = next_offset;
+    }
+
+    (open_len.is_some(), last_blank_split)
+}
