@@ -402,29 +402,78 @@ fn extract_error_recovery(
             continue;
         }
 
-        // Look for a successful retry within next 3 entries
+        // Look for a successful follow-up within next 3 entries. Only a
+        // same-tool retry (and matching non-empty path for path-scoped file
+        // operations) counts as genuinely recovered; keep scanning past an
+        // unrelated success so a later matching retry is still recognized,
+        // and fall back to Partial / 0.7 if only an unrelated step succeeded.
+        let mut first_partial: Option<usize> = None;
+        let mut matched: Option<usize> = None;
         for j in (i + 1)..(i + 4).min(entries.len()) {
-            if entries[j].ok {
-                let chain = vec![make_step(1, &entries[i]), make_step(2, &entries[j])];
-                let trigger = format!("error recovery: {}", entries[i].tool);
-                let duration = duration_between(&entries[i].ts, &entries[j].ts);
-                episodes.push(SpannedEpisode::new(
-                    Episode::new(
-                        session_id,
-                        trigger,
-                        chain,
-                        EpisodeOutcome::Recovered,
-                        1,
-                        duration,
-                    ),
-                    vec![i, j],
-                ));
+            if !entries[j].ok {
+                continue;
+            }
+            if is_matching_recovery(&entries[i], &entries[j]) {
+                matched = Some(j);
                 break;
             }
+            first_partial.get_or_insert(j);
+        }
+        if let Some((j, outcome)) = matched
+            .map(|j| (j, EpisodeOutcome::Recovered))
+            .or_else(|| first_partial.map(|j| (j, EpisodeOutcome::Partial)))
+        {
+            let chain = vec![make_step(1, &entries[i]), make_step(2, &entries[j])];
+            let trigger = format!("error recovery: {}", entries[i].tool);
+            let duration = duration_between(&entries[i].ts, &entries[j].ts);
+            episodes.push(SpannedEpisode::new(
+                Episode::new(session_id, trigger, chain, outcome, 1, duration),
+                vec![i, j],
+            ));
         }
     }
 
     episodes
+}
+
+/// Whether `succeeded` genuinely retries the same failed operation. Path- and
+/// query-scoped tools require a matching non-empty target (and unsanitized
+/// query text for search tools, since length markers collide across queries).
+/// `mem_grep` logs only the directory without its pattern, so it cannot verify
+/// query identity and is treated as partial. `mem_diff` logs both operands
+/// unambiguously via `audit::diff_audit_path` on both failure and success, so
+/// exact equality identifies a retry of the same pair.
+fn is_matching_recovery(failed: &OwnedAuditEntry, succeeded: &OwnedAuditEntry) -> bool {
+    if succeeded.tool != failed.tool {
+        return false;
+    }
+    if failed.tool == "mem_grep" {
+        return false;
+    }
+    let query_scoped = matches!(failed.tool.as_str(), "mem_search" | "memory_search");
+    let path_scoped = query_scoped
+        || matches!(
+            failed.tool.as_str(),
+            "mem_edit"
+                | "mem_write"
+                | "mem_append"
+                | "mem_delete"
+                | "mem_remove"
+                | "mem_promote"
+                | "mem_mkdir"
+                | "mem_revert"
+                | "mem_read"
+                | "mem_diff"
+                | "mem_list"
+                | "mem_snapshot_restore"
+        );
+    if !path_scoped {
+        return true;
+    }
+    if failed.path.is_empty() || succeeded.path != failed.path {
+        return false;
+    }
+    !(query_scoped && crate::audit::is_sanitized_query_path(&failed.path))
 }
 
 // ── Pattern 4: General Task Chains ────────────────────────────────
@@ -761,6 +810,212 @@ mod tests {
             vec![0, 1, 2],
             "the episode retains the source read, the scratch write and the promote"
         );
+    }
+
+    #[test]
+    fn failed_edit_followed_by_read_is_partial_not_recovered() {
+        let entries = vec![
+            make_entry("mem_write", "notes/ev.md", true, None, Some(22)),
+            make_entry(
+                "mem_edit",
+                "notes/ev.md",
+                false,
+                Some("invalid argument: old_str not found in 'notes/ev.md'"),
+                None,
+            ),
+            make_entry("mem_read", "notes/ev.md", true, None, Some(22)),
+        ];
+        let episodes = extract_episodes(&entries, "test-sid", 3, 10);
+        let recovery = episodes
+            .iter()
+            .find(|e| e.trigger == "error recovery: mem_edit")
+            .expect("error recovery episode must be extracted");
+        assert_eq!(recovery.outcome, EpisodeOutcome::Partial);
+        assert_eq!(recovery.to_fact().confidence, 0.7);
+    }
+
+    #[test]
+    fn failed_edit_followed_by_different_path_edit_is_partial() {
+        let entries = vec![
+            make_entry(
+                "mem_edit",
+                "notes/a.md",
+                false,
+                Some("old_str not found"),
+                None,
+            ),
+            make_entry("mem_edit", "notes/b.md", true, None, Some(10)),
+        ];
+        let episodes = extract_error_recovery(&entries, "test-sid", usize::MAX);
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].episode.outcome, EpisodeOutcome::Partial);
+        assert_eq!(episodes[0].episode.to_fact().confidence, 0.7);
+    }
+
+    #[test]
+    fn failed_edit_retried_on_same_path_stays_recovered() {
+        let entries = vec![
+            make_entry(
+                "mem_edit",
+                "notes/ev.md",
+                false,
+                Some("old_str not found"),
+                None,
+            ),
+            make_entry("mem_edit", "notes/ev.md", true, None, Some(10)),
+        ];
+        let episodes = extract_error_recovery(&entries, "test-sid", usize::MAX);
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].episode.outcome, EpisodeOutcome::Recovered);
+        assert_eq!(episodes[0].episode.to_fact().confidence, 0.9);
+    }
+
+    #[test]
+    fn failed_edit_with_intervening_read_still_matches_later_same_path_retry() {
+        let entries = vec![
+            make_entry(
+                "mem_edit",
+                "notes/ev.md",
+                false,
+                Some("old_str not found"),
+                None,
+            ),
+            make_entry("mem_read", "notes/ev.md", true, None, Some(22)),
+            make_entry("mem_edit", "notes/ev.md", true, None, Some(10)),
+        ];
+        let episodes = extract_error_recovery(&entries, "test-sid", usize::MAX);
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].indices, vec![0, 2]);
+        assert_eq!(episodes[0].episode.outcome, EpisodeOutcome::Recovered);
+        assert_eq!(episodes[0].episode.to_fact().confidence, 0.9);
+    }
+
+    #[test]
+    fn failed_read_and_empty_path_edit_do_not_falsely_recover() {
+        let read_entries = vec![
+            make_entry("mem_read", "notes/a.md", false, Some("not found"), None),
+            make_entry("mem_read", "notes/b.md", true, None, Some(10)),
+        ];
+        let read_eps = extract_error_recovery(&read_entries, "test-sid", usize::MAX);
+        assert_eq!(read_eps.len(), 1);
+        assert_eq!(read_eps[0].episode.outcome, EpisodeOutcome::Partial);
+        assert_eq!(read_eps[0].episode.to_fact().confidence, 0.7);
+
+        let empty_entries = vec![
+            make_entry("mem_edit", "", false, Some("invalid argument"), None),
+            make_entry("mem_edit", "", true, None, Some(10)),
+        ];
+        let empty_eps = extract_error_recovery(&empty_entries, "test-sid", usize::MAX);
+        assert_eq!(empty_eps.len(), 1);
+        assert_eq!(empty_eps[0].episode.outcome, EpisodeOutcome::Partial);
+        assert_eq!(empty_eps[0].episode.to_fact().confidence, 0.7);
+    }
+
+    #[test]
+    fn search_diff_and_snapshot_retries_require_matching_unsanitized_identity() {
+        let changed_query = vec![
+            make_entry("memory_search", "bm25:alpha", false, Some("error"), None),
+            make_entry("memory_search", "bm25:beta", true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&changed_query, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Partial);
+
+        let sanitized = crate::audit::sanitized_query_path("bm25", "alpha");
+        let sanitized_query = vec![
+            make_entry("memory_search", &sanitized, false, Some("error"), None),
+            make_entry("memory_search", &sanitized, true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&sanitized_query, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Partial);
+
+        let same_query = vec![
+            make_entry("memory_search", "bm25:alpha", false, Some("error"), None),
+            make_entry("memory_search", "bm25:alpha", true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&same_query, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Recovered);
+
+        let grep_same_dir = vec![
+            make_entry("mem_grep", "notes", false, Some("error"), None),
+            make_entry("mem_grep", "notes", true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&grep_same_dir, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Partial);
+        assert_eq!(eps[0].episode.to_fact().confidence, 0.7);
+
+        let pair_ab = crate::audit::diff_audit_path("notes/a.md", "notes/b.md");
+        let pair_ac = crate::audit::diff_audit_path("notes/a.md", "notes/c.md");
+        let pair_ba = crate::audit::diff_audit_path("notes/b.md", "notes/a.md");
+        let pair_delim = crate::audit::diff_audit_path("notes/a.md", "notes/original <-> final.md");
+        let pair_coll1 = crate::audit::diff_audit_path("notes/a", "b <-> c");
+        let pair_coll2 = crate::audit::diff_audit_path("notes/a <-> b", "c");
+
+        let diff_same_pair = vec![
+            make_entry("mem_diff", &pair_ab, false, Some("error"), None),
+            make_entry("mem_diff", &pair_ab, true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&diff_same_pair, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Recovered);
+        assert_eq!(eps[0].episode.to_fact().confidence, 0.9);
+
+        let diff_shared_operand_still_failing = vec![
+            make_entry("mem_diff", &pair_ab, false, Some("error"), None),
+            make_entry("mem_diff", &pair_ac, true, None, Some(10)),
+            make_entry("mem_diff", &pair_ab, false, Some("error"), None),
+        ];
+        let eps =
+            extract_error_recovery(&diff_shared_operand_still_failing, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Partial);
+        assert_eq!(eps[0].episode.to_fact().confidence, 0.7);
+
+        let diff_shared_operand_then_retry = vec![
+            make_entry("mem_diff", &pair_ab, false, Some("error"), None),
+            make_entry("mem_diff", &pair_ac, true, None, Some(10)),
+            make_entry("mem_diff", &pair_ab, true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&diff_shared_operand_then_retry, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Recovered);
+        assert_eq!(eps[0].episode.to_fact().confidence, 0.9);
+        assert_eq!(eps[0].indices, vec![0, 2]);
+
+        let diff_swapped_pair = vec![
+            make_entry("mem_diff", &pair_ab, false, Some("error"), None),
+            make_entry("mem_diff", &pair_ba, true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&diff_swapped_pair, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Partial);
+        assert_eq!(eps[0].episode.to_fact().confidence, 0.7);
+
+        let diff_delim_in_filename = vec![
+            make_entry("mem_diff", &pair_delim, false, Some("error"), None),
+            make_entry("mem_diff", &pair_delim, true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&diff_delim_in_filename, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Recovered);
+        assert_eq!(eps[0].episode.to_fact().confidence, 0.9);
+
+        let diff_delim_collision = vec![
+            make_entry("mem_diff", &pair_coll1, false, Some("error"), None),
+            make_entry("mem_diff", &pair_coll2, true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&diff_delim_collision, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Partial);
+        assert_eq!(eps[0].episode.to_fact().confidence, 0.7);
+
+        let diff_empty_path = vec![
+            make_entry("mem_diff", "", false, Some("error"), None),
+            make_entry("mem_diff", "", true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&diff_empty_path, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Partial);
+        assert_eq!(eps[0].episode.to_fact().confidence, 0.7);
+
+        let snap_other = vec![
+            make_entry("mem_snapshot_restore", "snap-1", false, Some("error"), None),
+            make_entry("mem_snapshot_restore", "snap-2", true, None, Some(10)),
+        ];
+        let eps = extract_error_recovery(&snap_other, "test-sid", usize::MAX);
+        assert_eq!(eps[0].episode.outcome, EpisodeOutcome::Partial);
     }
 
     #[test]
