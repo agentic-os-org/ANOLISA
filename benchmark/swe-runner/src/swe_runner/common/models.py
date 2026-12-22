@@ -123,6 +123,7 @@ class AgentConfig(BaseModel):
         default=None,
         ge=0.0,
         le=2.0,
+        allow_inf_nan=False,
         description="Sampling temperature override; None keeps the agent harness default",
     )
     seed: int | None = Field(
