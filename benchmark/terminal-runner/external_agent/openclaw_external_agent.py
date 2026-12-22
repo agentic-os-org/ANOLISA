@@ -478,12 +478,20 @@ def _has_reply_fields(reply: dict[str, Any] | None) -> bool:
     if not reply:
         return False
     meta = _dict_or_empty(reply.get("meta"))
-    return isinstance(reply.get("payloads"), list) or any(
-        key in meta for key in (
-            "finalAssistantVisibleText", "finalAssistantRawText",
-            "toolCalls", "tool_calls",
-        )
-    )
+    payloads = reply.get("payloads")
+    if isinstance(payloads, list) and (
+        _turn_failed(reply) or any(isinstance(item, dict) and item for item in payloads)
+    ):
+        return True
+    for key in ("finalAssistantVisibleText", "finalAssistantRawText"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return True
+    for key in ("toolCalls", "tool_calls"):
+        calls = meta.get(key)
+        if isinstance(calls, list) and any(isinstance(call, dict) and call for call in calls):
+            return True
+    return False
 
 
 def _turn_failed(reply: dict[str, Any] | None) -> bool:
