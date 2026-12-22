@@ -561,7 +561,7 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
     return ok
 
 
-_RUNTIME_VARIABLE = r"\$(?:\w+|\{[^}]+\})"
+_RUNTIME_VARIABLE = r"\$(?:[0-9A-Za-z_]+|\{[^}]+\})"
 _FORBIDDEN_DOMAIN_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
 _BRACKETED_HOSTPORT = re.compile(r"\[([^\[\]%]+)\](?::([0-9]*))?")
 
@@ -599,13 +599,19 @@ def _valid_remote_address(value: str) -> bool:
     if re.search(r"[\x00-\x1f\x7f]", value):
         return False
 
-    # Copilot Shell expands $VAR and ${VAR} at runtime. A variable can
-    # supply the entire URL. Use stand-ins for host and port variables so
-    # a placeholder in a query cannot hide a malformed literal address.
+    # Copilot Shell expands $VAR and ${VAR} at runtime. Substitute a stand-in
+    # for a leading variable (scheme before ://, origin otherwise) and for
+    # host/port variables so a placeholder cannot hide a malformed literal
+    # address.
     value = value.strip()
     variable = _RUNTIME_VARIABLE
-    if re.match(variable, value):
-        return True
+    leading = re.match(variable, value)
+    if leading:
+        suffix = value[leading.end():]
+        if suffix.startswith("://"):
+            value = "https" + suffix
+        else:
+            value = "https://example" + suffix
     value = re.sub(r"\[" + variable + r"\]", "[::1]", value)
     value = re.sub(variable, "1", value)
 
@@ -629,8 +635,12 @@ def _has_invalid_ipv4_host(value: str) -> bool:
     octal and hexadecimal forms such as 127.1 are valid. Hosts with runtime
     variables or non-ASCII characters are left to the runtime.
     """
+    text = value.strip()
+    leading = re.match(_RUNTIME_VARIABLE, text)
+    if leading and text[leading.end():].startswith("://"):
+        text = "https" + text[leading.end():]
     try:
-        parts = urlsplit(re.sub(_RUNTIME_VARIABLE, "$", value.strip()))
+        parts = urlsplit(re.sub(_RUNTIME_VARIABLE, "$", text))
         host = parts.hostname or ""
     except ValueError:
         return False
