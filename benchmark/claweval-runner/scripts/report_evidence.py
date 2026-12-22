@@ -125,6 +125,8 @@ def load_grading_result(
     trace_id = missing
     with open(trace_path, encoding="utf-8") as file:
         for number, line in enumerate(file, 1):
+            if not line.strip():
+                continue
             event = json.loads(line)
             if not isinstance(event, dict):
                 continue

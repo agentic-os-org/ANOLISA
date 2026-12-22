@@ -91,6 +91,32 @@ REPO_DIR = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from report_configuration import resolve_report_configuration  # noqa: E402
 
+def _write_text_atomic(path: Path | str, content: str, *, newline: str | None = None) -> None:
+    """Publish UTF-8 text through a sibling temporary file without truncating prior output."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
 # ── Config loading ──────────────────────────────────────────────────────────
 
 
@@ -237,8 +263,10 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             )
             report["failure_classification"] = classification
 
-        with out_path.open("w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
+        _write_text_atomic(
+            out_path,
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        )
 
         record_outcome(i, report["status"])
 
@@ -542,8 +570,10 @@ Examples:
     try:
         with open(batch_results_path, encoding="utf-8") as f:
             data = json.load(f, object_pairs_hook=unique_batch_fields)
+        if not isinstance(data, list):
+            raise ValueError("must contain a JSON array")
         validate_pass_flags(data)
-    except ValueError as error:
+    except (OSError, UnicodeDecodeError, ValueError) as error:
         sys.exit(f"Error: batch_results.json: {error}")
 
     batch_summary_src = Path(trace_dir) / "batch_summary.json"
@@ -613,16 +643,19 @@ Examples:
     # Build structured JSON for AI consumption
     structured = build_structured_data(data, reports, trace_name)
 
-    # Save all formats
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    # Save all formats atomically in UTF-8
     txt_path = os.path.join(output_dir, "summary.txt")
     csv_path = os.path.join(output_dir, "summary.csv")
     json_path = os.path.join(output_dir, "report.json")
-    with open(txt_path, "w", encoding="utf-8") as f:
-        f.write(summary_text)
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        f.write(summary_csv)
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(structured, f, indent=2, ensure_ascii=False)
+    _write_text_atomic(txt_path, summary_text)
+    _write_text_atomic(csv_path, summary_csv, newline="")
+    _write_text_atomic(
+        json_path,
+        json.dumps(structured, indent=2, ensure_ascii=False) + "\n",
+    )
 
     # The output base can be the parent of the trace directory.
     if summary_bytes is not None and (
