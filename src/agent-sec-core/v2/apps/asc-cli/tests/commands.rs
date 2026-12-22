@@ -257,6 +257,67 @@ fn scan_code_reads_a_file_source_and_rejects_conflicting_channels() {
 }
 
 #[test]
+fn scan_code_rejects_sources_whose_encoded_request_exceeds_the_frame() {
+    let directory = tempfile::tempdir().expect("create the temporary directory");
+    let scan = |path: &std::path::Path| {
+        Cli::parse_from([
+            "agent-sec-cli",
+            "--socket",
+            "/run/asc.sock",
+            "scan-code",
+            "--code-file",
+            path.to_str().expect("utf-8 path"),
+        ])
+        .unwrap()
+    };
+
+    // The frame admits the encoded request, not the raw source. A source that
+    // only reaches the limit once the envelope and JSON escaping are counted
+    // must fail locally with the same documented message, never at transport.
+    let exact = directory.path().join("exact.py");
+    std::fs::write(&exact, vec![b'a'; asc_daemon_client::MAX_FRAME_BYTES])
+        .expect("write the exact-size file");
+    assert!(matches!(
+        scan(&exact).request(),
+        Err(InputError::CodeTooLarge)
+    ));
+
+    let escaped = directory.path().join("escaped.py");
+    std::fs::write(&escaped, vec![b'"'; 2_400_000]).expect("write the escaped file");
+    assert!(matches!(
+        scan(&escaped).request(),
+        Err(InputError::CodeTooLarge)
+    ));
+
+    // The largest source whose encoded request still fits is delivered, and
+    // one more byte is the first rejected size.
+    let probe = directory.path().join("probe.py");
+    std::fs::write(&probe, b"a").expect("write the probe file");
+    let request = scan(&probe).request().expect("build the probe request");
+    assert_eq!(
+        serde_json::to_value(&request).expect("encode the probe request"),
+        json!({
+            "method": "action.code_scan",
+            "params": {"code": "a", "language": "bash", "rules": null, "mode": "regex"},
+        })
+    );
+    let mut payload = serde_json::to_vec(&request).expect("encode the probe request");
+    payload.push(b'\n');
+    // The transport measures the serialized request plus its frame newline.
+    // Removing the probe's one source byte leaves the fixed encoded cost.
+    let overhead = payload.len() - 1;
+    let fitting = asc_daemon_client::MAX_FRAME_BYTES - overhead;
+    let largest = directory.path().join("largest.py");
+    std::fs::write(&largest, vec![b'a'; fitting]).expect("write the largest file");
+    assert!(scan(&largest).request().is_ok());
+    std::fs::write(&largest, vec![b'a'; fitting + 1]).expect("write one byte more");
+    assert!(matches!(
+        scan(&largest).request(),
+        Err(InputError::CodeTooLarge)
+    ));
+}
+
+#[test]
 fn invalid_and_ambiguous_options_are_usage_errors() {
     let cases = [
         vec!["policy", "get", "--policy-id", "p"],

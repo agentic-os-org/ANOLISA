@@ -422,7 +422,7 @@ pub enum InputError {
     /// The scan-code source file or stdin is not valid UTF-8.
     #[error("scan-code input must be valid UTF-8")]
     CodeUtf8,
-    /// The scan-code source file or stdin exceeds the daemon business frame.
+    /// The encoded scan-code request exceeds the daemon business frame.
     #[error("scan-code input exceeds the 4 MiB business frame limit")]
     CodeTooLarge,
     /// `--code` was combined with a second source channel.
