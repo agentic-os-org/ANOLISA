@@ -31,6 +31,16 @@ const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /** The ws-ckpt CLI binary name. */
 const WS_CKPT_BIN = "ws-ckpt";
 
+/**
+ * Usage error synthesized when neither an explicit workspace nor a
+ * configured default exists. The daemon is never queried in this case,
+ * so consumers must report it as a configuration problem, not a
+ * connectivity failure. Exported so the config view quotes the exact
+ * same guidance the update path surfaces via stderr.
+ */
+export const NO_WORKSPACE_SPECIFIED_MSG =
+  "No workspace specified: pass workspace explicitly or set plugins.entries.ws-ckpt.config.workspace.";
+
 function pushOption(args: string[], flag: string, value: string): void {
   // Attach leading-dash values (e.g. "-dir", "--help", "-V", "-1") to their
   // flag with "=" so clap always binds them as the option's value instead of
@@ -335,8 +345,7 @@ export class CommandExecutor {
       return {
         exitCode: 2,
         stdout: "",
-        stderr:
-          "No workspace specified: pass workspace explicitly or set plugins.entries.ws-ckpt.config.workspace.",
+        stderr: NO_WORKSPACE_SPECIFIED_MSG,
       };
     }
     const args = ["config"];
