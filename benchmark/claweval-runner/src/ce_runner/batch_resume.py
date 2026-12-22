@@ -79,7 +79,8 @@ def validate_resume_args(resume_from: str | None, retry_failed: bool) -> str | N
         return None
     if not isinstance(resume_from, str) or not resume_from.strip():
         raise ValueError("--resume-from must be a non-empty directory path")
-    candidate = Path(resume_from.strip())
+    # Whitespace can distinguish two different checkpoint directories.
+    candidate = Path(resume_from)
     if not candidate.exists():
         raise ValueError(f"Resume directory not found: {resume_from}")
     if not candidate.is_dir():

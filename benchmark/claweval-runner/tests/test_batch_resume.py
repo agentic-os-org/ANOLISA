@@ -102,6 +102,33 @@ def test_validate_resume_args_rejects_standalone_retry_failed() -> None:
         batch_resume.validate_resume_args(None, True)
 
 
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_resume_uses_the_exact_directory_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_failed: bool) -> None:
+    monkeypatch.chdir(tmp_path)
+    other = tmp_path / "batch"
+    other.mkdir()
+    requested = tmp_path / " batch"
+    requested.mkdir()
+
+    for folder, task in ((other, "T001"), (requested, "T002")):
+        batch_resume.write_batch_checkpoint(
+            folder,
+            [_trial_entry(task, 1)],
+            task_meta={"T001": {}, "T002": {}},
+            trials_per_task=1,
+            chunk_size=2,
+            n_chunks=1,
+        )
+
+    selected = batch_resume.validate_resume_args(" batch", retry_failed)
+    assert selected is not None
+    retained, _ = batch_resume.load_resume_state(selected, ["T001", "T002"], trials=1, retry_failed=retry_failed)
+    assert [entry["task_id"] for entry in retained] == ["T002"]
+    assert selected == str(requested.resolve())
+    with pytest.raises(ValueError, match="not found"):
+        batch_resume.validate_resume_args("  batch", retry_failed)
+
+
 def test_validate_resume_args_rejects_blank_missing_or_file_path(tmp_path: Path) -> None:
     assert batch_resume.validate_resume_args(None, False) is None
 
