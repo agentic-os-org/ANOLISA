@@ -38,7 +38,7 @@ import yaml
 from ._common import (OPENCLAW_CONFIG, _REPO_DIR, attach_log_file,
                        detach_log_file, is_sandbox_task, load_config,
                        load_task_yaml, log, make_trace_dir,
-                       require_valid_config)
+                       require_valid_config, task_agent_id)
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
     atomic_write_json,
@@ -108,6 +108,21 @@ def _collect_task_inputs(
             "difficulty": task.get("difficulty", "") or "",
         }
     return task_yamls, directory_map, metadata
+
+
+def _validate_chunk_worker_ids(
+    chunk_tasks: list[str], yaml_to_task_id: dict[str, str]
+) -> None:
+    """Reject worker-ID collisions among tasks registered in one chunk."""
+    seen_worker_ids: dict[str, str] = {}
+    for task_yaml in chunk_tasks:
+        worker_id = task_agent_id(yaml_to_task_id[task_yaml].strip())
+        if worker_id in seen_worker_ids:
+            raise ValueError(
+                f"Duplicate ClawEval worker ID {worker_id!r}: "
+                f"{seen_worker_ids[worker_id]} and {task_yaml}"
+            )
+        seen_worker_ids[worker_id] = task_yaml
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -299,6 +314,19 @@ def _run_batch(
         ty for ty in task_yamls_unique if pending_trials_by_task.get(yaml_to_task_id[ty])
     ]
     pending_task_dirs = [task_yaml_map[ty] for ty in pending_task_yamls]
+
+    # Only tasks registered together share a gateway config. Completed
+    # historical tasks stay in the selection, and chunks that are no longer
+    # pending must not fail a resume or --retry-failed before checkpoint load.
+    try:
+        for chunk_start in range(0, len(pending_task_yamls), chunk_size):
+            _validate_chunk_worker_ids(
+                pending_task_yamls[chunk_start : chunk_start + chunk_size],
+                yaml_to_task_id,
+            )
+    except ValueError as error:
+        log(f"[ERROR] Invalid batch task inputs: {error}")
+        sys.exit(1)
 
     # Check gateway only when there is pending work to execute
     gateway_port = None
