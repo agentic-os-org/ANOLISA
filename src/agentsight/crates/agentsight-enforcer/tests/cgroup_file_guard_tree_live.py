@@ -83,9 +83,10 @@ try:
     value = actors[1].command({'action': 'read', 'file': 'tree/new.txt'})
     record('unregistered_container_allows', value, value.get('ok') is True)
     invalid = json.loads(json.dumps(policy))
-    invalid['targets'][0]['exclusions'][0]['kind'] = 'exact_entry'
+    invalid['targets'][0].update(path='/tree/new.txt', kind='exact_file')
     value = loader.command({'action': 'apply_structured', 'name': 'a', 'expected': 1, 'view': str(base), 'policy': invalid})
-    record('unsupported_exclusion_keeps_old', value, value.get('ok') is False)
+    record('exact_file_exclusion_keeps_old', value,
+           value.get('ok') is False and 'exact target exclusions unsupported' in value.get('error', ''))
     value = actors[0].command({'action': 'read', 'file': 'tree/new.txt'})
     record('old_tree_still_blocks', value, value.get('errno') == 1)
     value = loader.command({'action': 'detach', 'name': 'a', 'expected': 1})
