@@ -678,6 +678,11 @@ class OpenClawExternalAgent(BaseAgent):
 
         await self._validate_docker_container(container_id)
         await self._setup_container_info(container_id)
+        # Harbor exec() uses the task workdir when no explicit cwd is
+        # supplied. It can differ from the image's Config.WorkingDir.
+        workdir = getattr(getattr(environment, "task_env_config", None), "workdir", None)
+        if isinstance(workdir, str) and workdir:
+            self._harbor_workdir = workdir
 
     async def run(
         self,
