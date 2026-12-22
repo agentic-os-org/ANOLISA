@@ -134,8 +134,9 @@ def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
 class _TrialJudge:
     """Remember a failed evaluation even if the task grader catches it."""
 
-    def __init__(self, judge: LLMJudge) -> None:
+    def __init__(self, judge: LLMJudge, *, requires_reference: bool) -> None:
         self._judge = judge
+        self._requires_reference = requires_reference
         self.failed_method: str | None = None
 
     def __getattr__(self, name: str) -> Any:
@@ -145,6 +146,15 @@ class _TrialJudge:
 
         def checked(*args: Any, **kwargs: Any) -> Any:
             try:
+                if name == "evaluate_visual" and self._requires_reference:
+                    refs = kwargs.get(
+                        "reference_images_b64", args[1] if len(args) > 1 else None
+                    )
+                    if not refs:
+                        raise RuntimeError(
+                            "Missing reference image for evaluate_visual. "
+                            "Restore the local grader file and regenerate the snapshot."
+                        )
                 result = target(*args, **kwargs)
             except Exception:
                 self.failed_method = name
@@ -290,7 +300,14 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
             )
         except Exception as exc:
             raise RuntimeError("Failed to initialize configured judge") from exc
-        judge = _TrialJudge(configured)
+        # The pinned reproduction graders use these two names for the
+        # reference. Other tasks can have unrelated local grader files.
+        local_files = getattr(task, "local_grader_files", ())
+        requires_reference = any(
+            getattr(grader, field, None) in local_files
+            for field in ("REFERENCE_IMAGE_PATH", "GT_FILE")
+        )
+        judge = _TrialJudge(configured, requires_reference=requires_reference)
 
     # Run grading
     params = inspect.signature(grader.grade).parameters
