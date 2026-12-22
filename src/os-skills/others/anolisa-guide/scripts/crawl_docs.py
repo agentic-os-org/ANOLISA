@@ -45,7 +45,7 @@ MAX_REDIRECTS = 5
 
 
 def _sanitize_redirect_for_log(target_url: str) -> str:
-    """Format a redirect URL for diagnostics without exposing userinfo or queries."""
+    """Format a redirect URL for diagnostics without exposing userinfo, zones, or queries."""
     if not isinstance(target_url, str) or re.search(r"[\x00-\x1f\x7f]", target_url):
         return "<invalid redirect target>"
     try:
@@ -54,7 +54,8 @@ def _sanitize_redirect_for_log(target_url: str) -> str:
             return "<redirect target>"
         if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
             return "<redacted redirect target>"
-        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        host_raw = parts.hostname.split("%", 1)[0]
+        host = f"[{host_raw}]" if ":" in host_raw else host_raw
         port = f":{parts.port}" if parts.port is not None else ""
         return f"{parts.scheme}://{host}{port}{parts.path}"
     except ValueError:
@@ -65,14 +66,19 @@ def _validate_redirect_target(target_url: str) -> None:
     """Allow only HTTPS redirects resolving to global (public) IP addresses."""
     if not isinstance(target_url, str) or re.search(r"[\x00-\x1f\x7f]", target_url):
         raise ValueError("Unsafe redirect target (invalid or contains control characters)")
-    parts = urlsplit(target_url)
     safe_target = _sanitize_redirect_for_log(target_url)
-    if parts.scheme.lower() != "https" or not parts.hostname:
+    try:
+        parts = urlsplit(target_url)
+        host = parts.hostname
+        port = parts.port or 443
+    except ValueError:
+        raise ValueError("Unsafe redirect target (malformed URL or port)") from None
+    if parts.scheme.lower() != "https" or not host:
         raise ValueError(f"Refusing non-HTTPS redirect target: {safe_target}")
     if parts.username is not None or parts.password is not None:
         raise ValueError(f"Refusing redirect target with credentials: {safe_target}")
-    host = parts.hostname
-    port = parts.port or 443
+    if "%" in host:
+        raise ValueError(f"Refusing redirect target with zone identifier: {safe_target}")
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -85,7 +91,8 @@ def _validate_redirect_target(target_url: str) -> None:
     for addr in addresses:
         addr = getattr(addr, "ipv4_mapped", None) or addr
         if not addr.is_global:
-            raise ValueError(f"Refusing redirect to non-public address {addr}: {safe_target}")
+            safe_addr = str(addr).split("%", 1)[0]
+            raise ValueError(f"Refusing redirect to non-public address {safe_addr}: {safe_target}")
 
 
 def get_page_content(url, final_urls=None):
