@@ -65,7 +65,10 @@ hooks:
 
 - **工具映射**：内置 Adapter 提供默认 Shell 映射与获准结果槽。AgentScope 接入时绑定一次 Toolkit Shell 工具；Codex 显式选择 `/command` 或 `/cmd`（不将命令数组或 `apply_patch` 静默归为 Shell）；通用 `sdk` 绑定回调上报的精确工具名（如 `{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`）。使用压缩的 `LanguageSource` 须开启 `replace_result=True` / `replaceResult: true`；`ProfileSource` 须在 `tool.after` 切点声明该效果。
 - **大参数省略**适用于全部 `tool.after` 消费者均声明 `optional_tool_input: true`，且策略没有 `tool.before` 或 `permission.request` 步骤的情况。AW 保留精确参数快照（`raw_input_json`）用于校验。其他参数编码为 JSON 后超过 `256 KiB` 时，AW 将发给 Provider 的 `event.tool.input` 替换为 `{"aw_input_omitted":true}`。Hermes、Pi、DeepSeek Harness 和 Qoder SDK 还会在向 AW 发送回调前缩减参数投影。原生工具仍收到完整参数。
-- **能力绑定与执行顺序**：`shell_scan` 绑定 `tool.before` -> `scan_code`；`tool_output_mask` 绑定 `tool.after` -> `scan_tool_output`；`tool_output_compression` 仅接受 `best_effort` 并绑定 `tool.after` -> `post_tool`。含强制步骤的事件自动标为必需；仅含可选步骤的策略使用原生回退。唯一结果替换步骤始终最后执行（冲突声明报错），其余步骤依次为 Provider 强制步骤 -> 自定义强制步骤 -> 可选步骤。
+- **能力绑定与执行顺序**
+  - `shell_scan` 在 `tool.before` 调用 `scan_code`。在 `tool.after`，`sec-core.tool_output_mask` 调用 `scan_tool_output`，`tokenless.tool_output_compression` 调用 `post_tool`。压缩仅支持 `best_effort`。
+  - 两种输出处理能力都在 `tool.after` 声明 `replace_result`。AW 对每个目标只允许一个结果替换步骤。如果在同一目标上同时启用脱敏和压缩，`aw config validate` 读取部署绑定后会拒绝该策略，并报告 `multiple result replacement owners for one target`。
+  - AW 将含强制步骤的事件标为必需。仅含可选步骤的策略使用原生回退。AW 始终最后执行结果替换步骤。其余步骤的执行顺序为 Provider 强制步骤、自定义强制步骤、可选步骤。
 - **步骤 ID 与修订号**：默认步骤 ID 为 `<provider>.<capability>.<binding>`（歧义、超长或分组展开时使用摘要），可用 `aw config show --agent TARGET` 查询。存在绑定时，`aw config validate` 同时校验展开结果并报告 `policy_source_sha256`、`policy_mapping_sha256`、`provider_versions` 与 `config_revision`。
 
 ## 配置字段
