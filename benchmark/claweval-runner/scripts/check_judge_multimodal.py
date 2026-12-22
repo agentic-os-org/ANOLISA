@@ -73,8 +73,8 @@ def _extract_response_text(resp) -> str:
     if isinstance(content, list):
         parts = []
         for part in content:
-            if isinstance(part, dict) and part.get("text") is not None:
-                parts.append(str(part["text"]))
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
             elif isinstance(part, str):
                 parts.append(part)
         return " ".join(parts)
