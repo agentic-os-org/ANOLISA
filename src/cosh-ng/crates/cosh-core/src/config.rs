@@ -1102,13 +1102,16 @@ impl CoreConfig {
         if let Ok(val) = std::env::var("COSH_APPROVAL_MODE") {
             self.agent.approval_mode = ApprovalMode::from_config(&val);
         }
-        if let Ok(val) = std::env::var("COSH_MODEL") {
+        // An empty or blank variable means "not set": it must not erase the
+        // configured model, provider or language.
+        let non_blank = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+        if let Some(val) = non_blank("COSH_MODEL") {
             self.ai.active_model = Some(val);
         }
-        if let Ok(val) = std::env::var("COSH_AI_PROVIDER") {
+        if let Some(val) = non_blank("COSH_AI_PROVIDER") {
             self.ai.active_provider = Some(val);
         }
-        if let Ok(val) = std::env::var("COSH_OUTPUT_LANGUAGE") {
+        if let Some(val) = non_blank("COSH_OUTPUT_LANGUAGE") {
             self.ai.output_language = Some(val);
         }
         if let Ok(val) = std::env::var("COSH_MAX_TURNS") {
@@ -2496,9 +2499,23 @@ active_model = "test-model"
         config2.apply_env_overrides();
         assert_eq!(config2.agent.max_turns, 50);
 
+        // Phase 3: empty or blank overrides keep the configured values
+        std::env::set_var("COSH_MODEL", "");
+        std::env::set_var("COSH_AI_PROVIDER", "  ");
+        std::env::set_var("COSH_OUTPUT_LANGUAGE", "");
+        let mut config3 = CoreConfig::default();
+        config3.ai.active_model = Some("qwen-plus".to_string());
+        config3.ai.active_provider = Some("work".to_string());
+        config3.ai.output_language = Some("en-US".to_string());
+        config3.apply_env_overrides();
+        assert_eq!(config3.ai.active_model.as_deref(), Some("qwen-plus"));
+        assert_eq!(config3.ai.active_provider.as_deref(), Some("work"));
+        assert_eq!(config3.ai.output_language.as_deref(), Some("en-US"));
+
         // Cleanup
         std::env::remove_var("COSH_APPROVAL_MODE");
         std::env::remove_var("COSH_MODEL");
+        std::env::remove_var("COSH_AI_PROVIDER");
         std::env::remove_var("COSH_MAX_TURNS");
         std::env::remove_var("COSH_OUTPUT_LANGUAGE");
     }
