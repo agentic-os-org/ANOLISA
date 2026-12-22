@@ -532,7 +532,7 @@ def test_trace_usage_and_absent_daemon_fail_without_fallback(
     [
         ({}, "invalid_request"),
         ({"text": 3}, "invalid_request"),
-        ({"text": "", "source": "other"}, "invalid_argument"),
+        ({"text": "", "source": None}, "invalid_request"),
         ({"text": "", "rawEvidence": "yes"}, "invalid_request"),
         ({"text": "", "maxBytes": 0}, "invalid_argument"),
         ({"text": "", "maxBytes": -1}, "invalid_request"),
@@ -572,6 +572,42 @@ def test_authorized_parameter_rejection_finalizes_once(
     assert event["trace_id"] == "rejected-trace"
     assert event["session_id"] == "rejected-session"
     assert "UNTRUSTED_VALUE" not in json.dumps(event)
+
+
+def test_null_text_and_unknown_source_normalize(pii_daemon, pii_environment):
+    response = _rpc(pii_daemon, {"method": "action.pii_scan", "params": {"text": None}})
+    result = response["result"]
+    assert result["ok"] is True and result["verdict"] == "pass"
+    assert result["summary"]["source"] == "unknown"
+    assert result["summary"]["bytes_scanned"] == 0
+    assert result["findings"] == []
+    unknown = _rpc(
+        pii_daemon,
+        {
+            "method": "action.pii_scan",
+            "params": {"text": "hello", "source": "other"},
+        },
+    )["result"]
+    assert unknown["ok"] is True and unknown["verdict"] == "pass"
+    assert unknown["summary"]["source"] == "unknown"
+    assert "other" not in json.dumps(unknown)
+    known = _rpc(
+        pii_daemon,
+        {
+            "method": "action.pii_scan",
+            "params": {"text": "hello", "source": "manual"},
+        },
+    )["result"]
+    assert known["ok"] is True and known["verdict"] == "pass"
+    assert known["summary"]["source"] == "manual"
+    events = _events(pii_environment)
+    assert len(events) == 3
+    assert [event["details"]["request"]["source"] for event in events] == [
+        "unknown",
+        "unknown",
+        "manual",
+    ]
+    assert all(event["result"] == "succeeded" for event in events)
 
 
 def test_envelope_and_method_rejections_are_outside_pii_finalization(

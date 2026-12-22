@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)] // Independent V1 response/input switches.
 pub struct PiiScanParams {
-    /// Exact supplied UTF-8 text; empty text is legal.
+    /// Exact supplied UTF-8 text; empty text and JSON null (normalized to empty) are legal.
+    #[serde(deserialize_with = "deserialize_pii_text")]
     pub text: String,
-    /// Caller-declared origin, validated by the capability adapter.
+    /// Caller-declared origin; unknown values normalize to `unknown` in the handler.
     #[serde(default = "unknown_source")]
     pub source: String,
     /// Retain findings below the default confidence threshold.
@@ -39,6 +40,13 @@ pub struct PiiScanParams {
 
 fn unknown_source() -> String {
     "unknown".to_owned()
+}
+
+fn deserialize_pii_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Parameters for `action.code_scan`.
@@ -117,6 +125,29 @@ pub struct PromptScanWarmupParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pii_scan_null_text_normalizes_to_empty_and_source_defaults_unknown() {
+        let params: PiiScanParams =
+            serde_json::from_value(serde_json::json!({"text": null})).expect("null text decodes");
+        assert_eq!(params.text, "");
+        assert_eq!(params.source, "unknown");
+    }
+
+    #[test]
+    fn pii_scan_requires_text_and_passes_source_through() {
+        assert!(serde_json::from_value::<PiiScanParams>(serde_json::json!({})).is_err());
+        assert!(
+            serde_json::from_value::<PiiScanParams>(serde_json::json!({"text": 3})).is_err(),
+            "non-string text must be rejected"
+        );
+        let params: PiiScanParams = serde_json::from_value(serde_json::json!({
+            "text": "hello",
+            "source": "PRIVATE_SOURCE",
+        }))
+        .expect("unknown source strings decode for handler normalization");
+        assert_eq!(params.source, "PRIVATE_SOURCE");
+    }
 
     #[test]
     fn minimal_params_default_rules_and_mode_to_none() {
