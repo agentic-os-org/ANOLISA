@@ -1712,6 +1712,17 @@ class OpenClawExternalAgent(BaseAgent):
             ]
 
             if session_id:
+                # Harbor passes a normalized project name to Docker Compose.
+                # Prefer that exact project over legacy token matches.
+                project = session_id.lower()
+                if not re.match(r"[a-z0-9]", project):
+                    project = "0" + project
+                project = re.sub(r"[^a-z0-9_-]", "-", project)
+                main = re.compile(rf"{re.escape(project)}(?:-main-|_main_)[0-9]+")
+                exact = [cid for cid, name in rows if main.fullmatch(name.lstrip("/"))]
+                if exact:
+                    return exact[0] if len(exact) == 1 else None
+
                 matches = [
                     cid for cid, name in rows if _container_matches_session(name, session_id)
                 ]
