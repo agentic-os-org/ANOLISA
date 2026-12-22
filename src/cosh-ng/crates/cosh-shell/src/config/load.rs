@@ -78,6 +78,27 @@ library_tests! {
             load_config_file_into(&path, &mut startup_config);
             assert_eq!(startup_config.log_level, "info");
         }
+
+        #[test]
+        fn analysis_mode_env_follows_status_rules() {
+            let _guard = crate::diagnostics::test_env::env_guard();
+            let previous = std::env::var_os("COSH_SHELL_ANALYSIS_MODE");
+            let mut config = CoshConfig {
+                analysis_mode: "manual".into(),
+                ..CoshConfig::default()
+            };
+            std::env::set_var("COSH_SHELL_ANALYSIS_MODE", "bogus");
+            apply_env_overrides(&mut config);
+            let invalid = config.analysis_mode.clone();
+            std::env::set_var("COSH_SHELL_ANALYSIS_MODE", " Auto ");
+            apply_env_overrides(&mut config);
+            match previous {
+                Some(value) => std::env::set_var("COSH_SHELL_ANALYSIS_MODE", value),
+                None => std::env::remove_var("COSH_SHELL_ANALYSIS_MODE"),
+            }
+            assert_eq!(invalid, "manual", "an invalid env value must not mask config");
+            assert_eq!(config.analysis_mode, "auto");
+        }
     }
 }
 
@@ -165,8 +186,11 @@ fn apply_env_overrides(config: &mut CoshConfig) {
     if let Ok(v) = std::env::var("COSH_SHELL_LOGIN_IDENTITY") {
         config.login_identity = parse_bool_value(&v);
     }
-    if let Ok(v) = std::env::var("COSH_SHELL_ANALYSIS_MODE") {
-        config.analysis_mode = v;
+    if let Some(mode) = std::env::var("COSH_SHELL_ANALYSIS_MODE")
+        .ok()
+        .and_then(|v| super::shell_prefs::parse_analysis_mode(&v))
+    {
+        config.analysis_mode = mode.to_string();
     }
     if let Ok(v) = std::env::var("COSH_SHELL_APPROVAL_MODE") {
         config.approval_mode = CoshApprovalMode::from_config(&v);
