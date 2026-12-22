@@ -140,15 +140,18 @@ def trace_totals(path: Path) -> dict:
         "end_total": None,
     }
     if end:
-        for source, target in (
-            ("model_input_tokens", "end_input"),
-            ("model_output_tokens", "end_output"),
-            ("total_tokens", "end_total"),
+        # The converter writes both spellings. Validate every supplied count
+        # and surface a mismatch in the single CSV column for each direction.
+        for sources, target, expected in (
+            (("model_input_tokens", "input_tokens"), "end_input", in_sum),
+            (("model_output_tokens", "output_tokens"), "end_output", out_sum),
+            (("total_tokens",), "end_total", in_sum + out_sum),
         ):
-            if source in end:
-                out[target] = _token_count(end[source])
-                if out[target] is None:
-                    out["has_usage_evidence"] = False
+            counts = [_token_count(end[key]) for key in sources if key in end]
+            if None in counts:
+                out["has_usage_evidence"] = False
+            elif counts:
+                out[target] = next((n for n in counts if n != expected), counts[0])
     return out
 
 
