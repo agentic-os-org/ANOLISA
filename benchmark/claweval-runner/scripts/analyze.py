@@ -56,6 +56,7 @@ from report_formatting import (
     index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    trial_trace_path,
 )
 
 from report_paths import find_latest_batch_dir
@@ -417,7 +418,7 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
             task_entry["error"] = task["error"]
 
         for trial in task.get("trials", []):
-            trace_field = trial.get("trace", "")
+            trace_field = trial_trace_path(trial)
             trace_basename = os.path.basename(trace_field)
             trial_hash = extract_trial_hash(trace_field)
             report = reports.get(trace_basename) if reports else None

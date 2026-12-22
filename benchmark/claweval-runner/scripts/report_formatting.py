@@ -98,6 +98,15 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
     return result
 
 
+def trial_trace_path(trial: dict[str, Any]) -> str:
+    """Prefer the native trace field, falling back to the batch runner's field."""
+    for key in ("trace", "trace_file"):
+        value = trial.get(key)
+        if isinstance(value, str) and os.path.basename(value).strip():
+            return value
+    return ""
+
+
 def extract_trial_hash(trace_field: str) -> str:
     """Extract the hash part from a trace field.
 
@@ -185,8 +194,8 @@ def build_table(
             row[header.index("Failure Reason")] = str(task_error)
             rows.append(row)
         for i, trial in enumerate(trials, 1):
-            trace_field = trial.get("trace", "")
-            trace_basename = os.path.basename(trace_field) if trace_field else ""
+            trace_field = trial_trace_path(trial)
+            trace_basename = os.path.basename(trace_field)
             trial_hash = extract_trial_hash(trace_field)
             # Look up report by basename (e.g. M001_clock_xxxx.jsonl)
             report = reports.get(trace_basename) if reports else None
