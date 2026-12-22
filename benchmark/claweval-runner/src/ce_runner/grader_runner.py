@@ -38,6 +38,7 @@ import json
 import os
 import stat
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -177,6 +178,8 @@ class _TrialJudge:
         self._judge = judge
         self._requires_reference = requires_reference
         self.failed_method: str | None = None
+        self.in_evaluation = False
+        self.incomplete_reply = False
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self._judge, name)
@@ -184,6 +187,8 @@ class _TrialJudge:
             return target
 
         def checked(*args: Any, **kwargs: Any) -> Any:
+            self.in_evaluation = True
+            self.incomplete_reply = False
             try:
                 if name == "evaluate_visual" and self._requires_reference:
                     refs = kwargs.get(
@@ -198,13 +203,47 @@ class _TrialJudge:
             except Exception:
                 self.failed_method = name
                 raise
+            finally:
+                self.in_evaluation = False
             # The pinned judge falls through after its last retry. A real
             # zero score still has a result object and must be published.
-            if result is None:
+            if result is None or self.incomplete_reply:
                 self.failed_method = name
             return result
 
         return checked
+
+
+@contextmanager
+def _track_completions(judge: _TrialJudge | None):
+    # The pinned judge can parse a numeric score from truncated JSON and
+    # drops finish_reason. Some task graders also call the client directly.
+    client = getattr(judge, "client", None)
+    if judge is None or client is None:
+        yield
+        return
+
+    completions = client.chat.completions
+    create = completions.create
+
+    def tracked(*args: Any, **kwargs: Any) -> Any:
+        reply = create(*args, **kwargs)
+        choices = getattr(reply, "choices", None)
+        reason = getattr(choices[0], "finish_reason", None) if choices else None
+        incomplete = reason in ("length", "content_filter")
+        if judge.in_evaluation:
+            # Only the last attempt of this evaluation supplies its verdict.
+            judge.incomplete_reply = incomplete
+        elif incomplete:
+            # Direct client calls have no enclosing retry boundary.
+            judge.failed_method = "chat.completions.create"
+        return reply
+
+    completions.create = tracked
+    try:
+        yield
+    finally:
+        completions.create = create
 
 
 def _publish_graded_trace(
@@ -368,7 +407,8 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     if "env_snapshot" in params:
         kwargs["env_snapshot"] = env_snapshot_data
 
-    scores = grader.grade(messages, dispatches, task, **kwargs)
+    with _track_completions(judge):
+        scores = grader.grade(messages, dispatches, task, **kwargs)
     if judge is not None and judge.failed_method:
         raise RuntimeError(
             f"Judge {judge.failed_method} failed, cannot publish a partial score"

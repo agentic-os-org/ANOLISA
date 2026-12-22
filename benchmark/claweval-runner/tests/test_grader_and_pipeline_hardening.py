@@ -443,6 +443,70 @@ def test_visual_judge_keeps_complete_and_reference_free_calls(
     assert calls == [(refs, ["candidate"])]
 
 
+@pytest.mark.parametrize(
+    ("attempts", "direct", "reject"),
+    [
+        (["length"], False, True),
+        (["content_filter"], False, True),
+        (["length"], True, True),
+        (["length", "stop"], True, True),
+        (["stop", "stop"], True, False),
+        (["length", "stop"], False, False),
+        ([None], False, False),
+    ],
+)
+def test_incomplete_judge_completion(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attempts: list[str | None],
+    direct: bool,
+    reject: bool,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    reasons = iter([*attempts, "stop"])
+
+    def create():
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason=next(reasons))])
+
+    class Judge(module.LLMJudge):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.client = SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+            )
+
+        def evaluate(self, count):
+            for _ in range(count):
+                self.client.chat.completions.create()
+            # The pinned parser can recover a number from incomplete JSON.
+            return SimpleNamespace(score=1.0)
+
+    def grade(*args, judge, **kwargs):
+        if direct:
+            for _ in attempts:
+                judge.client.chat.completions.create()
+        else:
+            judge.evaluate(len(attempts))
+            judge.evaluate(1)  # A different dimension cannot repair the first.
+        return grader_env.scores
+
+    monkeypatch.setattr(module, "LLMJudge", Judge)
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    if reject:
+        with pytest.raises(RuntimeError, match="Judge"):
+            module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert sample_trace.read_bytes() == saved
+    else:
+        assert module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})[
+            "passed"
+        ]
+
+
 def test_real_zero_judge_score_keeps_call_log(
     grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
