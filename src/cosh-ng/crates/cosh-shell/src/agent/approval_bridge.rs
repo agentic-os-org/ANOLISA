@@ -475,8 +475,8 @@ fn render_completed_provider_native_shell_request<W: Write>(
     // Resolve the title before recording: recording journals this replay
     // as agent-auto, which would shadow the user's original decision.
     let title = completed_provider_native_shell_title(state, &request);
-    let (mut request, _journal_index) = record_auto_approved_request(state, request, false);
-    mark_provider_native_shell_execution(state, &mut request);
+    let (mut request, journal_index) = record_auto_approved_request(state, request, false);
+    mark_provider_native_shell_execution(state, &mut request, journal_index);
     render_approval_resolution(state, &request, title, output)
 }
 
@@ -634,7 +634,7 @@ pub(crate) fn apply_auto_approved_request_outcome<W: Write>(
         }
     }
     if outcome == ApprovalOutcome::ProviderNativeShellFallback {
-        mark_provider_native_shell_execution(state, request);
+        mark_provider_native_shell_execution(state, request, journal_index);
     }
     render_approval_resolution(state, request, title, output)?;
 
@@ -865,32 +865,24 @@ fn respond_provider_native_shell_fallback(
 fn mark_provider_native_shell_execution(
     state: &mut InlineState,
     request: &mut RuntimeApprovalRequest,
+    journal_index: usize,
 ) {
     let metadata = approval_execution_metadata(
         ApprovalOutcome::ProviderNativeShellFallback,
         ProviderApprovalStatus::Approved,
         request_is_executable_bash_tool(request),
     );
-    set_approval_execution_metadata(state, &request.id, metadata);
+    for stored in &mut state.approvals.requests {
+        if stored.id == request.id {
+            apply_approval_execution_metadata(stored, metadata);
+        }
+    }
+    // Staged entries can share a display ID with the recorded approval.
+    if let Some(entry) = state.approvals.journal.get_mut(journal_index) {
+        entry.execution_path = metadata.execution_path;
+        entry.redaction_status = metadata.redaction_status;
+    }
     apply_approval_execution_metadata(request, metadata);
-}
-
-fn set_approval_execution_metadata(
-    state: &mut InlineState,
-    approval_id: &str,
-    metadata: ApprovalExecutionMetadata,
-) {
-    for request in &mut state.approvals.requests {
-        if request.id == approval_id {
-            apply_approval_execution_metadata(request, metadata);
-        }
-    }
-    for entry in &mut state.approvals.journal {
-        if entry.id == approval_id {
-            entry.execution_path = metadata.execution_path;
-            entry.redaction_status = metadata.redaction_status;
-        }
-    }
 }
 
 fn apply_approval_execution_metadata(
