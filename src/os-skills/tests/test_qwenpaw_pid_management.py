@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for PID-tracked service restart in install-qwenpaw setup.sh."""
-import errno, os, signal, subprocess, sys, tempfile, time, unittest
+import errno, os, re, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 sys.dont_write_bytecode = True
 SETUP_SCRIPT = Path(__file__).resolve().parents[1] / "ai" / "install-qwenpaw" / "scripts" / "setup.sh"
 API_KEY = "sk" + "-fixture-token"
 QWENPAW_DAEMON_STUB = '#!/bin/bash\nif [ "${1:-}" = "--version" ]; then echo "qwenpaw 0.1.0-stub"; exit 0; fi\npython3 -c \'import time; time.sleep(60)\' &\nchild=$!\ntrap \'kill "$child" 2>/dev/null || true; exit 0\' TERM INT\nwait "$child"\n'
+
+def _load_is_qwenpaw_app():
+    source = SETUP_SCRIPT.read_text(encoding="utf-8")
+    match = re.search(r"OLD_QWENPAW_PID=\"\$\(python3 - \"\$PID_FILE\" \"\$\$\" \"\$PPID\" <<'PY'\n(.*?)\nPY\n\)\"", source, re.S)
+    if match is None:
+        raise AssertionError("Could not locate PID validation helper in setup.sh")
+    helper_src = match.group(1).split("pid_path, excluded =", 1)[0]
+    namespace = {}
+    exec(compile(helper_src, str(SETUP_SCRIPT), "exec"), namespace)
+    return namespace["_is_qwenpaw_app"]
 
 def _write_exec(path, content):
     path.write_text(content, encoding="utf-8")
@@ -118,6 +128,215 @@ class QwenPawPidManagementTestCase(unittest.TestCase):
         res = self._run_setup()
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
         self.assertIsNone(other_app.poll(), "process reported under a foreign UID must not be signaled on rerun")
+
+    def test_is_qwenpaw_app_rejects_bundled_stdin_and_value_flag_decoys(self):
+        is_qwenpaw_app = _load_is_qwenpaw_app()
+        script = str(self.stubs / "qwenpaw")
+        decoy_argvs = [
+            # Python bundled -c/-m, stdin -, and value-taking options
+            ["python3", "-uc", "import time; time.sleep(60)", "qwenpaw", "app"],
+            ["python3", "-uc", "qwenpaw", "app"],
+            ["python3", "-Bc", "qwenpaw", "app"],
+            ["python3", "-Oc", "qwenpaw", "app"],
+            ["python3", "-Euc", "qwenpaw", "app"],
+            ["python3", "-m", "qwenpaw", "app"],
+            ["python3", "-um", "qwenpaw", "app"],
+            ["python3", "-Bum", "qwenpaw", "app"],
+            ["python3", "-", "qwenpaw", "app"],
+            ["python3", "-W", "ignore", "-", "qwenpaw", "app"],
+            ["python3", "-W", "qwenpaw", "app"],
+            ["python3", "-uW", "qwenpaw", "app"],
+            ["python3", "-X", "qwenpaw", "app"],
+            ["python3", "-uX", "qwenpaw", "app"],
+            ["python3", "-Q", "qwenpaw", "app"],
+            ["python3", "--check-hash-based-pycs", "qwenpaw", "app"],
+            ["python3", "--check-hash-based-pycs=always", script, "app"],
+            ["python3", "-h", "qwenpaw", "app"],
+            ["python3", "-?", "qwenpaw", "app"],
+            ["python3", "-V", "qwenpaw", "app"],
+            ["python3", "-z", "qwenpaw", "app"],
+            ["python3", "-uV", "qwenpaw", "app"],
+            # Shell bundled -c/-s/+c/+s, stdin -, non-exec -n/-D/+D, unknown long flags, and value-taking options
+            ["sh", "-", "qwenpaw", "app"],
+            ["bash", "-", "qwenpaw", "app"],
+            ["sh", "-s", "qwenpaw", "app"],
+            ["bash", "-es", "qwenpaw", "app"],
+            ["sh", "-sc", "sleep 60", "qwenpaw", "app"],
+            ["bash", "-ec", "sleep 60", "qwenpaw", "app"],
+            ["bash", "+c", "qwenpaw", "app"],
+            ["bash", "+s", "qwenpaw", "app"],
+            ["bash", "+ec", "qwenpaw", "app"],
+            ["bash", "+es", "qwenpaw", "app"],
+            ["bash", "+s", "--", "qwenpaw", "app"],
+            ["bash", "-s", "--", "qwenpaw", "app"],
+            ["bash", "-n", "qwenpaw", "app"],
+            ["bash", "-D", "qwenpaw", "app"],
+            ["bash", "+D", "qwenpaw", "app"],
+            ["bash", "-en", "qwenpaw", "app"],
+            ["zsh", "-noerr_exit", "qwenpaw", "app"],
+            ["bash", "--dump-strings", "qwenpaw", "app"],
+            ["bash", "--pretty-print", "qwenpaw", "app"],
+            ["bash", "--help", "qwenpaw", "app"],
+            ["bash", "--version", "qwenpaw", "app"],
+            ["bash", "-o", "qwenpaw", "app"],
+            ["bash", "-eo", "qwenpaw", "app"],
+            ["zsh", "-o", "qwenpaw", "app"],
+            ["bash", "-o", "noexec", script, "app"],
+            ["sh", "-o", "noexec", script, "app"],
+            ["zsh", "-o", "noexec", script, "app"],
+            ["zsh", "+o", "exec", script, "app"],
+            ["zsh", "-o", "shinstdin", "qwenpaw", "app"],
+            ["zsh", "-oshinstdin", "qwenpaw", "app"],
+            ["zsh", "-o", "stdin", "qwenpaw", "app"],
+            ["zsh", "-o", "SH_IN_STDIN", "qwenpaw", "app"],
+            ["zsh", "+o", "no_shinstdin", "qwenpaw", "app"],
+            ["zsh", "+ono_shinstdin", "qwenpaw", "app"],
+            ["zsh", "-eoshinstdin", "qwenpaw", "app"],
+            ["zsh", "+eo", "nostdin", "qwenpaw", "app"],
+            ["bash", "-O", "qwenpaw", "app"],
+            ["bash", "-eO", "qwenpaw", "app"],
+            ["bash", "+O", "qwenpaw", "app"],
+            ["bash", "+o", "qwenpaw", "app"],
+            ["bash", "-oO", "errexit", "qwenpaw", "app"],
+            ["bash", "-os", "errexit", "qwenpaw", "app"],
+            ["bash", "--init-file", "qwenpaw", "app"],
+            ["bash", "--rcfile", "qwenpaw", "app"],
+            ["bash", "--init-file=qwenpaw", "app"],
+            ["bash", "--rcfile=qwenpaw", "app"],
+            ["bash", "--", "-c", "qwenpaw", "app"],
+            # env value-taking options and split-string
+            ["env", "-u", "qwenpaw", "app"],
+            ["env", "-iu", "qwenpaw", "app"],
+            ["env", "-uFOO", "sleep", "qwenpaw", "app"],
+            ["env", "--unset", "qwenpaw", "app"],
+            ["env", "--unset=qwenpaw", "app"],
+            ["env", "-C", "qwenpaw", "app"],
+            ["env", "--chdir", "qwenpaw", "app"],
+            ["env", "--chdir=qwenpaw", "app"],
+            ["env", "-a", "qwenpaw", "app"],
+            ["env", "--argv0", "qwenpaw", "app"],
+            ["env", "--argv0=qwenpaw", "app"],
+            ["env", "--env0-from", "qwenpaw", "app"],
+            ["env", "-S", "echo hi", "qwenpaw", "app"],
+            ["env", "-iS", "echo hi", "qwenpaw", "app"],
+            ["env", "--split-string", "echo hi", "qwenpaw", "app"],
+            ["env", "--split-string=echo hi", "qwenpaw", "app"],
+            ["env", "--u", "qwenpaw", "app"],
+            ["env", "--uns=FOO", "sleep", "qwenpaw", "app"],
+            ["env", "--ch", "/tmp", "qwenpaw", "app"],
+            ["env", "--arg", "x", "qwenpaw", "app"],
+            ["env", "--env", "x", "qwenpaw", "app"],
+            ["env", "--s=echo", "qwenpaw", "app"],
+            ["env", "--split", "echo", "qwenpaw", "app"],
+            ["env", "--help", "qwenpaw", "app"],
+            ["env", "--version", "qwenpaw", "app"],
+            ["env", "--unknown", "qwenpaw", "app"],
+            ["env", "--", "-u", "qwenpaw", "app"],
+            ["env", "--", "=FOO", script, "app"],
+        ]
+        for argv in decoy_argvs:
+            args_str = " ".join(argv)
+            with self.subTest(mode="proc", argv=argv):
+                self.assertFalse(is_qwenpaw_app(args_str, argv), f"/proc mode falsely matched {argv!r}")
+            with self.subTest(mode="ps", args_str=args_str):
+                self.assertFalse(is_qwenpaw_app(args_str, None), f"ps mode falsely matched {args_str!r}")
+
+    def test_is_qwenpaw_app_accepts_valid_invocations_and_flags(self):
+        is_qwenpaw_app = _load_is_qwenpaw_app()
+        script = str(self.stubs / "qwenpaw")
+        valid_argvs = [
+            ["qwenpaw", "app"],
+            ["qwenpaw", "app", "--host", "0.0.0.0", "--port", "8088"],
+            [script, "app"],
+            ["nohup", script, "app"],
+            ["nohup", "--", script, "app"],
+            ["python3", "-u", script, "app"],
+            ["python3", "-BuO", script, "app"],
+            ["python3", "-bBdEiIOPqsSuvxt", script, "app"],
+            ["python3", "-Walways", script, "app"],
+            ["python3", "-Wonce", script, "app"],
+            ["python3", "-W", "ignore", script, "app"],
+            ["python3", "-uW", "ignore", script, "app"],
+            ["python3", "-uWignore", script, "app"],
+            ["python3", "-X", "dev", script, "app"],
+            ["python3", "-Xutf8", script, "app"],
+            ["python3", "--check-hash-based-pycs", "always", script, "app"],
+            ["python3", "-u", "--", script, "app"],
+            ["bash", "-e", script, "app"],
+            ["bash", "-eo", "pipefail", script, "app"],
+            ["bash", "-O", "extglob", script, "app"],
+            ["bash", "+O", "extglob", script, "app"],
+            ["bash", "+o", "errexit", script, "app"],
+            ["bash", "-o", "errexit", "-O", "extglob", script, "app"],
+            ["bash", "--noprofile", "--norc", script, "app"],
+            ["bash", "--login", "--posix", "--restricted", "--verbose", "--noediting", "--debug", "--debugger", script, "app"],
+            ["bash", "--init-file", "/tmp/rc", script, "app"],
+            ["bash", "--init-file=/tmp/rc", script, "app"],
+            ["bash", "--rcfile", "/tmp/rc", script, "app"],
+            ["bash", "--rcfile=/tmp/rc", script, "app"],
+            ["zsh", "--no-rcs", script, "app"],
+            ["zsh", "-O", script, "app"],
+            ["zsh", "+O", script, "app"],
+            ["zsh", "-oerr_exit", script, "app"],
+            ["zsh", "-eoerr_exit", script, "app"],
+            ["zsh", "+oerr_exit", script, "app"],
+            ["zsh", "-onoclobber", script, "app"],
+            ["zsh", "-oshwordsplit", script, "app"],
+            ["zsh", "-o", "err_exit", script, "app"],
+            ["zsh", "-o", "no_shinstdin", script, "app"],
+            ["zsh", "+o", "shinstdin", script, "app"],
+            ["bash", "+o", "noexec", script, "app"],
+            ["env", "-", script, "app"],
+            ["env", "--ignore-environment", script, "app"],
+            ["env", "--null", "--debug", "--list-signal-handling", script, "app"],
+            ["env", "--block-signal", "--default-signal", "--ignore-signal", script, "app"],
+            ["env", "--block-signal=INT", "--default-signal=PIPE", "--ignore-signal=HUP", script, "app"],
+            ["env", "FOO=1", script, "app"],
+            ["env", "--", "FOO=1", script, "app"],
+            ["env", "--", "FOO=1", "BAR=2", script, "app"],
+            ["env", "-i", "--", "FOO=1", "python3", "-u", script, "app"],
+            ["env", "-u", "FOO", script, "app"],
+            ["env", "-uFOO", script, "app"],
+            ["env", "-iu", "FOO", script, "app"],
+            ["env", "--unset", "FOO", script, "app"],
+            ["env", "--unset=FOO", script, "app"],
+            ["env", "-C", "/tmp", script, "app"],
+            ["env", "-C/tmp", script, "app"],
+            ["env", "--chdir", "/tmp", script, "app"],
+            ["env", "--chdir=/tmp", script, "app"],
+            ["env", "-a", "qp", script, "app"],
+            ["env", "--argv0=qp", script, "app"],
+            ["env", "-i", "--", script, "app"],
+            ["env", "FOO=1", "python3", "-u", script, "app"],
+        ]
+        for argv in valid_argvs:
+            args_str = " ".join(argv)
+            with self.subTest(mode="proc", argv=argv):
+                self.assertTrue(is_qwenpaw_app(args_str, argv), f"/proc mode failed to match {argv!r}")
+            with self.subTest(mode="ps", args_str=args_str):
+                self.assertTrue(is_qwenpaw_app(args_str, None), f"ps mode failed to match {args_str!r}")
+
+    def test_rerun_spares_bundled_python_and_shell_stdin_decoys(self):
+        self.pid_file.parent.mkdir(parents=True, exist_ok=True)
+        py_sleep = f"{sys.executable} -c 'import time; time.sleep(60)'"
+        for label, argv, payload in (
+            ("python-bundled-uc", [sys.executable, "-uc", "import time; time.sleep(60)", "qwenpaw", "app"], None),
+            ("bash-bundled-es", ["bash", "-es", "qwenpaw", "app"], f"trap 'kill $child 2>/dev/null || true; exit 0' TERM INT\n{py_sleep} &\nchild=$!\nwait $child\n".encode()),
+            ("sh-stdin-s", ["sh", "-s", "qwenpaw", "app"], f"trap 'kill $child 2>/dev/null || true; exit 0' TERM INT\n{py_sleep} &\nchild=$!\nwait $child\n".encode()),
+            ("python-stdin-dash", [sys.executable, "-", "qwenpaw", "app"], b"import time\ntime.sleep(60)\n"),
+        ):
+            with self.subTest(case=label):
+                proc = subprocess.Popen(argv, stdin=subprocess.PIPE if payload is not None else None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env)
+                self._procs.append(proc)
+                if payload is not None:
+                    proc.stdin.write(payload)
+                    proc.stdin.close()
+                time.sleep(0.1)
+                self.assertIsNone(proc.poll(), f"decoy fixture ({label}) exited before setup rerun")
+                self.pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+                res = self._run_setup()
+                self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                self.assertIsNone(proc.poll(), f"decoy process ({label}) must not be signaled on rerun")
 
 if __name__ == "__main__":
     unittest.main()
