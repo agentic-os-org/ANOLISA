@@ -19,8 +19,9 @@ use asc_policy_types::target::{
 
 use crate::plan::{
     ACTPLANE_POLICY_MEDIA_TYPE, AGENTSIGHT_BINDING_PLAN_FORMAT,
-    AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AgentSightBindingPlan, AgentSightPolicyPlan,
-    AgentSightScopePlan, AgentSightSourceBinding, FILE_PROTECTION_POLICY_MEDIA_TYPE,
+    AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION,
+    AgentSightBindingPlan, AgentSightPolicyPlan, AgentSightScopePlan, AgentSightSourceBinding,
+    FILE_PROTECTION_POLICY_MEDIA_TYPE,
 };
 
 // ActPlane's PAT=64 kernel ABI reserves one byte for the trailing NUL.
@@ -82,7 +83,7 @@ impl AgentSightTranslator {
 
         let target_plan = AgentSightBindingPlan {
             schema_version: if matches!(scope, AgentSightScopePlan::Cgroup { .. }) {
-                3
+                AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION
             } else {
                 AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION
             },

@@ -12,6 +12,51 @@ const UID: &str = "8745b87b-ecac-4c19-a698-010eb39642a8";
 static SIDECAR: Mutex<()> = Mutex::new(());
 
 #[test]
+fn unified_discovery_resolves_siblings_from_pod_and_qos_mounts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let observer = "a".repeat(64);
+    let target = "b".repeat(64);
+    let slice = UID.replace('-', "_");
+    for (qos, pod, systemd) in [
+        ("kubepods", format!("pod{UID}"), false),
+        ("besteffort", format!("pod{UID}"), false),
+        ("burstable", format!("pod{UID}"), false),
+        ("kubepods.slice", format!("kubepods-pod{slice}.slice"), true),
+        (
+            "kubepods-besteffort.slice",
+            format!("kubepods-besteffort-pod{slice}.slice"),
+            true,
+        ),
+        (
+            "kubepods-burstable.slice",
+            format!("kubepods-burstable-pod{slice}.slice"),
+            true,
+        ),
+    ] {
+        let parent = tmp.path().join(qos);
+        let root = parent.join(&pod);
+        let child = |id: &str| {
+            if systemd {
+                root.join(format!("cri-containerd-{id}.scope"))
+            } else {
+                root.join(id)
+            }
+        };
+        fs::create_dir_all(child(&observer)).unwrap();
+        fs::create_dir(child(&target)).unwrap();
+        let expected = fs::metadata(child(&target)).unwrap().ino();
+        for (dir, name) in [(&parent, qos), (&root, pod.as_str())] {
+            let resolve =
+                |name, id| unified_id_at(File::open(dir).unwrap().into(), name, UID, &observer, id);
+            assert_eq!(resolve(name, &target).unwrap(), expected, "{name}");
+            assert!(resolve(name, &observer).is_err());
+            assert!(resolve("unrelated", &target).is_err());
+            assert!(unified_id(dir, UID, &observer, &target).is_err());
+        }
+    }
+}
+
+#[test]
 fn probe_requires_hierarchy_and_absolute_level_from_one_record() {
     for (name, hierarchy) in [
         ("v1_memory", CgroupHierarchy::MemoryV1),

@@ -1209,7 +1209,7 @@ agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 Binding and route `error.code` values contain 1–96 uppercase ASCII letters, digits,
 or underscores. A malformed code appears as `RECONCILE_INTERNAL_ERROR` with its original `error.kind`.
 
-When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. The first start upgrades the policy database to version 3. Retain a consistent pre-upgrade database backup for rollback.
+When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. Back up the policy database before the first start, which upgrades it to SQLite schema version 4. To roll back to a daemon that supports only version 3, restore the consistent pre-upgrade backup before starting it.
 
 Application progresses from `PENDING_APPLY` through `APPLYING` to `READY`.
 Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with

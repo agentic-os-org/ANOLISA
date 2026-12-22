@@ -7,6 +7,33 @@ use crate::DiagnosticKind;
 use crate::launch::file_access_for_abi;
 
 #[test]
+fn cgroup_file_rules_neither_grant_nor_restrict_launch_access() {
+    for effect in ["permit", "forbid"] {
+        let source = CedarPolicySource {
+            schema: asc_policy_cedar::schema::embedded_reference(),
+            text: format!(
+                r#"{effect}(principal is SecCore::Cgroup,
+                    action == SecCore::Action::"file.read", resource is SecCore::File)
+                    when {{ principal has cgroupId && principal.cgroupId == "123"
+                            && resource.path == "/secret" }};"#
+            ),
+        };
+        let plan = compile(
+            &source,
+            Path::new("/usr/bin/true"),
+            1000,
+            file_access_for_abi(3),
+        )
+        .unwrap();
+        assert!(plan.access.is_empty());
+        assert!(!plan.has_applicable_rules);
+        assert_eq!(plan.diagnostics.len(), 1);
+        assert_eq!(plan.diagnostics[0].kind, DiagnosticKind::NotApplicable);
+        assert!(plan.diagnostics[0].to_string().contains("cgroup"));
+    }
+}
+
+#[test]
 fn default_policy_projects_execution_only_on_system_trees() {
     let source = asc_policy_cedar::default_policy::default_policy_source();
     let plan = compile(

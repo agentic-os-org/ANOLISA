@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use asc_agentsight_protocol::FileProtectionPolicy;
 use asc_policy_types::binding::CgroupHierarchy;
 use asc_policy_types::target::Failure;
-use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, SockAddr, Socket, Type};
 use uuid::Uuid;
@@ -257,17 +256,20 @@ pub(super) fn call(path: &Path, operation: &Operation<'_>) -> Result<Reply, Fail
 fn remote_error(operation: &Operation<'_>, code: &str) -> Failure {
     let failure = match code {
         // A failed identity observation cannot establish absence during retirement.
-        "target_identity_unavailable"
-            if matches!(
+        "target_identity_unavailable" => {
+            let classify = if matches!(
                 operation,
                 Operation::RegisterCgroupTarget { .. }
                     | Operation::RegisterObservedCgroupTarget { .. }
                     | Operation::ApplyCgroupFilePolicy { .. }
                     | Operation::GetBinding { .. }
                     | Operation::DetachCgroupFilePolicy { .. }
-            ) =>
-        {
-            retry
+            ) {
+                retry
+            } else {
+                reject
+            };
+            return classify(Failure::AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE);
         }
         // Older enforcers may advertise target_registration but only accept
         // directory-backed targets. Never switch identity sources on rejection.
@@ -286,7 +288,6 @@ fn remote_error(operation: &Operation<'_>, code: &str) -> Failure {
         | "unauthorized"
         | "unsupported_environment"
         | "unsupported_policy"
-        | "target_identity_unavailable"
         | "target_stale"
         | "registration_conflict"
         | "scope_overlap"
@@ -301,6 +302,20 @@ fn remote_error(operation: &Operation<'_>, code: &str) -> Failure {
     failure(&format!("AGENTSIGHT_{}", code.to_ascii_uppercase()))
 }
 
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+    Ok(getsockopt(stream, PeerCredentials)?.uid())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "enforcer peer identity verification requires Linux",
+    ))
+}
+
 fn exchange(path: &Path, mut bytes: &[u8]) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + TIMEOUT;
     let remaining = || {
@@ -313,7 +328,7 @@ fn exchange(path: &Path, mut bytes: &[u8]) -> io::Result<Vec<u8>> {
     socket.connect_timeout(&SockAddr::unix(path)?, remaining()?)?;
     socket.peer_addr()?;
     let mut stream = UnixStream::from(OwnedFd::from(socket));
-    let uid = getsockopt(&stream, PeerCredentials)?.uid();
+    let uid = peer_uid(&stream)?;
     if uid != 0 && uid != nix::unistd::geteuid().as_raw() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }

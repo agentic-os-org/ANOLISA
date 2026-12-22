@@ -24,9 +24,9 @@ AgentSecCore 将 Cedar 的文件删除、普通写入和文件禁读限制翻译
 | Sight HTTP 请求 | `POST /api/enforcement/bindings`；`policy_mode: "enforce"`，`file_protection_policy.version: 1` |
 | 准备后的请求 | HTTP 使用 `agentsight.enforcement.apply.v2`。容器使用 `agentsight.cgroup.apply.v2`，保存文件策略，并在目标引用中记录覆盖模式供重放校验。 |
 
-v2 部署计划与 version 1 文件防护策略是不同的版本。本次不引入原生策略 `specVersion: "0.2"`，
-不修改 SQLite 版本。Client 明确支持文件防护 payload version 1。
-其类型、版本和 media type 统一定义在 SecCore 的 `asc-agentsight-protocol`，供 Translator 和
+进程树和 cgroup 的部署计划分别使用 schema 版本 2 和 3，两者都使用版本 1 的文件防护载荷。
+原生策略沿用 `specVersion: "0.1"`，Cedar 沿用修订版 3。策略数据库的 SQLite schema 升至版本 4，用于持久化 cgroup 身份。
+文件防护载荷的类型、版本和 media type 统一定义在 SecCore 的 `asc-agentsight-protocol`，供 Translator 和
 Client 共用。该 crate 只依赖 `serde`，固定 JSON 样例用于检查序列化契约。
 增加 payload 版本需要显式修改 Translator/Client，并验证与目标发布版本的兼容性。
 结构化请求不发送 `policy_dsl`；旧 DSL 请求保持原有序列化和重放字节。

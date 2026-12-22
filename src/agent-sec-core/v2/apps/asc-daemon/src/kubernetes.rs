@@ -14,6 +14,7 @@ use asc_policy_types::Validate;
 use asc_policy_types::binding::{CgroupAttributes, CgroupHierarchy, CgroupIdentity};
 use asc_policy_types::scope::{ScopeSelector, valid_container_name, valid_uuid};
 use reqwest::blocking::Client;
+use rustix::fs::{Mode, OFlags, fstatfs, open, openat};
 use serde::Deserialize;
 
 const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -545,29 +546,48 @@ impl Status {
     }
 }
 
+const CGROUP_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
 fn unified_id(directory: &Path, uid: &str, observer: &str, target: &str) -> io::Result<u64> {
-    use rustix::fs::{Mode, OFlags, fstatfs, open, openat};
-    let pod = format!("pod{uid}");
-    let slice = format!("pod{}.slice", uid.replace('-', "_"));
+    let mount = open(directory, CGROUP_FLAGS, Mode::empty())?;
+    if fstatfs(&mount)?.f_type != 0x6367_7270 {
+        return Err(invalid("not a cgroup v2 filesystem"));
+    }
     let name = directory
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mount = open(directory, flags, Mode::empty())?;
-    if fstatfs(&mount)?.f_type != 0x6367_7270 {
-        return Err(invalid("not a cgroup v2 filesystem"));
-    }
+    unified_id_at(mount, name, uid, observer, target)
+}
+
+// Resolve both siblings relative to the same verified Pod or QoS mount.
+fn unified_id_at(
+    mount: rustix::fd::OwnedFd,
+    name: &str,
+    uid: &str,
+    observer: &str,
+    target: &str,
+) -> io::Result<u64> {
+    let pod = format!("pod{uid}");
+    let slice = format!("pod{}.slice", uid.replace('-', "_"));
     let (parent, systemd) = match name {
         "kubepods.slice" | "kubepods-besteffort.slice" | "kubepods-burstable.slice" => {
             let prefix = name.trim_end_matches(".slice");
             (
-                openat(&mount, format!("{prefix}-{slice}"), flags, Mode::empty())?,
+                openat(
+                    &mount,
+                    format!("{prefix}-{slice}"),
+                    CGROUP_FLAGS,
+                    Mode::empty(),
+                )?,
                 true,
             )
         }
         "kubepods" | "besteffort" | "burstable" => {
-            (openat(&mount, &pod, flags, Mode::empty())?, false)
+            (openat(&mount, &pod, CGROUP_FLAGS, Mode::empty())?, false)
         }
         _ if name == pod => (mount, false),
         _ if ["kubepods-", "kubepods-besteffort-", "kubepods-burstable-"]
@@ -589,10 +609,15 @@ fn unified_id(directory: &Path, uid: &str, observer: &str, target: &str) -> io::
             id.to_owned()
         }
     };
-    let own = File::from(openat(&parent, leaf(observer), flags, Mode::empty())?)
-        .metadata()?
-        .ino();
-    let target = match openat(&parent, leaf(target), flags, Mode::empty()) {
+    let own = File::from(openat(
+        &parent,
+        leaf(observer),
+        CGROUP_FLAGS,
+        Mode::empty(),
+    )?)
+    .metadata()?
+    .ino();
+    let target = match openat(&parent, leaf(target), CGROUP_FLAGS, Mode::empty()) {
         Err(rustix::io::Errno::NOENT) => return Err(pending("container cgroup not visible yet")),
         result => result?,
     };

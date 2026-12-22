@@ -175,6 +175,56 @@ fn scripted_server(
 }
 
 #[test]
+fn invalid_capability_frames_never_reach_registration() {
+    for (case, kind, code) in [
+        (
+            "oversized",
+            FailureKind::Retryable,
+            "AGENTSIGHT_INVALID_CGROUP_RESPONSE",
+        ),
+        (
+            "malformed",
+            FailureKind::Retryable,
+            "AGENTSIGHT_INVALID_CGROUP_RESPONSE",
+        ),
+        (
+            "version",
+            FailureKind::Rejected,
+            "AGENTSIGHT_UNSUPPORTED_PROTOCOL",
+        ),
+    ] {
+        let calls = scripted_server(vec![json!("hold")], |client, _, held| {
+            let failure = std::thread::scope(|scope| {
+                let pending = scope.spawn(|| client.prepare_apply(&container_plan(7)));
+                let (mut stream, id) = held
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let mut frame = json!({
+                    "protocol_version": if case == "version" { 6 } else { 5 },
+                    "request_id": id,
+                    "result": ok("capabilities", caps())
+                })
+                .to_string();
+                if case == "oversized" {
+                    // Keep the reply valid JSON so only the frame limit rejects it.
+                    frame.push_str(&" ".repeat(1024 * 1024 + 1 - frame.len()));
+                } else if case == "malformed" {
+                    frame = "invalid JSON".into();
+                }
+                frame.push('\n');
+                stream.write_all(frame.as_bytes()).unwrap();
+                drop(stream);
+                pending.join().unwrap().unwrap_err()
+            });
+            assert_eq!(failure.kind, kind, "{case}");
+            assert_eq!(failure.code, code, "{case}");
+        });
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["command"], "get_capabilities");
+    }
+}
+
+#[test]
 fn host_registration_omits_kubernetes_and_rejects_cross_source_receipts() {
     let mut plan = container_plan(7);
     let mut doc: Value = serde_json::from_slice(&plan.content).unwrap();

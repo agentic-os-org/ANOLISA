@@ -48,10 +48,14 @@ impl PapRepository for SqlitePolicyRepository {
                 let status = &b.binding.status;
                 let registration_pending = status.phase == BindingStatus::ApplyFailed
                     && status.error.as_ref().is_some_and(|error| {
-                        error.code == "AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE"
+                        error.code == Failure::AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE
                     });
                 if status.phase == BindingStatus::Ready || registration_pending {
-                    change_status(&mut b, BindingStatus::PendingApply.into())?;
+                    // The worker clears the previous results when it claims this attempt.
+                    let mut next = status.clone();
+                    next.phase = BindingStatus::PendingApply;
+                    next.error = None;
+                    change_status(&mut b, next)?;
                     save_binding(tx, &b)?;
                     pending.push(receipt(&b));
                 }
