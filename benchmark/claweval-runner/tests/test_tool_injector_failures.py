@@ -481,6 +481,29 @@ def test_setup_parallel_workers_rejects_duplicate_task_ids_without_modifying_con
     assert cfg.read_text(encoding="utf-8") == original
 
 
+def test_setup_parallel_workers_rejects_worker_id_collision_without_writing_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_claw_eval_modules(monkeypatch)
+    cfg = tmp_path / "openclaw.json"
+    original = json.dumps(
+        {"mcp": {"servers": {"keep": {}}}, "agents": {"list": [{"id": "user-main"}]}}
+    )
+    cfg.write_text(original, encoding="utf-8")
+
+    t1 = _write_task_yaml(tmp_path / "a" / "task.yaml", "T001")
+    t2 = _write_task_yaml(tmp_path / "b" / "task.yaml", "t001")
+
+    injector = ToolInjector(cfg)
+    with (
+        patch("ce_runner.tool_injector.init_config_defaults"),
+        pytest.raises(ValueError, match="Duplicate ClawEval worker ID"),
+    ):
+        injector.setup_parallel_workers([str(t1), str(t2)], parallel=2)
+
+    assert cfg.read_text(encoding="utf-8") == original
+
+
 def test_setup_parallel_workers_uses_abs_task_yaml_and_handles_null_config_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

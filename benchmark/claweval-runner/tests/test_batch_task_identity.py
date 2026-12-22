@@ -21,7 +21,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from ce_runner import batch_runner
+from ce_runner import batch_resume, batch_runner
 
 
 def _task(root: Path, directory: str, content: str) -> Path:
@@ -80,6 +80,152 @@ def test_different_yaml_paths_cannot_share_task_id(
     output = capsys.readouterr().out
     assert "Duplicate task_id 'shared'" in output
     assert "T001" in output and "T002" in output
+
+
+@pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [
+        ("T001", "t001"),
+        ("T002", " T002 "),
+    ],
+)
+def test_task_ids_with_same_worker_identity_are_rejected_before_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    first_id: str,
+    second_id: str,
+) -> None:
+    _task(tmp_path, "first", f"task_id: {first_id!r}\n")
+    _task(tmp_path, "second", f"task_id: {second_id!r}\n")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "first,second", monkeypatch)
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate ClawEval worker ID" in output
+    assert str(tmp_path / "first" / "task.yaml") in output
+    assert str(tmp_path / "second" / "task.yaml") in output
+
+
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_resume_keeps_pending_collision_after_completed_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    retry_failed: bool,
+) -> None:
+    _task(tmp_path, "first", "task_id: T001\n")
+    _task(tmp_path, "second", "task_id: t001\n")
+    trace = tmp_path / "trace"
+    batch_resume.write_batch_checkpoint(
+        trace,
+        [{"task_id": "T001", "trial": {"trial": 1, "passed": True, "task_score": 1.0}}],
+        task_meta={"T001": {"task_name": "first"}, "t001": {"task_name": "second"}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=2,
+    )
+    before = {path.name: path.read_bytes() for path in trace.iterdir()}
+    monkeypatch.setattr(batch_runner, "require_valid_config", lambda *args: None)
+    gateway = Mock(side_effect=AssertionError("gateway boundary"))
+    monkeypatch.setattr(batch_runner, "check_gateway", gateway)
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=1,
+        chunk_size=1,
+        config=None,
+        timeout=60,
+        trials=1,
+        tasks_string="first,second",
+        tasks_file=None,
+        resume_from=str(trace),
+        retry_failed=retry_failed,
+    )
+
+    with pytest.raises(AssertionError, match="gateway boundary"):
+        batch_runner.run_batch(
+            args, lambda cfg: {}, lambda cfg: {}, lambda cfg: {}, Mock()
+        )
+
+    gateway.assert_called_once()
+    assert {path.name: path.read_bytes() for path in trace.iterdir()} == before
+
+
+def test_resume_rejects_worker_collision_among_pending_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _task(tmp_path, "first", "task_id: T001\n")
+    _task(tmp_path, "second", "task_id: t001\n")
+    trace = tmp_path / "trace"
+    batch_resume.write_batch_checkpoint(
+        trace,
+        [],
+        task_meta={"T001": {"task_name": "first"}, "t001": {"task_name": "second"}},
+        trials_per_task=1,
+        chunk_size=2,
+        n_chunks=1,
+    )
+    before = {path.name: path.read_bytes() for path in trace.iterdir()}
+    monkeypatch.setattr(batch_runner, "require_valid_config", lambda *args: None)
+    gateway = Mock(side_effect=AssertionError("gateway queried before validation"))
+    monkeypatch.setattr(batch_runner, "check_gateway", gateway)
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=2,
+        chunk_size=2,
+        config=None,
+        timeout=60,
+        trials=1,
+        tasks_string="first,second",
+        tasks_file=None,
+        resume_from=str(trace),
+        retry_failed=False,
+    )
+
+    with pytest.raises(SystemExit) as error:
+        batch_runner.run_batch(
+            args, lambda cfg: {}, lambda cfg: {}, lambda cfg: {}, Mock()
+        )
+
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate ClawEval worker ID 'claweval-t001'" in output
+    assert str(tmp_path / "first" / "task.yaml") in output
+    assert str(tmp_path / "second" / "task.yaml") in output
+    gateway.assert_not_called()
+    assert {path.name: path.read_bytes() for path in trace.iterdir()} == before
+
+
+def test_worker_collision_in_separate_chunks_is_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _task(tmp_path, "first", "task_id: T001\n")
+    _task(tmp_path, "second", "task_id: t001\n")
+    monkeypatch.setattr(batch_runner, "require_valid_config", lambda *args: None)
+    gateway = Mock(side_effect=AssertionError("gateway boundary"))
+    monkeypatch.setattr(batch_runner, "check_gateway", gateway)
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=1,
+        chunk_size=1,
+        config=None,
+        timeout=60,
+        trials=1,
+        tasks_string="first,second",
+        tasks_file=None,
+    )
+
+    with pytest.raises(AssertionError, match="gateway boundary"):
+        batch_runner.run_batch(
+            args, lambda cfg: {}, lambda cfg: {}, lambda cfg: {}, Mock()
+        )
+
+    gateway.assert_called_once()
 
 
 @pytest.mark.parametrize(
