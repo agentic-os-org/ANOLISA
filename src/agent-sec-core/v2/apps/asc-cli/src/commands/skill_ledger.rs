@@ -4,8 +4,9 @@ use crate::InputError;
 use asc_daemon_protocol::{DaemonRequest, method};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read as _;
+use std::io::{self, Read as _, Write};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -97,6 +98,8 @@ pub(crate) enum SkillLedgerCommand {
         #[arg(long)]
         policy: Option<String>,
     },
+    #[command(hide = true)]
+    ResolveQwenSkill(QwenSkillQuery),
     /// Export a verified snapshot to an empty directory owned by this caller.
     Export {
         skill_dir: PathBuf,
@@ -120,10 +123,405 @@ pub(crate) enum SkillLedgerCommand {
     RotateKeys,
 }
 
+/// Local name lookup for the Qwen hook; authorization stays with daemon-backed show.
+#[derive(Debug, Args)]
+pub struct QwenSkillQuery {
+    #[arg(long, value_name = "DIRECTORY")]
+    cwd: PathBuf,
+    #[arg(last = true)]
+    name: String,
+}
+
+impl QwenSkillQuery {
+    pub(super) fn render(&self, output: &mut impl Write) -> io::Result<u8> {
+        let mut diagnostics = BTreeSet::new();
+        let mut result = match self.lookup(&mut diagnostics) {
+            Ok(directory) => json!({"status":"matched", "directory":directory}),
+            Err(status) => json!({"status":status}),
+        };
+        if !diagnostics.is_empty() {
+            result["diagnostics"] = json!(diagnostics);
+        }
+        serde_json::to_writer(&mut *output, &result)?;
+        writeln!(output)?;
+        Ok(0)
+    }
+
+    fn lookup(&self, diagnostics: &mut BTreeSet<&'static str>) -> Result<PathBuf, &'static str> {
+        if !valid_qwen_name(&self.name) {
+            return Err("invalid_skill_name");
+        }
+        let cwd = std::path::absolute(&self.cwd).map_err(|_| "invalid_cwd")?;
+        let home = dirs::home_dir().ok_or("invalid_qwen_home")?;
+        let user = qwen_home(&cwd, &home, std::env::var_os("QWEN_HOME").as_deref());
+        let project = cwd.join(".qwen");
+        let (directory, frontmatter_disabled) =
+            qwen_select(&project, &user, &self.name, diagnostics)?;
+        if frontmatter_disabled {
+            return Err("model_invocation_disabled");
+        }
+        let settings =
+            qwen_settings_paths(&cwd, &home, &project, &user, |key| std::env::var_os(key))?;
+        if qwen_settings_disable(&settings, &self.name, |key| std::env::var(key).ok())? {
+            return Err("skill_disabled_by_settings");
+        }
+        Ok(directory)
+    }
+}
+
+fn qwen_home(cwd: &Path, home: &Path, configured: Option<&std::ffi::OsStr>) -> PathBuf {
+    let Some(configured) = configured.filter(|value| !value.is_empty()) else {
+        return home.join(".qwen");
+    };
+    if let Some(value) = configured.to_str() {
+        if value == "~" {
+            return home.to_owned();
+        }
+        if let Some(suffix) = value
+            .strip_prefix("~/")
+            .or_else(|| value.strip_prefix("~\\"))
+        {
+            return home.join(suffix.split(['/', '\\']).collect::<PathBuf>());
+        }
+    }
+    cwd.join(configured)
+}
+
+fn qwen_select(
+    project: &Path,
+    user: &Path,
+    name: &str,
+    diagnostics: &mut BTreeSet<&'static str>,
+) -> Result<(PathBuf, bool), &'static str> {
+    for base in [project, user] {
+        if let Some(selected) = qwen_match(&base.join("skills"), name, diagnostics)? {
+            return Ok(selected);
+        }
+    }
+    Err("unsupported_or_unresolved")
+}
+
+fn qwen_settings_paths(
+    cwd: &Path,
+    home: &Path,
+    project: &Path,
+    user: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Vec<PathBuf>, &'static str> {
+    let setting_override = |key| {
+        env(key)
+            .filter(|path| !path.is_empty())
+            .map(|path| cwd.join(path))
+    };
+    let system = setting_override("QWEN_CODE_SYSTEM_SETTINGS_PATH").unwrap_or_else(|| {
+        PathBuf::from(if cfg!(target_os = "macos") {
+            "/Library/Application Support/QwenCode/settings.json"
+        } else {
+            "/etc/qwen-code/settings.json"
+        })
+    });
+    let defaults = setting_override("QWEN_CODE_SYSTEM_DEFAULTS_PATH")
+        .unwrap_or_else(|| system.with_file_name("system-defaults.json"));
+    let home = home
+        .canonicalize()
+        .map_err(|_| "skill_visibility_unknown")?;
+    let workspace = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let mut paths = vec![defaults, user.join("settings.json")];
+    if workspace != home {
+        paths.push(project.join("settings.json"));
+    }
+    paths.push(system);
+    Ok(paths)
+}
+
+fn qwen_settings_disable(
+    paths: &[PathBuf],
+    name: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<bool, &'static str> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    const UNKNOWN: &str = "skill_visibility_unknown";
+    const SETTINGS_LIMIT: u64 = 1024 * 1024;
+    let name = name.to_lowercase();
+    let mut disabled = false;
+    for path in paths {
+        let file = match open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fs::File::from(fd),
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(_) => return Err(UNKNOWN),
+        };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err(UNKNOWN);
+        }
+        let mut content = Vec::new();
+        file.take(SETTINGS_LIMIT + 1)
+            .read_to_end(&mut content)
+            .map_err(|_| UNKNOWN)?;
+        if content.len() as u64 > SETTINGS_LIMIT || std::str::from_utf8(&content).is_err() {
+            return Err(UNKNOWN);
+        }
+        strip_qwen_json_comments(&mut content).ok_or(UNKNOWN)?;
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_slice(&content).map_err(|_| UNKNOWN)?;
+        if let Some(names) = fields
+            .get("skills")
+            .and_then(|skills| skills.get("disabled"))
+            .and_then(Value::as_array)
+        {
+            for value in names.iter().filter_map(Value::as_str) {
+                let expanded = expand_qwen_vars(value, &env).ok_or(UNKNOWN)?;
+                disabled |= expanded.trim().to_lowercase() == name;
+            }
+        }
+    }
+    Ok(disabled)
+}
+
+fn strip_qwen_json_comments(source: &mut [u8]) -> Option<()> {
+    let mut i = 0;
+    while i < source.len() {
+        match source.get(i..i + 2) {
+            _ if source[i] == b'"' => {
+                i += 1;
+                while let Some(&byte) = source.get(i) {
+                    i += 1;
+                    if byte == b'"' {
+                        break;
+                    }
+                    if byte == b'\\' {
+                        i += 1;
+                    }
+                }
+            }
+            Some(b"//") => {
+                let length = source[i + 2..]
+                    .iter()
+                    .position(|&byte| matches!(byte, b'\r' | b'\n'))
+                    .unwrap_or(source.len() - i - 2)
+                    + 2;
+                source[i..i + length].fill(b' ');
+                i += length;
+            }
+            Some(b"/*") => {
+                let length = source[i + 2..].windows(2).position(|pair| pair == b"*/")? + 4;
+                source[i..i + length].fill(b' ');
+                i += length;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(())
+}
+
+fn expand_qwen_vars(mut rest: &str, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    const MAX_EXPANDED_BYTES: usize = 1024 * 1024;
+    let mut result = String::new();
+    while let Some(dollar) = rest.find('$') {
+        result.push_str(&rest[..dollar]);
+        rest = &rest[dollar + 1..];
+        let reference = if let Some(braced) = rest.strip_prefix('{') {
+            braced
+                .find('}')
+                .filter(|&end| end > 0)
+                .map(|end| (&braced[..end], end + 2))
+        } else {
+            let end = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            (end > 0).then(|| (&rest[..end], end))
+        };
+        if let Some((key, length)) = reference {
+            if let Some(value) = env(key) {
+                if result.len() + value.len() > MAX_EXPANDED_BYTES {
+                    return None;
+                }
+                result.push_str(&value);
+            } else {
+                result.push('$');
+                result.push_str(&rest[..length]);
+            }
+            rest = &rest[length..];
+        } else {
+            result.push('$');
+        }
+    }
+    if result.len() + rest.len() > MAX_EXPANDED_BYTES {
+        return None;
+    }
+    result.push_str(rest);
+    Some(result)
+}
+
+fn valid_qwen_name(name: &str) -> bool {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory as _};
+
+    !matches!(name, "" | "." | "..")
+        && name.chars().all(|ch| {
+            "_:.-".contains(ch)
+                || matches!(
+                    ch.general_category_group(),
+                    GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+                )
+        })
+}
+
+fn qwen_match(
+    root: &Path,
+    name: &str,
+    diagnostics: &mut BTreeSet<&'static str>,
+) -> Result<Option<(PathBuf, bool)>, &'static str> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    const INACCESSIBLE: &str = "inaccessible_skill_root";
+    let root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(INACCESSIBLE),
+    };
+    let root_fd = open(
+        &root,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .map_err(|_| INACCESSIBLE)?;
+    let mut matched = None;
+    for (index, entry) in root.read_dir().map_err(|_| INACCESSIBLE)?.enumerate() {
+        if index >= 1024 {
+            return Err("skill_lookup_limit");
+        }
+        let entry = entry.map_err(|_| INACCESSIBLE)?;
+        let Ok(directory) = entry.path().canonicalize() else {
+            diagnostics.insert("invalid_skill_candidate");
+            continue;
+        };
+        if !directory.starts_with(&root) {
+            diagnostics.insert("symlink_outside_skill_root");
+            continue;
+        }
+        match directory.metadata() {
+            Ok(metadata) if metadata.is_dir() => (),
+            Ok(_) => continue,
+            Err(_) => {
+                diagnostics.insert("invalid_skill_candidate");
+                continue;
+            }
+        }
+        let Ok(manifest) = directory.join("SKILL.md").canonicalize() else {
+            diagnostics.insert("invalid_skill_candidate");
+            continue;
+        };
+        let Ok(relative) = manifest.strip_prefix(&root) else {
+            diagnostics.insert("skill_file_outside_skill_root");
+            continue;
+        };
+        let metadata = match qwen_manifest(&root_fd, relative) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => continue,
+            Err(code) => {
+                diagnostics.insert(code);
+                continue;
+            }
+        };
+        let declared = match &metadata["name"] {
+            Value::String(name) => name.clone(),
+            Value::Bool(value) => value.to_string(),
+            Value::Number(value) if value.is_f64() => {
+                value.as_f64().map_or_else(String::new, |n| n.to_string())
+            }
+            Value::Number(value) => value.to_string(),
+            _ => continue,
+        };
+        let description = &metadata["description"];
+        if declared != name || description.is_null() || description.as_str() == Some("") {
+            continue;
+        }
+        if matched.is_some() {
+            return Err("ambiguous_same_level");
+        }
+        let visibility = &metadata["disable-model-invocation"];
+        matched = Some((directory, visibility == true || visibility == "true"));
+    }
+    Ok(matched)
+}
+
+fn qwen_manifest(
+    root: &rustix::fd::OwnedFd,
+    relative: &Path,
+) -> Result<Option<Value>, &'static str> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    const LIMIT: u64 = 64 * 1024;
+    const INVALID: &str = "invalid_skill_candidate";
+    let read_only = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let dir_only = read_only | OFlags::DIRECTORY;
+    let mut parent = None;
+    let mut components = relative.components().peekable();
+    while let Some(Component::Normal(part)) = components.next() {
+        let last = components.peek().is_none();
+        let fd = openat(
+            parent.as_ref().unwrap_or(root),
+            part,
+            if last { read_only } else { dir_only },
+            Mode::empty(),
+        )
+        .map_err(|_| INVALID)?;
+        if !last {
+            parent = Some(fd);
+            continue;
+        }
+        let file = fs::File::from(fd);
+        if !file.metadata().map_err(|_| INVALID)?.is_file() {
+            return Err(INVALID);
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| INVALID)?;
+        return qwen_frontmatter(&bytes, LIMIT);
+    }
+    Err(INVALID)
+}
+
+fn qwen_frontmatter(bytes: &[u8], limit: u64) -> Result<Option<Value>, &'static str> {
+    let mut lines = bytes.split_inclusive(|byte| *byte == b'\n');
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    let start = first.len();
+    let first = first.strip_prefix(b"\xef\xbb\xbf").unwrap_or(first);
+    if first.trim_ascii_end() != b"---" {
+        return Ok(None);
+    }
+    let mut offset = start;
+    for line in lines {
+        let end = offset;
+        offset += line.len();
+        if offset as u64 > limit {
+            break;
+        }
+        // A leading indent is YAML content, even if the line ends in dashes.
+        if line.trim_ascii_end() == b"---" {
+            return Ok(std::str::from_utf8(&bytes[start..end])
+                .ok()
+                .and_then(asc_capability_skill_sec::scanner::qwen_metadata));
+        }
+    }
+    if bytes.len() as u64 > limit {
+        return Err("skill_frontmatter_limit");
+    }
+    Ok(None)
+}
+
 impl SkillLedgerCommand {
     pub(crate) fn request(&self) -> Result<DaemonRequest, InputError> {
         let params = match self {
-            Self::Score(_) => return Err(InputError::LocalCommand),
+            Self::Score(_) | Self::ResolveQwenSkill(_) => return Err(InputError::LocalCommand),
             Self::Init {
                 no_baseline,
                 force_keys,
@@ -390,8 +788,346 @@ fn absolute(path: &Path) -> Result<PathBuf, InputError> {
 mod tests {
     use crate::Cli;
     use serde_json::json;
+    use std::collections::BTreeSet;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::Path;
+
+    fn write_qwen_skill(root: &Path, dirname: &str, metadata: &str) -> std::path::PathBuf {
+        let skill = root.join(dirname);
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            format!("---\n{metadata}\n---\n# Sample\n"),
+        )
+        .unwrap();
+        skill
+    }
+
+    #[test]
+    fn qwen_lookup_uses_the_first_tier_with_a_unique_declared_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        let user = directory.path().join("user");
+        let metadata = "name: greeting\ndescription: Example";
+        let general = write_qwen_skill(&user.join("skills"), "user-folder", metadata);
+        let lookup = || super::qwen_select(&project, &user, "greeting", &mut BTreeSet::new());
+        assert_eq!(lookup(), Ok((general.canonicalize().unwrap(), false)));
+        let specific = write_qwen_skill(
+            &project.join("skills"),
+            "project-folder",
+            &format!("{metadata}\ndisable-model-invocation: true"),
+        );
+        assert_eq!(lookup(), Ok((specific.canonicalize().unwrap(), true)));
+        write_qwen_skill(&project.join("skills"), "another-folder", metadata);
+        assert_eq!(lookup(), Err("ambiguous_same_level"));
+        fs::remove_dir_all(project.join("skills")).unwrap();
+        fs::write(project.join("skills"), "not a root").unwrap();
+        assert_eq!(lookup(), Err("inaccessible_skill_root"));
+        fs::remove_file(project.join("skills")).unwrap();
+        fs::remove_dir_all(&user).unwrap();
+        assert_eq!(lookup(), Err("unsupported_or_unresolved"));
+    }
+
+    #[test]
+    fn qwen_home_uses_workspace_relative_and_home_relative_overrides() {
+        use std::ffi::OsStr;
+
+        let cwd = Path::new("/workspace");
+        let home = Path::new("/home/member");
+        for (input, expected) in [
+            (None, "/home/member/.qwen"),
+            (Some(""), "/home/member/.qwen"),
+            (Some("~"), "/home/member"),
+            (Some("~/a/b"), "/home/member/a/b"),
+            (Some("~\\a\\b"), "/home/member/a/b"),
+            (Some("config/qwen"), "/workspace/config/qwen"),
+            (Some("/custom/qwen"), "/custom/qwen"),
+        ] {
+            assert_eq!(
+                super::qwen_home(cwd, home, input.map(OsStr::new)),
+                Path::new(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_settings_scopes_and_overrides_follow_the_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("workspace");
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let user = home.join("custom-qwen");
+        let project = cwd.join(".qwen");
+        let overrides = |name: &str| match name {
+            "QWEN_CODE_SYSTEM_SETTINGS_PATH" => Some("etc/settings.json".into()),
+            "QWEN_CODE_SYSTEM_DEFAULTS_PATH" => Some("defaults.json".into()),
+            _ => None,
+        };
+        assert_eq!(
+            super::qwen_settings_paths(&cwd, &home, &project, &user, overrides),
+            Ok(vec![
+                cwd.join("defaults.json"),
+                user.join("settings.json"),
+                project.join("settings.json"),
+                cwd.join("etc/settings.json")
+            ])
+        );
+        let same_directory =
+            super::qwen_settings_paths(&home, &home, &home.join(".qwen"), &user, |_| None).unwrap();
+        assert_eq!(same_directory.len(), 3);
+        assert_eq!(same_directory[1], user.join("settings.json"));
+        assert_eq!(
+            same_directory[0],
+            same_directory[2].with_file_name("system-defaults.json")
+        );
+    }
+
+    #[test]
+    fn qwen_visibility_uses_all_settings_scopes_and_preserves_unknown_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = [
+            "defaults.json",
+            "user.json",
+            "workspace.json",
+            "system.json",
+        ]
+        .map(|name| temp.path().join(name));
+        let env = |key: &str| match key {
+            "EXAMPLE" => Some("greeting".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            super::qwen_settings_disable(&paths, "greeting", env),
+            Ok(false)
+        );
+        fs::write(&paths[0], r#"{ "skills": { "disabled": [" $EXAMPLE "] } }"#).unwrap();
+        fs::write(&paths[1], r#"{ /* note */ "skills": { "disabled": [" ${EXAMPLE}-extra ", 7] }, "url": "https://example.test/a/*b*/" }"#).unwrap();
+        fs::write(
+            &paths[2],
+            "{// sample\n\"skills\": {\"disabled\": [\"editor\"]}} ",
+        )
+        .unwrap();
+        assert_eq!(
+            super::qwen_settings_disable(&paths, "GREETING", env),
+            Ok(true)
+        );
+        assert_eq!(
+            super::qwen_settings_disable(&paths, "greeting-extra", env),
+            Ok(true)
+        );
+        assert_eq!(
+            super::qwen_settings_disable(&paths, "editor", env),
+            Ok(true)
+        );
+        assert_eq!(
+            super::qwen_settings_disable(&paths, "formatter", env),
+            Ok(false)
+        );
+        for invalid in ["{", "[]", "{/* unterminated", "{\"v\":NaN}"] {
+            fs::write(&paths[3], invalid).unwrap();
+            assert_eq!(
+                super::qwen_settings_disable(&paths, "greeting", env),
+                Err("skill_visibility_unknown")
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_settings_rejects_unreadable_and_non_regular_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = |_: &str| None;
+        let directory = temp.path().join("settings-dir");
+        fs::create_dir(&directory).unwrap();
+        assert_eq!(
+            super::qwen_settings_disable(std::slice::from_ref(&directory), "greeting", env),
+            Err("skill_visibility_unknown")
+        );
+        let blocking_file = temp.path().join("not-a-directory");
+        fs::write(&blocking_file, "{}").unwrap();
+        let inaccessible = blocking_file.join("settings.json");
+        assert_eq!(
+            super::qwen_settings_disable(std::slice::from_ref(&inaccessible), "greeting", env),
+            Err("skill_visibility_unknown")
+        );
+        let first = temp.path().join("settings-loop-a");
+        let second = temp.path().join("settings-loop-b");
+        symlink(&second, &first).unwrap();
+        symlink(&first, &second).unwrap();
+        assert_eq!(
+            super::qwen_settings_disable(std::slice::from_ref(&first), "greeting", env),
+            Err("skill_visibility_unknown")
+        );
+    }
+
+    #[test]
+    fn qwen_lookup_rejects_path_like_names_before_reading_the_workspace() {
+        for name in ["../escape", "/absolute", "a/b", "a\\b"] {
+            let mut diagnostics = BTreeSet::new();
+            let query = super::QwenSkillQuery {
+                cwd: Path::new("/workspace").to_path_buf(),
+                name: name.to_owned(),
+            };
+            assert_eq!(query.lookup(&mut diagnostics), Err("invalid_skill_name"));
+            assert!(diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen_frontmatter_disable_model_invocation_uses_core_schema_truth_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for (value, expected) in [
+            (None, false),
+            (Some("false"), false),
+            (Some("\"false\""), false),
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some("\"true\""), true),
+            (Some("'true'"), true),
+        ] {
+            let metadata = match value {
+                Some(value) => format!(
+                    "name: greeting\ndescription: Example\ndisable-model-invocation: {value}"
+                ),
+                None => "name: greeting\ndescription: Example".to_owned(),
+            };
+            let skill = write_qwen_skill(root, "example-folder", &metadata);
+            let mut diagnostics = BTreeSet::new();
+            assert_eq!(
+                super::qwen_match(root, "greeting", &mut diagnostics),
+                Ok(Some((skill.canonicalize().unwrap(), expected))),
+                "disable-model-invocation: {value:?}"
+            );
+            assert!(diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen_lookup_confines_manifests_to_the_selected_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        fs::create_dir(&root).unwrap();
+        let data = "name: greeting\ndescription: Example";
+        let target = write_qwen_skill(directory.path(), "outside", data);
+        symlink(&target, root.join("outside-link")).unwrap();
+        fs::create_dir(root.join("manifest-link")).unwrap();
+        symlink(target.join("SKILL.md"), root.join("manifest-link/SKILL.md")).unwrap();
+        symlink(root.join("missing"), root.join("broken-link")).unwrap();
+        symlink(root.join("loop"), root.join("loop")).unwrap();
+        fs::write(root.join("regular-file"), data).unwrap();
+        let mut diagnostics = BTreeSet::new();
+        assert_eq!(
+            super::qwen_match(&root, "greeting", &mut diagnostics),
+            Ok(None)
+        );
+        assert_eq!(
+            diagnostics,
+            [
+                "invalid_skill_candidate",
+                "skill_file_outside_skill_root",
+                "symlink_outside_skill_root"
+            ]
+            .into()
+        );
+        let inner = write_qwen_skill(&root.join("nested"), "inner", data);
+        symlink(&inner, root.join("inner-link")).unwrap();
+        assert_eq!(
+            super::qwen_match(&root, "greeting", &mut diagnostics),
+            Ok(Some((inner.canonicalize().unwrap(), false)))
+        );
+    }
+
+    #[test]
+    fn qwen_lookup_selects_the_same_directory_for_equivalent_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for metadata in [
+            "name: greeting\ndescription: Example",
+            "\"name\": greeting\n\"description\": Example",
+            "{name: greeting, description: Example}",
+            "name: &greeting greeting\ndescription: Example",
+            "name: >-\n  greeting\ndescription: Example",
+        ] {
+            let skill = write_qwen_skill(root, "example-folder", metadata);
+            let mut diagnostics = BTreeSet::new();
+            assert_eq!(
+                super::qwen_match(root, "greeting", &mut diagnostics),
+                Ok(Some((skill.canonicalize().unwrap(), false)))
+            );
+            assert!(diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn qwen_lookup_reports_incomplete_entry_without_losing_valid_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let skill = write_qwen_skill(
+            root,
+            "example-folder",
+            "name: greeting\ndescription: Example",
+        );
+        let unfinished = root.join("unfinished");
+        fs::create_dir(&unfinished).unwrap();
+        fs::write(
+            unfinished.join("SKILL.md"),
+            format!("---\ndescription: {}", "a".repeat(64 * 1024)),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("not-a-manifest/SKILL.md")).unwrap();
+        let mut diagnostics = BTreeSet::new();
+        assert_eq!(
+            super::qwen_match(root, "greeting", &mut diagnostics),
+            Ok(Some((skill.canonicalize().unwrap(), false)))
+        );
+        assert_eq!(
+            diagnostics,
+            ["invalid_skill_candidate", "skill_frontmatter_limit"].into()
+        );
+    }
+
+    #[test]
+    fn qwen_lookup_distinguishes_root_errors_from_missing_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let not_a_directory = temp.path().join("file");
+        fs::write(&not_a_directory, "example").unwrap();
+        let mut diagnostics = BTreeSet::new();
+        assert_eq!(
+            super::qwen_match(&missing, "greeting", &mut diagnostics),
+            Ok(None)
+        );
+        assert_eq!(
+            super::qwen_match(&not_a_directory, "greeting", &mut diagnostics),
+            Err("inaccessible_skill_root")
+        );
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn qwen_frontmatter_is_line_delimited_and_bounded() {
+        let body = b"\xef\xbb\xbf--- \t\r\nname: greeting\r\ndescription: |-\r\n  Example\r\n  ---\r\n---\t \r\n# Body";
+        let metadata = super::qwen_frontmatter(body, 256).unwrap().unwrap();
+        assert_eq!(metadata["description"], "Example\n---");
+        let closed = b"---\nname: greeting\n--- \t";
+        let limit = closed.len() as u64;
+        assert_eq!(
+            super::qwen_frontmatter(closed, limit).unwrap().unwrap()["name"],
+            "greeting"
+        );
+        assert_eq!(
+            super::qwen_frontmatter(closed, limit - 1),
+            Err("skill_frontmatter_limit")
+        );
+        let mut open_header = b"---\n".to_vec();
+        open_header.resize(65, b' ');
+        assert_eq!(
+            super::qwen_frontmatter(&open_header, 64),
+            Err("skill_frontmatter_limit")
+        );
+        assert_eq!(super::qwen_frontmatter(b"# No metadata\n", 64), Ok(None));
+    }
 
     #[test]
     fn findings_preserve_filesystem_errors_and_bounded_regular_file_reads() {

@@ -9,11 +9,8 @@ permission override.
 
 import json
 import os
-import re
-import stat
 import subprocess
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,19 +20,32 @@ from trace_context import trace_context, with_trace_context
 _TOOL_NAME = "skill"
 _CHECK_TIMEOUT_SECONDS = 5
 _INIT_TIMEOUT_SECONDS = 3
+_LOOKUP_TIMEOUT_SECONDS = 1.5  # Keep lookup, init and show within the hook deadline.
 _DEFAULT_POLICY = "ask"
 _HOOK_ENABLED = env_flag_enabled("SKILL_LEDGER_HOOK_ENABLED", True)
 _LEDGER_STATUSES = frozenset({"pass", "none", "drifted", "warn", "deny", "tampered"})
-_MAX_FRONTMATTER_LINES = 128
-_ENV_VAR_PATTERN = re.compile(r"\$(?:(\w+)|{([^}]+)})", flags=re.ASCII)
-
-
-@dataclass(frozen=True)
-class _ResolvedSkill:
-    """One safely resolved disk Skill and its model-visibility metadata."""
-
-    directory: Path
-    disable_model_invocation: bool
+_LOOKUP_DIAGNOSTICS = frozenset(
+    {
+        "ambiguous_same_level",
+        "inaccessible_skill_root",
+        "invalid_cwd",
+        "invalid_qwen_home",
+        "invalid_skill_name",
+        "model_invocation_disabled",
+        "skill_disabled_by_settings",
+        "skill_lookup_limit",
+        "skill_visibility_unknown",
+        "unsupported_or_unresolved",
+    }
+)
+_CANDIDATE_DIAGNOSTICS = frozenset(
+    {
+        "invalid_skill_candidate",
+        "skill_file_outside_skill_root",
+        "skill_frontmatter_limit",
+        "symlink_outside_skill_root",
+    }
+)
 
 
 def _noop() -> str:
@@ -100,446 +110,44 @@ def _read_policy(input_data: dict[str, Any]) -> str:
     return policy
 
 
-def _valid_skill_name(skill_name: str) -> bool:
-    """Reject path-like values without using them for filesystem lookup."""
-    return bool(
-        skill_name
-        and skill_name not in {".", ".."}
-        and "/" not in skill_name
-        and "\\" not in skill_name
-        and "\x00" not in skill_name
-        and not Path(skill_name).is_absolute()
-    )
-
-
-def _frontmatter_scalar(value: str) -> str | None:
-    """Parse the plain or quoted scalar forms accepted for a Skill name."""
-    value = value.strip()
-    if not value:
-        return None
-    if value.startswith('"') and value.endswith('"'):
-        try:
-            decoded = json.loads(value)
-        except json.JSONDecodeError:
-            return None
-        return decoded.strip() if isinstance(decoded, str) and decoded.strip() else None
-    if value.startswith("'") and value.endswith("'"):
-        decoded = value[1:-1].replace("''", "'").strip()
-        return decoded or None
-    if " #" in value:
-        value = value.split(" #", 1)[0].rstrip()
-    return value or None
-
-
-def _frontmatter_disables_model(value: str) -> bool | None:
-    """Parse Qwen's boolean-or-literal-"true" model-invocation flag."""
-    raw = value.strip()
-    if not raw:
-        return False
-    if raw.startswith('"'):
-        if not raw.endswith('"'):
-            return None
-        try:
-            decoded = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-        return decoded == "true"
-    if raw.startswith("'"):
-        if not raw.endswith("'"):
-            return None
-        return raw[1:-1].replace("''", "'") == "true"
-    if " #" in raw:
-        raw = raw.split(" #", 1)[0].rstrip()
-    return raw.lower() == "true"
-
-
-def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
-    """Read bounded metadata needed to identify one model-visible Skill."""
-    try:
-        with skill_file.open(encoding="utf-8-sig") as stream:
-            if stream.readline().strip() != "---":
-                return None
-            name: str | None = None
-            description_present = False
-            disable_model_invocation = False
-            for _ in range(_MAX_FRONTMATTER_LINES):
-                line = stream.readline()
-                if not line:
-                    return None
-                stripped = line.strip()
-                if stripped == "---":
-                    if name is None or not description_present:
-                        return None
-                    return name, disable_model_invocation
-                key, separator, value = line.partition(":")
-                key = key.strip()
-                if separator and key == "name":
-                    name = _frontmatter_scalar(value)
-                elif separator and key == "description":
-                    description_present = _frontmatter_scalar(value) is not None
-                elif separator and key == "disable-model-invocation":
-                    parsed = _frontmatter_disables_model(value)
-                    if parsed is None:
-                        return None
-                    disable_model_invocation = parsed
-    except (OSError, UnicodeError):
-        return None
-    return None
-
-
-def _qwen_home(cwd: str) -> Path:
-    """Resolve QWEN_HOME with the path semantics used by Qwen Code."""
-    configured = os.environ.get("QWEN_HOME")
-    if not configured:
-        return Path.home() / ".qwen"
-
-    resolved = configured
-    if resolved == "~" or resolved.startswith("~/") or resolved.startswith("~\\"):
-        suffix = resolved[2:] if resolved != "~" else ""
-        segments = [segment for segment in re.split(r"[/\\]+", suffix) if segment]
-        return Path.home().joinpath(*segments)
-
-    configured_path = Path(resolved)
-    if not configured_path.is_absolute():
-        configured_path = Path(cwd) / configured_path
-    return configured_path.resolve(strict=False)
-
-
-def _supported_skill_bases(cwd: str) -> list[Path]:
-    """Return project then user Qwen skill roots in runtime precedence order."""
-    return [Path(cwd) / ".qwen" / "skills", _qwen_home(cwd) / "skills"]
-
-
-def _candidate_skill_dirs(
-    base: Path,
-    skill_name: str,
-    input_data: dict[str, Any],
-) -> tuple[list[_ResolvedSkill], bool]:
-    """Return matching candidates and whether the root itself was inaccessible."""
-    try:
-        if not base.exists():
-            return [], False
-        resolved_base = base.resolve(strict=True)
-        if not resolved_base.is_dir():
-            _diagnostic(
-                "invalid_skill_root",
-                input_data,
-                skill_name=skill_name,
-                detail=str(base),
-            )
-            return [], True
-        entries = sorted(base.iterdir(), key=lambda path: path.name)
-    except (OSError, ValueError) as exc:
-        _diagnostic(
-            "inaccessible_skill_root",
-            input_data,
-            skill_name=skill_name,
-            detail=f"{base}: {type(exc).__name__}",
-        )
-        return [], True
-
-    matches: list[_ResolvedSkill] = []
-    for entry in entries:
-        try:
-            entry.lstat()
-            resolved_dir = entry.resolve(strict=True)
-            if not resolved_dir.is_relative_to(resolved_base):
-                _diagnostic(
-                    "symlink_outside_skill_root",
-                    input_data,
-                    skill_name=skill_name,
-                    detail=str(entry),
-                )
-                continue
-            if not stat.S_ISDIR(resolved_dir.stat().st_mode):
-                continue
-
-            skill_file = (resolved_dir / "SKILL.md").resolve(strict=True)
-            if not skill_file.is_relative_to(resolved_base):
-                _diagnostic(
-                    "skill_file_outside_skill_root",
-                    input_data,
-                    skill_name=skill_name,
-                    detail=str(entry),
-                )
-                continue
-            if not stat.S_ISREG(skill_file.stat().st_mode):
-                continue
-        except (OSError, RuntimeError, ValueError) as exc:
-            _diagnostic(
-                "invalid_skill_candidate",
-                input_data,
-                skill_name=skill_name,
-                detail=f"{entry}: {type(exc).__name__}",
-            )
-            continue
-
-        metadata = _skill_frontmatter_metadata(skill_file)
-        if metadata is not None and metadata[0] == skill_name:
-            matches.append(
-                _ResolvedSkill(
-                    directory=resolved_dir,
-                    disable_model_invocation=metadata[1],
-                )
-            )
-    return matches, False
-
-
 def _resolve_skill_dir(
-    skill_name: str,
-    cwd: str,
-    input_data: dict[str, Any],
-) -> _ResolvedSkill | None:
-    """Resolve one supported Qwen skill without guessing ambiguous sources."""
-    if not _valid_skill_name(skill_name):
-        _diagnostic("invalid_skill_name", input_data, skill_name=skill_name)
-        return None
-
+    skill_name: str, cwd: str, input_data: dict[str, Any]
+) -> Path | None:
+    """Ask Rust for the selected, model-visible Qwen skill directory."""
     try:
-        skill_bases = _supported_skill_bases(cwd)
-    except (OSError, RuntimeError, ValueError) as exc:
-        _diagnostic(
-            "invalid_qwen_home",
-            input_data,
-            skill_name=skill_name,
-            detail=type(exc).__name__,
+        result = subprocess.run(
+            [
+                "agent-sec-cli",
+                "skill-ledger",
+                "resolve-qwen-skill",
+                f"--cwd={cwd}",
+                "--",
+                skill_name,
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=_LOOKUP_TIMEOUT_SECONDS,
         )
-        return None
-
-    for base in skill_bases:
-        candidates, root_failed = _candidate_skill_dirs(base, skill_name, input_data)
-        if root_failed:
+        response = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        response = None
+    if isinstance(response, dict):
+        diagnostics = response.get("diagnostics")
+        if isinstance(diagnostics, list):
+            for code in sorted(_CANDIDATE_DIAGNOSTICS):
+                if code in diagnostics:
+                    _diagnostic(code, input_data, skill_name=skill_name)
+        status = response.get("status")
+        if status == "matched":
+            directory = response.get("directory")
+            if isinstance(directory, str) and (path := Path(directory)).is_absolute():
+                return path
+        elif isinstance(status, str) and status in _LOOKUP_DIAGNOSTICS:
+            _diagnostic(status, input_data, skill_name=skill_name)
             return None
-        if len(candidates) > 1:
-            _diagnostic(
-                "ambiguous_same_level",
-                input_data,
-                skill_name=skill_name,
-                detail=str(base),
-            )
-            return None
-        if candidates:
-            return candidates[0]
-
-    _diagnostic(
-        "unsupported_or_unresolved",
-        input_data,
-        skill_name=skill_name,
-    )
+    _diagnostic("skill_lookup_failed", input_data, skill_name=skill_name)
     return None
-
-
-def _strip_json_comments(content: str) -> str:
-    """Remove JSON comments without treating comment markers in strings as syntax."""
-    output: list[str] = []
-    index = 0
-    in_string = False
-    escaped = False
-    while index < len(content):
-        char = content[index]
-        if in_string:
-            output.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
-
-        if char == '"':
-            in_string = True
-            output.append(char)
-            index += 1
-            continue
-
-        next_char = content[index + 1] if index + 1 < len(content) else ""
-        if char == "/" and next_char == "/":
-            output.extend((" ", " "))
-            index += 2
-            while index < len(content) and content[index] not in "\r\n":
-                output.append(" ")
-                index += 1
-            continue
-        if char == "/" and next_char == "*":
-            output.extend((" ", " "))
-            index += 2
-            while index < len(content):
-                if (
-                    content[index] == "*"
-                    and index + 1 < len(content)
-                    and content[index + 1] == "/"
-                ):
-                    output.extend((" ", " "))
-                    index += 2
-                    break
-                output.append(content[index] if content[index] in "\r\n" else " ")
-                index += 1
-            else:
-                raise ValueError("unterminated block comment")
-            continue
-
-        output.append(char)
-        index += 1
-    return "".join(output)
-
-
-def _resolve_settings_path(value: str, cwd: str) -> Path:
-    """Resolve a Qwen system settings override against the hook working dir."""
-    path = Path(value)
-    return path if path.is_absolute() else (Path(cwd) / path).resolve(strict=False)
-
-
-def _system_settings_path(cwd: str) -> Path:
-    """Return Qwen's platform-specific system settings path."""
-    configured = os.environ.get("QWEN_CODE_SYSTEM_SETTINGS_PATH")
-    if configured:
-        return _resolve_settings_path(configured, cwd)
-    if sys.platform == "darwin":
-        return Path("/Library/Application Support/QwenCode/settings.json")
-    if sys.platform == "win32":
-        return Path(r"C:\ProgramData\qwen-code\settings.json")
-    return Path("/etc/qwen-code/settings.json")
-
-
-def _system_defaults_path(cwd: str, system_settings: Path) -> Path:
-    """Return Qwen's system-defaults path, including its environment override."""
-    configured = os.environ.get("QWEN_CODE_SYSTEM_DEFAULTS_PATH")
-    if configured:
-        return _resolve_settings_path(configured, cwd)
-    return system_settings.parent / "system-defaults.json"
-
-
-def _workspace_settings_active(cwd: str) -> bool:
-    """Match Qwen's rule that omits workspace settings in the home directory."""
-    home = Path.home().resolve(strict=True)
-    workspace = Path(cwd).resolve(strict=False)
-    try:
-        workspace = workspace.resolve(strict=True)
-    except OSError:
-        pass
-    return workspace != home
-
-
-def _settings_paths(cwd: str) -> list[Path]:
-    """Return Qwen settings scopes in their documented merge order."""
-    system_settings = _system_settings_path(cwd)
-    paths = [
-        _system_defaults_path(cwd, system_settings),
-        _qwen_home(cwd) / "settings.json",
-    ]
-    if _workspace_settings_active(cwd):
-        paths.append(Path(cwd) / ".qwen" / "settings.json")
-    paths.append(system_settings)
-    return paths
-
-
-def _expand_env_vars(value: str) -> str:
-    """Expand Qwen-style $VAR and ${VAR} references from the hook environment."""
-
-    def replace(match: re.Match[str]) -> str:
-        variable = match.group(1) or match.group(2)
-        return os.environ.get(variable, match.group(0))
-
-    return _ENV_VAR_PATTERN.sub(replace, value)
-
-
-def _reject_json_constant(value: str) -> None:
-    """Reject non-standard constants accepted by Python but not JSON.parse."""
-    raise ValueError(f"invalid JSON constant: {value}")
-
-
-def _read_disabled_skill_names(
-    cwd: str,
-    input_data: dict[str, Any],
-    skill_name: str,
-) -> frozenset[str] | None:
-    """Read only Qwen's UNION-merged skills.disabled setting."""
-    try:
-        settings_paths = _settings_paths(cwd)
-    except (OSError, RuntimeError, ValueError) as exc:
-        _diagnostic(
-            "skill_visibility_unknown",
-            input_data,
-            skill_name=skill_name,
-            detail=f"settings_paths:{type(exc).__name__}",
-        )
-        return None
-
-    disabled: set[str] = set()
-    for settings_path in settings_paths:
-        try:
-            settings_mode = settings_path.stat().st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            _diagnostic(
-                "skill_visibility_unknown",
-                input_data,
-                skill_name=skill_name,
-                detail=f"{settings_path}:{type(exc).__name__}",
-            )
-            return None
-
-        try:
-            if not stat.S_ISREG(settings_mode):
-                raise OSError("settings path is not a regular file")
-            content = settings_path.read_text(encoding="utf-8")
-            settings = json.loads(
-                _strip_json_comments(content),
-                parse_constant=_reject_json_constant,
-            )
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-            _diagnostic(
-                "skill_visibility_unknown",
-                input_data,
-                skill_name=skill_name,
-                detail=f"{settings_path}:{type(exc).__name__}",
-            )
-            return None
-
-        if not isinstance(settings, dict):
-            _diagnostic(
-                "skill_visibility_unknown",
-                input_data,
-                skill_name=skill_name,
-                detail=f"{settings_path}:invalid_root",
-            )
-            return None
-        skills = settings.get("skills")
-        if not isinstance(skills, dict):
-            continue
-        raw_names = skills.get("disabled")
-        if not isinstance(raw_names, list):
-            continue
-        disabled.update(
-            normalized
-            for raw_name in raw_names
-            if isinstance(raw_name, str)
-            if (normalized := _expand_env_vars(raw_name).strip().lower())
-        )
-    return frozenset(disabled)
-
-
-def _is_model_invocable(
-    skill: _ResolvedSkill,
-    skill_name: str,
-    cwd: str,
-    input_data: dict[str, Any],
-) -> bool:
-    """Return whether Qwen can dispatch the tool call to this disk Skill."""
-    if skill.disable_model_invocation:
-        _diagnostic("model_invocation_disabled", input_data, skill_name=skill_name)
-        return False
-
-    disabled_names = _read_disabled_skill_names(cwd, input_data, skill_name)
-    if disabled_names is None:
-        return False
-    if skill_name.lower() in disabled_names:
-        _diagnostic("skill_disabled_by_settings", input_data, skill_name=skill_name)
-        return False
-    return True
 
 
 def _ensure_keys(input_data: dict[str, Any], skill_name: str) -> bool:
@@ -723,11 +331,8 @@ def main() -> None:
             print(_noop())
             return
 
-        skill = _resolve_skill_dir(skill_name, cwd, input_data)
-        if skill is None:
-            print(_noop())
-            return
-        if not _is_model_invocable(skill, skill_name, cwd, input_data):
+        skill_dir = _resolve_skill_dir(skill_name, cwd, input_data)
+        if skill_dir is None:
             print(_noop())
             return
 
@@ -735,7 +340,7 @@ def main() -> None:
         if not _ensure_keys(input_data, skill_name):
             print(_noop())
             return
-        summary = _show_skill(skill.directory, input_data, skill_name)
+        summary = _show_skill(skill_dir, input_data, skill_name)
         if summary is None:
             print(_noop())
             return
