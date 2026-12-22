@@ -463,8 +463,8 @@ show_status() {
     step "Build Status"
     
     info "SRPM Build Log:"
-    if [ -f "/tmp/kernel-rpmbuild.log" ]; then
-        tail -10 /tmp/kernel-rpmbuild.log
+    if [ -f "$LOG_FILE" ]; then
+        tail -10 "$LOG_FILE"
     else
         warn "SRPM build log not found"
     fi
