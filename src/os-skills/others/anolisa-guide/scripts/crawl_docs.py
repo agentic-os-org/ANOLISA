@@ -281,12 +281,22 @@ def extract_markdown(html, url, final_url=None):
 
 
 def _convert_guide(html: str) -> str:
-    """Preserve table images and choose code fences before HTML boundaries are lost."""
+    """Preserve table markup and choose code fences before HTML boundaries are lost."""
     options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
-    if "<pre" not in html and not ("<table" in html and "<img" in html):
+    table_markup = "<table" in html and ("<img" in html or "<br" in html)
+    if "<pre" not in html and not table_markup:
         return markdownify.markdownify(html, **options)
 
     class GuideConverter(markdownify.MarkdownConverter):
+        def convert_br(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            # A physical newline would split the row. Use the same inline
+            # break as adjacent cell paragraphs, except in literal code.
+            if el.find_parent(["td", "th"]) and not el.find_parent(
+                ["code", "pre", "kbd", "samp"]
+            ):
+                return "<br>"
+            return super().convert_br(el, text, *args, **kwargs)
+
         def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             if "```" not in text:
                 return super().convert_pre(el, text, *args, **kwargs)
