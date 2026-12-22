@@ -61,3 +61,72 @@ def test_integration_exit_for_batch_artifacts(tmp_path, monkeypatch, results, su
     with pytest.raises(SystemExit) as result:
         integration.main()
     assert result.value.code == exit_code
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ["--tasks-string", ""],
+        ["--tasks-string", " , "],
+        ["--range", ""],
+        ["--count", "-1"],
+    ],
+)
+def test_invalid_selection_stops_before_cleanup_or_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: list[str]
+) -> None:
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import run_integration_test as integration
+
+    calls = []
+    monkeypatch.setattr(integration, "TRACES_DIR", tmp_path)
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001", "T002"])
+    monkeypatch.setattr(
+        integration, "_cleanup_old_traces", lambda **kw: calls.append("cleanup")
+    )
+
+    def run(**kwargs):
+        calls.append(kwargs["task_ids"])
+        return {}
+
+    monkeypatch.setattr(integration, "run_ce_runner_batch", run)
+    argv = ["integration", "--mode", "ce-runner", "--cleanup", "--no-pytest"]
+    monkeypatch.setattr(sys, "argv", [*argv, *selection])
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+    assert calls == []
+    assert error.value.code != 0
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        ([], [1, 2, 3, 4, 5]),
+        (["--count", "0"], [1, 2, 3, 4, 5, 6]),
+        (["--range", "2-3"], [2, 3]),
+        (["--tasks-string", "T002"], [2]),
+    ],
+)
+def test_integration_preserves_explicit_and_default_selection(
+    monkeypatch: pytest.MonkeyPatch, selection: list[str], expected: list[int]
+) -> None:
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import run_integration_test as integration
+
+    tasks = [f"T{i:03d}" for i in range(1, 7)]
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: tasks)
+
+    selected = []
+
+    def capture(**kwargs):
+        selected.extend(kwargs["task_ids"])
+        return {}
+
+    monkeypatch.setattr(integration, "run_ce_runner_batch", capture)
+    argv = ["integration", "--mode", "ce-runner", "--no-pytest"]
+    monkeypatch.setattr(sys, "argv", [*argv, *selection])
+    with pytest.raises(SystemExit):
+        integration.main()
+    assert selected == [f"T{i:03d}" for i in expected]

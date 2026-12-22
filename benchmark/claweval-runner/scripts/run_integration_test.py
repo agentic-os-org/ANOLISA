@@ -412,6 +412,12 @@ def main():
 
     args = parser.parse_args()
 
+    # Explicit empty selectors must never fall back to the default batch.
+    if args.range_str is not None and not args.range_str.strip():
+        parser.error("--range 不能为空")
+    if args.count < 0:
+        parser.error("--count 必须为非负整数（0 表示全部）")
+
     # When --range is used alone without --type explicitly set, auto-switch to all-types mode
     # argparse has no built-in way to detect "was this explicitly set", so check sys.argv
     type_explicitly_set = any(a.startswith("--type") for a in sys.argv[1:])
@@ -430,7 +436,7 @@ def main():
     print(f"{'='*72}")
 
     # Select tasks: --tasks-string takes priority, mutually exclusive with --type/--count/--range
-    if args.tasks_string:
+    if args.tasks_string is not None:
         type_explicitly = any(a.startswith("--type") for a in sys.argv[1:])
         count_explicitly = any(a.startswith("--count") for a in sys.argv[1:])
         if type_explicitly or count_explicitly or args.range_str:
