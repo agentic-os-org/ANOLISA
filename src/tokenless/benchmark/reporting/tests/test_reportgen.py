@@ -6,11 +6,12 @@ import itertools
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from reportgen import ReportError, Row
+from reportgen import ReportError, Row, statistics
 from reportgen.__main__ import generate, main, parser
 from reportgen.loaders import l1, l2, l3
 from reportgen.model import combine, digest
@@ -1575,6 +1576,40 @@ def test_same_input_aliases_preserve_rows_but_count_once():
     assert result["measured"] == 1 and result["weighted"] == 0.4
     assert result["rates"]["ci95"] is None
     assert result["latency_ms"]["median"] == 2
+
+
+def test_renaming_an_input_or_adding_an_alias_keeps_the_mean_interval() -> None:
+    rows = [
+        Row(
+            "l2",
+            "tokenless",
+            "default",
+            f"sample-{i}",
+            "json",
+            100,
+            after,
+            input_hash=digest(f"input-{i}"),
+            output_hash=digest(f"output-{i}"),
+        )
+        for i, after in enumerate((10, 77, 43, 9, 76, 42))
+    ]
+    first = replace(rows[4], sample="alias")
+    baseline = summary(combine(rows))
+    assert baseline["measured"] == 6
+    assert baseline["rates"]["ci95"] is not None
+    for variant in (rows[:4] + [first] + rows[5:], [*rows, first]):
+        measured = summary(combine(variant))
+        assert measured["measured"] == 6
+        assert measured["rates"] == baseline["rates"]
+
+
+def test_bootstrap_preserves_order_and_multiplicity_of_the_input() -> None:
+    values = [8, 1, 1, 0, 1, -3]
+    original = values.copy()
+    result = statistics.describe(values)
+    assert values == original
+    assert result["n"] == 6 and result["mean"] == pytest.approx(8 / 6)
+    assert result == statistics.describe(list(reversed(values)))
 
 
 def test_aliases_with_different_outputs_are_not_stable_observations():

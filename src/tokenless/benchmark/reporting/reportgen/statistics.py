@@ -20,6 +20,8 @@ def percentile(values, share):
 def describe(values):
     if not values:
         return None
+    # The seed fixes sampled indices. Keep their values independent of sample names.
+    values = sorted(values)
     rng = random.Random(42)
     samples = sorted(statistics.fmean(rng.choices(values, k=len(values))) for _ in range(1000))
     return {
