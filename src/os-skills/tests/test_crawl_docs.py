@@ -385,6 +385,21 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 self.assertIn(f"{outer}md\n{body}\n{outer}\n", content)
                 self.assertTrue(content.rstrip().endswith("```\nplain\n```"))
 
+    def test_extract_markdown_keeps_authored_h1_title(self) -> None:
+        for heading, expected in (
+            ("Release - Linux notes", "Release - Linux notes"),
+            ("Use <code>npm</code> now", "Use npm now"),
+            ("", "Guide"),
+        ):
+            h1 = f"<h1>{heading}</h1>" if heading else ""
+            html_doc = (
+                "<html><head><title>Guide - Alibaba Cloud Linux</title></head>"
+                f'<body>{h1}<div class="markdown-body"><p>Body</p></div></body></html>'
+            )
+            with self.subTest(heading=heading), contextlib.redirect_stdout(io.StringIO()):
+                data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
+            self.assertEqual(data["title"], expected)
+
     def test_extract_markdown_supports_fallback_container(self) -> None:
         html_doc = '<html><head><title>Guide</title></head><body><div class="doc-content"><p>Fallback body.</p></div></body></html>'
         with contextlib.redirect_stdout(io.StringIO()):
