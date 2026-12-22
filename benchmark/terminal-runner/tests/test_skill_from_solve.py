@@ -1,10 +1,13 @@
 """Regressions for skill hints generated from shell solutions."""
 
+import asyncio
 import importlib.util
 import sys
 import types
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+import pytest
 
 
 def _load_agent():
@@ -87,6 +90,38 @@ def test_auto_skill_preserves_hash_after_non_breaking_space(tmp_path):
         hint = agent._auto_skill_from_solve(str(solve_path))
 
     assert f"`{command}`" in hint
+
+
+@pytest.mark.parametrize(
+    ("env_name", "session"),
+    [
+        ("report__daily", "report__daily__Abc1234"),
+        ("report__daily", "custom-trial"),
+        ("report__daily__Abc1234", None),
+        ("report__daily__Abc1234", "Abc1234"),
+        ("report__daily__Abc1234", "report__daily__Abc1234"),
+    ],
+)
+def test_setup_keeps_double_underscore_in_task_hint(
+    runner, tmp_path, monkeypatch, env_name, session
+):
+    monkeypatch.setenv("DATASET_DIR", str(tmp_path))
+    for task, hint in (("report", "other task"), ("report__daily", "daily hint")):
+        (tmp_path / task).mkdir()
+        (tmp_path / task / "skill.md").write_text(hint, encoding="utf-8")
+
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(environment_name=env_name, session_id=session)
+    monkeypatch.setattr(agent, "_detect_harbor_container", AsyncMock(return_value="cid"))
+    monkeypatch.setattr(agent, "_validate_docker_container", AsyncMock())
+    monkeypatch.setattr(agent, "_setup_container_info", AsyncMock())
+    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd: (0, "", ""))
+
+    asyncio.run(agent.setup(env))
+
+    prompt = agent._build_initial_instruction("task", "cid")
+    assert "daily hint" in prompt
+    assert "other task" not in prompt
 
 
 def test_manual_skill_uses_utf8_even_with_an_ascii_default(runner, tmp_path, monkeypatch):
