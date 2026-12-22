@@ -108,6 +108,18 @@ def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> 
                 "Pass this trial's env_snapshot.json with --env-snapshot."
             )
 
+    for index, path in enumerate(getattr(task, "env_snapshot_files", ()), start=1):
+        # The collector records each literal read, even for a missing file.
+        # Globs have one entry per match and may legitimately match nothing.
+        if "*" in path or "?" in path:
+            continue
+        record = entries.get(f"file:{path}")
+        if not isinstance(record, dict) or not record:
+            raise ValueError(
+                f"Missing snapshot file {index} result for {task.task_id}. "
+                "Pass this trial's env_snapshot.json with --env-snapshot."
+            )
+
 
 def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
     """Normalize judge config, accepting ``model_id`` or ``model``."""
@@ -414,7 +426,7 @@ def main():
     parser.add_argument(
         "--env-snapshot",
         default=None,
-        help="Trial env_snapshot.json (required for tasks with env_snapshot_commands)",
+        help="Trial env_snapshot.json (required for snapshot commands or literal files)",
     )
     args = parser.parse_args()
 

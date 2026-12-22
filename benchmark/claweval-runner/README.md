@@ -322,6 +322,12 @@ contain the command results. If the snapshot or a declared command record
 is missing, grading stops before replacing the trace. A completed check
 that reports missing agent output still counts toward the grade.
 
+For literal paths in `env_snapshot_files`, pass the same trial's snapshot
+even when there are no commands. Each such path needs a `file:` record.
+An absent record stops regrading before the trace is replaced. A read
+reporting a missing or empty answer remains valid evidence. Glob patterns
+can match no files.
+
 If a configured judge cannot start or an evaluation returns no result after
 retries, grading fails without replacing the trace. Use `--retry-failed` to
 rerun affected batch trials. A returned score of zero is a valid result.

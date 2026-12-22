@@ -263,6 +263,40 @@ def test_failed_snapshot_read_preserves_the_previous_grade(
     assert sample_trace.read_bytes() == saved
 
 
+@pytest.mark.parametrize(
+    "snapshot", [None, {}, {"file:/other": {"content": "x"}}, {"file:/answer": None}]
+)
+def test_literal_file_regrade_requires_evidence(
+    grader_env: SimpleNamespace, sample_trace: Path, snapshot: dict | None
+) -> None:
+    grader_env.task.env_snapshot_files = ["/answer"]
+    grade = grader_env.module.grade_trace
+    grade(
+        str(sample_trace),
+        "task.yaml",
+        env_snapshot_data={"file:/answer": {"content": "x"}},
+    )
+    saved = sample_trace.read_bytes()
+
+    with pytest.raises(ValueError, match=r"snapshot file 1.*--env-snapshot"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert grader_env.judge_inits == []
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize("record", [{"error": "file not found"}, {"content": ""}])
+def test_literal_file_regrade_keeps_missing_outputs_and_empty_globs(
+    grader_env: SimpleNamespace, sample_trace: Path, record: dict
+) -> None:
+    grader_env.task.env_snapshot_files = ["/answer", "/shots/*.png", "/page?.jpg"]
+    snapshot = {"file:/answer": record}
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+
+
 def test_completed_snapshot_command_can_report_missing_output(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:
