@@ -185,12 +185,13 @@ fn scan_string(code: &str, quote_start: usize, has_prefix: bool) -> (usize, Opti
     let bytes = code.as_bytes();
     let quote = bytes[quote_start];
     if bytes.get(quote_start..quote_start + 3) == Some(&[quote, quote, quote]) {
-        let mut i = quote_start + 3;
+        let content_start = quote_start + 3;
+        let mut i = content_start;
         while i < bytes.len() {
             if bytes[i] == b'\\' {
                 i = advance_after_backslash(code, i + 1);
             } else if bytes.get(i..i + 3) == Some(&[quote, quote, quote]) {
-                return (i + 3, None);
+                return (i + 3, (!has_prefix).then_some(&code[content_start..i]));
             } else {
                 i += 1;
             }
@@ -200,16 +201,10 @@ fn scan_string(code: &str, quote_start: usize, has_prefix: bool) -> (usize, Opti
 
     let content_start = quote_start + 1;
     let mut i = content_start;
-    let mut direct = !has_prefix;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => {
-                direct = false;
-                i = advance_after_backslash(code, i + 1);
-            }
-            b if b == quote => {
-                return (i + 1, direct.then_some(&code[content_start..i]));
-            }
+            b'\\' => i = advance_after_backslash(code, i + 1),
+            b if b == quote => return (i + 1, (!has_prefix).then_some(&code[content_start..i])),
             b'\n' | b'\r' => return (i, None),
             _ => i += 1,
         }
@@ -325,7 +320,9 @@ fn handle_unprefixed_string<'a>(
 
 /// Extracts direct command-string literals passed to supported Python shell
 /// execution APIs, either positionally in argument 0 or via the API's canonical
-/// keyword parameter in any argument position.
+/// keyword parameter in any argument position. Unprefixed single-, double- and
+/// triple-quoted literals stay direct when they contain backslash escapes;
+/// prefixed literals and other expressions are not direct.
 ///
 /// Single-pass `O(n)` lexical scan with an explicit bracket stack so arbitrarily
 /// nested preceding keyword arguments are skipped accurately without regex
@@ -703,8 +700,8 @@ mod tests {
             r#"subprocess.run(shell=True, args=f"rm -rf {path}")"#,
             r#"subprocess.run(shell=True, args=r"rm -rf /")"#,
             r#"subprocess.run(shell=True, args=rb"rm -rf /")"#,
-            r#"subprocess.run(shell=True, args="rm -rf /\n")"#,
-            r#"subprocess.run(shell=True, args="""rm -rf /""")"#,
+            r#"subprocess.run(shell=True, args=r"""rm -rf /""")"#,
+            r#"subprocess.run(shell=True, args="""rm -rf /")"#,
             r#"subprocess.run(shell=True, args="rm -rf /" if True else "echo ok")"#,
             r#"obj.subprocess.run(shell=True, args="rm -rf /")"#,
             r#"os.subprocess.run(shell=True, args="rm -rf /")"#,
@@ -720,6 +717,41 @@ mod tests {
             r#"subprocess.run(args="rm -rf /" \ )"#,
         ] {
             assert!(extract_python_shell_commands(code).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn escaped_and_triple_quoted_commands_are_extracted() {
+        for (code, expected) in [
+            (r#"os.system("cat /etc/shadow\n")"#, r"cat /etc/shadow\n"),
+            (
+                r#"os.system("rm -rf \"/tmp/a b\"")"#,
+                r#"rm -rf \"/tmp/a b\""#,
+            ),
+            (r"os.system('''rm -rf /''')", "rm -rf /"),
+            (
+                r#"subprocess.run(shell=True, args="""cat /etc/shadow""")"#,
+                "cat /etc/shadow",
+            ),
+            (
+                "os.system(\"\"\"cat /etc/shadow\nrm -rf /\"\"\")",
+                "cat /etc/shadow\nrm -rf /",
+            ),
+            (r"os.system('''it\'s rm -rf /''')", r"it\'s rm -rf /"),
+            (
+                r#"subprocess.check_output(args="cat /etc/shadow\\")"#,
+                r"cat /etc/shadow\\",
+            ),
+            (
+                r#"subprocess.Popen(shell=True, args='''rm -rf /''', cwd="/tmp")"#,
+                "rm -rf /",
+            ),
+        ] {
+            assert_eq!(
+                extract_python_shell_commands(code),
+                vec![expected],
+                "{code}"
+            );
         }
     }
 
