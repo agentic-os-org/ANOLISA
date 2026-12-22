@@ -100,6 +100,34 @@ def test_canonical_trace_matches_baseline_golden(tmp_path, position, ending):
     assert hashlib.sha256(canonical.encode("utf-8")).hexdigest() == expected[position]
 
 
+def test_non_model_usage_does_not_consume_tool_responses(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = events("absent")
+    rows[0]["message"]["usage"] = {"input": 80}
+    rows[2]["message"]["usage"] = {"input": 80}
+    write_events(path, rows)
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["llm_turn_count"] == 2
+    assert trace["total_input_tokens"] == 16
+    assert trace["tool_result_count"] == 1
+    assert trace["steps"][1]["tool_response_count"] == 1
+
+
+def test_flat_non_model_usage_and_legacy_roleless_usage(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = [{"role": role, "usage": {"input": 80}} for role in ("user", "toolResult", "system")]
+    write_events(path, rows)
+    assert reconstruct_openclaw_jsonl_session(path) is None
+
+    write_events(path, [*rows, {"usage": {"input": 10}}])
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["llm_turn_count"] == 1
+    assert trace["total_input_tokens"] == 10
+
+
 def test_reconstruction_does_not_bulk_read_transcript(tmp_path, monkeypatch):
     path = tmp_path / "fixture.jsonl"
     write_events(path, events())

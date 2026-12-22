@@ -479,6 +479,11 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
                 tool_result_lines += response_text_metrics["tool_response_lines"]
                 tool_result_tokens_approx += response_text_metrics["tool_response_tokens_approx"]
 
+            # Older usage records may omit the role. Tool results must stay
+            # pending until the next model turn, even if they carry usage.
+            if role is not None and role != "assistant":
+                continue
+
             raw_usage = _entry_usage(entry)
             usage = _normalize_usage(raw_usage)
             if not usage:
