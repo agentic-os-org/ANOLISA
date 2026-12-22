@@ -1827,6 +1827,57 @@ def test_report_runtime_facts_do_not_inherit_authored_defaults(tmp_path: Path) -
     ]
 
 
+def test_tokenless_activation_counts_only_json_true(tmp_path: Path) -> None:
+    evidence = tmp_path / "host1/out/repeat-1/arm-b/run/openclaw-tokenless-evidence"
+    evidence.mkdir(parents=True)
+    records = [
+        {"strong": True},
+        {"strong": False},
+        {"strong": "false"},
+        {"strong": "true"},
+        {"strong": 1},
+        {"strong": [True]},
+        {"strong": {"value": True}},
+        {"strong": None},
+        {},
+    ]
+    for index, record in enumerate(records):
+        (evidence / f"{index}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    counts = load_analysis().tokenless_activation(str(tmp_path), {"host1": "host1"})
+    assert counts["host1"] == {"instances": len(records), "strong": 1}
+
+
+@pytest.mark.parametrize(
+    "bad_record",
+    [
+        pytest.param(b"[true]", id="array"),
+        pytest.param(b"true", id="boolean"),
+        pytest.param(b"null", id="null"),
+        pytest.param(b"{", id="truncated"),
+        pytest.param(b"", id="empty"),
+        pytest.param(b"\xff", id="invalid-utf8"),
+        pytest.param(b"[" * 10_000 + b"]" * 10_000, id="too-deep"),
+        pytest.param(None, id="unreadable"),
+    ],
+)
+def test_tokenless_activation_keeps_bad_evidence_in_total(
+    tmp_path: Path, bad_record: bytes | None
+) -> None:
+    evidence = tmp_path / "host1/out/repeat-1/arm-b/run/openclaw-tokenless-evidence"
+    evidence.mkdir(parents=True)
+    (evidence / "0.json").write_bytes(b'{"strong":true}')
+    bad_file = evidence / "1.json"
+    if bad_record is None:
+        bad_file.symlink_to(evidence / "missing")
+    else:
+        bad_file.write_bytes(bad_record)
+    (evidence / "2.json").write_bytes(b'{"strong":true}')
+
+    counts = load_analysis().tokenless_activation(str(tmp_path), {"host1": "host1"})
+    assert counts["host1"] == {"instances": 3, "strong": 2}
+
+
 @pytest.mark.parametrize("directory", ("runs", "configs", "host"))
 def test_run_report_treats_input_directories_as_literal_paths(
     tmp_path: Path, directory: str

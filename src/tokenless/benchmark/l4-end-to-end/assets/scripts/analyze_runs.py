@@ -349,13 +349,21 @@ def tokenless_activation(runs, hosts_map):
     """Structural activation evidence for the component under test."""
     out = {}
     for host in hosts_map:
-        fs = glob_under(
-            arm_dir(runs, hosts_map, host, "b"), "run/openclaw-tokenless-evidence/*.json"
+        files = glob_under(
+            arm_dir(runs, hosts_map, host, "b"),
+            "run/openclaw-tokenless-evidence/*.json",
         )
-        out[host] = {
-            "instances": len(fs),
-            "strong": sum(bool(json.load(open(f)).get("strong")) for f in fs),
-        }
+        strong = 0
+        for filename in files:
+            try:
+                with open(filename, encoding="utf-8") as stream:
+                    record = json.load(stream)
+            except (OSError, ValueError, RecursionError):
+                # Like check_instance_evidence in remote_run.sh, count this file as weak.
+                continue
+            if isinstance(record, dict) and record.get("strong") is True:
+                strong += 1
+        out[host] = {"instances": len(files), "strong": strong}
     return out
 
 
