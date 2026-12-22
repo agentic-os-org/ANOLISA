@@ -398,18 +398,13 @@ fn resolve_lifecycle_target_from_view(
     // migration guidance. Record-creating commands (install, adopt) accept
     // only exact component records: a historical non-component row must not
     // authorize a fresh identity the component index no longer recognizes.
-    let exact_identity = if reject_read_only {
-        view.has_exact_object(input)
+    let recorded = if reject_read_only {
+        view.resolve_mutation_component_identity(command, input)?
     } else {
-        view.has_exact_component(input)
+        view.has_exact_component(input).then(|| input.to_string())
     };
-    if reject_read_only
-        && let Some(component) = view.resolve_mutation_component_identity(command, input)?
-    {
+    if let Some(component) = recorded {
         return Ok((component, view, true));
-    }
-    if exact_identity {
-        return Ok((input.to_string(), view, true));
     }
     // A record-creating command may mint an independent writable-scope
     // identity, but only one the component index authorizes. Remapping an

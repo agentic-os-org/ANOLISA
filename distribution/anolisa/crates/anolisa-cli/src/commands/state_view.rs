@@ -178,15 +178,14 @@ impl StateView {
         self.exact_component_root(component).is_some()
     }
 
-    /// Whether any visible root records an object of any kind under `name`,
-    /// active or quarantined.
+    /// The first visible root with a record of any kind under `name`.
     ///
     /// Lifecycle target resolution pins such names literally: a non-component
     /// record (e.g. a legacy capability) is exact local state, and the
     /// owning command's migration guidance must win over an identity
     /// rejection for a name local state demonstrably knows.
-    pub(crate) fn has_exact_object(&self, name: &str) -> bool {
-        self.visible_roots.iter().any(|root| {
+    fn exact_object_root(&self, name: &str) -> Option<&ScopedStateRoot> {
+        self.visible_roots.iter().find(|root| {
             root.state
                 .installations
                 .iter()
@@ -211,7 +210,12 @@ impl StateView {
         command: &str,
         input: &str,
     ) -> Result<Option<String>, CliError> {
-        if let Some(root) = self.exact_component_root(input) {
+        // A legacy name can also be another component's package alias.
+        // Resolve exact names before aliases so recovery targets the recorded object.
+        if let Some(root) = self
+            .exact_component_root(input)
+            .or_else(|| self.exact_object_root(input))
+        {
             return if root.writable {
                 Ok(Some(input.to_string()))
             } else {
