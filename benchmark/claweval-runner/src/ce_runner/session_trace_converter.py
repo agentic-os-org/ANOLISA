@@ -526,6 +526,8 @@ def convert_session_to_trace(
     total_input_tokens = 0
     total_output_tokens = 0
     total_turns = 0
+    last_assistant_key = None
+    last_stop_reason = None
     dialogue = task.get("user_agent") or {}
     enabled = isinstance(dialogue, dict) and dialogue.get("enabled", False)
     max_rounds = dialogue.get("max_rounds", 8) if enabled else 0
@@ -661,7 +663,6 @@ def convert_session_to_trace(
             })
 
         elif role == "assistant":
-            stop_reason = msg.get("stopReason", "")
             usage = msg.get("usage", {})
             if not isinstance(usage, dict):
                 raise ValueError("Expected assistant usage to be an object")
@@ -727,6 +728,12 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
+            # Match the stable trace order, including retries at the same instant.
+            key = _event_sort_key(body_events[-1])
+            if last_assistant_key is None or key >= last_assistant_key:
+                last_assistant_key = key
+                last_stop_reason = msg.get("stopReason")
+
             # ClawEval counts each assistant response as one model turn.
             total_turns += 1
 
@@ -789,6 +796,11 @@ def convert_session_to_trace(
         for calls in pending.by_name.values():
             for tc_info in calls:
                 _append_tool_dispatch(tool_call_id, tc_info)
+
+    if last_stop_reason in ("aborted", "error"):
+        raise ValueError(
+            f"Final assistant turn ended with stopReason={last_stop_reason}"
+        )
 
     # Sort body events by timestamp (stable sort preserves original order for ties)
     # Keep unparseable events in source order after the timed events.

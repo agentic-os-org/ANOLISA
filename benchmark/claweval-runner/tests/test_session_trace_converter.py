@@ -822,3 +822,43 @@ def test_trace_retains_sub_microsecond_ordering_precision_and_true_ties(tmp_path
     assert events[0]["timestamp"] == "2026-01-01T00:00:00.1234561+00:00"
     assert texts == ["earlier", "tie-first", "tie-second", "later"]
     assert events[-1]["final_text"] == "later"
+
+
+@pytest.mark.parametrize(("reason", "text"), [("aborted", ""), ("error", "partial")])
+def test_terminal_assistant_failure_stops_conversion_but_allows_retries(
+    tmp_path, reason, text
+):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+
+    def reply(stamp, content, stop):
+        return json.dumps(
+            {
+                "type": "message",
+                "timestamp": stamp,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "stopReason": stop,
+                },
+            }
+        )
+
+    def convert(*lines):
+        session.write_text("\n".join(lines))
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+
+    previous = reply("2026-01-01T00:00:00Z", "previous", "stop")
+    failed = reply("2026-01-01T08:00:01+08:00", text, reason)
+    retry = reply("2026-01-01T00:00:02Z", "recovered", "stop")
+    convert(retry, failed)
+    saved = output.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "recovered"
+
+    tie = reply("2026-01-01T00:00:01Z", "same instant", "stop")
+    for rows in ((failed, previous), (tie, failed)):
+        with pytest.raises(ValueError, match=reason):
+            convert(*rows)
+        assert output.read_bytes() == saved

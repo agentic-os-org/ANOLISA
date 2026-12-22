@@ -267,6 +267,11 @@ For standalone trace conversion, give `--output` a path separate from
 of these inputs and replaces an existing trace only after writing the
 complete JSONL file. A symlink to a separate destination keeps its target.
 
+If the last assistant turn in trace order has `stopReason` set to `aborted`
+or `error`, conversion stops without replacing the trace. Retry the failed
+turn. A later successful response supersedes the earlier failure, even
+when the session rows arrive out of order.
+
 If a tool result appears before its call in the session file, the converter
 can still match them when the call ID is unique and the timestamps show
 the call happened first. A call without a matching result still counts
