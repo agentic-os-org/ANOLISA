@@ -63,7 +63,7 @@ def grader_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     modules["claw_eval.models.scoring"].compute_task_score = lambda value: 0.75
     modules["claw_eval.models.scoring"].is_pass = lambda value: True
     modules["claw_eval.models.task"].TaskDefinition = SimpleNamespace(
-        from_yaml=lambda path: SimpleNamespace(task_id="T001")
+        from_yaml=lambda path: SimpleNamespace(task_id="T001", env_snapshot_commands=[])
     )
     modules["claw_eval.trace.reader"].load_trace = lambda path: (
         SimpleNamespace(trace_id="trace-1", task_id="T001"),

@@ -396,6 +396,52 @@ def test_grade_trace_accepts_model_alias_in_python_api(
     assert grader_env.grade_calls[0]["judge"] is not None
 
 
+@pytest.mark.parametrize(
+    ("snapshot", "index"),
+    [
+        (None, 1),
+        ({}, 1),
+        ({"cmd:count": {"stdout": "11"}}, 2),
+        ({"cmd:count": {"stdout": "11"}, "cmd:verify": None}, 2),
+        ({"cmd:count": {"stdout": "11"}, "cmd:verify": {}}, 2),
+    ],
+)
+def test_regrade_without_snapshot_evidence_preserves_pass(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot: dict[str, Any] | None,
+    index: int,
+) -> None:
+    grader_env.task.env_snapshot_commands = ["count", "verify"]
+    complete = {"cmd:count": {"stdout": "11"}, "cmd:verify": {"stdout": "ok"}}
+    result = grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=complete
+    )
+    assert result["passed"]
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    argv = [
+        "grader_runner.py",
+        "--trace",
+        str(sample_trace),
+        "--task-yaml",
+        "task.yaml",
+    ]
+    if snapshot is not None:
+        path = sample_trace.with_name("env_snapshot.json")
+        path.write_text(json.dumps(snapshot), encoding="utf-8")
+        argv.extend(["--env-snapshot", str(path)])
+    monkeypatch.setattr(sys, "argv", [*argv, "--judge-model", "test"])
+    with pytest.raises(ValueError, match=rf"snapshot command {index}.*--env-snapshot"):
+        grader_env.module.main()
+
+    assert not grader_env.grade_calls
+    assert not grader_env.judge_inits
+    assert sample_trace.read_bytes() == saved
+
+
 def test_main_reads_utf8_bom_env_snapshot_and_keeps_unconfigured_judge_none(
     grader_env: SimpleNamespace,
     sample_trace: Path,

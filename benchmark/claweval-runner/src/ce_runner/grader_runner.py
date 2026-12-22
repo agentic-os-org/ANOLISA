@@ -90,6 +90,18 @@ def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
             ended = True
 
 
+def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> None:
+    """Check the trial inputs independently of the reported command outcomes."""
+    entries = snapshot if isinstance(snapshot, dict) else {}
+    for index, command in enumerate(task.env_snapshot_commands, start=1):
+        record = entries.get(f"cmd:{command}")
+        if not isinstance(record, dict) or not record:
+            raise ValueError(
+                f"Missing snapshot command {index} result for {task.task_id}. "
+                "Pass this trial's env_snapshot.json with --env-snapshot."
+            )
+
+
 def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
     """Normalize judge config, accepting ``model_id`` or ``model``."""
     if not isinstance(judge_config, dict):
@@ -204,6 +216,9 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
             f"Cannot grade trace for task {start.task_id!r} with "
             f"task definition for {task.task_id!r}"
         )
+
+    # Regrading reads command results from a separate file, outside the trace.
+    _validate_snapshot_coverage(task, env_snapshot_data)
 
     # Snapshot raw trace events upfront so concurrent edits/deletes during
     # grading do not corrupt or fail post-grade publication reads.
@@ -376,7 +391,11 @@ def main():
     parser.add_argument("--judge-base-url", default=None,
                         help="Judge API base URL")
     parser.add_argument("--judge-api-key", default=None, help="Judge API key")
-    parser.add_argument("--env-snapshot", default=None, help="Path to env_snapshot JSON file")
+    parser.add_argument(
+        "--env-snapshot",
+        default=None,
+        help="Trial env_snapshot.json (required for tasks with env_snapshot_commands)",
+    )
     args = parser.parse_args()
 
     judge_config = _normalize_judge_config({
