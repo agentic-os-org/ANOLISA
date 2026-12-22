@@ -144,6 +144,31 @@ os._exit(0)
     assert "TASK_COMPLETE" in result["stdout"]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires inherited POSIX pipes")
+def test_total_timeout_does_not_relay_a_command_from_an_exited_wrapper(
+    runner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner.OpenClawExternalAgent, "_OPENCLAW_TIMEOUT_SEC", 1)
+    monkeypatch.setenv("OPENCLAW_TIMEOUT", "1")
+    monkeypatch.setenv("OPENCLAW_NO_OUTPUT_TIMEOUT", "10")
+    reply = _reply("```bash\nprintf stale\n```")[1].encode()
+    code = f"""
+import os, time
+if os.fork() == 0:
+    time.sleep(30)
+    os._exit(0)
+os.write(1, {reply!r})
+os._exit(0)
+"""
+    expired = runner.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    result, calls = _run_loop(runner, [expired, _reply("TASK_COMPLETE")])
+    assert result["harbor_executions"] == []
+    assert len(calls) == 1
+    assert result["returncode"] != 0
+    assert "total timeout after 1s" in result["stderr"]
+    assert result["stdout"] == reply.decode()
+
+
 def test_successful_retry_establishes_the_session_for_the_next_turn(runner: Any) -> None:
     failure = (-9, "", "no stdout for 1s (likely API hang)")
     result, commands = _run_loop(

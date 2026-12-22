@@ -202,8 +202,10 @@ stdout has been received.
 
 When a guard fires, the runner logs the reason, stops collecting output
 and closes its pipe readers. It stops the running OpenClaw process and, on
-POSIX, attempts to stop its dedicated process group. If the direct process
-has already exited, it retains its exit code even when output was cut short.
+POSIX, attempts to stop its dedicated process group. A total timeout or output
+limit fails the turn even if the direct process already exited successfully.
+The runner retains captured output for diagnostics and skips commands from
+that turn. Existing nonzero exit codes are preserved.
 
 If Harbor cancels a trial during an OpenClaw call or its retry, the external
 agent stops that call and waits for the worker to finish cleanup before
