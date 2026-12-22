@@ -368,6 +368,12 @@ If a configured judge cannot start or an evaluation returns no result after
 retries, grading fails without replacing the trace. Use `--retry-failed` to
 rerun affected batch trials. A returned score of zero is a valid result.
 
+If a judge uses a completion marked `length` or `content_filter`, grading
+fails even when the partial reply contains a parseable score. The previous
+trace stays intact. A completed retry within the same evaluation can still
+supply a valid score. A separate direct client call cannot clear an
+earlier incomplete verdict.
+
 Grading stages the complete UTF-8 trace beside the destination before replacing
 it. If an event contains a non-finite number (`NaN`, `Infinity` or `-Infinity`),
 grading stops and reports the event number in the proposed output (starting at 1).
