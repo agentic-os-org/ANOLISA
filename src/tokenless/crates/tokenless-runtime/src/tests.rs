@@ -962,6 +962,42 @@ fn html_rendering_and_diff_cropping_are_on_by_default() {
 }
 
 #[test]
+fn before_model_preserves_descriptions_within_limits_with_tool_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let mut request = long_tool_request();
+    for (func_len, param_len) in [(160, 64), (256, 160)] {
+        request.tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": format!("lookup_{func_len}"),
+                "description": "A".repeat(func_len),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "B".repeat(param_len)}}
+                }
+            }
+        }));
+    }
+
+    let response = runtime
+        .before_model(&request, &ProtocolAttribution::new("runtime-test"))
+        .unwrap();
+    assert_eq!(response.tools[1..], request.tools[1..]);
+    let oversized = response.tools[0]["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(oversized.chars().count() <= 256);
+    assert!(oversized.contains("If needed, call tool tokenless_retrieve with hash_or_marker="));
+    assert_eq!(response.visible_markers.len(), 1);
+}
+
+#[test]
 fn before_model_without_a_stash_store_keeps_tools_and_records_nothing() {
     let directory = unopenable_stash_dir();
     let runtime = TokenlessRuntime::new(RuntimeConfig {

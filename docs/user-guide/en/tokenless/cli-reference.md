@@ -343,6 +343,10 @@ Default processing rules:
 | Remove fenced and inline code, then collapse whitespace in descriptions | yes |
 | Maximum recursion depth | 32 |
 
+After normalization, descriptions at or below their character limit are kept
+without truncation or Stash writes. Longer descriptions are truncated so the
+emitted text, including any recovery instruction, fits within the limit.
+
 Example:
 
 ```bash
