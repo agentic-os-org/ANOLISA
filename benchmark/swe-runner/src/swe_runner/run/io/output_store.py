@@ -155,14 +155,19 @@ class RunOutputStore:
             return set()
 
         ids: set[str] = set()
-        for result_file in self.results_dir.glob("*.json"):
+        for result_file in self.results_dir.rglob("*.json"):
             try:
                 data = json.loads(result_file.read_text(encoding="utf-8"))
                 if successful_only and (not isinstance(data, dict) or data.get("success") is not True):
                     continue
                 instance_id = data.get("instance_id") if isinstance(data, dict) else None
-                if isinstance(instance_id, str) and instance_id:
-                    ids.add(instance_id)
+                if not isinstance(instance_id, str) or not instance_id:
+                    continue
+                # Namespaced IDs are written under their own subdirectories.
+                # Only count nested files at the exact path the writer uses.
+                if result_file.parent != self.results_dir and result_file != self.results_dir / f"{instance_id}.json":
+                    continue
+                ids.add(instance_id)
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 # UnicodeDecodeError keeps the read strict: a results/*.json
                 # file that is not valid UTF-8 is skipped (and left byte-for-
