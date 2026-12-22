@@ -341,11 +341,19 @@ the explicit port on a loopback host. Remote hosts, paths, queries, and fragment
 are preserved. When the converter uses saved data, it records the same worker URL
 in `audit_snapshot` without making another request.
 
-For a single task with mock services, `ce-runner run` saves the audit data in
-`audit_snapshots/` under the trace directory before stopping the services.
-If all audit requests fail, the snapshot contains `{}`. Conversion uses that
-empty snapshot so a later run cannot supply actions for this task. If the
-snapshot cannot be saved, the run stops before grading.
+If a task requires an action in `expected_actions` (`required` defaults to
+`true`), the runner needs that service's audit response to grade the trial.
+Grading stops if the request fails or the response is not a JSON object.
+`ce-runner run` reports the error and exits. `ce-runner batch` records a trial
+error in `batch_results.json`. After the service recovers, resume with
+`--resume-from DIR --retry-failed`. A successful audit with an empty action
+list is still graded and can legitimately score zero.
+
+The runner saves captured audits in `audit_snapshots/` before resetting or
+stopping services. Requests for services without required actions remain
+optional. An empty capture is saved as `{}`. Conversion uses
+the saved data without contacting later trials. A snapshot write failure
+stops grading.
 
 ### Batch Cross-Task Isolation
 

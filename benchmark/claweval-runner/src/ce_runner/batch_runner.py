@@ -680,6 +680,9 @@ def _run_batch(
                 temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
                 env_snapshot_path = save_env_snapshot(env_snapshot, temp_trace_path, task_id)
 
+                # The next trial can clear the original even if this audit fails.
+                saved_session = _preserve_session(session_file, task_id, trial)
+
                 # ── Fetch audit data NOW while mock services still hold
                 # this trial's state.  If we defer to the grading phase the
                 # next trial's reset will have wiped the data (cross-trial
@@ -700,8 +703,9 @@ def _run_batch(
                 gc.collect()
 
                 return {
-                    "task_id": task_id, "trial": trial,
-                    "session_file": _preserve_session(session_file, task_id, trial),
+                    "task_id": task_id,
+                    "trial": trial,
+                    "session_file": saved_session,
                     "dialogue": dialogue,
                     "session_id": session_id,
                     "env_snapshot_path": env_snapshot_path,

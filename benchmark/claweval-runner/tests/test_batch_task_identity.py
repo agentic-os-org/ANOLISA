@@ -500,6 +500,52 @@ def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture
     } == capture
 
 
+def test_resume_retries_only_failed_required_audits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ce_runner import sandbox_helpers
+
+    task = _task(
+        tmp_path,
+        "first",
+        "task_id: T001\nservices:\n  - name: calendar\n"
+        "    reset_endpoint: http://localhost:9101/calendar/reset\n"
+        "expected_actions:\n  - service: calendar\n    action_key: created_events\n",
+    )
+    request = httpx.Request("GET", "http://localhost:9101/calendar/audit")
+    get = Mock(
+        side_effect=[
+            httpx.Response(200, request=request, json={"created_events": []}),
+            httpx.Response(503, request=request),
+            httpx.ReadTimeout(""),
+            httpx.Response(200, request=request, content=b'{"created_events":'),
+            httpx.Response(200, request=request, content=b"null"),
+            httpx.Response(200, request=request, json={"created_events": [{}]}),
+        ]
+    )
+    monkeypatch.setattr(httpx, "get", get)
+    monkeypatch.setattr(httpx, "post", Mock(return_value=httpx.Response(204)))
+
+    traces = _run_service_trials(tmp_path, monkeypatch, task, trials=6)
+    retained, pending = batch_resume.load_resume_state(
+        traces, ["T001"], 6, retry_failed=True
+    )
+    assert pending == {"T001": [2, 3, 4, 5]}
+    assert [entry["trial"]["trial"] for entry in retained] == [1, 6]
+    (result,) = json.loads((traces / "batch_results.json").read_text(encoding="utf-8"))
+    for trial, reason in zip(
+        result["trials"][1:5],
+        ("503", "ReadTimeout", "JSONDecodeError", "object"),
+        strict=True,
+    ):
+        assert "calendar" in trial["error"] and reason in trial["error"]
+        assert not trial.get("trace_file")
+        (saved,) = (traces / "sessions").glob(f"T001_t{trial['trial']}_*.session.jsonl")
+        assert saved.read_bytes() == (tmp_path / "original.jsonl").read_bytes()
+    assert get.call_count == sandbox_helpers.stop_sandbox_container.call_count == 6
+    assert len(list(traces.glob("T001_*.jsonl"))) == 2
+
+
 def test_failed_resets_do_not_grade_previous_trial_state(tmp_path, monkeypatch):
     from ce_runner import parallel, sandbox_helpers
 

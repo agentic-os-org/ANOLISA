@@ -419,9 +419,23 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             # converter would query the service again after teardown.
             audit_data_path = ""
             if task_data.get("services"):
-                from .session_trace_converter import fetch_audit_data
+                from .session_trace_converter import (
+                    RequiredAuditError,
+                    fetch_audit_data,
+                )
 
-                audit = fetch_audit_data(task_data)
+                try:
+                    audit = fetch_audit_data(task_data)
+                except RequiredAuditError:
+                    # Grading normally archives the session before cleanup.
+                    from .pipeline import archive_session_alongside_trace
+
+                    archive = archive_session_alongside_trace(
+                        session_file, temp_trace_path
+                    )
+                    if not archive:
+                        skip_cleanup_dirs = True
+                    raise
                 audit_path = (
                     Path(trace_dir) / "audit_snapshots" / f"{snapshot_stem}.json"
                 )
