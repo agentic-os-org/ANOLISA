@@ -265,6 +265,12 @@ the task YAML must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 
+For tasks with `env_snapshot_commands`, add `--env-snapshot PATH` and use
+the `env_snapshot.json` saved for that trial. The trace alone does not
+contain the command results. If the snapshot or a declared command record
+is missing, grading stops before replacing the trace. A completed check
+that reports missing agent output still counts toward the grade.
+
 If a configured judge cannot start or an evaluation returns no result after
 retries, grading fails without replacing the trace. Use `--retry-failed` to
 rerun affected batch trials. A returned score of zero is a valid result.
