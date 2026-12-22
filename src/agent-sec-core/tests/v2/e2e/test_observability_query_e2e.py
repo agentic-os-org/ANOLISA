@@ -9,8 +9,12 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from tests.v2.e2e.conftest import DaemonHandle
 
 
 @pytest.fixture
@@ -92,6 +96,56 @@ def _seed(daemon, run_id="run-1", timestamp="2026-06-09T00:00:00+00:00"):
                 ),
             ),
         )
+
+
+@pytest.mark.parametrize(
+    ("session", "run", "selector", "calls", "total_bytes"),
+    [
+        ("mixed", "", ["--session-id", "mixed"], 3, 45),
+        ("", "latest", ["--last"], 2, 30),
+        (" ", " ", ["--last"], 2, 30),
+    ],
+)
+def test_report_keeps_empty_ids_as_exact_keys(
+    query_daemon: "DaemonHandle",
+    session: str,
+    run: str,
+    selector: list[str],
+    calls: int,
+    total_bytes: int,
+) -> None:
+    for second, session_id, run_id in [
+        (15, "mixed", "normal"),
+        (20, session, run),
+        (10, session, run),
+    ]:
+        _record(
+            query_daemon,
+            "after_llm_call",
+            f"2026-06-09T00:00:{second}Z",
+            {"sessionId": session_id, "runId": run_id, "callId": str(second)},
+            {"request_payload_bytes": second},
+        )
+    report = query_daemon.request(
+        "observability", "report", *selector, "--format", "json"
+    )
+    assert report["session_id"] == session
+    assert report["llm_calls"] == calls
+    assert report["request_bytes"] == total_bytes
+    if selector == ["--last"]:
+        selected = query_daemon.request(
+            "observability", "report", "--session-id", session, "--format", "json"
+        )
+        assert selected == report
+    timeline = _call(
+        query_daemon,
+        "obs.timeline.get",
+        session_id=session,
+        run_id=run,
+        include_security=False,
+    )["result"]
+    sizes = [item["metrics"]["request_payload_bytes"] for item in timeline["items"]]
+    assert sizes == [10, 20]
 
 
 def test_sessions_count_repeated_hermes_placeholder_turns(query_daemon):
@@ -266,7 +320,9 @@ def test_timeline_pages_observations_with_optional_security(query_daemon):
         ("obs.sessions.list", {"limit": 1001}),
         ("obs.sessions.list", {"offset": -1}),
         ("obs.runs.list", {}),
+        ("obs.runs.list", {"session_id": None}),
         ("obs.timeline.get", {"session_id": "session-1"}),
+        ("obs.timeline.get", {"session_id": "session-1", "run_id": None}),
         ("obs.sessions.list", {"uid": 0}),
     ],
 )
