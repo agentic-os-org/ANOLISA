@@ -1604,5 +1604,7 @@ fn bind_replaces_only_an_owned_stale_socket() {
     assert!(!socket_path.exists());
 }
 
+#[path = "tests/admission.rs"]
+mod admission;
 #[path = "tests/snapshot.rs"]
 mod snapshot;
