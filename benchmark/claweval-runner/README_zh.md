@@ -219,6 +219,11 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 轨迹转换失败，可从 `session_map.json` 的 `session_file` 找到副本，路径
 相对于批次目录。失败的试次仍可通过 `--retry-failed` 重试。
 
+移动或复制批量评测结果时，请保留整个目录。续跑时，已保留的试次会使用
+新目录中已有的 trace 文件和 `sessions/` 下的会话归档。外部文件引用和
+原始会话路径保持不变。旧版检查点和旧版结果需要通过 `session_map.json`
+识别原目录。
+
 如果在评分期间中断批量评测，运行器会等已提交的评分任务结束，再将结果
 写入应急检查点。续跑时会保留这些结果，包括有效的零分。加上
 `--retry-failed` 可在补跑未完成试次的同时重试评分出错的试次。

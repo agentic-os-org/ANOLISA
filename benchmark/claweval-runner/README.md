@@ -245,6 +245,13 @@ preparing the grader. If preparation or trace conversion fails, follow
 `session_file` in `session_map.json` to the saved copy, relative to the
 batch directory. The failed trial remains eligible for `--retry-failed`.
 
+When moving or copying a batch, keep the entire directory together.
+On resume, retained trials use the trace in the new directory and the
+archive in its `sessions/` subdirectory when those files exist. External
+references and original session paths stay unchanged. Older checkpoints
+and legacy results need `session_map.json` to identify the previous
+directory.
+
 If you interrupt a batch during grading, workers finish their submitted
 grades before the runner saves the emergency checkpoint. Resuming keeps
 those results, including valid zeros. Add `--retry-failed` to retry grader

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import sys
 import threading
@@ -192,6 +193,99 @@ def test_write_batch_checkpoint_emits_checkpoint_results_and_session_map(tmp_pat
     assert len(smap["entries"]) == 1
     assert smap["entries"][0]["task_id"] == "T001"
     assert smap["entries"][0]["trace_file"] == "t1.jsonl"
+
+
+@pytest.mark.parametrize("source", ["checkpoint", "old_checkpoint", "legacy"])
+def test_relocated_batch_keeps_evidence_with_retained_trial(
+    tmp_path: Path, source: str
+) -> None:
+    original = tmp_path / "original"
+    resumed = tmp_path / "resumed"
+    (original / "sessions").mkdir(parents=True)
+    trace = original / "t1.jsonl"
+    archive = original / "sessions" / "t1.session.jsonl"
+    trace.write_text("local grade", encoding="utf-8")
+    archive.write_text("local session", encoding="utf-8")
+    entry = _trial_entry(
+        "T001", 1, trace_file=str(trace), session_archive_file=str(archive)
+    )
+    entry["trial"]["session_origin_file"] = str(original / "source.jsonl")
+
+    def publish(directory: Path, entries: list[dict[str, Any]]) -> None:
+        batch_resume.write_batch_checkpoint(
+            directory,
+            entries,
+            task_meta={"T001": {}},
+            trials_per_task=1,
+            chunk_size=1,
+            n_chunks=1,
+        )
+
+    publish(original, [entry])
+    checkpoint = original / batch_resume.CHECKPOINT_FILENAME
+    if source == "checkpoint":
+        # The checkpoint can be published before the session map.
+        (original / "session_map.json").unlink()
+        original.rename(resumed)
+    else:
+        if source == "legacy":
+            checkpoint.unlink()
+        else:
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            saved.pop("trace_dir", None)
+            batch_resume.atomic_write_json(checkpoint, saved)
+        shutil.copytree(original, resumed)
+        trace.write_text("different grade", encoding="utf-8")
+
+    retained, pending = batch_resume.load_resume_state(resumed, ["T001"], 1)
+    assert pending == {"T001": []}
+    publish(resumed, retained)
+    link = json.loads((resumed / "session_map.json").read_text(encoding="utf-8"))[
+        "entries"
+    ][0]
+    assert (resumed / link["trace_file"]).read_text(encoding="utf-8") == "local grade"
+    assert link["session_file"] == "sessions/t1.session.jsonl"
+    assert link["original_session_path"] == entry["trial"]["session_origin_file"]
+    results = json.loads((resumed / "batch_results.json").read_text(encoding="utf-8"))
+    assert results[0]["trials"] == [
+        {
+            **entry["trial"],
+            "trace_file": str(resumed / trace.name),
+            "session_archive_file": str(resumed / "sessions" / archive.name),
+        }
+    ]
+
+
+@pytest.mark.parametrize("damaged_legacy_map", [False, True])
+def test_relocation_skips_unverified_files(
+    tmp_path: Path, damaged_legacy_map: bool
+) -> None:
+    original = tmp_path / "run"
+    resumed = tmp_path / "copy"
+    original.mkdir()
+    entry = _trial_entry(
+        "T001",
+        1,
+        trace_file=str(
+            (original if damaged_legacy_map else tmp_path / "run-other") / "t1.jsonl"
+        ),
+        session_archive_file=str(original / "sessions" / "missing.jsonl"),
+    )
+    batch_resume.write_batch_checkpoint(
+        original,
+        [entry],
+        task_meta={"T001": {}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=1,
+    )
+    if damaged_legacy_map:
+        (original / batch_resume.CHECKPOINT_FILENAME).unlink()
+        (original / "session_map.json").write_text("{", encoding="utf-8")
+    original.rename(resumed)
+    (resumed / "t1.jsonl").touch()
+    retained, _ = batch_resume.load_resume_state(resumed, ["T001"], 1)
+    assert retained[0]["trial"] == entry["trial"]
 
 
 def test_load_resume_state_default_keeps_errored_and_schedules_only_missing(tmp_path: Path) -> None:
