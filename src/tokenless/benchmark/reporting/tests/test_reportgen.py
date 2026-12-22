@@ -696,6 +696,20 @@ def test_l4_duration_respects_valid_offsets(tmp_path, start, end):
     assert "| 900.000 s |" in generate(args)["tokenless-report_zh.md"]
 
 
+def test_l4_duration_accepts_lowercase_z_and_timestamp_separator(tmp_path):
+    root = tmp_path / "input"
+    save(
+        root / "out/repeat-1/arm-a/run/run_metadata.json",
+        {
+            "instance_ids": ["case-one"],
+            "started_at": "2026-12-01t01:45:00z",
+            "ended_at": "2026-12-01T02:00:00z",
+        },
+    )
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "reports")])
+    assert "| 900.000 s |" in generate(args)["tokenless-report_zh.md"]
+
+
 def test_l4_metadata_identity_survives_relocation(tmp_path):
     import shutil
 

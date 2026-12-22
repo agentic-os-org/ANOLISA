@@ -134,11 +134,12 @@ def input_window_hash(arm, locator=None):
 
 
 def _duration_timestamp(value: str) -> datetime:
-    instant = datetime.fromisoformat(value)
+    normalized = value[:-1] + "+00:00" if value[-1:] in ("Z", "z") else value
+    instant = datetime.fromisoformat(normalized)
     # fromisoformat checks the total offset but carries +00:60 into +01:00.
     # Check the original minute and second fields before subtracting instants.
     if instant.tzinfo is not None and not re.search(
-        r"(?:Z|[+-][0-9]{2}(?::?[0-5][0-9]){0,2}(?:[.,][0-9]+)?)\Z", value
+        r"(?:[Zz]|[+-][0-9]{2}(?::?[0-5][0-9]){0,2}(?:[.,][0-9]+)?)\Z", value
     ):
         raise ValueError("invalid UTC offset")
     return instant
