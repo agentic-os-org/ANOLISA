@@ -302,6 +302,82 @@ fn kernel_module_rule_covers_the_unload_side() {
     }
 }
 
+/// Recursive deletion is the same high-risk operation whatever order the
+/// options appear in and whichever spelling selects recursion.
+const RECURSIVE_DELETE_CASES: &[(&str, bool)] = &[
+    ("rm -rf /home/user", true),
+    ("rm -f -r /home/user", true),
+    ("rm --force --recursive /home/user", true),
+    ("rm --force -r /home/user", true),
+    ("rm -f --recursive /home/user", true),
+    ("rm -i -v -f -r /home/user", true),
+    ("rm --interactive --force --recursive /home/user", true),
+    (
+        "rm --interactive=never --force --recursive /home/user",
+        true,
+    ),
+    ("rm -R /home/user", true),
+    ("rm -fR /home/user", true),
+    ("rm --recursive /tmp/build", true),
+    ("sudo rm -rf /var/cache/*", true),
+    ("sudo -u root rm -rf /home/user", true),
+    ("true && rm -rf /tmp/build", true),
+    ("bash -c 'rm -rf /tmp/build'", true),
+    ("find /tmp -exec rm -rf {} \\;", true),
+    ("eval \"rm -rf /path\"", true),
+    ("rm file.txt", false),
+    ("rm -f file.txt", false),
+    ("rm --force file.txt", false),
+    ("rm -i file.txt", false),
+    ("rm --interactive --force file.txt", false),
+    ("rm -f -- -r file.txt", false),
+    ("rm -- -r file.txt", false),
+    ("rm\n-rf /path", false),
+    ("echo rm; echo -rf /path", false),
+    ("echo rm | xargs -rf", false),
+    ("echo rm && echo -rf /path", false),
+    ("printf %s 'rm -f -r example-directory'", false),
+    (
+        "printf '%s' \"rm --force --recursive example-directory\"",
+        false,
+    ),
+    ("printf '%s\\n' 'ls && rm -rf /tmp'", false),
+    ("echo rm -rf /tmp/build", false),
+    ("echo 'x && rm -rf /tmp'", false),
+    ("rmdir empty_dir", false),
+];
+
+#[test]
+fn recursive_delete_rule_matches_command_position_and_option_grammar() {
+    let rule = load_rules(Language::Bash)
+        .expect("rule set loads")
+        .into_iter()
+        .find(|rule| rule.rule_id == "shell-recursive-delete")
+        .expect("shell-recursive-delete is shipped");
+    let regex = Regex::new(&rule.regex).expect("pattern compiles");
+    for (case, expected) in RECURSIVE_DELETE_CASES {
+        let matched = regex
+            .is_match(case)
+            .expect("match does not exhaust backtracking");
+        assert_eq!(matched, *expected, "shell-recursive-delete on: {case}");
+    }
+
+    let indent = " \t".repeat(5_000);
+    for (line, expected) in [
+        ("echo hi", None),
+        ("# rm -f -r example", None),
+        ("rm -f -r example", Some("rm -f -r")),
+    ] {
+        let input = format!("{indent}{line}");
+        let captures = regex.captures(&input).expect("bounded indentation");
+        let evidence = captures
+            .as_ref()
+            .and_then(|matched| matched.name("evidence"))
+            .map(|m| m.as_str());
+        assert_eq!(evidence, expected, "indented {line}");
+    }
+}
+
 /// Sibling entry points of `pickle.load/loads`: the `Unpickler` class API and
 /// the `dill` and legacy `cPickle` modules, all of which reconstruct objects
 /// through the same unsafe mechanism.
