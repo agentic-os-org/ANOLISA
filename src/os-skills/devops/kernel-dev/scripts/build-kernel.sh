@@ -12,10 +12,32 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+# Detect default parallel jobs without aborting when nproc is unavailable or invalid.
+detect_parallel_jobs() {
+    local detected=""
+    if command -v nproc &>/dev/null; then
+        if ! detected=$(LC_ALL=C nproc 2>/dev/null); then
+            detected=""
+        fi
+        detected="${detected%$'\r'}"
+    fi
+    if [[ ! "$detected" =~ ^[1-9][0-9]*$ ]] && command -v getconf &>/dev/null; then
+        if ! detected=$(LC_ALL=C getconf _NPROCESSORS_ONLN 2>/dev/null); then
+            detected=""
+        fi
+        detected="${detected%$'\r'}"
+    fi
+    if [[ "$detected" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "$detected"
+    else
+        printf '1\n'
+    fi
+}
+
 # Default options
 BUILD_METHOD="${1:-upstream}"
 KERNEL_VERSION="${2:-latest}"
-PARALLEL_JOBS="${3:-$(nproc)}"
+PARALLEL_JOBS="${3:-$(detect_parallel_jobs)}"
 CONFIG_TYPE="${4:-defconfig}"
 OUTPUT_DIR="/root/rpmbuild"
 WORK_DIR="/root/upstream-kernel"
