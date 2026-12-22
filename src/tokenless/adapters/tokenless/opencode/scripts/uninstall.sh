@@ -32,25 +32,41 @@ PLUGIN_LINK="$CONFIG_HOME/plugins/tokenless.js"
 
 # When the relative root cannot be resolved today (it moved or was removed),
 # the install-time absolute target can no longer be read off the filesystem.
-# Reconstruct it lexically instead: install recorded the physical caller
-# directory joined with this same relative root, so a link is ours only if
-# its target equals exactly that path. A link another install wrote from a
-# different root differs somewhere in the path and is left alone.
-lexical_unresolved_source() {
-    local part out="" parts
-    IFS=/ read -ra parts <<<"$(pwd -P)/$ADAPTER_DIR"
-    for part in "${parts[@]}"; do
+# Rebuild it one component at a time: install recorded the physical path of
+# this same relative root, so follow each symlink that is still there (even a
+# dangling one) before applying a following "..". A link is ours only if its
+# target equals exactly that path; one written from a different root differs
+# somewhere in it and is left alone.
+unresolved_physical_source() {
+    local rest part out="" target hops=0
+    rest="$(pwd -P)/$ADAPTER_DIR"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        case "$rest" in
+            */*) rest="${rest#*/}" ;;
+            *) rest="" ;;
+        esac
         case "$part" in
             ""|.) ;;
             ..) out="${out%/*}" ;;
-            *) out="$out/$part" ;;
+            *)
+                # The hop limit stops a symlink loop from spinning forever.
+                if [ -L "$out/$part" ] && [ "$hops" -lt 40 ]; then
+                    hops=$((hops + 1))
+                    target="$(readlink "$out/$part")"
+                    [ "${target#/}" = "$target" ] || out=""
+                    rest="$target/$rest"
+                else
+                    out="$out/$part"
+                fi
+                ;;
         esac
     done
     printf '%s/opencode/plugin.js' "$out"
 }
 
 is_unresolved_root_match() {
-    [ "$(readlink "$PLUGIN_LINK")" = "$(lexical_unresolved_source)" ]
+    [ "$(readlink "$PLUGIN_LINK")" = "$(unresolved_physical_source)" ]
 }
 
 is_managed_link() {
