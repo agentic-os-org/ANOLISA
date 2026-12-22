@@ -62,6 +62,7 @@ from report_paths import find_latest_batch_dir
 try:
     import yaml
     from report_evidence import (
+        ConflictingTraceId,
         grading_error,
         index_report_tasks,
         load_grading_result,
@@ -232,8 +233,13 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         trace_filename = os.path.basename(trace_path)
         task_id = resolve_task_id(trace_filename)
         task_info = load_task_info(task_id, tasks_dir, selected=task_info_by_id)
-        grading, trace_end = load_grading_result(trace_path)
-        error = grading_error(grading, task_id)
+        try:
+            grading, trace_end = load_grading_result(trace_path)
+        except ConflictingTraceId as exc:
+            grading = trace_end = None
+            error = str(exc)
+        else:
+            error = grading_error(grading, task_id)
 
         # Regrading rewrites a trace in place. Only the inputs used to build
         # this report, including the judge selection, authorize cache reuse.

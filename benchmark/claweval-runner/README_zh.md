@@ -484,6 +484,10 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 为 JSON 布尔值。若缺少该字段，或其值为 `"false"` 等其他类型，试验报告会标记为
 `status: "error"`。脚本会跳过该试验的分类并继续处理其余 trace。
 
+同一个 trace 文件中的事件若带有不同的 `trace_id`，即使任务 ID 相同，两个脚本也会
+将该试验标记为错误，跳过缓存成绩和模型分类。请将不同试验的记录分开保存后重新
+生成报告。旧版事件可以省略 `trace_id`。
+
 ## 故障排查
 
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。
