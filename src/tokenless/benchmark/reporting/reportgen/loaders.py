@@ -160,6 +160,15 @@ def l1(path):
         if isinstance(milliseconds, dict):
             milliseconds = milliseconds.get("p50")
         measured_latency = latency(raw.get("latency_s"), 1000) or latency(milliseconds)
+        samples = raw.get("timing_samples")
+        # The worker already reports milliseconds. Never mix its median into the samples.
+        if (
+            reference
+            and isinstance(samples, list)
+            and samples
+            and all(number(value) is not None and value >= 0 for value in samples)
+        ):
+            measured_latency = samples
         row = Row(
             "l1",
             "headroom" if reference else "tokenless",
@@ -184,6 +193,7 @@ def l1(path):
             recovery=raw.get("retention_form", "unknown"),
             mechanism=raw.get("mechanism", raw.get("entry", "unknown")),
             latency_ms=measured_latency,
+            observations=len(measured_latency) or 1,
             facts=facts(raw.get("facts")),
         )
         row.notes.append("单组件尝试结果，不是生产入口最终结果")

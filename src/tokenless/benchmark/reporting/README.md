@@ -52,6 +52,14 @@ before writing either report and identifies the zero-based row and field.
 The separate Rust L1 shared-evidence reader uses the referenced input without
 comparing a redundant inline value.
 
+For L1 Headroom rows, a nonempty `timing_samples` array of finite, nonnegative
+millisecond values supplies the median, P95 and measurement count. Each input
+still contributes at most one independent savings observation. If the array is
+absent, empty or invalid, the reader falls back to the existing scalar timing
+or median without pooling a partial array. Each resolved `--l1` path is read
+once per invocation, including when a symlink points to the same file.
+Distinct files still contribute their timings even if their contents match.
+
 The reporting PR works independently against the current aggregate producers;
 row-based formats are optional and require the version of the producer that
 emits them. No unpublished branch or external converter is required for
