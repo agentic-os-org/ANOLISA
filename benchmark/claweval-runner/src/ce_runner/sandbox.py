@@ -20,6 +20,8 @@ import base64
 import json
 import math
 import os
+import pathlib
+import stat
 import sys
 import tempfile
 import time
@@ -257,19 +259,121 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
     return snapshot
 
 
+def _read_local_grader_file(task_root: Path, rel_path: object) -> bytes | None:
+    """Validate and read a regular file strictly inside *task_root*.
+
+    Returns ``None`` when a valid in-bounds relative path does not exist, so
+    optional grader files remain skippable. Raises ``ValueError`` for invalid
+    paths, traversal or symlink escapes, and non-regular files.
+    """
+    if not isinstance(rel_path, str):
+        raise ValueError(
+            "local_grader_files entry must be a string path, "
+            f"got {type(rel_path).__name__}"
+        )
+    if (
+        not rel_path
+        or not rel_path.strip()
+        or "\x00" in rel_path
+        or rel_path.endswith(("/", "\\"))
+    ):
+        raise ValueError(f"Invalid local_grader_files path: {rel_path!r}")
+
+    rel_posix = PurePosixPath(rel_path)
+    rel_win = pathlib.PureWindowsPath(rel_path)
+    if (
+        rel_posix.is_absolute()
+        or rel_posix.root
+        or rel_win.is_absolute()
+        or rel_win.drive
+        or rel_win.root
+        or not rel_posix.parts
+        or ".." in rel_posix.parts
+        or ".." in rel_win.parts
+    ):
+        raise ValueError(
+            f"local_grader_files path must be relative to task directory: {rel_path!r}"
+        )
+
+    try:
+        resolved = (task_root / rel_path).resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"local_grader_files path cannot be resolved: {rel_path!r}: {exc}"
+        ) from exc
+
+    if resolved == task_root or not resolved.is_relative_to(task_root):
+        raise ValueError(
+            f"local_grader_files path escapes task directory: {rel_path!r}"
+        )
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(resolved, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(
+            f"local_grader_files entry cannot be opened: {rel_path!r}: {exc}"
+        ) from exc
+
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(
+                f"local_grader_files entry must be a regular file: {rel_path!r}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def attach_local_grader_files(env_snapshot: dict, task_def, task_dir: str) -> None:
     """Populate host-side local grader files into *env_snapshot* before saving."""
-    if not (hasattr(task_def, "local_grader_files") and task_def.local_grader_files):
+    raw_files = getattr(task_def, "local_grader_files", None)
+    if raw_files is None:
         return
-    task_root = Path(task_dir)
-    for rel_path in task_def.local_grader_files:
-        local_path = task_root / rel_path
-        if local_path.exists():
-            content = base64.b64encode(local_path.read_bytes()).decode()
-            env_snapshot[f"local_file:{rel_path}"] = {
+    if not isinstance(raw_files, (list, tuple)):
+        raise ValueError(
+            "local_grader_files must be a list or tuple, "
+            f"got {type(raw_files).__name__}"
+        )
+    if not raw_files:
+        return
+
+    if not isinstance(task_dir, (str, os.PathLike)):
+        raise ValueError(
+            f"Invalid task directory for local_grader_files: {task_dir!r}"
+        )
+    raw_task_dir = os.fsdecode(os.fspath(task_dir))
+    if not raw_task_dir or not raw_task_dir.strip() or "\x00" in raw_task_dir:
+        raise ValueError(
+            f"Invalid task directory for local_grader_files: {task_dir!r}"
+        )
+
+    try:
+        task_root = Path(raw_task_dir).resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Invalid task directory for local_grader_files: {exc}"
+        ) from exc
+
+    entries: dict[str, dict[str, str]] = {}
+    for rel_path in raw_files:
+        data = _read_local_grader_file(task_root, rel_path)
+        if data is not None:
+            entries[f"local_file:{rel_path}"] = {
                 "encoding": "base64",
-                "content": content,
+                "content": base64.b64encode(data).decode(),
             }
+    env_snapshot.update(entries)
 
 
 def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
