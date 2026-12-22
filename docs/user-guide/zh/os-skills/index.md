@@ -119,6 +119,7 @@ bash src/os-skills/devops/kernel-dev/scripts/check-env.sh
 ```
 
 检查脚本使用 `dpkg-query` 查询软件包，成功时显示 `All dependencies are installed!`。
+如果 dpkg 未报告错误，检查脚本会识别已安装且锁定版本的软件包。无需解除锁定。
 如果 apt 找不到匹配的头文件，请从内核提供方获取。编译模块前，再次运行检查脚本。
 
 编译上游内核时，`build-kernel.sh upstream` 会自行安装编译依赖。

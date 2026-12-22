@@ -99,13 +99,15 @@ class KernelPackages(unittest.TestCase):
         self.stub(
             "dpkg-query",
             r"""
-[ "$1" = -W ] && [ "$2" = '-f=${Status}\n' ] || exit 2
+[ "$1" = -W ] && [ "$2" = '-f=${db:Status-Eflag} ${db:Status-Status}\n' ] || exit 2
 echo "$3" >> calls
 case "$FAIL:$3" in
-    missing:make) echo "deinstall ok config-files" ;;
-    missing:libelf-dev) echo "install ok installed"; exit 1 ;;
+    missing:make) echo "ok config-files" ;;
+    missing:flex) echo "ok half-configured" ;;
+    missing:bison) echo "reinstreq installed" ;;
+    missing:libelf-dev) echo "ok installed"; exit 1 ;;
     missing:linux-headers-*) exit 1 ;;
-    *) echo "install ok installed" ;;
+    *) echo "ok installed" ;;
 esac""",
         )
         proc = self.run_script("check-env.sh")
@@ -117,10 +119,28 @@ esac""",
         self.assertIn("make (missing)", proc.stdout)
         self.assertNotIn("gcc (missing)", proc.stdout)
         self.assertIn(
-            f"sudo apt-get install -y make libelf-dev linux-headers-{KERNEL}",
+            f"sudo apt-get install -y make flex bison libelf-dev linux-headers-{KERNEL}",
             proc.stdout,
         )
         self.assertNotIn("yum", proc.stdout)
+
+    @unittest.skipUnless(shutil.which("dpkg-query"), "requires dpkg-query")
+    def test_held_kernel_headers_are_installed(self) -> None:
+        with (self.root / "status").open("w", encoding="utf-8") as status:
+            for package in sorted(DEB_TOOLS | {f"linux-headers-{KERNEL}"}):
+                selection = "install" if package in DEB_TOOLS else "hold"
+                status.write(
+                    f"Package: {package}\nStatus: {selection} ok installed\n"
+                    "Architecture: all\nVersion: 1\nMaintainer: Test <test@example.org>\n"
+                    "Description: test dependency\n\n"
+                )
+        self.stub(
+            "dpkg-query",
+            f'exec "{shutil.which("dpkg-query")}" --admindir="$PWD" "$@"',
+        )
+        proc = self.run_script("check-env.sh")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("(missing)", proc.stdout)
 
     def test_missing_query_tool(self) -> None:
         proc = self.run_script("check-env.sh")
@@ -146,7 +166,7 @@ esac""",
         self.assertIn(f"kernel-devel-{KERNEL} (1.0)", proc.stdout)
 
     def test_debian_missing_build_directory(self) -> None:
-        self.stub("dpkg-query", "echo 'install ok installed'")
+        self.stub("dpkg-query", "echo 'ok installed'")
         (self.root / "modules" / KERNEL / "build" / "Makefile").unlink()
         proc = self.run_script("check-env.sh")
         self.assertEqual(proc.returncode, 1)
