@@ -245,6 +245,24 @@ def test_snapshot_command_error_preserves_grade(
     assert sample_trace.read_bytes() == saved
 
 
+def test_failed_snapshot_read_preserves_the_previous_grade(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+    snapshot = {
+        "file:/frames/1.png": {"content": "UE5H", "encoding": "base64"},
+        "file:/frames/2.png": {"error": "timeout", "capture_failed": True},
+    }
+    with pytest.raises(RuntimeError, match="snapshot file"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
 def test_completed_snapshot_command_can_report_missing_output(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:

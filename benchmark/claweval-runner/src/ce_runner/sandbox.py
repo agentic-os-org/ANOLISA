@@ -141,6 +141,23 @@ def _normalize_read_response(data: dict) -> dict:
     return data
 
 
+def _file_capture_error(message: str) -> dict:
+    # A successful /read can also return an error, e.g. a missing answer.
+    # Keep that task outcome distinct from a response we could not collect.
+    return {"error": message, "capture_failed": True}
+
+
+def _read_snapshot_file(client: httpx.Client, sandbox_url: str, path: str) -> dict:
+    try:
+        response = client.post(f"{sandbox_url}/read", json={"path": path})
+        data, error = _decode_json_object(response, "/read")
+        if error is not None:
+            return _file_capture_error(error)
+        return _normalize_read_response(data)
+    except (httpx.HTTPError, OSError) as exc:
+        return _file_capture_error(trial_error_message(exc))
+
+
 def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
     """Collect environment data from sandbox container after agent loop.
 
@@ -189,62 +206,50 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
                     )
                     glob_result, err = _decode_json_object(resp, "/glob")
                     if err is not None:
-                        snapshot[f"file:{pattern}"] = {"error": err}
+                        snapshot[f"file:{pattern}"] = _file_capture_error(err)
                         log(f"  [WARNING] env_snapshot file failed: {pattern}: {err}")
                         continue
                     raw_file_list = glob_result.get("files")
-                    if raw_file_list is None:
-                        file_list = []
-                    elif isinstance(raw_file_list, list):
-                        file_list = raw_file_list
-                    else:
+                    if not isinstance(raw_file_list, list):
                         err = (
                             f"/glob returned invalid 'files' field "
                             f"({type(raw_file_list).__name__})"
                         )
-                        snapshot[f"file:{pattern}"] = {"error": err}
+                        snapshot[f"file:{pattern}"] = _file_capture_error(err)
                         log(f"  [WARNING] env_snapshot file failed: {pattern}: {err}")
                         continue
-                    log(f"  [env_snapshot] glob '{pattern}' -> {len(file_list)} file(s)")
-                    for f_entry in file_list:
+                    log(
+                        f"  [env_snapshot] glob '{pattern}' -> {len(raw_file_list)} file(s)"
+                    )
+                    for f_entry in raw_file_list:
                         if (
                             not isinstance(f_entry, dict)
                             or not isinstance(f_entry.get("path"), str)
                             or not f_entry["path"]
                         ):
+                            snapshot[f"file:{pattern}"] = _file_capture_error(
+                                "/glob returned a malformed file entry"
+                            )
                             log(
                                 f"  [WARNING] env_snapshot glob '{pattern}' skipped "
                                 f"malformed entry: {f_entry!r}"
                             )
                             continue
                         entry_path = f_entry["path"]
-                        try:
-                            resp2 = client.post(
-                                f"{sandbox_url}/read",
-                                json={"path": entry_path},
-                            )
-                            read_result, read_err = _decode_json_object(resp2, "/read")
-                            if read_err is not None:
-                                snapshot[f"file:{entry_path}"] = {"error": read_err}
-                            else:
-                                snapshot[f"file:{entry_path}"] = _normalize_read_response(
-                                    read_result
-                                )
-                        except Exception as exc:
-                            snapshot[f"file:{entry_path}"] = {"error": str(exc)}
+                        snapshot[f"file:{entry_path}"] = _read_snapshot_file(
+                            client, sandbox_url, entry_path
+                        )
                 else:
-                    resp = client.post(
-                        f"{sandbox_url}/read",
-                        json={"path": pattern},
-                    )
-                    read_result, read_err = _decode_json_object(resp, "/read")
-                    if read_err is not None:
-                        snapshot[f"file:{pattern}"] = {"error": read_err}
-                        log(f"  [WARNING] env_snapshot file failed: {pattern}: {read_err}")
-                    else:
-                        snapshot[f"file:{pattern}"] = _normalize_read_response(read_result)
+                    result = _read_snapshot_file(client, sandbox_url, pattern)
+                    snapshot[f"file:{pattern}"] = result
+                    if result.get("capture_failed"):
+                        log(
+                            f"  [WARNING] env_snapshot file failed: {pattern}: {result['error']}"
+                        )
             except Exception as exc:
-                snapshot[f"file:{pattern}"] = {"error": str(exc)}
+                snapshot[f"file:{pattern}"] = _file_capture_error(
+                    trial_error_message(exc)
+                )
                 log(f"  [WARNING] env_snapshot file failed: {pattern}: {exc}")
     finally:
         client.close()

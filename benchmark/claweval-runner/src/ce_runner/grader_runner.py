@@ -238,6 +238,19 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
                     "See env_snapshot.json for details."
                 )
 
+        # File reads include individual matches of a declared glob. Only the
+        # collector can distinguish transport failures from missing outputs.
+        if any(
+            key.startswith("file:")
+            and isinstance(value, dict)
+            and value.get("capture_failed") is True
+            for key, value in env_snapshot_data.items()
+        ):
+            raise RuntimeError(
+                f"Sandbox snapshot file capture failed for {task.task_id}. "
+                "See env_snapshot.json for details."
+            )
+
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
     grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
