@@ -77,6 +77,10 @@ uv run python scripts/configure_model.py --api-key sk-xxx \
 export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=gpt-4o
 ```
 
+如果目录中有多个配置名通过符号链接指向同一个文件，例如
+`config_general.yaml -> config.yaml`，脚本只更新该文件一次，并写入这些配置名
+所需的全部角色，包括 `user_agent_model`。
+
 ## 用法
 
 以下所有命令均假设使用 `uv run`（项目 venv 自动解析）。
