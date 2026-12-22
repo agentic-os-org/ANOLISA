@@ -116,8 +116,8 @@ pub struct UpdateArgs {
     /// `--target` are only meaningful together with `--check`.
     #[arg(long)]
     pub check: bool,
-    /// With `--check`: emit a short, low-noise MOTD summary (silent when
-    /// nothing can be upgraded).
+    /// With `--check`: show a login summary for RPM updates or state
+    /// reconciliation. Missing defaults alone produce no banner.
     #[arg(long, requires = "check")]
     pub motd: bool,
     /// With `--check`: bypass the cached report and re-query.

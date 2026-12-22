@@ -134,6 +134,14 @@ anolisa update self
 anolisa update --check
 ```
 
+For a short login message on an RPM system, run
+`anolisa --install-mode system update --check --motd`. The message appears
+when a package has an update or ANOLISA must reconcile its RPM records.
+Missing default components alone produce no message. Run
+`anolisa --install-mode system update --check` to see missing components
+and check errors. Use the same `--target` and `--prefix` values as the
+login check if it specifies them.
+
 `update all` does not update the CLI binary. Delegated members are merged into
 one native transaction where possible; each component keeps its own recovery
 journal and record. If you are upgrading a Linux host that previously ran
