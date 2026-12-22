@@ -470,9 +470,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _build_arg_parser().parse_args(list(argv))
 
     # 1. 优先检查静态文档
-    if STATIC_DIR.is_symlink():
+    static_stat_err: Optional[OSError] = None
+    static_is_symlink, static_is_dir, static_exists = False, False, False
+    try:
+        static_is_symlink = STATIC_DIR.is_symlink()
+        if not static_is_symlink:
+            static_is_dir = STATIC_DIR.is_dir()
+            if not static_is_dir:
+                static_exists = STATIC_DIR.exists()
+    except OSError as e:
+        static_stat_err = e
+    if static_stat_err is not None:
+        print(f"[警告] 无法访问静态文档目录: {STATIC_DIR} ({static_stat_err})")
+    elif static_is_symlink:
         print(f"[警告] 静态文档路径不能是符号链接: {STATIC_DIR}")
-    elif STATIC_DIR.is_dir():
+    elif static_is_dir:
         fresh, msg = check_freshness(STATIC_DIR)
         
         if fresh:
@@ -483,7 +495,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         
         # 静态文档过期，进入更新流程
         print(f"[静态过期] {msg}")
-    elif STATIC_DIR.exists():
+    elif static_exists:
         print(f"[警告] 静态文档路径不是目录: {STATIC_DIR}")
     
     # 2. 检查用户缓存目录
