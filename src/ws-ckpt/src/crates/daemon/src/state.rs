@@ -5147,6 +5147,10 @@ mod tests {
 
     #[tokio::test]
     async fn gate_reobserves_after_a_fast_barrier_reply() {
+        use crate::fs_watcher::{activity_now_ms, quiescent_after, QUIET_WINDOW_MS};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
         // #9777 review: a barrier that replies after the gate sampled its
         // quiescence inputs must still disable the idle shortcut. The hook
         // releases the held reply between the sample and the readiness check,
@@ -5155,16 +5159,19 @@ mod tests {
         let (_root, state, anchor) = watcher_fixture();
         let watcher = crate::fs_watcher::WorkspaceWatcher::start(&anchor).expect("arm watch");
         let shared = std::sync::Arc::clone(watcher.shared());
+        let activity = watcher.last_activity();
         state.register_watcher("ws".to_string(), watcher);
-        // Let initial settling expire so only the fast reply can disable
-        // the idle shortcut in the check below.
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while shared.delivery_settling() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        // Only the fast reply should disable the idle shortcut.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while shared.delivery_settling()
+                || !quiescent_after(activity.load(Ordering::Acquire), activity_now_ms())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("initial watcher settling did not end");
+        .expect("watcher did not become idle");
+        shared.freeze_settle_clock_for_test();
 
         let (release, held) = std::sync::mpsc::channel();
         shared.hold_barrier_reply_for_test(held);
@@ -5175,26 +5182,23 @@ mod tests {
             "a walk with no barrier must not be reported Safe"
         );
 
-        let (reply_at_tx, reply_at_rx) = std::sync::mpsc::channel();
         let hook_shared = std::sync::Arc::clone(&shared);
         shared.set_gate_sample_hook_for_test(Box::new(move || {
             release.send(()).unwrap();
             hook_shared.wait_until_walk_covered_for_test();
-            // Only time the quiet window after the barrier reply is recorded.
-            reply_at_tx.send(std::time::Instant::now()).unwrap();
+            assert!(hook_shared.delivery_settling());
         }));
+        // Only the gate's sleep advances virtual time. Scheduling delays
+        // during the synchronous barrier exchange cannot count as a wait.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
         assert_eq!(
             state.check_workspace_quiescent("ws", Some(&anchor)).await,
             Quiescence::Safe
         );
-        let elapsed = reply_at_rx
-            .try_recv()
-            .expect("gate never observed the barrier reply")
-            .elapsed();
         assert!(
-            elapsed >= std::time::Duration::from_millis(190),
-            "a barrier that replied after the sample must still disable the idle shortcut \
-             (took {elapsed:?} after the reply)"
+            start.elapsed() >= Duration::from_millis(QUIET_WINDOW_MS),
+            "a reply after sampling must force a full quiet window"
         );
     }
 
