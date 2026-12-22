@@ -8,6 +8,7 @@ Usage:
 """
 
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -18,7 +19,7 @@ import sys
 import tempfile
 import time
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
@@ -543,6 +544,36 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
 
 
 _RUNTIME_VARIABLE = r"\$(?:\w+|\{[^}]+\})"
+_FORBIDDEN_DOMAIN_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
+_BRACKETED_HOSTPORT = re.compile(r"\[([^\[\]%]+)\](?::([0-9]*))?")
+
+
+def _valid_remote_host(parts) -> bool:
+    """Reject host values that WHATWG URL parsers refuse to load."""
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    if hostport.startswith("["):
+        # Parse bracketed IPv6 directly from hostport because older Python
+        # urlsplit() truncates at the first "]" and allows signed ports.
+        match = _BRACKETED_HOSTPORT.fullmatch(hostport)
+        if not match:
+            return False
+        literal, port = match.groups()
+        try:
+            if port and not (0 <= int(port) <= 65535):
+                return False
+            ipaddress.IPv6Address(literal)
+        except ValueError:
+            return False
+        return True
+
+    host = parts.hostname
+    if not host:
+        return False
+    try:
+        decoded_host = unquote(host, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    return not _FORBIDDEN_DOMAIN_CHAR.search(decoded_host)
 
 
 def _valid_remote_address(value: str) -> bool:
@@ -568,8 +599,8 @@ def _valid_remote_address(value: str) -> bool:
         return False
     return (
         parts.scheme in ("http", "https")
-        and bool(parts.hostname)
         and not re.search(r"[\s\\]", parts.netloc)
+        and _valid_remote_host(parts)
     )
 
 
