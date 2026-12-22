@@ -28,6 +28,7 @@ def _make_stub_env(tmp: Path, *, os_release_text: str) -> dict:
     os_rel.write_text(os_release_text, encoding="utf-8")
     _write_exec(fake_bin / "uname", '#!/bin/sh\n[ "$1" = "-m" ] && echo x86_64 || echo 6.6.102-test\n')
     _write_exec(fake_bin / "yum", "#!/bin/sh\nexit 0\n")
+    _write_exec(fake_bin / "dnf", "#!/bin/sh\nexit 0\n")
     _write_exec(fake_bin / "sudo", '#!/bin/sh\nexec "$@"\n')
     _write_exec(fake_bin / "rpm", '#!/bin/sh\n[ "$1" = "-q" ] && echo "1.0" && exit 0\nexit 0\n')
     _write_exec(fake_bin / "gcc", '#!/bin/sh\necho "gcc (Alinux) 12.2.1"\n')
