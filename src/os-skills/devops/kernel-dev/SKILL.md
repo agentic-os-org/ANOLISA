@@ -625,7 +625,7 @@ git commit -m "Initial kernel module"
 | `scripts/install-deps.sh` | 自动安装依赖 |
 | `scripts/setup.sh` | 在 Alinux4 上一键搭建开发环境 |
 | `scripts/verify-env.sh` | 在 Alinux4 上全面验证环境（含测试编译） |
-| `scripts/test-module.sh` | 自动化测试内核模块 |
+| `scripts/test-module.sh` | 自动化测试内核模块（按示例 `DEVICE_NAME`/`PROC_NAME` 解析 `/dev`、`/proc` 条目，缺失时失败） |
 
 **build-kernel.sh 用法：**
 ```bash
