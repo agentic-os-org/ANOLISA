@@ -5,6 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(target_os = "linux")]
+#[path = "short_policy/command_hooks.rs"]
+mod command_hooks;
+
 fn run(args: &[String]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_aw"))
         .args(args)

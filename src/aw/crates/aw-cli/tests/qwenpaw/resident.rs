@@ -251,6 +251,45 @@ fn reloadable_entry_rejects_withhold_before_service_or_plugin_creation() {
     preserved(&fixture);
 }
 
+fn maximum_command_denial(event: &str) -> Value {
+    let fixture = Fixture::new();
+    let mut document = resident(&fixture, "report");
+    document["spec"]["providers"] = json!({"gate":{
+        "reply":"decision","timeout_ms":1000,"max_output_bytes":65536,
+        "transport":{"type":"stdio","location":"agent","argv":["/usr/bin/python3","-c",
+            "import sys; sys.stdin.read(); sys.stderr.write('x' * 65536); sys.exit(2)"]}
+    }});
+    document["spec"]["events"] = json!({event:{"enabled":true,"steps":[
+        {"id":"check","provider":"gate","effects":["block"],"on_error":"report"}
+    ]}});
+    let service = Service::start(&fixture, &document);
+    let mut command = launch(&fixture);
+    if event == "input.submit" {
+        command.env("FAKE_QWENPAW_SUBMIT", "1");
+    }
+    let result = fixture.successful(command);
+    assert!(!fixture.root.join("model-request").exists());
+    assert!(!fixture.root.join("tool-executed").exists());
+    service.released(&fixture);
+    result
+}
+
+#[test]
+fn maximum_command_denial_prevents_tool_execution() {
+    let result = maximum_command_denial("tool.before");
+    assert_eq!(result["results"][0]["state"], "denied");
+    assert_eq!(
+        result["results"][0]["content"][0]["text"],
+        "x".repeat(65536)
+    );
+}
+
+#[test]
+fn maximum_command_denial_prevents_submission() {
+    let result = maximum_command_denial("input.submit");
+    assert_eq!(result["failure"], "SubmissionDenied");
+}
+
 #[test]
 fn native_denial_text_survives_resident_scope_transport() {
     let fixture = Fixture::new();

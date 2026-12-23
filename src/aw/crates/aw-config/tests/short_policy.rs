@@ -378,6 +378,56 @@ fn capabilities_bind_only_their_declared_events_and_modes() {
 }
 
 #[test]
+fn only_command_hooks_accept_a_bounded_timeout_and_decision_replies() -> Result<(), aw_config::Error>
+{
+    let deploy = parse_deployment(deployment(base("qoder")));
+    let mut policy = json!({
+        "apiVersion":"aw/v1alpha2", "providers":{},
+        "hooks":{"tool.before":[{"id":"local","command":["/bin/check"],"mode":"enforce"}]}
+    });
+    for timeout in [None, Some(1), Some(55000)] {
+        if let Some(ms) = timeout {
+            policy["hooks"]["tool.before"][0]["timeout_ms"] = json!(ms);
+        }
+        let expanded =
+            ShortPolicy::parse(&serde_json::to_vec(&policy)?)?.expand(&deploy, &[QODER])?;
+        let command =
+            &expanded.configuration().as_value()["spec"]["providers"]["hook-tool.before-0"];
+        assert_eq!(command["timeout_ms"], timeout.unwrap_or(1000));
+        assert_eq!(command["max_output_bytes"], 32);
+        assert!(command.get("reply").is_none());
+    }
+    policy["hooks"]["tool.before"][0]["reply"] = json!("decision");
+    let expanded = ShortPolicy::parse(&serde_json::to_vec(&policy)?)?.expand(&deploy, &[QODER])?;
+    let command = &expanded.configuration().as_value()["spec"]["providers"]["hook-tool.before-0"];
+    assert_eq!(command["reply"], "decision");
+    assert_eq!(command["max_output_bytes"], 65536);
+    let validator = Validator::new()?;
+    for protocol in ["aw-provider/v1alpha2", "native-hook/v1alpha1"] {
+        let mut config = base("qoder");
+        let provider = &mut config["spec"]["providers"]["reviewer"];
+        provider["protocol"] = json!(protocol);
+        provider["reply"] = json!("decision");
+        assert!(validator.parse(&serde_json::to_vec(&config)?).is_err());
+    }
+    for invalid in [json!(0), json!(55001), json!(1.5), json!("1"), Value::Null] {
+        policy["hooks"]["tool.before"][0]["timeout_ms"] = invalid;
+        assert!(ShortPolicy::parse(&serde_json::to_vec(&policy)?).is_err());
+    }
+    policy["hooks"]["tool.before"][0]["timeout_ms"] = json!(1000);
+    policy["hooks"]["tool.before"][0]["reply"] = json!("unknown");
+    assert!(ShortPolicy::parse(&serde_json::to_vec(&policy)?).is_err());
+    for (key, value) in [("timeout_ms", json!(1000)), ("reply", json!("decision"))] {
+        policy["hooks"]["tool.before"][0] = json!({
+            "id":"bound", "provider":"reviewer", "operation":"inspect_call",
+            "mode":"enforce", (key):value
+        });
+        assert!(ShortPolicy::parse(&serde_json::to_vec(&policy)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn command_reason_codes_survive_expansion() -> Result<(), aw_config::Error> {
     let deploy = parse_deployment(deployment(base("qoder")));
     let validator = Validator::new()?;

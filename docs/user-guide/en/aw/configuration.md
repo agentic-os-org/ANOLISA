@@ -234,7 +234,9 @@ One target accepts up to 16 builtin and custom profiles combined (all sharing on
 ## Custom rules and service deployment
 
 - If `aw config validate` reports a [daemon path error](../../../developer-guide/en/aw/configuration.md#document-fields), correct the indicated path or set it to `auto`.
-- Custom rules can read tool events and return a JSON boolean; see the [Hook tutorial](../../../developer-guide/en/aw/providers/hooks.md).
+- To check a Shell command before it runs, add a `command` entry to `hooks.tool.before` in your `aw/v1alpha2` policy. Use an absolute executable path, `tools: [shell]` and `mode: enforce`. Set `timeout_ms` to an integer from 1 to 55000 (default 1000).
+  By default, print a JSON boolean and exit with code 0. To pass silently or explain a denial, set `reply: decision` on the command entry. Then exit with code 0 and empty stdout to continue native checks. To block, print `{"decision":"block","reason":"Command denied"}` and exit with code 0, or leave stdout empty and exit with code 2. With exit code 2, AW shows the caller the reason from stderr.
+  A timeout or invalid reply blocks the call in `enforce` mode. With `best_effort`, AW reports the failure and leaves the native decision intact. See [command Hook replies](../../../developer-guide/en/aw/configuration.md#command-hook-replies).
 - For resident services, see [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md), [External process attachment](../../../developer-guide/en/aw/deployment/process-attach.md), and [Shutdown and concurrency](../../../developer-guide/en/aw/deployment/lifecycle.md).
 
 ## Record native configuration sources

@@ -111,13 +111,13 @@ Fixture 通过本身不证明真实模型采用。
 
 ## 缺省只调用 invoke 的 Hook
 
-布尔 Hook 只使用 `invoke`，步骤中也可省略。Host 在内部绑定并校验调用，只将
-标准化事件交给命令，并要求退出码 0、stdin 完整交付以及一个 JSON 布尔值。
+命令 Hook 只使用 `invoke`，步骤中也可省略。Host 在内部绑定并校验调用，要求完整交付标准化事件。
+默认要求退出码 0 和一个 JSON 布尔值。仅在设置 `reply: decision` 时，Host 才按[命令 Hook 回复](../../../../../../docs/developer-guide/zh/aw/configuration.md#命令-hook-回复)解释空输出、决策对象和退出码 2。
 Hook 的大小和深度限制只作用于裸事件，内部封装不占用事件额度；结构化 Provider
 请求仍遵循完整消息限制。
 true 投影步骤准入的全部 effects 和可选 reason code，false 不请求效果，AW
-自行构造并校验关联 outcome。用户脚本无需协议字段或 effect 响应对象。布尔
-stdout 同时受 32 字节和配置上限约束，使用普通执行器立即清理进程组。共享
+自行构造并校验关联 outcome。用户脚本无需协议字段或 effect 响应对象。默认格式的
+stdout 同时受 32 字节和配置上限约束。Host 使用普通执行器立即清理进程组。共享
 deadline、取消、一次调用声明和失败处置沿用 Host 规则。显式结构化 Provider
 保留握手和响应校验；失败的握手不会当作缺省方法或重试为布尔 Hook。
 

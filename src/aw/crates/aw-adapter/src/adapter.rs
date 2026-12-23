@@ -180,7 +180,10 @@ pub fn block_reason(adapter: &str, reply: &mut HookOutput, text: &str) -> Result
     if text.is_empty() || text.len() > aw_provider::MAX_MESSAGE_BYTES {
         return Err("block reason must be nonempty and bounded".into());
     }
+    // The resident QwenPaw bridge counts the optional newline in its 64 KiB stderr limit.
+    const SCOPE_STDERR_BYTES: usize = 64 * 1024;
     match adapter {
+        "qwenpaw" if text.len() == SCOPE_STDERR_BYTES => reply.stderr = text.as_bytes().to_vec(),
         "sdk" | "qoder" | "qwenpaw" | "agentscope" | "codex" => {
             reply.stderr = format!("{text}\n").into_bytes()
         }
