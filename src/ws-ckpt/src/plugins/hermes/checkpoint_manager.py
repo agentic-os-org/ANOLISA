@@ -66,6 +66,20 @@ def checkpoint_message_args(message: str) -> List[str]:
     return cli_option_args("--message", message)
 
 
+def _structured_not_found(
+    diagnostic: str,
+    lowered: str,
+    code: str,
+    pattern: str,
+) -> Optional[str]:
+    """Return the detail of a typed or colon-delimited NotFound diagnostic."""
+    if f"[{code.lower()}]" in lowered:
+        match = re.search(pattern, diagnostic, re.IGNORECASE)
+        return match.group(1) if match else ""
+    match = re.search(pattern, diagnostic, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
     """Map CLI stderr to a user-friendly error message.
 
@@ -88,18 +102,29 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
             f"{diagnostic.strip()}{ctx_str}"
         )
 
-    # Typed or structured SnapshotNotFound errors take priority over generic
-    # substring heuristics: the snapshot ID itself may contain words like
-    # "active write", "already exists", or " timeout ". Strip only the
-    # diagnostic separator through the regex and let [^\r\n]* drop line endings.
-    snapshot_not_found = re.search(
-        r"snapshot not found: ([^\r\n]*)", diagnostic, re.IGNORECASE
+    # Typed or structured NotFound errors take priority over generic substring
+    # heuristics: snapshot IDs and workspace paths may contain words like
+    # "active write", "already exists", "snapshot", or " timeout ". Strip only
+    # the diagnostic separator through the regex and let [^\r\n]* drop line endings.
+    snapshot_not_found = _structured_not_found(
+        diagnostic,
+        lowered,
+        "SnapshotNotFound",
+        r"snapshot not found(?: in [^:\r\n]*)?: ([^\r\n]*)",
     )
-    if "[snapshotnotfound]" in lowered or snapshot_not_found:
-        snapshot_id = snapshot_not_found.group(1) if snapshot_not_found else ""
-        if snapshot_id:
-            return f"Snapshot '{snapshot_id}' not found.{ctx_str}"
+    if snapshot_not_found is not None:
+        if snapshot_not_found:
+            return f"Snapshot '{snapshot_not_found}' not found.{ctx_str}"
         return f"Snapshot not found.{ctx_str}"
+
+    workspace_not_found = _structured_not_found(
+        diagnostic,
+        lowered,
+        "WorkspaceNotFound",
+        r"workspace not found: ([^\r\n]*)",
+    )
+    if workspace_not_found is not None:
+        return f"Workspace not found.{ctx_str}"
 
     # CLI environment issues take priority over generic "not found" (snapshot)
     if "binary not found" in lowered or "not found on path" in lowered:
@@ -134,7 +159,7 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
     if _TIMEOUT_ERROR_RE.search(lowered):
         return f"Command timed out.{ctx_str}"
 
-    return f"ws-ckpt error: {diagnostic.strip()}{ctx_str}"
+    return f"{diagnostic.strip()}{ctx_str}"
 
 
 class CheckpointManager:

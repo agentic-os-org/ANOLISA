@@ -535,7 +535,9 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             ["ws-ckpt", "config", *cli_option_args("-w", ws), "--format", "json"]
         )
         if not success:
-            lines.append(f"(failed to query daemon: {output or 'no output'})")
+            lines.append(
+                f"(failed to query daemon: {map_error_to_message(output or 'no output')})"
+            )
             return _ok("\n".join(lines))
         lines.extend(_render_workspace_policy(output, ws))
         return _ok("\n".join(lines))
@@ -571,7 +573,9 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
                 ["ws-ckpt", "config", *cli_option_args("-w", ws), "--reset"]
             )
             if not success:
-                return _err(f"Failed to reset workspace policy for {ws}: {output}")
+                return _err(
+                    f"Failed to reset workspace policy for {ws}: {map_error_to_message(output)}"
+                )
             return _ok(
                 f"Cleared: {key} unset — workspace {ws} now inherits global auto-cleanup."
             )
@@ -608,7 +612,9 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             ]
         )
         if not success:
-            return _err(f"Failed to configure workspace {ws}: {output}")
+            return _err(
+                f"Failed to configure workspace {ws}: {map_error_to_message(output)}"
+            )
         return _ok(
             f"Updated workspace policy for {ws}: {key} = {keep} "
             f"(auto-cleanup enabled, keep {keep})"
@@ -806,7 +812,7 @@ def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
         *checkpoint_message_args(message),
     ]
     success, output = _run_ws_ckpt_cmd(cmd)
-    return _ok(output) if success else _err(output)
+    return _ok(output) if success else _err(map_error_to_message(output))
 
 
 def handle_ws_ckpt_rollback(
@@ -913,7 +919,7 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
         cmd.extend(cli_option_args("--cursor", args["cursor"]))
     success, output = _run_ws_ckpt_cmd(cmd)
     if not success:
-        return _err(output)
+        return _err(map_error_to_message(output))
     if not paged:
         return _ok(output)
 
@@ -975,7 +981,7 @@ def handle_ws_ckpt_delete(args: Dict[str, Any], **_kwargs) -> str:
         "--force",
     ]
     success, output = _run_ws_ckpt_cmd(cmd)
-    return _ok(output) if success else _err(output)
+    return _ok(output) if success else _err(map_error_to_message(output))
 
 
 def handle_ws_ckpt_status(args: Dict[str, Any], **_kwargs) -> str:
@@ -985,7 +991,7 @@ def handle_ws_ckpt_status(args: Dict[str, Any], **_kwargs) -> str:
         return ws_err
     cmd = ["ws-ckpt", "status", *cli_option_args("-w", workspace), "--format", "table"]
     success, output = _run_ws_ckpt_cmd(cmd)
-    return _ok(output) if success else _err(output)
+    return _ok(output) if success else _err(map_error_to_message(output))
 
 
 # ---------------------------------------------------------------------------
