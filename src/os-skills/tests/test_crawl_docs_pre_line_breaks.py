@@ -79,6 +79,21 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         saved = self._saved('<p>Run <code>printf "a  b"</code> now.</p>')
         self.assertIn('printf "a  b"', saved)
 
+    def test_heading_keeps_command_spacing_while_normalizing_prose(self) -> None:
+        saved = self._saved(
+            '<h2><strong>Run</strong>  <code>printf "a  b"</code><br>now</h2>'
+            '<h4>Then\n<code>echo "a\tb"</code></h4>'
+        )
+        self.assertIn('## Run `printf "a  b"` now', saved.splitlines())
+        self.assertIn('#### Then `echo "a\tb"`', saved.splitlines())
+
+    def test_heading_in_a_table_cell_stays_inline(self) -> None:
+        saved = self._saved(
+            "<table><tr><th>Command</th></tr>"
+            '<tr><td><h3>Run <code>printf "a  b"</code></h3></td></tr></table>'
+        )
+        self.assertIn('| Run `printf "a  b"` |', saved.splitlines())
+
     def test_cached_command_has_one_break_per_source_newline(self) -> None:
         for newline in ("\r\n", "\r", "\n"):
             with self.subTest(newline=newline):
