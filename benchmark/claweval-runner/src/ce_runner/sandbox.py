@@ -553,9 +553,24 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
     }
     try:
         trace_file = os.path.join(trace_dir, f"{task_id}_{os.urandom(4).hex()}.jsonl")
-        if not phase_convert(session_file, task_yaml, trace_file,
-                             mock_port_offset=mock_port_offset,
-                             audit_data_path=audit_data_path, dialogue=dialogue):
+        # save_env_snapshot uses the capture directory name as the ID.
+        # Bind it before the first grade without reading large media again.
+        capture_id = None
+        if env_snapshot_path:
+            path = Path(env_snapshot_path)
+            if path.name == "env_snapshot.json" and path.parent.name.endswith(
+                "_snapshot"
+            ):
+                capture_id = path.parent.name
+        if not phase_convert(
+            session_file,
+            task_yaml,
+            trace_file,
+            mock_port_offset=mock_port_offset,
+            audit_data_path=audit_data_path,
+            dialogue=dialogue,
+            env_snapshot_id=capture_id,
+        ):
             result["error"] = "Trace conversion failed"
             return result
 
