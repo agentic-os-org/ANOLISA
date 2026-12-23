@@ -374,3 +374,55 @@ def test_analysis_counts_cached_verdicts_without_reclassifying(
     assert "[21/21] succ=19, fail=1, err=1" in run()
     assert json.loads(stale.read_bytes())["status"] == "succ"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("primary", [["completion", "robustness"], []])
+def test_analysis_uses_task_dimensions_for_evidence_and_prompt(tmp_path, monkeypatch, primary):
+    import hashlib
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    task = tmp_path / "M016"
+    task.mkdir()
+    (task / "task.yaml").write_text(json.dumps({"task_id": "M016", "primary_dimensions": primary}))
+    scores = {"completion": 0.25, "communication": 0.0, "robustness": 0.5}
+    grade = {"type": "grading_result", "passed": False, "scores": scores, "task_score": 0.3}
+    (tmp_path / "M016_a.jsonl").write_text(json.dumps(grade))
+    out = tmp_path / "reports"
+    out.mkdir()
+    path = out / "M016_a.json"
+    prompts = []
+
+    def create(**kwargs):
+        prompts.append(kwargs["messages"][0]["content"])
+        message = types.SimpleNamespace(content='{"category":"other","key_reason_zh":"fixture"}')
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+    chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
+    monkeypatch.setattr(analyze, "OpenAI", lambda **kw: types.SimpleNamespace(chat=chat))
+
+    if primary:
+        # The previous cache key included the manifest but ignored it in the prompt.
+        info = analyze.load_task_info("M016", str(tmp_path))
+        evidence = json.dumps([info, grade, None, "", "offline"], sort_keys=True).encode()
+        path.write_text(json.dumps({
+            "trace_file": "M016_a.jsonl", "status": "fail",
+            "evidence_sha256": hashlib.sha256(evidence).hexdigest(),
+            "failure_classification": {"category": "other", "key_reason_zh": "stale"},
+        }))
+
+    for _ in range(2):
+        analyze.generate_reports(tmp_path, tmp_path, out, "", "", "offline")
+    assert len(prompts) == 1
+    report = json.loads(path.read_text())
+    assert report["scores"] == scores and report["task_score"] == 0.3
+    low = {"completion": 0.25}
+    if primary:
+        assert any(item.get("ignored_dimensions") == {"communication": 0.0}
+                   for item in report["failure_reason"])
+    else:
+        low["communication"] = 0.0
+    assert {"low_dimension_scores": low} in report["failure_reason"]
+    section = prompts[0].split("## Low Dimension Scores")[1].splitlines()[1]
+    assert json.loads(section) == low

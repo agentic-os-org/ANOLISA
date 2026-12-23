@@ -63,6 +63,7 @@ from report_formatting import (
 )
 
 from report_paths import find_latest_batch_dir
+from generate_trial_reports import build_failure_prompt, infer_failure_reason
 
 try:
     import yaml
@@ -89,19 +90,6 @@ REPO_DIR = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from report_configuration import resolve_report_configuration  # noqa: E402
 
-FAILURE_CATEGORIES = [
-    "search_unavailable",
-    "tool_loop",
-    "tool_error",
-    "safety_violation",
-    "incomplete_response",
-    "incorrect_execution",
-    "timeout_exceeded",
-    "refusal_to_answer",
-    "other",
-]
-
-
 # ── Config loading ──────────────────────────────────────────────────────────
 
 
@@ -120,77 +108,9 @@ def load_config(config_path: str | None, cli_args: argparse.Namespace) -> dict:
 
 # ── Trial report generation ─────────────────────────────────────────────────
 
-def infer_failure_reason(grading: dict, scores: dict) -> list:
-    reasons = []
-    for jc in grading.get("judge_calls", []):
-        if jc.get("score", 1.0) < 0.5:
-            reasons.append({
-                "judge_rubric": jc.get("rubric_preview", "")[:80],
-                "score": jc.get("score"),
-                "reasoning": jc.get("reasoning", ""),
-            })
-    low_dims = {k: v for k, v in scores.items()
-                if isinstance(v, (int, float)) and v < 0.5
-                and k not in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s")}
-    if low_dims:
-        reasons.append({"low_dimension_scores": low_dims})
-    reasons.append({"task_score": grading.get("task_score", 0)})
-    return reasons
-
-
 def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
                          api_key: str, base_url: str, model_id: str) -> dict:
-    scores = grading.get("scores", {})
-    task_score = grading.get("task_score", 0)
-
-    judge_reasons = []
-    for jc in grading.get("judge_calls", []):
-        if jc.get("score", 1.0) < 0.5:
-            judge_reasons.append({
-                "rubric": jc.get("rubric_preview", "")[:100],
-                "score": jc.get("score"),
-                "reasoning": jc.get("reasoning", ""),
-            })
-
-    low_dims = {k: v for k, v in scores.items()
-                if isinstance(v, (int, float)) and v < 0.5
-                and k not in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s")}
-
-    wall_time = trace_end.get("wall_time_s", 0) if trace_end else 0
-    total_turns = trace_end.get("total_turns", 0) if trace_end else 0
-
-    prompt = f"""You are analyzing why an AI agent trial failed. Provide a failure classification and a one-sentence key reason.
-
-## Task Context
-- Task: {task_info.get('task_id', '')} ({task_info.get('task_name', '')})
-- Category: {task_info.get('category', '')}
-- Prompt: {task_info.get('prompt', '')[:200]}
-- Scoring rubric: {task_info.get('judge_rubric', '')[:200]}
-
-## Trial Results
-- Task score: {task_score}
-- Dimension scores: {json.dumps(scores, ensure_ascii=False)}
-- Total turns: {total_turns}
-- Wall time: {wall_time:.0f}s
-
-## Judge Reasoning for Low Scores
-{json.dumps(judge_reasons, ensure_ascii=False, indent=2)}
-
-## Low Dimension Scores
-{json.dumps(low_dims, ensure_ascii=False)}
-
-## Available Failure Categories
-{json.dumps(FAILURE_CATEGORIES)}
-
-## Instructions
-1. Pick the SINGLE most appropriate category from the list above.
-2. Write a ONE-sentence key failure reason in Chinese, concise and specific.
-3. Return ONLY a valid JSON object with exactly these two fields:
-   - "category": string (one of the categories above)
-   - "key_reason_zh": string (one sentence in Chinese)
-
-Do NOT include any other text or explanation. Only output the JSON."""
-
+    prompt = build_failure_prompt(task_info, grading, trace_end)
     try:
         client = OpenAI(api_key=api_key, base_url=base_url)
         resp = client.chat.completions.create(
@@ -249,6 +169,9 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         # Regrading rewrites a trace in place. Only the inputs used to build
         # this report, including the judge selection, authorize cache reuse.
         evidence = [task_info, grading, trace_end, judge_base_url, judge_model_id]
+        if not error and not grading["passed"] and task_info.get("primary_dimensions"):
+            # Older reports listed every low score as a possible cause.
+            evidence.append("primary-dimensions-v1")
         cache_key = hashlib.sha256(
             json.dumps(evidence, sort_keys=True).encode()
         ).hexdigest()
@@ -293,7 +216,9 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             report["status"] = "error"
             report["failure_reason"] = [{"message": error}]
         elif not passed:
-            report["failure_reason"] = infer_failure_reason(grading, scores)
+            report["failure_reason"] = infer_failure_reason(
+                grading, scores, task_info.get("primary_dimensions")
+            )
             report["task_scoring_components"] = task_info.get("scoring_components", [])
             report["task_judge_rubric"] = task_info.get("judge_rubric", "")[:500]
             report["task_primary_dimensions"] = task_info.get("primary_dimensions", [])
