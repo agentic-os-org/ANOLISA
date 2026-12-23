@@ -241,9 +241,9 @@ def merge(json_str, config_path):
     _reject_unfollowable_dots(config_path)
 
     try:
-        new = json.loads(
-            json_str.removeprefix("\ufeff"), **_JSON_DECODE_OPTIONS
-        )
+        if json_str.startswith("\ufeff"):
+            json_str = json_str[1:]
+        new = json.loads(json_str, **_JSON_DECODE_OPTIONS)
         _validate_unicode(new)
     except (
         json.JSONDecodeError,
