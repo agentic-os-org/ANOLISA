@@ -524,13 +524,13 @@ check_git() {
     case "$OS" in
         linux)
             case "$DISTRO" in
-                ubuntu|debian)
+                ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
                     log_info "  sudo apt update && sudo apt install git"
                     ;;
-                fedora)
+                fedora|rhel|centos|rocky|almalinux|alma|alinux|amzn|ol|oracle|scientific|cloudlinux)
                     log_info "  sudo dnf install git"
                     ;;
-                arch)
+                arch|manjaro|endeavouros|garuda|artix|arcolinux)
                     log_info "  sudo pacman -S git"
                     ;;
                 *)
@@ -875,9 +875,12 @@ install_system_packages() {
     # ── Linux: resolve package manager command ──
     local pkg_install=""
     case "$DISTRO" in
-        ubuntu|debian) pkg_install="apt install -y"   ;;
-        fedora)        pkg_install="dnf install -y"   ;;
-        arch)          pkg_install="pacman -S --noconfirm" ;;
+        ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
+            pkg_install="apt install -y" ;;
+        fedora|rhel|centos|rocky|almalinux|alma|alinux|amzn|ol|oracle|scientific|cloudlinux)
+            pkg_install="dnf install -y" ;;
+        arch|manjaro|endeavouros|garuda|artix|arcolinux)
+            pkg_install="pacman -S --noconfirm" ;;
     esac
 
     if [ -n "$pkg_install" ]; then
@@ -885,7 +888,8 @@ install_system_packages() {
 
         # Prevent needrestart/whiptail dialogs from blocking non-interactive installs
         case "$DISTRO" in
-            ubuntu|debian) export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a ;;
+            ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
+                export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a ;;
         esac
 
         # Already root — just install
@@ -965,10 +969,13 @@ show_manual_install_hint() {
     case "$OS" in
         linux)
             case "$DISTRO" in
-                ubuntu|debian) log_info "  sudo apt install $pkg" ;;
-                fedora)        log_info "  sudo dnf install $pkg" ;;
-                arch)          log_info "  sudo pacman -S $pkg"   ;;
-                *)             log_info "  Use your package manager or visit the project homepage" ;;
+                ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
+                    log_info "  sudo apt install $pkg" ;;
+                fedora|rhel|centos|rocky|almalinux|alma|alinux|amzn|ol|oracle|scientific|cloudlinux)
+                    log_info "  sudo dnf install $pkg" ;;
+                arch|manjaro|endeavouros|garuda|artix|arcolinux)
+                    log_info "  sudo pacman -S $pkg" ;;
+                *) log_info "  Use your package manager or visit the project homepage" ;;
             esac
             ;;
         android)
@@ -1283,9 +1290,14 @@ install_python_packages() {
         export VIRTUAL_ENV="$INSTALL_DIR/venv"
     fi
 
-    # On Debian/Ubuntu (including WSL), some Python packages need build tools.
-    # Check and offer to install them if missing.
-    if [ "$DISTRO" = "ubuntu" ] || [ "$DISTRO" = "debian" ]; then
+    # On Debian/Ubuntu and their derivatives (including WSL), some Python
+    # packages need build tools. Check and offer to install them if missing.
+    local apt_family=false
+    case "$DISTRO" in
+        ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
+            apt_family=true ;;
+    esac
+    if [ "$apt_family" = true ]; then
         local need_build_tools=false
         for pkg in gcc python3-dev libffi-dev; do
             if ! dpkg -s "$pkg" &>/dev/null; then
@@ -1825,7 +1837,7 @@ install_node_deps() {
         log_info "Installing browser engine (Playwright Chromium)..."
         local playwright_ok=false
         case "$DISTRO" in
-            ubuntu|debian|raspbian|pop|linuxmint|elementary|zorin|kali|parrot)
+            ubuntu|debian|raspbian|pop|linuxmint|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
                 log_info "Playwright may request sudo to install browser system dependencies (shared libraries)."
                 log_info "This is standard Playwright setup — Hermes itself does not require root access."
                 if cd "$INSTALL_DIR" && npx --yes playwright install --with-deps chromium 2>/dev/null; then
@@ -1835,7 +1847,7 @@ install_node_deps() {
                     log_warn "Try running manually: cd $INSTALL_DIR && npx --yes playwright install --with-deps chromium"
                 fi
                 ;;
-            arch|manjaro)
+            arch|manjaro|endeavouros|garuda|artix|arcolinux)
                 if command -v pacman &> /dev/null; then
                     log_info "Arch/Manjaro detected — installing Chromium system dependencies via pacman..."
                     if command -v sudo &> /dev/null && sudo -n true 2>/dev/null; then
@@ -1855,7 +1867,7 @@ install_node_deps() {
                     log_warn "Playwright browser installation failed — browser tools will not work."
                 fi
                 ;;
-            fedora|rhel|centos|rocky|alma|alinux)
+            fedora|rhel|centos|rocky|alma|almalinux|alinux|amzn|ol|oracle|scientific|cloudlinux)
                 log_warn "Playwright does not support automatic dependency installation on RPM-based systems."
                 log_info "Install Chromium system dependencies manually before using browser tools:"
                 log_info "  sudo dnf install nss atk at-spi2-core cups-libs libdrm libxkbcommon mesa-libgbm pango cairo alsa-lib"
@@ -2312,11 +2324,20 @@ print_success() {
         echo -e "${YELLOW}"
         echo "Note: ripgrep (rg) was not found. File search will use"
         echo "grep as a fallback. For faster search in large codebases,"
-        if [ "$DISTRO" = "termux" ]; then
-            echo "install ripgrep: pkg install ripgrep"
-        else
-            echo "install ripgrep: sudo apt install ripgrep (or brew install ripgrep)"
-        fi
+        case "$DISTRO" in
+            termux)
+                echo "install ripgrep: pkg install ripgrep" ;;
+            macos)
+                echo "install ripgrep: brew install ripgrep" ;;
+            ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
+                echo "install ripgrep: sudo apt install ripgrep" ;;
+            fedora|rhel|centos|rocky|almalinux|alma|alinux|amzn|ol|oracle|scientific|cloudlinux)
+                echo "install ripgrep: sudo dnf install ripgrep" ;;
+            arch|manjaro|endeavouros|garuda|artix|arcolinux)
+                echo "install ripgrep: sudo pacman -S ripgrep" ;;
+            *)
+                echo "install ripgrep: sudo apt install ripgrep (or brew install ripgrep)" ;;
+        esac
         echo -e "${NC}"
     fi
 }
