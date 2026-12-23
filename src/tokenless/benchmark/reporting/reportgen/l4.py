@@ -88,6 +88,17 @@ def verified_score(root, repeat, arm, selected, predictions_hash=None):
         or not set(resolved) <= selected
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
+    error_ids = report.get("error_ids")
+    if error_ids is not None:
+        if (
+            not isinstance(error_ids, list)
+            or not all(isinstance(iid, str) and iid for iid in error_ids)
+            or len(set(error_ids)) != len(error_ids)
+            or not set(error_ids) <= selected
+        ):
+            raise ReportError("L4 评分任务与选定任务集不一致")
+        if error_ids:
+            return None
     return sorted(resolved)
 
 

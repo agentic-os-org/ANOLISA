@@ -911,6 +911,53 @@ def test_matching_l4_snapshot_retains_later_verified_score(tmp_path, reverse):
     assert "| 1 | 1 | 1 | 100.0% |" in text
 
 
+def test_l4_error_ids_keep_repeat_unscored(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-one", "task-two", "task-three"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(
+        evaluation / "evaluate/model.run.json",
+        {
+            "resolved_ids": ["task-one"],
+            "unresolved_ids": ["task-two"],
+            "error_ids": ["task-three"],
+        },
+    )
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+    rows = load(root)
+    assert len(rows) == 1
+    assert rows[0].task["selected"] == 3
+    assert rows[0].task["resolved"] is None
+    assert rows[0].task["status"] == "unscored"
+    text = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )["tokenless-report_zh.md"]
+    assert "33.3%" not in text
+    assert "官方已评分" not in text
+    assert "未完成评分不发布解决率" in text
+
+
 def test_conflicting_l4_scores_are_not_order_dependent(tmp_path):
     import shutil
 
