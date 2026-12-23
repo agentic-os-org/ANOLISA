@@ -828,6 +828,46 @@ def test_trace_retains_sub_microsecond_ordering_precision_and_true_ties(tmp_path
     assert events[-1]["final_text"] == "later"
 
 
+def test_tool_result_does_not_finish_an_assistant_turn(tmp_path: Path) -> None:
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+
+    def row(second: int, role: str, **fields: object) -> str:
+        return json.dumps(
+            {
+                "type": "message",
+                "timestamp": f"2026-01-01T00:00:0{second}Z",
+                "message": {"role": role, **fields},
+            }
+        )
+
+    draft = row(
+        1,
+        "assistant",
+        content=[
+            {"type": "text", "text": "draft report"},
+            {"type": "toolCall", "id": "last", "name": "read", "arguments": {}},
+        ],
+        stopReason="toolUse",
+    )
+    result = row(2, "toolResult", toolCallId="last", content="last email")
+    answer = row(3, "assistant", content="final report", stopReason="stop")
+
+    def convert(*events: str) -> None:
+        session.write_text("\n".join(events), encoding="utf-8")
+        convert_session_to_trace(str(session), {"task_id": "T093"}, str(trace))
+
+    convert(answer, draft, result)
+    saved = trace.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "final report"
+    for rows in [(draft,), (draft, result)]:
+        with pytest.raises(ValueError, match="toolUse"):
+            convert(*rows)
+        assert trace.read_bytes() == saved
+
+
 @pytest.mark.parametrize(("reason", "text"), [("aborted", ""), ("error", "partial")])
 def test_terminal_assistant_failure_stops_conversion_but_allows_retries(
     tmp_path, reason, text
