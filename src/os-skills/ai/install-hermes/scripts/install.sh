@@ -1632,28 +1632,49 @@ copy_config_templates() {
     fi
 
     # Create config.yaml at ~/.hermes/config.yaml privately (0600) via
-    # umask 077 + mktemp + mv -f so a dangling symlink cannot be followed.
-    if [ ! -e "$HERMES_HOME/config.yaml" ]; then
-        if [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
-            local config_tmp
-            config_tmp="$(umask 077 && mktemp "$HERMES_HOME/.config.yaml.XXXXXX")"
-            cat "$INSTALL_DIR/cli-config.yaml.example" > "$config_tmp" || { rm -f "$config_tmp"; return 1; }
-            if ! chmod 600 "$config_tmp" || ! mv -f "$config_tmp" "$HERMES_HOME/config.yaml"; then
-                rm -f "$config_tmp"
-                return 1
-            fi
-            log_success "Created ~/.hermes/config.yaml from template"
-        fi
-    else
+    # umask 077 + mktemp + atomic replace so a dangling symlink cannot be
+    # followed and a directory or symlink to a directory is rejected.
+    local config_path="$HERMES_HOME/config.yaml"
+    if [ -f "$config_path" ]; then
         log_info "~/.hermes/config.yaml already exists, keeping it"
+    elif [ -e "$config_path" ]; then
+        log_error "Cannot set up $config_path: expected a regular file, found an unsupported path"
+        return 1
+    elif [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
+        local config_tmp
+        if ! config_tmp="$(umask 077 && mktemp "$HERMES_HOME/.config.yaml.XXXXXX")"; then
+            log_error "Could not stage a private config.yaml file in $HERMES_HOME"
+            return 1
+        fi
+        if ! cat "$INSTALL_DIR/cli-config.yaml.example" > "$config_tmp"; then
+            rm -f "$config_tmp"
+            log_error "Could not write config.yaml from template"
+            return 1
+        fi
+        if ! chmod 600 "$config_tmp" || ! _replace_env_file "$config_tmp" "$config_path"; then
+            rm -f "$config_tmp"
+            log_error "Could not install a private config.yaml file at $config_path"
+            return 1
+        fi
+        log_success "Created ~/.hermes/config.yaml from template"
     fi
 
-    # Create SOUL.md privately (0600) via umask 077 + mktemp + mv -f so a
-    # dangling symlink at SOUL.md cannot be followed.
-    if [ ! -e "$HERMES_HOME/SOUL.md" ]; then
+    # Create SOUL.md privately (0600) via umask 077 + mktemp + atomic replace
+    # so a dangling symlink cannot be followed and a directory or symlink to a
+    # directory is rejected.
+    local soul_path="$HERMES_HOME/SOUL.md"
+    if [ -f "$soul_path" ]; then
+        log_info "~/.hermes/SOUL.md already exists, keeping it"
+    elif [ -e "$soul_path" ]; then
+        log_error "Cannot set up $soul_path: expected a regular file, found an unsupported path"
+        return 1
+    else
         local soul_tmp
-        soul_tmp="$(umask 077 && mktemp "$HERMES_HOME/.SOUL.md.XXXXXX")"
-        cat > "$soul_tmp" << 'SOUL_EOF' || { rm -f "$soul_tmp"; return 1; }
+        if ! soul_tmp="$(umask 077 && mktemp "$HERMES_HOME/.SOUL.md.XXXXXX")"; then
+            log_error "Could not stage a private SOUL.md file in $HERMES_HOME"
+            return 1
+        fi
+        cat > "$soul_tmp" << 'SOUL_EOF' || { rm -f "$soul_tmp"; log_error "Could not write SOUL.md"; return 1; }
 # Hermes Agent Persona
 
 <!--
@@ -1670,8 +1691,9 @@ This file is loaded fresh each message -- no restart needed.
 Delete the contents (or this file) to use the default personality.
 -->
 SOUL_EOF
-        if ! chmod 600 "$soul_tmp" || ! mv -f "$soul_tmp" "$HERMES_HOME/SOUL.md"; then
+        if ! chmod 600 "$soul_tmp" || ! _replace_env_file "$soul_tmp" "$soul_path"; then
             rm -f "$soul_tmp"
+            log_error "Could not install a private SOUL.md file at $soul_path"
             return 1
         fi
         log_success "Created ~/.hermes/SOUL.md (edit to customize personality)"
