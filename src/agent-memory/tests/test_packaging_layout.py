@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 COMPONENT = Path(__file__).resolve().parents[1]
 
@@ -358,6 +360,71 @@ class PackagingLayout(unittest.TestCase):
         result = self.make("install", DESTDIR=str(linked / "stage"))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_runtime_inventory_validates_declarations_and_nodes(self) -> None:
+        inventory = runpy.run_path(str(self.source / "packaging/stage-adapter.py"))["runtime_files"]
+        adapter = self.source / "adapters/agent-memory"
+        package = adapter / "openclaw"
+        metadata = package / "package.json"
+        for data in ([], {}, {"files": "dist"}, {"files": [None]}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                metadata.write_text(json.dumps(data))
+                inventory(adapter)
+        os.mkfifo(package / "pipe")
+        for name in ("", ".", "..", "\0", "C:other", "a\\b", "dist/index.js/", "pipe"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                metadata.write_text(json.dumps({"files": ["dist", name]}))
+                inventory(adapter)
+
+        metadata.write_text('{"files":["dist/index.js"]}')
+        with self.assertRaises(ValueError):
+            inventory(adapter, metadata)
+        real = self.work / "real"
+        (package / "dist").rename(real)
+        (package / "dist").symlink_to(real)
+        for dist in (None, package / "dist"):
+            with self.subTest(dist=dist), self.assertRaisesRegex(ValueError, "symlink"):
+                inventory(adapter, dist)
+        self.assertIn(Path("openclaw/dist/index.js"), inventory(adapter, real))
+
+    def test_adapter_preflight_and_interrupted_copy(self) -> None:
+        stage = runpy.run_path(str(self.source / "packaging/stage-adapter.py"))["stage"]
+        source = self.source / "adapters/agent-memory"
+        (self.work / "sibling").mkdir()
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            stage(source, self.work / "sibling/../source")
+        collision = self.destination / "openclaw/dist/index.js"
+        collision.mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            stage(source, self.destination)
+        manifest = self.destination / "manifest.json"
+        self.assertFalse(manifest.exists())
+
+        collision.rmdir()
+        manifest.write_bytes(b"previous")
+        with patch.object(shutil, "copyfileobj", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                stage(source, self.destination)
+        self.assertEqual(manifest.read_bytes(), b"previous")
+        self.assertEqual(set(self.destination.iterdir()), {manifest, self.destination / "openclaw"})
+        stage(source, self.destination)
+        self.assertEqual(manifest.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(collision.parent.stat().st_mode & 0o777, 0o755)
+
+    def test_adapter_cli_checks_arguments_and_utf8(self) -> None:
+        script = self.source / "packaging/stage-adapter.py"
+        source = self.source / "adapters/agent-memory"
+        for args in ([], ["--check"], [source, self.destination, "extra"], ["--check", source]):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, script, *args], capture_output=True,
+                    env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+                )
+                if args == ["--check", source]:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(result.stderr.startswith(b"ERROR:"), result.stderr)
 
     def test_direct_adapter_staging_rejects_linked_payload_paths_before_writing(self) -> None:
         for kind in ("leaf", "directory", "ancestor"):

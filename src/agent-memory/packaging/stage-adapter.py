@@ -4,63 +4,105 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import stat
 import sys
-from pathlib import Path, PurePosixPath
+import tempfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+
+def check_path(path: Path, *, directory: bool | None, allow_missing: bool = False) -> bool:
+    """Reject links and special nodes from the root down. Return whether the leaf is a directory."""
+    for entry in (*reversed(path.parents), path):
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise ValueError(f"missing runtime path: {entry}") from None
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError(f"adapter path must not be a symlink or junction: {entry}")
+        if entry != path or directory is True:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"expected directory: {entry}")
+        elif directory is None and stat.S_ISDIR(info.st_mode):
+            return True
+        elif not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"expected regular file: {entry}")
+    return bool(directory)
 
 
 def runtime_files(source: Path, dist_dir: Path | None = None) -> dict[Path, Path]:
     """Enumerate the declared plugin payload for staging and raw archives."""
-    source = source.resolve()
     package = source / "openclaw"
-    declared = json.loads((package / "package.json").read_text())["files"]
+    metadata = package / "package.json"
+    check_path(source / "manifest.json", directory=False)
+    check_path(metadata, directory=False)
+    if dist_dir is not None:
+        check_path(dist_dir, directory=True)
+    try:
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+    except RecursionError as error:
+        raise ValueError("package.json nesting too deep") from error
+    declared = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(declared, list) or not all(isinstance(name, str) for name in declared):
+        raise ValueError("package.json files must be a list of strings")
     files = {Path("manifest.json"): source / "manifest.json"}
     for name in ["package.json", *declared]:
         relative = PurePosixPath(name)
-        if relative.is_absolute() or ".." in relative.parts:
+        if (
+            not name.strip() or not relative.parts or relative.is_absolute()
+            or ".." in relative.parts or "\0" in name or "\\" in name
+            or PureWindowsPath(name).drive
+        ):
             raise ValueError(f"invalid npm runtime path: {name}")
         path = package / relative
         if dist_dir is not None and relative.parts[:1] == ("dist",):
             path = dist_dir.joinpath(*relative.parts[1:])
-        if path.is_symlink() or not path.exists():
-            raise ValueError(f"missing or linked runtime path: {path}")
-        candidates = [path] if path.is_file() else list(path.rglob("*"))
-        for candidate in candidates:
-            if candidate.is_symlink():
-                raise ValueError(f"runtime payload contains a symlink: {candidate}")
-            if candidate.is_file():
-                target = Path("openclaw") / relative
-                if path.is_dir():
-                    target /= candidate.relative_to(path)
+        pending = [(path, Path("openclaw") / relative)]
+        while pending:
+            candidate, target = pending.pop()
+            if check_path(candidate, directory=None):
+                pending.extend((child, target / child.name) for child in candidate.iterdir())
+            else:
+                if candidate == path and name.endswith("/"):
+                    raise ValueError(f"expected directory: {name}")
                 if target != Path("openclaw/dist/build-meta.json"):
                     files[target] = candidate
     if Path("openclaw/dist/index.js") not in files:
         raise ValueError("adapter runtime is missing dist/index.js")
-    for path in files.values():
-        if not path.is_file() or path.is_symlink():
-            raise ValueError(f"missing or linked runtime file: {path}")
     return files
 
 
 def stage(source: Path, destination: Path) -> None:
+    check_path(source, directory=True)
+    check_path(destination, directory=True, allow_missing=True)
     source = source.resolve()
-    destination = destination.absolute()
+    destination = destination.resolve()
     if destination == source or destination in source.parents or source in destination.parents:
         raise ValueError("adapter source and destination must not overlap")
     files = runtime_files(source)
     for relative in files:
-        target = destination / relative
-        for path in (target, *target.parents):
-            if path.is_symlink():
-                raise ValueError(f"adapter payload path must not be a symlink: {path}")
+        check_path(destination / relative, directory=False, allow_missing=True)
     # Without an installation manifest, undeclared files may belong to another
     # installer or an older payload and must not be pruned.
     directories = {destination}
     for relative, source_file in files.items():
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source_file, target)
-        target.chmod(0o755 if source_file.suffix == ".sh" else 0o644)
+        fd, temporary = tempfile.mkstemp(dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as output, source_file.open("rb") as stream:
+                shutil.copyfileobj(stream, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.chmod(temporary, 0o755 if source_file.suffix == ".sh" else 0o644)
+            os.replace(temporary, target)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
         directories.update(destination / parent for parent in relative.parents)
     for directory in directories:
         directory.chmod(0o755)
@@ -70,7 +112,9 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "--check":
             runtime_files(Path(sys.argv[2]))
-        else:
+        elif len(sys.argv) == 3 and not sys.argv[1].startswith("-"):
             stage(Path(sys.argv[1]), Path(sys.argv[2]))
+        else:
+            raise ValueError("usage: stage-adapter.py SOURCE DESTINATION | --check SOURCE")
     except (OSError, ValueError, KeyError) as error:
         raise SystemExit(f"ERROR: {error}") from error
