@@ -578,6 +578,58 @@ def _normalize_heading(title: str) -> str:
     ).strip()
 
 
+def _opening_fence(line: str) -> Optional[Tuple[str, str, list]]:
+    """Return fence marker, info string, and container prefixes for an opener."""
+    view = line
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    prefixes = []
+    while True:
+        blockquote = re.match(r' {0,3}> ?', view)
+        if blockquote:
+            prefixes.append(None)
+            view = view[blockquote.end():]
+            continue
+        list_marker = re.match(r' {0,3}((?:[-*+]|\d+[.)]) +)', view)
+        if list_marker:
+            prefixes.append(len(list_marker.group(1)))
+            view = view[list_marker.end():]
+            continue
+        break
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    match = re.match(r'^(`{3,}|~{3,})', view)
+    if not match:
+        return None
+    return match.group(1), view[match.end():], prefixes
+
+
+def _closing_fence(line: str, prefixes: list) -> Optional[Tuple[str, str]]:
+    """Return marker and trailing text when line closes a fence with prefixes."""
+    view = line
+    for prefix in prefixes:
+        if prefix is None:
+            blockquote = re.match(r' {0,3}> ?', view)
+            if not blockquote:
+                return None
+            view = view[blockquote.end():]
+        else:
+            spaces = len(view) - len(view.lstrip(' '))
+            view = view[min(spaces, prefix):]
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    match = re.match(r'^(`{3,}|~{3,})', view)
+    if not match:
+        return None
+    return match.group(1), view[match.end():]
+
+
 def post_process_markdown(content):
     """Markdown 后处理：优化格式（跳过围栏代码块内部）"""
 
@@ -588,30 +640,16 @@ def post_process_markdown(content):
     in_fence = False
     fence_char = ''
     fence_len = 0
+    fence_prefixes = []
 
     for line in lines:
-        leading_spaces = len(line) - len(line.lstrip(' '))
-        stripped = line[leading_spaces:]
-        fence_match = re.match(r'^(`{3,}|~{3,})', stripped) if leading_spaces <= 3 else None
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                # A backtick fence cannot have backticks in its info string.
-                if marker[0] == "`" and "`" in stripped[len(marker):]:
-                    prose_buf.append(line)
-                    continue
-                if prose_buf:
-                    segments.append((False, '\n'.join(prose_buf)))
-                    prose_buf = []
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-                fence_buf.append(line)
-                continue
+        if in_fence:
+            closing = _closing_fence(line, fence_prefixes)
             if (
-                marker[0] == fence_char
-                and len(marker) >= fence_len
-                and not stripped[len(marker):].strip()
+                closing is not None
+                and closing[0][0] == fence_char
+                and len(closing[0]) >= fence_len
+                and not closing[1].strip()
             ):
                 fence_buf.append(line)
                 segments.append((True, '\n'.join(fence_buf)))
@@ -619,8 +657,25 @@ def post_process_markdown(content):
                 in_fence = False
                 fence_char = ''
                 fence_len = 0
+                fence_prefixes = []
                 continue
-        if in_fence:
+            fence_buf.append(line)
+            continue
+
+        opening = _opening_fence(line)
+        if opening is not None:
+            marker, info, prefixes = opening
+            # A backtick fence cannot have backticks in its info string.
+            if marker[0] == "`" and "`" in info:
+                prose_buf.append(line)
+                continue
+            if prose_buf:
+                segments.append((False, '\n'.join(prose_buf)))
+                prose_buf = []
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+            fence_prefixes = prefixes
             fence_buf.append(line)
             continue
 
