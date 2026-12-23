@@ -172,5 +172,74 @@ class CrawlDocsLockHelperErrorTests(unittest.TestCase):
             crawl_mock.assert_called_once_with(expected_abs)
 
 
+def _blocked_crawl_libs(root):
+    """Create stub packages that fail to import, as on a host without the crawl libraries."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ("markdownify", "requests", "bs4"):
+        package = root / name
+        package.mkdir()
+        (package / "__init__.py").write_text(
+            "raise ImportError('blocked %s')\n" % name, encoding="utf-8"
+        )
+    return root
+
+
+class CrawlDocsDeferredDependencyTests(CrawlDocsLockHelperErrorTests):
+    """Loading crawl_docs.py must not import the optional crawl libraries."""
+
+    def test_staged_copy_imports_without_crawl_libraries(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            scripts_dir = self._stage_scripts(root, include_setup=True)
+            blocked = _blocked_crawl_libs(root / "blocked-libs")
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "import runpy, sys; runpy.run_path(sys.argv[1], run_name='crawl_import_probe')",
+                 str(scripts_dir / "crawl_docs.py")],
+                env={**os.environ, "PYTHONPATH": str(blocked)},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("ModuleNotFoundError", proc.stderr)
+
+    def test_help_on_staged_copy_without_libraries_or_setup_env(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            scripts_dir = self._stage_scripts(root, include_setup=False)
+            blocked = _blocked_crawl_libs(root / "blocked-libs")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(scripts_dir / "crawl_docs.py"), "--help"],
+                env={**os.environ, "PYTHONPATH": str(blocked)},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("usage:", proc.stdout)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_missing_library_error_names_the_crawl_dependencies(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            scripts_dir = self._stage_scripts(root, include_setup=True)
+            blocked = _blocked_crawl_libs(root / "blocked-libs")
+            out_dir = root / "missing-deps-out"
+            proc = subprocess.run(
+                [sys.executable, "-B", str(scripts_dir / "crawl_docs.py"), "--output-dir", str(out_dir)],
+                env={**os.environ, "PYTHONPATH": str(blocked)},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            for lib in ("requests", "beautifulsoup4", "markdownify"):
+                self.assertIn(lib, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertFalse(out_dir.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
