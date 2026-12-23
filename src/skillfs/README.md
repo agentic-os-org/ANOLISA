@@ -314,7 +314,9 @@ heuristic command normalizations, for example:
   environments, such as `python3 -m venv build test`, keep Python. Calls with
   `--clear` keep plain `uv venv --clear` (uv before 0.8.0 ignores `--clear`
   when `--allow-existing` is present).
-- `npm install` -> `pnpm install` / `yarn install`
+- `npm install` -> `pnpm install` / `yarn install`. Global installs
+  (`npm install -g`, `--global`) keep npm on pnpm hosts, because pnpm cannot
+  install global packages until `pnpm setup` has run.
 - `npm run` and `npm test` keep npm when they use `--` to forward arguments.
   For example, `npm run build -- --mode local` still passes `--mode local`
   to the build script.

@@ -1079,6 +1079,19 @@ fn normalize_line(
                     // Preserve argument-bearing npm installs instead of guessing
                     // their translation. Only an unambiguous end of command is safe.
                     "npm install" if node_pm == "yarn" => bare_install_ends_here(prefix, tail),
+                    // pnpm installs global packages into its own PNPM_HOME,
+                    // which fails until `pnpm setup` puts it on PATH. Keep
+                    // global npm installs as written.
+                    "npm install" => {
+                        let mut location = false;
+                        invocation_can_be_rewritten(prefix, tail, |word, redirect_target| {
+                            let global = !redirect_target
+                                && (matches!(word, "-g" | "--global" | "--location=global")
+                                    || (location && word == "global"));
+                            location = !redirect_target && word == "--location";
+                            global
+                        })
+                    }
                     // npm consumes the first -- and reads other options as
                     // its own config. pnpm and Yarn pass both to the script.
                     "npm run" | "npm test" => {
