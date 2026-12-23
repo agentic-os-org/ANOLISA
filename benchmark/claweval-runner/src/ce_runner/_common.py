@@ -21,12 +21,15 @@ circular import issues.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
 import threading
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -335,6 +338,42 @@ def make_trace_dir(prefix: str = "openclaw") -> str:
     return tempfile.mkdtemp(prefix=f"{prefix}_{ts}-", dir=trace_root)
 
 
+def _reject_constant(_token: str) -> float:
+    raise ValueError("it contains NaN or Infinity, which standard JSON does not allow")
+
+
+def _parse_exact_float(token: str) -> float:
+    value = float(token)
+    try:
+        # Compare values, not text: 1.10 and 1e2 may be reformatted safely.
+        exact = math.isfinite(value) and Decimal(token) == Decimal(json.dumps(value))
+    except InvalidOperation:
+        exact = False
+    if not exact:
+        raise ValueError(
+            "it contains a number that cannot be rewritten without changing its value"
+        )
+    return value
+
+
+def load_config_for_update(config_path: str | Path) -> Any:
+    """Read an OpenClaw config that will be written back.
+
+    Raises ValueError if a number would change when rewritten, following the
+    rule of ``scripts/configure_openclaw.py``. That script runs standalone, so
+    it keeps its own copy. The message does not repeat the number.
+    """
+    with open(config_path, encoding="utf-8") as f:
+        try:
+            return json.load(
+                f, parse_float=_parse_exact_float, parse_constant=_reject_constant
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise
+        except ValueError as exc:
+            raise ValueError(f"cannot update OpenClaw config {config_path}: {exc}") from None
+
+
 def atomic_write_config(config_path: str | Path, config: dict) -> None:
     """Atomically write *config* as JSON to *config_path*.
 
@@ -344,6 +383,8 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
 
     Preserves symlinks and existing permission bits, and atomically refreshes
     ``.last-good`` and ``.bak`` at ``0o600`` to prevent stale backup recovery.
+
+    Raises ValueError for NaN or Infinity before touching any of the files.
     """
     import stat
     import tempfile
@@ -353,7 +394,7 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
     target_str = str(target)
     config_dir = str(target.parent)
     os.makedirs(config_dir, exist_ok=True)
-    data = json.dumps(config, indent=2, ensure_ascii=False)
+    data = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
     existing_mode: int | None = None
     try:
         existing_mode = stat.S_IMODE(target.stat().st_mode)
