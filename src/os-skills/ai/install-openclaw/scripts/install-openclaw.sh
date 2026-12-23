@@ -8,14 +8,26 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # str.strip(). An alias padded with U+00A0/U+3000 (common when pasting from a
 # web page) would therefore fall through to --provider-id with the plan's
 # name but the pay-as-you-go endpoint. Trim the Unicode spaces explicitly.
-UNICODE_SPACES=$'\xc2\x85\n\xc2\xa0\n\xe1\x9a\x80\n\xe1\xa0\x8e\n\xe2\x80\x80\n\xe2\x80\x81\n\xe2\x80\x82\n\xe2\x80\x83\n\xe2\x80\x84\n\xe2\x80\x85\n\xe2\x80\x86\n\xe2\x80\x87\n\xe2\x80\x88\n\xe2\x80\x89\n\xe2\x80\x8a\n\xe2\x80\xa8\n\xe2\x80\xa9\n\xe2\x80\xaf\n\xe2\x81\x9f\n\xe3\x80\x80'
+# Python str.isspace() also counts U+001C-U+001F and does not count
+# U+180E, so this list matches it instead of the Unicode White_Space set.
+UNICODE_SPACES=$'\x1c\n\x1d\n\x1e\n\x1f\n\xc2\x85\n\xc2\xa0\n\xe1\x9a\x80\n\xe2\x80\x80\n\xe2\x80\x81\n\xe2\x80\x82\n\xe2\x80\x83\n\xe2\x80\x84\n\xe2\x80\x85\n\xe2\x80\x86\n\xe2\x80\x87\n\xe2\x80\x88\n\xe2\x80\x89\n\xe2\x80\x8a\n\xe2\x80\xa8\n\xe2\x80\xa9\n\xe2\x80\xaf\n\xe2\x81\x9f\n\xe3\x80\x80'
 
 trim_provider_value() {
   local value="$1" sequence head changed=1
-  value="${value#"${value%%[![:space:]]*}"}"
-  value="${value%"${value##*[![:space:]]}"}"
   while [ "$changed" = 1 ]; do
     changed=0
+    # An ASCII trim runs before and after every Unicode peel: mixed padding
+    # such as U+00A0 + " " must not depend on the locale either.
+    head="${value#"${value%%[![:space:]]*}"}"
+    if [ "$head" != "$value" ]; then
+      value="$head"
+      changed=1
+    fi
+    head="${value%"${value##*[![:space:]]}"}"
+    if [ "$head" != "$value" ]; then
+      value="$head"
+      changed=1
+    fi
     while IFS= read -r sequence; do
       head="${value#"$sequence"}"
       if [ "$head" != "$value" ]; then

@@ -224,8 +224,24 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
                     self.assertEqual(captured[1:], expected_tail)
 
+    def test_mixed_ascii_and_unicode_padding_classifies_in_the_c_locale(self) -> None:
+        """Peeling must mix ASCII and Unicode whitespace, not run one pass of each."""
+        cases = [
+            ("\u00a0 coding-plan", ["--api-key", "sk-mix-1", "--billing", "coding"]),
+            ("token-plan \u3000", ["--api-key", "sk-mix-2", "--billing", "token"]),
+            (" \u3000bailian-coding-plan\u00a0 ", ["--api-key", "sk-mix-3", "--billing", "coding"]),
+        ]
+        for provider, expected_tail in cases:
+            for locale in ("C", "en_US.UTF-8"):
+                with self.subTest(provider=provider, locale=locale):
+                    proc, captured = self._run_with_stub_python(
+                        ["--apikey", expected_tail[1], f"--provider={provider}"], locale=locale
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                    self.assertEqual(captured[1:], expected_tail)
+
     def test_whitespace_only_provider_value_is_rejected(self) -> None:
-        for value in ("\u3000", "\u00a0", " \t "):
+        for value in ("\u3000", "\u00a0", " \t ", "\u001c\u001d", "\u00a0 \u3000", "\u001c \u00a0"):
             with self.subTest(value=value):
                 proc, captured = self._run_with_stub_python(
                     [f"--provider={value}", "--apikey", "sk-ws-4"], locale="C"
