@@ -23,7 +23,10 @@ def test_dialogue_repetition_guard(
     task = tmp_path / "task.yaml"
     task.write_text("user_agent:\n  enabled: true\n  max_rounds: 3\n", encoding="utf-8")
     session = tmp_path / "session.jsonl"
-    session.write_text("", encoding="utf-8")
+    session.write_text(
+        '{"type":"message","message":{"role":"assistant","content":"Which group?"}}\n',
+        encoding="utf-8",
+    )
     followup = Mock(return_value=str(session))
     monkeypatch.setattr(agent, "run_agent", Mock(return_value=str(session)))
     monkeypatch.setattr(agent, "_call_user_agent_llm", Mock(side_effect=replies))

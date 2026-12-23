@@ -571,24 +571,21 @@ def _find_session_file(
     return before.by_id(session_id) or (before.latest() if first_turn else "")
 
 
-def _get_last_assistant_has_tool_calls(session_file: str) -> bool:
-    """Check if the last assistant message in a session has tool calls.
+def _get_last_assistant_has_tool_calls(session_file: str) -> bool | None:
+    """Return None when the current dialogue turn has no assistant reply."""
 
-    Returns True if the last assistant message contains toolCall blocks,
-    meaning the agent is still working. Returns False if it ended with
-    only text (agent finished its turn).
-    """
-    def has_tools(msg: dict) -> bool | None:
-        if msg["role"] != "assistant":
-            return None
-        content = msg.get("content", [])
-        if isinstance(content, str):
-            return False
-        if isinstance(content, list):
-            return any(isinstance(c, dict) and c.get("type") == "toolCall" for c in content)
+    def turn(msg: dict) -> dict | None:
+        if msg["role"] == "user" or isinstance(msg.get("content"), (str, list)):
+            return msg
         return None
 
-    return session_order.latest_value(session_file, has_tools, False)
+    latest = session_order.latest_value(session_file, turn, None)
+    if latest is None or latest["role"] == "user":
+        return None
+    content = latest["content"]
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") == "toolCall" for block in content
+    )
 
 
 def _build_conversation_for_user_agent(session_file: str) -> list:
@@ -863,12 +860,22 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
     ua_replies: list[str] = []
     repetition_count = 0
 
-    for round_num in range(1, max_rounds + 1):
-        # Check if agent's last message has tool calls (still working)
-        if _get_last_assistant_has_tool_calls(session_file):
+    # Check the initial turn and every continuation, including the last
+    # permitted one. A fresh transcript can end at the user's question.
+    for completed in range(max_rounds + 1):
+        pending_tools = _get_last_assistant_has_tool_calls(session_file)
+        if pending_tools is None:
+            _set_agent_error("dialogue_reply_missing")
+            return ""
+        if progress is not None:
+            progress.rounds = completed
+        if completed == max_rounds:
+            break
+        if pending_tools:
             log(f"  [user-agent] Agent still has tool calls, unexpected end")
             break
 
+        round_num = completed + 1
         # Build conversation and call UserAgent
         conversation = _build_conversation_for_user_agent(session_file)
         log(f"  [user-agent] Round {round_num}/{max_rounds}: calling UserAgent LLM...")
@@ -908,7 +915,5 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
         if not session_file:
             log(f"  [user-agent] Failed to continue session at round {round_num}")
             break
-        if progress is not None:
-            progress.rounds += 1
 
     return session_file
