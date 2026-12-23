@@ -27,7 +27,8 @@ def repositories(tmp_path: Path) -> tuple[Path, Path]:
     for name in ("harbor-origin", "dataset-origin"):
         repository = tmp_path / name
         repository.mkdir()
-        git(repository, "init", "-b", "main")
+        git(repository, "init")
+        git(repository, "symbolic-ref", "HEAD", "refs/heads/main")
         git(repository, "config", "user.name", "Setup Fixture")
         git(repository, "config", "user.email", "setup@fixture.invalid")
         (repository / "version.txt").write_text("selected\n", encoding="utf-8")
