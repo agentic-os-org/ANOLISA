@@ -20,14 +20,31 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-echo "========================================"
-echo "  Kernel Development Environment Setup"
-echo "========================================"
-echo ""
+is_valid_kernel_ver() {
+    local ver="$1"
+    [ -n "$ver" ] || return 1
+    case "$ver" in
+        .|..|-*) return 1 ;;
+    esac
+    [[ "$ver" =~ ^[A-Za-z0-9._+-]+$ ]]
+}
 
 # Detect architecture
 ARCH=$(uname -m)
 KERNEL_VER=$(uname -r)
+case "$KERNEL_VER" in
+    *$'\n'*) echo "Error: invalid running kernel version from uname -r: '$KERNEL_VER'" >&2; exit 1 ;;
+esac
+KERNEL_VER="${KERNEL_VER%$'\r'}"
+if ! is_valid_kernel_ver "$KERNEL_VER"; then
+    echo "Error: invalid running kernel version from uname -r: '$KERNEL_VER'" >&2
+    exit 1
+fi
+
+echo "========================================"
+echo "  Kernel Development Environment Setup"
+echo "========================================"
+echo ""
 
 echo -e "${BLUE}Step 1: System Detection${NC}"
 echo "  Architecture: $ARCH"
