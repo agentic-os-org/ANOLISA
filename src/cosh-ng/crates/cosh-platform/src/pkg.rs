@@ -132,9 +132,11 @@ pub fn pkg_install(
 
 /// Search for packages using the detected backend.
 ///
-/// apt matches the entire package name against the glob. For a plain term,
-/// dnf also matches substrings in package names and summaries. Use `bash*`
-/// for a prefix or `*bash*` for a substring on both backends.
+/// apt and dnf keep only packages whose whole name matches the glob, so a
+/// plain term returns exactly that package on both backends. For a plain term,
+/// `dnf search` itself also matches substrings in package names and summaries;
+/// those results are discarded. Use `bash*` for a prefix or `*bash*` for a
+/// substring.
 ///
 /// The query is passed as one argument without shell expansion. CLI callers use
 /// [`crate::validate::validate_pkg_search_query`] to enforce a portable pattern
@@ -142,16 +144,7 @@ pub fn pkg_install(
 pub fn pkg_search(distro: &Distro, query: &str) -> Result<PkgSearchResult, CoshError> {
     let mgr = distro.pkg_manager();
     let apt_query = glob_to_apt_regex(query);
-    let apt_name_matcher = (mgr == PkgManager::Apt)
-        .then(|| Regex::new(&apt_query))
-        .transpose()
-        .map_err(|error| {
-            CoshError::new(
-                ErrorCode::InvalidInput,
-                format!("invalid package search pattern '{query}': {error}"),
-                "pkg",
-            )
-        })?;
+    let name_matcher = whole_name_matcher(mgr, query)?;
     let (cmd, args) = match mgr {
         PkgManager::Dnf => ("dnf", vec!["search", "-q", query]),
         PkgManager::Apt => ("apt-cache", vec!["search", "--names-only", &apt_query]),
@@ -176,9 +169,7 @@ pub fn pkg_search(distro: &Distro, query: &str) -> Result<PkgSearchResult, CoshE
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut packages = parse_search_output(&stdout, mgr);
-    if let Some(matcher) = apt_name_matcher {
-        // Apt may return virtual-package matches despite `--names-only`; retain
-        // only package names that satisfy the portable glob.
+    if let Some(matcher) = name_matcher {
         packages.retain(|package| matcher.is_match(&package.name));
     }
 
@@ -193,6 +184,27 @@ pub fn pkg_search(distro: &Distro, query: &str) -> Result<PkgSearchResult, CoshE
 
     let total = packages.len();
     Ok(PkgSearchResult { packages, total })
+}
+
+/// Build the whole-name matcher for backends whose search returns more than
+/// whole-name matches.
+///
+/// Apt may return virtual-package matches despite `--names-only`, and
+/// `dnf search` matches substrings in names and summaries. Zypper and Brew
+/// results are returned as the backend reports them.
+fn whole_name_matcher(mgr: PkgManager, query: &str) -> Result<Option<Regex>, CoshError> {
+    if !matches!(mgr, PkgManager::Apt | PkgManager::Dnf) {
+        return Ok(None);
+    }
+    Regex::new(&glob_to_apt_regex(query))
+        .map(Some)
+        .map_err(|error| {
+            CoshError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid package search pattern '{query}': {error}"),
+                "pkg",
+            )
+        })
 }
 
 // Search package names only and anchor both ends so the Apt regex preserves
@@ -1183,6 +1195,96 @@ mod tests {
     #[test]
     fn test_pkg_search_backend_success_ignores_stderr() {
         assert!(check_search_status("dnf", true, Some(0), b"warning").is_ok());
+    }
+
+    #[test]
+    fn whole_name_matcher_applies_to_name_matching_backends() {
+        for mgr in [PkgManager::Apt, PkgManager::Dnf] {
+            assert!(
+                whole_name_matcher(mgr, "nginx").unwrap().is_some(),
+                "{mgr:?} results must be filtered to whole-name matches"
+            );
+        }
+        for mgr in [PkgManager::Zypper, PkgManager::Brew, PkgManager::Unknown] {
+            assert!(
+                whole_name_matcher(mgr, "nginx").unwrap().is_none(),
+                "{mgr:?} results are returned as the backend reports them"
+            );
+        }
+    }
+
+    /// Re-exec stub test: a fake `dnf` on PATH answers every query with one
+    /// whole-name match, one name-substring match and one summary-only match,
+    /// mirroring `dnf search` for a plain term. RED before the fix (dnf results
+    /// were returned unfiltered); GREEN after.
+    #[test]
+    #[cfg(unix)]
+    fn pkg_search_dnf_keeps_only_whole_name_matches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const MARKER: &str = "COSH_PKG_TEST_DNF_SEARCH_INNER";
+        if std::env::var_os(MARKER).is_some() {
+            // Inner half: run against the stubs on PATH.
+            let distro = Distro::Fedora {
+                version: "40".to_string(),
+            };
+
+            let plain = pkg_search(&distro, "nginx").unwrap();
+            assert_eq!(names(&plain), ["nginx"]);
+
+            let prefix = pkg_search(&distro, "nginx*").unwrap();
+            assert_eq!(names(&prefix), ["nginx", "nginx-mod-http"]);
+            return;
+        }
+
+        // Outer half: build the stubs and re-exec this test.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dnf = dir.path().join("dnf");
+        std::fs::write(
+            &dnf,
+            "#!/bin/sh
+printf '%s\\n' \
+  'nginx.x86_64 : Web server' \
+  'nginx-mod-http.x86_64 : Extra module' \
+  'unrelated.x86_64 : Other package with nginx in its summary'
+",
+        )
+        .expect("write dnf stub");
+        let rpm = dir.path().join("rpm");
+        std::fs::write(&rpm, "#!/bin/sh\nexit 1\n").expect("write rpm stub");
+        for stub in [&dnf, &rpm] {
+            let mut perms = std::fs::metadata(stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(stub, perms).unwrap();
+        }
+
+        let exe = std::env::current_exe().expect("current exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                std::env::args().next().unwrap_or_default().as_str(),
+                "--exact",
+                "pkg::tests::pkg_search_dnf_keeps_only_whole_name_matches",
+                "--nocapture",
+            ])
+            .env("PATH", dir.path())
+            .env(MARKER, "1")
+            .output()
+            .expect("re-exec");
+
+        assert!(
+            output.status.success(),
+            "inner half failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn names(result: &PkgSearchResult) -> Vec<&str> {
+        result
+            .packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect()
     }
 
     // --- pkg_remove with unsupported distro ---

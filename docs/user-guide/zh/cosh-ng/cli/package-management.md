@@ -30,12 +30,13 @@ cosh-cli pkg remove nginx --dry-run
 
 ## 搜索
 
-使用 `bash-compl` 这类不带通配符的查询词时，apt 要求软件包名称与查询词完全一致。
-使用 glob 模式时，apt 也会匹配完整包名。
-dnf 会在包名和摘要中按子串匹配查询词。
-例如，在 dnf 上搜索 `bash-compl` 可以找到 `bash-completion`。
+在 apt 和 dnf 上，`bash` 这类不带通配符的查询词必须与完整软件包名称一致，
+glob 模式也按完整包名匹配。
+`pkg search nginx` 只返回 `nginx`，不返回 `nginx-mod-http`、`pcp-pmda-nginx`，
+也不返回仅在摘要中提到查询词的软件包。
+要从 `bash-compl` 找到 `bash-completion`，请改用 `'bash-compl*'` 搜索。
 
-在这两个后端上，用 `'bash*'` 搜索前缀，用 `'*bash*'` 搜索子串。
+用 `'bash*'` 搜索前缀，用 `'*bash*'` 搜索子串。
 给 glob 模式加引号，让 Shell 将整个模式作为一个参数传递，避免提前展开。
 查询支持软件包名称字符和 glob 通配符 `*`、`?`、`[`、`]`。
 
