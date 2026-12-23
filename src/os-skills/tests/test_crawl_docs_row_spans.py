@@ -193,6 +193,17 @@ class CrawlDocsRowSpanTests(unittest.TestCase):
             [["Key", "Value"], ["[doc](https://help.aliyun.com/doc)", "one"], ["both", ""]],
         )
 
+    def test_rendered_table_keeps_carried_cells_in_their_columns(self) -> None:
+        content = self.convert(
+            "<table><tr><th>A</th><th>B</th><th>C</th></tr>"
+            '<tr><td>a</td><td rowspan="2">B</td><td>c</td></tr>'
+            '<tr><td colspan="2">D</td></tr></table>'
+        )
+        self.assertEqual(
+            _rows(content),
+            [["A", "B", "C"], ["a", "B", "c"], ["D", "B"]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
