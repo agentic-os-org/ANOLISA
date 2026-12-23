@@ -280,13 +280,14 @@ def _load_json_dict(path: str) -> dict[str, Any]:
     try:
         with open(path, encoding="utf-8-sig") as handle:
             data = json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            # A valid JSON tree can exceed the recursion limit during copying.
+            if isinstance(data, dict):
+                return copy.deepcopy(data)
+    except (OSError, ValueError, RecursionError) as exc:
         _log.warning("%s: failed to load JSON config %s: %s", _LOG_PREFIX, path, exc)
         return {}
-    if not isinstance(data, dict):
-        _log.warning("%s: ignoring non-object JSON config %s", _LOG_PREFIX, path)
-        return {}
-    return copy.deepcopy(data)
+    _log.warning("%s: ignoring non-object JSON config %s", _LOG_PREFIX, path)
+    return {}
 
 
 def _write_private_json(path: str, payload: dict[str, Any]) -> None:
