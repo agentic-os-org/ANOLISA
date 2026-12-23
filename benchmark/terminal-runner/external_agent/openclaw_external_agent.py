@@ -91,6 +91,7 @@ import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -532,6 +533,32 @@ def _token_count(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
+
+
+def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None:
+    """Select one transcript before inspecting usage, even for empty trials."""
+    expected = f"{session_id}.jsonl" if session_id else None
+    newest: str | None = None
+    newest_ns = 0
+    for path in sorted(glob.glob(os.path.join(glob.escape(sessions_dir), "*.jsonl"))):
+        name = os.path.basename(path)
+        if expected and name != expected:
+            continue
+        # OpenClaw can finish writing a trajectory after the last reply.
+        if name.endswith(".trajectory.jsonl"):
+            continue
+        try:
+            info = os.stat(path)
+        except OSError:
+            # Files can disappear between discovery and metadata collection.
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if expected:
+            return path
+        if newest is None or info.st_mtime_ns > newest_ns:
+            newest, newest_ns = path, info.st_mtime_ns
+    return newest
 
 
 def _session_usage(line: bytes) -> tuple[int, int] | None:
@@ -1110,22 +1137,9 @@ class OpenClawExternalAgent(BaseAgent):
     ) -> dict[str, Any] | None:
         """Read OpenClaw session JSONL and extract per-round token usage."""
         sessions_dir = os.path.join(profile_dir, "agents", agent_id, "sessions")
-        jsonl_files = sorted(
-            glob.glob(os.path.join(glob.escape(sessions_dir), "*.jsonl"))
-        )
-        if not jsonl_files:
+        jsonl_path = _session_transcript(sessions_dir, session_id)
+        if jsonl_path is None:
             return None
-
-        if session_id:
-            session_filename = f"{session_id}.jsonl"
-            jsonl_path = next(
-                (path for path in jsonl_files if os.path.basename(path) == session_filename),
-                None,
-            )
-            if jsonl_path is None:
-                return None
-        else:
-            jsonl_path = max(jsonl_files, key=os.path.getmtime)
 
         rounds: list[dict[str, Any]] = []
         total_input = 0

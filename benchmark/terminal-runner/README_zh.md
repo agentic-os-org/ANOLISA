@@ -145,7 +145,9 @@ External agent 将 `-m` 指定的模型写入本次试验的配置。宿主机�
 
 External agent 按 OpenClaw 返回的会话 ID 统计每轮 token 用量。已知 ID 时，
 只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
-OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL。
+OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL
+普通文件，跳过稍后写入的 `*.trajectory.jsonl` 轨迹文件。如果选中的
+会话没有可用轮次，运行器会省略用量，不会借用旧会话的统计。
 
 运行器统计助手消息的 token 用量，同时兼容缺少 `message.role` 字段的旧记录。
 损坏的记录和其他角色的消息不影响总量和输入增量。每轮的

@@ -148,7 +148,10 @@ the configured fallbacks.
 The external agent attributes per-round token usage to the session ID returned
 by OpenClaw. When that ID is known, the matching session JSONL must be present
 to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
-the runner uses the newest session JSONL in the trial profile.
+the runner uses the newest regular session JSONL in the trial profile.
+It ignores `*.trajectory.jsonl` files even if they were written later.
+If the selected transcript has no usable rounds, the runner omits usage
+instead of borrowing it from an older session.
 
 Only assistant messages count toward model usage. The runner also accepts
 older records without a `message.role` field. It skips malformed records
