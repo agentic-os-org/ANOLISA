@@ -1,9 +1,9 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { STALE_CRON_WARNING } from "./config.js";
 import { trimCronPadding } from "./cron.js";
 import type { PluginConfig } from "./types.js";
+import { resolveOpenClawStateDir } from "./state-dir.js";
 
 type PersistableKeys = Pick<PluginConfig, "autoCheckpoint" | "workspace" | "cronSchedules">;
 
@@ -12,10 +12,7 @@ function errorMessage(error: unknown): string {
 }
 
 function resolveConfigPath(): string {
-  const stateDir =
-    process.env.OPENCLAW_STATE_DIR?.trim() ||
-    path.join(os.homedir(), ".openclaw");
-  return path.join(stateDir, "ws-ckpt.json");
+  return path.join(resolveOpenClawStateDir(), "ws-ckpt.json");
 }
 
 export function loadPersistedConfig(): Partial<PluginConfig> {

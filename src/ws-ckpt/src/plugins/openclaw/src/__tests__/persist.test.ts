@@ -21,6 +21,7 @@ beforeEach(() => {
   // earlier test must not leak into the next one.
   vi.resetAllMocks();
   vi.stubEnv("OPENCLAW_STATE_DIR", undefined);
+  vi.stubEnv("OPENCLAW_HOME", undefined);
   // Deletion guards: cleanup may only ever remove the temp file the write
   // just created. A delete of anything else — e.g. the final config in a
   // future "clean up the corrupt config" edit — must fail the test instead

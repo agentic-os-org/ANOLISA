@@ -5,8 +5,10 @@
  * variables, merging with sensible defaults, and validating the result.
  */
 
+import path from "node:path";
 import type { PluginConfig } from "./types.js";
 import { dedupeCronSchedules, trimCronPadding, validateCronExpr } from "./cron.js";
+import { resolveOpenClawStateDir } from "./state-dir.js";
 
 export const STALE_CRON_WARNING =
   "Previously installed cron jobs may still be active. Check crontab -l before removing any jobs.";
@@ -101,7 +103,9 @@ export function parseWorkspaceCleanupJson(stdout: string): WorkspaceCleanupParse
 
 /** Default configuration values. */
 export const DEFAULT_CONFIG: PluginConfig = {
-  workspace: `${process.env.HOME ?? "/root"}/.openclaw/workspace`,
+  get workspace(): string {
+    return path.join(resolveOpenClawStateDir(), "workspace");
+  },
   autoCheckpoint: false,
   cronSchedules: [],
 };
