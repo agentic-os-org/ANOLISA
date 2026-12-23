@@ -16,9 +16,34 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
 
-import markdownify
-import requests
-from bs4 import BeautifulSoup
+markdownify = None
+requests = None
+BeautifulSoup = None
+
+
+def _load_crawl_dependencies():
+    """Import crawl libraries only when a crawl or conversion actually runs."""
+    global markdownify, requests, BeautifulSoup
+    if markdownify is not None and requests is not None and BeautifulSoup is not None:
+        return
+    try:
+        import markdownify as markdownify_mod
+        import requests as requests_mod
+        from bs4 import BeautifulSoup as soup_cls
+    except ImportError as exc:
+        raise ImportError(
+            "缺少爬取依赖 requests、beautifulsoup4 或 markdownify: %s" % exc
+        )
+    markdownify = markdownify_mod
+    requests = requests_mod
+    BeautifulSoup = soup_cls
+
+
+try:
+    _load_crawl_dependencies()
+except ImportError:
+    # --help and argument errors must still work before the crawl libraries exist.
+    pass
 
 BASE_URL = "https://help.aliyun.com"
 
@@ -41,6 +66,7 @@ DOC_URLS = [
 
 def get_page_content(url, final_urls=None):
     """获取页面 HTML 内容，并在 final_urls 中记录跟随重定向后的地址"""
+    _load_crawl_dependencies()
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -198,6 +224,7 @@ def _link_base(soup, page_url):
 
 def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
+    _load_crawl_dependencies()
     if not isinstance(html, str) or not html.strip():
         print("  ❌ 页面内容为空")
         return None
@@ -311,6 +338,7 @@ def _fence_language(pre: Any) -> str:
 
 def _convert_guide(html: str) -> str:
     """Preserve table markup and choose code fences before HTML boundaries are lost."""
+    _load_crawl_dependencies()
     options = dict(
         heading_style="ATX", bullets="-", strip=["script", "style"],
         table_infer_header=True, code_language_callback=_fence_language,
@@ -966,12 +994,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='ANOLISA 文档爬取脚本')
     parser.add_argument('--output-dir', type=str, help='指定输出目录（默认使用用户缓存目录）')
     args = parser.parse_args(argv)
-    
+
     # 确定输出目录
     if args.output_dir is not None:
         if not args.output_dir.strip() or "\x00" in args.output_dir:
             print("错误: --output-dir 不能为空、纯空白或包含 NUL 字符", file=sys.stderr)
             return 1
+    try:
+        _load_crawl_dependencies()
+    except ImportError as exc:
+        print("错误: %s" % exc, file=sys.stderr)
+        return 1
+    if args.output_dir is not None:
         # 用户指定输出目录
         reference_dir = Path(args.output_dir)
     else:
