@@ -142,12 +142,12 @@ class OversizedJsonIntegerTests(unittest.TestCase):
         long_digit_string = "9" * (LIMIT_DIGITS + 25)
         initial = '{"unrelated":{"pos":' + BOUNDARY_POS + ',"neg":' + BOUNDARY_NEG + ',"as_string":"' + long_digit_string + '"}}'
         self.config.write_text(initial, encoding="utf-8")
-        merge_res = self._run_cli('{"mcpServers":{"docs":{"command":"npx","timeout":' + BOUNDARY_POS + "}}}", "--merge", str(self.config))
+        merge_res = self._run_cli('{"mcpServers":{"docs":{"command":"npx","weight":' + BOUNDARY_POS + "}}}", "--merge", str(self.config))
         self.assertEqual(merge_res.returncode, 0, merge_res.stdout + merge_res.stderr)
         self.assertNotIn("Traceback", merge_res.stderr)
         merged = json.loads(self.config.read_text(encoding="utf-8"))
         self.assertEqual(merged["unrelated"], {"pos": int(BOUNDARY_POS), "neg": int(BOUNDARY_NEG), "as_string": long_digit_string})
-        self.assertEqual(merged["mcpServers"]["docs"]["timeout"], int(BOUNDARY_POS))
+        self.assertEqual(merged["mcpServers"]["docs"]["weight"], int(BOUNDARY_POS))
         check_res = self._run_cli("--check", str(self.config))
         self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
         self.assertIn("OK: 1 server(s)", check_res.stdout)
@@ -161,11 +161,11 @@ class OversizedJsonIntegerTests(unittest.TestCase):
                 f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n"
             )
             return subprocess.run([sys.executable, "-I", "-B", "-c", runner], capture_output=True, check=False, cwd=self.root, encoding="utf-8", timeout=15)
-        ok_res = run_with_limit(640, '{"mcpServers":{"docs":{"command":"npx","timeout":' + ("5" * 640) + "}}}", "--merge", str(self.config))
+        ok_res = run_with_limit(640, '{"mcpServers":{"docs":{"command":"npx","weight":' + ("5" * 640) + "}}}", "--merge", str(self.config))
         self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
         before = self._dir_snapshot()
         too_big = "5" * 641
-        bad_res = run_with_limit(640, '{"mcpServers":{"docs":{"command":"npx","timeout":' + too_big + "}}}", "--merge", str(self.config))
+        bad_res = run_with_limit(640, '{"mcpServers":{"docs":{"command":"npx","weight":' + too_big + "}}}", "--merge", str(self.config))
         self._assert_oversized_rejected(bad_res, too_big, before)
 
 
