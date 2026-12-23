@@ -173,6 +173,49 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
         )
 
 
+def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str) -> None:
+    """Bind new file-backed runs to the bytes used for grading, not just a filename."""
+    from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
+
+    logs = output_dir / RUN_EVALUATION_LOG_DIR
+    run = logs / run_id
+    record = run / "local-dataset.sha256"
+    source = Path(dataset_name)
+    local = source.is_absolute() and source.suffix in {".json", ".jsonl", ".parquet"}
+    error = f"Cannot verify the local dataset for run {run_id}. Use a fresh --run-id."
+    try:
+        # Never backfill an old run with today's data. Check for an empty run
+        # before looking for the record so a concurrent creator is not ignored.
+        file_backed = local and source.is_file()
+        initialize = file_backed and (not run.exists() or not any(run.iterdir()))
+        if not initialize:
+            try:
+                info = record.lstat()
+            except FileNotFoundError:
+                return  # Keep the existing checks for runs without a digest.
+            if not file_backed or not stat.S_ISREG(info.st_mode) or info.st_size != 64:
+                raise PredictionInputError(error)
+
+        if not run.resolve().is_relative_to(logs.resolve()):
+            raise PredictionInputError(error)
+        with source.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest().encode("ascii")
+        if initialize:
+            run.mkdir(parents=True, exist_ok=True)
+            try:
+                with record.open("xb") as saved:
+                    saved.write(digest)
+                return
+            except FileExistsError:
+                # A concurrent evaluator won the race. Never replace its record.
+                if not stat.S_ISREG(record.lstat().st_mode):
+                    raise PredictionInputError(error) from None
+        if record.read_bytes() != digest:
+            raise PredictionInputError(f"The local dataset has changed for run {run_id}. Use a fresh --run-id.")
+    except OSError as exc:
+        raise PredictionInputError(error) from exc
+
+
 def _unique_report_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Reject ambiguous instance IDs and verdicts before json drops an earlier value."""
     fields = dict(pairs)
@@ -384,6 +427,7 @@ def run_evaluation(
 
     _verify_run_dataset(output_dir, run_id, dataset_name, split)
     _verify_completed_patches(output_dir, run_id, predictions)
+    _check_local_dataset(output_dir, run_id, dataset_name)
 
     from swebench import run_evaluation as swebench_run_evaluation
 

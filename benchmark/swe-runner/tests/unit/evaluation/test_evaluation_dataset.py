@@ -14,6 +14,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -99,3 +100,100 @@ def test_resume_compares_the_dataset_passed_to_the_harness(
     assert result.exit_code == 0, result.exception
     assert backend.call_args.kwargs["dataset_name"] == dataset
     assert backend.call_args.kwargs["split"] == "dev"
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
+def test_local_dataset_revision_cannot_reuse_a_pass(tmp_path: Path, suffix: str) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / f"tasks{suffix}"
+    # The backend is stubbed here: all three file formats must be compared as bytes.
+    dataset.write_bytes(b'{"instance_id":"case-1","test_patch":"v1"}')
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id"]
+    output = tmp_path / "evaluate"
+    run = output / "logs/run_evaluation/manual"
+    with patch("swebench.run_evaluation") as backend:
+        first = CliRunner().invoke(app, [*args, "manual"])
+        assert first.exit_code == 0, first.exception
+        case = run / "model/case-1"
+        case.mkdir(parents=True)
+        (case / "report.json").write_bytes(b'{"case-1": {"resolved": true}}')
+        (case / "patch.diff").write_bytes(b"diff\n")
+        (run / "run.json").write_text(json.dumps({"dataset": str(dataset.resolve()), "split": "test"}))
+        repeat = CliRunner().invoke(app, [*args, "manual"])
+        assert repeat.exit_code == 0, repeat.exception
+        assert backend.call_count == 2
+
+        dataset.write_bytes(dataset.read_bytes().replace(b"v1", b"v2"))
+        latest = output / "predictions.normalized.json"
+        latest.write_bytes(b"previous result")
+        saved = {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
+        changed = CliRunner().invoke(app, [*args, "manual"])
+        assert changed.exit_code == 1, changed.output
+        assert "dataset" in changed.output and "--run-id" in changed.output
+        assert backend.call_count == 2
+        assert latest.read_bytes() == b"previous result"
+        assert {path: path.read_bytes() for path in saved} == saved
+        fresh = CliRunner().invoke(app, [*args, "fresh"])
+        assert fresh.exit_code == 0, fresh.exception
+        assert backend.call_count == 3
+
+
+@pytest.mark.parametrize("damage", ["missing-source", "bad-digest", "directory", "other-source"])
+def test_unverifiable_local_dataset_does_not_replace_record(tmp_path: Path, damage: str) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / "cases.json"
+    dataset.write_bytes(b"[]")
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+    run = tmp_path / "evaluate/logs/run_evaluation/manual"
+    with patch("swebench.run_evaluation") as backend:
+        assert CliRunner().invoke(app, args).exit_code == 0
+        record = run / "local-dataset.sha256"
+        if damage == "missing-source":
+            dataset.unlink()
+        elif damage == "other-source":
+            args[args.index(str(dataset))] = "lite"  # Older harnesses leave no run.json.
+        elif damage == "bad-digest":
+            record.write_bytes(b"truncated")
+        else:
+            record.unlink()
+            record.mkdir()
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 1 and "--run-id" in result.output
+        assert backend.call_count == 1
+        if damage == "bad-digest":
+            assert record.read_bytes() == b"truncated"
+
+
+def test_do_not_certify_an_old_local_run_with_todays_data(tmp_path: Path) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / "cases.json"
+    dataset.write_bytes(b"[]")
+    run = tmp_path / "evaluate/logs/run_evaluation/manual"
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"dataset": str(dataset.resolve()), "split": "test"}))
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+    with patch("swebench.run_evaluation") as backend:
+        assert CliRunner().invoke(app, args).exit_code == 0
+        backend.assert_called_once()
+    assert not (run / "local-dataset.sha256").exists()
+
+
+def test_concurrent_local_run_keeps_the_first_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / "cases.json"
+    dataset.write_bytes(b"[]")
+    record = tmp_path / "evaluate/logs/run_evaluation/manual/local-dataset.sha256"
+    original_open = Path.open
+
+    def start_another_run(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if path == record and mode == "xb":
+            record.write_bytes(b"0" * 64)
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", start_another_run)
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1 and "--run-id" in result.output
+    backend.assert_not_called()
+    assert record.read_bytes() == b"0" * 64
