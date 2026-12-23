@@ -48,6 +48,7 @@ hermes doctor      # 验证
 > - **安装完成后会自动安装 tokenless 插件**（token 用量追踪和响应压缩），无需额外操作
 > - Linux 发行版检测以逐行只读方式安全解析 `/etc/os-release` 中的 `ID=`（不通过 dot-source 执行文件）；当文件缺失、不可读或缺少有效 `ID=` 时自动回退为 `unknown`
 > - 初始化 `~/.hermes/.env`、`config.yaml` 与 `SOUL.md` 时均校验目标为普通文件：悬空软链或指向目录的软链会以 `0600` 原子替换而不写入链接目标；若目标为实际目录或 FIFO 等非普通文件则报错中止并保留原路径不变
+> - Linux 包管理器按发行版家族识别：Ubuntu/Debian 衍生版（Linux Mint、Pop!_OS、Kali、Raspbian 等）使用 apt，Fedora/RHEL 衍生版（Rocky Linux、AlmaLinux、CentOS 等）使用 dnf，Arch 衍生版（Manjaro、EndeavourOS 等）使用 pacman；ripgrep/ffmpeg 自动安装、构建工具检查、Playwright 依赖指引与手动安装提示均按对应家族输出
 
 **安装参数说明**：
 
