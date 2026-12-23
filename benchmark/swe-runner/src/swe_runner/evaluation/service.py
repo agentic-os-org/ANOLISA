@@ -127,6 +127,21 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     return normalized
 
 
+def _verify_report_model(predictions: dict[str, dict]) -> None:
+    """SWE-bench names the combined summary after the first submitted model."""
+    first_id = next(iter(predictions))
+    first_model = predictions[first_id].get("model_name_or_path")
+    for iid, prediction in predictions.items():
+        model = prediction.get("model_name_or_path")
+        if not isinstance(model, str) or not model.strip():
+            raise PredictionInputError(f"Expected a nonblank model_name_or_path for {iid!r}.")
+        if model != first_model:
+            raise PredictionInputError(
+                f"Predictions {first_id!r} and {iid!r} have different model_name_or_path values. "
+                "Evaluate each model separately."
+            )
+
+
 def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split: str) -> None:
     """Check the run-wide grading source before SWE-bench overwrites its metadata."""
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
@@ -337,6 +352,7 @@ def run_evaluation(
         raise PredictionInputError(f"Invalid predictions in {preds_path}: {exc}") from exc
     if not predictions:
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
+    _verify_report_model(predictions)
     instance_ids = list(predictions)
     output_dir = output_dir.resolve()
 

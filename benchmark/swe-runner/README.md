@@ -413,6 +413,12 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+Use one `model_name_or_path` per evaluation. SWE-bench names the combined
+report after the first model. To avoid attributing other models' results to
+it, the runner rejects missing, blank, non-string or differing model names
+on submitted patches. Split mixed predictions by model and evaluate each
+file separately. Skipped empty patches do not affect this check.
+
 When `--subset` points to a local dataset, a relative path is resolved from
 the directory where you invoke the command, including when `--output` is elsewhere.
 

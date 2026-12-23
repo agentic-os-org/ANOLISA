@@ -396,6 +396,11 @@ OpenClaw profile、session 和 sandbox agent。
 `evaluate` 封装 SWE-bench 官方 evaluation 流程。它读取 `preds.json` 中
 非空的 `model_patch`，并只评估这些实例。
 
+每次评估只使用一个 `model_name_or_path`。SWE-bench 按第一个模型命名汇总报告。
+为避免把其他模型的结果算在它名下，如果待评估补丁的模型名缺失、为空白、不是
+字符串或彼此不同，运行器会拒绝评估。请按模型拆分预测文件并分别评估。
+跳过的空补丁不参与此检查。
+
 重新评测时，工具会用本次规范化预测的 SHA-256 校验已有快照。如果快照内容已变化，
 `evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
 可以用 `--output` 指向新目录继续评测，再核查旧快照。
