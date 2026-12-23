@@ -338,7 +338,7 @@ Set `PROMPT_SCANNER_HOOK_ENABLED=false` to skip prompt scanner hooks entirely.
 | `PROMPT_SCANNER_HOOK_ENABLED` | `true` | All six | Set to `false` to short-circuit the hook before input is read |
 | `PROMPT_SCANNER_MODE` | `observe` | Qoder, Codex, Qwen Code | `observe` audits silently; `deny` blocks prompt-scanner `warn` or `deny` findings. `ask` and `block` are not valid prompt-scanner modes. |
 | `PROMPT_SCANNER_SCAN_MODE` | `standard` | All six | Scan strength: `fast` / `standard` / `strict` |
-| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds |
+| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds; Codex falls back to `10` for non-positive values and caps values above `300` at `300` |
 
 cosh, Hermes, and OpenClaw do not read `PROMPT_SCANNER_MODE` or
 `PROMPT_SCANNER_TIMEOUT`. On those hosts the prompt policy comes from native
@@ -695,6 +695,11 @@ bundled Hermes configuration. For Hermes, an unset, empty, invalid, or
 non-positive `OBSERVABILITY_TIMEOUT` falls back to the observability capability
 `timeout`, bounded to at most `5`; a lower configured value therefore remains
 effective. Every integration caps a valid environment value above `5` at `5`.
+
+For Codex, `PROMPT_SCANNER_TIMEOUT` and `SKILL_LEDGER_TIMEOUT` are bounded:
+non-positive or invalid values fall back to their defaults (`10` and `5` seconds
+respectively), and valid values above `300` are capped at `300`. Other hosts
+retain their existing timeout semantics.
 
 Where a variable is not read by a host, that host's native configuration governs
 the behavior. For example OpenClaw takes its prompt policy from

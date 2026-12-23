@@ -81,10 +81,22 @@ def _effective_policy() -> str:
     return normalize_hook_policy(MODE, _POLICY)
 
 
-try:
-    TIMEOUT = int(os.environ.get("SKILL_LEDGER_TIMEOUT", "5"))
-except (ValueError, TypeError):
-    TIMEOUT = 5
+_DEFAULT_TIMEOUT = 5
+_MAX_TIMEOUT = 300
+
+
+def _read_timeout() -> int:
+    """Read a bounded positive subprocess timeout, falling back to the default."""
+    try:
+        timeout = int(os.environ.get("SKILL_LEDGER_TIMEOUT", str(_DEFAULT_TIMEOUT)))
+    except (ValueError, TypeError):
+        return _DEFAULT_TIMEOUT
+    if timeout <= 0:
+        return _DEFAULT_TIMEOUT
+    return min(timeout, _MAX_TIMEOUT)
+
+
+TIMEOUT = _read_timeout()
 _INIT_TIMEOUT = 3  # seconds for key initialization
 
 # -- constants -------------------------------------------------------------
@@ -156,12 +168,50 @@ _PROJECT_ROOT_MARKERS = frozenset(
 )
 
 
+def _safe_is_dir(path: Path) -> bool:
+    """Return True if path is an existing directory without raising on OS errors."""
+    try:
+        return path.is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    """Return True if path is an existing regular file without raising on OS errors."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_home_dir() -> Path | None:
+    """Return the user's home directory, or None when unavailable."""
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
+def _codex_home_dir(home_dir: Path | None) -> Path | None:
+    """Resolve CODEX_HOME, ignoring empty/whitespace overrides."""
+    raw = os.environ.get("CODEX_HOME")
+    if raw is not None and raw.strip():
+        return Path(raw.strip())
+    if home_dir is None:
+        return None
+    return home_dir / ".codex"
+
+
 def _find_project_root(cwd: Path) -> Path:
     """Walk up from cwd to find project root via marker files."""
     current = cwd.resolve()
     for ancestor in [current, *current.parents]:
-        if any((ancestor / marker).exists() for marker in _PROJECT_ROOT_MARKERS):
-            return ancestor
+        for marker in _PROJECT_ROOT_MARKERS:
+            try:
+                if (ancestor / marker).exists():
+                    return ancestor
+            except (OSError, ValueError):
+                continue
     return current  # fallback to cwd if no marker found
 
 
@@ -179,30 +229,37 @@ def _skill_roots(cwd: str) -> list[Path]:
     $XDG_DATA_HOME/anolisa/skills) are not added as default roots, though an
     explicit $CODEX_HOME or a symlinked root can still make one discoverable.
     """
-    cwd_path = Path(cwd).resolve()
-    project_root = _find_project_root(cwd_path)
-    codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
-
     roots: list[Path] = []
 
-    # Repo-level: project_root -> ... -> cwd, each .agents/skills/
-    if cwd_path.is_relative_to(project_root):
-        rel = cwd_path.relative_to(project_root)
-        dirs = [project_root] + [
-            project_root / Path(*rel.parts[: i + 1]) for i in range(len(rel.parts))
-        ]
-        for d in dirs:
-            candidate = d / ".agents" / "skills"
-            if candidate.is_dir():
+    try:
+        cwd_path = Path(cwd).resolve()
+    except (OSError, ValueError):
+        cwd_path = None
+
+    if cwd_path is not None:
+        project_root = _find_project_root(cwd_path)
+        # Repo-level: project_root -> ... -> cwd, each .agents/skills/
+        if cwd_path.is_relative_to(project_root):
+            rel = cwd_path.relative_to(project_root)
+            dirs = [project_root] + [
+                project_root / Path(*rel.parts[: i + 1]) for i in range(len(rel.parts))
+            ]
+            for d in dirs:
+                candidate = d / ".agents" / "skills"
+                if _safe_is_dir(candidate):
+                    roots.append(candidate)
+        else:
+            candidate = cwd_path / ".agents" / "skills"
+            if _safe_is_dir(candidate):
                 roots.append(candidate)
-    else:
-        candidate = cwd_path / ".agents" / "skills"
-        if candidate.is_dir():
-            roots.append(candidate)
 
     # User-level
-    roots.append(codex_home / "skills")
-    roots.append(Path.home() / ".agents" / "skills")
+    home_dir = _safe_home_dir()
+    codex_home = _codex_home_dir(home_dir)
+    if codex_home is not None:
+        roots.append(codex_home / "skills")
+    if home_dir is not None:
+        roots.append(home_dir / ".agents" / "skills")
 
     # System-level
     roots.append(Path("/etc/codex/skills"))
@@ -291,7 +348,7 @@ def _build_skill_catalog(cwd: str) -> dict[str, list[str]]:
     catalog: dict[str, list[str]] = {}
     seen_roots: set[Path] = set()
     for root in _skill_roots(cwd):
-        if not root.is_dir():
+        if not _safe_is_dir(root):
             continue
         try:
             resolved_root = root.resolve()
@@ -305,19 +362,27 @@ def _build_skill_catalog(cwd: str) -> dict[str, list[str]]:
             continue
         seen_roots.add(resolved_root)
         for entry in entries:
-            if not entry.is_dir():
+            if not _safe_is_dir(entry):
                 continue
             try:
                 resolved_entry = entry.resolve()
             except (OSError, ValueError):
                 continue
-            # Path traversal check: resolved entry must stay within root
-            if not resolved_entry.is_relative_to(resolved_root):
+            # Path traversal check: resolved entry must stay strictly within root
+            if resolved_entry == resolved_root or not resolved_entry.is_relative_to(
+                resolved_root
+            ):
                 continue
             skill_md = resolved_entry / "SKILL.md"
-            if not skill_md.is_file():
+            if not _safe_is_file(skill_md):
                 continue
-            name = _parse_skill_name(skill_md) or entry.name
+            try:
+                resolved_skill_md = skill_md.resolve()
+            except (OSError, ValueError):
+                continue
+            if not resolved_skill_md.is_relative_to(resolved_entry):
+                continue
+            name = _parse_skill_name(resolved_skill_md) or entry.name
             resolved_str = str(resolved_entry)
             entries_for_name = catalog.setdefault(name, [])
             if resolved_str not in entries_for_name:
@@ -380,6 +445,8 @@ def _ensure_keys(input_data: dict[str, Any]) -> bool:
             cmd,
             capture_output=True,
             check=False,
+            encoding="utf-8",
+            errors="replace",
             text=True,
             timeout=_INIT_TIMEOUT,
         )
@@ -427,14 +494,33 @@ def _warn(failed_skills: list[tuple[str, str]]) -> None:
 # -- main ------------------------------------------------------------------
 
 
+def _configure_utf8_stdio() -> None:
+    """Ensure stdio uses UTF-8 so non-ASCII locales cannot cause fail-open."""
+    stdin_reconfigure = getattr(sys.stdin, "reconfigure", None)
+    if callable(stdin_reconfigure):
+        try:
+            stdin_reconfigure(encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> None:
     if not _HOOK_ENABLED:
         return
 
+    _configure_utf8_stdio()
+
     # 1. Read stdin JSON (fail-open: empty stdout = allow in Codex)
     try:
         input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    except (json.JSONDecodeError, EOFError, OSError, RecursionError, ValueError):
         return
     if not isinstance(input_data, dict):
         return
@@ -479,6 +565,8 @@ def main() -> None:
                 cmd,
                 capture_output=True,
                 check=False,
+                encoding="utf-8",
+                errors="replace",
                 text=True,
                 timeout=TIMEOUT,
             )
@@ -488,7 +576,7 @@ def main() -> None:
 
         try:
             check_result = json.loads(proc.stdout)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, RecursionError, TypeError, ValueError):
             print("[skill-ledger] invalid check JSON", file=sys.stderr)
             continue
 

@@ -607,6 +607,46 @@ mod tests {
                 "5",
                 Some("OBSERVABILITY_TIMEOUT has an invalid value; using '5'"),
             ),
+            (
+                "codex",
+                "prompt-scan",
+                "PROMPT_SCANNER_TIMEOUT",
+                "999",
+                "300",
+                None,
+            ),
+            (
+                "codex",
+                "prompt-scan",
+                "PROMPT_SCANNER_TIMEOUT",
+                "0",
+                "10",
+                Some("PROMPT_SCANNER_TIMEOUT has an invalid value; using '10'"),
+            ),
+            (
+                "codex",
+                "skill-ledger",
+                "SKILL_LEDGER_TIMEOUT",
+                "999",
+                "300",
+                None,
+            ),
+            (
+                "codex",
+                "skill-ledger",
+                "SKILL_LEDGER_TIMEOUT",
+                "0",
+                "5",
+                Some("SKILL_LEDGER_TIMEOUT has an invalid value; using '5'"),
+            ),
+            (
+                "qoder",
+                "prompt-scan",
+                "PROMPT_SCANNER_TIMEOUT",
+                "999",
+                "999",
+                None,
+            ),
         ];
         for (agent, capability, name, raw, expected, diagnostic) in cases {
             let (values, diagnostics) = resolve_pair(agent, capability, &[(name, raw)]);
