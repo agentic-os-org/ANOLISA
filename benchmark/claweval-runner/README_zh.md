@@ -395,8 +395,9 @@ python scripts/compare_batch_results.py \
 记录中的 `avg_passed` 为判定依据，非空的任务 `error` 优先；不会用评分重新判断
 是否通过。状态为 `pass`、`fail`、`error`、`unknown`、`missing`。转入或转出 pass
 分别标记 `improved`、`regressed`；其他已知状态变化为 `changed`，此外还有
-`unchanged`、`unknown`、`added`、`removed`。试验错误数按记录中为真的 trial
-error 统计；单个试验错误不会覆盖已经完成的任务判定。
+`unchanged`、`unknown`、`added`、`removed`。任务和试验的 `error` 字段可以省略，
+提供时必须是字符串或 `null`。只统计错误信息为非空字符串的试验；单个试验错误
+不会覆盖已经完成的任务判定。
 
 两个输入会在输出前完整读取并验证：重复或空 ID、无效容器/类型以及非有限、负值
 或超范围评分会明确报错。非零评分必须在 Python 浮点数范围内，且转换后仍然非零。

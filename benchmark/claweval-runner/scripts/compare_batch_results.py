@@ -76,6 +76,12 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
+def _has_error(value: object, task_id: str, field: str = "error") -> bool:
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{field} must be a string or null: {task_id}")
+    return bool(value)
+
+
 def load_batch(path: Path) -> dict[str, Outcome]:
     """Validate and project recorded aggregates without recomputing grades."""
     try:
@@ -100,9 +106,7 @@ def load_batch(path: Path) -> dict[str, Outcome]:
             passed = item.get("avg_passed")
             if passed is not None and not isinstance(passed, bool):
                 raise ValueError(f"avg_passed must be a boolean or null: {task_id}")
-            error = item.get("error")
-            if error is not None and not isinstance(error, str):
-                raise ValueError(f"error must be a string or null: {task_id}")
+            error = _has_error(item.get("error"), task_id)
             status = (
                 "error"
                 if error
@@ -122,7 +126,10 @@ def load_batch(path: Path) -> dict[str, Outcome]:
                         f"trials must be an array of objects or null: {task_id}"
                     )
                 trials = len(trial_data)
-                error_trials = sum(bool(trial.get("error")) for trial in trial_data)
+                error_trials = sum(
+                    _has_error(trial.get("error"), task_id, f"trials[{index}].error")
+                    for index, trial in enumerate(trial_data)
+                )
             outcomes[task_id] = Outcome(
                 status, _score(item.get("avg_score")), trials, error_trials
             )

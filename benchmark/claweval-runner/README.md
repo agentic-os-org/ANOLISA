@@ -472,8 +472,9 @@ Recorded `avg_passed` is authoritative, with a nonempty task `error` taking
 precedence; scores do not recompute pass status. Outcomes are `pass`, `fail`,
 `error`, `unknown` or `missing`. Changes are `improved`/`regressed` for transitions
 to/from pass, `changed` for other known status changes, `unchanged`, `unknown`,
-`added` or `removed`. Trial error counts use recorded truthy trial errors;
-individual errors do not override an otherwise completed task outcome.
+`added` or `removed`. Task and trial `error` fields must be strings or null
+when present. Only nonempty trial error strings count, and individual errors
+do not override an otherwise completed task outcome.
 
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
