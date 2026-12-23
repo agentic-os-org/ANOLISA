@@ -80,6 +80,29 @@ class DingTalkPolicyValidationTests(unittest.TestCase):
         self.assertEqual(padded.returncode, 0, padded.stdout + padded.stderr)
         self.assertEqual(self._channel()["messageType"], "markdown")
 
+    def test_credentials_are_trimmed_and_blank_values_rejected(self) -> None:
+        result = self._install(
+            "--dingtalk-client-id", " ding-client-2 ",
+            "--dingtalk-client-secret", "ding-secret-2\t",
+            "--dingtalk-robot-code", "   ",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        channel = self._channel()
+        self.assertEqual(channel["clientId"], "ding-client-2")
+        self.assertEqual(channel["clientSecret"], "ding-secret-2")
+        self.assertEqual(channel["robotCode"], "ding-client-2")
+        for flag, value in (
+            ("--dingtalk-client-id", "   "),
+            ("--dingtalk-client-secret", "sec\x01ret"),
+            ("--dingtalk-robot-code", "ro\x7fbot"),
+        ):
+            with self.subTest(flag=flag):
+                self.config.unlink(missing_ok=True)
+                result = self._install(flag, value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(flag, result.stderr)
+                self.assertFalse(self.config.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
