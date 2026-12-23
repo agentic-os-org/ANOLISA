@@ -464,5 +464,11 @@ def generate_report_text(report: EvalReport) -> str:
 def save_report_json(report: EvalReport, output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / "eval_report.json"
-    report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    # A short write must not destroy the previous evaluation.
+    with tempfile.TemporaryDirectory(dir=output_dir) as staging:
+        pending = Path(staging) / report_path.name
+        pending.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        if report_path.is_file():
+            pending.chmod(stat.S_IMODE(report_path.stat().st_mode))
+        pending.replace(report_path)
     return report_path
