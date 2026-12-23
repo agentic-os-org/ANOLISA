@@ -394,6 +394,11 @@ OpenClaw profile、session 和 sandbox agent。
 - 通过 `openclaw --profile <profile> agent --local --json ...` 执行。
 - 运行结束后清理 profile symlink、临时 workspace 和对应 sandbox 容器。
 
+在基线和单插件实验中，如果基础配置包含本次未指定的 `tokenless` 或 `headroom`，
+运行器会在实例配置中禁用该插件，从 `plugins.allow` 中移除其 ID，并从
+`plugins.load.paths` 中移除对应路径。为防止自动加载，运行器还会将该插件加入
+`plugins.deny`，并从中移除本次指定的插件。
+
 基础 OpenClaw 配置路径解析顺序：
 
 1. adapter 显式传入的配置路径

@@ -414,6 +414,12 @@ Main behavior:
 - Cleans profile symlinks, temporary workspaces, and sandbox containers after
   execution.
 
+For baseline and single-treatment runs, the runner disables any inherited
+`tokenless` or `headroom` plugin the run did not request. It removes the plugin
+from `plugins.allow` and its paths from `plugins.load.paths`, then adds it to
+`plugins.deny` to prevent rediscovery. Requested plugins are removed from
+`plugins.deny` in the per-instance profile.
+
 Base OpenClaw config resolution order:
 
 1. Adapter-provided config path
