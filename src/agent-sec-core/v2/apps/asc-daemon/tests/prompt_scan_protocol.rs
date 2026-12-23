@@ -58,6 +58,7 @@ impl ScannerProvider for DeadPortModelProvider {
         &self,
         mode: ScanMode,
         _model: Option<&str>,
+        _base_url: Option<&str>,
     ) -> Result<Arc<PromptScanner>, ScannerError> {
         let classifier = Qwen3GuardClassifier::with_client(
             MODEL_QWEN3_GUARD,
@@ -221,6 +222,41 @@ async fn multi_turn_mode_is_accepted_and_routes_the_conversation_triple() {
         "{response}"
     );
     assert!(response.get("result").is_none());
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_endpoints_fail_before_scanning_or_warming_up() {
+    let daemon = RunningDaemon::start(PrincipalRole::LocalUser).await;
+    let url = "http://localhost@remote.invalid/";
+    for mode in ["standard", "strict", "multi_turn"] {
+        let response = support::request_json(
+            &daemon.socket_path,
+            &json!({
+                "method": "action.prompt_scan",
+                "params": {"text": "hello", "mode": mode, "modelServiceBaseUrl": url}
+            }),
+        )
+        .await;
+        let result = &response["result"];
+        assert_eq!(result["verdict"], "error", "{response}");
+        assert!(
+            result["summary"]
+                .as_str()
+                .unwrap()
+                .contains("remote.invalid")
+        );
+        assert_eq!(result["layers_failed"], json!([]));
+    }
+    let warmup = support::request_json(
+        &daemon.socket_path,
+        &json!({
+            "method": "action.prompt_scan.warmup",
+            "params": {"modelServiceBaseUrl": url}
+        }),
+    )
+    .await;
+    assert_eq!(warmup["error"]["code"], "invalid_argument", "{warmup}");
     daemon.stop().await;
 }
 

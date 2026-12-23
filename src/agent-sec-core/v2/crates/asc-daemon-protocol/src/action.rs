@@ -104,6 +104,9 @@ pub struct PromptScanParams {
     /// Optional L2 backend override; inert outside `standard`/`strict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Request-local loopback model service for L2/L4. Omit to use daemon settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_service_base_url: Option<String>,
     /// Conversation history of a `multi_turn` scan; tolerated shapes match the
     /// capability crate's `Turn` decode (object or legacy string).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +131,9 @@ pub struct PromptScanWarmupParams {
     /// Optional L2 backend override; inert outside `standard`/`strict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Request-local loopback model service for L2/L4. Omit to use daemon settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_service_base_url: Option<String>,
 }
 
 #[cfg(test)]

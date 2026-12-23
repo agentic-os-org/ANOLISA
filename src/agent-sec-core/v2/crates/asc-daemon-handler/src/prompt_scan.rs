@@ -52,6 +52,7 @@ impl PromptScanHandler {
             mode: params.mode,
             source: params.source,
             model: params.model,
+            model_service_base_url: params.model_service_base_url,
             assistant_response: params.assistant_response,
             history: params.history,
         };
@@ -143,6 +144,7 @@ impl PromptScanHandler {
         let request = PromptScanWarmupRequest {
             mode: params.mode,
             model: params.model,
+            model_service_base_url: params.model_service_base_url,
         };
         match self.application.prompt_scan_warmup(&request) {
             WarmupStatus::Ready => {

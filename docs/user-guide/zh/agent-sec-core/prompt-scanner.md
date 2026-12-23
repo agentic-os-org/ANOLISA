@@ -51,8 +51,10 @@ ModelScope 仓库拉取。执行一次
 
 ### 模型服务必须部署在本机
 
-L2/L4 的模型服务地址来自 `AGENT_SEC_MODEL_SERVICE_BASE_URL`（默认
-`http://localhost:11434`），只接受 loopback 主机——`localhost`、`127.x.x.x`、
+在 CLI 环境中设置 `AGENT_SEC_MODEL_SERVICE_BASE_URL`，可为本次 L2/L4 扫描或预热指定模型服务地址。
+未设置或值为空白时沿用 Daemon 配置（默认 `http://localhost:11434`）。`fast` 模式不使用模型。
+调用方指定的地址只允许 HTTP 或 HTTPS 协议和可选端口，不能包含凭据、非根路径、查询参数或片段。
+Daemon 不跟随该地址返回的重定向。只接受 loopback 主机——`localhost`、`127.x.x.x`、
 `::1`。交给扫描器的 prompt 经常含有凭据与个人数据，因此扫描器拒绝将它们
 发往本机以外的任何地址。主机由 HTTP 客户端所用的同一个 URL 解析器解析，因此
 `http://localhost@attacker.example/` 这类值也会被拒绝——真正的主机是 `@`
