@@ -15,18 +15,20 @@
 """Retry unsuccessful saved runs while preserving successful benchmark work."""
 
 import json
+import os
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from typer.testing import CliRunner
+
 from swe_runner.cli import app
 from swe_runner.common.models import AgentResult, InstanceResult, OutputConfig, Settings, SWEInstance
 from swe_runner.run.execution.orchestrator import Orchestrator
 from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
-from typer.testing import CliRunner
 
 
 def test_load_successful_result_ids_requires_explicit_true(tmp_path: Path) -> None:
@@ -69,6 +71,57 @@ def test_retry_failed_runs_failed_and_new_instances(tmp_path: Path, sample_insta
     assert [item.instance_id for item in agent.prepare_batch.call_args.args[0]] == ["failed", "unknown", "new"]
     agent.post_batch.assert_called_once_with()
     assert json.loads((results_dir / "ok.json").read_text())["success"] is True
+
+
+@pytest.mark.parametrize("retry_failed", [False, True])
+@pytest.mark.parametrize("case", ["ok", "team/project/ok"])
+def test_incomplete_resume_scan_stops_before_agent_setup(
+    tmp_path: Path, sample_instance: SWEInstance, case: str, retry_failed: bool
+) -> None:
+    instance = sample_instance.model_copy(update={"instance_id": case})
+    marker = tmp_path / "results" / f"{case}.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({"instance_id": case, "success": True}), encoding="utf-8")
+    saved = marker.read_bytes()
+    agent = Mock()
+    agent.name = "fake"
+    runner = Orchestrator(agent, retry_failed=retry_failed)
+    scan = os.scandir
+
+    def fail_listing(directory):
+        if Path(directory) == marker.parent:
+            raise PermissionError("listing denied")
+        return scan(directory)
+
+    with (
+        patch("os.scandir", side_effect=fail_listing),
+        patch.object(runner, "run_single") as worker,
+        pytest.raises(OSError, match="listing denied") as error,
+    ):
+        runner.run_batch([instance], tmp_path)
+    assert str(marker.parent) in str(error.value)
+    agent.prepare_batch.assert_not_called()
+    worker.assert_not_called()
+    assert marker.read_bytes() == saved
+    assert runner.run_batch([instance], tmp_path) == []
+    agent.prepare_batch.assert_not_called()
+
+
+def test_invalid_results_directory_is_not_an_empty_run(tmp_path: Path, sample_instance: SWEInstance) -> None:
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "results").write_text("not a directory", encoding="utf-8")
+    agent = Mock()
+    agent.name = "cosh"
+    with (
+        patch("swe_runner.run.session.check_agent_environment"),
+        patch("swe_runner.run.session.get_agent", return_value=agent),
+        patch("swe_runner.run.session.load_dataset", return_value=[sample_instance]),
+        patch.object(Orchestrator, "run_single", side_effect=AssertionError),
+    ):
+        result = CliRunner().invoke(app, ["run", "--agent", "cosh", "--output", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Cannot scan saved results" in result.output
+    agent.prepare_batch.assert_not_called()
 
 
 def test_retry_failed_conflicts_with_redo() -> None:
