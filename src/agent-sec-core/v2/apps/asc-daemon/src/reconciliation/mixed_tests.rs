@@ -339,6 +339,70 @@ fn automatic_file_service(
 }
 
 #[test]
+fn session_unsupported_is_observable_and_can_be_withdrawn_without_a_target() {
+    use asc_policy_types::binding::{CgroupAttributes, CgroupHierarchy, CgroupIdentity};
+
+    let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+    let backend = FilePolicyBackend::AgentSight;
+    let pap = automatic_file_service(repo.clone(), backend);
+    let source = PolicySource::Cedar(CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"forbid(principal is SecCore::Cgroup, action == SecCore::Action::"file.read", resource is SecCore::File)
+        when { principal has cgroupId && principal.cgroupId == "42" &&
+            principal has sessionId && principal.sessionId == "A" && resource.path == "/private" };"#.into(),
+    });
+    let policy = pap.create_policy("session", &source).unwrap();
+    pap.recover_scopes().unwrap();
+    let scope = pap.list_scopes(1, 0).unwrap().items.pop().unwrap();
+    let instance = CgroupIdentity {
+        attributes: CgroupAttributes::Host {},
+        boot_id: "a168fab6-f93d-4e62-b3ef-809658be4a40".into(),
+        hierarchy: CgroupHierarchy::UnifiedV2,
+        cgroup_id: 42,
+    };
+    let observe = || {
+        repo.sync_cgroup_instance(
+            &scope.scope_id,
+            Some(&instance),
+            repo.automatic_scope_generation(&scope.scope_id).unwrap(),
+        )
+        .unwrap()
+    };
+    let intents = observe();
+    assert_eq!(intents.len(), 1);
+    let binding = &intents[0].spec;
+    assert_eq!(binding.scope.session_id.as_deref(), Some("A"));
+    let core = build_reconciler(
+        repo.clone(),
+        Arc::new(|| panic!("session plan reached the process client")),
+        None,
+        Arc::new(TestClock::default()),
+        backend,
+    )
+    .unwrap();
+    let id = &binding.binding_id;
+    let mut schedule = AttemptSchedule::default();
+    core.reconcile(id, &mut schedule).unwrap();
+    let failed = repo.get_binding_state(id).unwrap().unwrap();
+    assert_eq!(failed.binding.status.phase, BindingStatus::ApplyFailed);
+    assert_eq!(
+        failed.binding.status.error.unwrap().code,
+        "AGENTSIGHT_SESSION_UNSUPPORTED"
+    );
+    assert!(failed.deployments.is_empty());
+    assert!(observe().is_empty());
+    pap.delete_policy_revision(&policy.policy_id, policy.revision)
+        .unwrap();
+    pap.sweep_deleting_scopes().unwrap();
+    assert_eq!(
+        repo.get_binding(id).unwrap().status.phase,
+        BindingStatus::PendingDelete
+    );
+    core.reconcile(id, &mut schedule).unwrap();
+    assert!(repo.get_binding_state(id).unwrap().is_none());
+}
+
+#[test]
 fn lua_rejects_a_retained_agentsight_selection_for_a_new_binding() {
     use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
 
@@ -1266,6 +1330,7 @@ fn automatic_file_and_gateway_plans_use_only_their_selected_source_statements() 
     );
     let selection = |backend, ids: &[&str]| {
         Some(DeploymentSelection {
+            session_ids: std::collections::BTreeMap::new(),
             skipped: Vec::new(),
             fragments: std::collections::BTreeMap::new(),
             backend,

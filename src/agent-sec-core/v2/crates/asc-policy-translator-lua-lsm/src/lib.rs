@@ -25,7 +25,7 @@ pub const SELECTOR: asc_policy_cedar::deployment::DeploymentSelector =
         select: |input| input.selection(file_protection::select_operations(input)),
         place: |rule| match file_protection::placement(rule) {
             asc_policy_cedar::deployment::Placement::Bind(
-                asc_policy_cedar::deployment::SubjectSelector::CgroupId(_)
+                asc_policy_cedar::deployment::SubjectSelector::CgroupId { .. }
                 | asc_policy_cedar::deployment::SubjectSelector::Kubernetes { .. },
             ) => asc_policy_cedar::deployment::Placement::Unassigned(
                 "cgroup targets require AgentSight".into(),

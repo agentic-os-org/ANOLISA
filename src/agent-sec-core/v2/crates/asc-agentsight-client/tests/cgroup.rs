@@ -63,6 +63,56 @@ fn container_plan(revision: u32) -> TargetBindingPlan {
     file_plan(revision, &deletion(), Some("memory_v1"))
 }
 
+#[test]
+fn session_plans_never_reach_the_cgroup_or_process_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("enforcer.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = CgroupClient::new(socket, |_| panic!("unexpected cgroup resolution"));
+    let identity = Identity::default();
+    let wire = Wire::new([]);
+    let pid = AgentSightClient::with_dependencies(wire.clone(), identity.clone());
+    let mut plan = container_plan(7);
+    let mut doc: Value = serde_json::from_slice(&plan.content).unwrap();
+    doc["scope"]["kind"] = json!("session");
+    doc["schemaVersion"] = json!(4);
+    doc["scope"]["sessionId"] = json!("A");
+    plan.content = serde_json::to_vec(&doc).unwrap();
+    let error = client.prepare_apply(&plan).unwrap_err();
+    assert_eq!(error.kind, FailureKind::Rejected);
+    assert_eq!(error.code, "AGENTSIGHT_SESSION_UNSUPPORTED");
+    assert_eq!(
+        pid.prepare_apply(&plan).unwrap_err().code,
+        "AGENTSIGHT_UNSUPPORTED_PLAN_SCHEMA"
+    );
+
+    for (kind, version, id, code) in [
+        ("session", 4, None, "AGENTSIGHT_INVALID_PLAN"),
+        ("session", 4, Some(" "), "AGENTSIGHT_INVALID_SESSION_PLAN"),
+        ("session", 3, Some("A"), "AGENTSIGHT_INVALID_SESSION_PLAN"),
+        ("cgroup", 3, Some("A"), "AGENTSIGHT_INVALID_PLAN"),
+        ("cgroup", 4, None, "AGENTSIGHT_INVALID_CGROUP_PLAN"),
+    ] {
+        doc["scope"]["kind"] = json!(kind);
+        doc["schemaVersion"] = json!(version);
+        if let Some(id) = id {
+            doc["scope"]["sessionId"] = json!(id);
+        } else {
+            doc["scope"].as_object_mut().unwrap().remove("sessionId");
+        }
+        plan.content = serde_json::to_vec(&doc).unwrap();
+        assert_eq!(client.prepare_apply(&plan).unwrap_err().code, code);
+        assert!(pid.prepare_apply(&plan).is_err());
+    }
+    assert_eq!(identity.0.lock().unwrap().reads, 0);
+    assert!(wire.requests().is_empty());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 fn caps() -> Value {
     json!({"cgroup":{"delete":true},"hierarchies":["v1_memory","v2_unified"],
         "target_registration":true,"file_resolution":true,"kernel_enforcement":true,

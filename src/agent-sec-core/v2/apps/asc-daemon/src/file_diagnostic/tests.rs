@@ -49,6 +49,7 @@ fn installed(
     spec.policy.deployment = Some(DeploymentSelection {
         backend: DeploymentBackend::ActPlane,
         statement_ids: ["policy0".to_owned()].into(),
+        session_ids: std::collections::BTreeMap::new(),
         fragments: std::collections::BTreeMap::new(),
         skipped: vec![],
     });

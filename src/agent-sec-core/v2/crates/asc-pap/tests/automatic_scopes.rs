@@ -163,6 +163,7 @@ fn agentsight_skips_file_permits_without_binding_them() {
     let expected = ["policy1", "policy3"].map(|id| SkippedStatement {
         statement_id: id.into(),
         code: "UNSUPPORTED_EFFECT".into(),
+        session_id: None,
     });
     assert_eq!(selection.skipped, expected);
 

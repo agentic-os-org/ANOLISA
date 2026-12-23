@@ -20,8 +20,8 @@ use asc_policy_types::target::{
 use crate::plan::{
     ACTPLANE_POLICY_MEDIA_TYPE, AGENTSIGHT_BINDING_PLAN_FORMAT,
     AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION,
-    AgentSightBindingPlan, AgentSightPolicyPlan, AgentSightScopePlan, AgentSightSourceBinding,
-    FILE_PROTECTION_POLICY_MEDIA_TYPE,
+    AGENTSIGHT_SESSION_BINDING_PLAN_SCHEMA_VERSION, AgentSightBindingPlan, AgentSightPolicyPlan,
+    AgentSightScopePlan, AgentSightSourceBinding, FILE_PROTECTION_POLICY_MEDIA_TYPE,
 };
 
 // ActPlane's PAT=64 kernel ABI reserves one byte for the trailing NUL.
@@ -46,7 +46,8 @@ impl AgentSightTranslator {
     /// Translates a file PST view already validated and projected from this Binding's source.
     ///
     /// The composition caller must supply the view of this exact immutable snapshot.
-    /// This trusted in-process path does not parse or schema-validate source again.
+    /// Cgroup projections are checked against the pinned source because a residual
+    /// file expression no longer contains its original session constraint.
     ///
     /// # Errors
     /// Returns an internal fault; unsupported target semantics return a rejected outcome.
@@ -82,10 +83,12 @@ impl AgentSightTranslator {
         };
 
         let target_plan = AgentSightBindingPlan {
-            schema_version: if matches!(scope, AgentSightScopePlan::Cgroup { .. }) {
-                AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION
-            } else {
-                AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION
+            schema_version: match scope {
+                AgentSightScopePlan::ProcessTree { .. } => AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION,
+                AgentSightScopePlan::Cgroup { .. } => AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION,
+                AgentSightScopePlan::Session { .. } => {
+                    AGENTSIGHT_SESSION_BINDING_PLAN_SCHEMA_VERSION
+                }
             },
             source: AgentSightSourceBinding {
                 binding_id: binding.binding_id.clone(),
@@ -114,8 +117,13 @@ impl AgentSightTranslator {
 fn translate_scope(scope: &BindingScope) -> Result<AgentSightScopePlan, TranslationRejection> {
     let process = match &scope.instance {
         asc_policy_types::binding::BindingInstance::Cgroup(instance) => {
-            return Ok(AgentSightScopePlan::Cgroup {
-                instance: instance.clone(),
+            let instance = instance.clone();
+            return Ok(match &scope.session_id {
+                Some(session_id) => AgentSightScopePlan::Session {
+                    instance,
+                    session_id: session_id.clone(),
+                },
+                None => AgentSightScopePlan::Cgroup { instance },
             });
         }
         asc_policy_types::binding::BindingInstance::Process(process) => process,
@@ -135,20 +143,33 @@ fn compile_policy(
 ) -> Result<AgentSightPolicyPlan, TranslationRejection> {
     match &binding.policy.template {
         PolicySource::Cedar(source) => {
-            let mut files = if let Some(syntax) = syntax {
+            let mut files = if let Some(syntax) = syntax
+                && !binding.scope.selector.is_cgroup()
+            {
                 syntax.clone()
             } else if let Some(selected) = &binding.policy.deployment {
                 if selected.backend != asc_policy_types::policy::DeploymentBackend::ActPlane {
                     return Err(rejection("INVALID_DEPLOYMENT_BACKEND"));
                 }
-                asc_policy_cedar::deployment::selected_pst(source, selected)
-                    .map_err(|_| rejection("INVALID_CEDAR_POLICY"))?
+                if binding.scope.selector.is_cgroup() {
+                    asc_policy_cedar::deployment::selected_cgroup_pst(
+                        source,
+                        selected,
+                        &binding.scope.selector,
+                    )
+                } else {
+                    asc_policy_cedar::deployment::selected_pst(source, selected)
+                }
+                .map_err(|_| rejection("INVALID_CEDAR_POLICY"))?
             } else {
                 let syntax =
                     asc_policy_cedar::pst(source).map_err(|_| rejection("INVALID_CEDAR_POLICY"))?;
                 asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File)
                     .ok_or_else(|| rejection("CEDAR_EMPTY_EFFECTIVE_POLICY"))?
             };
+            if binding.scope.selector.is_cgroup() && syntax.is_some_and(|view| view != &files) {
+                return Err(rejection("INVALID_CEDAR_POLICY"));
+            }
             files.policies = files
                 .policies
                 .into_iter()
@@ -157,6 +178,7 @@ fn compile_policy(
                         skipped.push(asc_policy_types::binding::SkippedStatement {
                             statement_id: id.to_string(),
                             code: crate::selection::UNSUPPORTED_EFFECT.into(),
+                            session_id: binding.scope.session_id.clone(),
                         });
                         false
                     } else {

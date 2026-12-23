@@ -14,6 +14,7 @@ const MIGRATIONS: &[Migration] = &[
     add_policy_generation,
     crate::cedar_migration::upgrade,
     add_container_identity,
+    add_session_identity,
 ];
 
 /// Stages all missing steps. The caller commits after validating the resulting database.
@@ -96,6 +97,27 @@ fn add_container_identity(tx: &Transaction<'_>) -> Result<(), RepositoryError> {
     Ok(())
 }
 
+fn add_session_identity(tx: &Transaction<'_>) -> Result<(), RepositoryError> {
+    // The v4 migration creates the table, then its single index. Refuse
+    // drift before rebuilding, including unexpected triggers or indices.
+    let v4 = include_str!("container_identity.sql")
+        .split(';')
+        .map(str::trim)
+        .filter(|sql| sql.starts_with("CREATE "));
+    let actual = tx
+        .prepare(
+            "SELECT sql FROM sqlite_schema WHERE tbl_name='bindings' AND sql IS NOT NULL
+             ORDER BY type='table' DESC,name",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if actual.iter().map(String::as_str).ne(v4) {
+        return Err(StoreError::Incompatible.into());
+    }
+    tx.execute_batch(include_str!("session_identity.sql"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +158,67 @@ mod tests {
     }
 
     #[test]
+    fn session_upgrade_rejects_schema_drift_before_rebuilding_bindings() {
+        let mut db = Connection::open_in_memory().unwrap();
+        apply_migrations(&mut db, &MIGRATIONS[..4]).unwrap();
+        db.execute_batch("CREATE INDEX unexpected ON bindings(policy_id)")
+            .unwrap();
+        assert!(matches!(
+            apply_migrations(&mut db, MIGRATIONS),
+            Err(RepositoryError::Storage(StoreError::Incompatible))
+        ));
+        assert_eq!(version(&db), 4);
+        db.execute_batch("DROP INDEX unexpected").unwrap();
+        apply_migrations(&mut db, MIGRATIONS).unwrap();
+    }
+
+    #[test]
+    fn session_upgrade_preserves_v4_targets_and_enforces_group_uniqueness() {
+        let mut db = Connection::open_in_memory().unwrap();
+        apply_migrations(&mut db, &MIGRATIONS[..4]).unwrap();
+        db.execute_batch(
+            "INSERT INTO scopes VALUES ('s', '{}', 'ACTIVE', NULL, 0);
+             INSERT INTO bindings (binding_id,scope_id,policy_id,boot_id,container_identity,
+                binding_revision,spec_json,phase,status_version,deployments_json,
+                last_write_id,last_write_digest,last_write_result_json)
+             VALUES ('all','s','p','boot','{}',3,'{}','DELETE_FAILED',7,'[1]',
+                'receipt',zeroblob(32),'{}');",
+        )
+        .unwrap();
+        apply_migrations(&mut db, MIGRATIONS).unwrap();
+        let preserved: bool = db
+            .query_row(
+                "SELECT session_id IS NULL AND container_identity='{}' AND phase='DELETE_FAILED'
+               AND binding_revision=3 AND status_version=7 AND deployments_json='[1]'
+               AND last_write_id='receipt' AND last_write_digest=zeroblob(32)
+               AND last_write_result_json='{}' FROM bindings WHERE binding_id='all'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(preserved);
+        let insert = |id: &str, session: Option<&str>| {
+            db.execute(
+                "INSERT INTO bindings (binding_id,scope_id,policy_id,boot_id,container_identity,
+                    binding_revision,spec_json,phase,status_version,deployments_json,session_id)
+                 VALUES (?1,'s','p','boot','{}',1,'{}','PENDING_APPLY',1,'[]',?2)",
+                rusqlite::params![id, session],
+            )
+        };
+        for session in ["A", "a", "B", "All"] {
+            insert(session, Some(session)).unwrap();
+        }
+        for invalid in [None, Some(""), Some(" "), Some("A")] {
+            assert_eq!(
+                insert("duplicate", invalid)
+                    .unwrap_err()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation),
+            );
+        }
+    }
+
+    #[test]
     fn current_database_is_not_initialized_again() {
         let mut connection = Connection::open_in_memory().unwrap();
         apply_migrations(&mut connection, &[initialize_v1]).unwrap();
@@ -144,7 +227,7 @@ mod tests {
             .execute("INSERT INTO policies VALUES ('kept',1,NULL)", [])
             .unwrap();
         apply_migrations(&mut connection, MIGRATIONS).unwrap();
-        assert_eq!(version(&connection), 4);
+        assert_eq!(version(&connection), 5);
         connection
             .execute("UPDATE policy_generation SET generation=7", [])
             .unwrap();
@@ -181,9 +264,10 @@ mod tests {
         for sql in [
             "UPDATE scopes SET discovery_stopped=1",
             "UPDATE bindings SET last_write_id='incomplete-receipt'",
+            "UPDATE bindings SET session_id='A'",
             "INSERT INTO bindings SELECT 'duplicate', scope_id, policy_id, boot_id, pid_namespace,
                 pid, start_time, binding_revision, spec_json, phase, error_json, status_version,
-                deployments_json, last_write_id, last_write_digest, last_write_result_json, container_identity FROM bindings",
+                deployments_json, last_write_id, last_write_digest, last_write_result_json, container_identity, session_id FROM bindings",
             "DELETE FROM scopes",
         ] {
             let error = connection.execute(sql, []).expect_err("constraint violation");
@@ -193,7 +277,7 @@ mod tests {
 
     #[test]
     fn unknown_versions_and_nonempty_unversioned_databases_remain_untouched() {
-        for original_version in [-1, 0, 5] {
+        for original_version in [-1, 0, 6] {
             let mut connection = Connection::open_in_memory().unwrap();
             connection
                 .execute_batch(

@@ -141,33 +141,42 @@ impl Derived {
         members
     }
 
-    fn fragments(
+    fn selection(
         &self,
-        backend: DeploymentBackend,
+        group: &Group,
         index: usize,
-        ids: &BTreeSet<String>,
-    ) -> BTreeMap<String, String> {
-        let Some((_, view)) = self
+        statement_ids: BTreeSet<String>,
+    ) -> DeploymentSelection {
+        let mut selection = DeploymentSelection {
+            backend: group.backend,
+            statement_ids,
+            session_ids: BTreeMap::new(),
+            fragments: BTreeMap::new(),
+            skipped: self.skipped(group, index).cloned().collect(),
+        };
+        let Some((parsed, rows)) = self
             .views
             .iter()
-            .find(|(selector, _)| selector.backend == backend)
+            .find(|(selector, _)| selector.backend == group.backend)
+            .and_then(|(_, view)| view.policy(index))
         else {
-            return BTreeMap::new();
+            return selection;
         };
-        let Some((_, rows)) = view.policy(index) else {
-            return BTreeMap::new();
-        };
-        rows.iter()
-            .filter_map(|row| {
-                let id = &row.source.statement_id;
-                match &row.selected {
-                    SelectedStatement::Fragment { cedar, .. } if ids.contains(id) => {
-                        Some((id.clone(), cedar.clone()))
-                    }
-                    _ => None,
-                }
-            })
-            .collect()
+        for (rule, row) in parsed.statements().zip(rows) {
+            let id = &rule.id;
+            if !selection.statement_ids.contains(id) {
+                continue;
+            }
+            if let Ok(Some(subject)) = &rule.subject
+                && let Some(session) = subject.session_id()
+            {
+                selection.session_ids.insert(id.clone(), session.into());
+            }
+            if let SelectedStatement::Fragment { cedar, .. } = &row.selected {
+                selection.fragments.insert(id.clone(), cedar.clone());
+            }
+        }
+        selection
     }
 
     fn same_snapshot(
@@ -181,12 +190,7 @@ impl Derived {
         saved.policy_id == policy.policy_id
             && saved.revision == policy.revision
             && saved.deployment.as_ref().is_some_and(|selection| {
-                selection.statement_ids == *ids
-                    && selection.fragments == self.fragments(scope.group.backend, index, ids)
-                    && selection
-                        .skipped
-                        .iter()
-                        .eq(self.skipped(&scope.group, index))
+                *selection == self.selection(&scope.group, index, ids.clone())
             })
     }
 
@@ -232,22 +236,26 @@ impl Derived {
         let mut bytes = 0;
         for (index, statement_ids) in self.members(scope) {
             let policy = &self.policies[index];
-            let mut selection = DeploymentSelection {
-                backend,
-                fragments: self.fragments(backend, index, &statement_ids),
-                skipped: self.skipped(&scope.group, index).cloned().collect(),
-                statement_ids,
-            };
+            let mut selection = self.selection(&scope.group, index, statement_ids);
             let saved = previous.get(&policy.policy_id).copied();
             if let (Some(validate), PolicySource::Cedar(source)) = (validate, &policy.template)
                 && !saved.is_some_and(|p| {
                     p.revision == policy.revision && p.deployment.as_ref() == Some(&selection)
                 })
             {
-                let compiled = deployment::selected_pst(source, &selection)
-                    .map_err(|error| error.diagnostic())
-                    .and_then(|view| validate(&view).map_err(|error| error.code));
-                if let Err(error) = compiled {
+                // Lower each Binding independently. Two sessions may deliberately
+                // have different path exclusions on the same cgroup.
+                let compiled = deployment::selected_groups(source, &selection)
+                    .map_err(|error| (selection.statement_ids.clone(), error.diagnostic()))
+                    .and_then(|groups| {
+                        groups.iter().try_for_each(|view| {
+                            validate(view).map_err(|error| {
+                                let ids = view.policies.keys().map(ToString::to_string).collect();
+                                (ids, error.code)
+                            })
+                        })
+                    });
+                if let Err((failed_ids, error)) = compiled {
                     let reason = format!(
                         "{} revision {}: {error}",
                         policy.policy_id,
@@ -258,7 +266,7 @@ impl Derived {
                     }
                     failures.push(file_failure(
                         policy,
-                        selection.statement_ids,
+                        failed_ids,
                         id,
                         PapError::InvalidCedar(reason),
                     ));
@@ -547,11 +555,10 @@ fn resolve_targets<'a>(
                 "cgroup targets require AgentSight file protection".into(),
             ));
         }
-        SubjectSelector::CgroupId(id) => ScopeSelector::CgroupId { cgroup_id: *id },
-        SubjectSelector::Kubernetes {
-            pod_uid,
-            container_name,
-        } => {
+        SubjectSelector::CgroupId { cgroup_id, .. } => ScopeSelector::CgroupId {
+            cgroup_id: *cgroup_id,
+        },
+        SubjectSelector::Kubernetes { .. } => {
             let configured = match configured_container() {
                 Ok(selector) => selector,
                 Err(PapError::NotFound) => {
@@ -559,10 +566,7 @@ fn resolve_targets<'a>(
                 }
                 Err(_) => return Err(TargetError::ContainerUnavailable),
             };
-            if !matches!(configured, ScopeSelector::KubernetesContainerCgroup {
-                pod_uid: uid, container_name: name,
-            } if container_name == name && pod_uid.as_ref().is_none_or(|expected| expected == uid))
-            {
+            if !subject.matches_cgroup(configured) {
                 return Err(Unassigned(
                     "Kubernetes selector is outside the configured Pod or container".into(),
                 ));
@@ -590,6 +594,13 @@ fn record_skipped(
             SkippedStatement {
                 statement_id: rule.id.clone(),
                 code: code.into(),
+                session_id: rule
+                    .subject
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .and_then(|subject| subject.session_id())
+                    .map(str::to_owned),
             },
         ));
     }
