@@ -444,6 +444,11 @@ make qwenpaw-install
 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1`，保留备份并安装新插件。符号链接和普通文件始终被拒绝，
 旧目录冲突也会使 `make setup` 停止。启动或重启 QwenPaw 后插件才会加载。
 
+**从 0.9.10 或更早版本升级时**，若 `make setup` 提示 `ownership is unverified`，
+请先确认提示中的目录属于之前用 Tokenless 自带脚本安装的插件。然后在 `src/tokenless`
+目录下执行一次 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install`，单独重试
+QwenPaw 安装步骤。记下脚本打印的备份路径以便取回个人文件，然后重启 QwenPaw。
+
 独立的 `anolisa adapter enable tokenless qwenpaw` 会核验自己的归属凭据，升级受管插件时会
 备份原目录。命令与脚本使用不同的归属标记，后续升级请沿用原来的安装方式。
 冻结打包的 QwenPaw 桌面版本尚未验证，安装在临时目录中的

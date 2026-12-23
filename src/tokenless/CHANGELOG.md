@@ -9,6 +9,22 @@ Releases from 0.7.2 onward follow
 
 ## [Unreleased]
 
+## [0.9.11] - 2026-12-23
+
+### Upgrade note
+
+- **QwenPaw** now backs up the previous plugin directory on managed upgrades. If `make setup` stops with `ownership is unverified` when upgrading from 0.9.10 or earlier, inspect the directory first. If you used the bundled script, run `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install` once from `src/tokenless` with your original install settings. Local files stay in the printed backup directory. Restart QwenPaw to load the plugin. Users of `anolisa adapter enable tokenless qwenpaw` should continue using that command ([#11364](https://github.com/agentic-os-org/ANOLISA/pull/11364)).
+
+### Fixed
+
+- Verbose pytest logs keep skipped tests and their reasons visible. With shell recovery enabled, passing rows with count progress such as `[ 1/30]` compress again ([#14473](https://github.com/agentic-os-org/ANOLISA/pull/14473), [#15046](https://github.com/agentic-os-org/ANOLISA/pull/15046)).
+- With Stash enabled, `tokenless compress-schema` keeps normalized function descriptions up to 256 characters and parameter descriptions up to 160 characters without truncation or extra Stash writes ([#14926](https://github.com/agentic-os-org/ANOLISA/pull/14926)).
+- Hermes recognizes failed terminal commands from their exit codes, preserves valid JSON tool results and keeps all todo entries ([#14493](https://github.com/agentic-os-org/ANOLISA/pull/14493)).
+- Claude Code, Qoder CLI and QwenWork preserve multimodal MCP results and the structure of compressed text blocks. Write and edit confirmations stay intact. Qoder CLI keeps Bash diagnostics visible, and QwenWork retains long macOS Bash previews with references to saved output ([#14485](https://github.com/agentic-os-org/ANOLISA/pull/14485), [#12232](https://github.com/agentic-os-org/ANOLISA/pull/12232)).
+- npm stops before updating the launcher or shared adapters if it cannot verify the exact native package version. Reinstall with optional dependencies enabled to obtain the matching binary ([#15003](https://github.com/agentic-os-org/ANOLISA/pull/15003)).
+- Long marketplace listings no longer cause duplicate Claude Code registration or prevent Codex from detecting a registered marketplace. RPM removal preserves local QwenPaw files even if the uninstall helper is missing ([#12820](https://github.com/agentic-os-org/ANOLISA/pull/12820), [#12479](https://github.com/agentic-os-org/ANOLISA/pull/12479)).
+- L4 solve-rate analysis leaves submitted patches with grading errors or missing verdicts unscored. Invalid completion times alone cannot turn pending runs into failures, and reports omit negative durations. The tool-result extractor reports invalid `--since` values as usage errors ([#11366](https://github.com/agentic-os-org/ANOLISA/pull/11366), [#12817](https://github.com/agentic-os-org/ANOLISA/pull/12817), [#14369](https://github.com/agentic-os-org/ANOLISA/pull/14369), [#14899](https://github.com/agentic-os-org/ANOLISA/pull/14899)).
+
 ## [0.9.10] - 2026-12-19
 
 ### Added

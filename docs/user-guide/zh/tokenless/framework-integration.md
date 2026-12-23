@@ -753,8 +753,19 @@ SDK Wheel；0.7.14 或 0.8.0 等旧版 Wheel 不提供这些 API。工作目录�
 
 新安装的插件带有 `.tokenless-owner` 归属标记。升级时，安装脚本会将整个旧目录保留在 `<工作目录>/plugins/.anolisa-tokenless-backup.<随机值>/tokenless` 并打印备份位置；用户添加的文件保留在备份中，不会自动复制到新插件。如果三个插件文件已经匹配，目录和额外文件保持不变，此时不会重新安装依赖。旧安装没有标记或目录属于其他插件时，如果文件不同，脚本会保持原目录不变；若明确要替换并保留备份，可在安装命令中设置 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1`。目标为符号链接或普通文件时始终拒绝安装。如果发布失败，脚本会尝试恢复旧目录；若目标路径已被占用而无法恢复，会报告备份位置。卸载前请保存需要的内容。
 
-没有标记且文件不同的旧目录也会使 `make setup` 在安装 Adapter 时停止。检查内容后，可将
-目录移走，或使用上述会保留备份的覆盖选项。冻结打包的 QwenPaw 桌面版本尚未验证；若其把
+从 0.9.10 或更早版本升级时，若旧目录没有标记且文件不同，`make setup` 会在安装
+QwenPaw 插件时停止，提示 `ownership is unverified`。请检查目录路径和内容，确认之前
+使用的是 Tokenless 自带脚本后，在 `src/tokenless` 目录下沿用原安装设置，单独重试
+这一步。使用默认安装设置时，执行一次以下命令即可。
+
+```bash
+ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install
+```
+
+记下备份路径，重启 QwenPaw 加载新插件。若之前使用 `anolisa adapter enable tokenless qwenpaw`
+安装，请继续用该命令升级。
+
+冻结打包的 QwenPaw 桌面版本尚未验证；若其把
 依赖安装在临时工作目录中，这些依赖可能随临时目录清理而丢失。
 
 卸载脚本会保留其他作者发布的同名插件。移除 ANOLISA 插件前，脚本会借助 Python 读取

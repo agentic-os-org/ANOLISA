@@ -931,6 +931,12 @@ different files is refused; after inspecting it, set
 new bundle. Symlinks and regular files are always refused. An unmarked legacy
 conflict also stops `make setup`. Start or restart QwenPaw to load the plugin.
 
+**Upgrading from 0.9.10 or earlier.** If `make setup` reports
+`ownership is unverified`, check that the printed directory belongs to your
+previous Tokenless script installation. From `src/tokenless`, retry just the
+QwenPaw step once with `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install`.
+Keep the printed backup path for any local files, then restart QwenPaw.
+
 The separate `anolisa adapter enable tokenless qwenpaw` command checks its own
 ownership receipt and backs up the previous directory on managed upgrades.
 The script and the command use different ownership markers, so upgrade with
