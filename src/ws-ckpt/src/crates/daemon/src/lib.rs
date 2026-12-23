@@ -1,5 +1,6 @@
 pub mod backend_detect;
 pub mod backends;
+mod cleanup_plan;
 pub mod dispatcher;
 mod fork_recovery;
 pub mod fs_watcher;

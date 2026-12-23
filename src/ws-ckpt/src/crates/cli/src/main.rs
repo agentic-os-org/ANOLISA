@@ -14,10 +14,11 @@ use tokio::net::UnixStream;
 
 use ws_ckpt_common::{
     decode_payload, default_auto_cleanup_keep, encode_frame, escape_terminal_text,
-    load_config_file, load_config_file_unvalidated, save_config_file, ChangeType, CleanupRetention,
-    DaemonConfig, ErrorCode, GlobalConfigJson, PolicyFieldOp, RecoveryPreview, Request, Response,
-    SnapshotListItem, StatusReport, WorkspacePolicyJson, ADVISORY_SNAPSHOT_LIMIT, CONFIG_FILE_PATH,
-    DEFAULT_AUTO_CLEANUP, DEFAULT_AUTO_CLEANUP_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+    load_config_file, load_config_file_unvalidated, save_config_file, ChangeType, CleanupPreview,
+    CleanupRetention, DaemonConfig, ErrorCode, GlobalConfigJson, PolicyFieldOp, RecoveryPreview,
+    Request, Response, SnapshotListItem, SnapshotRef, StatusReport, WorkspacePolicyJson,
+    ADVISORY_SNAPSHOT_LIMIT, CONFIG_FILE_PATH, DEFAULT_AUTO_CLEANUP,
+    DEFAULT_AUTO_CLEANUP_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
     DEFAULT_IMG_MAX_PERCENT, DEFAULT_IMG_SIZE_GB, DEFAULT_MOUNT_PATH, DEFAULT_SOCKET_PATH,
     GLOBAL_CONFIG_JSON_SCHEMA, MAX_FRAME_SIZE, MAX_LIST_PAGE_ITEMS, OVERVIEW_JSON_SCHEMA,
     WORKSPACE_TREE_JSON_SCHEMA,
@@ -386,6 +387,10 @@ enum Commands {
         /// Number of recent unpinned snapshots to keep (default: 20)
         #[arg(long, default_value = "20")]
         keep: u32,
+
+        /// Show what would be removed without deleting any snapshot
+        #[arg(long)]
+        preview: bool,
     },
 
     /// View or update daemon / per-workspace configuration.
@@ -971,7 +976,27 @@ async fn run(cli: Cli) -> Result<()> {
             };
             handle_status_response(response, &format, watcher_health, provenance.as_deref())?;
         }
-        Commands::Cleanup { workspace, keep } => {
+        Commands::Cleanup {
+            workspace,
+            keep,
+            preview: true,
+        } => {
+            let request = Request::CleanupPreview {
+                workspace: resolve_workspace_arg(&workspace)?,
+                keep: Some(keep),
+            };
+            // An older daemon closes the connection. Never fall back to Cleanup.
+            let response = send_request_to_daemon(&request).await.context(
+                "Cleanup preview failed and no snapshot was deleted; \
+                 the daemon may be too old to support it",
+            )?;
+            handle_cleanup_preview_response(response)?;
+        }
+        Commands::Cleanup {
+            workspace,
+            keep,
+            preview: false,
+        } => {
             let request = Request::Cleanup {
                 workspace: resolve_workspace_arg(&workspace)?,
                 keep: Some(keep),
@@ -2214,6 +2239,66 @@ fn handle_status_response(
         }
     }
     Ok(())
+}
+
+/// Print a CleanupPreviewOk response.
+fn handle_cleanup_preview_response(response: Response) -> Result<()> {
+    match response {
+        Response::CleanupPreviewOk { preview } => write_stdout(&format_cleanup_preview(&preview)),
+        Response::Error { code, message } => {
+            anyhow::bail!("Cleanup preview failed [{code:?}]: {message}")
+        }
+        _ => anyhow::bail!("unexpected response type while reading cleanup preview"),
+    }
+}
+
+fn format_cleanup_preview(preview: &CleanupPreview) -> String {
+    let describe = |snapshot: &SnapshotRef| {
+        format!(
+            "{}  {}",
+            escape_terminal_text(&snapshot.id),
+            snapshot
+                .created_at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+        )
+    };
+    let mut lines = vec![
+        "\x1b[1mCleanup preview (no snapshots deleted)\x1b[0m".to_string(),
+        format!("Workspace: {}", escape_terminal_text(&preview.ws_id)),
+        String::new(),
+        format!("Would remove {} snapshot(s)", preview.remove_count),
+    ];
+    if !preview.remove.is_empty() {
+        lines.extend(
+            preview
+                .remove
+                .iter()
+                .map(|snapshot| format!("  - {}", describe(snapshot))),
+        );
+        let hidden = preview
+            .remove_count
+            .saturating_sub(preview.remove.len() as u64);
+        if hidden > 0 {
+            lines.push(format!("  ... and {hidden} newer snapshot(s)"));
+        }
+    }
+    lines.push(format!(
+        "Would keep {} unpinned snapshot(s) (--keep {})",
+        preview.retain_count, preview.keep
+    ));
+    if let Some(oldest) = &preview.oldest_retained {
+        lines.push(format!("  oldest kept: {}", describe(oldest)));
+    }
+    lines.push(format!(
+        "Skipped: {} pinned (always kept), {} missing (already gone from storage)",
+        preview.pinned_count, preview.missing_count
+    ));
+    lines.push(String::new());
+    lines.push(
+        "This reflects the current snapshots. Cleanup selects them again when it runs.\n".into(),
+    );
+    lines.join("\n")
 }
 
 /// Handle CleanupOk response.
@@ -5253,9 +5338,14 @@ mod tests {
     fn parse_cleanup() {
         let cli = Cli::try_parse_from(["ws-ckpt", "cleanup", "--workspace", "/tmp/test"]).unwrap();
         match cli.command {
-            Commands::Cleanup { workspace, keep } => {
+            Commands::Cleanup {
+                workspace,
+                keep,
+                preview,
+            } => {
                 assert_eq!(workspace, "/tmp/test");
                 assert_eq!(keep, 20); // default
+                assert!(!preview);
             }
             _ => panic!("expected Cleanup"),
         }

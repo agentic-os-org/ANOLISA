@@ -336,7 +336,7 @@ ws-ckpt diff -w <workspace> -f <from> -t <to>
 ### `cleanup`
 
 ```bash
-ws-ckpt cleanup -w <workspace> [--keep <N>]
+ws-ckpt cleanup -w <workspace> [--keep <N>] [--preview]
 ```
 
 手动触发的 cleanup，不指定 `keep` 参数时默认保留 20 个快照。区别于后台 `auto_cleanup_loop`：
@@ -348,7 +348,7 @@ ws-ckpt cleanup -w <workspace> [--keep <N>]
 | 范围       | 单一工作区          | 所有工作区                                    |
 | 必填工作区 | 是                  | 否                                            |
 
-两者共用 `backend.cleanup_snapshots()`，CLI 路径选哪些 id 由 `snapshot_mgr` 决定。
+两者共用 `backend.cleanup_snapshots()`，CLI 路径选哪些 id 由 `cleanup_plan` 决定。`--preview` 使用同一选择逻辑，但走独立的 `CleanupPreview` 请求：只读，不触发存储初始化，旧版 daemon 无法解码时直接失败，不会执行清理。
 
 ### `status`
 

@@ -9,11 +9,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 use ws_ckpt_common::{
-    decode_payload, encode_frame, ChangeType, CleanupRetention, ConfigReport, DiffEntry,
-    EffectivePolicy, GlobalPolicySnapshot, GuardedCheckpointEvidenceV2, GuardedCheckpointOutcomeV2,
-    GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2, PolicyFieldOp, RecoveryPreview, Request,
-    Response, SnapshotEntry, SnapshotListItem, SnapshotMeta, StatusReport,
-    WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy, WorkspaceTreeNode,
+    decode_payload, encode_frame, ChangeType, CleanupPreview, CleanupRetention, ConfigReport,
+    DiffEntry, EffectivePolicy, GlobalPolicySnapshot, GuardedCheckpointEvidenceV2,
+    GuardedCheckpointOutcomeV2, GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2, PolicyFieldOp,
+    RecoveryPreview, Request, Response, SnapshotEntry, SnapshotListItem, SnapshotMeta,
+    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy, WorkspaceTreeNode,
 };
 
 /// Helper: create a temporary socket path using tempfile
@@ -121,6 +121,18 @@ async fn mock_server_handle(mut stream: tokio::net::UnixStream) {
         },
         Request::Cleanup { .. } => Response::CleanupOk {
             removed: vec!["msg1-step0".to_string()],
+        },
+        Request::CleanupPreview { workspace, keep } => Response::CleanupPreviewOk {
+            preview: CleanupPreview {
+                ws_id: workspace,
+                keep: keep.unwrap_or(20),
+                remove_count: 0,
+                remove: Vec::new(),
+                retain_count: 0,
+                oldest_retained: None,
+                pinned_count: 0,
+                missing_count: 0,
+            },
         },
         Request::Config => Response::ConfigOk {
             config: ConfigReport {

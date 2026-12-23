@@ -295,6 +295,15 @@ pub enum Request {
         /// Digest of the preview, absent for a read-only request.
         confirmation: Option<String>,
     },
+    /// Report which snapshots [`Request::Cleanup`] would remove, without
+    /// removing any. This is a separate request rather than a `Cleanup` field
+    /// so that an older daemon rejects it instead of running the cleanup.
+    CleanupPreview {
+        /// Workspace path or ID.
+        workspace: String,
+        /// Same meaning and default as in `Cleanup`.
+        keep: Option<u32>,
+    },
 }
 
 /// Field-level patch op: `Unchanged` (default) / `Set(v)`.
@@ -538,6 +547,11 @@ pub enum Response {
         /// Whether the caller submitted a matching confirmation.
         applied: bool,
     },
+    /// Reply to [`Request::CleanupPreview`].
+    CleanupPreviewOk {
+        /// Selection at the time of the request.
+        preview: CleanupPreview,
+    },
 }
 
 /// Operation included in a workspace confirmation digest.
@@ -595,6 +609,36 @@ pub struct SnapshotTreeNode {
     pub initial: bool,
     /// Whether the indexed subvolume is present.
     pub available: bool,
+}
+
+/// A snapshot named in a preview.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRef {
+    /// Complete snapshot ID.
+    pub id: String,
+    /// Creation time, which decides the cleanup order.
+    pub created_at: DateTime<Utc>,
+}
+
+/// What a manual cleanup would do. A later cleanup selects snapshots again.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPreview {
+    /// Resolved workspace ID.
+    pub ws_id: String,
+    /// Number of unpinned snapshots to keep, after applying the default.
+    pub keep: u32,
+    /// Number of snapshots that cleanup would remove.
+    pub remove_count: u64,
+    /// The oldest of them; shorter than `remove_count` for a long history.
+    pub remove: Vec<SnapshotRef>,
+    /// Number of unpinned snapshots that `keep` retains.
+    pub retain_count: u64,
+    /// The oldest retained snapshot. Every older eligible one would be removed.
+    pub oldest_retained: Option<SnapshotRef>,
+    /// Number of pinned snapshots, which cleanup never removes.
+    pub pinned_count: u64,
+    /// Number of unpinned entries skipped because their subvolume is missing.
+    pub missing_count: u64,
 }
 
 /// Daemon-resolved recovery target; execution revalidates it under lifecycle locks.
@@ -4968,6 +5012,75 @@ mod tests {
             bincode::serialize(&responses[0]).unwrap(),
             bincode::serialize(&(12_u32, "/ws")).unwrap()
         );
+    }
+
+    #[test]
+    fn cleanup_preview_is_appended_to_the_wire_layout() {
+        // Clients and daemons without preview support still exchange these bytes.
+        assert_eq!(
+            bincode::serialize(&Request::Cleanup {
+                workspace: "/ws".into(),
+                keep: Some(5),
+            })
+            .unwrap(),
+            bincode::serialize(&(7_u32, "/ws", Some(5_u32))).unwrap()
+        );
+        assert_eq!(
+            bincode::serialize(&Response::CleanupOk {
+                removed: vec!["s1".into()],
+            })
+            .unwrap(),
+            bincode::serialize(&(8_u32, ["s1"].as_slice())).unwrap()
+        );
+        // The previous last variants keep their tags, so an older daemon has no
+        // request with the new tag and rejects the frame.
+        let last_request = Request::ManageWorkspace {
+            workspace: "/ws".into(),
+            action: WorkspaceAction::Promote,
+            confirmation: None,
+        };
+        assert_eq!(
+            bincode::serialize(&last_request).unwrap()[..4],
+            36_u32.to_le_bytes()
+        );
+
+        let request = bincode::serialize(&Request::CleanupPreview {
+            workspace: "/ws".into(),
+            keep: Some(5),
+        })
+        .unwrap();
+        assert_eq!(
+            request,
+            bincode::serialize(&(37_u32, "/ws", Some(5_u32))).unwrap()
+        );
+        assert!(matches!(
+            bincode::deserialize(&request).unwrap(),
+            Request::CleanupPreview { workspace, keep: Some(5) } if workspace == "/ws"
+        ));
+
+        let snapshot = SnapshotRef {
+            id: "s1".into(),
+            created_at: Utc::now(),
+        };
+        let expected = CleanupPreview {
+            ws_id: "ws-abc123".into(),
+            keep: 5,
+            remove_count: 1,
+            remove: vec![snapshot.clone()],
+            retain_count: 5,
+            oldest_retained: Some(snapshot),
+            pinned_count: 2,
+            missing_count: 3,
+        };
+        let response = bincode::serialize(&Response::CleanupPreviewOk {
+            preview: expected.clone(),
+        })
+        .unwrap();
+        assert_eq!(response[..4], 36_u32.to_le_bytes());
+        assert!(matches!(
+            bincode::deserialize(&response).unwrap(),
+            Response::CleanupPreviewOk { preview } if preview == expected
+        ));
     }
 
     #[test]
