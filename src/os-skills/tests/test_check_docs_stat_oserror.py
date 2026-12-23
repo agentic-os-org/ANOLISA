@@ -192,5 +192,62 @@ class TestCheckDocsStatOSError(unittest.TestCase):
         crawl_mock.assert_called_once_with(self.cache_dir)
 
 
+class CheckDocsUnreadableMarkdownStatTests(unittest.TestCase):
+    """Read failures on cached markdown pages surface as cache errors."""
+
+    def _cache(self, directory: Path, count: int = 14) -> Path:
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for index in range(count):
+            (directory / f"doc{index}.md").write_text(
+                f"**爬取时间**: {stamp}\n\npage {index}\n", encoding="utf-8"
+            )
+        return directory
+
+    def test_permission_error_while_reading_a_page_names_that_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self._cache(Path(tmp))
+            real_open = Path.open
+
+            def deny(self_path, *args, **kwargs):
+                if self_path.name == "doc7.md":
+                    raise PermissionError(errno.EACCES, "Permission denied", str(self_path))
+                return real_open(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "open", deny):
+                fresh, message = check_docs.check_freshness(folder)
+            self.assertIsNone(fresh, message)
+            self.assertIn("doc7.md", message)
+            self.assertIn("无法读取文档", message)
+
+    def test_io_error_while_reading_a_page_is_not_reported_as_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self._cache(Path(tmp))
+            real_open = Path.open
+
+            def fail(self_path, *args, **kwargs):
+                if self_path.name == "doc2.md":
+                    raise OSError(errno.EIO, "Input/output error", str(self_path))
+                return real_open(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "open", fail):
+                fresh, message = check_docs.check_freshness(folder)
+            self.assertIsNot(fresh, True, message)
+            self.assertIn("doc2.md", message)
+
+    def test_non_utf8_page_among_extra_pages_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self._cache(Path(tmp), 15)
+            (folder / "doc9.md").write_bytes(b"\x80\x81\x82")
+            fresh, message = check_docs.check_freshness(folder)
+            self.assertIsNone(fresh, message)
+            self.assertIn("doc9.md", message)
+
+    def test_all_readable_pages_keep_the_previous_fresh_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self._cache(Path(tmp), 14)
+            fresh, message = check_docs.check_freshness(folder)
+            self.assertIs(fresh, True, message)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

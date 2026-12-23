@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for naive and offset-aware documentation timestamps."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -114,6 +115,88 @@ class FreshnessTimestampTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertIsNone(check_docs.get_crawl_time(doc))
+
+
+class UnreadableMarkdownFreshnessTests(unittest.TestCase):
+    """A cached page that cannot be read as UTF-8 must not pass as healthy."""
+
+    def build(self, folder, count):
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        for index in range(count):
+            (folder / f"page{index}.md").write_text(
+                f"# Page {index}\n\n**爬取时间**: {stamp}\n\nbody\n", encoding="utf-8"
+            )
+        return stamp
+
+    def test_extra_page_does_not_hide_a_non_utf8_page(self):
+        for count in (13, 14, 16):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                self.build(folder, count)
+                (folder / "page0.md").write_bytes(b"\xff\xfe not utf-8")
+                fresh, message = check_docs.check_freshness(folder)
+                self.assertIsNone(fresh, message)
+                self.assertIn("UTF-8", message)
+                self.assertIn("page0.md", message)
+
+    def test_invalid_bytes_after_the_timestamp_header_are_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            stamp = self.build(folder, 14)
+            body = f"**爬取时间**: {stamp}\n" + "line\n" * 20
+            (folder / "page3.md").write_bytes(body.encode("utf-8") + b"\xff")
+            fresh, message = check_docs.check_freshness(folder)
+            self.assertIsNone(fresh, message)
+            self.assertIn("page3.md", message)
+
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0,
+        "requires non-root POSIX permissions",
+    )
+    def test_unreadable_page_is_reported_by_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            self.build(folder, 14)
+            target = folder / "page5.md"
+            target.chmod(0)
+            try:
+                fresh, message = check_docs.check_freshness(folder)
+            finally:
+                target.chmod(0o644)
+            self.assertIsNone(fresh, message)
+            self.assertIn("page5.md", message)
+
+    def test_unreadable_page_still_fails_when_another_page_lacks_a_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            self.build(folder, 15)
+            (folder / "page0.md").write_bytes(b"\xff\xfe not utf-8")
+            (folder / "page14.md").write_text("no timestamp here\n", encoding="utf-8")
+            fresh, message = check_docs.check_freshness(folder)
+            self.assertIsNone(fresh, message)
+            self.assertIn("UTF-8", message)
+            self.assertIn("page0.md", message)
+
+    def test_incomplete_ratio_still_names_the_unreadable_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            self.build(folder, 13)
+            (folder / "page0.md").write_bytes(b"\xff\xfe not utf-8")
+            (folder / "page1.md").write_text("no timestamp here\n", encoding="utf-8")
+            fresh, message = check_docs.check_freshness(folder)
+            self.assertIsNone(fresh, message)
+            self.assertIn("11/13", message)
+            self.assertIn("page0.md", message)
+
+    def test_readable_utf8_pages_including_bom_stay_healthy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            stamp = self.build(folder, 13)
+            (folder / "page1.md").write_text(
+                f"\ufeff**爬取时间**: {stamp}\n\n中文内容\n", encoding="utf-8"
+            )
+            fresh, message = check_docs.check_freshness(folder)
+            self.assertIs(fresh, True, message)
 
 
 if __name__ == "__main__":

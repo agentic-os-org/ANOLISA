@@ -178,6 +178,19 @@ def _list_markdown(directory: Path) -> tuple[list[Path], Optional[OSError]]:
         return [], exc
 
 
+def _check_utf8_readable(filepath: Path) -> str | None:
+    """Return an error message when the whole file is unreadable as UTF-8."""
+    try:
+        with filepath.open("r", encoding="utf-8") as handle:
+            while handle.read(65536):
+                pass
+    except UnicodeError:
+        return f"文档不是有效的 UTF-8（{filepath.name}）"
+    except OSError as e:
+        return f"无法读取文档 {filepath.name}（{e}）"
+    return None
+
+
 def check_freshness(directory: Path) -> tuple[bool | None, str]:
     """检查目录中文档的时效性"""
     try:
@@ -207,9 +220,17 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
 
     newest_time = None
     valid_count = 0
+    missing_timestamp_count = 0
+    unreadable_message = None
     for md_file in md_files:
+        unreadable = _check_utf8_readable(md_file)
+        if unreadable is not None:
+            if unreadable_message is None:
+                unreadable_message = unreadable
+            continue
         crawl_time = get_crawl_time(md_file)
         if crawl_time is None:
+            missing_timestamp_count += 1
             continue
         # A future date cannot establish when a page was actually refreshed.
         if crawl_time > now:
@@ -218,11 +239,23 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
         if newest_time is None or crawl_time > newest_time:
             newest_time = crawl_time
 
+    # An unreadable page is the problem when every other page still has a
+    # timestamp. A cache that also has missing timestamps keeps the incomplete
+    # ratio that existing callers already report, but still names the
+    # unreadable page; enough valid pages never hide an unreadable one.
+    if unreadable_message is not None and missing_timestamp_count == 0:
+        return None, unreadable_message
+
     if newest_time is None:
         return None, "无法解析时间戳"
 
     if valid_count < 13:
+        if unreadable_message is not None:
+            return None, f"文档不完整（有效时间戳 {valid_count}/13）；{unreadable_message}"
         return None, f"文档不完整（有效时间戳 {valid_count}/13）"
+
+    if unreadable_message is not None:
+        return None, unreadable_message
 
     if newest_time < threshold:
         days_old = (now - newest_time).days
