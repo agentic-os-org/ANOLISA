@@ -380,5 +380,106 @@ class TestSetupEnvFailureDiagnostics(unittest.TestCase):
         self.assertIn("[失败] 无法清理旧虚拟环境:", stderr_text)
 
 
+class TestSetupEnvCheckForceCliContract(unittest.TestCase):
+    """--check and --force together must be a usage error that touches nothing."""
+
+    def _run_setup_cli(self, args, home):
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env.pop("PYTHONWARNINGS", None)
+        return subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / "setup_env.py"), *args],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+
+    def test_conflict_leaves_an_existing_venv_directory_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            venv = home / ".cache" / "anolisa" / ".venv"
+            venv.mkdir(parents=True)
+            sentinel = venv / "sentinel.txt"
+            sentinel.write_text("keep-me", encoding="utf-8")
+            for args in (["--check", "--force"], ["--force", "--check"]):
+                with self.subTest(args=args):
+                    result = self._run_setup_cli(args, home)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(
+                        "--check and --force cannot be used together", result.stderr
+                    )
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me")
+                    self.assertFalse((venv.parent / ".venv.lock").is_dir())
+
+    def test_conflict_does_not_create_the_cache_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            result = self._run_setup_cli(["--check", "--force"], home)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertFalse((home / ".cache").exists())
+
+    def test_conflict_usage_line_names_the_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run_setup_cli(["--force", "--check"], Path(tmp))
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("usage:", result.stderr)
+            self.assertIn("setup_env.py", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_check_alone_in_an_empty_home_reports_not_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            result = self._run_setup_cli(["--check"], home)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout.strip(), "NOT_READY")
+            self.assertFalse((home / ".cache").exists())
+
+    def test_abbreviated_flags_follow_the_same_conflict_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run_setup_cli(["--che", "--for"], Path(tmp))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("cannot be used together", result.stderr)
+
+
+class TestSetupEnvCheckForceParserOrder(unittest.TestCase):
+    """main() rejects the conflicting pair before any venv inspection."""
+
+    def _call_main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(setup_env, "check_venv") as check_mock, \
+                mock.patch.object(setup_env, "create_venv") as create_mock, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                setup_env.main(argv)
+                code = 0
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue(), check_mock, create_mock
+
+    def test_conflict_exits_two_without_inspecting_the_venv(self):
+        for argv in (["--check", "--force"], ["--force", "--check"]):
+            with self.subTest(argv=argv):
+                code, out, err, check_mock, create_mock = self._call_main(argv)
+                self.assertEqual(code, 2, err)
+                check_mock.assert_not_called()
+                create_mock.assert_not_called()
+                self.assertEqual(out, "")
+                self.assertIn("--check and --force cannot be used together", err)
+
+    def test_check_alone_still_inspects_the_venv_once(self):
+        code, out, err, check_mock, create_mock = self._call_main(["--check"])
+        self.assertIn(code, (0, 1), err)
+        check_mock.assert_called_once()
+        create_mock.assert_not_called()
+        self.assertNotIn("cannot be used together", err)
+
+    def test_conflict_error_is_an_argparse_usage_error(self):
+        code, _out, err, _c, _v = self._call_main(["--check", "--force"])
+        self.assertEqual(code, 2)
+        self.assertIn(": error: --check and --force cannot be used together", err)
+
+
 if __name__ == "__main__":
     unittest.main()

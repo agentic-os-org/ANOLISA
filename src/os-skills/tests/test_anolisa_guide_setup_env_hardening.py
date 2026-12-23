@@ -425,5 +425,32 @@ class TestSetupEnvHardening(unittest.TestCase):
         (lib_junc_venv / "lib").unlink()
 
 
+class TestSetupEnvCheckForceDoesNotReachRebuild(unittest.TestCase):
+    """The conflicting pair must never start a forced rebuild."""
+
+    def test_conflict_never_calls_force_rebuild_helpers(self) -> None:
+        module = _load_setup_env()
+        for argv in (["--check", "--force"], ["--force", "--check"]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with mock.patch.object(module, "check_venv", return_value=True) as chk, \
+                        mock.patch.object(module, "create_venv") as create, \
+                        redirect_stderr(err), redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        module.main(argv)
+                self.assertEqual(ctx.exception.code, 2, err.getvalue())
+                chk.assert_not_called()
+                create.assert_not_called()
+
+    def test_conflict_message_is_not_a_traceback(self) -> None:
+        module = _load_setup_env()
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                module.main(["--check", "--force"])
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertIn("cannot be used together", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

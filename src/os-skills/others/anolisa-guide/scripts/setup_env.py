@@ -414,6 +414,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--check", action="store_true", help="仅检查状态")
     parser.add_argument("--force", action="store_true", help="强制重建")
     args = parser.parse_args(argv)
+    if args.check and args.force:
+        parser.error("--check and --force cannot be used together")
 
     # 仅检查
     if args.check:
