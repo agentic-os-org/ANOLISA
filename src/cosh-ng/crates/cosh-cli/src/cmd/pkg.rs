@@ -28,11 +28,10 @@ pub enum PkgCommands {
     },
     /// Search for packages
     ///
-    /// For a plain term or a glob, apt matches the whole package name.
-    /// For a plain term, dnf matches substrings in names and summaries.
+    /// apt and dnf match the whole package name against the term or glob.
     ///
-    /// On both backends, use a quoted glob such as 'bash*' for a prefix
-    /// or '*bash*' for a substring.
+    /// Use a quoted glob such as 'bash*' for a prefix or '*bash*' for a
+    /// substring.
     Search {
         /// Search term or glob pattern
         query: String,

@@ -30,12 +30,13 @@ On apt, if a package is in the cache but is not installed, `cosh-cli pkg remove 
 
 ## Search
 
-For a plain term such as `bash-compl`, apt requires an exact package name.
-It also matches glob patterns against the whole name.
-dnf searches for a plain term anywhere in package names and summaries.
-For example, `bash-compl` can find `bash-completion` on dnf.
+On apt and dnf, a plain term such as `bash` must equal the whole package name,
+and a glob pattern is matched against the whole name.
+`pkg search nginx` returns `nginx` and omits `nginx-mod-http`, `pcp-pmda-nginx`
+and packages that only mention the term in their summary.
+To find `bash-completion` from `bash-compl`, search for `'bash-compl*'` instead.
 
-On both backends, use `'bash*'` for a prefix and `'*bash*'` for a substring.
+Use `'bash*'` for a prefix and `'*bash*'` for a substring.
 Quote the glob so the shell passes it as one argument without expanding it.
 The query accepts package-name characters and the glob characters `*`, `?`, `[` and `]`.
 

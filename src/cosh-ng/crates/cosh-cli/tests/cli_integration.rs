@@ -291,8 +291,7 @@ fn test_pkg_search_help_explains_backend_matching() {
         .unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("apt matches the whole package name"));
-    assert!(stdout.contains("dnf matches substrings"));
+    assert!(stdout.contains("apt and dnf match the whole package name"));
     assert!(stdout.contains("'bash*'"));
     assert!(stdout.contains("'*bash*'"));
 }
