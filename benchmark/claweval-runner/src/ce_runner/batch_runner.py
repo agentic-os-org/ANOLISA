@@ -282,9 +282,12 @@ def _run_batch(
             if os.path.isdir(task_path) and os.path.isfile(os.path.join(task_path, "task.yaml")):
                 task_dirs.append(task_path)
             else:
-                log(f"[WARNING] Task not found: {name}")
+                log(f"[ERROR] Task not found: {name}")
         if not task_dirs:
             log(f"No valid tasks found from {source_desc}.")
+            sys.exit(1)
+        if len(task_dirs) != len(task_names):
+            log(f"[ERROR] Incomplete task selection from {source_desc}.")
             sys.exit(1)
         log(f"Loaded {len(task_dirs)} tasks from {source_desc}")
     else:

@@ -181,7 +181,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--trials N` | 1 | 每任务试验次数(用于 pass@k) |
 | `--timeout N` | 600 | agent 超时(秒) |
 | `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像 |
-| `--tasks-file` | — | 任务 ID 文件(每行一个) |
+| `--tasks-file` | — | 精确任务目录名文件(每行一个) |
 | `--tasks-string` | — | 逗号分隔的精确任务名(与 --tasks-file 互斥) |
 | `--filter` | — | 对任务目录名做不区分大小写的子串匹配；忽略父目录路径 |
 | `--grade-parallel` | min(parallel,2) | LLM 裁判打分的并行 worker 数 |
@@ -195,6 +195,9 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 省略所有筛选参数可运行全部任务。指定 `--tasks-file`、`--tasks-string`、
 `--prefix`、`--filter`、`--tag` 或 `--range` 时，参数值必须包含至少一个
 非空白字符。使用 `--dry-run` 预览时也会检查。
+使用 `--tasks-file` 或 `--tasks-string` 时，指定的每个任务目录都必须包含
+`task.yaml`。如果目录或文件缺失，命令会列出对应的任务名并在环境初始化前
+报错退出，不会只运行或预览剩余的任务。
 
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
 是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
