@@ -372,6 +372,11 @@ agent failures, and missing success values are retried. A successful run means
 the agent completed and produced a patch; it does not mean the evaluator accepted
 that patch. `--retry-failed` and `--redo` are mutually exclusive.
 
+If the runner cannot list the results directory or one of its subdirectories,
+resume stops before preparing the agent. Restore access and retry rather than
+rerunning a saved success. A missing results directory is normal on the first
+run. Individual unreadable or malformed result files are still skipped.
+
 ## Agent Adapters
 
 ### `cosh`
