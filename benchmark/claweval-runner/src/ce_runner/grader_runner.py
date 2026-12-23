@@ -35,7 +35,9 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import math
 import os
+import re
 import stat
 import sys
 from contextlib import contextmanager
@@ -180,7 +182,7 @@ class _TrialJudge:
         self._requires_reference = requires_reference
         self.failed_method: str | None = None
         self.in_evaluation = False
-        self.incomplete_reply = False
+        self.reply_error: str | None = None
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self._judge, name)
@@ -189,7 +191,7 @@ class _TrialJudge:
 
         def checked(*args: Any, **kwargs: Any) -> Any:
             self.in_evaluation = True
-            self.incomplete_reply = False
+            self.reply_error = None
             try:
                 if name == "evaluate_visual" and self._requires_reference:
                     refs = kwargs.get(
@@ -208,11 +210,33 @@ class _TrialJudge:
                 self.in_evaluation = False
             # The pinned judge falls through after its last retry. A real
             # zero score still has a result object and must be published.
-            if result is None or self.incomplete_reply:
+            if self.reply_error:
+                self.failed_method = f"{name} ({self.reply_error})"
+            elif result is None:
                 self.failed_method = name
             return result
 
         return checked
+
+
+def _nonfinite_judge_score(choice: Any) -> bool:
+    """Check the score before the pinned judge clamps NaN and infinity to 0 or 1."""
+    content = getattr(getattr(choice, "message", None), "content", None)
+    if not isinstance(content, str):
+        return False
+    # evaluate, evaluate_actions and evaluate_visual read the first flat
+    # JSON object, including when it is wrapped in Markdown or prose.
+    match = re.search(r"\{[^{}]*\}", content)
+    if not match:
+        return False
+    try:
+        score = json.loads(match.group())["score"]
+        return not math.isfinite(float(score))
+    except OverflowError:
+        return True
+    except (KeyError, TypeError, ValueError):
+        # Leave malformed replies and the judge's fallback parser alone.
+        return False
 
 
 @contextmanager
@@ -252,7 +276,11 @@ def _track_completions(judge: _TrialJudge | None):
         incomplete = reason in ("length", "content_filter")
         if judge.in_evaluation:
             # Only the last attempt of this evaluation supplies its verdict.
-            judge.incomplete_reply = incomplete
+            judge.reply_error = None
+            if incomplete:
+                judge.reply_error = "incomplete reply"
+            elif choices and _nonfinite_judge_score(choices[0]):
+                judge.reply_error = "non-finite score"
         elif incomplete:
             # Direct client calls have no enclosing retry boundary.
             judge.failed_method = "chat.completions.create"

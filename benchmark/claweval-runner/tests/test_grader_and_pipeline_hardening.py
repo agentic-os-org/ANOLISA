@@ -1188,3 +1188,59 @@ def test_regrade_does_not_guess_legacy_snapshot_id(
     assert "env_snapshot_id" not in json.loads(
         sample_trace.read_bytes().splitlines()[0]
     )
+
+
+@pytest.mark.parametrize("method", ["evaluate", "evaluate_actions", "evaluate_visual"])
+@pytest.mark.parametrize("raw", ['"NaN"', '"Infinity"', '-Infinity', '1e400', '"-1e400"'])
+def test_nonfinite_verdict_cannot_replace_a_grade(
+    grader_env, sample_trace, monkeypatch, method, raw
+):
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    replies = iter([raw, "1"])
+
+    def create():
+        content = '{"score": ' + next(replies) + ', "reasoning": "fixture"}'
+        choice = SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=content))
+        return SimpleNamespace(choices=[choice])
+
+    def evaluate(self):
+        reply = self.client.chat.completions.create()
+        value = json.loads(reply.choices[0].message.content)["score"]
+        # The pinned judge clamps the result before returning it to the task.
+        return SimpleNamespace(score=max(0.0, min(1.0, float(value))))
+
+    completions = SimpleNamespace(create=create)
+    monkeypatch.setattr(
+        module.LLMJudge, "client", SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+        raising=False,
+    )
+    monkeypatch.setattr(module.LLMJudge, method, evaluate, raising=False)
+
+    def grade(*args, judge, **kwargs):
+        getattr(judge, method)()
+        getattr(judge, method)()  # A later dimension must not erase the failure.
+        return grader_env.scores
+
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade))
+    with pytest.raises(RuntimeError, match=method + ".*non-finite score"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert sample_trace.read_bytes() == saved
+    assert completions.create is create
+
+
+@pytest.mark.parametrize(
+    "content, invalid",
+    [
+        ('```json\n{"score": "NaN", "reasoning": "unknown"}\n```', True),
+        ('Verdict: {"score": 1e400, "reasoning": "overflow"}', True),
+        ('{"score": 0, "reasoning": "Infinity"}', False),
+        ('{"score": "0.75", "reasoning": "NaN"}', False),
+        ('{"score": 1, "reasoning": "ok"}', False),
+        ('{"other": "NaN"}', False),
+    ],
+)
+def test_raw_verdict_checks_only_the_selected_score(grader_env, content, invalid):
+    choice = SimpleNamespace(message=SimpleNamespace(content=content))
+    assert grader_env.module._nonfinite_judge_score(choice) is invalid
