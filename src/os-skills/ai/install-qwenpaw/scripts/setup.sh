@@ -133,10 +133,12 @@ else
   export PATH="$HOME/.qwenpaw/bin:$PATH"
   # 写入 bashrc（如果还没有的话）
   if ! grep -qF -- '.qwenpaw/bin' "$HOME/.bashrc" 2>/dev/null; then
-    if [ -s "$HOME/.bashrc" ] && [ -n "$(tail -c 1 "$HOME/.bashrc")" ]; then
-      printf '\n' >> "$HOME/.bashrc"
+    # A read-only ~/.bashrc must not abort the remaining steps under set -e.
+    if ! { { [ ! -s "$HOME/.bashrc" ] || [ -z "$(tail -c 1 "$HOME/.bashrc")" ] ||
+             printf '\n' >> "$HOME/.bashrc"; } &&
+           printf '%s\n' 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"; } 2>/dev/null; then
+      echo '  警告: 无法写入 ~/.bashrc，请手动添加: export PATH="$HOME/.qwenpaw/bin:$PATH"' >&2
     fi
-    printf '%s\n' 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"
   fi
   echo "  安装完成: $(qwenpaw --version 2>/dev/null || echo '请重新打开终端')"
 fi
