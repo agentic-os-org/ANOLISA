@@ -273,8 +273,23 @@ describe("PluginConfigManager", () => {
       );
       expect(warnSpy.mock.calls[0][0]).toContain("42");
       expect(warnSpy.mock.calls[0][0]).toContain('"bad":true');
+      expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining("cron jobs may still be active"));
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { schedules: ["0 * * * *\n", "bad"] },
+    { schedules: "bad" as unknown as string[] },
+  ])("warns about existing jobs when the configured schedules are unusable: %j", ({ schedules }) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const mgr = new PluginConfigManager({ cronSchedules: schedules });
+      expect(mgr.getConfig().cronSchedules).toEqual([]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cron jobs may still be active"));
+    } finally {
+      warn.mockRestore();
     }
   });
 

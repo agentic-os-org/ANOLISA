@@ -136,6 +136,20 @@ describe("OpenClaw cron lock diagnostics surfaced through handlers and hooks", (
       warnSpy.mockRestore();
     });
 
+    it("keeps the lock diagnostic and warns that removal will not be retried", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("read-only file system"), { code: "EROFS" });
+      });
+
+      const r = await handleConfig("update", "cronSchedules", "set []");
+
+      expect(r.text).toContain("EROFS: read-only file system");
+      expect(r.text).toContain("cron jobs may still be active");
+      expect(r.text).toContain("does not retry removal");
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+    });
+
     it("keeps crontab-command failure warning distinct from lock failure on cronSchedules update", async () => {
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
       mockRunCrontab.mockResolvedValue({ exitCode: 2, stdout: "", stderr: "crontab error" });

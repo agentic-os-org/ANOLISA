@@ -12,7 +12,7 @@ import {
   pluginState, UNAVAILABLE_MSG, defaultWorkspaceError, cwdInsideWorkspace,
   cwdInsideWorkspaceReason, workspaceRegistrationPath, rememberRollback, beginWorkspaceSetup,
 } from "./state.js";
-import { parseWorkspaceCleanupJson } from "./config.js";
+import { parseWorkspaceCleanupJson, STALE_CRON_WARNING } from "./config.js";
 import { persistConfig } from "./persist.js";
 import { CrontabManager, parseSchedulesUpdate, type CronSyncDiagnostics } from "./cron.js";
 
@@ -655,12 +655,14 @@ export async function handleConfig(
       }
       const diagnostics: CronSyncDiagnostics = {};
       if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules, undefined, { diagnostics }))) {
-        if (diagnostics.lockError) {
-          warnings += `\n\nWARNING: Failed to sync crontab due to cron lock failure: ${diagnostics.lockError.message} ` +
-            "Config saved, but cron snapshots will not run until the lock issue is resolved.";
-        } else {
-          warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
-            "Config saved but cron snapshots will not run until next session start or manual retry.";
+        const reason = diagnostics.lockError
+          ? `due to cron lock failure: ${diagnostics.lockError.message}`
+          : "after 3 attempts.";
+        warnings += `\n\nWARNING: Failed to sync crontab ${reason} ${STALE_CRON_WARNING}`;
+        if (parsed.schedules.length === 0) {
+          warnings += " Session start does not retry removal when no schedules are configured.";
+        } else if (!diagnostics.lockError) {
+          warnings += " Apply the new schedules with a manual retry.";
         }
       }
       return {

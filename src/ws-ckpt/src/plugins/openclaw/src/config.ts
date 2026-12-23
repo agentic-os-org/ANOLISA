@@ -8,6 +8,9 @@
 import type { PluginConfig } from "./types.js";
 import { dedupeCronSchedules, trimCronPadding, validateCronExpr } from "./cron.js";
 
+export const STALE_CRON_WARNING =
+  "Previously installed cron jobs may still be active. Check crontab -l before removing any jobs.";
+
 /**
  * Outcome of extracting per-ws effective auto-cleanup state from a
  * `ws-ckpt config --format json` payload. Keeps the three "no value" cases
@@ -148,11 +151,15 @@ export class PluginConfigManager {
       }
       if (skipped.length > 0) {
         console.warn(`[ws-ckpt] Ignoring invalid cron expression(s): ${JSON.stringify(skipped)}`);
+        if (valid.length === 0) {
+          console.warn(`[ws-ckpt] No valid schedules remain. ${STALE_CRON_WARNING}`);
+        }
       }
       this.config.cronSchedules = dedupeCronSchedules(valid);
     } else if (this.config.cronSchedules !== undefined) {
       const actualType = this.config.cronSchedules === null ? "null" : typeof this.config.cronSchedules;
       console.warn(`[ws-ckpt] Ignoring non-array cronSchedules (got ${actualType})`);
+      console.warn(`[ws-ckpt] ${STALE_CRON_WARNING}`);
       this.config.cronSchedules = [];
     }
   }
