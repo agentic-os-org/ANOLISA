@@ -332,6 +332,30 @@ def test_load_resume_state_retry_failed_preserves_low_score_and_retries_errors(t
     assert pending == {"T001": [2], "T002": [2], "T003": [1, 2]}
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("error", [[], {"reason": "timeout"}, False, 1])
+def test_resume_rejects_non_text_trial_errors(
+    tmp_path: Path, legacy: bool, error: Any
+) -> None:
+    entry = _trial_entry("T001", 1)
+    entry["trial"]["error"] = error
+    if legacy:
+        path = tmp_path / "batch_results.json"
+        payload = [{"task_id": "T001", "trials": [entry["trial"]]}]
+    else:
+        path = tmp_path / "batch_checkpoint.json"
+        payload = {
+            "schema_version": batch_resume.CHECKPOINT_SCHEMA_VERSION,
+            "trials_per_task": 1,
+            "entries": [entry],
+        }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="'error' for task 'T001'") as exc:
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1, retry_failed=True)
+    assert path.name in str(exc.value)
+
+
 def test_load_resume_state_falls_back_to_legacy_batch_results_json(tmp_path: Path) -> None:
     legacy_results = [
         {
