@@ -237,13 +237,16 @@ fn custom_step(
     if providers.contains_key(&provider) {
         return Err(deployment_error(id, "command Provider ID already exists"));
     }
-    providers.insert(
-        provider.clone(),
-        json!({
-            "transport": {"type":"stdio", "location":"agent", "argv":argv},
-            "timeout_ms":1000, "max_output_bytes":32,
-        }),
-    );
+    let mut command = json!({
+        "transport": {"type":"stdio", "location":"agent", "argv":argv},
+        "timeout_ms":row.get("timeout_ms").cloned().unwrap_or_else(|| json!(1000)),
+        "max_output_bytes":crate::MAX_BOOLEAN_BYTES,
+    });
+    if let Some(reply) = row.get("reply") {
+        command["reply"] = reply.clone();
+        command["max_output_bytes"] = json!(crate::MAX_DECISION_BYTES);
+    }
+    providers.insert(provider.clone(), command);
     let default_effect = if row["mode"] == "enforce" && event == "tool.before" {
         "block"
     } else {

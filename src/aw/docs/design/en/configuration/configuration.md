@@ -50,7 +50,9 @@ inputs and are not inferred from capability names.
 An omitted Provider `protocol` selects the invoke-only `aw-hook/v1alpha1`
 contract. Its step omits `operation` or sets `invoke`, declares matched `effects`
 and may declare `reason_code`. The command receives the normalized event and
-returns one JSON boolean. Hook `config` is omitted or empty. The Host locally
+returns one JSON boolean by default. Hook `config` is omitted or empty.
+The short policy compiler copies an explicit `reply: decision` to the command Provider
+and sets the corresponding [output limit](../../../../../../docs/developer-guide/en/aw/configuration.md#command-hook-replies). The Host locally
 admits effects against Adapter capabilities without executing discovery or
 private-validation methods. True projects all configured step effects, false
 projects none; execution and decoding errors retain the step's failure action.

@@ -621,12 +621,12 @@ impl<'a> Event<'a> {
                                 Ok(request)
                             }
                         };
+                        let reason_code = match &step.execution {
+                            StepExecution::Hook { reason_code, .. } => reason_code.as_deref(),
+                            _ => None,
+                        };
                         let Exchange { record, result } =
-                            if let StepExecution::Hook { reason_code, .. } = &step.execution {
-                                transport.hook(record, build, reason_code.as_deref())
-                            } else {
-                                transport.exchange(record, build)
-                            };
+                            transport.exchange_with_reason(record, build, reason_code);
                         let result = result.and_then(|reply| match reply {
                             Reply::Invocation(mut outcome) => {
                                 if let Some(trace) = &mut trace {

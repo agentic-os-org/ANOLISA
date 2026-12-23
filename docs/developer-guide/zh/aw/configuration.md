@@ -30,13 +30,15 @@ providers:
 ```
 
 - 按已安装 Provider ID 声明能力；`providers: {}` 表示不启用任何 Provider 能力。
-- 可选 `hooks` 字段用于在指定事件追加本地布尔命令（绝对路径）或已绑定 Provider 操作（`tools: ["*"]` 匹配全部工具）：
+- 可选 `hooks` 字段用于在指定事件追加本地命令（绝对路径）或已绑定 Provider 操作（`tools: ["*"]` 匹配全部工具）：
 
 ```yaml
 hooks:
   tool.before:
     - id: check-shell
       command: ["/opt/hooks/check-shell"]
+      reply: decision
+      timeout_ms: 1500
       effect: block
       reason_code: shell_denied
       tools: [shell]
@@ -90,11 +92,12 @@ hooks:
 | `daemon.limits` | 常驻并发上限；见[服务并发预算](deployment/lifecycle.md#服务并发预算) |
 | `agents.<id>.argv` | 非空程序及参数数组（不做 Shell 展开） |
 | `agents.<id>.qoder.sequential` | `adapter: qoder` 可选布尔值；将生成原生组标为顺序执行 |
-| `providers.<id>.protocol` | 默认 `aw-hook/v1alpha1`（布尔）；`aw-provider/v1alpha2`（结构化）；`native-hook/v1alpha1`（原生字节） |
+| `providers.<id>.protocol` | 默认 `aw-hook/v1alpha1`（命令）；`aw-provider/v1alpha2`（结构化）；`native-hook/v1alpha1`（原生字节） |
+| `providers.<id>.reply` | 仅 `aw-hook/v1alpha1` 接受 `decision`。省略此字段时，命令必须返回布尔值。 |
 | `providers.<id>.transport` | `{type: stdio, location: agent, argv: [...]}` |
 | `providers.<id>.timeout_ms` | 单次调用正整数上限（受事件剩余预算共同约束） |
 | `providers.<id>.max_output_bytes` | stdout 正整数上限 |
-| `providers.<id>.config` | 结构化 Provider 必填私有 JSON 对象；原生 Hook 必填 `{}`；布尔 Hook 省略或 `{}` |
+| `providers.<id>.config` | 结构化 Provider 必填私有 JSON 对象；原生 Hook 必填 `{}`；命令 Hook 省略或 `{}` |
 | `providers.<id>.include_process_identity` | 设为 `true` 向该结构化 Provider 共享已核验的[根进程身份](providers/protocol.md#根进程身份)。省略时关闭。 |
 | `events.<name>.enabled` | 已声明事件必填布尔值（省略即关闭） |
 | `events.<name>.required` | 默认为 `false`。已关闭的事件不能设为必需。AW 按目标检查适用的已启用事件。该字段为 `true` 或任一适用步骤声明了 `assurance: enforce` 时，该事件为必需。 |
@@ -107,10 +110,10 @@ hooks:
 | `steps[].id`、`steps[].enabled` | 事件内唯一 ID；`enabled` 默认 `true` |
 | `steps[].provider` | 已声明 Provider ID，协议须匹配步骤形式 |
 | `steps[].match.tools` | 可选工具选择器数组，与事件选择器取交集 |
-| `steps[].operation` | 布尔 Hook 默认 `invoke`；结构化 Provider 必填操作名 |
+| `steps[].operation` | 命令 Hook 默认 `invoke`；结构化 Provider 必填操作名 |
 | `steps[].native` | `{}` 选择原生命令执行（与 `operation`、`effects` 互斥） |
 | `steps[].effects` | 非空去重效果列表（原生步骤省略） |
-| `steps[].reason_code` | 仅布尔 Hook 可选命中原因（1–128 位 `[A-Za-z0-9._-]`） |
+| `steps[].reason_code` | 仅命令 Hook 可选命中原因（1–128 位 `[A-Za-z0-9._-]`） |
 | `steps[].on_error` | `report`、`block` 或 `withhold_result`（受事件阶段约束） |
 
 上限说明：数值范围为 `1..4294967295`；Agent、Provider、单事件步骤及单命令参数均不超过 128 项；拒绝 NUL 字节；公共对象拒绝未知字段（仅 `providers.<id>.config` 允许私有字段）；已禁用步骤同样检查 Provider 引用与重复步骤 ID。
@@ -163,10 +166,26 @@ AW 允许元数据 manifest、声明式 Markdown 与 Agent `tools` 选择，拒�
 
 AW 在首个提示前强制设置 `skills.disableShellExecution: true`（已在 SDK `1.0.56` / Worker `1.1.78` 验证；直接 Query 与 `--reloadable` 拒绝此配置）。排空确认后自动删除快照；清理失败时排查并重启 worker。见[原生 Bash 命令消费者](agents/qoder-sdk.md#原生-bash-命令消费者)。
 
-## 缺省布尔 Hook
+<a id="缺省布尔-hook"></a>
 
-省略 `providers.<id>.protocol` 即选用 `aw-hook/v1alpha1`（`operation` 省略或为 `invoke`，无 `describe`/`validate_config`）。
-程序从 stdin 读取标准事件 JSON，以退出码 `0` 向 stdout 输出 `true` 或 `false`（上限 `32` 字节）。非零退出、超时或非法输出按 `on_error` 处置。见[自定义 Hook](providers/hooks.md)。
+## 命令 Hook 回复
+
+`aw/v1alpha2` 的 `hooks` 中，`command` 项使用 `aw-hook/v1alpha1`。只有命令项接受 `timeout_ms`（整数，范围为 1 至 55000，默认 1000）。事件截止时间仍然有效。在 `aw/v1alpha1` 中，省略 `providers.<id>.protocol` 并使用默认操作 `invoke`。AW 会跳过 `describe` 和 `validate_config`。
+
+从 stdin 读取一个规范化的 JSON 事件。默认情况下，命令必须以退出码 0 返回一个 JSON 布尔值。stdout 上限为 32 字节。空输出或非零退出触发 `on_error`。AW 不会将 stderr 交给调用方。
+
+要启用下表中的回复，请在短策略的 `command` 项或完整配置的 `providers.<id>` 下设置 `reply: decision`。stdout 上限增至 65536 字节。两种格式都遵守更低的 `max_output_bytes` 上限。表中的空输出可包含 ASCII 空白字符。
+
+| 退出码 | stdout | 效果 |
+| --- | --- | --- |
+| 0 | 空、`false` 或 `{"decision":"allow"}` | 无效果。原生检查仍然有效。 |
+| 0 | `true` | 应用已准入的效果。若步骤设置了原因码，则附上该码。 |
+| 0 | `{"decision":"block","reason":"Command denied","reason_code":"denied"}` | 请求阻断。两个原因字段均可省略。 |
+| 2 | 空 | 请求阻断。AW 去掉 UTF-8 stderr 首尾空白后，将剩余文本用作原因。stderr 上限为 65536 字节。 |
+
+只有 `block` 接受非空且非纯空白的字符串 `reason` 和覆盖默认值的 `reason_code`（1 至 128 个 `[A-Za-z0-9._-]` 字符）。AW 拒绝多余或重复的字段。短策略默认使用 Hook ID 作为原因码。`reason` 和退出码 2 的 stderr 只能包含可向调用方公开的文本。
+
+请求阻断须先准入 `block` 效果。对 `input.submit`，设置 `mode: enforce` 和 `effect: block`。对 `tool.before`，`enforce` 默认使用 `block`。观察步骤请求阻断、输出无效、其他退出码或超时都会触发 `on_error`。超时或取消时，AW 会终止命令进程组。参见[布尔 Hook 示例](providers/hooks.md)。
 
 ## 原生命令与运行支持
 

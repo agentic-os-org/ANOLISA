@@ -33,8 +33,12 @@ pub fn default_binding(config: &Path) -> PathBuf {
 
 /// Authoritative configuration shape, available to offline editor tooling.
 pub const SCHEMA: &str = include_str!("../schemas/configuration-v1alpha1.schema.json");
-/// Default command contract: one normalized event in, one JSON boolean out.
+/// Default command contract for a normalized event and a bounded decision.
 pub const HOOK_PROTOCOL: &str = "aw-hook/v1alpha1";
+/// Maximum stdout size in bytes for default boolean Hooks.
+pub const MAX_BOOLEAN_BYTES: usize = 32;
+/// Maximum stdout or denial message size in bytes for `reply: decision`.
+pub const MAX_DECISION_BYTES: usize = 64 * 1024;
 /// Structured Provider process protocol selected by desired configuration.
 pub const PROVIDER_PROTOCOL: &str = "aw-provider/v1alpha2";
 /// Maximum input and expanded JSON size in bytes.

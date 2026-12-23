@@ -531,10 +531,11 @@ publishes private endpoints and uses a new generation. It applies the
 Custom hooks default to `aw-hook/v1alpha1`, with `operation: invoke` omitted
 or explicit. The Host performs local admission and executes the configured
 command directly for an event, without discovery/private-validation processes.
-The command returns only a JSON boolean; the Host projects all step effects and
+The Host accepts [extended replies](../../../../../../docs/developer-guide/en/aw/configuration.md#command-hook-replies) only with an explicit `reply: decision`.
+By default, the command returns one JSON boolean. The Host projects all step effects and
 its optional reason code on true, and no effects on false. It retains correlation,
 shared budgets, once-only claims and ordinary immediate process-group cleanup.
-Boolean stdout is capped at 32 bytes. Nonzero exits, incomplete input, timeout,
+The default format caps stdout at 32 bytes. In this format, nonzero exits, incomplete input, timeout,
 oversized output and invalid booleans remain invocation failures. Package
 configuration generation now emits this form; explicitly versioned structured
 and native Providers retain their existing behavior.

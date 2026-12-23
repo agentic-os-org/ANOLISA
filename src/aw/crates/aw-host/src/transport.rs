@@ -1,8 +1,9 @@
 //! Execute one protocol exchange without assigning scheduling or policy authority.
 
-use crate::{CallRecord, Failure, NativeOutput, ProcessOutput, StepOutput};
-use aw_exec::{CleanupMode, CommandSpec, Limits};
-use aw_provider::{Protocol, Reply, Request};
+use crate::{CallRecord, Failure, NativeOutput, ProcessOutput, Provider, ProviderKind, StepOutput};
+use aw_config::MAX_DECISION_BYTES;
+use aw_exec::CleanupMode;
+use aw_provider::{Error::Invalid, Protocol, Reply, Request};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -20,8 +21,7 @@ pub(crate) use aw_exec::check_active as check;
 
 pub(crate) struct Transport<'a> {
     pub protocol: &'a Protocol,
-    pub command: &'a CommandSpec,
-    pub limits: Limits,
+    pub provider: &'a Provider,
     pub deadline: Instant,
     pub cancelled: &'a AtomicBool,
 }
@@ -39,15 +39,15 @@ impl Transport<'_> {
             let override_command = environment
                 .map(|environment| {
                     validate_native_environment(environment)?;
-                    let mut command = self.command.clone();
+                    let mut command = self.provider.command.clone();
                     command.environment = environment.clone();
                     Ok::<_, Failure>(command)
                 })
                 .transpose()?;
             let output = aw_exec::run(
-                override_command.as_ref().unwrap_or(self.command),
+                override_command.as_ref().unwrap_or(&self.provider.command),
                 input,
-                self.limits,
+                self.provider.limits,
                 self.deadline,
                 self.cancelled,
             )?;
@@ -75,23 +75,13 @@ impl Transport<'_> {
         record: CallRecord,
         build: impl FnOnce(u64) -> Result<Request, aw_provider::Error>,
     ) -> Exchange {
-        self.exchange_using(record, build, false, None)
+        self.exchange_with_reason(record, build, None)
     }
 
-    pub fn hook(
-        &self,
-        record: CallRecord,
-        build: impl FnOnce(u64) -> Result<Request, aw_provider::Error>,
-        reason_code: Option<&str>,
-    ) -> Exchange {
-        self.exchange_using(record, build, true, reason_code)
-    }
-
-    fn exchange_using(
+    pub fn exchange_with_reason(
         &self,
         mut record: CallRecord,
         build: impl FnOnce(u64) -> Result<Request, aw_provider::Error>,
-        boolean: bool,
         reason_code: Option<&str>,
     ) -> Exchange {
         let started = Instant::now();
@@ -101,26 +91,31 @@ impl Transport<'_> {
             let budget_ms =
                 remaining_millis(self.deadline.saturating_duration_since(Instant::now()))?;
             let request = build(budget_ms)?;
-            let input = request.wire_bytes(boolean)?;
+            let decision = self.provider.kind == ProviderKind::DecisionHook;
+            let hook = decision || self.provider.kind == ProviderKind::BooleanHook;
+            let input = request.wire_bytes(hook)?;
             check(self.deadline, self.cancelled)?;
-            let cleanup = if boolean {
+            let cleanup = if hook {
                 CleanupMode::Immediate
             } else {
                 CleanupMode::Cooperative
             };
-            let mut limits = self.limits;
-            if boolean {
-                limits.stdout_bytes = limits.stdout_bytes.min(32);
-            }
             let output = aw_exec::run_observed(
-                self.command,
+                &self.provider.command,
                 &input,
-                limits,
+                self.provider.limits,
                 self.deadline,
                 self.cancelled,
                 cleanup,
                 || process_started = true,
-            )?;
+            )
+            .map_err(|error| match error {
+                // Oversized command replies follow the same policy as malformed JSON.
+                aw_exec::Error::OutputLimit { .. } if decision => {
+                    Failure::Protocol(Invalid("hook output limit exceeded"))
+                }
+                other => Failure::Transport(other),
+            })?;
             let version_mismatch = record.method == crate::Method::Describe
                 && output.stdout.is_empty()
                 && std::str::from_utf8(&output.stderr).is_ok_and(|stderr| {
@@ -128,14 +123,15 @@ impl Transport<'_> {
                         .trim_end()
                         .ends_with("invalid AW Provider contract: request schema mismatch")
                 });
-            record.process = Some(ProcessOutput {
+            let process = record.process.insert(ProcessOutput {
                 status: output.status,
                 stderr: output.stderr,
                 stdout_bytes: output.stdout.len(),
                 input_bytes_written: output.input_bytes_written,
             });
             check(self.deadline, self.cancelled)?;
-            if !output.status.success() {
+            let exit_block = decision && output.status.code() == Some(2);
+            if !output.status.success() && !exit_block {
                 if version_mismatch {
                     // Released Providers rejected unsupported versions before writing a response.
                     return Err(Failure::Protocol(aw_provider::Error::VersionMismatch));
@@ -145,22 +141,14 @@ impl Transport<'_> {
             if output.input_bytes_written != input.len() {
                 return Err(Failure::IncompleteInput);
             }
-            let response = if boolean {
-                let matched: bool = serde_json::from_slice(&output.stdout)
-                    .map_err(|_| aw_provider::Error::Invalid("expected one JSON boolean"))?;
-                let mut effects = Vec::new();
-                if matched {
-                    for effect in request.as_value()["allowed_effects"]
-                        .as_array()
-                        .ok_or(aw_provider::Error::Invalid("missing admitted hook effects"))?
-                    {
-                        let mut effect = json!({"type": effect});
-                        if let Some(reason_code) = reason_code {
-                            effect["reason_code"] = Value::String(reason_code.to_owned());
-                        }
-                        effects.push(effect);
-                    }
-                }
+            let response = if hook {
+                let effects = hook_effects(
+                    &request,
+                    &output.stdout,
+                    decision,
+                    exit_block.then_some(process.stderr.as_slice()),
+                    reason_code,
+                )?;
                 serde_json::to_vec(&json!({"api_version":aw_provider::VERSION,
                     "request_id":request.as_value()["request_id"],"status":"ok",
                     "input_digest":request.as_value()["input_digest"],"effects":effects}))
@@ -177,6 +165,74 @@ impl Transport<'_> {
         record.provider_execution_failed = process_started && result.is_err();
         Exchange { record, result }
     }
+}
+
+fn hook_effects(
+    request: &Request,
+    stdout: &[u8],
+    decision: bool,
+    block_stderr: Option<&[u8]>,
+    reason_code: Option<&str>,
+) -> Result<Vec<Value>, Failure> {
+    let allowed = request.as_value()["allowed_effects"]
+        .as_array()
+        .ok_or(Invalid("missing admitted hook effects"))?;
+    let effect = |kind: &Value| {
+        let mut effect = json!({"type":kind});
+        if let Some(code) = reason_code {
+            effect["reason_code"] = json!(code);
+        }
+        effect
+    };
+    let silent = stdout.iter().all(u8::is_ascii_whitespace);
+    let mut block = effect(&json!("block"));
+    if let Some(stderr) = block_stderr {
+        if !silent || stderr.len() > MAX_DECISION_BYTES {
+            return Err(Failure::Exit);
+        }
+        let text = std::str::from_utf8(stderr)
+            .map_err(|_| Failure::Exit)?
+            .trim();
+        if !text.is_empty() {
+            block["text"] = json!(text);
+        }
+    } else if decision && silent {
+        return Ok(vec![]);
+    } else {
+        let reply = if decision {
+            aw_provider::decode_json(stdout)?
+        } else {
+            Value::Bool(
+                serde_json::from_slice(stdout).map_err(|_| Invalid("expected one JSON boolean"))?,
+            )
+        };
+        match reply {
+            Value::Bool(false) => return Ok(vec![]),
+            Value::Bool(true) => return Ok(allowed.iter().map(effect).collect()),
+            Value::Object(mut fields) => {
+                match fields.remove("decision").as_ref().and_then(Value::as_str) {
+                    Some("allow") if fields.is_empty() => return Ok(vec![]),
+                    Some("block") => {}
+                    _ => return Err(Invalid("invalid command hook decision").into()),
+                }
+                if let Some(reason) = fields.remove("reason") {
+                    if !reason.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        return Err(Invalid("expected a nonempty block reason").into());
+                    }
+                    block["text"] = reason;
+                }
+                // Protocol::check_response validates the code and the admitted effects.
+                if let Some(code) = fields.remove("reason_code") {
+                    block["reason_code"] = code;
+                }
+                if !fields.is_empty() {
+                    return Err(Invalid("unknown command hook field").into());
+                }
+            }
+            _ => return Err(Invalid("expected a boolean or command hook decision").into()),
+        }
+    }
+    Ok(vec![block])
 }
 
 fn validate_native_environment(environment: &BTreeMap<OsString, OsString>) -> Result<(), Failure> {

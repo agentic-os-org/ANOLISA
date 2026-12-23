@@ -16,6 +16,7 @@ pub mod view;
 pub use approval_input::approval_input_matches;
 pub use gate::{EventGate, GateKind, MutationSlot};
 pub use identity::{IdentityContext, LinuxProcess, Provenance};
+pub use parsing::parse as decode_json;
 pub use protocol::{
     Description, Outcome, Protocol, ProviderEvidence, Reply, Request, ValidatedConfig,
 };
