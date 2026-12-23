@@ -192,6 +192,8 @@ harbor run \
 5. Feeds the results back to OpenClaw for the next iteration
 6. Stops when OpenClaw outputs `TASK_COMPLETE` or `OPENCLAW_MAX_ITERATIONS` is hit
 
+Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
+
 A successful CLI exit without a JSON reply on either stream stops the trial with an error. The no-output timeout still permits one retry. A valid reply with no command can still prompt another turn.
 
 A zero CLI exit code does not guarantee a successful turn. The external agent

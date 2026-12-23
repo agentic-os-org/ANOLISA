@@ -429,6 +429,9 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
 @pytest.mark.parametrize("intermediate", [
     "TASK_COMPLETE: false",
     "TASK_COMPLETE = FALSE",
+    '{"TASK_COMPLETE": 0}',
+    'TASK_COMPLETE: null',
+    'TASK_COMPLETE = no',
     "Do NOT say TASK_COMPLETE yet; I need to run step 2.",
     "The log contained `TASK_COMPLETE`. I still need to run step 2.",
     "The log contained `status:\nTASK_COMPLETE`. I still need to run step 2.",
