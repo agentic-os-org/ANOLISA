@@ -17,9 +17,10 @@ SKILL.md 指导:
 from __future__ import annotations
 
 import os
+import shutil
+import stat
 import subprocess
 import sys
-import shutil
 import time
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Tuple
@@ -70,9 +71,15 @@ def acquire_dir_lock(lock_dir: Path, timeout: Optional[float] = None) -> Tuple[O
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd, waited
         except BlockingIOError:
-            os.close(fd)
-        except Exception:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             raise
         if time.monotonic() >= deadline:
             return None, True
@@ -82,7 +89,7 @@ def acquire_dir_lock(lock_dir: Path, timeout: Optional[float] = None) -> Tuple[O
 
 def inherited_dir_lock_matches(lock_dir: Path, env_var: str = INHERITED_LOCK_FD_ENV) -> bool:
     raw = os.environ.get(env_var, "").strip()
-    if not raw.isdigit():
+    if not raw or not raw.isascii() or not raw.isdigit():
         return False
     target = _abspath_path(lock_dir)
     try:
@@ -101,10 +108,33 @@ def release_dir_lock(fd) -> None:
             os.close(fd)
 
 
+_JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or a Windows NTFS directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None:
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return False
+        return False
+    if os.name == "nt":
+        try:
+            return os.lstat(path).st_reparse_tag == _JUNCTION_REPARSE_TAG
+        except OSError:
+            return False
+    return False
+
+
 def _inspect_dir_path(path: Path) -> Tuple[bool, Optional[OSError]]:
     """Return (is_unsafe, stat_error) for a managed directory path, failing closed on OSError."""
     try:
-        return path.is_symlink() or (path.exists() and not path.is_dir()), None
+        return _is_link_or_junction(path) or (path.exists() and not path.is_dir()), None
     except OSError as exc:
         return True, exc
 
@@ -126,8 +156,8 @@ def _configure_stdio_utf8() -> None:
 
 
 def _remove_venv_entry(path: Path) -> None:
-    """Remove a venv file, symlink, or real directory without following symlinks."""
-    if path.is_symlink() or path.is_file():
+    """Remove a venv file, symlink/junction, or real directory without following links."""
+    if _is_link_or_junction(path) or path.is_file():
         path.unlink()
     elif path.exists():
         shutil.rmtree(path)
@@ -135,13 +165,13 @@ def _remove_venv_entry(path: Path) -> None:
 
 def _stage_existing_venv_backup(venv_dir: Path) -> Path | None:
     """Move an existing real venv directory aside before a forced rebuild."""
-    if venv_dir.is_symlink() or venv_dir.is_file():
+    if _is_link_or_junction(venv_dir) or venv_dir.is_file():
         venv_dir.unlink()
         return None
     if not venv_dir.exists():
         return None
     backup_dir = venv_dir.parent / f".{venv_dir.name}.backup.{os.getpid()}"
-    if backup_dir.is_symlink():
+    if _is_link_or_junction(backup_dir):
         raise OSError(f"refusing to use symlinked backup path: {backup_dir}")
     if backup_dir.exists():
         _remove_venv_entry(backup_dir)
@@ -158,13 +188,13 @@ def _restore_or_cleanup_failed_venv(
     """Remove partial rebuild output and restore any backed-up venv directory."""
     if clean_partial:
         try:
-            if venv_dir.is_symlink() or venv_dir.exists():
+            if _is_link_or_junction(venv_dir) or venv_dir.exists():
                 _remove_venv_entry(venv_dir)
         except OSError:
             return
     if backup_dir is not None:
         try:
-            if not backup_dir.is_symlink() and backup_dir.exists():
+            if not _is_link_or_junction(backup_dir) and backup_dir.exists():
                 os.replace(backup_dir, venv_dir)
         except OSError:
             pass
@@ -174,7 +204,7 @@ def _cleanup_venv_backup(backup_dir: Path | None) -> None:
     """Delete the temporary backup directory after a forced rebuild succeeds."""
     if backup_dir is not None:
         try:
-            if not backup_dir.is_symlink() and backup_dir.exists():
+            if not _is_link_or_junction(backup_dir) and backup_dir.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)
         except OSError:
             pass
@@ -183,7 +213,10 @@ def _cleanup_venv_backup(backup_dir: Path | None) -> None:
 def _has_safe_venv_dirs() -> bool:
     """Return True when VENV_DIR, its parent, and its bin subdirectory are real directories."""
     try:
-        return all(not p.is_symlink() and p.is_dir() for p in (VENV_DIR.parent, VENV_DIR, VENV_DIR / "bin"))
+        return all(
+            not _is_link_or_junction(p) and p.is_dir()
+            for p in (VENV_DIR.parent, VENV_DIR, VENV_DIR / "bin")
+        )
     except OSError:
         return False
 
@@ -191,20 +224,24 @@ def _has_safe_venv_dirs() -> bool:
 def _probe_unsafe_venv_subdirs(venv_dir: Path) -> bool:
     for name in VENV_MANAGED_SUBDIRS:
         subdir = venv_dir / name
-        if subdir.is_symlink():
-            if name == "lib64":
+        if _is_link_or_junction(subdir):
+            if name == "lib64" and subdir.is_symlink():
                 try:
                     target = os.readlink(str(subdir))
                 except OSError:
                     return True
                 lib_dir = venv_dir / "lib"
-                if target == "lib" and not lib_dir.is_symlink() and (not lib_dir.exists() or lib_dir.is_dir()):
+                if (
+                    target == "lib"
+                    and not _is_link_or_junction(lib_dir)
+                    and (not lib_dir.exists() or lib_dir.is_dir())
+                ):
                     continue
             return True
         if subdir.exists() and not subdir.is_dir():
             return True
     cfg_path = venv_dir / "pyvenv.cfg"
-    return cfg_path.is_symlink() or (cfg_path.exists() and cfg_path.is_dir())
+    return _is_link_or_junction(cfg_path) or (cfg_path.exists() and cfg_path.is_dir())
 
 
 def _has_unsafe_venv_subdirs(venv_dir: Path) -> bool:
@@ -407,56 +444,60 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
 def _run_locked_setup(args):
     backup_dir: Path | None = None
-    had_preexisting_entry = False
 
     # 强制重建
     if args.force:
+        clean_partial = True
         _ensure_safe_parent_dir(VENV_DIR.parent)
         if _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR):
             _report_error(f"缓存路径不安全: {CACHE_DIR}")
             sys.exit(1)
         try:
-            if VENV_DIR.is_symlink() or VENV_DIR.exists():
+            if _is_link_or_junction(VENV_DIR) or VENV_DIR.exists():
                 backup_dir = _stage_existing_venv_backup(VENV_DIR)
         except OSError as e:
             _report_error(f"无法清理旧虚拟环境: {e}")
             sys.exit(1)
     else:
         try:
-            had_preexisting_entry = VENV_DIR.is_symlink() or VENV_DIR.exists()
+            had_preexisting_entry = _is_link_or_junction(VENV_DIR) or VENV_DIR.exists()
         except OSError:
             had_preexisting_entry = True
+        clean_partial = not had_preexisting_entry
 
-    clean_partial = args.force or not had_preexisting_entry
-    # 检查是否已就绪
-    if check_venv():
+    ready_before_setup = False
+    failure_message: str | None = None
+    try:
+        # 检查是否已就绪
+        if check_venv():
+            ready_before_setup = True
+        else:
+            # 创建虚拟环境
+            print(f"[创建] {VENV_DIR}")
+            if not create_venv():
+                failure_message = "创建虚拟环境失败"
+            else:
+                # 安装依赖
+                print(f"[安装] {', '.join(DEPENDENCIES)}")
+                if not install_dependencies():
+                    failure_message = "安装依赖失败"
+                elif not check_venv():
+                    failure_message = "安装后无法导入虚拟环境依赖"
+    except BaseException:
+        _restore_or_cleanup_failed_venv(
+            VENV_DIR, backup_dir, clean_partial=clean_partial
+        )
+        raise
+
+    if ready_before_setup:
         _cleanup_venv_backup(backup_dir)
         print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
         sys.exit(0)
-
-    # 创建虚拟环境
-    print(f"[创建] {VENV_DIR}")
-    if not create_venv():
+    if failure_message is not None:
         _restore_or_cleanup_failed_venv(
             VENV_DIR, backup_dir, clean_partial=clean_partial
         )
-        _report_error("创建虚拟环境失败")
-        sys.exit(1)
-
-    # 安装依赖
-    print(f"[安装] {', '.join(DEPENDENCIES)}")
-    if not install_dependencies():
-        _restore_or_cleanup_failed_venv(
-            VENV_DIR, backup_dir, clean_partial=clean_partial
-        )
-        _report_error("安装依赖失败")
-        sys.exit(1)
-
-    if not check_venv():
-        _restore_or_cleanup_failed_venv(
-            VENV_DIR, backup_dir, clean_partial=clean_partial
-        )
-        _report_error("安装后无法导入虚拟环境依赖")
+        _report_error(failure_message)
         sys.exit(1)
 
     _cleanup_venv_backup(backup_dir)
