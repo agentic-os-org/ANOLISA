@@ -669,6 +669,74 @@ def _has_invalid_ipv4_host(value: str) -> bool:
     )
 
 
+_TIMEOUT_MAX_MS = 2147483647
+
+
+def _check_timeout(name: str, value) -> bool:
+    """Check the optional timeout in milliseconds as Node's setTimeout reads it."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        print(
+            f"ERROR: [{name}] timeout must be a number of milliseconds "
+            f"(got {type(value).__name__})",
+            file=sys.stderr,
+        )
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        print(f"ERROR: [{name}] timeout must be a finite number", file=sys.stderr)
+        return False
+    if value <= 0:
+        print(f"ERROR: [{name}] timeout must be greater than 0", file=sys.stderr)
+        return False
+    if value > _TIMEOUT_MAX_MS:
+        print(
+            f"ERROR: [{name}] timeout must not exceed {_TIMEOUT_MAX_MS}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def _check_tool_list(name: str, field: str, value) -> bool:
+    """Check includeTools/excludeTools as the string arrays the runtime uses."""
+    if not isinstance(value, list):
+        print(
+            f"ERROR: [{name}] {field} must be an array of strings "
+            f"(got {type(value).__name__})",
+            file=sys.stderr,
+        )
+        return False
+    ok = True
+    for index, tool in enumerate(value, 1):
+        if not isinstance(tool, str):
+            print(
+                f"ERROR: [{name}] {field} entry {index} must be a string "
+                f"(got {type(tool).__name__})",
+                file=sys.stderr,
+            )
+            ok = False
+    return ok
+
+
+def _check_optional_fields(name: str, cfg: dict) -> bool:
+    """Check the optional fields Copilot Shell reads for every transport."""
+    ok = True
+    timeout = cfg.get("timeout")
+    if timeout is not None and not _check_timeout(name, timeout):
+        ok = False
+    trust = cfg.get("trust")
+    if trust is not None and not isinstance(trust, bool):
+        print(
+            f"ERROR: [{name}] trust must be a boolean (got {type(trust).__name__})",
+            file=sys.stderr,
+        )
+        ok = False
+    for field in ("includeTools", "excludeTools"):
+        value = cfg.get(field)
+        if value is not None and not _check_tool_list(name, field, value):
+            ok = False
+    return ok
+
+
 def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
@@ -711,8 +779,8 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 print(f"ERROR: [{name}] args must not contain NUL", file=sys.stderr)
                 ok = False
             # Copilot Shell hands cwd to Node's spawn, which throws for any
-            # other type or a NUL. null and "" start in the current directory
-            # there, as when cwd is left out, so they stay valid.
+            # other type or a NUL and fails with ENOENT for "". null starts
+            # in the current directory there, as when cwd is left out.
             cwd = cfg.get("cwd")
             if cwd is not None and not isinstance(cwd, str):
                 print(
@@ -722,6 +790,13 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 ok = False
             elif isinstance(cwd, str) and "\x00" in cwd:
                 print(f"ERROR: [{name}] cwd must not contain NUL", file=sys.stderr)
+                ok = False
+            elif cwd == "":
+                print(
+                    f"ERROR: [{name}] cwd must not be empty; "
+                    "omit it to use the current directory",
+                    file=sys.stderr,
+                )
                 ok = False
         for field in has:
             value = cfg[field]
@@ -746,6 +821,9 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                     file=sys.stderr,
                 )
                 ok = False
+
+        if not _check_optional_fields(name, cfg):
+            ok = False
 
         if has in (["httpUrl"], ["url"]):
             headers = cfg.get("headers")

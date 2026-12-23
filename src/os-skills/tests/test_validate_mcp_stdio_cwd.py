@@ -23,14 +23,14 @@ INVALID = [
     ("float", 1.5, "cwd must be a string (got float)"),
     ("boolean", True, "cwd must be a string (got bool)"),
     ("nul", "private-dir\x00tail", "cwd must not contain NUL"),
+    ("empty", "", "cwd must not be empty; omit it to use the current directory"),
 ]
 
-# Omitted, null and "" all start in the current directory. The directory
+# Omitted and null start in the current directory. The directory
 # does not have to exist when the config is written.
 VALID = [
     ("omitted", None, False),
     ("null", None, True),
-    ("empty", "", True),
     ("relative", "./workspace", True),
     ("parent", "../shared", True),
     ("braced variable", "${PROJECT_ROOT}/tools", True),
