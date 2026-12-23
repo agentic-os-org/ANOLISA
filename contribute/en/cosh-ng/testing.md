@@ -80,9 +80,12 @@ scripts/run-test-gates.sh heavy        # selected ignored manual-grade cases
 ```
 
 `scripts/check-test-inventory.sh` enforces regression floors and ignored-test
-ceilings. `scripts/check-test-necessity.sh` checks whether a change that needs a
-test has one. `crates/cosh-shell/scripts/check-layout.sh` audits source and test
-placement. Do not lower these baselines in a feature or fix merely to pass CI.
+ceilings. `scripts/check-test-necessity.sh` checks that every Rust test has a
+rule in `scripts/test-necessity-registry.tsv` that says why it is kept. A
+pattern ending in `*` matches by prefix; any other pattern matches one test ID
+exactly and takes precedence. `crates/cosh-shell/scripts/check-layout.sh` audits
+source and test placement. Do not lower these baselines in a feature or fix
+merely to pass CI.
 
 ## Broader local gates
 
