@@ -500,6 +500,9 @@ per-case summaries, and detailed metric CSVs. It can also use `run_metadata.json
 and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
+Files named `<id>.trajectory.jsonl` are trajectory sidecars, not session
+transcripts. They neither contribute usage nor make a SQLite-only profile
+readable by the JSONL collector.
 
 If multiple paths point to the same OpenClaw profile directory, collection
 reads it once per invocation. Distinct profile directories still count

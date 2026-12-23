@@ -19,7 +19,9 @@ import shutil
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from swe_runner.cli import app
 from swe_runner.trace_extraction.helpers import ExtractionError
 from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces
 
@@ -125,3 +127,44 @@ def test_sqlite_only_root_keeps_the_existing_diagnostic(tmp_path: Path) -> None:
 
     with pytest.raises(ExtractionError, match="Use the SQLite reader instead"):
         iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_trajectory_is_not_a_second_session(tmp_path: Path, explicit: bool) -> None:
+    profile = _jsonl_profile(tmp_path, "case-a")
+    sessions = profile / "agents/case-a/sessions"
+    transcript = (sessions / "session.jsonl").rename(sessions / "trajectory-run.jsonl")
+    # Even message-shaped records in a trajectory must not add billed turns.
+    shutil.copyfile(transcript, sessions / "trajectory-run.trajectory.jsonl")
+    traces = iter_openclaw_jsonl_traces(
+        profiles_root=None if explicit else tmp_path,
+        profile_dirs=[profile] if explicit else None,
+        start_ns=0,
+        end_ns=2,
+    )
+    assert [Path(trace["session_file"]) for trace in traces] == [transcript]
+    assert sum(trace["total_input_tokens"] for trace in traces) == 10
+
+
+def test_trajectory_does_not_hide_sqlite_or_replace_previous_export(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    output = tmp_path / "output"
+    _jsonl_profile(profiles, "case-a")
+    profile = _jsonl_profile(profiles, "case-b")
+    args = ["analyze-traces", "--start", "0", "--openclaw-profiles-dir", str(profiles), "--output", str(output)]
+    runner = CliRunner()
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, first.output
+
+    def artifacts() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in output.rglob("*") if p.suffix in {".csv", ".json"}}
+
+    saved = artifacts()
+    assert any(p.name == "case-b.csv" for p in saved)
+    _sqlite_profile(profiles, "case-b")
+    sessions = profile / "agents/case-b/sessions"
+    (sessions / "session.jsonl").unlink()
+    (sessions / "session.trajectory.jsonl").write_text('{"type":"trajectory"}\n', encoding="utf-8")
+    rerun = runner.invoke(app, args)
+    assert rerun.exit_code == 1 and "SQLite" in rerun.output
+    assert artifacts() == saved
