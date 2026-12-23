@@ -62,7 +62,33 @@ def read_predictions(path):
     return doc, hashlib.sha256(raw).hexdigest()
 
 
-def verified_score(root, repeat, arm, selected, predictions_hash=None):
+def submitted_task_ids(doc):
+    if isinstance(doc, dict):
+        ids = set()
+        for key, value in doc.items():
+            if (
+                isinstance(value, dict)
+                and isinstance(value.get("instance_id"), str)
+                and value["instance_id"]
+            ):
+                ids.add(value["instance_id"])
+            elif isinstance(key, str) and key:
+                ids.add(key)
+        return ids
+    if isinstance(doc, list):
+        return {
+            item["instance_id"]
+            for item in doc
+            if isinstance(item, dict)
+            and isinstance(item.get("instance_id"), str)
+            and item["instance_id"]
+        }
+    return None
+
+
+def verified_score(
+    root, repeat, arm, selected, predictions_hash=None, submitted_ids=None
+):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
     predictions = arm / "run" / "preds.json"
@@ -88,17 +114,22 @@ def verified_score(root, repeat, arm, selected, predictions_hash=None):
         or not set(resolved) <= selected
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
-    error_ids = report.get("error_ids")
-    if error_ids is not None:
-        if (
-            not isinstance(error_ids, list)
-            or not all(isinstance(iid, str) and iid for iid in error_ids)
-            or len(set(error_ids)) != len(error_ids)
-            or not set(error_ids) <= selected
-        ):
-            raise ReportError("L4 评分任务与选定任务集不一致")
+    error_ids = report.get("error_ids", [])
+    if (
+        not isinstance(error_ids, list)
+        or not all(isinstance(iid, str) and iid for iid in error_ids)
+        or len(set(error_ids)) != len(error_ids)
+    ):
+        raise ReportError("L4 评分报告 error_ids 格式错误")
+    if not set(error_ids) <= selected:
+        raise ReportError("L4 评分报告 error_ids 与选定任务集不一致")
+    if set(error_ids) & set(resolved):
+        raise ReportError("L4 评分报告 resolved_ids 与 error_ids 冲突")
+    if submitted_ids is None:
         if error_ids:
             return None
+    elif set(error_ids) & submitted_ids:
+        return None
     return sorted(resolved)
 
 
@@ -203,7 +234,10 @@ def load(path, input_index=1):
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
                 prediction_doc, predictions_hash = read_predictions(preds)
-                resolved_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                submitted_ids = submitted_task_ids(prediction_doc)
+                resolved_ids = verified_score(
+                    root, repeat, arm, selected, predictions_hash, submitted_ids
+                )
                 resolved = len(resolved_ids) if resolved_ids is not None else None
                 submitted = len(prediction_doc) if preds.is_file() or finished else None
                 no_predictions = finished and submitted == 0
