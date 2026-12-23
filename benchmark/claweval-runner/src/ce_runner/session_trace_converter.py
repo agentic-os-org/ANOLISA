@@ -84,11 +84,14 @@ class _PendingCalls:
         self.completed: set[str] = set()
         self.overlapping = False
 
-    def add(self, call: dict[str, Any]) -> None:
+    def add(self, call: dict[str, Any], source_timestamp: str) -> None:
         self.overlapping = bool(self.by_name)
+        # Decide reuse at call time, before a pending sibling can finish.
+        if self.completed:
+            call["reused_at"] = _event_time(source_timestamp)
         self.by_name.setdefault(call["name"], []).append(call)
 
-    def take(self, name: object) -> dict[str, Any] | None:
+    def take(self, name: object, reply_timestamp: str) -> dict[str, Any] | None:
         if not self.by_name:
             return None
         if not self.overlapping:
@@ -111,6 +114,13 @@ class _PendingCalls:
         matches = self.by_name.get(name)
         if not matches or len(matches) != 1:
             return None
+        # A replay can match both the ID and the tool name. Compare only
+        # recorded times, never the fallback clock used in the output.
+        start = matches[0].get("reused_at")
+        if start is not None:
+            end = _event_time(reply_timestamp)
+            if end is not None and end < start:
+                return None
         del self.by_name[name]
         self.completed.add(name)
         return matches[0]
@@ -616,7 +626,8 @@ def convert_session_to_trace(
         msg = event.get("message", {})
         role = msg.get("role")
         content = msg.get("content", [])
-        timestamp = normalize_timestamp(_session_timestamp(event) or now_iso())
+        source_timestamp = _session_timestamp(event)
+        timestamp = normalize_timestamp(source_timestamp or now_iso())
 
         if role == "user":
             # Convert user message
@@ -693,7 +704,8 @@ def convert_session_to_trace(
                             "input": tool_input,
                             "timestamp": timestamp,
                             "response_status": 500,  # Unanswered calls count as failures.
-                        }
+                        },
+                        source_timestamp,
                     )
 
                 elif btype == "thinking":
@@ -731,7 +743,11 @@ def convert_session_to_trace(
             # Convert tool result to tool_result block in a user message
             tool_call_id = msg.get("toolCallId", "")
             pending = tool_call_map.get(tool_call_id)
-            tc_info = pending.take(msg.get("toolName", "")) if pending else None
+            tc_info = (
+                pending.take(msg.get("toolName", ""), source_timestamp)
+                if pending
+                else None
+            )
             call_name = tc_info["name"] if tc_info else ""
             mock_error = _mock_error_status(msg.get("details"), call_name)
             is_error = msg.get("isError", False) or mock_error is not None

@@ -172,7 +172,9 @@ def test_orphan_cannot_displace_an_existing_match(tmp_path: Path) -> None:
     assert dispatch["response_body"] == "actual"
 
 
-@pytest.mark.parametrize("order", ["list-first", "read-first", "missing", "duplicate"])
+@pytest.mark.parametrize(
+    "order", ["list-first", "read-first", "missing", "duplicate", "clock-skew"]
+)
 def test_overlapping_id_keeps_each_tools_result(tmp_path: Path, order: str) -> None:
     calls = [
         {"type": "toolCall", "id": "shared", "name": name, "arguments": {"n": i}}
@@ -197,8 +199,10 @@ def test_overlapping_id_keeps_each_tools_result(tmp_path: Path, order: str) -> N
         "read-first": [read, listing],
         "missing": [listing],
         "duplicate": [listing, listing, read],
+        "clock-skew": [listing, read],
     }[order]
-    rows = [_message("assistant", calls, 0), *replies]
+    # Finishing the first call cannot turn its pending sibling into a new use.
+    rows = [_message("assistant", calls, 3 if order == "clock-skew" else 0), *replies]
     expected = {
         "list": ({"n": 0}, 200, "inbox"),
         "lookup": ({"n": 1}, 503, "unavailable"),
@@ -283,6 +287,66 @@ def test_late_reply_after_sequential_id_reuse(
         for e in events
         if e["type"] == "tool_dispatch"
     ] == [("list", 200, "inbox"), ("lookup", status, body)]
+
+
+@pytest.mark.parametrize(
+    "outcome, status, body",
+    [("success", 200, "second"), ("error", 500, "unavailable"), ("missing", 500, "")],
+)
+def test_replayed_result_predating_same_tool_reuse(
+    tmp_path: Path, outcome: str, status: int, body: str
+) -> None:
+    call = {
+        "type": "toolCall",
+        "id": "x",
+        "name": "lookup",
+        "arguments": {"account": 1},
+    }
+    old = _message("toolResult", [{"type": "text", "text": "first"}], 1)
+    old["message"].update(toolCallId="x", toolName="lookup")
+    # The replay predates the new request by less than a microsecond.
+    old["timestamp"] = "2026-01-01T10:00:01.0000001Z"
+    request = _message("assistant", [dict(call, arguments={"account": 2})], 2)
+    request.pop("timestamp")
+    request["message"]["timestamp"] = "2026-01-01T05:00:01.0000002-05:00"
+    rows = [_message("assistant", [call], 0), old, request, old]
+    if outcome != "missing":
+        reply = _message("toolResult", [{"type": "text", "text": body}], 3)
+        reply["message"].update(
+            toolCallId="x", toolName="lookup", isError=outcome == "error"
+        )
+        rows.append(reply)
+
+    events, _ = _convert(tmp_path, rows)
+    assert len([e for e in events if e["type"] == "message"]) == len(rows)
+    assert [
+        (e["request_body"]["account"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [(1, 200, "first"), (2, status, body)]
+
+
+@pytest.mark.parametrize("missing", [None, "call", "reply"])
+def test_reused_id_keeps_file_order_for_tied_or_missing_times(
+    tmp_path: Path, missing: str | None
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    old = _message("toolResult", [{"type": "text", "text": "first"}], 1)
+    request = _message("assistant", [call], 2)
+    reply = _message("toolResult", [{"type": "text", "text": "second"}], 2)
+    for result in (old, reply):
+        result["message"]["toolCallId"] = "x"
+    if missing == "call":
+        request.pop("timestamp")
+    elif missing == "reply":
+        reply.pop("timestamp")
+    events, _ = _convert(
+        tmp_path, [_message("assistant", [call], 0), old, request, reply]
+    )
+    assert [e["response_body"] for e in events if e["type"] == "tool_dispatch"] == [
+        "first",
+        "second",
+    ]
 
 
 def test_late_reply_does_not_block_same_tool_reuse(tmp_path: Path) -> None:

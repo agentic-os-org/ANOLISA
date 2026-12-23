@@ -370,7 +370,10 @@ to count toward its dispatch. Ambiguous replies remain in the conversation
 without crediting an attempt. Once all calls for that ID finish, the ID
 can be reused without a tool name in the reply. If a late reply explicitly
 names a previous tool for that ID, it stays in the conversation but cannot
-answer a different tool that now uses the ID.
+answer a different tool that now uses the ID. If a new call reuses the ID
+of a completed call, a reply timestamped before the new request cannot
+answer it, even for the same tool. If the times are equal or unavailable,
+the existing matching rules still apply.
 
 For each converted trial, `batch_results.json` retains the input and output token
 counts recorded in the trace, including measured zeros. A failed regrade does
