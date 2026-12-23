@@ -210,12 +210,19 @@ class SkillLedgerCapability(AgentSecCoreCapability):
 
         def record(skill_dir: Path, skill_file: Path) -> None:
             try:
+                resolved_dir = skill_dir.resolve()
                 resolved_file = skill_file.resolve()
             except OSError as exc:
                 raise _UnsupportedHermesSkillRoot(root, str(exc)) from exc
             except ValueError:
                 return
-            if not self._is_under_root(resolved_file, resolved_root):
+            if not self._is_under_root(
+                resolved_dir, resolved_root
+            ) or not self._is_under_root(resolved_file, resolved_root):
+                return
+            if self._is_ignored_path(
+                resolved_dir, resolved_root
+            ) or self._is_ignored_path(resolved_file, resolved_root):
                 return
             if resolved_file in seen:
                 return
@@ -230,9 +237,23 @@ class SkillLedgerCapability(AgentSecCoreCapability):
                     resolved_direct_path = direct_path.resolve(strict=False)
                 except (OSError, ValueError) as exc:
                     raise _UnsupportedHermesSkillRoot(root, str(exc)) from exc
-                if self._is_ignored_path(direct_path, root):
+                if self._is_ignored_path(direct_path, root) or self._is_ignored_path(
+                    resolved_direct_path, resolved_root
+                ):
                     return None
                 if not self._is_under_root(resolved_direct_path, resolved_root):
+                    return None
+                direct_manifest = direct_path / _SKILL_MANIFEST
+                try:
+                    if direct_manifest.exists() or direct_manifest.is_symlink():
+                        resolved_manifest = direct_manifest.resolve(strict=False)
+                        if not self._is_under_root(
+                            resolved_manifest, resolved_root
+                        ) or self._is_ignored_path(resolved_manifest, resolved_root):
+                            return None
+                except OSError as exc:
+                    raise _UnsupportedHermesSkillRoot(root, str(exc)) from exc
+                except ValueError:
                     return None
                 return direct_path
             direct_skill_file = direct_path / _SKILL_MANIFEST
@@ -240,10 +261,12 @@ class SkillLedgerCapability(AgentSecCoreCapability):
                 is_direct_skill = direct_path.is_dir() and direct_skill_file.is_file()
             except OSError as exc:
                 raise _UnsupportedHermesSkillRoot(root, str(exc)) from exc
+            except ValueError:
+                return None
             if is_direct_skill:
                 record(direct_path, direct_skill_file)
 
-        if "/" not in wanted:
+        if "/" not in wanted and relative_name is not None:
             for skill_file in self._iter_skill_files(root):
                 if skill_file.parent.name == wanted:
                     record(skill_file.parent, skill_file)
@@ -299,15 +322,23 @@ class SkillLedgerCapability(AgentSecCoreCapability):
     @staticmethod
     def _is_under_root(path: Path, root: Path) -> bool:
         try:
-            path.relative_to(root)
+            rel = path.relative_to(root)
         except ValueError:
             return False
-        return True
+        return bool(rel.parts)
 
     @staticmethod
     def _safe_relative_name(skill_name: str) -> Path | None:
+        if "\x00" in skill_name or "\\" in skill_name:
+            return None
         path = Path(skill_name)
-        if path.is_absolute() or ".." in path.parts:
+        if (
+            path.is_absolute()
+            or path.drive
+            or ".." in path.parts
+            or not path.parts
+            or all(part == "." for part in path.parts)
+        ):
             return None
         return path
 
