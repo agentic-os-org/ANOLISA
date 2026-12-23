@@ -785,13 +785,32 @@ const carrier = new AsyncSessionCarrier(publish);
 const data = await carrier.runTool(task, sessionKey, () => readFile(path));
 ```
 
+多次或并发调用工具时，只需绑定一次可信的会话键。每次 `binding.run` 都使用原 Task 和连接。
+任一项更换后，在新准入完成后重新绑定。下例依次读取 `paths` 中的文件。
+`signal` 与创建 Task 时传给 `instance.task({ signal })` 的信号相同。
+
+```js
+const binding = carrier.bindSession(task, sessionKey);
+try {
+  for (const path of paths) {
+    await binding.run(() => readFile(path, { signal }));
+  }
+} finally {
+  binding.close();
+}
+```
+
+`close()` 只阻止新调用，后续调用均返回 `tid_carrier_closed` 错误。在已接收的调用全部结束前，保持 Task 有效。
+如需取消在途操作，将 Task 的取消信号传给各工具。工具另有取消信号时，用 `AbortSignal.any` 合并。
+在实际访问资源时独立执行权限检查。
+
 Node 创建异步资源时，载体记录当前派发。进入回调时，载体发布该身份。
 每次返回时恢复先前的标记，同一资源嵌套调用时逐层恢复。在派发外创建的异步资源按空标记执行。
 操作完成后，脱离该操作的任务失去这份身份。为后台操作单独申请执行周期。
 在每个 Worker 中创建独立载体。避免在同一线程混用多个写入函数。
 
 共享 EventEmitter 在发送方的上下文中调用监听器。如果监听器属于注册它的派发，
-在 `runTool` 内调用 `carrier.bindCallback(onMessage)`。用返回的函数注册和移除监听器。
+在 `runTool` 或 `binding.run` 内调用 `carrier.bindCallback(onMessage)`。用返回的函数注册和移除监听器。
 下例中，`emitter` 是共享事件源，`onMessage` 处理事件，`drain()` 等待本次派发的全部工作完成。
 
 ```js

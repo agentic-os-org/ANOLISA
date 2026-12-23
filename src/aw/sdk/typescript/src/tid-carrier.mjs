@@ -194,6 +194,12 @@ export class TidCarrier {
   }
 }
 
+function checkOperation(operation, arity, expected) {
+  if (arity !== expected || typeof operation !== "function" ||
+      types.isProxy(operation) || types.isGeneratorFunction(operation))
+    throw new AwError("tid_carrier_unsupported_tool");
+}
+
 /** One writer per event loop. Dispatch again at every native worker entry. */
 export class AsyncSessionCarrier {
   #publication;
@@ -206,28 +212,49 @@ export class AsyncSessionCarrier {
 
   /** Bind a listener to the active dispatch until its operation settles. */
   bindCallback(callback) {
-    if (arguments.length !== 1 || typeof callback !== "function" ||
-        types.isProxy(callback) || types.isGeneratorFunction(callback))
-      throw new AwError("tid_carrier_unsupported_tool");
+    checkOperation(callback, arguments.length, 1);
     return this.#publication.bind(callback);
   }
 
+  /** Close stops new calls. Operations already in progress keep their original Task. */
+  bindSession(task, sessionKey) {
+    if (arguments.length !== 2) throw new AwError("tid_carrier_binding_mismatch");
+    let dispatch = this.#capture(task, sessionKey);
+    return Object.freeze({
+      async run(operation) {
+        if (!dispatch) throw new AwError("tid_carrier_closed");
+        checkOperation(operation, arguments.length, 1);
+        return dispatch(operation);
+      },
+      close() { dispatch = undefined; },
+    });
+  }
+
   async runTool(task, sessionKey, operation) {
-    if (arguments.length !== 3 || typeof operation !== "function" ||
-        types.isProxy(operation) || types.isGeneratorFunction(operation))
-      throw new AwError("tid_carrier_unsupported_tool");
+    checkOperation(operation, arguments.length, 3);
+    return this.#capture(task, sessionKey)(operation);
+  }
+
+  #capture(task, sessionKey) {
     const marker = keyIdentity(task, sessionKey);
-    // A resumed callback must still own its original Scope and SDK connection.
-    const { binding, connection } = task;
-    const live = () => task.binding === binding && task.connection === connection &&
-      task._activeScope() && !task.signal?.aborted &&
-      connection.handle.binding.instance_id === marker.instanceId;
-    try {
-      return await this.#publication.run(marker, live, operation);
-    } catch (error) {
-      if (error?.code === "tid_carrier_session_unacknowledged") task.signal?.throwIfAborted();
-      throw error;
-    }
+    const { instance, binding, connection, signal } = task;
+    const scopeId = binding.instance_id;
+    const { handle } = connection;
+    const root = handle.binding;
+    // A replacement must never renew a retained dispatch, even with the same IDs.
+    let valid = true;
+    const live = () => valid &&= task.instance === instance && task.signal === signal &&
+      !signal?.aborted && task.connection === connection && task.binding === binding &&
+      binding.instance_id === scopeId && connection.handle === handle && handle.binding === root &&
+      root.instance_id === marker.instanceId && task._activeScope();
+    return async operation => {
+      try {
+        return await this.#publication.run(marker, live, operation);
+      } catch (error) {
+        if (error?.code === "tid_carrier_session_unacknowledged") signal?.throwIfAborted();
+        throw error;
+      }
+    };
   }
 }
 

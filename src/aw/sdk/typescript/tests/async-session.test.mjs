@@ -301,3 +301,99 @@ test("a lost restore takes priority over synchronous and asynchronous tool error
     }
   }
 });
+
+test("bind only an admitted task and an exact trusted key without publishing", async () => {
+  const task = await admitted();
+  const carrier = new AsyncSessionCarrier(assert.fail);
+  assert.throws(() => carrier.bindSession({}, "A"), { code: "tid_carrier_session_unacknowledged" });
+  assert.throws(() => carrier.bindSession(task, " "), { code: "tid_carrier_binding_mismatch" });
+  assert.throws(() => carrier.bindSession(task, "A", "B"), { code: "tid_carrier_binding_mismatch" });
+  const binding = carrier.bindSession(task, "A");
+  assert(Object.isFrozen(binding));
+  assert.equal(JSON.stringify(binding), "{}");
+  const unsupported = { code: "tid_carrier_unsupported_tool" };
+  await assert.rejects(binding.run(function* () {}), unsupported);
+  await assert.rejects(binding.run(assert.fail, "B"), unsupported);
+  binding.close();
+});
+
+test("closing a binding stops new calls while concurrent calls retain their own listeners", async () => {
+  const task = await admitted();
+  let current, release, listener;
+  const carrier = new AsyncSessionCarrier(marker => { current = marker?.sessionKey; return true; });
+  const a = carrier.bindSession(task, "A ");
+  const b = carrier.bindSession(task, "B");
+  const pending = new Promise(resolve => { release = resolve; });
+  const { run } = a;
+  const first = run(async () => {
+    listener = carrier.bindCallback(() => current);
+    await pending;
+    return current;
+  });
+  const second = run(async () => {
+    await first;
+    assert.throws(listener, { code: "tid_carrier_session_unacknowledged" });
+    return current;
+  });
+  a.close();
+  a.close();
+  await assert.rejects(run(assert.fail), { code: "tid_carrier_closed" });
+  await b.run(async () => {
+    assert.equal(listener(), "A ");
+    assert.equal(current, "B");
+    release();
+    assert.deepEqual(await Promise.all([first, second]), ["A ", "A "]);
+    assert.equal(current, "B");
+  });
+  assert.equal(current, undefined);
+  assert.equal(await b.run(() => current), "B");
+  b.close();
+  assert(task._activeScope());
+});
+
+test("a session binding cannot borrow a replacement even if identifiers match", async () => {
+  const task = await admitted();
+  const carrier = new AsyncSessionCarrier(() => true);
+  const expired = { code: "tid_carrier_session_unacknowledged" };
+  for (const replace of [
+    () => { task.binding = { ...task.binding }; },
+    () => { task.binding.instance_id = "new"; },
+    () => { task.instance.connection = task.connection = { ...task.connection }; },
+    () => { task.connection.handle = { ...task.connection.handle }; },
+    () => { task.connection.handle.binding = { instance_id: "root" }; },
+    () => { task.signal = new AbortController().signal; },
+  ]) {
+    const binding = carrier.bindSession(task, "A");
+    const { connection, signal, binding: scope } = task;
+    const id = scope.instance_id;
+    const { handle } = connection;
+    const root = handle.binding;
+    replace();
+    await assert.rejects(binding.run(assert.fail), expired);
+    task.instance.connection = task.connection = connection;
+    task.binding = scope;
+    scope.instance_id = id;
+    connection.handle = handle;
+    handle.binding = root;
+    task.signal = signal;
+    await assert.rejects(binding.run(assert.fail), expired);
+    binding.close();
+  }
+});
+
+test("task cancellation invalidates accepted operations and future calls", async () => {
+  const ctrl = new AbortController();
+  const task = await admitted(ctrl.signal);
+  let current;
+  const carrier = new AsyncSessionCarrier(marker => { current = marker; return true; });
+  const binding = carrier.bindSession(task, "A");
+  const work = binding.run(async () => {
+    await setImmediate();
+    assert.equal(current, null);
+  });
+  ctrl.abort();
+  await assert.rejects(work, { name: "AbortError" });
+  await assert.rejects(binding.run(assert.fail), { name: "AbortError" });
+  assert.throws(() => carrier.bindSession(task, "A"), { name: "AbortError" });
+  binding.close();
+});

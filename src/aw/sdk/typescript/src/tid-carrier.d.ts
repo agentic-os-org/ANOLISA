@@ -34,10 +34,18 @@ export interface SessionIdentity {
   readonly sessionEpoch: string;
 }
 
+/** A trusted Task and session key for repeated or concurrent tool calls. */
+export interface SessionBinding {
+  run<T>(operation: () => T): Promise<Awaited<T>>;
+  /** Reject new calls. Existing calls still depend on the original Task. */
+  close(): void;
+}
+
 /** Publish while the operation runs and while its Promise callbacks resume. */
 export class AsyncSessionCarrier {
   constructor(publish: (identity: { readonly instanceId: string; readonly sessionKey: string } | null) => boolean);
-  /** Call inside runTool. Invocation throws if the dispatch or publication is lost. */
+  bindSession(task: Task, sessionKey: string): SessionBinding;
+  /** Call inside runTool or a binding's run. Each callback belongs to one call. */
   bindCallback<This, Args extends unknown[], Result>(
     callback: (this: This, ...args: Args) => Result,
   ): (this: This, ...args: Args) => Result;
