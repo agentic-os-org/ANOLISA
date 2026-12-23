@@ -802,6 +802,10 @@ status 1 and names the conflicting field. Let the batch finish or restore
 matching files from the same run before trying again. Archived batches can
 still omit the summary or individual counters.
 
+If the archive has no `batch_summary.json` but the destination already has
+one, use a fresh `--output-dir`. Analysis stops before writing any reports
+rather than leaving another batch’s metrics beside the new results.
+
 For runner summaries with `mean_pass_at_1` and complete trial verdicts,
 the check also compares that rate. An errored trial counts as an attempt
 but cannot count as a pass, even if it retains a positive verdict.
