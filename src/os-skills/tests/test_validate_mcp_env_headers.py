@@ -34,6 +34,7 @@ INVALID_VALUES = [
 ]
 
 for label, key in (
+    ("env_name_empty", ""),
     ("env_name_equals", "DEMO=secret-sentinel"),
     ("env_name_nul", "DEMO\x00secret-sentinel"),
 ):
@@ -148,6 +149,43 @@ class EnvAndHeadersShapeTests(unittest.TestCase):
             checked = _run_cli("--check", str(path))
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertIn("OK: 4 server(s)", checked.stdout)
+
+    def test_empty_stdio_env_name_reports_empty_reason_without_blocking_remote_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            original = b'{"mcpServers":{"keep":{"command":"working"}}}\n'
+            path.write_bytes(original)
+            bad_stdio = {
+                "mcpServers": {
+                    "bad": {"command": "npx", "env": {"": "secret-sentinel"}},
+                }
+            }
+            merged = _run_cli(json.dumps(bad_stdio), "--merge", str(path))
+            self.assertEqual(merged.returncode, 1, merged.stdout + merged.stderr)
+            self.assertIn("env entry 1 has an invalid name", merged.stderr)
+            self.assertIn("cannot be empty", merged.stderr)
+            self.assertNotIn("secret-sentinel", merged.stderr)
+            self.assertEqual(path.read_bytes(), original)
+
+            path.write_text(json.dumps(bad_stdio), encoding="utf-8")
+            checked = _run_cli("--check", str(path))
+            self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+            self.assertIn("cannot be empty", checked.stderr)
+            self.assertNotIn("secret-sentinel", checked.stderr)
+
+            remote_path = Path(tmp) / "remote.json"
+            remote = {
+                "mcpServers": {
+                    "remote": {
+                        "url": "https://example.com/mcp",
+                        "env": {"": "ignored-for-remote"},
+                    }
+                }
+            }
+            remote_merged = _run_cli(json.dumps(remote), "--merge", str(remote_path))
+            self.assertEqual(remote_merged.returncode, 0, remote_merged.stderr)
+            remote_checked = _run_cli("--check", str(remote_path))
+            self.assertEqual(remote_checked.returncode, 0, remote_checked.stderr)
 
 
 if __name__ == "__main__":
