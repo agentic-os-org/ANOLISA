@@ -16,13 +16,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Self
+from unittest.mock import patch
 
+import httpx
 import pytest
-from ce_runner import sandbox, sandbox_helpers
+import yaml
+from ce_runner import mcp_mock_services, mcp_sandbox_tools, sandbox, sandbox_helpers
 
 _PROXY_ENV = {
     "HTTP_PROXY": "http://127.0.0.1:9",
@@ -44,8 +49,7 @@ class _SandboxServer:
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or 0)
-                if length:
-                    self.rfile.read(length)
+                raw = self.rfile.read(length) if length else b""
                 if self.path.startswith("/exec"):
                     self._reply(
                         200,
@@ -55,6 +59,12 @@ class _SandboxServer:
                     self._reply(200, {"content": "hello", "encoding": "utf-8"})
                 elif self.path.startswith("/glob"):
                     self._reply(200, {"files": []})
+                elif self.path.startswith(("/contacts/search", "/lookup")):
+                    body = json.loads(raw) if raw else {}
+                    self._reply(
+                        200,
+                        {"path": self.path, "body": body, "health": self.headers.get("X-Health-Check")},
+                    )
                 else:
                     self._reply(404, {"error": "not found"})
 
@@ -122,3 +132,76 @@ def test_collect_env_snapshot_bypasses_ambient_proxy(
         "content": "hello",
         "encoding": "utf-8",
     }
+
+
+def _write_lookup_task(tmp_path: Path, url: str) -> Path:
+    task_yaml = tmp_path / "tasks" / "T001" / "task.yaml"
+    task_yaml.parent.mkdir(parents=True, exist_ok=True)
+    task_yaml.write_text(
+        yaml.safe_dump({
+            "task_id": "T001",
+            "tools": [{"name": "lookup"}],
+            "tool_endpoints": [{"tool_name": "lookup", "url": url}],
+        }),
+        encoding="utf-8",
+    )
+    return task_yaml
+
+
+def test_mcp_bridges_and_probes_bypass_ambient_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_proxy_env(monkeypatch)
+    with _SandboxServer() as server:
+        reply = json.loads(
+            mcp_sandbox_tools._call_container(server.url, "Bash", {"command": "echo ok"})
+        )
+        assert reply == {"stdout": "ok\n", "stderr": "", "exit_code": 0}
+
+        assert mcp_mock_services._probe_health(f"{server.url}/health", "GET", 2).status_code == 200
+        probe = mcp_mock_services._probe_health(f"{server.url}/contacts/search", "POST", 2)
+        assert probe.status_code == 200
+        assert probe.json() == {
+            "path": "/contacts/search",
+            "body": {"query": "__ce_health_check__"},
+            "health": "1",
+        }
+
+        manager = mcp_mock_services.MockServiceManager(
+            _write_lookup_task(tmp_path, f"{server.url}/lookup")
+        )
+        tool_reply = json.loads(asyncio.run(manager.call_tool("lookup", q="ping")))
+        assert tool_reply == {"path": "/lookup", "body": {"q": "ping"}, "health": None}
+
+
+def test_non_loopback_mcp_urls_keep_trust_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_sync, seen_async = [], []
+    real_client, real_async = httpx.Client, httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": True}))
+
+    monkeypatch.setattr(
+        mcp_sandbox_tools.httpx,
+        "Client",
+        lambda **kw: (seen_sync.append(kw["trust_env"]), real_client(transport=transport, **kw))[1],
+    )
+    assert json.loads(
+        mcp_sandbox_tools._call_container("http://sandbox.internal:8080", "Read", {})
+    ) == {"ok": True}
+    assert seen_sync == [True]
+
+    manager = mcp_mock_services.MockServiceManager(
+        _write_lookup_task(tmp_path, "https://api.example.test/lookup")
+    )
+    monkeypatch.setattr(
+        mcp_mock_services.httpx,
+        "AsyncClient",
+        lambda **kw: (seen_async.append(kw["trust_env"]), real_async(transport=transport, **kw))[1],
+    )
+    assert json.loads(asyncio.run(manager.call_tool("lookup"))) == {"ok": True}
+    assert seen_async == [True]
+
+    with patch("ce_runner.mcp_mock_services.httpx.get") as mock_get:
+        mcp_mock_services._probe_health("https://api.example.test/health", "GET", 2)
+    mock_get.assert_called_once_with("https://api.example.test/health", timeout=2, trust_env=True)
