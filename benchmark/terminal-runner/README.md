@@ -252,6 +252,8 @@ The dataset directory is resolved via the `DATASET_DIR` env var (default `datase
 Harbor `--agent-env` values for `DATASET_DIR` and `SKILL_FROM_SOLUTION` take precedence over host settings for that trial. Use `--agent-env SKILL_FROM_SOLUTION=0` to disable solution hints even if the host enables them. Manual hints still take priority.
 
 When `SKILL_FROM_SOLUTION=1`, auto-parsing removes unquoted trailing shell comments while preserving `#` inside quoted or escaped command text.
+Heredocs end only on an exact delimiter line. With `<<-`, the parser strips
+leading tabs from the body and delimiter line but preserves spaces.
 
 ---
 

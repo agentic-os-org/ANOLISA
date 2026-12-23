@@ -509,6 +509,28 @@ def test_auto_skill_recognizes_all_heredoc_forms_without_leaking_body(
     assert "`echo finished`" in hint
 
 
+@pytest.mark.parametrize(
+    ("operator", "body", "end", "expected"),
+    [
+        ("<<", "\tEOF\n  EOF\nEOF \n\tdata", "EOF", "\tEOF\n  EOF\nEOF \n\tdata"),
+        ("<<-", "\t  EOF\n\tEOF \n\t\tdata", "\tEOF", "  EOF\nEOF \ndata"),
+    ],
+    ids=["plain", "strip-tabs"],
+)
+def test_auto_skill_respects_heredoc_whitespace(
+    runner: Any, tmp_path: Path, operator: str, body: str, end: str, expected: str
+) -> None:
+    solve_path = tmp_path / "solve.sh"
+    solve_path.write_text(
+        f"cat {operator}'EOF' > out.txt\n{body}\n{end}\necho done\n",
+        encoding="utf-8",
+    )
+
+    hint = runner.OpenClawExternalAgent._auto_skill_from_solve(str(solve_path))
+
+    assert f"1. Write out.txt with heredoc:\n{expected}\n2. `echo done`" in hint
+
+
 def test_herestring_is_not_mistaken_for_heredoc(runner: Any, tmp_path: Path) -> None:
     solve_path = tmp_path / "herestring-task" / "solution" / "solve.sh"
     solve_path.parent.mkdir(parents=True)

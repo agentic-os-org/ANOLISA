@@ -221,6 +221,7 @@ Skill 提示按优先级从高到低加载：
 通过 Harbor `--agent-env` 设置的 `DATASET_DIR` 和 `SKILL_FROM_SOLUTION` 仅在当前试验中优先于宿主机设置。即使宿主机已启用参考解法提示，也可以用 `--agent-env SKILL_FROM_SOLUTION=0` 关闭。手动提示仍然优先。
 
 设置 `SKILL_FROM_SOLUTION=1` 时，自动解析会移除未加引号的行尾 shell 注释，并保留引号内或转义命令文本中的 `#`。
+仅当整行与结束标记完全匹配时，heredoc 才会结束。使用 `<<-` 时，解析器会移除正文和结束标记行开头的制表符，保留空格。
 
 ---
 
