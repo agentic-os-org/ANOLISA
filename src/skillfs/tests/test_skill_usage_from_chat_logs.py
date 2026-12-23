@@ -61,6 +61,43 @@ class ChatLogsTestCase(unittest.TestCase):
         )
 
 
+class TestBlankSkillFields(ChatLogsTestCase):
+    def test_blank_name_falls_back_to_legacy_skill_and_whitespace_is_ignored(self):
+        def call(**args):
+            return {"functionCall": {"name": "skill", "args": args}}
+
+        self.write_log([event([
+            call(action="invoke", name=None, skill="legacy"),
+            call(action="invoke", name="", skill="legacy"),
+            call(action="invoke", name="   ", skill="legacy"),
+            call(action="invoke", skill="  "),
+        ])])
+        proc = self.run_cli("--all-tools")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("4 tool calls total", proc.stdout)
+        self.assertIn("skill: 4", proc.stdout)
+        self.assertIn("legacy: 3", proc.stdout)
+        self.assertIn("Total skill invocations: 3", proc.stdout)
+
+    def test_non_string_name_is_not_reattributed_to_legacy_skill(self):
+        def call(**args):
+            return {"functionCall": {"name": "skill", "args": args}}
+
+        self.write_log([
+            event([call(action="invoke", name=["triage"], skill="legacy")]),
+            event([call(action="invoke", name=123, skill="legacy-number")]),
+            event([call(action="invoke", name="triage", skill="ignored")]),
+        ])
+        proc = self.run_cli("--all-tools")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("3 tool calls total", proc.stdout)
+        self.assertIn("skill: 3", proc.stdout)
+        self.assertIn("triage: 1", proc.stdout)
+        self.assertIn("Total skill invocations: 1", proc.stdout)
+        self.assertNotIn("legacy", proc.stdout)
+        self.assertNotIn("ignored", proc.stdout)
+
+
 class TestUnreadableLogs(ChatLogsTestCase):
     def test_failed_files_do_not_skew_the_remaining_totals(self) -> None:
         self.write_log([event([skill_call("triage")])])

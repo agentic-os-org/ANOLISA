@@ -27,6 +27,14 @@ def iter_chat_files(logs_dir: Path):
     return [path for path in glob.glob(pattern) if Path(path).is_file()]
 
 
+def _clean_skill_name(value) -> str | None:
+    """Return a trimmed non-blank skill name, or None for invalid values."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None
+
+
 def parse_function_calls(file_path):
     """Yield (tool_name, skill_name_or_None, timestamp) from a chat log."""
     # Decode each physical line separately so corrupt bytes cannot abort the file.
@@ -72,10 +80,21 @@ def parse_function_calls(file_path):
                 skill_name = None
                 if (tool_name == "skill" and isinstance(args, dict)
                         and args.get("action", "invoke") == "invoke"):
-                    # Cosh SkillTool uses name. Older chat exports use skill.
-                    skill_name = args.get("name", args.get("skill"))
-                if not isinstance(skill_name, str) or not skill_name:
-                    skill_name = None
+                    # Cosh SkillTool uses name. Older chat exports use skill;
+                    # fall back to the legacy field only when name is missing,
+                    # null, or a blank string. A wrong-typed name (list, number,
+                    # etc.) is unusable and must not be reattributed.
+                    raw_name = args.get("name")
+                    if (
+                        "name" in args
+                        and raw_name is not None
+                        and not isinstance(raw_name, str)
+                    ):
+                        skill_name = None
+                    else:
+                        skill_name = _clean_skill_name(raw_name) or _clean_skill_name(
+                            args.get("skill")
+                        )
                 yield tool_name, skill_name, ts
 
 
