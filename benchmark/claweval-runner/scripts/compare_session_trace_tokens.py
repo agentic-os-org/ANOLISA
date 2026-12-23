@@ -22,9 +22,11 @@ import json
 import os
 import stat
 import sys
+import tempfile
 from collections.abc import Iterator
-from pathlib import Path
-from typing import Any
+from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
+from typing import Any, TextIO
 
 
 def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
@@ -41,7 +43,7 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
                 continue
             try:
                 record = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):
                 yield record
@@ -49,13 +51,14 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
 
 def _token_count(value: Any) -> int | None:
     """Keep explicit integer counts, including zero, separate from missing values."""
-    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
-        return None
-    try:
-        count = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return count if count >= 0 else None
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        try:
+            return int(value)
+        except ValueError:  # Exceeds Python's integer string conversion limit.
+            return None
+    return None
 
 
 def session_totals(path: Path) -> dict:
@@ -177,6 +180,7 @@ def find_pairs(run_dir: Path):
     sessions = {
         path.name.removesuffix(".session.jsonl"): path
         for path in sess_dir.glob("*.session.jsonl")
+        if path.is_file()
     }
     pairs = []
     for stem, session in sessions.items():
@@ -198,6 +202,38 @@ def find_pairs(run_dir: Path):
     return pairs
 
 
+@contextmanager
+def _csv_output(name: str, sources: list[Path], ap: argparse.ArgumentParser) -> Iterator[TextIO]:
+    """Publish beside the resolved target so replacing it keeps the link intact."""
+    try:
+        target = Path(name).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            previous = target.stat()
+        except FileNotFoundError:
+            previous = None
+        if previous is not None:
+            if not stat.S_ISREG(previous.st_mode):
+                ap.error(f"--csv expected a regular file: {name}")
+            for source in sources:
+                if os.path.samestat(previous, source.stat()):
+                    ap.error(f"--csv would overwrite input file {source}")
+
+        fd, tmp = tempfile.mkstemp(dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as stream:
+                yield stream
+                stream.flush()
+                os.fsync(stream.fileno())
+            if previous is not None:
+                os.chmod(tmp, stat.S_IMODE(previous.st_mode))
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        ap.error(f"--csv {name}: {exc}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="claw-eval/traces", help="traces root dir")
@@ -206,20 +242,35 @@ def main():
     ap.add_argument("--csv", help="CSV path separate from session and trace inputs")
     args = ap.parse_args()
 
-    root = Path(args.root)
-    if not root.is_dir():
-        print(f"no such dir: {root}", file=sys.stderr)
-        sys.exit(1)
+    for option, value in (("--root", args.root), ("--run", args.run), ("--csv", args.csv)):
+        if value is not None and (not value.strip() or "\0" in value):
+            ap.error(f"{option} requires a non-blank path without NUL bytes")
+    if args.csv and args.csv.endswith(("/", "\\")):
+        ap.error("--csv must name a file")
+    try:
+        root = Path(args.root).resolve()
+        if not root.is_dir():
+            ap.error(f"--root: no such dir: {root}")
+        if args.run is None:
+            runs = sorted(p for p in root.iterdir() if p.is_dir() and p.resolve().parent == root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        ap.error(f"--root: {exc}")
 
     if args.run is not None:
-        if not args.run or args.run in {".", ".."} or Path(args.run).name != args.run:
+        if (
+            args.run in {".", ".."} or "/" in args.run or "\\" in args.run
+            or PureWindowsPath(args.run).drive
+        ):
             ap.error("--run must name a direct child directory of --root")
         run_dir = root / args.run
-        if not run_dir.is_dir():
-            ap.error(f"no such run directory: {args.run}")
+        try:
+            if run_dir.resolve().parent != root:
+                ap.error("--run must stay directly under --root")
+            if not run_dir.is_dir():
+                ap.error(f"--run: no such run directory: {args.run}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            ap.error(f"--run: {exc}")
         runs = [run_dir]
-    else:
-        runs = sorted(p for p in root.iterdir() if p.is_dir())
 
     rows = []
     sources: list[Path] = []
@@ -324,14 +375,7 @@ def main():
     if args.csv:
         import csv
 
-        # Check the opened file before truncation, including links to an input.
-        with open(args.csv, "a", newline="", encoding="utf-8") as f:
-            destination = os.fstat(f.fileno())
-            if stat.S_ISREG(destination.st_mode):
-                for source in sources:
-                    if os.path.samestat(destination, source.stat()):
-                        ap.error(f"--csv would overwrite input file {source}")
-                f.truncate(0)
+        with _csv_output(args.csv, sources, ap) as f:
             w = csv.writer(f)
             w.writerow([
                 "run", "trial", "status",
