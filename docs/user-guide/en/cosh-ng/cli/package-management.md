@@ -50,7 +50,7 @@ Backend-specific regular expressions, shell metacharacters, an empty query, and 
 
 ## List and errors
 
-`list --installed` returns package names and versions. Search results also report whether each package is installed; a search result may omit its version, and a package listing may omit architecture or repository when the backend does not provide them.
+`pkg list` returns the names and versions of installed packages only. `--installed` is accepted as the explicit form of this default and does not change the result. Packages that are available in the repositories but not installed are never listed; use `pkg search` to find them. Search results also report whether each package is installed; a search result may omit its version, and a package listing may omit architecture or repository when the backend does not provide them.
 
 For Zypper, repository initialization messages and table headings are excluded
 from both list and search results, including when the headings are localized.

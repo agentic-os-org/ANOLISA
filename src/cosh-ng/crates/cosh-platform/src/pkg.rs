@@ -257,10 +257,10 @@ fn check_search_status(
 
 /// List installed packages on the detected distro.
 ///
-/// When `installed_only` is true, only installed packages are returned.
-/// Currently only the installed-only mode is supported.
-pub fn pkg_list(distro: &Distro, installed_only: bool) -> Result<PkgListResult, CoshError> {
-    let _ = installed_only; // reserved for future "all available" mode
+/// Only installed packages are returned. Packages that are available in the
+/// repositories but not installed are never listed; callers looking for those
+/// use [`pkg_search`].
+pub fn pkg_list(distro: &Distro) -> Result<PkgListResult, CoshError> {
     let mgr = distro.pkg_manager();
     let (cmd, args): (&str, Vec<&str>) = match mgr {
         PkgManager::Dnf => ("dnf", vec!["list", "installed", "-q"]),
@@ -1531,7 +1531,7 @@ mod tests {
     #[test]
     fn test_pkg_list_unsupported() {
         let distro = Distro::Unknown("foobar".into());
-        let result = pkg_list(&distro, true);
+        let result = pkg_list(&distro);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.code, ErrorCode::UnsupportedDistro);
