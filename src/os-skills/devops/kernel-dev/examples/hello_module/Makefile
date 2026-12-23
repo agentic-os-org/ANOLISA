@@ -47,9 +47,10 @@ endif
 
 status status-after-unload:
 	@echo "=== Module Status ==="
-	@if lsmod | grep -q "^$(MODULE_NAME) "; then \
+	@lsmod_out=$$(lsmod) || { echo "Error: Failed to query loaded modules (lsmod exited $$?)" >&2; exit 1; }; \
+	if matched=$$(printf '%s\n' "$$lsmod_out" | grep -- "^$(MODULE_NAME)[[:space:]]"); then \
 		echo "Module is loaded"; \
-		lsmod | grep "^$(MODULE_NAME) "; \
+		printf '%s\n' "$$matched"; \
 	else \
 		echo "Module is not loaded"; \
 	fi
