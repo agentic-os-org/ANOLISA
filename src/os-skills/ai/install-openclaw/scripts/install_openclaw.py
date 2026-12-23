@@ -2259,13 +2259,25 @@ def print_summary(metadata, args):
     if config_path != default_path or (inherited_path and inherited_path != config_path):
         prefix = f"{CONFIG_ENV_VAR}={shlex.quote(config_path)} "
 
+    # The gateway was just installed on the selected port, so copied
+    # gateway checks must not inherit a stale endpoint from the shell:
+    # pin the port and drop any URL override, mirroring
+    # gateway_check_env(). With --skip-gateway the existing endpoint
+    # stays in charge, so leave those commands untouched.
+    gateway_prefix = prefix
+    if not args.skip_gateway:
+        gateway_prefix += (
+            f"env -u OPENCLAW_GATEWAY_URL "
+            f"OPENCLAW_GATEWAY_PORT={args.gateway_port} "
+        )
+
     print("\nUseful checks:")
     if prefix:
         print("  # POSIX shell examples using the selected config.")
     print(f"  {prefix}openclaw models list")
-    print(f'  {prefix}openclaw agent --message "hello" --agent main')
-    print(f"  {prefix}openclaw gateway health")
-    print(f"  {prefix}openclaw status")
+    print(f'  {gateway_prefix}openclaw agent --message "hello" --agent main')
+    print(f"  {gateway_prefix}openclaw gateway health")
+    print(f"  {gateway_prefix}openclaw status")
     print("  # If agent output says EMBEDDED FALLBACK, rerun the installer or fix gateway.")
     print("\nFirst real task tip:")
     print(f"  {prefix}openclaw onboard --skip-bootstrap")
@@ -2278,7 +2290,7 @@ def print_summary(metadata, args):
         "under the OpenClaw workspace."
     )
     if args.dingtalk_client_id and args.dingtalk_client_secret:
-        print(f"  {prefix}openclaw channels status --probe")
+        print(f"  {gateway_prefix}openclaw channels status --probe")
 
 
 def parse_args():
