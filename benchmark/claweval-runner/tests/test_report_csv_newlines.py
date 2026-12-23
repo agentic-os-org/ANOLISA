@@ -450,6 +450,23 @@ class TestReportCsvNewlines(unittest.TestCase):
 
         self.assertEqual(destination.read_bytes(), original)
 
+    def test_duplicate_trial_verdict_cannot_replace_a_failure(self) -> None:
+        self.input_file.write_bytes(
+            b'[{"task_id":"T001","trials":[{"passed":false,"passed":true}]}]'
+        )
+        output = self.root / "summary.txt"
+        output.write_bytes(b"previous")
+        for script, args in (
+            ("summarize_results.py", ("--input", self.input_file, "-o", output)),
+            ("analyze.py", ("-t", self.trace_dir, "-o", self.output_base)),
+        ):
+            with self.subTest(script=script):
+                result = self.run_cli(script, *map(str, args), expected_returncode=1)
+                self.assertIn(b"duplicate field", result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+        self.assertEqual(output.read_bytes(), b"previous")
+        self.assertFalse(self.run_output.exists())
+
     def test_summarize_table_output_control(self) -> None:
         output = self.root / "summary.txt"
         self.run_cli(

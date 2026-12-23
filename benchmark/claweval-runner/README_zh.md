@@ -657,6 +657,9 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 字段缺失或为 `null` 时，结果仍为未知。遇到 `"false"`、`1` 等其他值时，两个汇总工具
 都会在写入报告前退出。请修正报错指出的字段，再重新运行命令。
 
+两个汇总工具在写入输出前都会拒绝批次结果中重复的 JSON 字段。分析工具也会
+检查批次摘要。每个字段只保留一个值，避免后一个通过标记覆盖失败记录。
+
 如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
 `scripts/analyze.py` 也会在 Overall 列显示 `ERROR`，该任务不计入通过数。
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。

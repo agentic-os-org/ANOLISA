@@ -122,6 +122,14 @@ def fmt(val: Any) -> str:
     return str(val)
 
 
+def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Check keys before JSON decoding discards earlier trial verdicts."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field in batch JSON object")
+    return result
+
+
 def validate_pass_flags(data: list[dict[str, Any]]) -> None:
     """Reject ambiguous verdicts before either CLI publishes a batch report."""
     for index, task in enumerate(data):

@@ -763,6 +763,10 @@ With complete trial scores, the script verifies `avg_score` using the
 mean of each task's valid scores. This catches retries that change
 the metrics while leaving counts unchanged.
 
+Both summary tools reject repeated JSON fields in batch results before
+writing output. The analyzer checks the batch summary too. Keep one value
+per field so a second pass flag cannot silently replace a failure.
+
 In `batch_results.json`, use JSON booleans for each task's `avg_passed` and
 trial's `passed`. Missing or `null` values remain unknown. Both summary tools
 reject other values, such as `"false"` or `1`, before writing reports. Correct

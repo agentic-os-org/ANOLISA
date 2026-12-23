@@ -53,6 +53,7 @@ from report_formatting import (
     index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    unique_batch_fields,
     validate_pass_flags,
 )
 
@@ -115,7 +116,7 @@ def resolve_input(args) -> Path:
 
 def load_data(path):
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        return json.load(f, object_pairs_hook=unique_batch_fields)
 
 
 def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -> dict:
@@ -237,8 +238,8 @@ def main():
     if reports:
         print(f"Loaded {len(reports)} trial reports from: {args.report_dir}", file=sys.stderr)
 
-    data = load_data(input_file)
     try:
+        data = load_data(input_file)
         validate_pass_flags(data)
     except ValueError as error:
         sys.exit(f"Error: batch_results.json: {error}")
