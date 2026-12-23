@@ -82,6 +82,24 @@ def test_valid_selection_and_multi_run_scan(tmp_path: Path) -> None:
     assert "matched: 2" in scanned.stdout
 
 
+def test_default_scan_dedupes_latest_symlink_alias(tmp_path: Path) -> None:
+    write_pair(tmp_path, "run")
+    try:
+        (tmp_path / "latest").symlink_to(tmp_path / "run", target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symlink fixture unavailable: {error}")
+
+    scanned = invoke(tmp_path)
+    assert scanned.returncode == 0, scanned.stderr
+    assert "total_pairs: 1" in scanned.stdout
+    assert "matched: 1" in scanned.stdout
+
+    selected = invoke(tmp_path, "--run", "latest")
+    assert selected.returncode == 0, selected.stderr
+    assert "total_pairs: 1" in selected.stdout
+    assert "matched: 1" in selected.stdout
+
+
 def test_unselected_empty_root_still_reports_zero(tmp_path: Path) -> None:
     result = invoke(tmp_path)
     assert result.returncode == 0, result.stderr
