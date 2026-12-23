@@ -675,9 +675,11 @@ def test_run_single_phase1_error_respects_skip_cleanup_dirs_and_dynamic_config(
     assert len(cleanup_calls) == 1
 
 
+@pytest.mark.parametrize("skip_cleanup_agent_dirs", [None, True])
 def test_run_single_emergency_cleanup_reaps_mcp_bridges_and_uses_dynamic_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    skip_cleanup_agent_dirs: bool | None,
 ) -> None:
     from ce_runner import run_task
 
@@ -685,6 +687,15 @@ def test_run_single_emergency_cleanup_reaps_mcp_bridges_and_uses_dynamic_config(
     task_yaml.write_text("task_id: T_CRASH\n", encoding="utf-8")
     dynamic_openclaw_cfg = str(tmp_path / "state" / "openclaw.json")
     monkeypatch.setenv("OPENCLAW_CONFIG", dynamic_openclaw_cfg)
+
+    config_path = None
+    if skip_cleanup_agent_dirs is not None:
+        cfg_yaml = tmp_path / "config.yaml"
+        cfg_yaml.write_text(
+            "runner:\n  skip_cleanup_agent_dirs: true\njudge: null\nmodel: null\n",
+            encoding="utf-8",
+        )
+        config_path = str(cfg_yaml)
 
     registered_callbacks: list = []
     monkeypatch.setattr(atexit, "register", lambda fn: registered_callbacks.append(fn) or fn)
@@ -719,7 +730,7 @@ def test_run_single_emergency_cleanup_reaps_mcp_bridges_and_uses_dynamic_config(
     args = SimpleNamespace(
         task=str(task_yaml),
         timeout=30,
-        config=None,
+        config=config_path,
         sandbox_image=None,
         trace_prefix="test",
     )
@@ -731,5 +742,11 @@ def test_run_single_emergency_cleanup_reaps_mcp_bridges_and_uses_dynamic_config(
     assert events == [
         ("cleanup_mock_services", None),
         ("kill_mcp_bridges", str(task_yaml.resolve())),
-        ("cleanup_config", {"config_path": dynamic_openclaw_cfg, "skip_dirs": False}),
+        (
+            "cleanup_config",
+            {
+                "config_path": dynamic_openclaw_cfg,
+                "skip_dirs": bool(skip_cleanup_agent_dirs),
+            },
+        ),
     ]

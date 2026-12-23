@@ -255,7 +255,7 @@ def run_single(args):
         except Exception as e:
             log(f"[atexit-cleanup] kill_mcp_bridges failed: {e}")
         try:
-            cleanup_config(**cleanup_options, skip_dirs=False)
+            cleanup_config(**cleanup_options, skip_dirs=skip_cleanup_dirs)
             log("[atexit-cleanup] cleanup_config succeeded")
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_config failed: {e}")
