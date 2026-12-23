@@ -103,6 +103,10 @@ If several config names in the directory are symlinks to the same file, for
 example `config_general.yaml -> config.yaml`, the script updates that file once
 and writes every role that any of the names needs, including `user_agent_model`.
 
+If a config repeats a key within one mapping, the script exits with an error that
+gives the line and leaves all config files unchanged. Overriding a key inherited
+through `<<` is still allowed.
+
 ## Usage
 
 All commands below assume `uv run` (project venv is auto-resolved).

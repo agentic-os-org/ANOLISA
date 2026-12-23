@@ -94,6 +94,9 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 `config_general.yaml -> config.yaml`，脚本只更新该文件一次，并写入这些配置名
 所需的全部角色，包括 `user_agent_model`。
 
+如果某个配置在同一映射中重复使用同一个键，脚本会报错退出并给出行号，所有配置文件
+保持不变。覆盖通过 `<<` 继承的键仍然允许。
+
 ## 用法
 
 以下所有命令均假设使用 `uv run`（项目 venv 自动解析）。
