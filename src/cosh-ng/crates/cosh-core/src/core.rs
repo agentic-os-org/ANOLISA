@@ -48,27 +48,43 @@ pub(crate) mod provider_access;
 pub(crate) mod public;
 mod tool_execution;
 
-use self::public::{PublicHeadlessRuntime, PublicTerminalReason};
+use self::public::{narrow_outcome, PublicHeadlessRuntime, PublicTerminalReason};
 #[cfg(test)]
 mod trial_integration_tests;
 
-fn is_sensitive_write(tool_name: &str, params: &serde_json::Value) -> bool {
-    match tool_name {
-        "write_file" => params
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(crate::redaction::contains_sensitive_text),
+fn is_sensitive_write(
+    tool_name: &str,
+    params: &serde_json::Value,
+    sensitive_fields: &[&str],
+) -> bool {
+    let field = match tool_name {
+        "write_file" => "content",
         "save_memory" => {
-            params
-                .get("scope")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|scope| scope == "global")
-                || params
-                    .get("fact")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(crate::redaction::contains_sensitive_text)
+            if params.get("scope").and_then(serde_json::Value::as_str) == Some("global") {
+                return true;
+            }
+            "fact"
         }
-        _ => false,
+        _ => return false,
+    };
+    sensitive_fields.contains(&field)
+        || params
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(crate::redaction::contains_sensitive_text)
+}
+
+fn tool_input_data(
+    tool_kind: String,
+    params: &serde_json::Value,
+    sensitive_write: bool,
+) -> AuditToolData {
+    AuditToolData {
+        tool_kind,
+        input_shape: Some(json_shape(params).to_string()),
+        input_hash: Some(hash_json(params)),
+        execution_path: sensitive_write.then(|| "sensitive_write".to_string()),
+        ..AuditToolData::default()
     }
 }
 
@@ -412,15 +428,35 @@ impl CoshCore {
 
     #[cfg(test)]
     fn classify_tool(&self, tool_name: &str, params: &serde_json::Value) -> Outcome {
-        self.tool_policy_decisions(tool_name, params).0
+        self.tool_policy_decisions(
+            tool_name,
+            params,
+            is_sensitive_write(tool_name, params, &[]),
+        )
+        .0
+    }
+
+    fn audit_tool_policy(
+        &mut self,
+        scope: CoreAuditScope<'_>,
+        name: &str,
+        params: &serde_json::Value,
+        sensitive_write: bool,
+    ) -> Outcome {
+        let (outcome, decisions) = self.tool_policy_decisions(name, params, sensitive_write);
+        for decision in decisions {
+            self.audit.record_policy_decision(scope, name, &decision);
+        }
+        outcome
     }
 
     fn tool_policy_decisions(
         &self,
         tool_name: &str,
         params: &serde_json::Value,
+        sensitive_write: bool,
     ) -> (Outcome, Vec<cosh_types::audit::Decision>) {
-        let granted = self.classify_tool_grant(tool_name, params);
+        let granted = self.classify_tool_grant(tool_name, params, sensitive_write);
         if self.execution_profile.is_public_headless() && granted == Outcome::Allow {
             let Some(public) = &self.public else {
                 return (Outcome::Deny, Vec::new());
@@ -433,7 +469,12 @@ impl CoshCore {
         }
     }
 
-    fn classify_tool_grant(&self, tool_name: &str, params: &serde_json::Value) -> Outcome {
+    fn classify_tool_grant(
+        &self,
+        tool_name: &str,
+        params: &serde_json::Value,
+        sensitive_write: bool,
+    ) -> Outcome {
         if self.execution_profile.is_public_headless()
             && self.compaction.task_results_enabled()
             && tool_name == crate::compaction::READ_TOOL_RESULT
@@ -497,7 +538,7 @@ impl CoshCore {
             return Outcome::Allow;
         }
 
-        if is_sensitive_write(tool_name, params) && mode == ApprovalMode::Auto {
+        if sensitive_write && mode == ApprovalMode::Auto {
             return Outcome::RequireApproval;
         }
 
@@ -1528,27 +1569,22 @@ impl CoshCore {
                 }
 
                 let parsed_params = parse_tool_arguments(&tc.arguments);
-                let tool_data = AuditToolData {
-                    tool_kind,
-                    input_shape: Some(match &parsed_params {
-                        Ok(params) => json_shape(params).to_string(),
-                        Err(error) => error.audit_shape().to_string(),
-                    }),
-                    input_hash: Some(match &parsed_params {
-                        Ok(params) => hash_json(params),
-                        Err(_) => hash_bytes(tc.arguments.as_bytes()),
-                    }),
-                    execution_path: parsed_params
-                        .as_ref()
-                        .ok()
-                        .filter(|params| is_sensitive_write(&tc.name, params))
-                        .map(|_| "sensitive_write".to_string()),
-                    ..AuditToolData::default()
+                let sensitive_write = parsed_params
+                    .as_ref()
+                    .is_ok_and(|params| is_sensitive_write(&tc.name, params, &[]));
+                let mut tool_data = match &parsed_params {
+                    Ok(params) => tool_input_data(tool_kind, params, sensitive_write),
+                    Err(error) => AuditToolData {
+                        tool_kind,
+                        input_shape: Some(error.audit_shape().to_string()),
+                        input_hash: Some(hash_bytes(tc.arguments.as_bytes())),
+                        ..AuditToolData::default()
+                    },
                 };
                 self.audit
                     .record_tool_requested(tool_scope, &tc.name, &tool_data);
 
-                let params = match parsed_params {
+                let mut params = match parsed_params {
                     Ok(params) => {
                         invalid_arguments.clear();
                         loop_detected |= loop_detector.record_action(&tc.name, &params);
@@ -1714,11 +1750,8 @@ impl CoshCore {
                     continue;
                 }
 
-                let (outcome, decisions) = self.tool_policy_decisions(&tc.name, &params);
-                for decision in decisions {
-                    self.audit
-                        .record_policy_decision(tool_scope, &tc.name, &decision);
-                }
+                let mut outcome =
+                    self.audit_tool_policy(tool_scope, &tc.name, &params, sensitive_write);
 
                 // 当工具是 skill 且 action=invoke 时，预查 skill_context 透传给
                 // hook（供 agent-sec-core skill-ledger 等扩展使用）。
@@ -1767,7 +1800,7 @@ impl CoshCore {
                 let approval_reasons = hook_result.approval_reasons.clone();
                 let pre_hook_context = hook_result.additional_context.as_deref();
 
-                let (outcome, params) = match hook_result.decision {
+                match hook_result.decision {
                     HookDecision::Block(reason) | HookDecision::HookFailure(reason) => {
                         // ─── SLS: hook-blocked tool call counts as total + fail ───
                         self.metrics.tool_calls_total += 1;
@@ -1796,24 +1829,25 @@ impl CoshCore {
                         continue;
                     }
                     HookDecision::Ask => {
-                        // Apply tool_input_patch even when decision is Ask so that
-                        // sandbox-guard wrapping is preserved through the approval flow.
-                        let params = if let Some(patch) = hook_result.tool_input_patch.clone() {
-                            crate::hook::merge_json_pub(params, patch)
-                        } else {
-                            params
-                        };
-                        (Outcome::RequireApproval, params)
+                        outcome = narrow_outcome(outcome, Outcome::RequireApproval)
                     }
-                    _ => {
-                        let params = if let Some(patch) = hook_result.tool_input_patch {
-                            crate::hook::merge_json_pub(params, patch)
-                        } else {
-                            params
-                        };
-                        (outcome, params)
+                    HookDecision::Allow | HookDecision::Passthrough => {}
+                }
+
+                // tool.requested describes the original call. Recheck the merged
+                // input once, keeping any stricter policy or hook decision.
+                if let Some(patch) = hook_result.tool_input_patch {
+                    let patched = crate::hook::merge_json_pub(params.clone(), patch);
+                    let sensitive =
+                        is_sensitive_write(&tc.name, &patched, &hook_result.sensitive_patch_fields);
+                    if patched != params || sensitive != sensitive_write {
+                        params = patched;
+                        let rechecked =
+                            self.audit_tool_policy(tool_scope, &tc.name, &params, sensitive);
+                        outcome = narrow_outcome(outcome, rechecked);
+                        tool_data = tool_input_data(tool_data.tool_kind, &params, sensitive);
                     }
-                };
+                }
 
                 // Pin approval and execution to the final post-hook skill snapshot.
                 let skill_snapshot = if tc.name == "skill"
@@ -1833,11 +1867,9 @@ impl CoshCore {
                 let skill_requires_approval = skill_snapshot
                     .as_ref()
                     .is_some_and(crate::skill::approval::requires_approval);
-                let outcome = if skill_requires_approval {
-                    Outcome::RequireApproval
-                } else {
-                    outcome
-                };
+                if skill_requires_approval {
+                    outcome = narrow_outcome(outcome, Outcome::RequireApproval);
+                }
                 let approved_ctx = skill_snapshot
                     .as_ref()
                     .map(|skill| ctx.with_approved_skill(skill.clone()));
@@ -1919,7 +1951,7 @@ impl CoshCore {
                             } else {
                                 "policy_approval"
                             },
-                            Some(hash_json(&params)),
+                            tool_data.input_hash.clone(),
                         );
                         let approval_params = match skill_snapshot.as_ref() {
                             Some(skill) if skill_requires_approval => {
@@ -2211,12 +2243,11 @@ impl CoshCore {
                     // If a hook requests sandbox bypass, present an approval
                     // panel with the original (un-sandboxed) command.
                     // ─── SLS: sandbox blocked ───
-                    // A timed-out or interrupted policy approval ends the
-                    // turn. A second approval could still run the tool.
-                    if let Some(bypass) = failure_hook
-                        .sandbox_bypass_request
-                        .filter(|_| fatal_turn.is_none() && !interrupted)
-                    {
+                    // A policy denial, timeout or interruption cannot be
+                    // turned into a second chance to execute the tool.
+                    if let Some(bypass) = failure_hook.sandbox_bypass_request.filter(|_| {
+                        outcome != Outcome::Deny && fatal_turn.is_none() && !interrupted
+                    }) {
                         self.metrics.sandbox_blocked += 1;
                         self.emit(
                             writer,

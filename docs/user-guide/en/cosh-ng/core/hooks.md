@@ -98,6 +98,13 @@ The default timeout is 60 seconds; set a
 shorter `timeout` when a check must be quick. Use `sequential = true` when
 multiple Hooks for an event must run in order.
 
+If a `PreToolUse` Hook changes the arguments through `hookSpecificOutput.tool_input`,
+`cosh-core` checks the merged input against policy again. A patch can require
+approval or block the call. It cannot lift an earlier denial or approval
+requirement, including a Hook's `ask`. Approval prompts and execution audit
+records reflect the final input. The `tool.requested` event retains the
+original input hash.
+
 When a Hook returns `ask`, it may include an optional `approvalReason`:
 
 ```json
