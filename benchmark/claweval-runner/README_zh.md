@@ -160,6 +160,11 @@ ID 的会话时也遵循这一规则。每次追问都必须新建或更新返�
 `dialogue_reply_missing` 并跳过评分。首轮和每次追问都要检查，
 包括达到轮次上限的最后一次追问。续跑时可用 `--retry-failed` 重试。
 
+如果会话中最新助手回复的 `stopReason` 为 `error` 或 `aborted`，
+运行器会在模拟用户再次提问前停止对话。遇到 `dialogue_turn_error`
+或 `dialogue_turn_aborted` 时可重试该轮试验。`scripts/prompt_task.py`
+会提示没有收到回复。如果会话中已有更新的成功回复，仍以成功回复为准。
+
 C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回复数。
 `user_agent_max_rounds` 记录配置的轮次上限（默认 8 轮）。仅当模拟用户明确结束对话时，
 `user_agent_done` 才为真。达到轮次上限时该字段为假。离线转换会统计会话中带有

@@ -572,16 +572,24 @@ def _find_session_file(
 
 
 def _get_last_assistant_has_tool_calls(session_file: str) -> bool | None:
-    """Return None when the current dialogue turn has no assistant reply."""
+    """Return None for no reply and raise FailedTurn for a failed reply."""
 
     def turn(msg: dict) -> dict | None:
-        if msg["role"] == "user" or isinstance(msg.get("content"), (str, list)):
+        if (
+            msg["role"] == "user"
+            or session_order.failed_stop_reason(msg)
+            or isinstance(msg.get("content"), (str, list))
+        ):
             return msg
         return None
 
     latest = session_order.latest_value(session_file, turn, None)
     if latest is None or latest["role"] == "user":
         return None
+    # Check after ordering so a completed retry can supersede a failure.
+    reason = session_order.failed_stop_reason(latest)
+    if reason:
+        raise session_order.FailedTurn(reason)
     content = latest["content"]
     return isinstance(content, list) and any(
         isinstance(block, dict) and block.get("type") == "toolCall" for block in content
@@ -863,7 +871,11 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
     # Check the initial turn and every continuation, including the last
     # permitted one. A fresh transcript can end at the user's question.
     for completed in range(max_rounds + 1):
-        pending_tools = _get_last_assistant_has_tool_calls(session_file)
+        try:
+            pending_tools = _get_last_assistant_has_tool_calls(session_file)
+        except session_order.FailedTurn as exc:
+            _set_agent_error(f"dialogue_turn_{exc}")
+            return ""
         if pending_tools is None:
             _set_agent_error("dialogue_reply_missing")
             return ""

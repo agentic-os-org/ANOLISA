@@ -209,3 +209,25 @@ def test_reused_session_only_answers_the_latest_prompt(prompt_session, tail, exp
     selected = module._send_prompt("second", "agent", 10)
     assert selected == str(path)
     assert module._parse_assistant_response(selected) == expected
+
+
+@pytest.mark.parametrize("reason", ["aborted", "error"])
+@pytest.mark.parametrize("recovered", [False, True])
+def test_prompt_ignores_failed_replies(
+    prompt_session: tuple, reason: str, recovered: bool
+) -> None:
+    module, sessions, actions, _, _ = prompt_session
+    path = sessions / "requested.jsonl"
+
+    def reply(text: str, stop: str) -> str:
+        msg = {"role": "assistant", "content": text, "stopReason": stop}
+        event = {"type": "message", "timestamp": "2026-07-03T12:00:00Z", "message": msg}
+        return json.dumps(event) + "\n"
+
+    rows = reply("Partial answer", reason)
+    if recovered:
+        rows += reply("Booked", "stop")
+    actions.append(lambda: path.write_text(rows, encoding="utf-8"))
+    session = module._send_prompt("Book a meeting", "agent", 10)
+    assert session == str(path)
+    assert module._parse_assistant_response(session) == ("Booked" if recovered else "")

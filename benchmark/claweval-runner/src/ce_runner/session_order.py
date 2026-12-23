@@ -110,6 +110,17 @@ def dialogue_messages(path: str) -> Iterator[tuple[tuple[datetime, Decimal] | No
                 yield _event_time(_session_timestamp(event)), msg
 
 
+class FailedTurn(ValueError):
+    """The current assistant turn ended before a reply was completed."""
+
+
+def failed_stop_reason(msg: dict) -> str | None:
+    reason = msg.get("stopReason")
+    if msg.get("role") == "assistant" and reason in ("aborted", "error"):
+        return reason
+    return None
+
+
 def message_text(msg: dict) -> str | None:
     content = msg.get("content")
     if isinstance(content, str):
