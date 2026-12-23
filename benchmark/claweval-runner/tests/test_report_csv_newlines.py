@@ -371,6 +371,36 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertIn(b"mean_pass_at_1", result.stderr)
         self.assertEqual(report.read_bytes(), saved)
 
+    def test_analyze_checks_batch_average_in_runner_order(self) -> None:
+        # The runner adds task means sequentially. Reversing the same tasks
+        # moves the final average across a four-decimal rounding boundary.
+        tasks = [
+            {
+                "task_id": f"T{i:03}",
+                "trials": [{"trial": 1, "passed": False, "task_score": score}],
+            }
+            for i, score in enumerate((0.5, 0.5, 0.501, 0.506), 1)
+        ]
+        summary = self.trace_dir / "batch_summary.json"
+        metrics = {"trials_per_task": 1, "mean_pass_at_1": 0.0, "avg_score": 0.5017}
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        self.input_file.write_text(json.dumps(tasks), encoding="utf-8")
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        exported = self.run_output / summary.name
+        saved = summary.read_bytes()
+        self.assertEqual(exported.read_bytes(), saved)
+
+        metrics["avg_score"] = 0.5018
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        result = self.run_cli("analyze.py", *args, expected_returncode=1)
+        self.assertIn(b"avg_score", result.stderr)
+        self.assertEqual(exported.read_bytes(), saved)
+
+        self.input_file.write_text(json.dumps(tasks[::-1]), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(exported.read_bytes(), summary.read_bytes())
+
     def test_analyze_retry_means_weight_tasks_and_skip_ungraded_scores(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         data.extend(
