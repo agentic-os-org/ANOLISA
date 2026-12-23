@@ -1227,9 +1227,8 @@ class OpenClawExternalAgent(BaseAgent):
         )
         return "".join(parts)
 
-    @classmethod
     def _echo_budget(
-        cls, reply: dict[str, Any] | None, stdout: str, stderr: str,
+        self, reply: dict[str, Any] | None, stdout: str, stderr: str,
     ) -> int | None:
         """Budget for a prompt echo and a potentially larger next reply."""
         meta = reply.get("meta") if reply else None
@@ -1241,7 +1240,9 @@ class OpenClawExternalAgent(BaseAgent):
         for stream, data in (("STDOUT", stdout), ("STDERR", stderr)):
             if '"finalPromptText"' in data and encoded in data:
                 cap = _parse_env_int(
-                    f"OPENCLAW_MAX_{stream}_BYTES", cls._DEFAULT_MAX_STDOUT_BYTES
+                    f"OPENCLAW_MAX_{stream}_BYTES",
+                    self._DEFAULT_MAX_STDOUT_BYTES,
+                    extra_env=self._extra_env,
                 )
                 overhead = len(data.encode()) - len(encoded.encode()) + 2
                 # A longer command batch and its metadata can grow together.
