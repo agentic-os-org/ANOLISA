@@ -116,7 +116,7 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
 _FALSE_TASK_COMPLETE_RE = re.compile(
-    r"""\bTASK_COMPLETE\b["']?[ \t]*[:=][ \t]*["']?(?:false\b|null\b|no\b|0(?![\w.]))""", re.IGNORECASE
+    r"""\bTASK_COMPLETE\b["']?[ \t\r\n]*[:=][ \t\r\n]*["']?(?:false\b|null\b|no\b|0(?![\w.]))""", re.IGNORECASE
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
@@ -358,9 +358,9 @@ def _has_affirmative_task_complete(text: str) -> bool:
         # Code spans may wrap within prose. Blank lines and quoted examples
         # end the paragraph so unmatched backticks cannot hide a later signal.
         for paragraph in re.split(r"(?m)^[ \t]*(?:>.*)?$", segment.content):
-            for line in _INLINE_CODE_RE.sub(" ", paragraph).splitlines():
-                # A status field can explicitly deny completion after the marker.
-                line = _FALSE_TASK_COMPLETE_RE.sub(" ", line)
+            # JSON permits a newline before or after the field separator.
+            prose = _INLINE_CODE_RE.sub(" ", paragraph)
+            for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
                     continue
                 if _NEGATED_TASK_COMPLETE_RE.search(line):
