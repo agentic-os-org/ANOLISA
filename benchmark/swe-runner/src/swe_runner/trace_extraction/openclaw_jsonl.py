@@ -777,6 +777,14 @@ def _trace_started_in_window(trace_data: dict[str, Any], start_ns: int, end_ns: 
     return start_ns <= first_step_ts <= end_ns
 
 
+def _session_is_link(path: Path) -> bool:
+    # Path.is_symlink may hide inspection errors on newer Python versions.
+    try:
+        return stat.S_ISLNK(path.lstat().st_mode)
+    except OSError as exc:
+        raise ExtractionError(f"Cannot inspect OpenClaw session {path}: {exc}") from exc
+
+
 def iter_openclaw_jsonl_traces(
     *,
     profiles_root: str | Path | None = DEFAULT_OPENCLAW_PROFILES_DIR,
@@ -793,7 +801,7 @@ def iter_openclaw_jsonl_traces(
     # matching path may claim the file, preferring direct paths on ties.
     seen: set[tuple[Path, int, int] | Path] = set()
     files = _iter_session_files(root, profile_dirs)
-    for session_file in sorted(files, key=Path.is_symlink):
+    for session_file in sorted(files, key=_session_is_link):
         try:
             info = session_file.stat()
         except OSError as exc:
@@ -802,7 +810,10 @@ def iter_openclaw_jsonl_traces(
         key = (session_file.parents[3], info.st_dev, info.st_ino) if info.st_ino else session_file
         if key in seen:
             continue
-        trace_data = reconstruct_openclaw_jsonl_session(session_file)
+        try:
+            trace_data = reconstruct_openclaw_jsonl_session(session_file)
+        except OSError as exc:
+            raise ExtractionError(f"Cannot read OpenClaw session {session_file}: {exc}") from exc
         if trace_data is None:
             continue
         if session_ids is not None:
