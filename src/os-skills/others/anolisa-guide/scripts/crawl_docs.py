@@ -95,8 +95,10 @@ def _separate_cell_paragraphs(body):
 
 
 def _cell_span(cell, attribute, limit):
-    """Return a span as markdownify reads colspan: ASCII digits, else 1."""
+    """Read a bounded span from an HTML attribute, defaulting to one."""
     value = cell.get(attribute)
+    if isinstance(value, str):
+        value = value.strip(" \t\n\r\f")
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
         return 1
     # Clamp the text first: int() rejects very long digit strings.
@@ -152,6 +154,10 @@ def _expand_row_spans(body):
                 for cell in _child_tags(row, ("td", "th")):
                     fill(cell)
                     width = max(1, _cell_span(cell, "colspan", 1000))
+                    # Hand the renderer the same bounded width used for
+                    # layout. It would parse the original attribute again.
+                    if cell.get("colspan") is not None:
+                        cell["colspan"] = str(width)
                     # As in HTML, a span ends with its row group, and
                     # rowspan="0" reaches that end.
                     span = _cell_span(cell, "rowspan", 65534)
