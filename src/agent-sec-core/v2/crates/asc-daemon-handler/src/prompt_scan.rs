@@ -291,6 +291,13 @@ mod tests {
         }
     }
 
+    fn response_status(response: DaemonResponse) -> String {
+        match response {
+            DaemonResponse::Success(_) => "success".to_owned(),
+            DaemonResponse::Error(response) => response.error.code.as_str().to_owned(),
+        }
+    }
+
     #[test]
     fn interrupted_scans_return_deadline_exceeded() {
         for (kind, message) in [
@@ -450,15 +457,62 @@ mod tests {
     }
 
     #[test]
-    fn a_warmup_mode_is_case_sensitive_like_the_scan_path() {
-        // The CLI lowercases before sending (like the V1 command); the
-        // protocol path stays case-sensitive, exactly like the scan path's
-        // mode parsing.
-        let response = handler().handle_warmup(
-            RequestId::new("test").expect("non-empty request id"),
-            serde_json::json!({"mode": "FAST"}),
-        );
-        assert_eq!(error_code_of(response), error_code::INVALID_ARGUMENT);
+    fn a_warmup_mode_is_case_insensitive_like_the_scan_path() {
+        for mode in ["FAST", "Fast", "fAsT"] {
+            let response = handler().handle_warmup(
+                RequestId::new("test").expect("non-empty request id"),
+                serde_json::json!({"mode": mode}),
+            );
+            let value = success_value(response);
+            assert_eq!(value["ok"], serde_json::json!(true), "{mode}: {value}");
+            assert_eq!(value["ready"], serde_json::json!(true), "{mode}: {value}");
+        }
+    }
+
+    #[test]
+    fn mode_names_are_case_insensitive_on_scan_and_warmup_paths() {
+        for (lower, variants) in [
+            ("fast", ["FAST", "Fast"]),
+            ("standard", ["STANDARD", "StAnDaRd"]),
+            ("strict", ["STRICT", "Strict"]),
+            ("multi_turn", ["MULTI_TURN", "Multi_Turn"]),
+        ] {
+            let base_scan = response_status(response(
+                serde_json::json!({"text": "hello", "mode": lower}),
+            ));
+            let base_warmup = response_status(handler().handle_warmup(
+                RequestId::new("test").expect("non-empty request id"),
+                serde_json::json!({"mode": lower}),
+            ));
+            assert_ne!(base_scan, error_code::INVALID_ARGUMENT, "{lower}");
+            assert_ne!(base_warmup, error_code::INVALID_ARGUMENT, "{lower}");
+            for variant in variants {
+                let scan = response_status(response(
+                    serde_json::json!({"text": "hello", "mode": variant}),
+                ));
+                let warmup = response_status(handler().handle_warmup(
+                    RequestId::new("test").expect("non-empty request id"),
+                    serde_json::json!({"mode": variant}),
+                ));
+                assert_eq!(scan, base_scan, "{variant} should match {lower}");
+                assert_eq!(warmup, base_warmup, "{variant} should match {lower}");
+            }
+        }
+        for mode in ["turbo", "TURBO"] {
+            assert_eq!(
+                error_code_of(response(serde_json::json!({"text": "hello", "mode": mode}))),
+                error_code::INVALID_ARGUMENT,
+                "{mode}"
+            );
+            assert_eq!(
+                error_code_of(handler().handle_warmup(
+                    RequestId::new("test").expect("non-empty request id"),
+                    serde_json::json!({"mode": mode}),
+                )),
+                error_code::INVALID_ARGUMENT,
+                "{mode}"
+            );
+        }
     }
 
     #[test]
