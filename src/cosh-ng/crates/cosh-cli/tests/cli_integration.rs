@@ -302,7 +302,45 @@ fn test_pkg_list_help() {
     let output = cosh_bin().args(["pkg", "list", "--help"]).output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("List installed packages"));
     assert!(stdout.contains("--installed"));
+    assert!(stdout.contains("already the default"));
+    assert!(stdout.contains("use `search`"));
+}
+
+#[test]
+fn test_pkg_list_default_matches_installed_flag() {
+    use cosh_platform::detect::{Distro, PkgManager};
+
+    if matches!(Distro::detect().pkg_manager(), PkgManager::Unknown) {
+        eprintln!("skipping: package-list fixtures require a supported distro");
+        return;
+    }
+    let packages = |installed: bool| -> Vec<(String, String)> {
+        let output = pkg_list_with_backend_fixture(pkg_list_fixture_row(), "", 0, installed);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "installed={installed}: {json}"
+        );
+        assert_eq!(json["ok"], true, "installed={installed}: {json}");
+        json["data"]["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|package| {
+                (
+                    package["name"].as_str().unwrap().to_string(),
+                    package["version"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let expected = vec![("demo".to_string(), "1.2.3".to_string())];
+    assert_eq!(packages(false), expected);
+    assert_eq!(packages(true), expected);
 }
 
 #[test]
