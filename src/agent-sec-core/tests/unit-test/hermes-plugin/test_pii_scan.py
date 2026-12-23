@@ -361,3 +361,103 @@ class TestScanPiiArgvContract:
             "user_input",
             "--include-low-confidence",
         ]
+
+
+class TestPiiScanVerdictAndSummaryHardening:
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_truncated_deny_summary_without_findings_still_blocks(
+        self, mock_cli, capability, monkeypatch
+    ):
+        _register_policy(capability, monkeypatch, "block")
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps(
+                {
+                    "verdict": "deny",
+                    "findings": [],
+                    "summary": {
+                        "findings_truncated": True,
+                        "total": 3,
+                        "by_severity": {"deny": 2, "warn": 1},
+                    },
+                }
+            ),
+            stderr="",
+            exit_code=0,
+        )
+
+        result = capability._on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": "echo sk-secret"},
+        )
+
+        assert result is not None
+        assert result["action"] == "block"
+        assert "检测到 3 项敏感信息" in result["message"]
+        assert "高风险 2" in result["message"]
+        assert "一般风险 1" in result["message"]
+        assert "明细已省略" in result["message"]
+
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_case_and_whitespace_variant_verdict_and_severity_block(
+        self, mock_cli, capability, monkeypatch
+    ):
+        _register_policy(capability, monkeypatch, "block")
+        mock_cli.return_value = _scan_result(
+            " DENY ",
+            [
+                {"type": "email", "severity": " WARN "},
+                {"type": "key", "severity": " DENY "},
+            ],
+        )
+
+        result = capability._on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": "echo secret"},
+        )
+
+        assert result is not None
+        assert result["action"] == "block"
+        assert "高风险 1" in result["message"]
+        assert "一般风险 1" in result["message"]
+
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_malformed_truncated_summary_without_findings_stays_fail_open(
+        self, mock_cli, capability, monkeypatch
+    ):
+        _register_policy(capability, monkeypatch, "block")
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps(
+                {
+                    "verdict": "deny",
+                    "findings": [],
+                    "summary": {
+                        "findings_truncated": True,
+                        "total": "3",
+                        "by_severity": {"deny": 2, "warn": 1},
+                    },
+                }
+            ),
+            stderr="",
+            exit_code=0,
+        )
+
+        assert (
+            capability._on_pre_tool_call(
+                tool_name="terminal",
+                args={"command": "echo hello"},
+            )
+            is None
+        )
+
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_error_verdict_is_logged_as_error_not_pass(
+        self, mock_cli, capability, caplog
+    ):
+        mock_cli.return_value = _scan_result("error", [])
+
+        with caplog.at_level("INFO", logger="agent-sec-core"):
+            result = capability._on_pre_llm_call(user_message="hello")
+
+        assert result is None
+        assert "verdict=error, fail-open" in caplog.text
+        assert "PASS source=user_input" not in caplog.text
