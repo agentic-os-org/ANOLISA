@@ -2085,7 +2085,9 @@ class OpenClawExternalAgent(BaseAgent):
     def _select_reply(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Prefer reply fields over generic log metadata on either stream."""
         for data in candidates:
-            if _has_reply_fields(data):
+            # An aborted CLI turn may omit payloads altogether. Preserve
+            # its explicit failure ahead of a stale reply on stderr.
+            if _turn_failed(data) or _has_reply_fields(data):
                 return data
         for data in candidates:
             if "agentMeta" in _dict_or_empty(data.get("meta")):
