@@ -19,7 +19,7 @@
 Sets:
   1. contextWindow = 256000 on all model definitions
   2. reserveTokensFloor = 40000 under agents.defaults.compaction (env: CE_RESERVE_TOKENS)
-  3. heartbeat disabled (every = "0m")
+  3. heartbeat disabled (every = "0m"; its other fields are kept)
   4. temperature = 0 under agents.defaults.params
   5. "image" added to model input arrays (idempotent — safe to call multiple times)
   6. gateway.http.endpoints.chatCompletions.enabled = true
@@ -261,15 +261,11 @@ def main(argv: list[str] | None = None) -> None:
         f"  agents.defaults.compaction.reserveTokensFloor: {old_rtf} -> {reserve_tokens}"
     )
 
-    # 3. Disable heartbeat
-    existing_hb = defaults.get("heartbeat")
-    if isinstance(existing_hb, dict):
-        old_hb = existing_hb.get("every", "not set")
-    elif "heartbeat" in defaults:
-        old_hb = existing_hb
-    else:
-        old_hb = "not set"
-    defaults["heartbeat"] = {"every": "0m"}
+    # 3. Disable heartbeat, but keep its other fields such as target and activeHours
+    old_hb = defaults.get("heartbeat", "not set")
+    if isinstance(old_hb, dict):
+        old_hb = old_hb.get("every", "not set")
+    _ensure_dict(defaults, "heartbeat")["every"] = "0m"
     changes.append(f"  agents.defaults.heartbeat.every: {old_hb} -> '0m'")
 
     # 4. Set temperature = 0
