@@ -61,10 +61,15 @@ def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
         return ""
 
 
-def phase_convert(session_file: str, task_yaml: str, output: str,
-                  mock_port_offset: int = 0,
-                  audit_data_path: str = None,
-                  dialogue: DialogueProgress | None = None) -> bool:
+def phase_convert(
+    session_file: str,
+    task_yaml: str,
+    output: str,
+    mock_port_offset: int = 0,
+    audit_data_path: str = None,
+    dialogue: DialogueProgress | None = None,
+    env_snapshot_id: str | None = None,
+) -> bool:
     """Convert openclaw session to claw-eval trace.
 
     *mock_port_offset* is added to every mock-service port when fetching
@@ -83,6 +88,8 @@ def phase_convert(session_file: str, task_yaml: str, output: str,
         cmd.extend(["--mock-port-offset", str(mock_port_offset)])
     if audit_data_path:
         cmd.extend(["--audit-data", audit_data_path])
+    if env_snapshot_id:
+        cmd.append(f"--env-snapshot-id={env_snapshot_id}")
     if dialogue is not None:
         cmd.extend(["--user-agent-rounds", str(dialogue.rounds)])
         if dialogue.done:

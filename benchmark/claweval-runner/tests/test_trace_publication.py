@@ -167,3 +167,54 @@ def test_failed_sync_preserves_output_link_and_previous_trace(
     assert target.read_bytes() == b"previous\n"
     assert target.stat().st_mode & 0o777 == 0o640
     assert set(tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize("capture", ["first", "retry", "legacy", None])
+def test_capture_identity_survives_failed_first_grade(
+    tmp_path, inputs, monkeypatch, capture
+):
+    from pathlib import Path
+
+    from ce_runner import infra, pipeline, sandbox
+
+    session, task, audit = inputs
+    snapshot = None
+    if capture == "legacy":
+        legacy = tmp_path / "old.json"
+        legacy.write_text("{}", encoding="utf-8")
+        snapshot = str(legacy)
+    elif capture:
+        snapshot = sandbox.save_env_snapshot(
+            {"cmd:verify": {"exit_code": -1}},
+            str(tmp_path / f"T001_t1_{capture}.jsonl"),
+            "T001",
+        )
+
+    observed = []
+
+    def fail_grade(trace_file, *args, **kwargs):
+        observed.append(Path(trace_file).read_bytes())
+        return {"error": "grader_rc_1"}
+
+    monkeypatch.setattr(pipeline, "phase_grade", fail_grade)
+    monkeypatch.setattr(infra, "cleanup_session", lambda *args: None)
+    result = sandbox.convert_and_grade_sandbox(
+        "T001",
+        str(session),
+        str(task),
+        str(tmp_path),
+        {},
+        env_snapshot_path=snapshot,
+        audit_data_path=str(audit),
+    )
+
+    assert result["error"] == "grader_rc_1"
+    assert observed == [Path(result["trace_file"]).read_bytes()]
+    header = json.loads(observed[0].splitlines()[0])
+    assert header["type"] == "trace_start"
+    if capture in ("first", "retry"):
+        expected = json.loads(Path(snapshot).read_bytes())["env_snapshot_id"]
+        assert header["env_snapshot_id"] == expected
+        assert str(tmp_path) not in json.dumps(header)
+    else:
+        assert "env_snapshot_id" not in header

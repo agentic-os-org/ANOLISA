@@ -429,6 +429,7 @@ def convert_session_to_trace(
     *,
     user_agent_rounds: int | None = None,
     user_agent_done: bool = False,
+    env_snapshot_id: str | None = None,
 ) -> dict:
     """Convert an openclaw session JSONL to claw-eval trace JSONL.
 
@@ -779,6 +780,8 @@ def convert_session_to_trace(
             "timestamp": first_ts,
         },
     ]
+    if env_snapshot_id:
+        output_events[0]["env_snapshot_id"] = env_snapshot_id
     output_events.extend(body_events)
 
     # A session can arrive out of order. Use the same chronology as the trace.
@@ -918,6 +921,9 @@ def main():
                         help="Port offset for mock services in batch mode")
     parser.add_argument("--audit-data", default=None,
                         help="Path to pre-saved audit JSON (skips live fetch)")
+    parser.add_argument(
+        "--env-snapshot-id", help="Capture ID from this attempt's env_snapshot.json"
+    )
     parser.add_argument("--user-agent-rounds", type=int, help="Replies sent during this trial")
     parser.add_argument("--user-agent-done", action="store_true", help="UserAgent explicitly returned [DONE]")
     args = parser.parse_args()
@@ -937,11 +943,16 @@ def main():
             preloaded = json.load(f)
         if not isinstance(preloaded, dict):
             raise ValueError(f"Audit data JSON must be an object: {args.audit_data}")
-    meta = convert_session_to_trace(args.session, task, str(destination),
-                                     mock_port_offset=args.mock_port_offset,
-                                     preloaded_audit_data=preloaded,
-                                     user_agent_rounds=args.user_agent_rounds,
-                                     user_agent_done=args.user_agent_done)
+    meta = convert_session_to_trace(
+        args.session,
+        task,
+        str(destination),
+        mock_port_offset=args.mock_port_offset,
+        preloaded_audit_data=preloaded,
+        user_agent_rounds=args.user_agent_rounds,
+        user_agent_done=args.user_agent_done,
+        env_snapshot_id=args.env_snapshot_id,
+    )
     print(json.dumps(meta, indent=2))
 
 
