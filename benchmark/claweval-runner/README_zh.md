@@ -65,6 +65,10 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 `openclaw.json.bak` 不变。`ce-runner` 在每个任务前也会运行此脚本；如果脚本因其他
 原因失败，日志会给出警告，任务会在未应用 ClawEval 默认设置的情况下继续。
 
+如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
+不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
+只读取配置，接受任何数字。
+
 ### 不启动网关，单独运行单元测试
 
 在 `benchmark/claweval-runner` 目录中，下面的任务清单测试只读取临时任务文件，不需要 Docker、模型或 OpenClaw 网关：
