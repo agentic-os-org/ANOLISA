@@ -9,6 +9,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+### Upgrading from 0.7.0
+
+1. Correct unknown keys in `skillfs-views.toml`. Invalid or unreadable views
+   now stop the mount. Without a views file, all Skills stay in the default view.
+2. Use regular files for mount configuration, logs and PID files. SkillFS
+   rejects named pipes at startup. Set `--audit-queue-capacity` to at most
+   65536 events. Use `0` for the default of 1024.
+3. For file-based activation, use `.skill-meta/versions/<version>.snapshot`
+   as the snapshot target. Extra slashes or dot segments hide the Skill.
+4. Give the session report exporter write access to the output directory
+   so it can replace a completed report safely.
+
+### Fixed
+
+- If a foreground mount still runs five seconds after a shutdown signal,
+  it reports a failure. A new mount can recover a disconnected foreground mount.
+- Flat mounts reject Skill names that start with a dot on creation and
+  rename. In the Hermes layout, ordinary callers cannot look up the root
+  `.skill-meta` directory.
+- Notification counters update after SkillFS finishes processing reloads
+  and schedules any retries.
+- The sidecar passes all lines of `SKILLFS_EXTRA_ARGS` to the mount.
+  The mount probe recognizes paths with spaces and rejects missing values.
+- On managed package mounts, `skillfs explain --mountpoint DIR --skill NAME`
+  shows which package supplied the Skill at startup. Readers can finish
+  an open package document if its source becomes an external link.
+  New opens still fail.
+- Package validation reports recursive links and missing `SKILL.md` files
+  in empty Skill directories. `skillfs mount` and `skillfs explain` show why
+  SkillFS rejected a package even when a warning comes first.
+- `skillfs tools-stdio` resolves a relative `--data-dir` from the caller's
+  working directory before the server changes directories.
+- Command rewriting keeps npm for `npm run` and `npm test` with options or
+  `--`. Rewritten Python environment commands reuse existing environments
+  unless the caller specifies `--clear`.
+- Session exports reject output paths that point to input logs or
+  configuration files. A failed write preserves the previous report for
+  regular files with one link. Chat reports count fully read sessions,
+  list skipped files and exit with status 1 on read errors.
+
 ## [0.7.0] - 2026-12-18
 
 ### Upgrading from 0.6.1

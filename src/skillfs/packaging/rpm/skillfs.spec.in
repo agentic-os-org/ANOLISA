@@ -77,6 +77,11 @@ cp -rp docs/skills/skillfs-mount/. \
 %{_datadir}/anolisa/skills/skillfs-mount/
 
 %changelog
+* Wed Dec 23 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.7.1-1
+- Fix mount startup checks, foreground shutdown, and activation handling.
+- Preserve sidecar options, npm arguments, and existing Python environments.
+- Fix package diagnostics and protect session logs and reports during export.
+
 * Fri Dec 18 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.7.0-1
 - Add experimental Agent Plugins 1.0 validation, mounting, projection, and tools CLI.
 - Harden FUSE mounts against SUID/SGID and unauthorized chmod/chown escalation.
