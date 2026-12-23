@@ -40,6 +40,36 @@ def test_invalid_primary_timestamp_uses_valid_fallback() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("timestamp_ns", False),
+        ("timestampNs", True),
+        ("created_at_ns", -(10**24)),
+        ("createdAtNs", 10**24),
+        ("timestamp", "9999-12-31T23:59:59.999999999Z"),
+        ("time", "²"),
+    ],
+)
+def test_bad_clock_does_not_lose_a_turn(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, field: str, invalid: object
+) -> None:
+    sessions = tmp_path / "profile" / "agents" / "case" / "sessions"
+    sessions.mkdir(parents=True)
+    event = {"role": "assistant", "usage": {"input": 7}, field: invalid}
+    if field != "time":
+        event["time"] = "2026-04-24T00:00:01Z"
+    (sessions / "session.jsonl").write_text(json.dumps(event), encoding="utf-8")
+
+    instant = parse_time_value("2026-04-24T00:00:01Z")
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=instant, end_ns=instant)
+
+    assert field in caplog.text
+    assert len(traces) == 1
+    assert traces[0]["total_input_tokens"] == 7
+    assert traces[0]["steps"][0]["timestamp_ns"] == (None if field == "time" else instant)
+
+
 def _write_session(path: Path, *, malformed: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     entries = [
