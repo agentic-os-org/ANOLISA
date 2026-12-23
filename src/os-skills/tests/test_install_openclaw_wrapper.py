@@ -31,7 +31,9 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
         if not WRAPPER_SH.is_file():
             raise unittest.SkipTest(f"missing wrapper: {WRAPPER_SH}")
 
-    def _run_with_stub_python(self, argv: list[str]) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
+    def _run_with_stub_python(
+        self, argv: list[str], locale: str | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_json = root / "captured_argv.json"
@@ -50,6 +52,9 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
             env = dict(os.environ)
             env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
             env["CAPTURE_ARGV_PATH"] = str(out_json)
+            if locale is not None:
+                env["LC_ALL"] = locale
+                env["LANG"] = locale
 
             proc = subprocess.run(
                 [self.bash, str(WRAPPER_SH), *argv],
@@ -162,12 +167,15 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
         self.assertIn("--billing", proc.stdout)
 
 
-    def _run_real_wrapper(self, provider: str, api_key: str) -> dict:
+    def _run_real_wrapper(self, provider: str, api_key: str, locale: str | None = None) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = root / "openclaw.json"
             env = dict(os.environ)
             env["HOME"] = str(root)
+            if locale is not None:
+                env["LC_ALL"] = locale
+                env["LANG"] = locale
             proc = subprocess.run(
                 [
                     self.bash, str(WRAPPER_SH),
@@ -198,6 +206,42 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
                 providers = config["models"]["providers"]
                 self.assertEqual(list(providers), [provider])
                 self.assertEqual(providers[provider]["baseUrl"], expected_base_url)
+
+
+    def test_unicode_space_padded_aliases_classify_in_the_c_locale(self) -> None:
+        """bash [:space:] is ASCII-only under LC_ALL=C; the Python side is not."""
+        cases = [
+            ("\u00a0coding-plan", ["--api-key", "sk-ws-1", "--billing", "coding"]),
+            ("\u3000token-plan", ["--api-key", "sk-ws-2", "--billing", "token"]),
+            ("bailian-coding-plan\u00a0", ["--api-key", "sk-ws-3", "--billing", "coding"]),
+        ]
+        for provider, expected_tail in cases:
+            for locale in ("C", "en_US.UTF-8"):
+                with self.subTest(provider=provider, locale=locale):
+                    proc, captured = self._run_with_stub_python(
+                        ["--apikey", expected_tail[1], f"--provider={provider}"], locale=locale
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                    self.assertEqual(captured[1:], expected_tail)
+
+    def test_whitespace_only_provider_value_is_rejected(self) -> None:
+        for value in ("\u3000", "\u00a0", " \t "):
+            with self.subTest(value=value):
+                proc, captured = self._run_with_stub_python(
+                    [f"--provider={value}", "--apikey", "sk-ws-4"], locale="C"
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertIn("missing value for --provider", proc.stderr)
+                self.assertIsNone(captured)
+
+    def test_unicode_space_padded_alias_keeps_its_plan_endpoint_in_the_c_locale(self) -> None:
+        config = self._run_real_wrapper("\u00a0coding-plan", "sk-sp-{{SECRET_9uap2tx6}}", locale="C")
+        providers = config["models"]["providers"]
+        self.assertEqual(list(providers), ["bailian-coding-plan"])
+        self.assertEqual(
+            providers["bailian-coding-plan"]["baseUrl"],
+            "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+        )
 
 
 if __name__ == "__main__":
