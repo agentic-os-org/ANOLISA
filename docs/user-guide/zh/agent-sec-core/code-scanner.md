@@ -38,6 +38,11 @@ Ollama 兼容模型服务。`--mode` 只接受 `regex` 或 `llm`；其它值会�
 由 CLI 本地以用法错误拒绝。V2 尚未支持 `--trace-context` 或写入 code-scan telemetry；依赖
 这些能力的 Agent hook 会在完成迁移前保持延期状态。
 
+对于 Bash 输入，`regex` 会检查完整命令，并按源码顺序检查每个识别到的内联解释器载荷。
+引号内的示例文字和注释不会触发 Python 扫描，但双引号内的命令替换可以触发。
+例如，`echo "$(python3 -c 'print(1)')"` 报告 `language=python`，而
+`echo "python3 -c 'print(1)'"` 报告 `language=bash`。扫描器只分析源码，不执行这些命令。
+
 ### 输入来源通道
 
 `scan-code` 只接受一个来源。`--code` 通过命令行参数传入源码，行为与 V1 相同；由于

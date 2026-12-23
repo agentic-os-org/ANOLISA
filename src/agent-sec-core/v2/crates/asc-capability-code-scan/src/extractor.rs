@@ -1,12 +1,9 @@
 //! Inline interpreter-call extraction for Bash commands.
 //!
-//! A direct port of V1's `code_extractor.py`. A Bash command may carry a nested
-//! snippet in a different language, as in `python3 -c '...'`. Extraction pulls
-//! that snippet out and reports the language it is written in, so the scanner
-//! can load the right rule set before matching. The pattern, its group layout
-//! and the interpreter tables are those of V1.
+//! Track shell quoting and substitutions before applying the matched
+//! interpreter's rules. The surrounding Bash command is scanned separately.
 
-use fancy_regex::Regex;
+use std::sync::LazyLock;
 
 use crate::errors::CodeScanError;
 use crate::rules::Language;
@@ -494,120 +491,202 @@ pub(crate) fn decode_python_escapes(literal: &str) -> Option<String> {
     (out != literal).then_some(out)
 }
 
-/// Interpreters whose inline code is Bash.
-const SHELL_INTERPRETERS: &[&str] = &["bash", "sh", "zsh"];
+/// Match just the command prefix at a shell word boundary. Wrappers such as
+/// `uv run --with pkg` leave the interpreter at a word boundary too. Keeping
+/// the payload out of the pattern avoids backtracking over the remaining input.
+static INLINE_PREFIX: LazyLock<Result<regex::Regex, regex::Error>> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"\A(?:[~\w./+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)[ \t]+",
+        r#"(?:(?:(?:-[WXOo]|\+[Oo]|--[a-zA-Z0-9-]+)[ \t]+[^-\s;&|()"'][^\s;&|()"']*"#,
+        r#"|(?:--?|\+)[a-zA-Z0-9-]+(?:=[^\s;&|()"']+)?)[ \t]+){0,8}"#,
+        r#"-[a-zA-Z]*c[ \t]+["']"#,
+    ))
+});
 
-/// Matches `[uv run [options]] [path/]<interpreter> [flags] -c '<code>'`.
-///
-/// Group 1 is the interpreter name, group 2 the opening quote, group 3 the
-/// escape-aware quoted code. The `(?s)` prefix is V1's `re.DOTALL`, letting the
-/// snippet span newlines.
-///
-/// The pattern needs a backreference and a lookahead, so it runs on the
-/// backtracking VM, whose budget counts every failed start position. A fixed
-/// budget is therefore exhausted by benign padding alone: fancy-regex's 1
-/// million default already gives out at about 310 KiB of `echo` lines, well
-/// below the 4 MiB request limit. The rule engine's per-byte budget keeps the
-/// ceiling proportional to the input for the same reason.
-///
-/// The pattern is a fixed literal, so compilation cannot fail.
-fn inline_regex(input_len: usize) -> Regex {
-    let mut builder = fancy_regex::RegexBuilder::new(concat!(
-        r"(?s)",
-        r"(?:^|[\s;&|(`])",
-        r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
-        r"(?:[~.\w/+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
-        r#"(?:(?:(?:-[WXOo]|\+[Oo]|--[a-zA-Z0-9-]+)\s+(?!-)[^\s;&|()"']+|(?:--?|\+)[a-zA-Z0-9-]+(?:=[^\s;&|()"']+)?)\s+){0,8}-[a-zA-Z]*c\s+"#,
-        r#"(["'])((?:\\.|(?!\2).)*)\2"#,
-    ));
-    builder.backtrack_limit(crate::engine::backtrack_limit(input_len));
-    builder
-        .build()
-        .expect("inline extraction pattern is a valid regex")
+fn inline_prefix(prefix: &regex::Regex, input: &str) -> Option<(Language, usize)> {
+    let captures = prefix.captures(input)?;
+    let language = match captures.get(1)?.as_str() {
+        "bash" | "sh" | "zsh" => Language::Bash,
+        _ => Language::Python,
+    };
+    Some((language, captures.get(0)?.end() - 1))
 }
 
-fn decode_inline_capture(captures: &fancy_regex::Captures<'_>) -> Option<(String, Language)> {
-    let interpreter = captures.get(1)?.as_str();
-    let code = captures.get(3)?.as_str().to_owned();
-    if SHELL_INTERPRETERS.contains(&interpreter) {
-        Some((code, Language::Bash))
-    } else if interpreter == "python"
-        || interpreter == "python3"
-        || interpreter.starts_with("python3.")
-    {
-        // Shell double quotes consume these escapes before Python receives the source.
-        let code = if captures.get(2)?.as_str() == "\"" {
-            let mut decoded = String::with_capacity(code.len());
-            let mut chars = code.chars().peekable();
-            while let Some(ch) = chars.next() {
-                if ch == '\\'
-                    && let Some(&escaped) = chars.peek()
-                    && matches!(escaped, '"' | '\\' | '$' | '`' | '\n')
-                {
-                    chars.next();
-                    if escaped != '\n' {
-                        decoded.push(escaped);
-                    }
-                } else {
-                    decoded.push(ch);
+/// Byte offsets exclude the quotes. Reserve a slot at the opening quote, not
+/// the closing one: a nested substitution can finish before its enclosing call.
+struct Payload {
+    start: usize,
+    end: usize,
+    language: Language,
+}
+
+enum ShellFrame {
+    Double(Option<usize>),
+    Paren,
+    Backtick,
+}
+
+/// Single quotes are literal, except in Bash's ANSI-C `$'...'` form.
+fn single_quote_end(bytes: &[u8], start: usize, ansi_c: bool) -> Option<usize> {
+    let mut i = start + 1;
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'\'' => return Some(i),
+            b'\\' if ansi_c => i += 2,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn inline_payloads(command: &str) -> Result<Vec<Payload>, CodeScanError> {
+    let prefix = INLINE_PREFIX
+        .as_ref()
+        .map_err(|_| CodeScanError::RegexCompile("inline interpreter".to_owned()))?;
+    let bytes = command.as_bytes();
+    let mut stack = Vec::new();
+    let mut payloads: Vec<Payload> = Vec::new();
+    let mut word_start = true;
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let quoted = matches!(stack.last(), Some(ShellFrame::Double(_)));
+        let next = bytes.get(i + 1).copied();
+        match byte {
+            b'\\' => {
+                // A line continuation preserves the previous word boundary.
+                word_start &= next == Some(b'\n');
+                i += 2;
+                continue;
+            }
+            b'"' if quoted => {
+                if let Some(ShellFrame::Double(Some(index))) = stack.pop() {
+                    payloads[index].end = i;
                 }
             }
-            decoded
-        } else {
-            code
-        };
-        Some((code, Language::Python))
-    } else {
-        None
+            b'`' => {
+                if matches!(stack.last(), Some(ShellFrame::Backtick)) {
+                    stack.pop();
+                } else {
+                    stack.push(ShellFrame::Backtick);
+                }
+            }
+            b'$' if next == Some(b'(') => {
+                stack.push(ShellFrame::Paren);
+                i += 1;
+            }
+            _ if quoted => {}
+            b'#' if word_start => {
+                i += command[i..].find('\n').unwrap_or(bytes.len() - i);
+                continue;
+            }
+            b'$' if next == Some(b'\'') => {
+                let Some(end) = single_quote_end(bytes, i + 1, true) else {
+                    break;
+                };
+                i = end;
+            }
+            b'(' => stack.push(ShellFrame::Paren),
+            b')' if matches!(stack.last(), Some(ShellFrame::Paren)) => {
+                stack.pop();
+            }
+            _ => {
+                // Only slice at a word start following ASCII shell syntax. A
+                // skipped escape may otherwise land inside a UTF-8 character.
+                let mut slot = None;
+                if word_start && let Some((language, offset)) = inline_prefix(prefix, &command[i..])
+                {
+                    i += offset;
+                    slot = Some(payloads.len());
+                    payloads.push(Payload {
+                        start: i + 1,
+                        end: 0,
+                        language,
+                    });
+                }
+                match bytes[i] {
+                    b'\'' => {
+                        let Some(end) = single_quote_end(bytes, i, false) else {
+                            break;
+                        };
+                        i = end;
+                        if let Some(index) = slot {
+                            payloads[index].end = end;
+                        }
+                    }
+                    b'"' => stack.push(ShellFrame::Double(slot)),
+                    _ => {}
+                }
+            }
+        }
+        word_start = bytes[i].is_ascii_whitespace() || b";|&()`<>".contains(&bytes[i]);
+        i += 1;
+    }
+    payloads.retain(|p| p.end != 0);
+    // Nested payloads can overlap. Bound their combined size before copying
+    // any strings, allowing at least one full 4 MiB request's worth of text.
+    let mut remaining = command.len().max(4 * 1024 * 1024);
+    for payload in &payloads {
+        remaining = remaining
+            .checked_sub(payload.end - payload.start)
+            .ok_or(CodeScanError::EngineResource)?;
+    }
+    Ok(payloads)
+}
+
+impl Payload {
+    fn decode(self, command: &str) -> (String, Language) {
+        let code = &command[self.start..self.end];
+        if self.language != Language::Python
+            || command.as_bytes()[self.start - 1] != b'"'
+            || !code.contains('\\')
+        {
+            return (code.to_owned(), self.language);
+        }
+        // Shell double quotes consume these escapes before Python receives the source.
+        let mut decoded = String::with_capacity(code.len());
+        let mut chars = code.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(&escaped) = chars.peek()
+                && matches!(escaped, '"' | '\\' | '$' | '`' | '\n')
+            {
+                chars.next();
+                if escaped != '\n' {
+                    decoded.push(escaped);
+                }
+            } else {
+                decoded.push(ch);
+            }
+        }
+        (decoded, self.language)
     }
 }
 
-/// Extracts every inline interpreter payload from a shell command string in
-/// source order.
-///
-/// Scanning only the first inline invocation lets a benign leading snippet
-/// (e.g. `python3 -c "print(1)"; python3 -c "pickle.loads(data)"`) shadow a
-/// dangerous trailing one.
+/// Extract every complete inline payload in source order without evaluating it.
 ///
 /// # Errors
-/// Returns [`CodeScanError::EngineResource`] when the input-scaled budget is
-/// still exhausted. Stopping early here would silently drop every payload after
-/// the exhaustion point, so the caller must see the failure rather than a
-/// partial list.
+/// Returns [`CodeScanError::EngineResource`] rather than a partial list when
+/// overlapping payloads exhaust the extraction budget.
 pub(crate) fn extract_all_inline_code(
     command: &str,
 ) -> Result<Vec<(String, Language)>, CodeScanError> {
-    extract_all_with(&inline_regex(command.len()), command)
+    Ok(inline_payloads(command)?
+        .into_iter()
+        .map(|p| p.decode(command))
+        .collect())
 }
 
-fn extract_all_with(
-    regex: &Regex,
-    command: &str,
-) -> Result<Vec<(String, Language)>, CodeScanError> {
-    let mut results = Vec::new();
-    for captures in regex.captures_iter(command) {
-        let captures = captures.map_err(|_| CodeScanError::EngineResource)?;
-        if let Some(extracted) = decode_inline_capture(&captures) {
-            results.push(extracted);
-        }
-    }
-    Ok(results)
-}
-
-/// Extracts inline code from a shell command string.
-///
-/// Returns the first matching snippet and the language it should be scanned as,
-/// or `None` when the command carries no recognised interpreter call.
+/// Return the first complete inline payload and its language, if any.
 ///
 /// # Errors
-/// Returns [`CodeScanError::EngineResource`] when inline extraction exhausts
-/// its work budget. Mapping that to `None` would make the caller scan the
-/// unextracted command as Bash and report success.
+/// Returns [`CodeScanError::EngineResource`] when overlapping payloads exhaust
+/// the extraction budget, or [`CodeScanError::RegexCompile`] if the interpreter
+/// prefix pattern cannot be compiled.
 pub fn extract_inline_code(command: &str) -> Result<Option<(String, Language)>, CodeScanError> {
-    let captures = inline_regex(command.len())
-        .captures(command)
-        .map_err(|_| CodeScanError::EngineResource)?;
-    Ok(captures.and_then(|captures| decode_inline_capture(&captures)))
+    Ok(inline_payloads(command)?
+        .into_iter()
+        .next()
+        .map(|p| p.decode(command)))
 }
 
 #[cfg(test)]
@@ -977,7 +1056,6 @@ mod tests {
 
     #[test]
     fn newline_in_snippet_is_captured() {
-        // `re.DOTALL` lets `.` cross newlines, so a multi-line snippet is one match.
         assert_eq!(
             first_inline("python3 -c 'import os\nos.getcwd()'"),
             Some(("import os\nos.getcwd()".to_owned(), Language::Python))
@@ -1045,6 +1123,56 @@ mod tests {
                 ("print(1)".to_owned(), Language::Python),
                 ("pickle.loads(data)".to_owned(), Language::Python),
             ]
+        );
+    }
+
+    #[test]
+    fn inline_boundaries_preserve_source_order_across_nested_substitutions() {
+        let cmd = r#"echo "example python -c 'literal'";bash -lc "echo $(/usr/bin/python3.11 -u -c "first")";python -c 'last'"#;
+        let outer = (
+            r#"echo $(/usr/bin/python3.11 -u -c "first")"#.to_owned(),
+            Language::Bash,
+        );
+        assert_eq!(first_inline(cmd), Some(outer.clone()));
+        assert_eq!(
+            extract_all_inline_code(cmd),
+            Ok(vec![
+                outer,
+                ("first".to_owned(), Language::Python),
+                ("last".to_owned(), Language::Python)
+            ])
+        );
+    }
+
+    #[test]
+    fn inline_boundaries_respect_single_quotes_and_escaped_separators() {
+        let cmd = r"python3 -c '\';python3 -c 'second'";
+        assert_eq!(
+            extract_all_inline_code(cmd),
+            Ok(vec![
+                ("\\".to_owned(), Language::Python),
+                ("second".to_owned(), Language::Python)
+            ])
+        );
+        assert_eq!(first_inline(r"echo ok\;python3 -c 'example'"), None);
+        assert_eq!(
+            first_inline(r"echo 中\文;python3 -c '你好'"),
+            Some(("你好".to_owned(), Language::Python))
+        );
+    }
+
+    #[test]
+    fn inline_boundaries_do_not_recurse_on_deep_substitutions() {
+        let nested = format!("echo {}x", "\"$(".repeat(10_000));
+        assert_eq!(extract_all_inline_code(&nested), Ok(Vec::new()));
+        let closed = format!(
+            "echo {}python3 -c 'ok'{}",
+            "\"$(".repeat(1_200),
+            ")\"".repeat(1_200)
+        );
+        assert_eq!(
+            first_inline(&closed),
+            Some(("ok".to_owned(), Language::Python))
         );
     }
 
@@ -1136,27 +1264,21 @@ mod tests {
 
     #[test]
     fn exhausted_budget_is_reported_instead_of_returning_partial_results() {
-        // A caller that receives a partial list would scan the payloads it did
-        // get and never learn about the rest, so exhaustion must surface.
-        let starved = fancy_regex::RegexBuilder::new(concat!(
-            r"(?s)",
-            r"(?:^|[\s;&|(`])",
-            r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
-            r"(?:[~.\w/+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
-            r#"(?:(?:(?:-[WXOo]|\+[Oo]|--[a-zA-Z0-9-]+)\s+(?!-)[^\s;&|()"']+|(?:--?|\+)[a-zA-Z0-9-]+(?:=[^\s;&|()"']+)?)\s+){0,8}-[a-zA-Z]*c\s+"#,
-            r#"(["'])((?:\\.|(?!\2).)*)\2"#,
-        ))
-        .backtrack_limit(1)
-        .build()
-        .expect("inline extraction pattern is a valid regex");
+        // A short command can contain many overlapping payloads. Do not
+        // silently return just the first few when the copy budget runs out.
         let command = format!(
-            "echo x\npython3 -c \"print(1)\"\necho y\n{}",
-            "echo x\n".repeat(20)
+            "{}{}{}",
+            "python -c \"$(".repeat(128),
+            "x".repeat(32768),
+            ")\"".repeat(128)
         );
-        let partial = extract_all_with(&starved, &command);
-        assert!(
-            matches!(partial, Err(CodeScanError::EngineResource)),
-            "expected EngineResource, got {partial:?}"
+        assert_eq!(
+            extract_all_inline_code(&command),
+            Err(CodeScanError::EngineResource)
+        );
+        assert_eq!(
+            extract_inline_code(&command),
+            Err(CodeScanError::EngineResource)
         );
     }
 

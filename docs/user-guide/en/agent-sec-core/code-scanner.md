@@ -42,6 +42,13 @@ the daemon is contacted. V2 does not yet accept `--trace-context` or write
 code-scan telemetry, so Agent hooks that depend on those features remain
 deferred until their migration is complete.
 
+For Bash input, `regex` checks the whole command and each recognized inline
+interpreter payload in source order. Quoted examples and comments do not
+start a Python scan. A command substitution inside double quotes can:
+`echo "$(python3 -c 'print(1)')"` reports `language=python`, while
+`echo "python3 -c 'print(1)'"` reports `language=bash`. The scanner reads
+these strings as source; it does not run them.
+
 ### Source input channels
 
 `scan-code` accepts exactly one source. `--code` carries the snippet as a

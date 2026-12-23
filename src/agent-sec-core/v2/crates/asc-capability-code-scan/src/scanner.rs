@@ -495,6 +495,71 @@ mod tests {
     }
 
     #[test]
+    fn inline_boundaries_skip_literal_examples_and_comments() {
+        for code in [
+            r#"echo "example python3 -c 'pickle.loads(data)'""#,
+            r#"echo 'example python3 -c "pickle.loads(data)"'"#,
+            r#"echo "\$(python3 -c 'pickle.loads(data)')""#,
+            r#"echo $'it\'s python3 -c "pickle.loads(data)"'"#,
+            "echo \"$(echo ok # python -c 'pickle.loads(data)'\n)\"",
+        ] {
+            let result = scan(
+                code,
+                Language::Bash,
+                Some(&["py-unsafe-deserialization".to_owned()]),
+                "regex",
+            );
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.language, Language::Bash, "{code}");
+            assert_eq!(result.verdict, Verdict::Pass, "{code}");
+        }
+    }
+
+    #[test]
+    fn inline_boundaries_scan_executed_substitutions_and_the_outer_command() {
+        let rules = [
+            "py-unsafe-deserialization".to_owned(),
+            "shell-read-sensitive-file".to_owned(),
+        ];
+        for code in [
+            r#"echo "$(python3 -c 'pickle.loads(data)')";cat /etc/shadow"#,
+            r#"echo "`python3 -c 'pickle.loads(data)'`";cat /etc/shadow"#,
+            r#"echo "$(echo "$(python3 -c 'pickle.loads(data)')")";cat /etc/shadow"#,
+            r#"bash -c "echo $(python3 -c 'pickle.loads(data)')";cat /etc/shadow"#,
+        ] {
+            let result = scan(code, Language::Bash, Some(&rules), "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            for id in &rules {
+                assert!(
+                    result.findings.iter().any(|f| f.rule_id == *id),
+                    "{code}: missing {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_boundaries_preserve_later_findings_after_a_literal() {
+        let code = r#"echo "example python -c 'pickle.loads(data)'";python3 -c "ok" && python3 -c "shutil.rmtree('/')""#;
+        let result = scan(code, Language::Bash, None, "regex");
+        assert!(result.ok, "{}", result.summary);
+        assert_eq!(result.language, Language::Python);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "py-recursive-delete")
+        );
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "py-unsafe-deserialization")
+        );
+    }
+
+    #[test]
     fn harmless_inline_interpreters_still_pass() {
         for code in [
             r#"python3 -c "print(1)""#,
