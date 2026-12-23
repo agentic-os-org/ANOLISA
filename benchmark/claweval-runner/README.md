@@ -589,6 +589,11 @@ keeps the reply and records a failed tool result and dispatch (status 500).
 A later successful retry remains a separate success. Text inside a file
 read by `Read` does not set the operation status.
 
+Gateway health checks, including polling after a restart, and local mock service
+resets bypass HTTP proxies set in the environment. Set `gateway.port` in
+`openclaw.json` to an integer from 1 to 65535. The runner skips the health
+probe if it cannot read a valid port and rejects invalid ports before restart.
+
 Parallel workers use the same port offset for health checks, resets, tool calls,
 and audit requests to `localhost`, `127.0.0.1`, or `[::1]`. The offset changes only
 the explicit port on a loopback host. Remote hosts, paths, queries, and fragments
