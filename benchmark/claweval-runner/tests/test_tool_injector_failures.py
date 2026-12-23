@@ -655,3 +655,45 @@ def test_cleanup_parallel_isolates_container_stop_errors_and_handles_non_dict_se
 
     # Non-dict setup_info is tolerated safely.
     injector.cleanup_parallel(None, skip_dirs=True)  # type: ignore[arg-type]
+
+
+def test_cleanup_parallel_skip_dirs_retains_directories_but_sweeps_mcporter(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    (state_dir / "agents" / "claweval-a").mkdir(parents=True)
+    (state_dir / "agents" / "claweval-orphan").mkdir(parents=True)
+    (state_dir / "workspace-claweval-a").mkdir(parents=True)
+    (state_dir / "workspace-claweval-orphan").mkdir(parents=True)
+    mcporter_dir = state_dir / "mcporter"
+    mcporter_dir.mkdir(parents=True)
+    orphan_config = mcporter_dir / "claw-eval-orphan.json"
+    orphan_config.write_text("{}", encoding="utf-8")
+    other_config = mcporter_dir / "keep.json"
+    other_config.write_text("{}", encoding="utf-8")
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcp": {"servers": {"claw-eval-a": {"command": "node"}}},
+                "agents": {"list": [{"id": "claweval-a"}]},
+                "tools": {"profile": "minimal"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    injector = ToolInjector(cfg)
+    injector.cleanup_parallel(
+        {"task_slots": {"a": {"task_id": "A", "agent_id": "claweval-a"}}},
+        skip_dirs=True,
+    )
+
+    assert (state_dir / "agents" / "claweval-a").is_dir()
+    assert (state_dir / "agents" / "claweval-orphan").is_dir()
+    assert (state_dir / "workspace-claweval-a").is_dir()
+    assert (state_dir / "workspace-claweval-orphan").is_dir()
+    assert not orphan_config.exists()
+    assert other_config.read_text(encoding="utf-8") == "{}"
+    saved = json.loads(cfg.read_text(encoding="utf-8"))
+    assert saved["agents"]["list"] == []
+    assert saved["mcp"]["servers"] == {}
+    assert saved["tools"]["profile"] == "coding"
