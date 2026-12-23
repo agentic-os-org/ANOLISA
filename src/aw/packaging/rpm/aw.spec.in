@@ -198,6 +198,27 @@ for entry in %{aw_bundled_providers}; do
     provider_bin="%{buildroot}%{aw_libexecdir}/providers/$role/%{name}-provider-$role"
     test -x "$provider_bin"
     "$provider_bin" --help >/dev/null
+    manifest="%{buildroot}%{aw_datadir}/providers/$role/capabilities.json"
+    # Track nesting outside JSON strings so config.version cannot satisfy this check.
+    if [ ! -f "$manifest" ] || ! awk -v version="%{version}" '
+        { json = json $0 "\n" }
+        END {
+            while (match(json, /"(\\.|[^"\\])*"|[][{}]/)) {
+                token = substr(json, RSTART, RLENGTH)
+                json = substr(json, RSTART + RLENGTH)
+                if (token == "{" || token == "[") depth++
+                if (token == "}" || token == "]") depth--
+                if (depth == 1 && token == "\"version\"" &&
+                    sub(/^[[:space:]]*:[[:space:]]*/, "", json)) {
+                    exit (!match(json, /^"[^"]*"/) || substr(json, 1, RLENGTH) != "\"" version "\"")
+                }
+            }
+            exit 1
+        }
+    ' "$manifest"; then
+        echo "ERROR: $manifest must declare top-level version \"%{version}\"" >&2
+        exit 1
+    fi
     provider_count=$((provider_count + 1))
 done
 test "$provider_count" -ge 1
