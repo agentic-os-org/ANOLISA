@@ -145,7 +145,9 @@ ID 的会话时也遵循这一规则。每次追问都必须新建或更新返�
 
 命令行首轮或后续轮次的 JSON 结果明确报告中止或错误时，即使进程退出码
 为零，本次试验也会失败。运行器会跳过不完整会话的评分，并报告
-`cli_turn_aborted` 或 `cli_turn_error`。
+`cli_turn_aborted` 或 `cli_turn_error`。JSON 回复前后的独立日志行
+不影响结果和会话 ID 的识别。如果命令行没有输出可用的 JSON，
+运行器仍会检查会话文件是否有更新。
 
 若模拟用户的回复因 `length` 或 `content_filter` 中断，ClawEval 会报告
 `user_agent_llm_incomplete` 并跳过评分。残缺的回复不会发送给 Agent，

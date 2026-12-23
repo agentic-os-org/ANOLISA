@@ -162,7 +162,9 @@ The runner never substitutes another recently written file on a follow-up.
 On initial and follow-up CLI turns, an explicit abort or error in OpenClaw's
 JSON result fails the trial even if the process exits with code zero. The
 runner skips grading the partial transcript and reports `cli_turn_aborted`
-or `cli_turn_error`.
+or `cli_turn_error`. Diagnostic lines around the JSON reply do not hide
+its outcome or session ID. If the CLI emits no usable JSON, the runner
+still checks the transcript for changes.
 
 If the simulated user's response ends with `finish_reason` set to
 `length` or `content_filter`, ClawEval reports `user_agent_llm_incomplete`

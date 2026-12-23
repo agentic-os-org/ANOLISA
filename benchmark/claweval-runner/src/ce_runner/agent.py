@@ -531,21 +531,47 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     return session_file
 
 
+def _cli_reply(output: str) -> dict[str, Any]:
+    """Read a gateway or embedded reply among line-oriented diagnostics."""
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(output):
+        if output[pos].isspace():
+            pos += 1
+            continue
+        # Decode a whole record, including pretty-printed objects. Never
+        # search inside a log message or a payload for a nested reply.
+        if output[pos] in "{[":
+            try:
+                data, pos = decoder.raw_decode(output, pos)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(data, dict) and "level" not in data:
+                    reply = data.get("result", data)
+                    meta = reply.get("meta") if isinstance(reply, dict) else None
+                    if isinstance(meta, dict) and any(
+                        key in meta
+                        for key in ("agentMeta", "aborted", "stopReason", "error")
+                    ):
+                        return reply
+        newline = output.find("\n", pos)
+        if newline == -1:
+            break
+        pos = newline + 1
+    return {}
+
+
 def _completed_cli_result(result_path: str) -> dict[str, Any] | None:
     """Return None for an explicit turn failure, even when the CLI exited zero."""
     try:
-        with open(result_path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+        with open(result_path, encoding="utf-8-sig") as f:
+            reply = _cli_reply(f.read())
+    except (OSError, ValueError, RecursionError):
         # Keep transcript lookup for CLI versions without usable JSON.
         return {}
 
-    # Gateway replies wrap the result. Embedded fallback writes it directly.
-    reply = data.get("result", data) if isinstance(data, dict) else None
-    meta = reply.get("meta") if isinstance(reply, dict) else None
-    if not isinstance(meta, dict):
-        return {}
-
+    meta = reply.get("meta", {})
     reason = meta.get("stopReason")
     if meta.get("aborted") is True or reason == "aborted":
         _set_agent_error("cli_turn_aborted")
