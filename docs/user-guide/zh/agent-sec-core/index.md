@@ -493,6 +493,10 @@ agent-sec-cli observability report --last
 agent-sec-cli observability report --session-id <id> --format json
 ```
 
+V2 的 `observability record` 要求 `observedAt` 为带时区的日期时间字符串，例如
+`"2030-01-02T03:04:05Z"`。如果原来传入 Unix 时间戳（数字或数字串），请先按来源的
+秒或毫秒单位转换。无单位的数字输入会被拒绝，记录不会写入。
+
 V2 报告会统计会话中 `runId` 为空的记录。用 `--session-id ""` 可以精确选择
 `sessionId` 为空的会话。`--last` 也能选中这样的会话。
 

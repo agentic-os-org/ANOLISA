@@ -236,13 +236,20 @@ def test_cli_input_errors_and_unavailable_daemon_never_fall_back(ingestion):
     assert not (ingestion.directory / "data").exists()
 
 
-def test_cli_normalizes_numeric_timestamp_for_the_daemon_contract(ingestion):
+@pytest.mark.parametrize("value", [123, "123", 1893542645123.456, "1893542645123.456"])
+def test_numeric_observed_at_is_rejected_without_writes(ingestion, value):
     ingestion.start(authorize=False)
-    payload = CASES[0]["input"] | {"observedAt": 1893542645123.456}
+    payload = CASES[0]["input"] | {"observedAt": value}
     result = cli(ingestion, payload)
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 1, result.stderr
     assert result.stdout == ""
-    assert persisted(ingestion)[0]["observedAt"] == "2030-01-02T00:04:05.123456Z"
+    assert "observedAt" in result.stderr and "timezone" in result.stderr
+
+    request = raw_request()
+    request["params"]["observedAt"] = value
+    assert ingestion.call(request)["error"]["code"] == "invalid_argument"
+    assert rows(ingestion) == []
+    assert not (ingestion.directory / "data/observability.jsonl").exists()
 
 
 def run_v1_record_cli(ingestion, *args, input_text):
