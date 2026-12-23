@@ -255,6 +255,18 @@ pub(crate) fn configure_using(
         !state.starts_with(config) && (!state.exists() || state.is_dir()),
         "state must be a directory distinct from the configuration file",
     )?;
+    // Endpoint::publish also replaces the temporary names when binding sockets.
+    require(
+        ![
+            "aw.sock",
+            aw_config::service_paths::SEMANTIC_SOCKET,
+            ".aw.tmp",
+            ".io.tmp",
+        ]
+        .iter()
+        .any(|name| *config == state.join(name)),
+        "configuration path is reserved for the AW service; choose a different --config filename",
+    )?;
     require(
         !config.starts_with(prefix) && !overlaps_reserved_prefix_path(state, prefix),
         "configuration must be outside the prefix, and state must not overlap installed payloads or registration metadata",

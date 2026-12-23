@@ -129,6 +129,27 @@ fn short_init_writes_provider_selections_and_a_validated_binding() {
 }
 
 #[test]
+fn config_init_reserves_service_endpoints_before_publication() {
+    for configure in [aw_package::configure, aw_package::configure_short] {
+        let root = private_root();
+        let prefix = root.path().join("prefix");
+        let state = root.path().join("state");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+
+        for name in ["aw.sock", "./io.sock", ".aw.tmp", ".io.tmp"] {
+            let config = state.join(name);
+            let error = configure(&settings(&prefix, &config, &state, Policy::None)).unwrap_err();
+            assert!(error.to_string().contains("reserved"), "{error}");
+            assert!(fs::read_dir(&state).unwrap().next().is_none());
+        }
+
+        let config = state.join("settings.yaml");
+        configure(&settings(&prefix, &config, &state, Policy::None)).unwrap();
+        assert!(config.is_file());
+    }
+}
+
+#[test]
 fn short_init_rejects_a_non_utf8_policy_filename_before_publication() {
     use std::os::unix::ffi::OsStrExt;
     let root = private_root();
