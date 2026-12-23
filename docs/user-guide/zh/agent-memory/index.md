@@ -62,8 +62,14 @@ RPM 安装到系统级 FHS 路径：
 | OpenClaw 适配器 bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | 文档 | `/usr/share/doc/agent-memory/` |
 
-如果选择启用 `anolisa-memory@.service` 用户服务，请在首次启动前以运行该服务的用户创建状态目录，
-不要使用 `sudo`：
+使用 stdio MCP 客户端时，请保持 `anolisa-memory@.service` 禁用，按下方的
+[集成配置](#集成配置)让客户端直接启动服务。单独通过 `systemctl --user`
+启动单元时，没有客户端发送 `initialize` 请求，服务会退出。只有客户端能建立新会话，
+因此模板使用 `Restart=no`。如果之前按旧提示单独启用了该实例，切换到客户端之前，
+先运行 `systemctl --user disable --now "anolisa-memory@$USER.service"` 停止并禁用它。
+
+仅在启动器能将客户端请求送到服务的标准输入，并在整个会话中把标准输出传回客户端时，
+才使用此模板。此时，首次启动前请以运行该单元的用户创建状态目录：
 
 ```bash
 mkdir -p -m 700 "$HOME/.anolisa"
@@ -110,7 +116,9 @@ make remote-test    # 同上 + 跑测试 + clippy
 
 ### Claude Code / Cursor / Continue / 任意 stdio MCP 客户端
 
-在 MCP 配置中添加：
+在 MCP 客户端配置中添加以下内容。将 `alice` 替换为你的用户 ID，并将 `command`
+设为已安装程序的绝对路径。示例使用 RPM 路径，源码安装时请使用 `make install`
+输出的命令路径。不传参数时默认执行 `serve`。
 
 ```json
 {
@@ -126,6 +134,9 @@ make remote-test    # 同上 + 跑测试 + clippy
   }
 }
 ```
+
+在客户端发起连接，确认初始化后 `tools/list` 返回 Agent Memory 的工具列表。
+客户端断开连接时会关闭服务的标准输入，会话随之结束。
 
 描述符列出工具名，支持自动发现的客户端可直接识别。普通用户源码安装的路径为
 `${XDG_DATA_HOME:-$HOME/.local/share}/anolisa/agent-memory/mcp-servers/agent-memory.json`；

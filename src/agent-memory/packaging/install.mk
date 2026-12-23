@@ -77,6 +77,7 @@ install-core-files: ## Install existing core files without building or activatio
 	python3 packaging/render-install.py mcp config/mcp-server.json "$(DESTDIR)$(MCPDIR)/agent-memory.json" "$(BINDIR)"
 	chmod 0644 "$(DESTDIR)$(MCPDIR)/agent-memory.json"
 	@echo "==> Installed $(NAME) to $(DESTDIR)$(BINDIR)/$(NAME)"
+	@printf '==> MCP descriptor: %s\n' $(call delivery-quote,$(MCPDIR)/agent-memory.json)
 
 install-adapter-resources-staged: ## Install adapter bundle (no rebuild)
 	@echo "==> Installing adapter resources to $(DESTDIR)$(SHARE_DIR)..."
@@ -101,7 +102,8 @@ install-systemd-user: ## Install per-user systemd template (Linux only)
 	python3 packaging/render-install.py systemd packaging/systemd/anolisa-memory@.service.in \
 		"$(DESTDIR)$(UNITDIR)/anolisa-memory@.service" "$(BINDIR)"
 	chmod 0644 "$(DESTDIR)$(UNITDIR)/anolisa-memory@.service"
-	@echo "==> Enable with: systemctl --user enable --now anolisa-memory@$$USER"
+	@printf '==> Configure your MCP client to launch the server over stdio (command: %s, args: []).\n' $(call delivery-quote,$(BINDIR)/$(NAME))
+	@echo "==> The optional user unit requires a launcher that connects both streams."
 
 uninstall: ## Remove installed files
 	rm -f "$(DESTDIR)$(BINDIR)/$(NAME)"
