@@ -205,9 +205,8 @@ def _valid_classification(result: object) -> bool:
     return bool(reason) and not reason.startswith("LLM error:")
 
 
-def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
-                         api_key: str, base_url: str, model_id: str) -> dict:
-    """Use LLM to classify failure category + one-sentence key reason."""
+def build_failure_prompt(task_info: dict, grading: dict, trace_end: dict) -> str:
+    """Describe the same relevant and ignored dimensions in both report paths."""
     scores = _scores(grading.get("scores"))
     task_score = grading.get("task_score")
     primary_dimensions = _dimensions(task_info.get("primary_dimensions"))
@@ -231,7 +230,7 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
             for k, v in ignored_dims.items():
                 dimension_note += f"  - {k}: {v}\n"
 
-    prompt = f"""You are analyzing why an AI agent trial failed. Provide a failure classification and a one-sentence key reason.
+    return f"""You are analyzing why an AI agent trial failed. Provide a failure classification and a one-sentence key reason.
 
 ## Task Context
 - Task: {task_info.get('task_id', '')} ({task_info.get('task_name', '')})
@@ -265,6 +264,11 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
 
 Do NOT include any other text or explanation. Only output the JSON."""
 
+
+def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
+                         api_key: str, base_url: str, model_id: str) -> dict:
+    """Use LLM to classify failure category + one-sentence key reason."""
+    prompt = build_failure_prompt(task_info, grading, trace_end)
     try:
         client = get_llm_client(api_key, base_url)
         resp = client.chat.completions.create(

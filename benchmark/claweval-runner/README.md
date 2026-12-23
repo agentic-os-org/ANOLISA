@@ -735,6 +735,13 @@ failure reasons, and execution timing. It omits `failure_classification` and
 requires neither judge credentials nor the OpenAI SDK. Classification remains
 enabled by default.
 
+Both report commands use the task's `primary_dimensions` to explain failures.
+For example, M016 records a zero communication score under `ignored_dimensions`
+and excludes it from the low scores sent as possible causes. Without a primary
+list, both commands consider all non-efficiency dimensions. Reanalyzing failed
+traces with a primary list refreshes older cached explanations once. Scores
+and verdicts stay unchanged.
+
 When reading traces, `generate_trial_reports.py` and `analyze.py` require a JSON
 boolean in `grading_result.passed`. A missing value or a value of another type
 such as `"false"` produces a trial report with `status: "error"`. The scripts skip

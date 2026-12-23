@@ -631,6 +631,11 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
 省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
 
+两条报告命令都根据任务的 `primary_dimensions` 解释失败原因。例如，M016 的沟通得分
+为零时，报告会把它记在 `ignored_dimensions` 中，向分类器列举可能的低分原因时会排除它。
+未指定主维度时，两条命令都考虑所有非效率维度。重新分析指定了主维度的失败轨迹时，
+旧版缓存的解释会刷新一次，原始得分和判定保持不变。
+
 读取 trace 时，`generate_trial_reports.py` 和 `analyze.py` 要求 `grading_result.passed`
 为 JSON 布尔值。若缺少该字段，或其值为 `"false"` 等其他类型，试验报告会标记为
 `status: "error"`。脚本会跳过该试验的分类并继续处理其余 trace。
