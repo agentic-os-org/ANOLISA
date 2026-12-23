@@ -631,6 +631,7 @@ fn automatic_scope_compiles_only_selected_rules_and_requires_their_registered_pa
         r#"when { principal has agentType && principal.agentType == "qoder" &&"#,
     );
     policy.deployment = Some(DeploymentSelection {
+        session_ids: std::collections::BTreeMap::new(),
         skipped: Vec::new(),
         backend: DeploymentBackend::Gateway,
         statement_ids: ["policy0".to_owned()].into_iter().collect(),
@@ -712,6 +713,7 @@ fn fixed_methods_project_only_supported_routes_and_keep_the_source_guards() {
     }
     assert!(!cedar.contains("OPTIONS") && !cedar.contains("TRACE"));
     policy.deployment = Some(DeploymentSelection {
+        session_ids: std::collections::BTreeMap::new(),
         backend: DeploymentBackend::Gateway,
         skipped: Vec::new(),
         statement_ids: ["policy0".into()].into(),

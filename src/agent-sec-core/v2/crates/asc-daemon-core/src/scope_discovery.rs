@@ -353,6 +353,7 @@ when { resource.host == "api.github.com" && context.input.scheme == "https" };"#
         let mut scope = scope();
         scope.owner_uid = Some(1000);
         scope.policy_snapshots[0].deployment = Some(DeploymentSelection {
+            session_ids: std::collections::BTreeMap::new(),
             skipped: Vec::new(),
             fragments: std::collections::BTreeMap::new(),
             backend: DeploymentBackend::ActPlane,

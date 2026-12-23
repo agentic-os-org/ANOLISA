@@ -305,7 +305,7 @@ fn route_plans(
     binding: &PreparedBinding,
     backend: FilePolicyBackend,
 ) -> Result<Vec<asc_pcp::RoutePlan>, Failure> {
-    let file_route = if matches!(
+    if matches!(
         binding.scope.instance,
         asc_policy_types::binding::BindingInstance::Cgroup(_)
     ) {
@@ -315,10 +315,14 @@ fn route_plans(
                 "UNSUPPORTED_CONTAINER_BACKEND",
             ));
         }
-        CGROUP_ROUTE
-    } else {
-        backend.route()
-    };
+        // Cgroup Bindings have a single file route. Let the translator check the
+        // pinned subject and project its statements once, before dropping it.
+        return Ok(vec![(
+            CGROUP_ROUTE.into(),
+            asc_pcp::route_translation(AgentSightTranslator.translate(binding)),
+        )]);
+    }
+    let file_route = backend.route();
     let asc_policy_types::authoring::PolicySource::Cedar(source) = &binding.policy.template else {
         return Ok(vec![(
             file_route.into(),

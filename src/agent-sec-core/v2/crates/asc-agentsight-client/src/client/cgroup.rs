@@ -5,11 +5,12 @@ mod wire;
 use std::path::PathBuf;
 
 use asc_agentsight_protocol::{
-    AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION, FileProtectionPolicy, FileProtectionTargetKind,
+    AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION, AGENTSIGHT_SESSION_BINDING_PLAN_SCHEMA_VERSION,
+    FileProtectionPolicy, FileProtectionTargetKind,
 };
 use asc_policy_target_contracts::TargetDeploymentClient;
 use asc_policy_types::Validate;
-use asc_policy_types::binding::{CgroupAttributes, CgroupIdentity};
+use asc_policy_types::binding::{CgroupAttributes, CgroupIdentity, valid_session_id};
 use asc_policy_types::target::{
     DeploymentReport, Failure, FailureKind, Observation, PreparedApply, Presence,
     TargetBindingPlan, TargetRef,
@@ -638,8 +639,25 @@ fn ready(key: &Cleanup, status: &Status, target: &Target, generation: u32) -> Re
 impl TargetDeploymentClient for CgroupClient {
     fn prepare_apply(&self, plan: &TargetBindingPlan) -> Result<PreparedApply, Failure> {
         let plan = parse_plan(plan).map_err(|e| failure(&e))?;
-        let AgentSightScopePlan::Cgroup { instance } = plan.scope else {
-            return Err(reject("AGENTSIGHT_INVALID_SCOPE"));
+        let instance = match plan.scope {
+            AgentSightScopePlan::Cgroup { instance } => instance,
+            AgentSightScopePlan::Session {
+                instance,
+                session_id,
+            } => {
+                if plan.schema_version != AGENTSIGHT_SESSION_BINDING_PLAN_SCHEMA_VERSION
+                    || instance.validate().is_err()
+                    || !valid_session_id(&session_id)
+                {
+                    return Err(reject("AGENTSIGHT_INVALID_SESSION_PLAN"));
+                }
+                // The cgroup protocol cannot enforce a session qualifier. Stop before
+                // resolving the instance, registering a target or contacting the enforcer.
+                return Err(reject("AGENTSIGHT_SESSION_UNSUPPORTED"));
+            }
+            AgentSightScopePlan::ProcessTree { .. } => {
+                return Err(reject("AGENTSIGHT_INVALID_SCOPE"));
+            }
         };
         if plan.schema_version != AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION
             || instance.validate().is_err()

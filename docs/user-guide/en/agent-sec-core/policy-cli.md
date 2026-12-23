@@ -990,6 +990,9 @@ To restrict the rule to a specific Pod, add
 A standalone host uses `principal has cgroupId && principal.cgroupId == "5690"` in place of the container predicate.
 Host enforcement needs a compatible provider. Only Kubernetes enforcement has been verified with the current mountless Sight preview.
 Policies for one container share a Scope and keep separate Bindings. Each registration currently allows one active Binding.
+To prepare a session-specific Binding, add `principal has sessionId && principal.sessionId == "A"` to the same `when` clause.
+Use a case-sensitive ID of at most 256 UTF-8 bytes. The production client reports
+`AGENTSIGHT_SESSION_UNSUPPORTED` for these plans. They provide no runtime isolation.
 After creating the Policy, check for `READY` on the Binding for the current container and revision.
 See [deployment requirements and limits](../../../../src/agent-sec-core/v2/README.md#cgroup-file-policies).
 
@@ -1209,7 +1212,7 @@ agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 Binding and route `error.code` values contain 1–96 uppercase ASCII letters, digits,
 or underscores. A malformed code appears as `RECONCILE_INTERNAL_ERROR` with its original `error.kind`.
 
-When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. Back up the policy database before the first start, which upgrades it to SQLite schema version 4. To roll back to a daemon that supports only version 3, restore the consistent pre-upgrade backup before starting it.
+When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. Back up the policy database before the first start, which upgrades it to SQLite schema version 5. To roll back to a daemon that cannot open version 5, restore the consistent pre-upgrade backup before starting it.
 
 Application progresses from `PENDING_APPLY` through `APPLYING` to `READY`.
 Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with

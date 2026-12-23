@@ -617,11 +617,14 @@ service/package、server-side admission 或真实 Kubernetes rollout 验证。
 
 daemon 的 `main.rs` 调用策略下发服务初始化入口；`reconciliation.rs` 内部通过
 `AgentSightClientFactory::default()` 注册首版 PEP，并启动 Binding 后台下发；注册没有凭据或网络 I/O。
-具体 PEP 的选择和装配由该初始化模块负责。Kubernetes 容器文件策略使用独立的
+具体 PEP 的选择和装配由该初始化模块负责。覆盖整个 Kubernetes 容器的文件策略使用独立的
 `agentsight-cgroup` 路由，直连 enforcer 私有 UDS。每次下发都完整登记并核验本次响应。
 daemon 不保存或复用登记回执，也不读取或删除历史回执文件。撤销时按持久化的 Binding UUID
 查询原登记及代际。首次 Apply 被拒绝且没有 Binding 时，客户端无法据此找回旧登记 ID。
 详见[换代条件](ACS_CGROUP_TRUSTED_SNAPSHOT_PROPOSAL_zh.md#四就绪与容器换代)。
+
+同一容器的会话规则共用发现任务，按[会话分组](POLICY_SCOPE_BINDING_CONTRACT_zh.md#3-scope-拥有-binding-生命周期)生成独立 Binding。
+ActPlane 会话接口尚未接入，生产客户端在登记前拒绝会话计划，禁止改走容器或进程树下发路径。
 
 进程树 HTTP 路由的目标地址、默认 token 文件路径及凭据读取由 Client 封装，daemon/CLI 不暴露对应参数，
 CRUD request 不传递目标凭据。每次 reconcile 尝试创建 Client 并读取最新凭据；
@@ -647,6 +650,7 @@ READY 或暂时不可连接也不阻止 daemon 启动。shutdown 先停止 UDS �
 | DPROC-020 | 默认凭据不参与 daemon 启动；PAP 读查询和信号退出可用；reconciliation 不可用时仅拒绝 Binding 写入，Policy/Scope CRUD 仍可完成 | `v2/apps/asc-daemon/tests/bootstrap.rs`；`tests/reconciliation.rs::unavailable_reconciliation_only_rejects_binding_writes` |
 | DPROC-021 | daemon 注入真实 Adapter/核心/Runtime，PAP 接受后下发，Delete 清理及 owned shutdown；真实 CLI/daemon 经生产 Client 发出完整 HTTP 请求 | `v2/apps/asc-daemon/tests/reconciliation.rs::configured_composition_delivers_pap_intent_and_joins_its_workers`；`tests/v2/e2e/test_policy_delivery_e2e.py::test_discovered_binding_delivers_saved_revision_and_cleans_up` |
 | DPROC-025 | 每次下发完整登记并使用当次核验的 ID，忽略历史回执文件。首次 Apply 失败后无法确认冲突归属时不得释放登记或解绑活动策略 | [v5 模拟测试](../../v2/crates/asc-agentsight-client/tests/cgroup.rs) 的 `replay_ignores_legacy_files_and_uses_the_fresh_registration_id`、`registration_conflict_after_a_failed_first_apply_never_authorizes_release`、`replayed_detach_cannot_release_an_active_or_unverified_registration` 和 [SQLite 重启测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/container_cleanup.rs) |
+| DPROC-026 | 仅在模拟客户端验证会话分组的下发和回收。生产客户端拒绝会话计划，禁止回退到整组策略 | [模拟回执](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/session_dispatch.rs) 和 [客户端边界](../../v2/crates/asc-agentsight-client/tests/cgroup.rs) 的 `session_plans_never_reach_the_cgroup_or_process_endpoint` |
 
 DPROC-021 的 Rust 组合测试使用 scripted Client；Python E2E 使用真实 CLI/daemon、SQLite、
 procfs、Adapter 和生产 Client，仅 AgentSight HTTP 服务端为 mock。mock 监听默认地址，

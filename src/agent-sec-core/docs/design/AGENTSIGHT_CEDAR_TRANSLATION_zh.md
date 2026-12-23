@@ -2,7 +2,7 @@
 
 [English](AGENTSIGHT_CEDAR_TRANSLATION.md)
 
-下文的 HTTP 下发流程和能力字段适用于进程树。[cgroup Scope](../../v2/README.md#cgroup-file-policies)
+下文的 HTTP 下发流程和能力字段适用于进程树。[覆盖整个 cgroup 的规则](../../v2/README.md#cgroup-file-policies)
 使用 schema 3 的目标计划，由 daemon 直连 enforcer 私有 Unix socket。两条路径共用 Cedar 结构化文件策略。
 容器客户端按所请求的操作检查 `cgroup.read`、`cgroup.write`、`cgroup.delete`。
 只要有读或普通写规则，`cgroup.coverage_modes` 就须包含 `file_syscalls`，且整版显式指定
@@ -19,13 +19,17 @@ AgentSecCore 将 Cedar 的文件删除、普通写入和文件禁读限制翻译
 |---|---|
 | Cedar 源码 | 进程和 cgroup 规则共用 `seccore.system` revision 3。Policy 与 Scope/Binding 快照保留原文和版本 |
 | Translator 输入 | `PreparedBinding`；通过 `asc_policy_cedar::pst` 检查并生成 PST |
-| 部署计划 | `agentsight.actplane.binding.v2`，进程树使用 `schemaVersion: 2`，已核验的 cgroup 使用 `3` |
+| 部署计划 | `agentsight.actplane.binding.v2`，进程树使用 `schemaVersion: 2`，整个 cgroup 使用 `3`，该 cgroup 内的会话使用 `4` |
 | 结构化策略 | `application/vnd.agentsight.file-protection.v1+json`；`content` 是 JSON 文本 |
 | Sight HTTP 请求 | `POST /api/enforcement/bindings`；`policy_mode: "enforce"`，`file_protection_policy.version: 1` |
 | 准备后的请求 | HTTP 使用 `agentsight.enforcement.apply.v2`。容器使用 `agentsight.cgroup.apply.v2`，保存文件策略，并在目标引用中记录覆盖模式供重放校验。 |
 
-进程树和 cgroup 的部署计划分别使用 schema 版本 2 和 3，两者都使用版本 1 的文件防护载荷。
-原生策略沿用 `specVersion: "0.1"`，Cedar 沿用修订版 3。策略数据库的 SQLite schema 升至版本 4，用于持久化 cgroup 身份。
+会话计划携带 `scope.kind = "session"`、已核验的实例和 `scope.sessionId`。
+ActPlane 会话接口尚未接入。[生产 cgroup 客户端](../../v2/crates/asc-agentsight-client/src/client/cgroup.rs)
+在登记目标或联系 enforcer 前返回 `AGENTSIGHT_SESSION_UNSUPPORTED`，禁止降级为整个 cgroup 的计划。
+
+结构化文件策略使用版本 1 的文件防护载荷。原生策略沿用 `specVersion: "0.1"`，Cedar 沿用修订版 3。
+策略数据库的 SQLite schema 升至版本 5，用于持久化可选的会话 ID。
 文件防护载荷的类型、版本和 media type 统一定义在 SecCore 的 `asc-agentsight-protocol`，供 Translator 和
 Client 共用。该 crate 只依赖 `serde`，固定 JSON 样例用于检查序列化契约。
 增加 payload 版本需要显式修改 Translator/Client，并验证与目标发布版本的兼容性。
@@ -49,6 +53,7 @@ revision 3 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyD
 |---|---|
 | 无约束 `principal` 或 `principal is SecCore::Subject` | Scope/Binding 选择进程实例及进程树。 |
 | `principal is SecCore::Cgroup` | Scope/Binding 为 `file.read` 或 `file.write` 选择本机 cgroup 或 Kubernetes 容器。 |
+| `principal has sessionId && principal.sessionId == "A"` | 在同一 cgroup 上可选的精确会话条件。各会话的文件规则和排除路径分别编译。 |
 | 非空 `@id("label")` 和 `forbid` 上经过校验的 `@message` | 在策略快照中保留为源数据，不影响文件保护。 |
 | `action == SecCore::Action::"file.write"` | 支持；`action in [...]` 必须非空且只包含该 action |
 | `action == SecCore::Action::"file.read"` | 精确文件或目录树的 `read: true`。`action in [...]` 只能包含该 action。读写限制通过独立语句组合。 |

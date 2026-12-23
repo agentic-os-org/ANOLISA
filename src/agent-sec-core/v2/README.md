@@ -414,7 +414,8 @@ object.
 Policy create/update accepts native JSON templates and Cedar source envelopes.
 PAP validates Cedar against its exact schema before saving source; the shared
 source decoder reads historical native Policy, Scope and Binding snapshots.
-Native serialization is unchanged. SQLite schema version 4 stores cgroup identities. Saved Cedar
+Native serialization is unchanged. SQLite schema version 5 stores the optional
+session ID alongside the cgroup identity. Saved Cedar
 source can be passed to the existing `asc-policy-cedar::pst` entrypoint to
 regenerate the official PST under its saved schema. The PEP Translator supports
 Cedar `forbid` deletion, ordinary-write and file read restrictions. Unsupported semantics reject
@@ -531,6 +532,23 @@ equalities in `when`. The selector leaves the file policy body unchanged.
 The daemon derives a Scope and discovers instances asynchronously. Check the
 Binding for the intended revision and instance. Saving a Policy alone does
 not establish enforcement. See the [CLI examples](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#cedar-policy-source).
+
+**Session plans are limited to SecCore.** In `when`, join the host cgroup or
+Kubernetes container selector with `principal has sessionId && principal.sessionId == "A"`
+using `&&`. IDs are case-sensitive and limited to 256 UTF-8 bytes.
+Blank IDs, control characters, patterns
+and negated session conditions are rejected. Omitting the session condition
+selects the whole cgroup.
+The [example policies](fixtures/reconciliation/session/) share one Scope and
+one discovery worker. For a verified instance, P0 supplies the baseline, P1
+has separate Bindings for A and B, and P2 adds an independent Binding for A.
+Removing A's statements from P1 retires only P1's A Binding. The application
+must withdraw the relevant statements or policies when a session ends.
+
+ActPlane session integration is pending. The production client rejects a session
+plan with `AGENTSIGHT_SESSION_UNSUPPORTED` before contacting the enforcer.
+It never sends the plan as a whole-cgroup rule. Do not rely on these plans for
+runtime isolation.
 
 On a standalone host, use `principal has cgroupId && principal.cgroupId == "5690"`.
 Use the live non-root cgroup's canonical decimal ID as a string. Discovery
@@ -694,8 +712,9 @@ asynchronous I/O and previously authorized in-flight requests remain outside
 that guarantee. Audit and continuity across a full sidecar exit are separate.
 Before downgrading, withdraw these policies and confirm detachment while
 the client and enforcer still understand the stored coverage mode.
-Restore a consistent pre-upgrade database backup before starting a daemon
-that supports only schema version 3. It cannot open a version 4 database.
+Back up the policy database before first startup. The upgrade to version 5
+preserves previous cgroup Bindings as whole-cgroup rules. Restore a consistent
+pre-upgrade backup before starting an older daemon that cannot open version 5.
 
 ## Scope deletion and Binding lifecycle
 

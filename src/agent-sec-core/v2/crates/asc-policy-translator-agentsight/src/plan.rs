@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub use asc_agentsight_protocol::{
     AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION,
-    FILE_PROTECTION_POLICY_MEDIA_TYPE,
+    AGENTSIGHT_SESSION_BINDING_PLAN_SCHEMA_VERSION, FILE_PROTECTION_POLICY_MEDIA_TYPE,
 };
 
 /// Versioned format of the `AgentSight` Binding plan passed through PCP.
@@ -66,6 +66,13 @@ pub enum AgentSightScopePlan {
     /// Container scope, including local replay fences.
     Cgroup {
         instance: asc_policy_types::binding::CgroupIdentity,
+    },
+    /// A separate variant keeps a missing session ID from widening the policy to the cgroup.
+    Session {
+        /// The same verified instance as the owning cgroup Scope.
+        instance: asc_policy_types::binding::CgroupIdentity,
+        /// Exact, case-sensitive session selected by this Binding.
+        session_id: String,
     },
     /// Process tree rooted at the PID selected by the immutable Scope.
     ProcessTree {

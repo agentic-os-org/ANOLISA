@@ -16,6 +16,8 @@ mod container_cleanup;
 mod container_dispatch;
 #[path = "../src/table.rs"]
 mod released_schema;
+#[path = "contracts/session_groups.rs"]
+mod session_groups;
 use common::{Repository, private_dir, seed, transition};
 
 fn each(test: impl Fn(&dyn Repository)) {
@@ -1175,7 +1177,7 @@ fn cedar_snapshots_reload_after_update_delete_and_restart_using_their_saved_sche
     assert_eq!(
         db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        4
+        5
     );
     let saved: String = db
         .query_row("SELECT spec_json FROM bindings", [], |r| r.get(0))
@@ -1717,7 +1719,7 @@ fn v2_responsibilities_survive_upgrade_without_synthesized_stage_results() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
 }
 

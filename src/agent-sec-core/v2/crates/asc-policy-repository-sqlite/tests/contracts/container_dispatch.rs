@@ -9,6 +9,9 @@ use asc_policy_types::target::{
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+#[path = "session_dispatch.rs"]
+mod session_dispatch;
+
 #[derive(Default)]
 struct Queue(Mutex<Vec<ResourceId>>);
 impl BindingReconcileEnqueuer for Queue {
@@ -99,7 +102,10 @@ impl TargetDeploymentClient for Backend {
     }
 }
 
-fn reconciler(db: &Arc<SqlitePolicyRepository>, backend: &Arc<Backend>) -> BindingReconciler {
+fn reconciler(
+    db: &Arc<SqlitePolicyRepository>,
+    backend: &Arc<impl TargetDeploymentClient + 'static>,
+) -> BindingReconciler {
     let client: Arc<dyn TargetDeploymentClient> = backend.clone();
     BindingReconciler::new(
         db.clone(),

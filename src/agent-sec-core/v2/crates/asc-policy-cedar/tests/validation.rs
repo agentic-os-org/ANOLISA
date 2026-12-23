@@ -1180,6 +1180,7 @@ fn cgroup_references_in_clauses_require_an_explicit_cgroup_header() {
     for condition in [
         "!(principal has kubernetes)",
         "!(principal has cgroupId)",
+        "!(principal has sessionId)",
         "principal is SecCore::Cgroup",
         r#"principal == SecCore::Cgroup::"123""#,
     ] {
@@ -1236,13 +1237,36 @@ fn cgroup_subjects_require_one_verifiable_target_and_are_not_sandbox_requests() 
     };
     let host = r#"principal has cgroupId && principal.cgroupId == "18446744073709551615""#;
     let pod = r#"principal has kubernetes && principal.kubernetes.containerName == "agent""#;
+    let session = r#"principal has sessionId && principal.sessionId == "Session-A""#;
     for (condition, target) in [
-        (host, SubjectSelector::CgroupId(u64::MAX)),
+        (
+            host,
+            SubjectSelector::CgroupId {
+                cgroup_id: u64::MAX,
+                session_id: None,
+            },
+        ),
         (
             pod,
             SubjectSelector::Kubernetes {
                 pod_uid: None,
                 container_name: "agent".into(),
+                session_id: None,
+            },
+        ),
+        (
+            &format!("{host} && {session}"),
+            SubjectSelector::CgroupId {
+                cgroup_id: u64::MAX,
+                session_id: Some("Session-A".into()),
+            },
+        ),
+        (
+            &format!("{pod} && {session}"),
+            SubjectSelector::Kubernetes {
+                pod_uid: None,
+                container_name: "agent".into(),
+                session_id: Some("Session-A".into()),
             },
         ),
     ] {
@@ -1254,11 +1278,13 @@ fn cgroup_subjects_require_one_verifiable_target_and_are_not_sandbox_requests() 
         let clauses = residual.body().clauses();
         assert_eq!(clauses.len(), 1);
         assert!(clauses[0].to_string().contains("/secret"));
+        assert!(!clauses[0].to_string().contains("sessionId"));
     }
     for invalid in [
         "true",
         "principal has kubernetes",
         "principal has cgroupId",
+        session,
         &format!(r#"{host} && principal has agentType && principal.agentType == "cosh""#),
         &format!("{pod} && principal has ownerUid && principal.ownerUid == 1000"),
         &format!("{host} && {pod}"),
@@ -1273,4 +1299,40 @@ fn cgroup_subjects_require_one_verifiable_target_and_are_not_sandbox_requests() 
     ] {
         assert!(statements(&policy(invalid)).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn session_requires_an_explicit_cgroup_and_exact_positive_guarded_id() {
+    let rule = |condition: &str| {
+        source(&format!(
+            r#"forbid(principal is SecCore::Cgroup,
+               action == SecCore::Action::"file.read", resource is SecCore::File)
+               when {{ principal has cgroupId && principal.cgroupId == "42" }}
+               {condition};"#
+        ))
+    };
+    for invalid in [
+        "when { principal has sessionId }",
+        r#"when { principal.sessionId == "A" }"#,
+        r#"when { principal has sessionId && principal.sessionId == "" }"#,
+        r#"when { principal has sessionId && principal.sessionId == "  " }"#,
+        r#"when { principal has sessionId && principal.sessionId == "A\nB" }"#,
+        r#"when { principal has sessionId && principal.sessionId like "A*" }"#,
+        r#"when { principal has sessionId && principal.sessionId != "A" }"#,
+        "when { principal has sessionId && principal.sessionId == resource.path }",
+        r#"when { principal has sessionId && principal.sessionId == "A" && principal.sessionId == "B" }"#,
+        r#"when { principal has sessionId && (principal.sessionId == "A" || principal.sessionId == "B") }"#,
+        r#"unless { principal has sessionId && principal.sessionId == "A" }"#,
+    ] {
+        assert!(validate(&rule(invalid)).is_err(), "{invalid}");
+    }
+    let subject = source(
+        r#"forbid(principal is SecCore::Subject,
+           action == SecCore::Action::"file.read", resource is SecCore::File)
+           when { !(principal has sessionId) };"#,
+    );
+    assert!(matches!(
+        validate(&subject),
+        Err(CedarError::Unsupported { .. })
+    ));
 }

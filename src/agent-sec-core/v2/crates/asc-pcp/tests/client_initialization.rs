@@ -212,6 +212,7 @@ fn failed_file_translation_retries_old_target_cleanup_and_records_its_withdrawal
     .unwrap();
     let mut spec: PreparedBinding = serde_json::from_value(fixture["binding"].take()).unwrap();
     spec.policy.deployment = Some(DeploymentSelection {
+        session_ids: BTreeMap::new(),
         backend: DeploymentBackend::ActPlane,
         statement_ids: ["policy1".into()].into(),
         fragments: BTreeMap::new(),

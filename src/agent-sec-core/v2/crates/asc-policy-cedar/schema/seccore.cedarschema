@@ -3,7 +3,8 @@ namespace SecCore {
     entity Subject { agentType?: String, ownerUid?: Long };
     entity Cgroup {
         cgroupId?: String,
-        kubernetes?: { podUid?: String, containerName: String }
+        kubernetes?: { podUid?: String, containerName: String },
+        sessionId?: String
     };
     entity Process { program: String, resolved_program: String };
     entity File { path: String };
