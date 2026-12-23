@@ -29,10 +29,9 @@ fn ring_buffer_clang_define() -> String {
 }
 
 #[cfg(all(target_os = "linux", feature = "bpf-build"))]
-fn generate_skeleton(out: &mut PathBuf, name: &str, clang_define: &str) {
+fn bpf_builder(name: &str, clang_define: &str) -> SkeletonBuilder {
     let c_path = format!("src/bpf/{name}.bpf.c");
-    let rs_name = format!("{name}.skel.rs");
-    out.push(&rs_name);
+    println!("cargo:rerun-if-changed={c_path}");
 
     let mut builder = SkeletonBuilder::new();
     builder.source(&c_path);
@@ -47,10 +46,17 @@ fn generate_skeleton(out: &mut PathBuf, name: &str, clang_define: &str) {
         clang_args.push(clang_define.to_owned());
     }
     builder.clang_args(clang_args);
-    builder.build_and_generate(&out).unwrap();
+    builder
+}
 
-    out.pop();
-    println!("cargo:rerun-if-changed={c_path}");
+#[cfg(all(target_os = "linux", feature = "bpf-build"))]
+fn generate_skeleton(
+    out: &std::path::Path,
+    name: &str,
+    clang_define: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    bpf_builder(name, clang_define).build_and_generate(out.join(format!("{name}.skel.rs")))?;
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "bpf-build"))]
@@ -71,30 +77,34 @@ fn generate_header(out: &mut PathBuf, name: &str) {
 }
 
 #[cfg(all(target_os = "linux", feature = "bpf-build"))]
-fn generate_ebpf_artifacts(out: &mut PathBuf) {
+fn generate_ebpf_artifacts(out: &mut PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let ring_define = ring_buffer_clang_define();
     println!("cargo:rerun-if-env-changed=AGENTSIGHT_RING_BUFFER_MB");
     println!("cargo:rerun-if-changed=src/bpf/common.h");
 
-    generate_skeleton(out, "sslsniff", &ring_define);
+    generate_skeleton(out, "sslsniff", &ring_define)?;
     generate_header(out, "sslsniff");
 
-    generate_skeleton(out, "proctrace", &ring_define);
+    generate_skeleton(out, "proctrace", &ring_define)?;
     generate_header(out, "proctrace");
 
-    generate_skeleton(out, "procmon", &ring_define);
+    generate_skeleton(out, "procmon", &ring_define)?;
     generate_header(out, "procmon");
 
-    generate_skeleton(out, "filewatch", &ring_define);
+    generate_skeleton(out, "filewatch", &ring_define)?;
     generate_header(out, "filewatch");
 
-    generate_skeleton(out, "filewrite", &ring_define);
+    generate_skeleton(out, "filewrite", &ring_define)?;
     generate_header(out, "filewrite");
+    // The on-demand diagnostic attaches optional symbols through the object API.
+    bpf_builder("hotwrites", "")
+        .obj(out.join("hotwrites.bpf.o"))
+        .build()?;
 
-    generate_skeleton(out, "udpdns", &ring_define);
+    generate_skeleton(out, "udpdns", &ring_define)?;
     generate_header(out, "udpdns");
 
-    generate_skeleton(out, "tcpsniff", &ring_define);
+    generate_skeleton(out, "tcpsniff", &ring_define)
 }
 
 #[cfg(all(target_os = "linux", feature = "bpf-build"))]
@@ -221,12 +231,12 @@ fn generate_c_header(crate_dir: &str) {
     check_ffi_header_drift(crate_dir, &header_path);
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "linux", feature = "bpf-build"))]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         let mut out =
             PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set in build script"));
-        generate_ebpf_artifacts(&mut out);
+        generate_ebpf_artifacts(&mut out)?;
     }
 
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set");
@@ -245,4 +255,5 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         generate_c_header(&manifest_dir);
     }
+    Ok(())
 }
