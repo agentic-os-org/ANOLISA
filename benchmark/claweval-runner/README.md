@@ -567,6 +567,11 @@ are preserved. For example, with an offset of 50, a tool configured on
 for both native MCP and virtual mcporter calls. With saved audit data,
 `audit_snapshot.audit_url` uses the same offset without another request.
 
+For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
+exit code changes an otherwise successful virtual tool dispatch to status 500.
+The original exec record is unchanged. For compound commands the shell status
+can belong to another process, so the converter uses the existing diagnostics.
+
 The standalone converter reads audits directly from these loopback workers,
 ignoring HTTPX proxy and certificate environment settings for those requests.
 A failing required audit stops conversion even when a proxy could return

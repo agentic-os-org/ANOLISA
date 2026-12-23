@@ -351,7 +351,9 @@ def derive_response_status(
     return 500 if is_error else 200
 
 
-def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[str, str]] | None:
+def _parse_mcporter_call(
+    command: str, task_tools: set[str]
+) -> tuple[str, dict[str, str], bool] | None:
     """Recognize supported mcporter calls and retain shell argument boundaries."""
     if not isinstance(command, str):
         return None
@@ -395,7 +397,21 @@ def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[
         return None
 
     input_params = dict(part.split(":", 1) for part in parameters if ":" in part)
-    return tool_name, input_params
+    # A compound command reports the shell's exit code, which may belong
+    # to a different process. Redirection alone still runs a single command.
+    # shlex groups adjacent operators such as "&&(" into one token.
+    # Quoted newlines survive in tokens, while shell line breaks do not.
+    parts = tokens[:-1] if tokens[-1] == ";" else tokens
+    standalone = (
+        index == 0
+        and command.strip().count("\n") == sum(part.count("\n") for part in parts)
+        and not any(
+            part and not part.strip(lexer.punctuation_chars)
+            and part not in {">", ">>", "<", ">&", "<&", "&>", "&>>", "<<<", "<>"}
+            for part in parts
+        )
+    )
+    return tool_name, input_params, standalone
 
 
 def _usage_count(usage: dict, field: str) -> int:
@@ -528,13 +544,15 @@ def convert_session_to_trace(
         parsed = _parse_mcporter_call(cmd, task_tools)
         if parsed is None:
             return None
-        tool_name, input_params = parsed
+        tool_name, input_params, standalone = parsed
 
         # Build virtual tool_dispatch
         endpoint_url = endpoint_urls.get(tool_name, "")
 
         result_body = tc_info.get("result", "")
         status = tc_info["response_status"]
+        if status == 200 and standalone and tc_info.get("exec_failed"):
+            status = 500
         # mcporter emits diagnostics on their own lines. JSON result fields
         # can contain the same text without indicating a failed call.
         # splitlines() also splits Unicode separators inside valid JSON strings.
@@ -728,6 +746,13 @@ def convert_session_to_trace(
             # not tool_result timestamp. Will be sorted into correct position.
             if tc_info is not None:
                 tc_info["result"] = result_text
+                details = msg.get("details")
+                if call_name == "exec" and isinstance(details, dict):
+                    # OpenClaw can report a nonzero exit as completed without isError.
+                    code = details.get("exitCode")
+                    tc_info["exec_failed"] = details.get("status") == "failed" or (
+                        type(code) is int and code != 0
+                    )
                 # A single block is the joined body. For multiple blocks a
                 # validation error can be in one block or span several.
                 if mock_error is not None:
