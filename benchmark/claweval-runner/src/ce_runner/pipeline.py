@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -133,6 +134,7 @@ def _read_grading_scores(
     trace_file: str | None,
     *,
     expected_trace_id: str | None = None,
+    expected_attempt_id: str | None = None,
     ignore_grade_from: tuple[int, int] | None = None,
 ) -> tuple[dict, bool]:
     """Read terminal token counts and the current grading result.
@@ -182,6 +184,11 @@ def _read_grading_scores(
                         if type(count) is int and count >= 0:
                             scores[field] = count
                 elif use_grade and event.get("type") == "grading_result":
+                    # Another grader can replace the result for the same
+                    # trace after our child exits but before we open it.
+                    if (expected_attempt_id is not None
+                            and event.get("grading_attempt_id") != expected_attempt_id):
+                        return empty, False
                     passed = event.get("passed")
                     # Older traces also encode verdicts as integer flags.
                     if type(passed) is int and passed in (0, 1):
@@ -245,8 +252,10 @@ def phase_grade(
     judge_model = str(cfg.get("model") or cfg.get("model_id") or "")
     judge_base_url = str(cfg.get("base_url") or "")
     judge_api_key = str(cfg.get("api_key") or "")
+    attempt_id = uuid.uuid4().hex
     cmd = [
         _PYTHON, "-m", "ce_runner.grader_runner",
+        "--grading-attempt-id", attempt_id,
         "--trace", resolved_trace,
         "--task-yaml", resolved_task_yaml,
         "--judge-model", judge_model,
@@ -306,6 +315,7 @@ def phase_grade(
     scores, grading_result_seen = _read_grading_scores(
         resolved_trace if trace_before is not None else None,
         expected_trace_id=trace_id,
+        expected_attempt_id=attempt_id,
         ignore_grade_from=trace_before if rc else None,
     )
     if not grading_result_seen:

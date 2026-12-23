@@ -534,10 +534,12 @@ ClawEval 原生运行器在智能体执行异常时也会写入 `trace_end`。�
 尝试记为 `grader_rc_75`，并保留并发写入方的结果。请等其他写入结束后，
 用当前 trace 和对应的评测数据重试。
 
-评分器退出后，若原始 trace 有 `trace_id`，运行器会核对该编号。评分器正常
-退出后，如果文件被另一轮试验替换，或无法读到评分结果，运行器会报告
-`grader_result_unavailable`，并丢弃其他试验的成绩和 token 用量。恢复批次时
-可用 `--retry-failed` 重试。对同一份 trace 重新评分仍共用原编号。
+运行器为每次评分分配独立的 `grading_attempt_id`。评分器退出后，运行器核对
+`grading_result` 中的该编号，以及原始轨迹中已有的 `trace_id`。即使是同一份
+轨迹，如果其他评分进程替换了结果，运行器也会丢弃对方的分数和 token 用量。
+未找到匹配结果时，正常退出会报告 `grader_result_unavailable`，异常退出则保留
+退出码错误。等其他进程写入结束后，恢复批次时可用 `--retry-failed` 重试。
+旧轨迹和单独重评都无需提供评分编号。
 
 如果任务声明了 `env_snapshot_commands`，请追加 `--env-snapshot PATH`，
 指向该次试验保存的 `env_snapshot.json`。trace 本身不包含命令的执行结果。

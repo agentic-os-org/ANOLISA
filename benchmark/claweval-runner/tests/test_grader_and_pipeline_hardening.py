@@ -1880,6 +1880,9 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
 
     def fake_run(cmd: list[str], **kwargs: Any) -> Any:
         captured_cmd.extend(cmd)
+        grade = json.loads(trace.read_text(encoding="utf-8"))
+        grade["grading_attempt_id"] = cmd[cmd.index("--grading-attempt-id") + 1]
+        trace.write_text(json.dumps(grade) + "\n", encoding="utf-8")
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(pipeline_env.module.subprocess, "run", fake_run)
@@ -2123,3 +2126,30 @@ def test_raw_verdict_checks_only_the_selected_score(grader_env, content, invalid
     choice = SimpleNamespace(message=SimpleNamespace(content=content))
     error = grader_env.module._prepare_judge_score(choice)
     assert error == ("non-finite score" if invalid else None)
+
+
+def test_regrading_the_same_trace_requires_a_fresh_publication(
+    sample_trace: Path,
+    grader_env: SimpleNamespace,
+    pipeline_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline = pipeline_env.module
+    attempts = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        monkeypatch.setattr(sys, "argv", cmd[2:])
+        grader_env.module.main()
+        row = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
+        attempts.append(row["grading_attempt_id"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    for _ in range(2):
+        assert pipeline.phase_grade(str(sample_trace), "task.yaml", None)["passed"]
+    assert attempts[0] != attempts[1]
+
+    # A standalone regrade must not inherit the last runner's identity.
+    grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+    row = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
+    assert "grading_attempt_id" not in row

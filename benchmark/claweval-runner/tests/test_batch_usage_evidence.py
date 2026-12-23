@@ -78,6 +78,19 @@ def grader_config():
     return {"model": "test", "api_key": "offline", "base_url": "http://localhost"}
 
 
+def grade_process(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+    trace = Path(cmd[cmd.index("--trace") + 1])
+    result = {
+        "type": "grading_result",
+        "grading_attempt_id": cmd[cmd.index("--grading-attempt-id") + 1],
+        "task_score": 1,
+        "passed": True,
+    }
+    with trace.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(result) + "\n")
+    return SimpleNamespace(returncode=0)
+
+
 @pytest.mark.parametrize(
     "delay, failure", [(0, None), (60, None), (60, "grade"), (60, "pool")]
 )
@@ -97,14 +110,6 @@ def test_batch_publishes_converted_usage_for_the_offline_report(
     trace = convert_trial(tmp_path, [(8, 3), (5, 4)])
     results_dir = tmp_path / "batch"
     results_dir.mkdir()
-
-    def grade_process(*args, **kwargs):
-        with trace.open("a", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps({"type": "grading_result", "task_score": 1, "passed": True})
-                + "\n"
-            )
-        return SimpleNamespace(returncode=0)
 
     def grade(task_id, session, yaml_path, output, judge, *args, **kwargs):
         nonlocal now
@@ -223,13 +228,8 @@ def test_failed_regrade_preserves_usage_without_reusing_verdict(
 
 def test_legacy_trace_without_usage_keeps_measurements_absent(tmp_path, monkeypatch):
     trace = tmp_path / "old.jsonl"
-    trace.write_text(
-        '{"type": "trace_end"}\n{"type": "grading_result", "passed": true}\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        pipeline.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0)
-    )
+    trace.write_text('{"type": "trace_end"}\n', encoding="utf-8")
+    monkeypatch.setattr(pipeline.subprocess, "run", grade_process)
     scores = pipeline.phase_grade(str(trace), "task.yaml", grader_config())
     assert scores["passed"] is True
     assert "input_tokens" not in scores and "output_tokens" not in scores

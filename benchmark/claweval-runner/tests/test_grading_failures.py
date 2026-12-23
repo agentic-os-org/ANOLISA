@@ -66,6 +66,7 @@ def _grade(
                     json.dumps(
                         {
                             "type": "grading_result",
+                            "grading_attempt_id": cmd[cmd.index("--grading-attempt-id") + 1],
                             "scores": {
                                 "completion": score,
                                 "robustness": score,
@@ -135,10 +136,15 @@ def test_invalid_replacement_discards_grade_but_keeps_usage(
         },
         {"type": "grading_result", "passed": verdict, "task_score": 0},
     ]
-    trace.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
-    monkeypatch.setattr(
-        pipeline.subprocess, "run", lambda *a, **kw: types.SimpleNamespace(returncode=0)
-    )
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events[:2]), encoding="utf-8")
+
+    def run(cmd: list[str], **kwargs: Any) -> Any:
+        for grade in events[2:]:
+            grade["grading_attempt_id"] = cmd[cmd.index("--grading-attempt-id") + 1]
+        trace.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
     result = pipeline.phase_grade(str(trace), "task.yaml", None)
     assert result["error"] == "grader_result_unavailable"
     assert result["passed"] is False
@@ -221,6 +227,10 @@ def test_trace_conflict_does_not_credit_the_competing_regrade(
         ("no_header", 0),
         ("same", 0),
         ("same", 1),
+        ("other_attempt", 0),
+        ("other_attempt", 1),
+        ("standalone", 0),
+        ("standalone", 1),
     ],
 )
 def test_grade_readback_stays_with_its_trial(
@@ -249,9 +259,15 @@ def test_grade_readback_stays_with_its_trial(
         events.pop()
     if publication == "no_header":
         events.pop(0)
-    data = "".join(json.dumps(row) + "\n" for row in events)
+    data = ""
 
-    def run(*args: Any, **kwargs: Any) -> Any:
+    def run(cmd: list[str], **kwargs: Any) -> Any:
+        nonlocal data
+        if publication == "other_attempt":
+            events[-1]["grading_attempt_id"] = "another-grader"
+        elif publication not in {"standalone", "ungraded"}:
+            events[-1]["grading_attempt_id"] = cmd[cmd.index("--grading-attempt-id") + 1]
+        data = "".join(json.dumps(row) + "\n" for row in events)
         if publication == "missing":
             trace.unlink()
         else:
