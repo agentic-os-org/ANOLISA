@@ -271,7 +271,24 @@ fn grants<'a>(
         }
         true
     });
-    for restriction in restrictions {
+    let unenforced: Vec<bool> = restrictions
+        .iter()
+        .map(|restriction| {
+            permits
+                .iter()
+                .any(|grant| restriction.rule.overlap(grant) == Overlap::Partial)
+                || !permits.is_empty()
+        })
+        .collect();
+    // Path rules cannot rule out other names for the same inode. An
+    // execution restriction that only yields an alias warning would leave the
+    // forbidden program reachable through the retained grant.
+    let withhold_execution =
+        access == BitFlags::from(AccessFs::Execute) && unenforced.iter().any(|item| *item);
+    if withhold_execution {
+        permits.clear();
+    }
+    for (restriction, unenforced) in restrictions.into_iter().zip(unenforced) {
         let label = restriction.label;
         let paths = restriction
             .rule
@@ -285,7 +302,15 @@ fn grants<'a>(
         } else {
             "outside"
         };
-        if let Some(grant) = permits
+        if withhold_execution && unenforced {
+            plan.record(
+                DiagnosticKind::Unenforced,
+                label,
+                format!(
+                    "{name} restriction {qualifier} {paths} not enforced; withholding all execution grants"
+                ),
+            );
+        } else if let Some(grant) = permits
             .iter()
             .find(|grant| restriction.rule.overlap(grant) == Overlap::Partial)
         {
@@ -299,9 +324,13 @@ fn grants<'a>(
             );
         } else if !permits.is_empty() {
             // The strict launcher cannot guarantee disjoint inode grants from path names.
-            plan.record(DiagnosticKind::Unenforced, label, format!(
-                "excluded {name} grants {qualifier} {paths}; access through filesystem aliases is not ruled out"
-            ));
+            plan.record(
+                DiagnosticKind::Unenforced,
+                label,
+                format!(
+                    "excluded {name} grants {qualifier} {paths}; access through filesystem aliases is not ruled out"
+                ),
+            );
         } else {
             plan.record(
                 DiagnosticKind::Mapped,
