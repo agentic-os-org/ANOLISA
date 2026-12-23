@@ -58,6 +58,7 @@ from report_formatting import (
     index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    unique_batch_fields,
     validate_pass_flags,
 )
 
@@ -380,7 +381,7 @@ def checked_batch_summary(path: Path, data: list) -> bytes | None:
         payload = path.read_bytes()
     except FileNotFoundError:
         return None
-    summary = json.loads(payload)
+    summary = json.loads(payload, object_pairs_hook=unique_batch_fields)
     if not isinstance(summary, dict):
         raise ValueError("expected a JSON object")
 
@@ -603,9 +604,9 @@ Examples:
         sys.exit(1)
 
     print(f"Step 2: Reading {batch_results_path}", file=sys.stderr)
-    with open(batch_results_path, encoding="utf-8") as f:
-        data = json.load(f)
     try:
+        with open(batch_results_path, encoding="utf-8") as f:
+            data = json.load(f, object_pairs_hook=unique_batch_fields)
         validate_pass_flags(data)
     except ValueError as error:
         sys.exit(f"Error: batch_results.json: {error}")
