@@ -42,7 +42,9 @@ Usage:
 
 import argparse
 import json
+import math
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -130,83 +132,93 @@ def select_task_traces(trace_files: list[str], task_ids: list[str] | None) -> li
     return [trace_path for trace_path in trace_files if resolve_task_id(os.path.basename(trace_path)) in requested]
 
 
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _scores(raw: object) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and _finite_number(v)}
+
+
+def _dimensions(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [name for name in raw if isinstance(name, str) and name.strip()]
+
+
+def _low_judge_calls(grading: dict):
+    calls = grading.get("judge_calls")
+    if not isinstance(calls, list):
+        return
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        score = call.get("score")
+        if _finite_number(score) and score < 0.5:
+            yield score, _text(call.get("rubric_preview")), _text(call.get("reasoning"))
+
+
+def _low_dimensions(scores: dict, primary: list[str]) -> tuple[dict, dict]:
+    relevant, ignored = {}, {}
+    for key, value in scores.items():
+        if value >= 0.5 or key in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s"):
+            continue
+        target = ignored if primary and key not in primary else relevant
+        target[key] = value
+    return relevant, ignored
+
+
 def infer_failure_reason(grading: dict, scores: dict, primary_dimensions: list | None = None) -> list:
-    """Extract structured failure info from judge scores and reasoning.
-    
-    Args:
-        grading: The grading result dict
-        scores: The dimension scores dict
-        primary_dimensions: List of primary dimensions for this task. If provided,
-                           only include failures related to these dimensions.
-    """
-    reasons = []
-    for jc in grading.get("judge_calls", []):
-        score = jc.get("score", 1.0)
-        reasoning = jc.get("reasoning", "")
-        rubric = jc.get("rubric_preview", "")[:80]
-        if score < 0.5:
-            reasons.append({"judge_rubric": rubric, "score": score, "reasoning": reasoning})
-
-    # Get all low dimensions
-    all_low_dims = {}
-    for key, val in scores.items():
-        if isinstance(val, (int, float)) and val < 0.5 and key not in (
-            "efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s"
-        ):
-            all_low_dims[key] = val
-    
-    # Filter to only primary dimensions if specified
-    if primary_dimensions:
-        low_dims = {k: v for k, v in all_low_dims.items() if k in primary_dimensions}
-        ignored_dims = {k: v for k, v in all_low_dims.items() if k not in primary_dimensions}
-        
-        if low_dims:
-            reasons.append({"low_dimension_scores": low_dims})
-        if ignored_dims:
-            reasons.append({
-                "note": "The following dimensions scored low but are not primary to this task (ignored)",
-                "ignored_dimensions": ignored_dims
-            })
-    else:
-        if all_low_dims:
-            reasons.append({"low_dimension_scores": all_low_dims})
-
-    reasons.append({"task_score": grading.get("task_score", 0)})
+    """Extract low judge scores and distinguish non-primary dimensions."""
+    reasons = [
+        {"judge_rubric": rubric[:80], "score": score, "reasoning": reasoning}
+        for score, rubric, reasoning in _low_judge_calls(grading)
+    ]
+    low_dims, ignored_dims = _low_dimensions(_scores(scores), _dimensions(primary_dimensions))
+    if low_dims:
+        reasons.append({"low_dimension_scores": low_dims})
+    if ignored_dims:
+        reasons.append({
+            "note": "The following dimensions scored low but are not primary to this task (ignored)",
+            "ignored_dimensions": ignored_dims,
+        })
+    score = grading.get("task_score")
+    reasons.append({"task_score": score if _finite_number(score) else 0})
     return reasons
+
+
+def _valid_classification(result: object) -> bool:
+    if not isinstance(result, dict) or result.get("category") not in FAILURE_CATEGORIES:
+        return False
+    reason = _text(result.get("key_reason_zh")).strip()
+    return bool(reason) and not reason.startswith("LLM error:")
 
 
 def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
                          api_key: str, base_url: str, model_id: str) -> dict:
     """Use LLM to classify failure category + one-sentence key reason."""
-    scores = grading.get("scores", {})
-    task_score = grading.get("task_score", 0)
-    primary_dimensions = task_info.get("primary_dimensions", [])
-
-    judge_reasons = []
-    for jc in grading.get("judge_calls", []):
-        if jc.get("score", 1.0) < 0.5:
-            judge_reasons.append({
-                "rubric": jc.get("rubric_preview", "")[:100],
-                "score": jc.get("score"),
-                "reasoning": jc.get("reasoning", ""),
-            })
-
-    # Only include low dimensions that are relevant to this task
-    all_low_dims = {k: v for k, v in scores.items()
-                    if isinstance(v, (int, float)) and v < 0.5
-                    and k not in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s")}
-    
-    # Filter to only include dimensions that are primary for this task
-    # If task has no primary_dimensions defined, include all low dimensions
-    if primary_dimensions:
-        low_dims = {k: v for k, v in all_low_dims.items() if k in primary_dimensions}
-        ignored_dims = {k: v for k, v in all_low_dims.items() if k not in primary_dimensions}
-    else:
-        low_dims = all_low_dims
-        ignored_dims = {}
-
-    wall_time = trace_end.get("wall_time_s", 0) if trace_end else 0
-    total_turns = trace_end.get("total_turns", 0) if trace_end else 0
+    scores = _scores(grading.get("scores"))
+    task_score = grading.get("task_score")
+    primary_dimensions = _dimensions(task_info.get("primary_dimensions"))
+    judge_reasons = [
+        {"rubric": rubric[:100], "score": score, "reasoning": reasoning}
+        for score, rubric, reasoning in _low_judge_calls(grading)
+    ]
+    low_dims, ignored_dims = _low_dimensions(scores, primary_dimensions)
+    end = trace_end if isinstance(trace_end, dict) else {}
+    wall_time = end.get("wall_time_s")
+    total_turns = end.get("total_turns")
 
     # Build dimension relevance note
     dimension_note = ""
@@ -224,14 +236,14 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
 ## Task Context
 - Task: {task_info.get('task_id', '')} ({task_info.get('task_name', '')})
 - Category: {task_info.get('category', '')}
-- Prompt: {task_info.get('prompt', '')[:200]}
-- Scoring rubric: {task_info.get('judge_rubric', '')[:200]}
+- Prompt: {_text(task_info.get('prompt'))[:200]}
+- Scoring rubric: {_text(task_info.get('judge_rubric'))[:200]}
 {dimension_note}
 ## Trial Results
-- Task score: {task_score}
+- Task score: {task_score if _finite_number(task_score) else 0}
 - Dimension scores: {json.dumps(scores, ensure_ascii=False)}
-- Total turns: {total_turns}
-- Wall time: {wall_time:.0f}s
+- Total turns: {total_turns if _finite_number(total_turns) else 0}
+- Wall time: {wall_time if _finite_number(wall_time) else 0:.0f}s
 
 ## Judge Reasoning for Low Scores
 {json.dumps(judge_reasons, ensure_ascii=False, indent=2)}
@@ -261,10 +273,14 @@ Do NOT include any other text or explanation. Only output the JSON."""
             temperature=0,
             max_tokens=256,
         )
-        text = resp.choices[0].message.content.strip()
-        if text.startswith("```"):
-            text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        return json.loads(text)
+        text = _text(resp.choices[0].message.content).strip() if resp.choices else ""
+        if not text:
+            raise ValueError("empty classification")
+        fence = re.fullmatch(r"```(?:[\w+-]+)?\s*(.*?)\s*```", text, re.DOTALL)
+        result = json.loads(fence.group(1) if fence else text)
+        if not _valid_classification(result):
+            raise ValueError("invalid failure classification")
+        return {"category": result["category"], "key_reason_zh": result["key_reason_zh"].strip()}
     except Exception as e:
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
 
@@ -286,7 +302,7 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
 
     if error:
         grading = None
-    scores = grading.get("scores", {}) if grading else {}
+    scores = _scores(grading.get("scores")) if grading else {}
     passed = grading.get("passed", False) if grading else False
     task_score = grading.get("task_score", 0) if grading else 0
     trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
@@ -294,10 +310,10 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
     report = {
         "trace_file": trace_filename,
         "task_id": task_id,
-        "task_name": task_info.get("task_name", ""),
+        "task_name": _text(task_info.get("task_name")),
         "trial_id": trial_id,
         "status": "succ" if passed else "fail",
-        "task_score": task_score,
+        "task_score": task_score if _finite_number(task_score) else 0,
         "scores": scores,
     }
 
@@ -307,14 +323,21 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
         return trace_filename, report
 
     if not passed:
-        primary_dims = task_info.get("primary_dimensions", [])
+        primary_dims = _dimensions(task_info.get("primary_dimensions"))
         report["failure_reason"] = infer_failure_reason(grading, scores, primary_dims)
-        report["task_scoring_components"] = task_info.get("scoring_components", [])
-        report["task_judge_rubric"] = task_info.get("judge_rubric", "")[:500]
+        components = task_info.get("scoring_components", [])
+        try:
+            # YAML metadata can include values (e.g. dates) that JSON cannot represent.
+            json.dumps(components, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            components = []
+        report["task_scoring_components"] = components
+        report["task_judge_rubric"] = _text(task_info.get("judge_rubric"))[:500]
         report["task_primary_dimensions"] = primary_dims
-        if trace_end:
-            report["total_turns"] = trace_end.get("total_turns")
-            report["wall_time_s"] = trace_end.get("wall_time_s")
+        if isinstance(trace_end, dict) and trace_end:
+            for key in ("total_turns", "wall_time_s"):
+                value = trace_end.get(key)
+                report[key] = value if _finite_number(value) else None
 
         if settings.get("classify_failures", True):
             classification = llm_classify_failure(
@@ -386,7 +409,8 @@ def main():
 
     # Match only filenames and keep skipping hidden traces as glob.glob did.
     trace_files = sorted(
-        str(path) for path in Path(trace_dir).glob("*.jsonl") if not path.name.startswith(".")
+        str(path) for path in Path(trace_dir).glob("*.jsonl")
+        if not path.name.startswith(".") and path.is_file()
     )
     try:
         trace_files = select_task_traces(trace_files, args.task_id)
@@ -422,12 +446,7 @@ def main():
         elif report["status"] == "fail":
             fail_count += 1
             if settings["classify_failures"]:
-                fc = report.get("failure_classification", {})
-                # The exception path also carries key_reason_zh, so a failure sentinel
-                # must not be counted as a valid classification.
-                if str(fc.get("key_reason_zh", "")).startswith("LLM error:"):
-                    llm_err += 1
-                elif fc.get("category", "other") != "other" or "key_reason_zh" in fc:
+                if _valid_classification(report.get("failure_classification")):
                     llm_ok += 1
                 else:
                     llm_err += 1

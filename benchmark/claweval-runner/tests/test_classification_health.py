@@ -33,6 +33,7 @@ def reports(monkeypatch: pytest.MonkeyPatch) -> Any:
     openai.OpenAI = object
     monkeypatch.setitem(sys.modules, "openai", openai)
     source = Path(__file__).parents[1] / "scripts" / "generate_trial_reports.py"
+    monkeypatch.syspath_prepend(str(source.parent))
     spec = importlib.util.spec_from_file_location("fixture_trial_reports", source)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -45,10 +46,10 @@ def _run_report(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     passed: bool,
-    answer: str | Exception,
+    answer: str | Exception | None,
 ) -> dict[str, Any]:
     traces = tmp_path / "traces"
-    traces.mkdir()
+    traces.mkdir(exist_ok=True)
     task = tmp_path / "tasks" / "fixture-task"
     task.mkdir(parents=True)
     (task / "task.yaml").write_text("task_id: fixture-task\n", encoding="utf-8")
@@ -97,22 +98,93 @@ def _run_report(
         ],
     )
     reports.main()
+    assert sorted(p.name for p in output.glob("*.json")) == ["fixture-task_trial.json"]
     return json.loads((output / "fixture-task_trial.json").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("answer", [RuntimeError("fixture service unavailable"), "not JSON"])
+def test_trace_discovery_skips_directories_and_hidden_files(reports, monkeypatch, tmp_path):
+    (tmp_path / "traces/ignored.jsonl").mkdir(parents=True)
+    (tmp_path / "traces/.hidden.jsonl").touch()
+    _run_report(reports, monkeypatch, tmp_path, True, None)
+
+
+@pytest.mark.parametrize("answer", [
+    RuntimeError("fixture service unavailable"), "not JSON", None, "[]", "null", "{}",
+    '{"category":"other","key_reason_zh":"   "}',
+    '{"category":"other","key_reason_zh":42}',
+    '{"category":"unknown","key_reason_zh":"reason"}',
+])
 def test_failed_llm_classification_is_counted_as_an_error(
     reports: Any,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    answer: str | Exception,
+    answer: str | Exception | None,
 ) -> None:
     report = _run_report(reports, monkeypatch, tmp_path, False, answer)
     assert report["failure_classification"]["key_reason_zh"].startswith("LLM error:")
     assert "LLM classification: 0 ok, 1 errors" in capsys.readouterr().out
     assert report["status"] == "fail"
     assert report["task_score"] == 0.0
+
+
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_fenced_classification(reports, monkeypatch, tmp_path, capsys, separator):
+    result = {"category": "tool_error", "key_reason_zh": "fixture explanation"}
+    answer = f"```json{separator}{json.dumps(result)}{separator}```"
+    report = _run_report(reports, monkeypatch, tmp_path, False, answer)
+    assert report["failure_classification"] == result
+    assert "LLM classification: 1 ok, 0 errors" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("invalid", [None, {"category": "other", "key_reason_zh": ""}])
+def test_health_checks_classification_independently(reports, monkeypatch, tmp_path, capsys, invalid):
+    monkeypatch.setattr(reports, "llm_classify_failure", lambda *args: invalid)
+    _run_report(reports, monkeypatch, tmp_path, False, None)
+    assert "LLM classification: 0 ok, 1 errors" in capsys.readouterr().out
+
+
+def test_bad_optional_fields_keep_real_failure_evidence(reports, monkeypatch):
+    grading = {
+        "passed": False,
+        "scores": {"bad": object(), "bool": False, "nan": float("nan"), "accuracy": 0.2},
+        "judge_calls": [
+            None, {"score": "0"}, {"score": False}, {"score": float("-inf")},
+            {"score": 0.3, "rubric_preview": None, "reasoning": object()},
+        ],
+    }
+    task = {
+        "primary_dimensions": ["accuracy", None], "judge_rubric": None,
+        "prompt": 1, "scoring_components": [object()],
+    }
+    end = {"wall_time_s": float("inf")}
+    monkeypatch.setattr(reports, "load_task_info", lambda *args, **kw: task)
+    monkeypatch.setattr(reports, "load_grading_result", lambda path: (grading, end))
+    prompts = []
+
+    def create(**kwargs):
+        prompts.append(kwargs["messages"][0]["content"])
+        return types.SimpleNamespace(choices=[])
+
+    client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr(reports, "get_llm_client", lambda *args: client)
+    settings = {"tasks_dir": ".", "judge_api_key": "", "judge_base_url": "", "judge_model_id": ""}
+    _, report = reports.process_one_trace("fixture_trial.jsonl", settings, {})
+    json.dumps(report, allow_nan=False)
+    assert report["scores"] == {"accuracy": 0.2}
+    assert report["wall_time_s"] is None
+    assert report["task_scoring_components"] == []
+    assert report["task_primary_dimensions"] == ["accuracy"]
+    assert report["failure_reason"] == [
+        {"judge_rubric": "", "reasoning": "", "score": 0.3},
+        {"low_dimension_scores": {"accuracy": 0.2}},
+        {"task_score": 0},
+    ]
+    assert len(prompts) == 1 and "accuracy" in prompts[0] and "Infinity" not in prompts[0]
+    assert report["failure_classification"]["key_reason_zh"].startswith("LLM error:")
+    assert reports.infer_failure_reason({"judge_calls": None}, None) == [{"task_score": 0}]
 
 
 @pytest.mark.parametrize("category", ["other", "tool_error"])
