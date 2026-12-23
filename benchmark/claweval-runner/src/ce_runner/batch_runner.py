@@ -319,7 +319,9 @@ def _run_batch(
 
     # Load config only after task selection so dry runs need no credentials.
     cfg = load_config(config_path) if config_path else {}
-    judge_config = get_judge_config(cfg)
+    judge_config = get_judge_config(cfg).copy()
+    # Match the grader's normalization before validation and checkpointing.
+    judge_config["model"] = str(judge_config.get("model") or "").strip()
     model_config = get_model_config(cfg)
     ua_config = get_user_agent_config(cfg)
     require_valid_config(config_path, judge_config, model_config)
@@ -337,6 +339,7 @@ def _run_batch(
                 trials,
                 retry_failed=retry_failed,
                 task_meta=task_meta,
+                judge_model=judge_config["model"],
             )
             _validate_retained_trials(retained_entries, trials)
         except (OSError, ValueError) as error:
@@ -490,6 +493,7 @@ def _run_batch(
             trace_dir,
             snapshot,
             task_meta=task_meta,
+            judge_model=judge_config["model"],
             trials_per_task=trials,
             chunk_size=chunk_size,
             n_chunks=n_chunks,

@@ -232,6 +232,7 @@ def load_resume_state(
     *,
     retry_failed: bool = False,
     task_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    judge_model: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Load completed trials from *resume_dir* and compute remaining trials per task.
 
@@ -250,6 +251,7 @@ def load_resume_state(
     recorded_task_ids: set[str] = set()
     raw_entries: list[dict[str, Any]] = []
     saved_definitions = None
+    saved_judge = None
     recorded_dir = None
     legacy_warnings = {}
     if checkpoint_path.is_file():
@@ -263,6 +265,10 @@ def load_resume_state(
                 f"{checkpoint_path}: unsupported schema_version {version!r} "
                 f"(expected {CHECKPOINT_SCHEMA_VERSION})"
             )
+        if "judge_model" in data:
+            saved_judge = data["judge_model"]
+            if not isinstance(saved_judge, str) or not saved_judge.strip():
+                raise ValueError(f"{checkpoint_path}: invalid judge_model")
         saved_trials = data.get("trials_per_task")
         if (
             not isinstance(saved_trials, int)
@@ -368,6 +374,18 @@ def load_resume_state(
     for key, entry in latest_by_key.items():
         if retry_failed and entry["trial"].get("error"):
             continue
+        # A failing grade still came from the judge. An execution error
+        # has no grade to protect, even when retained on ordinary resume.
+        if (
+            saved_judge is not None
+            and judge_model is not None
+            and saved_judge != judge_model
+            and not entry["trial"].get("error")
+        ):
+            raise ValueError(
+                f"Judge model mismatch for {key[0]} trial {key[1]}. "
+                "Restore the original judge model or start a new trace directory."
+            )
         # Only retained evidence needs to match. A task with no completed
         # trials, or only discarded errors, can start with a new definition.
         if task_meta is not None and saved_definitions is not None:
@@ -474,6 +492,7 @@ def write_batch_checkpoint(
     trials_per_task: int,
     chunk_size: int,
     n_chunks: int,
+    judge_model: str | None = None,
     web_real_warned_tasks: Iterable[str] = (),
     pass_at_k_fn: Callable[[int, int, int], float] | None = None,
     final_results: list[dict[str, Any]] | None = None,
@@ -504,6 +523,8 @@ def write_batch_checkpoint(
         "completed_runs": len(snapshot),
         "entries": snapshot,
     }
+    if judge_model is not None:
+        checkpoint_payload["judge_model"] = judge_model
     if task_meta and all("task_yaml_sha256" in meta for meta in task_meta.values()):
         checkpoint_payload["task_yaml_sha256"] = {
             tid: meta["task_yaml_sha256"] for tid, meta in task_meta.items()
