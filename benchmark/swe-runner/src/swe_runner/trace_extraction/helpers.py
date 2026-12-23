@@ -152,29 +152,26 @@ def sanitize_path_component(value: str | None) -> str:
 
 
 def _safe_int(value: object) -> int | None:
-    """Convert a measurement to int; None when the value is unreadable."""
-    """
-    A missing key (None input) keeps the historical default of 0, but a
-    present, non-numeric string returns None so the analysis layer can
-    exclude it from statistics instead of conflating it with a measured
-    zero ({"n/a", "30"} must not average to 15) or crashing on int()."""
+    """Keep missing or blank counts at zero and exclude invalid counts from statistics."""
     if value is None:
         return 0
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        return value if value >= 0 else None
     if isinstance(value, float):
-        return int(value) if isfinite(value) else None
+        # Check the sign before truncation so a negative fraction cannot become a measured zero.
+        return int(value) if isfinite(value) and value >= 0 else None
     if isinstance(value, str):
         if not value.strip():
             return 0
         # Trace JSON 来自手工编辑或第三方目录：非数字字符串是无效测量，
         # 不是测得的 0——返回 None 让调用方排除出统计并保留原始值诊断。
         try:
-            return int(value)
+            count = int(value)
         except ValueError:
             return None
+        return count if count >= 0 else None
     # Lists, mappings, and other non-scalar JSON values are invalid
     # measurements, not measured zeros.
     return None
