@@ -167,7 +167,7 @@ install: check-layout check-python
 		printf '%s\n' "$$skill_name" >> "$(DESTDIR)$(MANIFEST).new" || restore; \
 	done < "$$stage/.names"; \
 	if [ -f "$(DESTDIR)$(MANIFEST)" ]; then \
-		cat "$(DESTDIR)$(MANIFEST).new" "$(DESTDIR)$(MANIFEST)" | LC_ALL=C sort -u > "$(DESTDIR)$(MANIFEST).tmp" || restore; \
+		LC_ALL=C sort -u "$(DESTDIR)$(MANIFEST).new" "$(DESTDIR)$(MANIFEST)" > "$(DESTDIR)$(MANIFEST).tmp" || restore; \
 	else \
 		LC_ALL=C sort -u "$(DESTDIR)$(MANIFEST).new" > "$(DESTDIR)$(MANIFEST).tmp" || restore; \
 	fi; \
