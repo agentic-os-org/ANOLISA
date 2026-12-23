@@ -1131,6 +1131,22 @@ describe("handleConfig", () => {
     syncSpy.mockRestore();
   });
 
+  it.each(["", "disk full"])("warns when removing the last schedule fails (persist error: %s)", async (err) => {
+    const persist = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue(err);
+    const sync = vi.spyOn(CrontabManager, "syncWithRetry").mockResolvedValue(false);
+    try {
+      const r = await handleConfig("update", "cronSchedules", "set []");
+      expect(r.text).toContain("cron jobs may still be active");
+      expect(r.text).toContain("crontab -l");
+      expect(r.text).toContain("does not retry removal");
+      expect(r.text).not.toContain("Config saved");
+      if (err) expect(r.text).toContain(err);
+    } finally {
+      persist.mockRestore();
+      sync.mockRestore();
+    }
+  });
+
   it("cronSchedules persist failure shows warning", async () => {
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("disk full");
     const syncSpy = vi.spyOn(CrontabManager, "syncWithRetry").mockResolvedValue(true);
