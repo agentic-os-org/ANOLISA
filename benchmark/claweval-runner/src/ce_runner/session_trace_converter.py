@@ -446,6 +446,7 @@ def convert_session_to_trace(
 
     # Read session events
     session_events = []
+    seen_header = False
     with open(session_path, encoding="utf-8-sig") as f:
         for line_number, line in enumerate(f, start=1):
             line = line.strip()
@@ -459,6 +460,11 @@ def convert_session_to_trace(
                             f"Invalid session JSON object at line {line_number}"
                         ) from None
                     continue
+                # Tool dispatches and the final answer must come from one session.
+                if event.get("type") == "session":
+                    if seen_header:
+                        raise ValueError(f"Second session header at line {line_number}")
+                    seen_header = True
                 # Normalize once for message conversion and final_text extraction.
                 message = event.get("message")
                 if isinstance(message, dict) and isinstance(message.get("content"), str):

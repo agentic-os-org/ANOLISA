@@ -888,3 +888,39 @@ def test_incomplete_session_object_preserves_trace(tmp_path, later):
         convert(prefix + broken + ("\n" + final if later else ""))
     assert "private message" not in str(exc.value)
     assert output.read_bytes() == saved
+
+
+@pytest.mark.parametrize("second_id", ["b", "a"], ids=["different", "reused"])
+def test_session_headers_keep_tool_evidence_and_answers_in_one_trial(
+    tmp_path, second_id
+):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    header = {"type": "session", "version": 3, "id": "a"}
+    call = {"type": "toolCall", "name": "read", "id": "m1", "arguments": {}}
+    request = {"type": "message", "message": {"role": "assistant", "content": [call]}}
+    result = {
+        "type": "message",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": "m1",
+            "toolName": "read",
+            "content": "ok",
+        },
+    }
+    answer = {"type": "message", "message": {"role": "assistant", "content": "Report"}}
+
+    def convert(*events):
+        session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8-sig")
+        return convert_session_to_trace(str(session), {"task_id": "T001"}, str(trace))
+
+    for prefix in ([], [header, {"type": "session_info", "name": "inbox"}]):
+        assert convert(*prefix, request, result, answer)["tool_dispatches"] == 1
+        assert json.loads(trace.read_bytes().splitlines()[-1])["final_text"] == "Report"
+
+    saved = trace.read_bytes()
+    with pytest.raises(ValueError, match="session header at line 4"):
+        convert(header, request, result, {**header, "id": second_id}, answer)
+    assert trace.read_bytes() == saved

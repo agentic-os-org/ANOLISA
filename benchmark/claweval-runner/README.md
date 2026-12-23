@@ -318,6 +318,11 @@ For standalone trace conversion, give `--output` a path separate from
 of these inputs and replaces an existing trace only after writing the
 complete JSONL file. A symlink to a separate destination keeps its target.
 
+Convert one session at a time. A second `"type": "session"` header stops
+conversion at that line and leaves the previous trace intact, even if both
+headers use the same ID. Split combined archives into separate files
+before retrying. Headerless sessions are still supported.
+
 If a session line starts with `{` after whitespace but is not valid JSON,
 conversion reports its line number and preserves the previous trace. Restore
 the complete session and retry. Blank lines and plain diagnostic text are
