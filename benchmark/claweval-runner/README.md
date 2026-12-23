@@ -506,6 +506,12 @@ the task stops before grading.
 
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
 
+A native sandbox call can return HTTP 200 even when the operation fails.
+If its JSON reply contains a nonblank top-level `error` string, the trace
+keeps the reply and records a failed tool result and dispatch (status 500).
+A later successful retry remains a separate success. Text inside a file
+read by `Read` does not set the operation status.
+
 Parallel workers use the same port offset for health checks, resets, tool calls,
 and audit requests to `localhost`, `127.0.0.1`, or `[::1]`. The offset changes only
 the explicit port on a loopback host. Remote hosts, paths, queries, and fragments

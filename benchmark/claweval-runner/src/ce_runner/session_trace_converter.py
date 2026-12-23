@@ -304,7 +304,9 @@ def _mock_error_status(details: Any, call_name: str) -> int | None:
     return status if isinstance(status, int) and 400 <= status < 600 else 500
 
 
-def derive_response_status(response_body: Any, is_error: bool) -> int:
+def derive_response_status(
+    response_body: Any, is_error: bool, *, call_name: str = ""
+) -> int:
     """Derive the HTTP response status for a tool_dispatch event.
 
     Openclaw's is_error flag does not reflect HTTP status codes: an MCP tool
@@ -313,8 +315,8 @@ def derive_response_status(response_body: Any, is_error: bool) -> int:
     missing fields). To avoid recording such failures as 200, inspect the
     response body for a FastAPI validation-error structure and report 422.
 
-    Falls back to the original is_error-based logic (500 if is_error else 200)
-    when the body cannot be parsed or does not look like a validation error.
+    The native sandbox bridge also returns operation errors as JSON text
+    in successful MCP replies. Other tools may use "error" as ordinary data.
     """
     try:
         parsed = response_body
@@ -331,6 +333,15 @@ def derive_response_status(response_body: Any, is_error: bool) -> int:
                 for item in detail
             ):
                 return 422
+            error = parsed.get("error")
+            if (
+                isinstance(error, str)
+                and error.strip()
+                and isinstance(call_name, str)
+                and call_name.startswith("ce-sb-")
+                and "__" in call_name
+            ):
+                return 500
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
     return 500 if is_error else 200
@@ -702,6 +713,25 @@ def convert_session_to_trace(
             ] or [{"type": "text", "text": ""}]
             result_text = "\n".join(block["text"] for block in result_content)
 
+            # Collect tool_dispatch with assistant timestamp (from tool_use),
+            # not tool_result timestamp. Will be sorted into correct position.
+            if tc_info is not None:
+                tc_info["result"] = result_text
+                # A single block is the joined body. For multiple blocks a
+                # validation error can be in one block or span several.
+                if mock_error is not None:
+                    tc_info["response_status"] = mock_error
+                elif len(result_content) > 1 and any(
+                    derive_response_status(block["text"], is_error) == 422
+                    for block in result_content
+                ):
+                    tc_info["response_status"] = 422
+                else:
+                    tc_info["response_status"] = derive_response_status(
+                        result_text, is_error, call_name=call_name
+                    )
+                    is_error = is_error or tc_info["response_status"] == 500
+
             ce_content = [{
                 "type": "tool_result",
                 "tool_use_id": tool_call_id,
@@ -721,23 +751,7 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            # Collect tool_dispatch with assistant timestamp (from tool_use),
-            # not tool_result timestamp. Will be sorted into correct position.
             if tc_info is not None:
-                tc_info["result"] = result_text
-                # A single block is the joined body. For multiple blocks a
-                # validation error can be in one block or span several.
-                if mock_error is not None:
-                    tc_info["response_status"] = mock_error
-                elif len(result_content) > 1 and any(
-                    derive_response_status(block["text"], is_error) == 422
-                    for block in result_content
-                ):
-                    tc_info["response_status"] = 422
-                else:
-                    tc_info["response_status"] = derive_response_status(
-                        result_text, is_error
-                    )
                 _append_tool_dispatch(tool_call_id, tc_info)
 
     for tool_call_id, pending in tool_call_map.items():
