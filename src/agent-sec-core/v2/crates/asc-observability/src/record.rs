@@ -340,11 +340,15 @@ impl ObservabilityRecord {
                     .join(", "),
             })?;
 
-        let observed_at = parse_observed_at(
-            object
-                .get("observedAt")
-                .or_else(|| object.get("observed_at")),
-        )?;
+        let observed_value = object
+            .get("observedAt")
+            .or_else(|| object.get("observed_at"));
+        if let Some(Value::Number(number)) = observed_value {
+            return Err(ObservabilityError::InvalidTimestamp {
+                value: number.to_string(),
+            });
+        }
+        let observed_at = parse_observed_at(observed_value)?;
 
         let metadata = parse_metadata(object.get("metadata").unwrap_or(&Value::Null), hook)?;
 
@@ -770,6 +774,22 @@ mod tests {
         let line = record.to_json_string().expect("serializable");
         let parsed: ObservabilityRecord = serde_json::from_str(&line).expect("re-parsable");
         assert_eq!(parsed, record);
+    }
+
+    #[test]
+    fn rejects_numeric_observed_at() {
+        let err = ObservabilityRecord::from_json_value(&json!({
+            "hook": "before_agent_run",
+            "observedAt": 123,
+            "metadata": {"sessionId": "repro-num", "runId": "r1"},
+            "metrics": {"model_id": "m"},
+        }))
+        .expect_err("numeric observedAt must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "observedAt is not a valid timestamp: 123"
+        );
+        assert!(matches!(err, ObservabilityError::InvalidTimestamp { .. }));
     }
 
     #[test]
