@@ -440,6 +440,9 @@ predictions. Use a fresh ID for a different grading source or unreadable
 metadata. Older runs without `run.json` still use the per-instance checks.
 This does not detect changes to a dataset at the same path or Hub ID.
 
+A saved `report.json` with duplicate fields cannot establish a unique verdict.
+Use a fresh run ID to regrade it.
+
 When reusing `--run-id`, keep the same patch for each completed instance.
 SWE-bench skips instances with a saved `report.json`. Before publishing new
 predictions, the runner compares each such instance's `patch.diff` with the

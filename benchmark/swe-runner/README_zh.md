@@ -415,6 +415,8 @@ OpenClaw profile、session 和 sandbox agent。
 请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。此检查无法识别
 同一路径或 Hub ID 下的数据集内容变更。
 
+已保存的 `report.json` 若含重复字段，无法确认唯一判分结果。请更换运行 ID 重新评分。
+
 复用 `--run-id` 时，已完成实例的补丁必须保持不变。SWE-bench 会跳过已有
 `report.json` 的实例，因此工具在发布新预测之前，会逐字节比对这些实例的
 `patch.diff` 和本次补丁。如果内容不符或无法核验，请使用新的 `--run-id`
