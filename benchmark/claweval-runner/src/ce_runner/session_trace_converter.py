@@ -436,12 +436,17 @@ def convert_session_to_trace(
     # Read session events
     session_events = []
     with open(session_path, encoding="utf-8-sig") as f:
-        for line in f:
+        for line_number, line in enumerate(f, start=1):
             line = line.strip()
             if line:
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
+                    # Ignore plain diagnostics, but never grade a partial session.
+                    if line.startswith("{"):
+                        raise ValueError(
+                            f"Invalid session JSON object at line {line_number}"
+                        ) from None
                     continue
                 # Normalize once for message conversion and final_text extraction.
                 message = event.get("message")
