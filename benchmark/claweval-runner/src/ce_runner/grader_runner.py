@@ -667,6 +667,7 @@ def grade_trace(
     judge_config: dict | None = None,
     env_snapshot_data: dict | None = None,
     *,
+    grading_attempt_id: str | None = None,
     require_trace_end: bool = False,
     task_snapshot: str | Path | None = None,
 ) -> dict:
@@ -874,6 +875,9 @@ def grade_trace(
         "timestamp": now_iso(),
     }
 
+    if grading_attempt_id is not None:
+        grading_result["grading_attempt_id"] = grading_attempt_id
+
     # Update trace_end with real scores (was placeholder 0.0 from converter)
     # then rewrite trace file: original events (with patched trace_end) + grading_result
     real_scores = {
@@ -925,6 +929,7 @@ def main():
         action="store_true",
         help="Grade a closed legacy archive without trace_end. Never use on a live trace.",
     )
+    parser.add_argument("--grading-attempt-id", help=argparse.SUPPRESS)
     parser.add_argument("--trace", required=True, help="Path to trace JSONL")
     parser.add_argument("--task-yaml", required=True, help="Path to task.yaml")
     parser.add_argument("--task-snapshot", help=argparse.SUPPRESS)
@@ -975,6 +980,7 @@ def main():
                 task_yaml_path,
                 judge_config,
                 env_snapshot_data=env_snapshot,
+                grading_attempt_id=args.grading_attempt_id,
                 require_trace_end=not args.allow_missing_trace_end,
                 task_snapshot=str(task_snapshot_path) if task_snapshot_path is not None else None,
             )

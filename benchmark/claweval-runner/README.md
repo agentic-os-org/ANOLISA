@@ -666,11 +666,14 @@ exits with status 75. The runner reports `grader_rc_75` for that attempt
 and leaves the concurrent writer's result in place. Wait for other writers
 to finish, then retry with the current trace and its matching evidence.
 
-After the grader exits, the runner checks the original `trace_id` when
-available. If another trial replaces the trace or no result can be read
-after a successful exit, the runner reports `grader_result_unavailable`.
-It ignores the other trial's grade and token counts. Use `--retry-failed`
-when resuming the batch. Separate regrades of the same trace share its ID.
+The runner assigns each grader invocation a fresh `grading_attempt_id`.
+After the grader exits, the runner checks that ID on `grading_result` and
+the original `trace_id` when available. If another grader replaces the
+result, even for the same trace, the runner discards the foreign score and
+token counts. A successful exit without a matching result reports
+`grader_result_unavailable`. A failed exit without one retains its exit
+error. Resume with `--retry-failed` after other writers finish. Older
+traces and standalone regrades need no attempt ID as input.
 
 For tasks with `env_snapshot_commands`, add `--env-snapshot PATH` and use
 the `env_snapshot.json` saved for that trial. The trace alone does not
