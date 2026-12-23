@@ -25,8 +25,8 @@ Environment=MEMORY_SESSION_DIR=%t/anolisa/sessions/%i
 # server intentionally writes to ~/.anolisa/.
 NoNewPrivileges=true
 PrivateTmp=true
-Restart=on-failure
-RestartSec=2
+# Only the client can establish a new stdio session after a failure.
+Restart=no
 
 # --- Hardening: stdio-only server with minimal privileges ---
 ProtectKernelTunables=yes

@@ -222,6 +222,19 @@ class PackagingLayout(unittest.TestCase):
         self.assertIn(b"END OF TERMS AND CONDITIONS", license_text)
         self.assertEqual(license_path.stat().st_mode & 0o777, 0o644)
 
+    def test_install_guides_stdio_clients_without_restarting_the_unit(self) -> None:
+        result = self.make("install-core", BINDIR="/opt/memory/bin", MCPDIR="/etc/mcp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("systemctl --user enable", result.stdout)
+        descriptor = json.loads((self.destination / "etc/mcp/agent-memory.json").read_text())
+        self.assertIn("stdio", result.stdout)
+        self.assertIn(f'command: {descriptor["command"]}', result.stdout)
+        self.assertIn("descriptor: /etc/mcp/agent-memory.json", result.stdout)
+
+        unit = self.destination / "usr/lib/systemd/user/anolisa-memory@.service"
+        restart = [line for line in unit.read_text().splitlines() if line.startswith("Restart=")]
+        self.assertEqual(restart, ["Restart=no"])
+
     def test_install_renders_the_unit_from_the_template(self) -> None:
         template = (COMPONENT / "packaging/systemd/anolisa-memory@.service.in").read_text()
         self.assertIn("ExecStart={bindir}/agent-memory serve", template)

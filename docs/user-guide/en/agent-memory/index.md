@@ -63,9 +63,19 @@ RPM installs to system-level FHS paths:
 | OpenClaw adapter bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | Docs | `/usr/share/doc/agent-memory/` |
 
-If you opt into the `anolisa-memory@.service` user unit, prepare its state
-directory before the first start. Run this as the user who will run the unit,
-not with `sudo`:
+For a stdio MCP client, leave `anolisa-memory@.service` disabled and use
+the [client configuration](#integration) below. Starting the unit with
+`systemctl --user` alone gives the server no client to send `initialize`.
+The server exits. The template uses `Restart=no` because only the client
+can open a new session. If you followed an older standalone enablement
+hint, stop that instance with
+`systemctl --user disable --now "anolisa-memory@$USER.service"`
+before switching to the client.
+
+Use the template only with a launcher that connects the client's requests
+to the server's stdin and returns stdout to the client for the entire
+session. For that setup, prepare the state directory as the user running
+the unit before the first start:
 
 ```bash
 mkdir -p -m 700 "$HOME/.anolisa"
@@ -115,7 +125,10 @@ make remote-test    # same + tests + clippy
 
 ### Claude Code / Cursor / Continue / any stdio MCP client
 
-Add to your MCP config:
+Add this entry to your MCP client configuration. Replace `alice` with
+your user ID and set `command` to the installed binary's absolute path.
+The example uses the RPM path. For a source install, use the command
+printed by `make install`. With no arguments the binary defaults to `serve`.
 
 ```json
 {
@@ -131,6 +144,10 @@ Add to your MCP config:
   }
 }
 ```
+
+Connect from the client and verify that `tools/list` returns Agent Memory
+tools after initialization. Disconnecting closes the server's stdin and
+ends the session.
 
 The descriptor lists tool names for auto-discovering clients. A source
 installation for your user places it at

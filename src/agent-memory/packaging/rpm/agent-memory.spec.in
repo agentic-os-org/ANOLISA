@@ -135,7 +135,7 @@ install -p -m 0644 config/default.toml %{buildroot}%{_datadir}/anolisa/agent-mem
 # Install MCP server descriptor for auto-discovery
 install -p -m 0644 config/mcp-server.json %{buildroot}%{_datadir}/anolisa/mcp-servers/agent-memory.json
 
-# Install systemd user template (opt-in via `systemctl --user enable anolisa-memory@$USER`).
+# Optional user template for launchers that connect the MCP client's stdin and stdout.
 # Per-user instance because the server is stdio-bound per agent session.
 python3 packaging/render-install.py systemd packaging/systemd/anolisa-memory@.service.in \
     %{buildroot}%{_userunitdir}/anolisa-memory@.service %{_bindir}
