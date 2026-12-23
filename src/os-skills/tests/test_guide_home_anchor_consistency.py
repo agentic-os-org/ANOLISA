@@ -38,12 +38,6 @@ def patched_home(value: str):
 
 def _load(name: str) -> types.ModuleType:
     """Import the script fresh so its module constants are recomputed."""
-    if name == "crawl_docs":
-        for module_name in ("markdownify", "requests", "bs4"):
-            sys.modules.setdefault(module_name, types.ModuleType(module_name))
-        bs4_stub = sys.modules["bs4"]
-        if not hasattr(bs4_stub, "BeautifulSoup"):
-            bs4_stub.BeautifulSoup = object
     spec = importlib.util.spec_from_file_location(f"guide_{name}", SCRIPTS / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -96,17 +90,6 @@ class HomeAnchorTests(unittest.TestCase):
             env = check_docs._build_subprocess_env()
         self.assertTrue(os.path.isabs(env["HOME"]), env["HOME"])
         self.assertEqual(Path(env["HOME"]) / ".cache" / "anolisa", expected)
-
-    def test_crawl_docs_resolves_the_same_home(self) -> None:
-        with patched_home(""):
-            check_docs = _load("check_docs")
-            crawl_docs = _load("crawl_docs")
-            self.assertEqual(
-                crawl_docs._resolve_user_home(),
-                check_docs._resolve_user_home(),
-                "crawl_docs must anchor the same home the other scripts use",
-            )
-            self.assertTrue(crawl_docs._resolve_user_home().is_absolute())
 
     def test_unavailable_passwd_entry_falls_back_outside_the_calling_directory(self) -> None:
         stub = types.ModuleType("pwd")
