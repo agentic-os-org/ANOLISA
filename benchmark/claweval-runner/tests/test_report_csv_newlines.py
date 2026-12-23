@@ -340,13 +340,18 @@ class TestReportCsvNewlines(unittest.TestCase):
                     (self.run_output / summary.name).read_bytes(), summary.read_bytes()
                 )
 
-    def test_analyze_excludes_errored_pass_from_retry_rate(self) -> None:
+    def test_reports_exclude_errored_pass_from_retry_rate(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         data[0]["trials"].append(
             {"trial": 3, "passed": True, "task_score": 1, "error": "timeout"}
         )
         data[0]["pass_at_1"] = 1 / 3
         self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        table = self.run_cli(
+            "summarize_results.py", "--input", str(self.input_file), "--format", "table"
+        )
+        self.assertIn(b"Trials: 3 total, 1 passed (33.3%)", table.stdout)
+
         summary = self.trace_dir / "batch_summary.json"
         metrics = {
             "trials_per_task": 3,

@@ -47,6 +47,7 @@ from report_formatting import (
     build_table as build_table,
     col_widths as col_widths,
     count_passed_tasks,
+    count_passed_trials,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
@@ -252,10 +253,7 @@ def main():
         total_tasks = len(data)
         passed_tasks = count_passed_tasks(data)
         total_trials = sum(len(t.get("trials", [])) for t in data)
-        passed_trials = sum(
-            sum(1 for tr in t.get("trials", []) if tr.get("passed"))
-            for t in data
-        )
+        passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
         # 空/零试次批次不得在输出后以 ZeroDivisionError 崩溃——守卫与
         # batch_runner 的既有写法一致
         task_pct = passed_tasks / total_tasks * 100 if total_tasks else 0.0
