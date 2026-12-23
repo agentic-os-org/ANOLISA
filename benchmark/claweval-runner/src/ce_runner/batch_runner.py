@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import hashlib
 import json
 import math
 import os
@@ -108,7 +109,11 @@ def _collect_task_inputs(
         seen_ids[task_id] = task_yaml
         task_yamls.append(task_yaml)
         directory_map[task_yaml] = directory
+        # Use the mapping we actually selected, independent of its path,
+        # comments and YAML layout. Do not store prompts in the checkpoint.
+        definition = yaml.safe_dump(task, sort_keys=True, encoding="utf-8")
         metadata[task_id] = {
+            "task_yaml_sha256": hashlib.sha256(definition).hexdigest(),
             "task_name": task.get("task_name", "") or "",
             "difficulty": task.get("difficulty", "") or "",
         }
@@ -328,6 +333,7 @@ def _run_batch(
                 ordered_task_ids,
                 trials,
                 retry_failed=retry_failed,
+                task_meta=task_meta,
             )
             _validate_retained_trials(retained_entries, trials)
         except (OSError, ValueError) as error:

@@ -279,6 +279,15 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+Before reusing a trial, the runner compares the selected `task.yaml` with
+the SHA-256 digest of its parsed YAML in `batch_checkpoint.json`. Moving a
+task or changing comments is fine. If the definition changed, restore it or
+start a new batch. This check also applies to successful trials retained by
+`--retry-failed`. It does not cover external fixtures or grader code.
+Older checkpoints and results without digests still match by task ID on
+first resume. Verify the selected definitions before that resume, since
+the next checkpoint records them as the baseline.
+
 Only one batch can write to a trace directory at a time. If a new run or
 another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for

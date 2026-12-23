@@ -1478,3 +1478,80 @@ def test_checkpoint_keeps_other_final_notes(tmp_path: Path) -> None:
         "SERP_DEV_KEY not set — web_search returns empty results",
     ]
     assert task["task_note"] == ["review required"]
+
+
+@pytest.mark.parametrize("change", ["prompt", "rename"])
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_resume_does_not_relabel_completed_work(tmp_path, monkeypatch, change, retry_failed):
+    original = _make_task_dir(tmp_path / "original", "T001", "T001")
+    manifest = original / "task.yaml"
+    original_text = manifest.read_text(encoding="utf-8") + "prompt: {text: Read invoice}\n"
+    manifest.write_text(original_text, encoding="utf-8")
+    _, _, meta = batch_runner._collect_task_inputs([str(original)])
+    out = tmp_path / "run"
+    out.mkdir()
+    batch_resume.write_batch_checkpoint(
+        out, [_trial_entry("T001", 1)], task_meta=meta,
+        trials_per_task=1, chunk_size=1, n_chunks=1,
+    )
+    saved = {p.name: p.read_bytes() for p in out.glob("*.json")}
+    other = _make_task_dir(tmp_path / "other", "T001", "T001")
+    replacement = other / "task.yaml"
+    changed = (original_text.replace("Read invoice", "Pay invoice") if change == "prompt"
+               else original_text.replace("Name T001", "Other task"))
+    replacement.write_text(changed, encoding="utf-8")
+    executed, setup, gateway = [], [], []
+    _patch_batch_env(
+        monkeypatch, executed_calls=executed, setup_chunks=setup,
+        gateway_calls=gateway, score_by_call={},
+    )
+    args = _make_batch_args(other.parent, trials=1, resume_from=str(out), retry_failed=retry_failed)
+
+    def resume():
+        batch_runner.run_batch(
+            args,
+            get_judge_config=lambda _: {"api_key": "k", "base_url": "u", "model": "m"},
+            get_model_config=lambda _: {"api_key": "k", "base_url": "u", "model_id": "m"},
+            get_user_agent_config=lambda _: {},
+            discover_tasks=run_task.discover_tasks,
+        )
+
+    with pytest.raises(SystemExit) as exc:
+        resume()
+    assert exc.value.code == 1
+    assert {p.name: p.read_bytes() for p in out.glob("*.json")} == saved
+
+    # Restoring the same definition in another directory releases the block.
+    replacement.write_text("# moved\n" + original_text.replace(
+        "prompt: {text: Read invoice}", "prompt:\n  text: Read invoice"
+    ), encoding="utf-8")
+    resume()
+    assert not executed and not setup and not gateway
+    assert json.loads((out / "batch_summary.json").read_text())["avg_score"] == 0.85
+
+
+def test_changed_definition_can_replace_discarded_errors_only(tmp_path):
+    task = _make_task_dir(tmp_path / "tasks", "T001", "T001")
+    _, _, original = batch_runner._collect_task_inputs([str(task)])
+    error = _trial_entry("T001", 1, score=0.0, passed=False, error="timeout")
+    batch_resume.write_batch_checkpoint(
+        tmp_path, [error], task_meta=original, trials_per_task=2, chunk_size=1, n_chunks=1
+    )
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write("version: 2\n")
+    _, _, changed = batch_runner._collect_task_inputs([str(task)])
+    with pytest.raises(ValueError, match="definition mismatch for T001"):
+        batch_resume.load_resume_state(tmp_path, ["T001"], 2, task_meta=changed)
+    assert batch_resume.load_resume_state(
+        tmp_path, ["T001"], 2, task_meta=changed, retry_failed=True
+    ) == ([], {"T001": [1, 2]})
+
+    # Retaining even one completed trial would mix definitions.
+    batch_resume.write_batch_checkpoint(
+        tmp_path, [error, _trial_entry("T001", 2)], task_meta=original,
+        trials_per_task=2, chunk_size=1, n_chunks=1,
+    )
+    with pytest.raises(ValueError, match="definition mismatch for T001"):
+        batch_resume.load_resume_state(
+            tmp_path, ["T001"], 2, task_meta=changed, retry_failed=True
+        )
