@@ -297,7 +297,7 @@ prepare_upstream_source() (
     local tarball="$PWD/$name.tar.xz" src_dir="$PWD/$name"
     local stage
 
-    if [ -s "$tarball" ] && [ -d "$src_dir" ]; then
+    if [ -s "$tarball" ] && [ -f "$src_dir/Makefile" ]; then
         success "Source directory exists: $src_dir"
         return 0
     fi
@@ -316,6 +316,11 @@ prepare_upstream_source() (
         success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
     else
         success "Source tarball exists: $tarball"
+    fi
+
+    if [ -d "$src_dir" ] && [ ! -f "$src_dir/Makefile" ]; then
+        warn "Incomplete source directory: $src_dir; re-extracting"
+        mv -T -- "$src_dir" "$stage/incomplete" || exit 1
     fi
 
     if [ ! -d "$src_dir" ]; then
