@@ -59,6 +59,41 @@ const {
   fillModelBuckets,
   fillTokenBuckets,
 } = require(process.env.AGENTSIGHT_TIMESERIES_BUCKETS_BUILD);
+const { groupProcesses, fetchAnomalies, fetchTrend, withGaps, bytes } = require(process.env.AGENTSIGHT_RESOURCES_BUILD);
+
+test('resource history separates reused PIDs and does not connect missing samples', () => {
+  const a = { pid: 42, process_start_ticks: 13 };
+  const b = { pid: 42, process_start_ticks: 12 };
+  assert.deepEqual(groupProcesses([a, b, b]).map(p => p.history), [[a], [b, b]]);
+  const idle = { time_ms: 1000, write_bps: 0, cpu_percent: 4 };
+  const active = { time_ms: 7000, write_bps: 1572864, cpu_percent: 99 };
+  assert.deepEqual(withGaps([idle, active]), [
+    idle, { time_ms: 1001, write_bps: null, cpu_percent: null }, active,
+  ]);
+  const minute = { ...active, time_ms: 60000, window_start_ms: 2000, sample_count: 59 };
+  assert.deepEqual(withGaps([idle, minute]), [idle, minute]);
+  assert.equal(bytes(active.write_bps), '1.5 MiB');
+  assert.equal(bytes(0), '0 B');
+});
+
+test('resource requests forward cancellation and isolate the selected event and process', async t => {
+  const signal = new AbortController().signal;
+  const fetchMock = t.mock.method(global, 'fetch', async () => Response.json({}));
+  await fetchAnomalies(24, signal);
+  const at = 1700000000000000000;
+  await fetchTrend({ pid: 7, process_start_ticks: 41, timestamp_ns: at }, signal);
+  const [list, trend] = fetchMock.mock.calls.map(({ arguments: [url, init] }) => {
+    assert.equal(init.signal, signal);
+    assert.equal(init.credentials, 'same-origin');
+    return new URL(url);
+  });
+  assert.equal(list.pathname, '/api/metrics/resource-anomalies');
+  assert.equal(list.searchParams.get('limit'), '200');
+  assert.equal(trend.pathname, '/api/metrics/resource-trend');
+  assert.deepEqual(Object.fromEntries(trend.searchParams), {
+    pid: '7', process_start_ticks: '41', start_ns: String(at - 120e9), end_ns: String(at + 120e9),
+  });
+});
 
 function enforcementHealth(alternatePidRetarget) {
   return {
