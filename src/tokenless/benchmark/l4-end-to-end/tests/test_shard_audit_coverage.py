@@ -140,6 +140,7 @@ def test_gold_path_mentions_respect_token_boundaries(tmp_path: Path) -> None:
         "unrelated",
         "/work/src/parser.py",
         "(src/parser.py),",
+        "See src/parser.py.",
     ]
     patch = (
         "diff --git a/src/parser.py b/src/parser.py\n"
@@ -195,6 +196,7 @@ def test_gold_path_mentions_respect_token_boundaries(tmp_path: Path) -> None:
         0,
         1,
         1,
+        1,
     ]
     assert [row["gold_files_named_by_basename_only"] for row in rows] == [
         0,
@@ -208,5 +210,6 @@ def test_gold_path_mentions_respect_token_boundaries(tmp_path: Path) -> None:
         0,
         0,
         0,
+        0,
     ]
-    assert report["summary"]["measured_shard"]["names_any_gold_file"] == 4
+    assert report["summary"]["measured_shard"]["names_any_gold_file"] == 5

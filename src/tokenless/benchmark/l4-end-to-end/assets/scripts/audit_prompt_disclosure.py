@@ -108,11 +108,16 @@ def summarise(subset, label):
 
 
 def _mentions_path(text, path):
-    """Match a repository path or basename on path-token boundaries."""
+    """Match a repository path or basename on path-token boundaries.
+
+    A sentence-final period ends the token, while a period that extends the
+    file name (``src/parser.py.bak``) still rejects the match.
+    """
     if not path:
         return False
     return re.search(
-        r"(?<![\w.-])" + re.escape(path) + r"(?![\w./\\-])", text
+        r"(?<![\w.-])" + re.escape(path) + r"(?![\w/\\-])(?!\.(?=[\w/\\-]))",
+        text,
     ) is not None
 
 
