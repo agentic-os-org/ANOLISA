@@ -561,7 +561,7 @@ def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None
     return newest
 
 
-def _session_usage(line: bytes) -> tuple[int, int] | None:
+def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     """Validate a whole round before either running total can change."""
     try:
         event = json.loads(line.decode("utf-8-sig"))
@@ -580,7 +580,10 @@ def _session_usage(line: bytes) -> tuple[int, int] | None:
     out = _token_count(usage.get("output", 0))
     if inp is None or out is None:
         return None
-    return inp, out
+    event_id = event.get("id")
+    if not isinstance(event_id, str) or not event_id:
+        event_id = None
+    return inp, out, event_id
 
 
 class OpenClawExternalAgent(BaseAgent):
@@ -1145,6 +1148,7 @@ class OpenClawExternalAgent(BaseAgent):
         total_input = 0
         total_output = 0
         prev_input = 0
+        seen_event_ids: set[str] = set()
 
         try:
             with open(jsonl_path, "rb") as f:
@@ -1152,7 +1156,11 @@ class OpenClawExternalAgent(BaseAgent):
                     counts = _session_usage(line)
                     if counts is None:
                         continue
-                    inp, out = counts
+                    inp, out, event_id = counts
+                    if event_id is not None:
+                        if event_id in seen_event_ids:
+                            continue
+                        seen_event_ids.add(event_id)
                     delta = inp - prev_input
                     total_input += inp
                     total_output += out
