@@ -7,10 +7,6 @@ MODULE_NAME := proc_module
 MODULE_KO := $(MODULE_DIR)/$(MODULE_NAME).ko
 PROC_NAME := hello_proc
 
-ifeq ($(wildcard $(KERNEL_DIR)),)
-$(error Kernel build directory not found: $(KERNEL_DIR). Please run: sudo yum install kernel-devel-$(shell uname -r))
-endif
-
 all: check-deps modules
 
 check-deps:
@@ -25,7 +21,11 @@ modules:
 	$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" modules
 
 clean:
-	$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" clean
+	@if [ -d "$(KERNEL_DIR)" ]; then \
+		$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" clean; \
+	else \
+		echo "Kernel build directory not found: $(KERNEL_DIR); skipping clean"; \
+	fi
 
 rebuild: clean all
 
