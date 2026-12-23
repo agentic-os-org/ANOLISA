@@ -94,14 +94,13 @@ sudo agentsight trace
 # 仅轨迹采集 — 无需 root，无需 CAP_BPF
 agentsight trace --no-ebpf
 
-# 守护进程模式，配合 SLS 导出
-sudo agentsight trace --daemon \
-  --sls-endpoint <endpoint> \
-  --sls-project <project> \
-  --sls-logstore <logstore>
+# 守护进程模式
+sudo agentsight trace --daemon
 ```
 
 > 使用 `--no-ebpf` 时，`trajectories.db` 在共享数据目录可写时写入该目录，否则写入 `$HOME/.local/share/agentsight/`。启动输出会打印实际路径和对应的 `serve --db` 命令。
+
+SLS 导出通过 `SLS_LOGTAIL_FILE` 或 `agentsight.json` 中的 `runtime.sls_logtail_path` 配置，不是 `agentsight trace` 的命令行参数。详见[配置指南](../../docs/user-guide/zh/agentsight/configuration.md#外部日志导出)和[数据与存储](../../docs/user-guide/zh/agentsight/data-and-storage.md#外部日志导出)。
 
 ### `agentsight token`
 
@@ -497,7 +496,7 @@ AgentSight 通过 `agentsight.json` 配置文件进行统一管理（默认路�
 | 中断检测 | `features.interruption_detection.enabled` | `true` | 死循环 / 崩溃 / 上下文溢出检测 |
 | 审计 | `features.audit` | `true` | LLM 调用审计事件持久化 |
 | Token 消费 | `features.token_consumption` | `false` | 聚合 Token 消费记录 |
-| SLS Logtail | `features.sls_logtail` | `false` | 写入 SLS 日志文件 |
+| SLS Logtail | `features.sls_logtail` | `false` | 本身不会开启导出；Logtail 文件由 `SLS_LOGTAIL_FILE` 或 `runtime.sls_logtail_path` 启用（见上文 trace 示例） |
 | 轨迹采集 | `features.trajectory_collection.enabled` | `false` | 定时扫描 Qoder/QoderWork 会话 JSONL，转 ATIF v1.7 存入 `trajectories.db`（仅 trace 模式；`scan_interval_secs` 默认 30，`scan_dirs` 可覆盖扫描目录） |
 
 ### 运行时资源上限（`runtime_limits`）
