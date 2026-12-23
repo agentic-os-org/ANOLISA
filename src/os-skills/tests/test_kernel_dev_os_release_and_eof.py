@@ -125,6 +125,92 @@ class KernelDevOsReleaseAndEofTests(unittest.TestCase):
             )
             self.assertIn("OS: Alinux4", r_ver.stdout)
 
+    def test_os_release_non_identity_mentions_do_not_select_alinux(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os_release_text = (
+                'ID=ubuntu\n'
+                'PRETTY_NAME="Ubuntu 22.04 LTS"\n'
+                'VERSION="22.04 (alinux-derived)"\n'
+                'HOME_URL="https://alinux.example/mirror"\n'
+            )
+            env = _make_stub_env(root, os_release_text=os_release_text)
+            shutil.copy(SCRIPTS_DIR / "packages.sh", root)
+            chk = root / "check-env.sh"
+            ver = root / "verify-env.sh"
+            _rewrite_script_os_release(SCRIPTS_DIR / "check-env.sh", chk, root / "os-release")
+            _rewrite_script_os_release(SCRIPTS_DIR / "verify-env.sh", ver, root / "os-release")
+            for tool in ("bash", "dirname", "grep", "head", "cut"):
+                (root / "bin" / tool).symlink_to(shutil.which(tool))
+
+            self.assertTrue(os.access(chk, os.X_OK))
+            self.assertTrue(os.access(ver, os.X_OK))
+            r_chk = subprocess.run(
+                [str(chk)], env={**env, "PATH": str(root / "bin")},
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertIn("Not Alinux4 system (may still work)", r_chk.stdout)
+            self.assertNotIn("✓ Ubuntu", r_chk.stdout)
+
+            r_ver = subprocess.run(
+                [str(ver)], env=env, capture_output=True, text=True, encoding="utf-8", check=False
+            )
+            self.assertIn("Not Alinux4 system (may still work)", r_ver.stdout)
+
+    def test_os_release_identity_fields_still_select_alinux(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = _make_stub_env(
+                root,
+                os_release_text='NAME="Alinux4"\nID=other\nID_LIKE="rhel fedora alinux"\n',
+            )
+            shutil.copy(SCRIPTS_DIR / "packages.sh", root)
+            chk = root / "check-env.sh"
+            ver = root / "verify-env.sh"
+            _rewrite_script_os_release(SCRIPTS_DIR / "check-env.sh", chk, root / "os-release")
+            _rewrite_script_os_release(SCRIPTS_DIR / "verify-env.sh", ver, root / "os-release")
+            for tool in ("bash", "dirname", "grep", "head", "cut"):
+                (root / "bin" / tool).symlink_to(shutil.which(tool))
+
+            self.assertTrue(os.access(chk, os.X_OK))
+            self.assertTrue(os.access(ver, os.X_OK))
+            r_chk = subprocess.run(
+                [str(chk)], env={**env, "PATH": str(root / "bin")},
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertNotIn("Not Alinux4 system", r_chk.stdout)
+            self.assertIn("Alinux4", r_chk.stdout)
+
+            r_ver = subprocess.run(
+                [str(ver)], env=env, capture_output=True, text=True, encoding="utf-8", check=False
+            )
+            self.assertNotIn("Not Alinux4 system (may still work)", r_ver.stdout)
+            self.assertIn("OS: Alinux4", r_ver.stdout)
+
+    def test_os_release_alignment_handles_indented_and_duplicate_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = _make_stub_env(
+                root,
+                os_release_text='  ID=other\nID=alinux\n  id=alnx\n',
+            )
+            shutil.copy(SCRIPTS_DIR / "packages.sh", root)
+            chk = root / "check-env.sh"
+            ver = root / "verify-env.sh"
+            _rewrite_script_os_release(SCRIPTS_DIR / "check-env.sh", chk, root / "os-release")
+            _rewrite_script_os_release(SCRIPTS_DIR / "verify-env.sh", ver, root / "os-release")
+            for tool in ("bash", "dirname", "grep", "head", "cut"):
+                (root / "bin" / tool).symlink_to(shutil.which(tool))
+            r_chk = subprocess.run(
+                [str(chk)], env={**env, "PATH": str(root / "bin")},
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            r_ver = subprocess.run(
+                [str(ver)], env=env, capture_output=True, text=True, encoding="utf-8", check=False
+            )
+            self.assertIn("Alinux4", r_chk.stdout)
+            self.assertIn("OS: Alinux4", r_ver.stdout)
+
     def test_build_kernel_falls_back_to_unknown_when_os_release_lacks_id_or_is_absent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

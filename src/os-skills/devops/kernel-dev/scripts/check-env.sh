@@ -39,10 +39,39 @@ else
 fi
 set_package_lists
 
+is_alinux_os_release() {
+    local file="/etc/os-release" key line trimmed value
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    for key in ID ID_LIKE NAME PRETTY_NAME VARIANT VARIANT_ID CPE_NAME; do
+        value=""
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            case "$trimmed" in
+                ""|\#*) continue ;;
+                "${key}="*)
+                    value="${trimmed#"${key}="}"
+                    value="${value%"${value##*[![:space:]]}"}"
+                    if [ "${#value}" -ge 2 ]; then
+                        case "$value" in
+                            \"*\") value="${value#\"}"; value="${value%\"}" ;;
+                            \'*\') value="${value#\'}"; value="${value%\'}" ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        done < "$file"
+        case "$value" in
+            *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 echo "Operating System:"
 if [ "$PKG_MGR" = apt-get ]; then
     echo "  Debian package system"
-elif grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
+elif is_alinux_os_release; then
     OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
     OS_NAME="${OS_NAME:-Alinux4}"
     echo -e "  ${GREEN}✓${NC} $OS_NAME"

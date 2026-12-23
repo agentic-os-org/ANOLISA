@@ -60,16 +60,14 @@ is_valid_kernel_ver() {
 }
 
 is_alinux_os_release() {
-    local file="$1" line trimmed
+    local file="$1" key value
     [ -f "$file" ] && [ -r "$file" ] || return 1
-    while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%$'\r'}"
-        trimmed="${line#"${line%%[![:space:]]*}"}"
-        case "$trimmed" in
-            ""|\#*) continue ;;
+    for key in ID ID_LIKE NAME PRETTY_NAME VARIANT VARIANT_ID CPE_NAME; do
+        value=$(read_os_release_field "$file" "$key") || continue
+        case "$value" in
             *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
         esac
-    done < "$file"
+    done
     return 1
 }
 
