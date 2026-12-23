@@ -252,7 +252,20 @@ def main():
         if not root.is_dir():
             ap.error(f"--root: no such dir: {root}")
         if args.run is None:
-            runs = sorted(p for p in root.iterdir() if p.is_dir() and p.resolve().parent == root)
+            by_resolved: dict[Path, Path] = {}
+            for candidate in root.iterdir():
+                if not candidate.is_dir():
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if resolved.parent != root:
+                    continue
+                current = by_resolved.get(resolved)
+                if current is None or (current.is_symlink() and not candidate.is_symlink()):
+                    by_resolved[resolved] = candidate
+            runs = sorted(by_resolved.values(), key=lambda path: path.name)
     except (OSError, RuntimeError, ValueError) as exc:
         ap.error(f"--root: {exc}")
 
