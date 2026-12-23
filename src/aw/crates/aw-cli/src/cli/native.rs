@@ -73,9 +73,7 @@ pub(super) fn prepare_with(
         false,
     )?;
     let configuration = Path::new(args.required("--config")?).canonicalize()?;
-    let bytes =
-        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
-            .bytes;
+    let bytes = super::state_paths::launch_at(args, &configuration)?;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let agent = &config.as_value()["spec"]["agents"][target];

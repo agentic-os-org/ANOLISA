@@ -178,9 +178,7 @@ fn selected_path(args: &Arguments, flag: &str) -> Result<PathBuf> {
 
 fn load(args: &Arguments, target: &str) -> Result<(PathBuf, Vec<u8>, AdmissionInput)> {
     let configuration = Path::new(args.required("--config")?).canonicalize()?;
-    let bytes =
-        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
-            .bytes;
+    let bytes = super::state_paths::launch_at(args, &configuration)?;
     let input = AdmissionEngine::new()?.load(&bytes, target)?;
     Ok((configuration, bytes, input))
 }

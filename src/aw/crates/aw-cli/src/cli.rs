@@ -17,6 +17,7 @@ mod readiness;
 mod run;
 mod scope;
 mod sdk_control;
+pub(crate) mod state_paths;
 mod update;
 
 use std::{collections::BTreeMap, io::Read, path::Path, time::Instant};
