@@ -171,3 +171,130 @@ fn test_directory(label: &str) -> PathBuf {
 fn cleanup(path: &Path) {
     fs::remove_dir_all(path).unwrap_or_else(|error| panic!("cleanup failed: {error}"));
 }
+
+library_tests! {
+    #[test]
+    fn suffixed_secret_redaction_keeps_following_query_parameters() {
+        let output = redact("https://example.test/callback?API_KEY_V2=supersecret-value&next=ok");
+        assert!(!output.contains("supersecret-value"), "{output}");
+        assert!(output.contains("&next=ok"), "{output}");
+        let plain = redact("API_KEY=supersecret&still-secret");
+        assert!(!plain.contains("still-secret"), "{plain}");
+        let later = redact("https://example.test/cb?next=ok&access_token=supersecret&done=1");
+        assert!(!later.contains("supersecret"), "{later}");
+        assert!(later.contains("&done=1"), "{later}");
+        // An ampersand in a URL path or fragment is not a query separator: the
+        // suffix after it can still be part of the secret.
+        let path = redact("https://example.test/&API_KEY=supersecret&still-secret");
+        assert!(!path.contains("still-secret"), "{path}");
+        let fragment = redact("https://example.test/cb#frag&API_KEY=supersecret&still-secret");
+        assert!(!fragment.contains("still-secret"), "{fragment}");
+        let query_fragment =
+            redact("https://example.test/cb?next=ok#frag&API_KEY=supersecret&still-secret");
+        assert!(!query_fragment.contains("still-secret"), "{query_fragment}");
+        // A `?` inside the fragment does not start a query: the suffix
+        // after `&` can still be part of the secret.
+        let fragment_query =
+            redact("https://example.test/cb#frag?x=1&API_KEY=<redacted>&still-secret");
+        assert!(!fragment_query.contains("still-secret"), "{fragment_query}");
+        // A non-URL token containing `?` is not a query string either.
+        let non_url = redact("note?x=1&API_KEY=<redacted>&still-secret");
+        assert!(!non_url.contains("still-secret"), "{non_url}");
+        // A raw single quote in an earlier query value must not hide
+        // the query start and swallow following parameters.
+        let quoted_value =
+            redact("https://example.test/cb?next=it's&access_token=<redacted>&done=1");
+        assert!(!quoted_value.contains("supersecret"), "{quoted_value}");
+        assert!(quoted_value.contains("&done=1"), "{quoted_value}");
+        // A URL in an earlier compact JSON field does not turn a later
+        // field's plain assignment into a query parameter.
+        let json = redact(
+            r#"{"url":"https://example.test/cb?a=1","msg":"&API_KEY=supersecret-value&still-secret"}"#,
+        );
+        assert!(!json.contains("still-secret"), "{json}");
+        // An absolute-path URL as a log field value keeps later parameters.
+        let field = redact("url=/callback?API_KEY=supersecret-value&next=ok");
+        assert!(!field.contains("supersecret-value"), "{field}");
+        assert!(field.contains("&next=ok"), "{field}");
+        // A raw comma leaves the field boundary ambiguous, so the wider
+        // redaction is kept: the secret never leaks.
+        let comma = redact("https://example.test/cb?tags=a,b&API_KEY_V2=supersecret-value&next=ok");
+        assert!(!comma.contains("supersecret-value"), "{comma}");
+        // Inside a JSON string value the comma is part of the same URL,
+        // so following parameters and the closing quote survive.
+        let json_comma = redact(
+            r#"{"url":"https://example.test/cb?tags=a,b&API_KEY_V2=supersecret-value&next=ok"}"#,
+        );
+        assert!(!json_comma.contains("supersecret-value"), "{json_comma}");
+        assert!(json_comma.contains("&next=ok\"}"), "{json_comma}");
+        // A comma-separated field inside a JSON string still does not
+        // borrow the earlier query.
+        let json_fields = redact(
+            r#"{"msg":"https://example.test/cb?a=1,msg=x&API_KEY=supersecret&still-secret"}"#,
+        );
+        assert!(!json_fields.contains("still-secret"), "{json_fields}");
+        // A colon-marked log field inside a JSON string does not borrow
+        // the earlier query either.
+        let json_colon_fields = redact(
+            r#"{"msg":"https://example.test/cb?a=1,note:x&API_KEY=<redacted>&still-secret"}"#,
+        );
+        assert!(!json_colon_fields.contains("still-secret"), "{json_colon_fields}");
+        // Even an explicit JSON url field may carry mixed text without a
+        // known log schema, so a colon-marked field after a comma keeps
+        // the wider redaction; an escaped key name changes nothing.
+        let json_url_mixed = redact(
+            r#"{"url":"https://example.test/cb?a=1,note:x&API_KEY=<redacted>&still-secret"}"#,
+        );
+        assert!(!json_url_mixed.contains("still-secret"), "{json_url_mixed}");
+        let json_escaped_url_mixed = redact(
+            r#"{"ur\u006c":"https://example.test/cb?a=1,note:x&API_KEY=<redacted>&still-secret"}"#,
+        );
+        assert!(
+            !json_escaped_url_mixed.contains("still-secret"),
+            "{json_escaped_url_mixed}"
+        );
+        // The wider redaction still stops at the end of the JSON string,
+        // so the log line stays valid JSON.
+        let json_colon_value = redact(
+            r#"{"url":"https://example.test/cb?tags=team:ops,env:dev&API_KEY_V2=supersecret-value&next=ok","n":1}"#,
+        );
+        assert!(!json_colon_value.contains("supersecret-value"), "{json_colon_value}");
+        assert!(json_colon_value.ends_with("\",\"n\":1}"), "{json_colon_value}");
+        // A sibling nested past the parser depth limit keeps the boundary.
+        let nested = "[".repeat(200) + &"]".repeat(200);
+        let deep_sibling = redact(&format!(
+            r#"{{"url":"https://example.test/cb?tags=team:ops,env:dev&API_KEY_V2=supersecret-value&next=ok","deep":{nested},"n":1}}"#
+        ));
+        assert!(!deep_sibling.contains("supersecret-value"), "{deep_sibling}");
+        assert!(deep_sibling.contains("\",\"deep\":["), "{deep_sibling}");
+        // A `{`-led line that is not JSON has no string boundary, so a
+        // literal quote does not end the redaction early.
+        let brace_text =
+            redact(r#"{'msg': 'say "hi' password hunter"still-secret}"#);
+        assert!(!brace_text.contains("still-secret"), "{brace_text}");
+        // A form feed is not JSON whitespace (RFC 8259), so a line that
+        // only parses with it keeps the wider redaction.
+        let form_feed = redact("{\"password hunter\":\"still-secret\"\u{c}}");
+        assert!(!form_feed.contains("still-secret"), "{form_feed}");
+        // A later comma-separated log field does not borrow an earlier query.
+        let fields =
+            redact("url=https://example.test/cb?a=1,msg=x&API_KEY=supersecret-value&still-secret");
+        assert!(!fields.contains("still-secret"), "{fields}");
+        // A fragment before a comma keeps the wider boundary: the comma
+        // piece is not confirmed to be a new log field.
+        let fragment_comma = redact(
+            "https://example.test/cb#frag,msg=https://example.test/q?API_KEY=<redacted>&still-secret",
+        );
+        assert!(!fragment_comma.contains("still-secret"), "{fragment_comma}");
+        // The same holds for a comma inside a query value containing `=`.
+        let filter = redact(
+            "https://example.test/cb?filter=status=open,owner=me&API_KEY_V2=supersecret-value&next=ok",
+        );
+        assert!(!filter.contains("supersecret-value"), "{filter}");
+        // A bare URL followed by a comma-separated field does not lend its
+        // query to the later field either.
+        let bare_fields =
+            redact("https://example.test/cb?a=1,msg=x&API_KEY=supersecret-value&still-secret");
+        assert!(!bare_fields.contains("still-secret"), "{bare_fields}");
+    }
+}
