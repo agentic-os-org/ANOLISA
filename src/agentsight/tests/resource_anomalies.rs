@@ -10,6 +10,82 @@ use serde_json::Value;
 
 const MIB: u64 = 1 << 20;
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "runs the real trace command and requires Linux eBPF privileges"]
+fn trace_batches_idle_samples_and_flushes_a_partial_batch_on_sigint() {
+    use std::process::{Child, Command};
+
+    struct Tracer(Child);
+    impl Drop for Tracer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let mut config: Value = serde_json::from_str(include_str!("../agentsight.json")).unwrap();
+    config["features"]["resource_sampling"] = true.into();
+    config["features"]["sqlite_storage"]["enabled"] = true.into();
+    config["storage"]["base_path"] = serde_json::json!(dir.path());
+    config["cmdline"]["allow"] = serde_json::json!([
+        {"rule":[std::env::current_exe().unwrap()], "agent_name":"BatchTest"}
+    ]);
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let mut tracer = Tracer(
+        Command::new(env!("CARGO_BIN_EXE_agentsight"))
+            .args(["trace", "--config"])
+            .arg(config_path)
+            .spawn()
+            .unwrap(),
+    );
+    let count = || -> rusqlite::Result<u64> {
+        let db = rusqlite::Connection::open_with_flags(
+            dir.path().join("genai_events.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.query_row(
+            "SELECT count(*) FROM agent_resource_samples WHERE pid=?1",
+            [std::process::id()],
+            |row| row.get(0),
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let first = loop {
+        assert!(tracer.0.try_wait().unwrap().is_none(), "trace exited early");
+        if let Ok(n @ 1..) = count() {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "no samples found: {:?}", count());
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(
+        first, 1,
+        "publish the discovered process before its first minute"
+    );
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(count().unwrap(), first);
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &tracer.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = tracer.0.try_wait().unwrap() {
+            assert!(status.success(), "trace failed: {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "trace did not stop after SIGINT");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(count().unwrap() > first, "shutdown lost the partial batch");
+}
+
 fn writes(bytes: u64) -> Writes {
     Writes {
         write_bytes: bytes,
