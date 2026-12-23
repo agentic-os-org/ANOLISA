@@ -156,6 +156,28 @@ _REQUIRED_SDK_FIELDS = {
 }
 
 
+def _decode_tool_arguments(raw: Any, tool_name: str) -> dict[str, Any]:
+    """Decode tool arguments, treating deeply nested JSON as malformed."""
+    try:
+        arguments = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, RecursionError):
+        raise ValueError(f"{tool_name} arguments must be a JSON object") from None
+    if not isinstance(arguments, dict):
+        raise TypeError(f"{tool_name} arguments must be a JSON object")
+    return arguments
+
+
+def _serialize_visible_context(messages: Any) -> str:
+    """Serialize model messages without letting deep or cyclic values escape."""
+    try:
+        return json.dumps(messages, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError):
+        try:
+            return repr(messages)
+        except Exception:
+            return ""
+
+
 def _missing_sdk_surface(sdk: Any) -> list[str]:
     """Members of ``sdk`` this plugin needs but the installed wheel lacks.
 
@@ -299,9 +321,7 @@ class TokenlessMiddleware(MiddlewareBase):
         transformed = await self.sdk.before_model(
             BeforeModelRequest(
                 tools=tuple(tools),
-                visible_context=json.dumps(
-                    input_kwargs["messages"], ensure_ascii=False, default=str
-                ),
+                visible_context=_serialize_visible_context(input_kwargs["messages"]),
                 capabilities=BeforeModelCapabilities(
                     replace_tools=True, recovery=RecoveryMethod.tool(RETRIEVE_TOOL)
                 ),
@@ -348,10 +368,8 @@ class TokenlessMiddleware(MiddlewareBase):
         command = None
         if command_field is not None:
             try:
-                arguments = json.loads(source.input)
-                if not isinstance(arguments, dict):
-                    raise TypeError(f"{source.name} arguments must be a JSON object")
-            except (json.JSONDecodeError, TypeError):
+                arguments = _decode_tool_arguments(source.input, source.name)
+            except (TypeError, ValueError):
                 # The host (agentscope 2.x) repairs malformed tool
                 # arguments upstream, but the raw string still reaches the
                 # middleware; raising here kills the whole agent reply.

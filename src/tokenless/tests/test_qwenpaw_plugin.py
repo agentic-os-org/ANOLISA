@@ -674,6 +674,84 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(seen["post"].attribution.tool_use_id, "call-2")
 
+    async def test_deeply_nested_shell_arguments_fail_open(self) -> None:
+        """Deeply nested JSON raises RecursionError, not JSONDecodeError.
+
+        json.loads hits the interpreter recursion limit on deeply nested
+        arrays and raises RecursionError, which escaped the fail-open
+        handler and killed the whole agent reply. Treat it like any other
+        malformed input: forward untransformed and keep lossless output.
+        """
+        depth = sys.getrecursionlimit() * 50
+        payload = "[" * depth + "0" + "]" * depth
+        call = _Call(id="call-deep", name="execute_shell_command", input=payload)
+        seen = {}
+
+        async def pre_tool(_request):
+            raise AssertionError("pre_tool must not run for deeply nested input")
+
+        async def post_tool(request):
+            seen["post"] = request
+            return _post_response("short")
+
+        self.sdk.pre_tool = pre_tool
+        self.sdk.post_tool = post_tool
+        forwarded = {}
+
+        async def next_handler(**kwargs):
+            forwarded.update(kwargs)
+            yield "stream-chunk"
+            yield _ToolResponse(content=[_TextBlock(text="big output")])
+
+        items = await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler)
+        )
+        self.assertEqual(items[0], "stream-chunk")
+        self.assertEqual(items[1].content, [_TextBlock(text="short")])
+        self.assertEqual(forwarded["tool_call"].input, payload)
+        self.assertEqual(seen["post"].attribution.tool_use_id, "call-deep")
+        self.assertEqual(seen["post"].capabilities.recovery.kind, "none")
+        self.assertEqual(
+            seen["post"].output_optimization, core.OutputOptimization.NONE
+        )
+        self.assertIsNone(seen["post"].command)
+
+    async def test_deeply_nested_messages_do_not_break_model_call(self) -> None:
+        """Deeply nested messages must not escape on_model_call as RecursionError.
+
+        json.dumps raises RecursionError on deeply nested message payloads;
+        the model call must still reach the next handler with the compressed
+        tools and a string visible context.
+        """
+        nested: object = 0
+        for _ in range(sys.getrecursionlimit() * 50):
+            nested = [nested]
+        seen = {}
+
+        async def before_model(request):
+            seen["request"] = request
+            return core.BeforeModelResponse(
+                tools=request.tools,
+                visible_markers=frozenset({"<<tokenless:a>>"}),
+            )
+
+        self.sdk.before_model = before_model
+
+        async def next_handler(**kwargs):
+            return kwargs
+
+        result = await self.middleware.on_model_call(
+            self.agent,
+            {"messages": nested, "tools": [plugin.RETRIEVE_DECLARATION]},
+            next_handler,
+        )
+        self.assertIsInstance(seen["request"].visible_context, str)
+        self.assertEqual(result["tools"], [plugin.RETRIEVE_DECLARATION])
+        self.assertEqual(
+            self.agent.state.middle_context["anolisa_tokenless"]["visible_markers"],
+            ["<<tokenless:a>>"],
+        )
+
     async def test_block_and_suggest_is_rejected(self) -> None:
         async def pre_tool(_request):
             return core.PreToolResponse(

@@ -184,7 +184,11 @@ not decoding to a JSON object (2.x), Tokenless fails open: it skips PreTool
 rewriting, forwards the copied call payload untouched to the host `Toolkit`
 without retaining per-call state, and applies lossless-only PostTool handling
 (`OutputOptimization.NONE`, `command=None`, `capabilities.recovery.kind="none"`)
-to any returned `ToolResponse`. Even after host repair, a large result may
+to any returned `ToolResponse`. Deeply nested JSON that raises `RecursionError`
+during decoding is treated the same way as malformed JSON. When the model-call
+message list cannot be serialized (deeply nested or cyclic values), the adapter
+passes an empty or best-effort `visible_context` string instead of failing the
+model call. Even after host repair, a large result may
 reach the model in full instead of being replaced by a Stash marker.
 Validation, argument repair, or error raising on non-mapping inputs remains the
 host framework's responsibility.
