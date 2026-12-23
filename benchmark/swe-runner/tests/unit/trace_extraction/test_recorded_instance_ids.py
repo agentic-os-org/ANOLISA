@@ -82,3 +82,30 @@ def test_other_traces_still_use_the_directory(tmp_path: Path, folder: str, data:
     (directory / "trace1.json").write_text(json.dumps(data), encoding="utf-8")
     traces, summary = analyze_trace_files(tmp_path)
     assert traces[0]["instance_id"] == summary[0]["instance_id"] == folder
+
+
+def test_case_variant_issue_id_matches_the_same_directory(tmp_path: Path) -> None:
+    """A case-insensitive directory can hold case variants of one sanitized id."""
+    from swe_runner.trace_extraction.analysis import _trace_instance_id
+
+    directory = tmp_path / "Project__case-123"
+    directory.mkdir()
+    alias = tmp_path / "project__case-123"
+    if not alias.exists():
+        try:
+            alias.symlink_to(directory, target_is_directory=True)
+        except OSError:
+            pytest.skip("requires a case-insensitive filesystem or symlink support")
+    trace = {"source": "openclaw-jsonl", "issue_id": "project__case-123"}
+    assert _trace_instance_id(directory.name, trace, directory) == "project__case-123"
+
+
+def test_case_only_rename_still_uses_directory_on_case_sensitive_fs(tmp_path: Path) -> None:
+    from swe_runner.trace_extraction.analysis import _trace_instance_id
+
+    directory = tmp_path / "Project__case-123"
+    directory.mkdir()
+    if (tmp_path / "project__case-123").exists():
+        pytest.skip("case-only rename is not distinguishable on this filesystem")
+    trace = {"source": "openclaw-jsonl", "issue_id": "project__case-123"}
+    assert _trace_instance_id(directory.name, trace, directory) == directory.name
