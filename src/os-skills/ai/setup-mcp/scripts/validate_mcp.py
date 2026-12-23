@@ -776,11 +776,11 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 continue
             stdio_env = field == "env" and has == ["command"]
             for index, (key, value) in enumerate(entries.items(), 1):
-                # Child processes receive NUL-terminated NAME=VALUE strings.
-                if stdio_env and ("=" in key or "\x00" in key):
+                # Child processes receive non-empty NUL-terminated NAME=VALUE strings.
+                if stdio_env and (not key or "=" in key or "\x00" in key):
                     print(
                         f"ERROR: [{name}] env entry {index} has an invalid name. "
-                        "Variable names cannot contain '=' or NUL.",
+                        "Variable names cannot be empty or contain '=' or NUL.",
                         file=sys.stderr,
                     )
                     ok = False
