@@ -416,13 +416,24 @@ v1 持有 SQLAlchemy engine 及其连接池，v2 持有单个缓存的 `rusqlite
 `compliance_percentages_round_half_to_even_like_python` 钉住了这个规则，防止后续把
 渲染改成自写的舍入 helper 而在 `x.x5` 上静默分歧。
 
-### 10.5 v1 侧的一个真实缺陷
+### 10.5 v1 侧的一个真实缺陷（已修复）
 
 同一批事件里同时出现 `verdict: null` 与字符串 verdict 时，v1 `format_summary` 用
 `None` 做 dict key 后 `sorted()` 跨类型比较，直接抛 `TypeError`——该命令完全不可用。
 v2 正常渲染。这条**不是**按等价性复刻的，而是写成差分矩阵第 27 项**显式断言这个不
 对称**：v1 必须失败且 stderr 含 `TypeError`，v2 必须成功。这样 v2 哪天退化成同样崩溃
-会立刻暴露。是否向上游修 v1 待定。
+会立刻暴露。
+
+v1 现已按 v2 `details.rs` 的语义修复：`security_events/schema.py` 新增
+`result_text` / `result_counter_key` / `result_int` / `result_is_zero`，
+`summary_formatter.py` 的各 `_summarize_*`、`_skill_ledger_latest_statuses`、
+`_asset_verify_outcome` 与 `_has_hardening_stats` 统一走这些 helper。
+`verdict: null` 与字符串 verdict 现在分别计入 `None` 与 `pass` 两个桶并按字符串排序；
+容器值按 §10.4 的已接受差异渲染为 Python `repr`；非整数计数（含 `bool`）按 v2
+`int_field` 读作 `0`；`skill_dir` 非字符串时不再被跟踪。差分矩阵第 27 项需同步改为
+断言两侧输出一致（或移除该不对称断言）。`test_summary_formatter.py` 的
+`TestMalformedResultPayloads` 与 `test_summary_formatter_compliance.py` 的畸形计数
+用例钉住了 v1 的新行为。
 
 ## 11. 待接 daemon 时的接线点
 

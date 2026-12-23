@@ -1888,3 +1888,223 @@ class TestPiiScanSummary:
         assert "--- PII Scan ---" in output
         assert "Verdict breakdown: deny: 1" in output
         assert "Finding types: api_key: 1" in output
+
+
+# ---------------------------------------------------------------------------
+# Test: malformed details.result payloads
+# ---------------------------------------------------------------------------
+
+
+class TestMalformedResultPayloads:
+    @pytest.mark.parametrize("category", ["code_scan", "prompt_scan", "pii_scan"])
+    def test_mixed_null_and_string_verdicts_are_counted_separately(self, category):
+        events = [
+            _make_event(category=category, details={"result": {"verdict": None}}),
+            _make_event(category=category, details={"result": {"verdict": "pass"}}),
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "None: 1, pass: 1" in output
+
+    @pytest.mark.parametrize("category", ["code_scan", "prompt_scan", "pii_scan"])
+    def test_unhashable_verdicts_are_rendered_instead_of_raising(self, category):
+        events = [
+            _make_event(category=category, details={"result": {"verdict": ["warn"]}}),
+            _make_event(
+                category=category, details={"result": {"verdict": {"kind": "deny"}}}
+            ),
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "['warn']: 1" in output
+        assert "{'kind': 'deny'}: 1" in output
+
+    def test_prompt_scan_unhashable_threat_type_is_rendered(self):
+        events = [
+            _make_event(
+                category="prompt_scan",
+                details={
+                    "result": {
+                        "verdict": "warn",
+                        "threat_type": ["injection"],
+                        "summary": {"detail": "x"},
+                    }
+                },
+            )
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "Threat types: ['injection']: 1" in output
+        assert "WARN — ['injection']: {'detail': 'x'}" in output
+
+    def test_prompt_scan_non_string_verdict_is_not_treated_as_a_threat(self):
+        events = [
+            _make_event(
+                category="prompt_scan",
+                details={"result": {"verdict": ["deny"], "threat_type": "x"}},
+            )
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "Verdict breakdown: ['deny']: 1" in output
+        assert "Threat types:" not in output
+        assert "Latest threat" not in output
+
+    def test_skill_ledger_mixed_null_and_string_statuses_are_counted_separately(self):
+        events = [
+            _make_event(
+                category="skill_ledger",
+                details={
+                    "request": {"skill_dir": "/opt/skills/a"},
+                    "result": {"command": "check", "status": None},
+                },
+            ),
+            _make_event(
+                category="skill_ledger",
+                details={
+                    "request": {"skill_dir": "/opt/skills/b"},
+                    "result": {"command": "check", "status": "pass"},
+                },
+            ),
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "Skills tracked: 2" in output
+        assert "Status: None: 1, pass: 1" in output
+
+    def test_skill_ledger_unhashable_status_and_certification_verdict(self):
+        events = [
+            _make_event(
+                category="skill_ledger",
+                details={
+                    "request": {"skill_dir": "/opt/skills/a"},
+                    "result": {"command": "check", "status": ["tampered"]},
+                },
+            ),
+            _make_event(
+                category="skill_ledger",
+                details={
+                    "result": {"command": "certify", "verdict": {"state": "pass"}}
+                },
+            ),
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "Status: ['tampered']: 1" in output
+        assert "Certifications:   1 ({'state': 'pass'}: 1)" in output
+
+    @pytest.mark.parametrize(
+        "skill_dir", [123, ["/opt/skills/a"], {"path": "/opt/skills/a"}]
+    )
+    def test_skill_ledger_non_string_skill_dir_is_not_tracked(self, skill_dir):
+        events = [
+            _make_event(
+                category="skill_ledger",
+                details={
+                    "request": {"skill_dir": skill_dir},
+                    "result": {"command": "check", "status": "pass"},
+                },
+            )
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "Checks performed: 1 (succeeded: 1, failed: 0)" in output
+        assert "Skills tracked:" not in output
+
+    def test_hardening_non_integer_counters_are_treated_as_zero(self):
+        events = [
+            _make_event(
+                category="hardening",
+                details={
+                    "result": {
+                        "mode": "scan",
+                        "total": 10,
+                        "passed": "8",
+                        "failures": [],
+                    }
+                },
+                timestamp=_ts_minutes_ago(10),
+            ),
+            _make_event(
+                category="hardening",
+                details={
+                    "result": {
+                        "mode": "reinforce",
+                        "total": 10,
+                        "fixed": "2",
+                    }
+                },
+                timestamp=_ts_minutes_ago(5),
+            ),
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "Compliance: 0/10 rules passed (0.0%)" in output
+        assert "Reinforcements:   1 (succeeded: 1, failed: 0)" in output
+
+    def test_hardening_boolean_total_is_not_rule_statistics(self):
+        events = [
+            _make_event(
+                category="hardening",
+                details={
+                    "result": {
+                        "mode": "scan",
+                        "total": True,
+                        "passed": 1,
+                        "failures": [],
+                    }
+                },
+            )
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "Compliance:" not in output
+
+    def test_asset_verify_unhashable_outcome_and_non_integer_counters(self):
+        events = [
+            _make_event(
+                category="asset_verify",
+                details={
+                    "request": {"skill": None},
+                    "result": {
+                        "outcome": ["verified"],
+                        "checked": ["4"],
+                        "passed": None,
+                        "failed": [1],
+                    },
+                },
+            )
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "['4'] checked, None passed, [1] failed" in output
+        assert "Integrity status: ALL CLEAR" in output
+
+    def test_asset_verify_checked_default_is_lazy_for_malformed_counters(self):
+        events = [
+            _make_event(
+                category="asset_verify",
+                details={
+                    "request": {"skill": None},
+                    "result": {"passed": [2], "failed": None},
+                },
+            )
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "0 checked, [2] passed, None failed" in output
+
+    def test_asset_verify_present_null_passed_is_not_zero(self):
+        events = [
+            _make_event(
+                category="asset_verify",
+                details={
+                    "request": {"skill": None},
+                    "result": {"passed": None, "failed": 0},
+                },
+            )
+        ]
+        output = format_summary(events, "last 24 hours")
+        assert "Integrity status: ALL CLEAR" in output
+
+    def test_naive_timestamp_is_treated_as_utc_for_last_event_age(self):
+        event = SecurityEvent.model_construct(
+            event_type="harden",
+            category="hardening",
+            result="succeeded",
+            details={
+                "result": {"mode": "scan", "total": 1, "passed": 1, "failures": []}
+            },
+            timestamp=datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+        )
+        output = format_summary([event], "last 24 hours")
+        assert "Last event: just now" in output

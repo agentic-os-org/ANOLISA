@@ -9,7 +9,13 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any
 
-from agent_sec_cli.security_events.schema import SecurityEvent
+from agent_sec_cli.security_events.schema import (
+    SecurityEvent,
+    result_counter_key,
+    result_int,
+    result_is_zero,
+    result_text,
+)
 
 # ---------------------------------------------------------------------------
 # Public entry point
@@ -128,17 +134,15 @@ def _asset_verify_outcome(event: SecurityEvent) -> str:
     """Return the semantic verification outcome, including for legacy events."""
     result = _get_result(event)
     outcome = result.get("outcome")
-    if outcome in {"verified", "failed", "no_candidates"}:
-        return str(outcome)
+    if isinstance(outcome, str) and outcome in {"verified", "failed", "no_candidates"}:
+        return outcome
 
     if event.result == "failed":
         return "failed"
 
-    passed = result.get("passed", 0)
-    failed = result.get("failed", 0)
-    if isinstance(failed, int) and failed > 0:
+    if result_int(result.get("failed")) > 0:
         return "failed"
-    if passed == 0 and failed == 0:
+    if result_is_zero(result, "passed") and result_is_zero(result, "failed"):
         return "no_candidates"
     return "verified"
 
@@ -154,7 +158,7 @@ def _get_mode(event: SecurityEvent) -> str:
     result = _get_result(event)
     mode = result.get("mode")
     if mode:
-        return mode
+        return result_text(mode)
     # Fallback: parse request.args for --scan/--reinforce/--dry-run
     args = _get_request(event).get("args", [])
     if isinstance(args, (list, tuple)):
@@ -170,7 +174,7 @@ def _get_mode(event: SecurityEvent) -> str:
 def _has_hardening_stats(event: SecurityEvent) -> bool:
     """Return whether a hardening event has parsed rule summary statistics."""
     result = _get_result(event)
-    return isinstance(result.get("total"), int) and result.get("total", 0) > 0
+    return result_int(result.get("total")) > 0
 
 
 def _has_actionable_hardening_failure(event: SecurityEvent) -> bool:
@@ -199,7 +203,7 @@ def _format_timestamp(ts: str) -> str:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except (ValueError, TypeError):
-        return ts
+        return result_text(ts)
 
 
 # ---------------------------------------------------------------------------
@@ -250,8 +254,8 @@ def _summarize_hardening(events: list[SecurityEvent]) -> str:
 
     if latest_scan:
         result = _get_result(latest_scan)
-        passed = result.get("passed", 0)
-        total = result.get("total", 0)
+        passed = result_int(result.get("passed"))
+        total = result_int(result.get("total"))
         failures = result.get("failures", [])
 
         # A rescan already reflects earlier fixes; only add newer reinforcements.
@@ -259,7 +263,7 @@ def _summarize_hardening(events: list[SecurityEvent]) -> str:
         for e in reinforcements:
             if e.timestamp > latest_scan.timestamp and _has_hardening_stats(e):
                 reinf_result = _get_result(e)
-                fixed_count += reinf_result.get("fixed", 0)
+                fixed_count += result_int(reinf_result.get("fixed"))
 
         # Compliance includes both passed and fixed items
         effective_passed = passed + fixed_count
@@ -304,13 +308,19 @@ def _summarize_asset_verify(events: list[SecurityEvent]) -> str:
 
     latest = events[0]
     result = _get_result(latest)
-    passed = result.get("passed", 0)
-    failed = result.get("failed", 0)
-    checked = result.get("checked", passed + failed)
+    passed = result_int(result.get("passed"))
+    failed = result_int(result.get("failed"))
+    if "checked" in result:
+        checked = result_text(result["checked"])
+    else:
+        checked = str(passed + failed)
     outcome = _asset_verify_outcome(latest)
     lines.append("")
     lines.append("  Latest result:")
-    lines.append(f"    {checked} checked, {passed} passed, {failed} failed")
+    lines.append(
+        f"    {checked} checked, {result_text(result.get('passed', 0))} passed, "
+        f"{result_text(result.get('failed', 0))} failed"
+    )
     if outcome == "verified":
         lines.append("    Integrity status: ALL CLEAR")
     elif outcome == "no_candidates":
@@ -335,7 +345,7 @@ def _summarize_code_scan(events: list[SecurityEvent]) -> str:
         if e.result == "succeeded":
             ok_count += 1
             result = _get_result(e)
-            verdict = result.get("verdict", "unknown")
+            verdict = result_counter_key(result, "verdict", "unknown")
             verdict_counts[verdict] += 1
     fail_count = len(events) - ok_count
     lines.append(
@@ -371,10 +381,10 @@ def _summarize_prompt_scan(events: list[SecurityEvent]) -> str:
         if e.result == "succeeded":
             ok_count += 1
             result = _get_result(e)
-            verdict = result.get("verdict", "unknown")
-            verdict_counts[verdict] += 1
-            if result.get("verdict") in ("warn", "deny"):
-                threat_type = result.get("threat_type", "unknown")
+            verdict = result.get("verdict")
+            verdict_counts[result_counter_key(result, "verdict", "unknown")] += 1
+            if isinstance(verdict, str) and verdict in ("warn", "deny"):
+                threat_type = result_counter_key(result, "threat_type", "unknown")
                 threat_type_counts[threat_type] += 1
                 if len(latest_threats) < 3:
                     latest_threats.append(e)
@@ -397,9 +407,9 @@ def _summarize_prompt_scan(events: list[SecurityEvent]) -> str:
         lines.append(f"  Latest threat{'s' if len(latest_threats) > 1 else ''}:")
         for e in latest_threats:
             result = _get_result(e)
-            verdict = result.get("verdict", "?").upper()
-            threat_type = result.get("threat_type", "unknown")
-            summary = result.get("summary", "")
+            verdict = result_counter_key(result, "verdict", "?").upper()
+            threat_type = result_counter_key(result, "threat_type", "unknown")
+            summary = result_counter_key(result, "summary", "")
             ts = _format_timestamp(e.timestamp)
             lines.append(f"    [{ts}] {verdict} — {threat_type}: {summary}")
 
@@ -418,12 +428,16 @@ def _summarize_pii_scan(events: list[SecurityEvent]) -> str:
         if e.result == "succeeded":
             ok_count += 1
             result = _get_result(e)
-            verdict_counts[result.get("verdict", "unknown")] += 1
+            verdict_counts[result_counter_key(result, "verdict", "unknown")] += 1
             summary = result.get("summary", {})
             by_type = summary.get("by_type", {}) if isinstance(summary, dict) else {}
             if isinstance(by_type, dict):
                 for pii_type, count in by_type.items():
-                    if isinstance(count, int):
+                    if (
+                        isinstance(count, int)
+                        and not isinstance(count, bool)
+                        and count >= 0
+                    ):
                         type_counts[str(pii_type)] += count
 
     fail_count = len(events) - ok_count
@@ -476,7 +490,11 @@ def _summarize_skill_ledger(events: list[SecurityEvent]) -> str:
         for e in certifications:
             if e.result == "succeeded":
                 result = _get_result(e)
-                ss = result.get("verdict", result.get("scanStatus", "unknown"))
+                ss = result_counter_key(
+                    result,
+                    "verdict",
+                    result_counter_key(result, "scanStatus", "unknown"),
+                )
                 scan_status_counts[ss] += 1
         parts = [f"{s}: {c}" for s, c in sorted(scan_status_counts.items())]
         lines.append(f"  Certifications:   {cert_ok} ({', '.join(parts)})")
@@ -487,8 +505,12 @@ def _summarize_skill_ledger(events: list[SecurityEvent]) -> str:
         if e.result != "succeeded":
             continue
         req = _get_request(e)
-        skill_dir = req.get("skill_dir", "")
-        if skill_dir and skill_dir not in latest_per_skill:
+        skill_dir = req.get("skill_dir")
+        if (
+            isinstance(skill_dir, str)
+            and skill_dir
+            and skill_dir not in latest_per_skill
+        ):
             latest_per_skill[skill_dir] = e
 
     if latest_per_skill:
@@ -497,7 +519,7 @@ def _summarize_skill_ledger(events: list[SecurityEvent]) -> str:
         denied_skills: list[tuple[str, SecurityEvent]] = []
 
         for skill_dir, e in latest_per_skill.items():
-            s = _get_result(e).get("status", "unknown")
+            s = result_counter_key(_get_result(e), "status", "unknown")
             status_counts[s] += 1
             skill_name = PurePosixPath(skill_dir).name
             if s == "tampered":
@@ -515,7 +537,9 @@ def _summarize_skill_ledger(events: list[SecurityEvent]) -> str:
             lines.append("")
             lines.append(f"  Tampered ({len(tampered_skills)}):")
             for skill_name, e in tampered_skills[:3]:
-                reason = _get_result(e).get("reason", "signature mismatch")
+                reason = result_counter_key(
+                    _get_result(e), "reason", "signature mismatch"
+                )
                 ts = _format_timestamp(e.timestamp)
                 lines.append(f"    [{ts}] {skill_name} — {reason}")
 
@@ -550,11 +574,11 @@ def _skill_ledger_latest_statuses(
         result = _get_result(e)
         if result.get("command") != "check":
             continue
-        skill_dir = _get_request(e).get("skill_dir", "")
-        if not skill_dir or skill_dir in seen:
+        skill_dir = _get_request(e).get("skill_dir")
+        if not isinstance(skill_dir, str) or not skill_dir or skill_dir in seen:
             continue
         seen.add(skill_dir)
-        counts[result.get("status", "unknown")] += 1
+        counts[result_counter_key(result, "status", "unknown")] += 1
     return dict(counts)
 
 
@@ -672,6 +696,8 @@ def _time_since_last_event(event: SecurityEvent) -> str:
     """Compute human-readable time since the given event."""
     try:
         event_dt = datetime.fromisoformat(event.timestamp)
+        if event_dt.tzinfo is None:
+            event_dt = event_dt.replace(tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
         delta = now - event_dt
         minutes = int(delta.total_seconds() / 60)

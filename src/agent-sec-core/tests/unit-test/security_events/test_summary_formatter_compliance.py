@@ -119,3 +119,46 @@ def test_reinforcement_only_history_does_not_invent_a_scan_baseline():
 
     assert "Reinforcements:   1 (succeeded: 1, failed: 0)" in output
     assert "Compliance:" not in output
+
+
+def test_non_integer_repair_counts_do_not_break_attribution():
+    events = [
+        _event("scan", 0, passed=60),
+        _event("reinforce", 1, fixed="10"),
+        _event("reinforce", 2, fixed=[5]),
+        _event("reinforce", 3, fixed=None),
+    ]
+    output = format_summary(events, "fixture")
+
+    assert "Compliance: 60/100 rules passed (60.0%)" in output
+    assert "Reinforcements:   3 (succeeded: 3, failed: 0)" in output
+
+
+def test_boolean_repair_count_is_not_added_to_compliance():
+    events = [
+        _event("scan", 0, passed=60),
+        _event("reinforce", 1, fixed=True),
+    ]
+    output = format_summary(events, "fixture")
+
+    assert "Compliance: 60/100 rules passed (60.0%)" in output
+
+
+def test_non_integer_scan_counters_are_treated_as_zero():
+    events = [
+        _event("scan", 0, passed="60", total=100),
+        _event("scan", 1, passed=None, total=100),
+    ]
+    output = format_summary(events, "fixture")
+
+    assert "Compliance: 0/100 rules passed (0.0%)" in output
+
+
+def test_boolean_total_is_not_a_scan_baseline():
+    events = [
+        _event("scan", 0, passed=60, total=100),
+        _event("scan", 1, passed=1, total=True),
+    ]
+    output = format_summary(events, "fixture")
+
+    assert "Compliance: 60/100 rules passed (60.0%)" in output

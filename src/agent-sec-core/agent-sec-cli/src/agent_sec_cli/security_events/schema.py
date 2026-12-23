@@ -24,6 +24,60 @@ def extract_verdict(details: dict[str, Any]) -> str | None:
     return None
 
 
+def result_text(value: Any) -> str:
+    """Render a ``details`` value the way summary output has always printed it.
+
+    Strings pass through unchanged; ``None`` and booleans use Python's
+    ``str()`` spelling so a present-but-null field keeps its own bucket instead
+    of falling back to a default.
+    """
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return "None"
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    return str(value)
+
+
+def result_counter_key(result: dict[str, Any], key: str, default: str) -> str:
+    """Return ``result[key]`` as a hashable, sortable counter key.
+
+    A missing key falls back to *default*; a present key is rendered through
+    :func:`result_text` so ``None`` and containers cannot break ``sorted()``.
+    """
+    if key not in result:
+        return default
+    return result_text(result[key])
+
+
+def result_int(value: Any) -> int:
+    """Return *value* when it is a real integer, otherwise ``0``.
+
+    Booleans are rejected even though ``bool`` subclasses ``int`` so a ``true``
+    flag cannot masquerade as a rule count.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value
+
+
+def result_is_zero(result: dict[str, Any], key: str) -> bool:
+    """Return whether ``result[key]`` reads as zero for legacy verify events.
+
+    A missing key counts as zero; a present-but-null or non-numeric value does
+    not, matching the v2 summary rules.
+    """
+    if key not in result:
+        return True
+    value = result[key]
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value == 0
+    return False
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
