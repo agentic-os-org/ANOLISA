@@ -1319,6 +1319,83 @@ class TestHandlerFailurePaths:
         assert result["success"] is True
 
 
+class TestHandlerErrorMapping:
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [SnapshotNotFound]: snapshot not found: timeout-fix"),
+    )
+    @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
+    @patch("hermes.tools._resolve_workspace", return_value=("/ws", None))
+    def test_checkpoint_failure_uses_mapped_error(self, _ws, _cwd, _cmd):
+        result = json.loads(handle_ws_ckpt_checkpoint({"id": "snap1"}))
+        assert result["success"] is False
+        assert result["error"] == "Snapshot 'timeout-fix' not found."
+        assert "timed out" not in result["error"].lower()
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [SnapshotNotFound]: snapshot not found: timeout-fix"),
+    )
+    @patch("hermes.tools._resolve_workspace", return_value=("/ws", None))
+    def test_delete_failure_uses_mapped_error(self, _ws, _cmd):
+        result = json.loads(handle_ws_ckpt_delete({"snapshot": "snap1"}))
+        assert result["success"] is False
+        assert result["error"] == "Snapshot 'timeout-fix' not found."
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [SnapshotNotFound]: snapshot not found: timeout-fix"),
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_list_failure_uses_mapped_error(self, _ws, _cmd):
+        for args in ({}, {"limit": 2}):
+            result = json.loads(handle_ws_ckpt_list(args))
+            assert result["success"] is False
+            assert result["error"] == "Snapshot 'timeout-fix' not found."
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot-timeout"),
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_status_failure_uses_mapped_error(self, _ws, _cmd):
+        result = json.loads(handle_ws_ckpt_status({}))
+        assert result["success"] is False
+        assert result["error"] == "Workspace not found."
+        assert "Snapshot" not in result["error"]
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot-timeout"),
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    @patch("hermes.tools.load_config")
+    def test_config_view_failure_uses_mapped_error(self, mock_cfg, _ws, _cmd):
+        from hermes.config import HermesPluginConfig
+
+        mock_cfg.return_value = HermesPluginConfig(workspace="/ws", auto_checkpoint=False)
+        result = json.loads(handle_ws_ckpt_config({"action": "view"}))
+        assert result["success"] is True
+        assert "failed to query daemon: Workspace not found." in result["output"]
+        assert "Snapshot" not in result["output"]
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot-timeout"),
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_config_update_failure_uses_mapped_error(self, _ws, _cmd):
+        for args in (
+            {"action": "update", "key": "maxSnapshotsNum", "value": "10"},
+            {"action": "update", "key": "maxSnapshotsDuration", "value": "7d"},
+            {"action": "update", "key": "maxSnapshotsNum", "value": "unset"},
+        ):
+            result = json.loads(handle_ws_ckpt_config(args))
+            assert result["success"] is False
+            assert "Workspace not found." in result["error"]
+            assert "Snapshot" not in result["error"]
+
+
 # ---------------------------------------------------------------------------
 # TOOLS tuple
 # ---------------------------------------------------------------------------

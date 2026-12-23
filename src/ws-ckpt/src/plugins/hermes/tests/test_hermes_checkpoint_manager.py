@@ -139,6 +139,52 @@ class TestMapErrorToMessage:
         msg = map_error_to_message("binary not found on path, snapshot not found")
         assert "CLI not found" in msg
 
+    def test_workspace_not_found_path_keywords_take_priority(self):
+        for keyword in (
+            "snapshot",
+            "timeout",
+            "already exists",
+            "active write",
+            "insufficient",
+            "cwd scan failed",
+            "have cwd inside workspace",
+            "daemon is not running",
+        ):
+            stderr = f"Error [WorkspaceNotFound]: workspace not found: /tmp/{keyword}-ws"
+            msg = map_error_to_message(stderr)
+            assert msg == "Workspace not found."
+            assert "Snapshot" not in msg
+            assert "timed out" not in msg.lower()
+
+    def test_structured_workspace_not_found_variants(self):
+        for stderr in (
+            "Error [WorkspaceNotFound]: not found",
+            "workspace not found: /tmp/snapshot",
+            "list failed [WorkspaceNotFound]: workspace not found: /tmp/timeout",
+        ):
+            msg = map_error_to_message(stderr, {"id": "ws1"})
+            assert msg.startswith("Workspace not found.")
+            assert "ws1" in msg
+
+    def test_snapshot_not_found_in_workspace_form_keeps_id(self):
+        for stderr, expected in (
+            ("snapshot not found in ws1: snap1", "Snapshot 'snap1' not found."),
+            (
+                "Error [SnapshotNotFound]: snapshot not found in ws1: timeout-snap",
+                "Snapshot 'timeout-snap' not found.",
+            ),
+        ):
+            msg = map_error_to_message(stderr)
+            assert msg == expected
+            assert "timed out" not in msg.lower()
+
+    def test_default_error_strips_ansi_without_prefix(self):
+        for stderr, expected in (
+            ("\x1b[31mred error\x1b[0m", "red error"),
+            ("some random error", "some random error"),
+        ):
+            assert map_error_to_message(stderr) == expected
+
 
 # ---------------------------------------------------------------------------
 # Dataclasses

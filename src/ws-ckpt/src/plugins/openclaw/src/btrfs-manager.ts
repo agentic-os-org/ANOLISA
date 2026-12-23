@@ -17,50 +17,68 @@ import type {
   StatusReport,
 } from "./types.js";
 
+function extractSnapshotNotFoundId(diagnostic: string): string | null {
+  const match = diagnostic.match(/snapshot not found(?: in [^:\r\n]*)?: ([^\r\n]*)/i);
+  return match ? match[1] : null;
+}
+
 /**
  * Map CLI stderr to LLM-friendly error messages.
  * These messages are designed to be understood by AI agents.
  */
 export function mapErrorToLLMMessage(stderr: string, context?: { id?: string }): string {
+  const diagnostic = stderr.replace(/\x1b\[[0-9;]*m/g, '').trim();
+  const lowered = diagnostic.toLowerCase();
+
   // A filename may itself contain words such as "active write" or "not found".
-  if (stderr.includes('cannot be represented as UTF-8')) {
-    const diagnostic = stderr.replace(/\x1b\[[0-9;]*m/g, '').trim();
+  if (lowered.includes('cannot be represented as utf-8')) {
     return 'A workspace path cannot be represented as UTF-8. ' +
       'This is NOT retryable until the filename is fixed. ' +
       'Use a valid UTF-8 name for the affected file or directory. ' +
       'The operation and escaped path token are shown in this diagnostic:\n' + diagnostic;
   }
-  if (stderr.includes('already exists')) {
+  // Typed or structured NotFound errors take priority over generic substring
+  // heuristics: snapshot IDs and workspace paths may contain words like
+  // "active write", "already exists", "snapshot", or " timeout ".
+  const snapshotNotFoundId = extractSnapshotNotFoundId(diagnostic);
+  if (lowered.includes('[snapshotnotfound]') || snapshotNotFoundId !== null) {
+    const snapshotId = snapshotNotFoundId || context?.id || 'unknown';
+    return `Snapshot '${snapshotId}' not found. Use ws-ckpt-list to view available snapshots.`;
+  }
+  if (lowered.includes('[workspacenotfound]') || /workspace not found:/i.test(diagnostic)) {
+    return 'Workspace not found. Use ws-ckpt-init to initialize first.';
+  }
+  if (lowered.includes('already exists')) {
     return `Snapshot ID '${context?.id ?? 'unknown'}' already exists in this workspace. Use a different ID.`;
   }
-  if (stderr.includes('active write') || stderr.includes('write operations')) {
+  if (lowered.includes('active write') || lowered.includes('write operations')) {
     return 'Workspace has active write operations. Wait a moment and retry.';
   }
-  if (stderr.includes('Insufficient disk space') || stderr.includes('insufficient')) {
+  if (lowered.includes('insufficient')) {
     return 'Insufficient disk space for snapshot. Delete old snapshots to free space.';
   }
   // daemon flattens anyhow chains via `format!("{:#}", e)`, so inner io errors leak generic substrings.
-  if (stderr.includes('cwd scan failed')) {
+  if (lowered.includes('cwd scan failed')) {
     return 'ws-ckpt could not scan /proc to verify workspace occupants ' +
       '(typically a transient /proc/canonicalize race). ' +
       'This is retryable — wait a moment and try again.';
   }
-  if (stderr.includes('have cwd inside workspace')) {
+  if (lowered.includes('have cwd inside workspace')) {
     return 'Other processes have their working directory inside the workspace. ' +
       'ws-ckpt cannot proceed because the symlink swap would break those processes. ' +
       'This is NOT retryable. The user must move affected processes out of the workspace.';
   }
-  if (stderr.includes('daemon is not running') || stderr.includes('daemon is starting up')) {
+  if (lowered.includes('daemon is not running') || lowered.includes('daemon is starting up')) {
     return 'ws-ckpt daemon is not responding. Is it running?';
   }
-  if (stderr.includes('not found') && stderr.toLowerCase().includes('snapshot')) {
+  if (lowered.includes('not found') && lowered.includes('snapshot')) {
     return `Snapshot '${context?.id ?? 'unknown'}' not found. Use ws-ckpt-list to view available snapshots.`;
   }
-  if (stderr.includes('not found') && stderr.toLowerCase().includes('workspace')) {
+  if (lowered.includes('not found') && lowered.includes('workspace')) {
     return 'Workspace not found. Use ws-ckpt-init to initialize first.';
   }
   // Default: return original stderr cleaned of ANSI codes
-  return stderr.replace(/\x1b\[[0-9;]*m/g, '').trim();
+  return diagnostic;
 }
 
 /**
