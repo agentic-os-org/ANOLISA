@@ -809,6 +809,13 @@ in `batch_results.json`. Like the runner, the script adds unrounded task
 means in file order, skips tasks with no valid trials and rounds the
 final average to four decimal places. Reordering can change the last digit.
 
+For runner summaries with `trials_per_task` and `mean_pass_at_1`, the
+analyzer also checks `total_wall_time_s` when present and every trial
+has a recorded `wall_time_s`. It adds times in file order, including
+failed trials, and rounds the total to two decimal places. A mismatch
+stops export before any files are written. Otherwise, the verified total
+appears in `report.json` as `summary.total_time_s`.
+
 Both summary tools reject repeated JSON fields in batch results before
 writing output. The analyzer checks the batch summary too. Keep one value
 per field so a second pass flag cannot silently replace a failure.

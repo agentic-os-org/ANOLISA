@@ -690,6 +690,12 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 请保留 `batch_results.json` 中的原始任务顺序。脚本与运行器都会按文件顺序累加未经舍入的
 任务均分，跳过没有有效试验的任务，最后将总平均分保留四位小数。调整顺序可能改变最后一位小数。
 
+当运行器的汇总含有 `trials_per_task`、`mean_pass_at_1` 和 `total_wall_time_s`，
+且每次试验都记录了 `wall_time_s` 时，分析工具还会核对总耗时。
+脚本按文件顺序累加所有试验的耗时，包括出错的试验，最后将总和保留两位小数。
+如果总耗时不一致，脚本会在写入任何文件前退出。核对通过后，脚本会将这个总耗时
+写入 `report.json` 的 `summary.total_time_s`。
+
 在 `batch_results.json` 中，任务的 `avg_passed` 和试次的 `passed` 应使用 JSON 布尔值。
 字段缺失或为 `null` 时，结果仍为未知。遇到 `"false"`、`1` 等其他值时，两个汇总工具
 都会在写入报告前退出。请修正报错指出的字段，再重新运行命令。

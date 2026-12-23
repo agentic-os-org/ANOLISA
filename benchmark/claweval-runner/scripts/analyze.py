@@ -308,12 +308,42 @@ def _check_runner_means(summary: dict, groups: list, passes: list[int], k: int) 
         raise ValueError("avg_score disagrees with batch_results.json")
 
 
-def checked_batch_summary(path: Path, data: list) -> bytes | None:
-    """Check only metrics supported by the recorded trial evidence."""
+def _check_runner_wall_time(summary: dict, groups: list) -> float | None:
+    """Return the verified runner total when all trial times are available."""
+    # Native archives without mean_pass_at_1 can store unrounded totals.
+    if "mean_pass_at_1" not in summary or "total_wall_time_s" not in summary:
+        return None
+    # Match batch_runner's addition order, including failed trials. Using
+    # sum() can change the last digit after rounding to two decimal places.
+    total = 0.0
+    for group in groups:
+        for trial in group:
+            if "wall_time_s" not in trial:
+                return None
+            seconds = trial["wall_time_s"]
+            if (
+                type(seconds) not in (int, float)
+                or not 0 <= seconds <= sys.float_info.max
+            ):
+                raise ValueError("invalid wall_time_s in batch_results.json")
+            total += seconds
+    expected = round(total, 2)
+    recorded = summary["total_wall_time_s"]
+    if (
+        type(recorded) not in (int, float)
+        or not math.isfinite(total)
+        or recorded != expected
+    ):
+        raise ValueError("total_wall_time_s disagrees with batch_results.json")
+    return expected
+
+
+def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float | None]:
+    """Return the checked summary bytes and the verified wall time, if known."""
     try:
         payload = path.read_bytes()
     except FileNotFoundError:
-        return None
+        return None, None
     summary = json.loads(payload, object_pairs_hook=unique_batch_fields)
     if not isinstance(summary, dict):
         raise ValueError("expected a JSON object")
@@ -333,6 +363,7 @@ def checked_batch_summary(path: Path, data: list) -> bytes | None:
     errors = sum(any(t.get("error") for t in group) for group in groups)
     check("errored", errors, len(data) - len(groups))
 
+    verified_time = None
     k = summary.get("trials_per_task")
     if "trials_per_task" in summary:
         if type(k) is not int or k <= 0:
@@ -349,10 +380,14 @@ def checked_batch_summary(path: Path, data: list) -> bytes | None:
         check(f"pass_hat_{k}", passes.count(k), unknown)
         if groups and not unknown:
             _check_runner_means(summary, groups, passes, k)
-    return payload
+        if groups and len(groups) == len(data):
+            verified_time = _check_runner_wall_time(summary, groups)
+    return payload, verified_time
 
 
-def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
+def build_structured_data(
+    data: list, reports: dict, trace_name: str, *, verified_time: float | None = None
+) -> dict:
     """Build structured JSON for AI consumption."""
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
@@ -364,7 +399,11 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
     # Aggregate token/time stats from batch data
     total_input = sum(tr.get("input_tokens", 0) for t in data for tr in t.get("trials", []))
     total_output = sum(tr.get("output_tokens", 0) for t in data for tr in t.get("trials", []))
-    total_time = sum(tr.get("wall_time_s", 0) for t in data for tr in t.get("trials", []))
+    total_time = verified_time
+    if total_time is None:
+        total_time = sum(
+            tr.get("wall_time_s", 0) for t in data for tr in t.get("trials", [])
+        )
 
     # Build task list
     tasks = []
@@ -548,7 +587,7 @@ Examples:
 
     batch_summary_src = Path(trace_dir) / "batch_summary.json"
     try:
-        summary_bytes = checked_batch_summary(batch_summary_src, data)
+        summary_bytes, verified_time = checked_batch_summary(batch_summary_src, data)
     except (OSError, ValueError) as error:
         sys.exit(f"Error: batch_summary.json: {error}. Check the batch before exporting.")
 
@@ -595,7 +634,9 @@ Examples:
     summary_csv = render_csv(rows)
 
     # Build structured JSON for AI consumption
-    structured = build_structured_data(data, reports, trace_name)
+    structured = build_structured_data(
+        data, reports, trace_name, verified_time=verified_time
+    )
 
     # Save all formats
     txt_path = os.path.join(output_dir, "summary.txt")
