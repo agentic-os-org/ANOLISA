@@ -146,6 +146,11 @@ const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path
 
 ## 重叠后端与 Agent 启动
 
+使用 `--transport daemon` 时，`scan_tool_output` 在每次扫描首次发送请求前等待缺失的 socket。
+默认情况下，同一次调用中对工具结果的所有扫描共用最多 200 毫秒的等待时间，且受原截止时间限制。
+如果路径无法表示为 Unix socket 地址，Provider 立即返回 `daemon_transport_error`。
+指定 `--wait-for-backend` 后，等待可使用全部剩余预算。
+
 在 `transport.argv` 末尾追加 `--wait-for-backend`，允许 `agent-sec-core` 与 Agent 并行启动，同时保持受保护任务开始前的 AW 就绪要求：
 
 ```text
@@ -153,7 +158,10 @@ aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backe
 ```
 
 - 仅在 `--socket` 尚未出现时等待（共享调用预算；`describe`、`validate_config`、`observe_tool`、配置为 `observe` 的未映射工具、普通 Pi 文本和空 Prompt 均不等待）。
-- `--transport daemon` 下，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）仅在准入前返回 `scan_busy` 时在原预算内重试；`--transport cli` 不重试。
+- 使用 `--transport daemon` 时，只有守护进程返回 `scan_busy`，明确在扫描准入前拒绝请求，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）才会重试。
+  重试沿用原截止时间，跳过 socket 等待。
+  连接失败、响应丢失或执行状态未知时，Provider 不会重发请求。
+  使用 `--transport cli` 时，Provider 不会重试。
 
 ## 外部后台与显式健康诊断
 
