@@ -224,7 +224,14 @@ def test_resolve_proxy_url_rejects_unsafe_or_malformed_urls(tmp_path: Path, bad_
     assert resolve_proxy_url(cfg) is None
 
 
-@pytest.mark.parametrize("malformed_url", ["http://[bad", "http://[::1", "http://[::1]x/"])
+@pytest.mark.parametrize("url", ["http://[::1]", "https://[2001:db8::1]:8443/api"])
+def test_resolve_proxy_url_keeps_valid_bracketed_hosts(tmp_path: Path, url: str) -> None:
+    cfg = tmp_path / "openclaw.json"
+    cfg.write_text(json.dumps({"plugins": {"entries": {"headroom": {"config": {"proxyUrl": url}}}}}), encoding="utf-8")
+    assert resolve_proxy_url(cfg) == url
+
+
+@pytest.mark.parametrize("malformed_url", ["http://[bad", "http://[::1", "http://[::1]x/", "http://[::1]x:8080/"])
 def test_fetch_proxy_counters_reports_malformed_bracketed_url(malformed_url: str) -> None:
     with patch.object(urllib.request, "urlopen") as mock_open:
         snapshot = fetch_proxy_counters(malformed_url)

@@ -69,6 +69,11 @@ def _validate_http_proxy_url(raw_url: object) -> tuple[str | None, str | None]:
     try:
         parsed = urllib.parse.urlsplit(cleaned)
         hostname = parsed.hostname
+        # Older Python 3.12 releases accept trailing text after an IPv6 literal.
+        if parsed.netloc.startswith("["):
+            suffix = parsed.netloc.partition("]")[2]
+            if suffix and not suffix.startswith(":"):
+                return None, "proxy_url is not a valid URL"
     except ValueError:
         return None, "proxy_url is not a valid URL"
     if parsed.scheme.lower() not in {"http", "https"}:
