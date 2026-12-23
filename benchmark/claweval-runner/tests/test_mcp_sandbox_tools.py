@@ -840,7 +840,7 @@ class TestContainerCallTimeoutsAndMediaHardening:
                 return {"exit_code": 0}
 
         class FakeClient:
-            def __init__(self, timeout):
+            def __init__(self, timeout, **kwargs):
                 self._timeout = timeout
 
             def __enter__(self):
@@ -903,7 +903,7 @@ class TestContainerCallTimeoutsAndMediaHardening:
                 raise json.JSONDecodeError("Expecting value", self.text, 0)
 
         class FakeClient:
-            def __init__(self, timeout):
+            def __init__(self, timeout, **kwargs):
                 pass
 
             def __enter__(self):

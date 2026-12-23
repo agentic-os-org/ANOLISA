@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import ipaddress
 import json
 import math
 import os
@@ -121,27 +122,38 @@ def build_tool_handler(
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
+def _is_loopback_url(url: str) -> bool:
+    """Return True when *url* targets a loopback host."""
+    try:
+        host = urlsplit(url).hostname or ""
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _probe_health(url: str, method: str, timeout: float) -> httpx.Response:
     """Probe the configured endpoint with a valid read-only request."""
+    local = _is_loopback_url(url)
     if method == "POST":
-        parts = urlsplit(url)
-        if parts.hostname in _LOOPBACK_HOSTS:
+        if local:
+            parts = urlsplit(url)
             # The pinned mocks exempt health probes from error injection.
             headers = {"X-Health-Check": "1"}
             if parts.path == "/calendar/events":
                 # Omitting the body selects the default date. {} requires one.
-                return httpx.post(url, headers=headers, timeout=timeout)
+                return httpx.post(url, headers=headers, timeout=timeout, trust_env=False)
             if parts.path in {"/contacts/search", "/kb/search"}:
                 return httpx.post(
                     url,
                     json={"query": "__ce_health_check__"},
                     headers=headers,
                     timeout=timeout,
+                    trust_env=False,
                 )
-        return httpx.post(url, json={}, timeout=timeout)
+        return httpx.post(url, json={}, timeout=timeout, trust_env=not local)
     if method == "GET":
-        return httpx.get(url, timeout=timeout)
-    return httpx.request(method, url, timeout=timeout)
+        return httpx.get(url, timeout=timeout, trust_env=not local)
+    return httpx.request(method, url, timeout=timeout, trust_env=not local)
 
 
 def _shift_url(url: str | None, offset: int) -> str:
@@ -638,7 +650,10 @@ class MockServiceManager:
             kwargs = inner if isinstance(inner, dict) else {}
 
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(
+                timeout=30,
+                trust_env=not _is_loopback_url(url),
+            ) as client:
                 resp = await client.request(
                     method,
                     url,
