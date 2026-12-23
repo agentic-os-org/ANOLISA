@@ -164,7 +164,15 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
 
     newest_time = None
     valid_count = 0
+    unreadable_files: list[str] = []
     for md_file in md_files:
+        try:
+            with md_file.open("r", encoding="utf-8") as handle:
+                while handle.read(65536):
+                    pass
+        except (OSError, UnicodeDecodeError):
+            unreadable_files.append(md_file.name)
+            continue
         crawl_time = get_crawl_time(md_file)
         if crawl_time is None:
             continue
@@ -175,11 +183,19 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
         if newest_time is None or crawl_time > newest_time:
             newest_time = crawl_time
 
-    if newest_time is None:
-        return None, "无法解析时间戳"
-
     if valid_count < 13:
+        if unreadable_files:
+            names = ", ".join(sorted(unreadable_files))
+            if newest_time is None:
+                return None, f"无法读取或解码文档：{names}（有效时间戳 {valid_count}/13）"
+            return None, f"文档不完整（有效时间戳 {valid_count}/13；无法读取：{names}）"
+        if newest_time is None:
+            return None, "无法解析时间戳"
         return None, f"文档不完整（有效时间戳 {valid_count}/13）"
+
+    if unreadable_files:
+        names = ", ".join(sorted(unreadable_files))
+        return None, f"文档无法读取或非 UTF-8（{names}）"
 
     if newest_time < threshold:
         days_old = (now - newest_time).days
