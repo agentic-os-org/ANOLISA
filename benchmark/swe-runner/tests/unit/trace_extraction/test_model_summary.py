@@ -124,3 +124,34 @@ def test_analysis_cli_reports_generated_model_summary(tmp_path: Path) -> None:
     assert "Per-model summary CSV:" in result.output
     assert "trace_model_summary.csv" in result.output.replace("\n", "")
     assert (output / "analyze-traces" / "trace_model_summary.csv").is_file()
+
+
+def test_model_totals_only_pair_valid_counts_from_the_same_trace(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case", 1, model="m", total_input_tokens=30, total_output_tokens=10, total_steps=2)
+    _trace(root, "case", 2, model="m", total_input_tokens="n/a", total_output_tokens=20, total_steps=0)
+    _trace(root, "case", 3, model="m", total_input_tokens=0, total_output_tokens=[], total_steps="bad")
+    output = tmp_path / "report"
+
+    (row,) = _model_rows(root, output)
+    assert row["执行次数"] == "3"
+    assert row["总输入Token数"] == "30"
+    assert row["总输出Token数"] == "30"
+    assert row["总Token数"] == "40"
+    assert row["平均输入Token数"] == "15.00"
+    assert row["平均输出Token数"] == "15.00"
+    assert row["平均总Token数"] == "40.00"
+    assert row["平均执行步骤数"] == "1.00"
+    assert "n/a" in (output / "trace_details" / "case.csv").read_text(encoding="utf-8")
+
+
+def test_unreadable_steps_do_not_abort_other_models(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case", 1, model="a", total_input_tokens=7, total_output_tokens=3, total_steps="bad")
+    _trace(root, "case", 2, model="b", total_input_tokens=9, total_output_tokens=4, total_steps=3)
+
+    first, second = _model_rows(root, tmp_path / "report")
+    assert first["平均执行步骤数"] == "0.00"
+    assert first["平均总Token数"] == "10.00"
+    assert second["平均执行步骤数"] == "3.00"
+    assert second["平均总Token数"] == "13.00"

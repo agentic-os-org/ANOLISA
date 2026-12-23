@@ -196,6 +196,19 @@ def validate_trim_ratio(trim_ratio: float) -> None:
         raise ExtractionError(f"trim_ratio must be in [0, 0.5), got {trim_ratio}")
 
 
+def _usage_samples(rows: list[dict[str, str | int]]) -> tuple[list[int], list[int], list[int], list[int]]:
+    """Exclude diagnostic strings per field and only sum tokens from the same execution."""
+    step_counts = [row["total_steps"] for row in rows if isinstance(row["total_steps"], int)]
+    input_tokens_list = [row["total_input_tokens"] for row in rows if isinstance(row["total_input_tokens"], int)]
+    output_tokens_list = [row["total_output_tokens"] for row in rows if isinstance(row["total_output_tokens"], int)]
+    total_tokens_list = [
+        row["total_input_tokens"] + row["total_output_tokens"]
+        for row in rows
+        if isinstance(row["total_input_tokens"], int) and isinstance(row["total_output_tokens"], int)
+    ]
+    return step_counts, input_tokens_list, output_tokens_list, total_tokens_list
+
+
 def analyze_trace_files(
     trace_root: str | Path,
     trim_ratio: float = 0.1,
@@ -252,16 +265,7 @@ def analyze_trace_files(
     per_instance_rows: list[dict[str, str | int]] = []
     for instance_id in sorted(grouped_rows):
         rows = grouped_rows[instance_id]
-        # 无效测量（row 值非 int，保留为原始字符串）排除出对应统计，
-        # 不得与测得的 0 混同：{"n/a", "30"} 的均值应为 30 而非 15。
-        step_counts = [row["total_steps"] for row in rows if isinstance(row["total_steps"], int)]
-        input_tokens_list = [row["total_input_tokens"] for row in rows if isinstance(row["total_input_tokens"], int)]
-        output_tokens_list = [row["total_output_tokens"] for row in rows if isinstance(row["total_output_tokens"], int)]
-        total_tokens_list = [
-            row["total_input_tokens"] + row["total_output_tokens"]
-            for row in rows
-            if isinstance(row["total_input_tokens"], int) and isinstance(row["total_output_tokens"], int)
-        ]
+        step_counts, input_tokens_list, output_tokens_list, total_tokens_list = _usage_samples(rows)
         summary_row: dict[str, str | int] = {
             "instance_id": instance_id,
             "execution_count": len(rows),
