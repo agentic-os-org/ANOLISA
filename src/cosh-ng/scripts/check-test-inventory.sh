@@ -5,6 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 bash tests/test-test-gates.sh
+python3 tests/test_check_test_necessity.py
 
 failures=0
 

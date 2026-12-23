@@ -75,7 +75,9 @@ scripts/run-test-gates.sh heavy        # 选定的 ignored manual-grade cases
 ```
 
 `scripts/check-test-inventory.sh` 检查回归测试下限和忽略测试上限。
-`scripts/check-test-necessity.sh` 检查需要测试的改动是否提供测试；
+`scripts/check-test-necessity.sh` 检查每个 Rust 测试在
+`scripts/test-necessity-registry.tsv` 中都有说明保留理由的规则。以 `*` 结尾的模式按前缀
+匹配；其他模式只精确匹配一个测试 ID，并且优先。
 `crates/cosh-shell/scripts/check-layout.sh` 检查源码和测试放置。不要只为通过 CI 而在
 功能或修复改动中降低这些基线。
 
