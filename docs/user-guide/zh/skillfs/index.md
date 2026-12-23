@@ -785,6 +785,13 @@ uv 可用时，启发式归一化保留 `pip install --user` 和 `pip3 install -
 已知 pip 专属选项 `--root`、`--report`、`--platform`、`--implementation`、
 `--abi` 和 `--upgrade-strategy` 也会保留 pip，同时支持 `--option value` 和
 `--option=value` 写法。例如，`pip install --root=/tmp/rootz requests` 保持不变。
+`uv pip install` 不接受的 pip 选项同样保留 pip：`-I`/`--ignore-installed`、
+`--no-warn-script-location`、`--no-warn-conflicts`、`--root-user-action`、
+`--prefer-binary`、`--progress-bar`、`--timeout`、`--retries`、`--resume-retries`、
+`--proxy`、`--client-cert`、`--exists-action`、`--no-input`、`--src`、`--no-clean`、
+`--log`、`--global-option`、`--use-pep517`、`--check-build-dependencies`、
+`--require-virtualenv`、`--no-python-version-warning`、`--use-feature`、
+`--use-deprecated` 和 `--debug`。
 这些选项按每次调用的参数范围检查，相邻命令中的普通安装仍可使用 uv。
 
 Python 可以一次创建多个环境。由于 `uv venv` 只接受一个目标目录，SkillFS 会保留

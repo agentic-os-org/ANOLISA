@@ -896,7 +896,14 @@ are outside this check.
 Known pip-only options `--root`, `--report`, `--platform`, `--implementation`,
 `--abi`, and `--upgrade-strategy` also preserve pip, with both `--option value`
 and `--option=value` spellings. For example, `pip install --root=/tmp/rootz requests`
-stays unchanged. These options are checked within each invocation's arguments;
+stays unchanged. pip options that `uv pip install` rejects also preserve pip:
+`-I`/`--ignore-installed`, `--no-warn-script-location`, `--no-warn-conflicts`,
+`--root-user-action`, `--prefer-binary`, `--progress-bar`, `--timeout`,
+`--retries`, `--resume-retries`, `--proxy`, `--client-cert`, `--exists-action`,
+`--no-input`, `--src`, `--no-clean`, `--log`, `--global-option`, `--use-pep517`,
+`--check-build-dependencies`, `--require-virtualenv`,
+`--no-python-version-warning`, `--use-feature`, `--use-deprecated` and `--debug`.
+These options are checked within each invocation's arguments;
 ordinary installs in neighboring commands can still use uv.
 
 Python can create several environments in one invocation. SkillFS keeps

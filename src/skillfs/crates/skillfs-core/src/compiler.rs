@@ -822,6 +822,32 @@ fn pip_option_requires_pip(word: &str) -> bool {
             | "--implementation"
             | "--abi"
             | "--upgrade-strategy"
+            // pip options that uv pip install rejects as unexpected arguments.
+            | "-I"
+            | "--ignore-installed"
+            | "--no-warn-script-location"
+            | "--no-warn-conflicts"
+            | "--root-user-action"
+            | "--prefer-binary"
+            | "--progress-bar"
+            | "--timeout"
+            | "--retries"
+            | "--resume-retries"
+            | "--proxy"
+            | "--client-cert"
+            | "--exists-action"
+            | "--no-input"
+            | "--src"
+            | "--no-clean"
+            | "--log"
+            | "--global-option"
+            | "--use-pep517"
+            | "--check-build-dependencies"
+            | "--require-virtualenv"
+            | "--no-python-version-warning"
+            | "--use-feature"
+            | "--use-deprecated"
+            | "--debug"
     )
 }
 
@@ -2197,6 +2223,10 @@ Run: pip install requests
             "--implementation",
             "--abi",
             "--upgrade-strategy",
+            "--root-user-action",
+            "--progress-bar",
+            "--timeout",
+            "--proxy",
         ] {
             for input in [
                 format!("pip install {option} value requests\n"),
@@ -2210,6 +2240,16 @@ Run: pip install requests
                 assert_eq!(pipeline.run(&input), input, "read-time pipeline: {input}");
                 assert_eq!(compile(&input, &env_linux_no_uv()), input);
             }
+        }
+        for flag in [
+            "-I",
+            "--ignore-installed",
+            "--no-warn-script-location",
+            "--prefer-binary",
+        ] {
+            let input = format!("pip install {flag} requests\n");
+            assert_eq!(compile(&input, &env), input, "{input}");
+            assert_eq!(pipeline.run(&input), input, "read-time pipeline: {input}");
         }
         for (input, expected) in [
             (
