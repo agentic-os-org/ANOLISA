@@ -241,6 +241,9 @@ class TransportValidationTests(unittest.TestCase):
         for address in (
             "http://192.168.1.10.8080/private",
             "http://192.168.1.300:8080/private",
+            "http://192.168.1.%33%30%30/private",
+            "https://%30%58%31%30%30.1/private",
+            "http://127%2e0%2e65536/private",
             "http://localhost.8080/private",
             "https://user:private@127.0.0.999/",
             "http://$USER:private@192.168.1.300:$PORT/",
@@ -288,6 +291,9 @@ class TransportValidationTests(unittest.TestCase):
             "http://255.255.255.255./mcp",
             # Short, octal and hexadecimal forms that URL parsers accept.
             "http://127.1/mcp",
+            "http://127%2e0%2e0%2e1/mcp",
+            "http://%30%58%37f.1/mcp",
+            "https://%65xample.com/mcp",
             "http://127.0.65535/mcp",
             "http://2130706433/mcp",
             "http://0177.0.0.0x1/mcp",
@@ -299,7 +305,7 @@ class TransportValidationTests(unittest.TestCase):
             "https://mcp-300.internal:8080/mcp",
             "https://1.2.3.4.5.nip.io/mcp",
             "https://server.v2/mcp",
-            # The real host is known only at runtime, or needs decoding.
+            # The real host is known only at runtime, or needs IDNA mapping.
             "http://192.168.1.$LAST:8080/mcp",
             "http://$SUBNET.300/mcp",
             "http://192.168.1.300$SUFFIX/mcp",

@@ -608,15 +608,20 @@ def _has_invalid_ipv4_host(value: str) -> bool:
     """Tell whether Node's URL parser would reject the host as a bad IPv4 address.
 
     A host whose last label is a number is always read as IPv4 there. Short,
-    octal and hexadecimal forms such as 127.1 are valid. Hosts that need a
-    runtime variable or decoding are left alone.
+    octal and hexadecimal forms such as 127.1 are valid. Hosts with runtime
+    variables or non-ASCII characters are left to the runtime.
     """
     try:
         parts = urlsplit(re.sub(_RUNTIME_VARIABLE, "$", value.strip()))
         host = parts.hostname or ""
     except ValueError:
         return False
-    if "[" in parts.netloc or not host.isascii() or re.search(r"[$%]", host):
+    if "[" in parts.netloc or "$" in host:
+        return False
+    # The URL parser decodes host bytes before interpreting IPv4 labels.
+    # _valid_remote_host has already checked the percent escapes.
+    host = unquote(host).lower()
+    if not host.isascii():
         return False
 
     labels = host.split(".")
