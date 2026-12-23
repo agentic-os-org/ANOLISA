@@ -39,6 +39,7 @@ import os
 import stat
 import sys
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -225,9 +226,27 @@ def _track_completions(judge: _TrialJudge | None):
 
     completions = client.chat.completions
     create = completions.create
+    pending_direct = None
 
     def tracked(*args: Any, **kwargs: Any) -> Any:
-        reply = create(*args, **kwargs)
+        nonlocal pending_direct
+        if pending_direct is not None:
+            # Only an immediate retry of this request can recover the outage.
+            if judge.in_evaluation or pending_direct != (args, kwargs):
+                judge.failed_method = "chat.completions.create"
+            pending_direct = None
+        try:
+            reply = create(*args, **kwargs)
+        except Exception:
+            if not judge.in_evaluation:
+                # The email graders catch the last exception and return zero.
+                # Keep a snapshot in case the caller reuses a mutable prompt.
+                try:
+                    pending_direct = deepcopy((args, kwargs))
+                except (TypeError, ValueError, RecursionError):
+                    # An opaque request cannot establish a matching retry.
+                    judge.failed_method = "chat.completions.create"
+            raise
         choices = getattr(reply, "choices", None)
         reason = getattr(choices[0], "finish_reason", None) if choices else None
         incomplete = reason in ("length", "content_filter")
@@ -242,6 +261,8 @@ def _track_completions(judge: _TrialJudge | None):
     completions.create = tracked
     try:
         yield
+        if pending_direct is not None:
+            judge.failed_method = "chat.completions.create"
     finally:
         completions.create = create
 
