@@ -71,7 +71,7 @@ check_package() {
 }
 
 echo "Required Packages:"
-for pkg in "${PACKAGES[@]}"; do
+for pkg in "${COMMON_PACKAGES[@]}"; do
     check_package "$pkg"
 done
 echo ""

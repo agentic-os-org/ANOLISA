@@ -26,6 +26,7 @@ DEB_TOOLS = {
     "python3",
     "kmod",
 }
+DEB_COMMON = DEB_TOOLS | {"python3-dev", "git", "ccache", "dwarves", "wget", "curl"}
 MANAGER = """echo "${0##*/} ${DEBIAN_FRONTEND:-default} $*" >> calls
 [ "$1" != "$FAIL" ] || exit 42
 """
@@ -112,7 +113,7 @@ esac""",
         )
         proc = self.run_script("check-env.sh")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(set(self.calls()), DEB_TOOLS | {f"linux-headers-{KERNEL}"})
+        self.assertEqual(set(self.calls()), DEB_COMMON | {f"linux-headers-{KERNEL}"})
         self.assertNotIn("(missing)", proc.stdout)
         proc = self.run_script("check-env.sh", fail="missing")
         self.assertEqual(proc.returncode, 1)
@@ -127,8 +128,8 @@ esac""",
     @unittest.skipUnless(shutil.which("dpkg-query"), "requires dpkg-query")
     def test_held_kernel_headers_are_installed(self) -> None:
         with (self.root / "status").open("w", encoding="utf-8") as status:
-            for package in sorted(DEB_TOOLS | {f"linux-headers-{KERNEL}"}):
-                selection = "install" if package in DEB_TOOLS else "hold"
+            for package in sorted(DEB_COMMON | {f"linux-headers-{KERNEL}"}):
+                selection = "install" if package in DEB_COMMON else "hold"
                 status.write(
                     f"Package: {package}\nStatus: {selection} ok installed\n"
                     "Architecture: all\nVersion: 1\nMaintainer: Test <test@example.org>\n"
@@ -189,8 +190,7 @@ esac""",
                 )
                 self.assertEqual(
                     set(install.split()[4:]),
-                    DEB_TOOLS
-                    | {"python3-dev", "git", "ccache", "wget", "curl", "dwarves"},
+                    DEB_COMMON,
                 )
                 if script == "install-deps.sh":
                     self.assertEqual(
