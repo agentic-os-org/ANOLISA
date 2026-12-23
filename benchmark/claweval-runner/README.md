@@ -205,7 +205,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--trials N` | 1 | Trials per task (for pass@k) |
 | `--timeout N` | 600 | Agent timeout in seconds |
 | `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox |
-| `--tasks-file` | — | File with task IDs (one per line) |
+| `--tasks-file` | — | File with exact task directory names (one per line) |
 | `--tasks-string` | — | Comma-separated exact task names (mutually exclusive with --tasks-file) |
 | `--filter` | — | Case-insensitive substring match on task directory name; parent paths are ignored |
 | `--grade-parallel` | min(parallel,2) | Parallel workers for LLM judge grading |
@@ -219,6 +219,9 @@ completion because the runner consumes the final `[DONE]` signal locally.
 Omit all selectors to run the full batch. If supplied, `--tasks-file`,
 `--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` must contain
 at least one non-whitespace character, including in dry runs.
+For `--tasks-file` and `--tasks-string`, every named directory must contain
+`task.yaml`. If any are missing, the command lists the missing names and
+exits before setup instead of running or previewing a smaller batch.
 
 Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
 must be positive integers. `--grade-parallel` accepts zero for automatic worker

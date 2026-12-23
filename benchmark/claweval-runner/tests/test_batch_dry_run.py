@@ -105,6 +105,37 @@ def test_dry_run_uses_real_selection_without_environment_setup(
     assert all(not guard.called for guard in guards)
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("selector", ["--tasks-file", "--tasks-string"])
+def test_incomplete_exact_selection_stops_before_setup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], dry_run: bool, selector: str
+) -> None:
+    root = _tasks(tmp_path)
+    (root / "T002_email" / "task.yaml").unlink()
+    names = ["T001_email", "renamed", "T002_email", "T003_email"]
+    value = ",".join(names)
+    if selector == "--tasks-file":
+        path = tmp_path / "selection.txt"
+        path.write_text("\n".join(names), encoding="utf-8")
+        value = str(path)
+    argv = ["ce-runner", "batch", "--tasks-dir", str(root), selector, value]
+    if dry_run:
+        argv.append("--dry-run")
+
+    with (
+        patch.object(sys, "argv", [*argv, "--config", "not-read.yaml"]),
+        patch.object(batch_runner, "load_config", side_effect=AssertionError),
+        patch.object(batch_runner, "check_gateway", side_effect=AssertionError),
+        pytest.raises(SystemExit) as error,
+    ):
+        main()
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Task not found: renamed" in output
+    assert "Task not found: T002_email" in output
+    assert "Dry run:" not in output
+
+
 @pytest.mark.parametrize(
     "options",
     [
