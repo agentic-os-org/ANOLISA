@@ -196,6 +196,158 @@ fn raw_cli_double_dash_passthrough_requires_command() {
 }
 
 #[test]
+fn raw_cli_cosh_entry_double_dash_runs_program_directly() {
+    // /usr/bin/cosh contract: `cosh -- <program>` runs the program itself.
+    // Handing it to the inner shell would read a binary as a script file
+    // (status 126, no output), which is what the documented shape forbids.
+    let binary = env!("CARGO_BIN_EXE_cosh-shell");
+    let script = "printf '%s' \"$0|$1\"; exit 43";
+    for argv0 in ["cosh", "-cosh"] {
+        for args in [
+            vec!["--", "sh", "-c", script, "--help", "arg"],
+            vec!["--isolated", "--", "sh", "-c", script, "--help", "arg"],
+            vec!["raw", "--", "sh", "-c", script, "--help", "arg"],
+        ] {
+            let output = raw_cli_command(binary)
+                .arg0(argv0)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .expect("run cosh entry direct program");
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(43),
+                "{argv0} {args:?} stdout={stdout}\nstderr={stderr}"
+            );
+            assert_eq!(stdout, "--help|arg", "{argv0} {args:?} stderr={stderr}");
+            assert!(
+                stderr.is_empty(),
+                "{argv0} {args:?} stdout={stdout}\nstderr={stderr}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn raw_cli_cosh_entry_double_dash_runs_program_directly_in_pty() {
+    use std::fs::File;
+    use std::io::Read;
+
+    use nix::libc;
+
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = nix::pty::openpty(Some(&size), None).expect("open direct program PTY");
+    let mut master = File::from(pty.master);
+    let slave = File::from(pty.slave);
+    // The Command owns the slave-side Stdio handles; drop it before reading
+    // the master so the last slave fd closes and the read reaches EOF.
+    let mut child = {
+        let mut command = raw_cli_command(env!("CARGO_BIN_EXE_cosh-shell"));
+        command
+            .arg0("cosh")
+            .args(["--", "sh", "-c", "printf pty-direct-marker"])
+            .stdin(Stdio::from(slave.try_clone().expect("clone PTY stdin")))
+            .stdout(Stdio::from(slave.try_clone().expect("clone PTY stdout")))
+            .stderr(Stdio::from(slave));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().expect("spawn direct program in PTY")
+    };
+    let status = child
+        .wait_timeout(Duration::from_secs(30))
+        .expect("wait for direct program")
+        .unwrap_or_else(|| {
+            child.kill().expect("kill hung direct program");
+            panic!("direct program did not exit");
+        });
+    drop(child);
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        match master.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => output.extend_from_slice(&buffer[..count]),
+            // Linux reports EIO on the master once the last slave fd closes.
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+            Err(error) => panic!("read direct program PTY output: {error}"),
+        }
+    }
+    let output = String::from_utf8_lossy(&output).replace("\r\n", "\n");
+
+    assert_eq!(status.code(), Some(0), "output={output}");
+    assert_eq!(output, "pty-direct-marker", "output={output}");
+}
+
+#[test]
+fn raw_cli_cosh_entry_double_dash_requires_program() {
+    let binary = env!("CARGO_BIN_EXE_cosh-shell");
+    let output = raw_cli_command(binary)
+        .arg0("cosh")
+        .arg("--")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run cosh entry without a direct program");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stderr.contains("missing command after --"),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+}
+
+#[test]
+fn raw_cli_cosh_entry_double_dash_reports_start_failure() {
+    let binary = env!("CARGO_BIN_EXE_cosh-shell");
+    let output = raw_cli_command(binary)
+        .arg0("cosh")
+        .args(["--", "/definitely/not/a/cosh-shell-command"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run cosh entry with a missing direct program");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(126),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stderr.contains("exec /definitely/not/a/cosh-shell-command failed"),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+}
+
+#[test]
 fn raw_cli_dash_c_passthrough_preserves_exit_status() {
     let binary = env!("CARGO_BIN_EXE_cosh-shell");
     let output = raw_cli_command(binary)

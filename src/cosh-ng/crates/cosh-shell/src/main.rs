@@ -149,10 +149,10 @@ fn main() {
         ) {
             Invocation::Help => runtime::help::run_cli(),
             Invocation::ExecShell(plan) => {
-                if !cosh_entry
-                    && matches!(subcommand, Some("--" | "raw"))
-                    && plan.args.first().and_then(|arg| arg.to_str()) == Some("--")
-                {
+                // A leading `--` in the classified argv marks the direct-exec
+                // shape. The inner shell would read the program as a script
+                // file instead, which fails with 126 for binaries.
+                if plan.args.first().and_then(|arg| arg.to_str()) == Some("--") {
                     exec_direct_command(&plan.args[1..])
                 } else {
                     exec_shell(plan)
