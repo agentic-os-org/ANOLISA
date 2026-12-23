@@ -16,6 +16,7 @@
 
 import json
 import logging
+import os
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -106,7 +107,7 @@ def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, P
         yield instance_id, trace_file
 
 
-def _trace_instance_id(directory: str, trace: dict[str, Any]) -> str:
+def _trace_instance_id(directory: str, trace: dict[str, Any], directory_path: Path | None = None) -> str:
     # The recorder can put distinct cases in the same sanitized directory.
     # Keep directory grouping for imported traces and manually renamed cases.
     issue_id = trace.get("issue_id")
@@ -115,9 +116,20 @@ def _trace_instance_id(directory: str, trace: dict[str, Any]) -> str:
         and isinstance(issue_id, str)
         and issue_id.isprintable()
         and issue_id.strip(" .")
-        and sanitize_path_component(issue_id) == directory
     ):
-        return issue_id
+        sanitized = sanitize_path_component(issue_id)
+        if sanitized == directory:
+            return issue_id
+        # On a case-insensitive filesystem two case variants can be the same
+        # recorded directory.  Compare filesystem identity rather than the
+        # spelling, so a genuinely renamed directory on a case-sensitive
+        # filesystem still wins.
+        if directory_path is not None:
+            try:
+                if os.path.samefile(directory_path.parent / sanitized, directory_path):
+                    return issue_id
+            except OSError:
+                pass
     return directory
 
 
@@ -179,7 +191,7 @@ def analyze_trace_files(
         except json.JSONDecodeError as exc:
             raise ExtractionError(f"Failed to parse trace file {trace_file}: {exc}") from exc
 
-        instance_id = _trace_instance_id(directory, trace_data)
+        instance_id = _trace_instance_id(directory, trace_data, trace_file.parent)
         task_id = trace_data.get("session_id") or trace_file.stem
         model_value = _extract_model_value(trace_data)
         input_tokens = _safe_int(trace_data.get("total_input_tokens"))
