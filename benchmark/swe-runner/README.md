@@ -534,6 +534,10 @@ same filename, the exporter gives the unchanged ID priority and adds a
 numbered suffix such as `~2` to resolve collisions. Use the instance ID in
 the first column to match a file to its summary row.
 
+When scanning existing traces, the command stops if it cannot list the root
+or inspect a case directory. Previous CSVs stay in place. Restore access to
+the reported path and rerun the command. An empty directory is still valid.
+
 The exporter finishes writing all CSVs before replacing the previous report.
 Close any program locking a report file before rerunning. If publication fails,
 the exporter tries to restore the previous CSVs. If a file cannot be restored,
