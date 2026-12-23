@@ -518,6 +518,12 @@ same filename, the exporter gives the unchanged ID priority and adds a
 numbered suffix such as `~2` to resolve collisions. Use the instance ID in
 the first column to match a file to its summary row.
 
+The exporter finishes writing all CSVs before replacing the previous report.
+Close any program locking a report file before rerunning. If publication fails,
+the exporter tries to restore the previous CSVs. If a file cannot be restored,
+look in `.trace-csv-backup-*` under the analysis output directory. Do not run
+concurrent exports into the same directory.
+
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
