@@ -733,22 +733,28 @@ class ToolInjector:
 
         # Fallback sweep: remove any orphan claweval artifacts that earlier
         # runs may have left behind (e.g. crashes, SIGKILL, partial cleanup).
-        if not skip_dirs and not state_dir.is_symlink():
-            try:
-                openclaw_dir = state_dir
-                for d in openclaw_dir.glob("workspace-claweval-*"):
-                    try:
-                        _remove_owned_dir_or_link(d, openclaw_dir)
-                    except Exception as exc:
-                        log(f"[cleanup] orphan sweep: failed to remove {d}: {exc}")
-                agents_dir = openclaw_dir / "agents"
-                if agents_dir.is_dir() and not agents_dir.is_symlink():
-                    for d in agents_dir.glob("claweval-*"):
+        # Agent/workspace directories follow skip_dirs retention, while stale
+        # mcporter task configs are always swept.
+        if not state_dir.is_symlink():
+            if not skip_dirs:
+                try:
+                    openclaw_dir = state_dir
+                    for d in openclaw_dir.glob("workspace-claweval-*"):
                         try:
-                            _remove_owned_dir_or_link(d, agents_dir)
+                            _remove_owned_dir_or_link(d, openclaw_dir)
                         except Exception as exc:
                             log(f"[cleanup] orphan sweep: failed to remove {d}: {exc}")
-                mcporter_dir = openclaw_dir / "mcporter"
+                    agents_dir = openclaw_dir / "agents"
+                    if agents_dir.is_dir() and not agents_dir.is_symlink():
+                        for d in agents_dir.glob("claweval-*"):
+                            try:
+                                _remove_owned_dir_or_link(d, agents_dir)
+                            except Exception as exc:
+                                log(f"[cleanup] orphan sweep: failed to remove {d}: {exc}")
+                except Exception as exc:
+                    log(f"[cleanup] orphan sweep failed: {exc}")
+            try:
+                mcporter_dir = state_dir / "mcporter"
                 if mcporter_dir.is_dir() and not mcporter_dir.is_symlink():
                     for f in mcporter_dir.glob("claw-eval-*.json"):
                         try:
@@ -757,7 +763,7 @@ class ToolInjector:
                         except Exception:
                             pass
             except Exception as exc:
-                log(f"[cleanup] orphan sweep failed: {exc}")
+                log(f"[cleanup] mcporter orphan sweep failed: {exc}")
 
     @staticmethod
     def _extract_mock_tool_names(task: dict) -> list[str]:
