@@ -75,11 +75,7 @@ pub(super) fn install(args: &Arguments) -> Result<Exit> {
         &["--config", "--agent", "--binding", "--native-profile"],
         false,
     )?;
-    let bytes = crate::configuration::load(
-        Path::new(args.required("--config")?),
-        args.flags.get("--binding").map(Path::new),
-    )?
-    .bytes;
+    let bytes = super::state_paths::launch(args)?;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let name = config.as_value()["spec"]["agents"][target]["adapter"]

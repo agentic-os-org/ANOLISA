@@ -100,7 +100,13 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder -- -p 'Read the current directo
 
 AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。详见[服务与策略更新](#服务与策略更新)、[Agent 集成指南](../../../developer-guide/zh/aw/native-agents.md)与[策略更新](../../../developer-guide/zh/aw/deployment/policy-updates.md)。
 
+将配置文件和部署绑定文件放在服务状态目录外。也可以在该目录中使用 `settings.yaml` 和 `settings.deployment.json` 等普通文件名。
+AW 保留 `aw.sock`、`io.sock`、`.aw.tmp`、`.io.tmp`、`service.log`、`service.lock`、`launch.lock`、`journal` 及其内容，以及 `config-<revision>.yaml`（64 位小写十六进制数）。
+如果任一输入路径经过保留项，AW 会在启动前以退出码 `1` 退出。AW 会检查路径中的每个符号链接和最终目标。通过绑定挂载访问同一状态目录时，此规则仍然适用。请移动文件并更新路径。`aw config validate` 仍可在原位置校验文件。
+
 ### `aw connect`
+
+注册原生 Hook、挂接原生进程或使用 `--sdk-pid` 且未指定 `--socket` 时，AW 会在更改连接前检查[输入路径](#aw-run)。
 
 | 参数 | 必填 / 默认值 | 含义 |
 | --- | --- | --- |
@@ -271,6 +277,8 @@ aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require
 
 ### `aw service serve`
 
+AW 会在创建 socket 前检查 `--state-dir` 下的[保留路径](#aw-run)。按需启动时，AW 使用该目录中经过校验的只读配置快照。
+
 必填 `--config FILE --state-dir ABS_DIR`。在前台运行本地 AW 服务直至停止（不安装 systemd 单元）。日常启动推荐使用 `aw run` 按需拉起。
 
 ### `aw service status` 与 `aw service stop`
@@ -362,6 +370,8 @@ root 身份不会自动切换 `--scope`。数据库路径与恢复流程见 [Pro
 
 ## `aw instance exec`
 
+AW 会在创建启动文件前检查[输入路径](#aw-run)。
+
 ```text
 aw instance exec [--config FILE] [--binding FILE] --agent TARGET --directory ABS_DIR [-- ARGS...]
 ```
@@ -390,6 +400,8 @@ AW 会拒绝直接子进程和间接后代进程。
 如果策略允许 `native_fallback`，应用会跳过 Profile 预加载，按原生方式启动。
 
 ## `aw instance setup`、`prepare` 与 `release`
+
+安装和准备时，AW 会检查[输入路径](#aw-run)。即使文件占用保留路径，仍可用 `aw instance setup --remove` 移除已有安装。
 
 一次接入后保留应用原生启动方式（`setup` 用于 Qoder TUI/print、OpenClaw Gateway、Hermes 本机 chat 与 QwenPaw App；`prepare`/`release` 用于 SDK 应用启停）。未准备的运行中进程须完成准备并重启后才能报告 Ready。
 

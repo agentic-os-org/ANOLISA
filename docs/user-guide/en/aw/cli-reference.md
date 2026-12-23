@@ -100,7 +100,13 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder -- -p 'Read the current directo
 
 AW starts its local service on demand and keeps it reusable after exit. See [Service and policy updates](#service-and-policy-updates), [Agent guides](../../../developer-guide/en/aw/native-agents.md), and [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md).
 
+Keep the configuration and the deployment binding outside the service state directory or use ordinary names such as `settings.yaml` and `settings.deployment.json` there.
+AW reserves `aw.sock`, `io.sock`, `.aw.tmp`, `.io.tmp`, `service.log`, `service.lock`, `launch.lock`, `journal` and its contents, and `config-<revision>.yaml` (64 lowercase hexadecimal digits).
+If either input path uses a reserved entry, AW exits with code `1` before launch. AW checks each symbolic link along the path and the final target. The same rules apply to bind mounts of the state directory. Move the file and update its path. `aw config validate` can still validate the file at its original location.
+
 ### `aw connect`
+
+Native Hook registration, process attachment, and `--sdk-pid` without `--socket` apply the [input path restrictions](#aw-run) before changing the connection.
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
@@ -271,6 +277,8 @@ Requires `--config ABS_FILE --agent TARGET`. Prints redacted native source decla
 
 ### `aw service serve`
 
+AW checks the [reserved paths](#aw-run) under `--state-dir` before it creates sockets. On-demand startup uses a verified, read-only configuration snapshot in that directory.
+
 Requires `--config FILE --state-dir ABS_DIR`. Runs the local AW service in the foreground until stopped (no systemd unit is installed). Routine use prefers on-demand startup via `aw run`.
 
 ### `aw service status` and `aw service stop`
@@ -362,6 +370,8 @@ Hidden internal commands (`aw hook`, `aw bridge`, `aw scope`) are invoked only b
 
 ## `aw instance exec`
 
+The [input path restrictions](#aw-run) apply before AW creates startup files.
+
 ```text
 aw instance exec [--config FILE] [--binding FILE] --agent TARGET --directory ABS_DIR [-- ARGS...]
 ```
@@ -390,6 +400,8 @@ If AW cannot use a service, a `required` policy stops the launch before `exec`.
 With `native_fallback`, the application starts without the profile preload.
 
 ## `aw instance setup`, `prepare`, and `release`
+
+The [input path restrictions](#aw-run) apply to setup and preparation. You can still remove an existing installation with `aw instance setup --remove` if a file occupies a reserved path.
 
 Use these commands to keep an application's native startup command after one-time integration (`setup` for Qoder TUI/print, OpenClaw Gateway, Hermes local chat, and QwenPaw App; `prepare` and `release` for SDK application startup/teardown). Unprepared processes must be prepared and restarted before they can report Ready.
 
