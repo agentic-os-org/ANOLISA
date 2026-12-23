@@ -346,19 +346,27 @@ pub(crate) fn read_binding(
     {
         return Err(StoreError::Corrupt.into());
     }
-    if snapshot.deployments.len() > 32 || encode(&snapshot.deployments)?.len() > 1024 * 1024 {
+    validate_targets(&snapshot.deployments, 32)?;
+    Ok(Some(snapshot))
+}
+
+pub(super) fn validate_targets(
+    targets: &[asc_policy_repository::Deployment],
+    limit: usize,
+) -> Result<(), RepositoryError> {
+    if targets.len() > limit || encode(targets)?.len() > 1024 * 1024 {
         return Err(StoreError::Corrupt.into());
     }
-    for (i, d) in snapshot.deployments.iter().enumerate() {
+    for (i, d) in targets.iter().enumerate() {
         if d.presence == asc_policy_types::target::Presence::Absent
-            || snapshot.deployments[..i]
+            || targets[..i]
                 .iter()
                 .any(|p| p.target.same_identity(&d.target))
         {
             return Err(StoreError::Corrupt.into());
         }
     }
-    Ok(Some(snapshot))
+    Ok(())
 }
 
 fn container_identity(
@@ -508,7 +516,7 @@ pub(crate) fn validate_records(tx: &Transaction<'_>) -> Result<(), RepositoryErr
         }
     }
     if legacy.is_empty() {
-        Ok(())
+        crate::cgroup::validate(tx)
     } else {
         Err(RepositoryError::LegacyAgentType(legacy))
     }

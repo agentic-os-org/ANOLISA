@@ -29,7 +29,9 @@ ActPlane 会话接口尚未接入。[生产 cgroup 客户端](../../v2/crates/as
 在登记目标或联系 enforcer 前返回 `AGENTSIGHT_SESSION_UNSUPPORTED`，禁止降级为整个 cgroup 的计划。
 
 结构化文件策略使用版本 1 的文件防护载荷。原生策略沿用 `specVersion: "0.1"`，Cedar 沿用修订版 3。
-策略数据库的 SQLite schema 升至版本 5，用于持久化可选的会话 ID。
+策略数据库的 SQLite schema 升至版本 6，保存会话 ID 和共享部署记录。
+Translator 独立编译每份来源策略，再合并同一实例、同一会话下的兼容目标。语句 ID 仅在来源策略内有效。
+生成的计划携带部署 ID 和修订号，用于整体替换。
 文件防护载荷的类型、版本和 media type 统一定义在 SecCore 的 `asc-agentsight-protocol`，供 Translator 和
 Client 共用。该 crate 只依赖 `serde`，固定 JSON 样例用于检查序列化契约。
 增加 payload 版本需要显式修改 Translator/Client，并验证与目标发布版本的兼容性。

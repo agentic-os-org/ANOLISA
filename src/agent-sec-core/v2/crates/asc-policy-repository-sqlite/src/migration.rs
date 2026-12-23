@@ -15,6 +15,7 @@ const MIGRATIONS: &[Migration] = &[
     crate::cedar_migration::upgrade,
     add_container_identity,
     add_session_identity,
+    add_cgroup_deployments,
 ];
 
 /// Stages all missing steps. The caller commits after validating the resulting database.
@@ -115,6 +116,11 @@ fn add_session_identity(tx: &Transaction<'_>) -> Result<(), RepositoryError> {
         return Err(StoreError::Incompatible.into());
     }
     tx.execute_batch(include_str!("session_identity.sql"))?;
+    Ok(())
+}
+
+fn add_cgroup_deployments(tx: &Transaction<'_>) -> Result<(), RepositoryError> {
+    tx.execute_batch(include_str!("cgroup_deployments.sql"))?;
     Ok(())
 }
 
@@ -227,7 +233,7 @@ mod tests {
             .execute("INSERT INTO policies VALUES ('kept',1,NULL)", [])
             .unwrap();
         apply_migrations(&mut connection, MIGRATIONS).unwrap();
-        assert_eq!(version(&connection), 5);
+        assert_eq!(version(&connection), 6);
         connection
             .execute("UPDATE policy_generation SET generation=7", [])
             .unwrap();
@@ -277,7 +283,7 @@ mod tests {
 
     #[test]
     fn unknown_versions_and_nonempty_unversioned_databases_remain_untouched() {
-        for original_version in [-1, 0, 6] {
+        for original_version in [-1, 0, i64::try_from(MIGRATIONS.len() + 1).unwrap()] {
             let mut connection = Connection::open_in_memory().unwrap();
             connection
                 .execute_batch(

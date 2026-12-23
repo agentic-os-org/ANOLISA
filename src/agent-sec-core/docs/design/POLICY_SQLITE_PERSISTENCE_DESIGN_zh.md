@@ -131,7 +131,7 @@ checkpoint 负责回收 WAL，成功 checkpoint 不是每次业务提交的额�
 
 ### 3.3 schema 版本与错误
 
-当前 `PRAGMA user_version=5`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
+当前 `PRAGMA user_version=6`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
 表定义位于 [table.rs](../../v2/crates/asc-policy-repository-sqlite/src/table.rs)，
 使用与事件存储一致的声明方式，由共享生成器生成建表和索引 SQL。
 迁移入口为 [migration.rs](../../v2/crates/asc-policy-repository-sqlite/src/migration.rs)，
@@ -144,8 +144,10 @@ checkpoint 负责回收 WAL，成功 checkpoint 不是每次业务提交的额�
 4→5 先核对 v4 的表及索引，再[重建 bindings 表](../../v2/crates/asc-policy-repository-sqlite/src/session_identity.sql)。
 进程唯一约束保持不变。cgroup 唯一索引使用
 `(scope_id, policy_id, container_identity, COALESCE(session_id, ''))`。
-旧记录的 `session_id` 为 NULL，旧 cgroup 规则仍覆盖整个 cgroup。空串仅用于索引，
-不能作为会话 ID。迁移保留原 Binding ID、修订、状态和待清理目标。
+旧记录的 `session_id` 为 NULL，旧 cgroup 规则仍覆盖整个 cgroup。空串用于标记无会话的基线，不能作为会话 ID。迁移保留原 Binding ID、修订、状态和待清理目标。
+5→6 新增[共享部署表和查询索引](../../v2/crates/asc-policy-repository-sqlite/src/cgroup_deployments.sql)。
+部署表以完整的 cgroup 实例和会话 ID 为键，保存部署身份、修订、成员版本和待清理目标。
+首次协调时复用已有的单一部署。替换或撤销时，组内 Binding 和部署记录在同一事务中更新。
 首次启动新版 daemon 前需完成一致性备份。回退时先恢复升级前备份，再启动旧版 daemon。
 
 runner 在同一个 `BEGIN IMMEDIATE` 事务中读取版本、顺序执行缺失步骤并更新 `user_version`；

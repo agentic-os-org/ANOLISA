@@ -248,6 +248,17 @@ fn build_reconciler<R: BindingStateRepository + BindingReconcileCatalog + 'stati
             max_delay_ms: 30_000,
         },
     )?
+    .with_cgroup_planner(move |group, sources| {
+        let translated = if backend == FilePolicyBackend::AgentSight {
+            asc_pcp::route_translation(AgentSightTranslator.translate_group(group, sources))
+        } else {
+            Err(Failure::new(
+                FailureKind::Rejected,
+                "UNSUPPORTED_CONTAINER_BACKEND",
+            ))
+        };
+        (CGROUP_ROUTE.into(), translated)
+    })
     .with_route_planner(move |binding| {
         let backend = routes.get(&binding.binding_id).map_or(backend, |route| {
             if route == LUA_LSM_ROUTE {

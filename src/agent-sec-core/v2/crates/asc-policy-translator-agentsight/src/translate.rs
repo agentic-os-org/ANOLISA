@@ -59,6 +59,67 @@ impl AgentSightTranslator {
         Self::translate_binding(binding, Some(syntax))
     }
 
+    /// Compile each source in its own Cedar namespace. Only compatible file
+    /// targets may share protection bits. Nothing is sent on a conflict.
+    /// # Errors
+    /// Returns an internal serialization failure or a deterministic rejection.
+    pub fn translate_group(
+        &self,
+        group: &PreparedBinding,
+        sources: &[PreparedBinding],
+    ) -> Result<TranslationOutcome, AdapterFault> {
+        if sources.is_empty()
+            || !group.scope.selector.is_cgroup()
+            || group.scope.validate().is_err()
+        {
+            return Ok(rejected("INVALID_CGROUP_GROUP"));
+        }
+        let scope = match translate_scope(&group.scope) {
+            Ok(scope) => scope,
+            Err(error) => return Ok(TranslationOutcome::Rejected(error)),
+        };
+        let mut skipped = Vec::new();
+        let mut targets = Vec::new();
+        for source in sources {
+            if source.scope.instance != group.scope.instance
+                || source.scope.session_id != group.scope.session_id
+                || source.validate().is_err()
+            {
+                return Ok(rejected("INVALID_CGROUP_MEMBER"));
+            }
+            if let Some(selection) = &source.policy.deployment {
+                skipped.extend_from_slice(&selection.skipped);
+            }
+            let files = match compile_files(source, None, &mut skipped) {
+                Ok(files) => files,
+                Err(error) => return Ok(TranslationOutcome::Rejected(error)),
+            };
+            // Preserve the original target order on single-source replay.
+            // The client's saved digest includes native rule ordering.
+            if sources.len() == 1 {
+                return match structured_plan(&files) {
+                    Ok(plan) => Self::encode(group, scope, plan, skipped),
+                    Err(error) => Ok(TranslationOutcome::Rejected(error)),
+                };
+            }
+            for target in files.targets {
+                if let Err(code) = asc_policy_cedar::file_protection::merge(&mut targets, target) {
+                    return Ok(rejected(code));
+                }
+            }
+        }
+        targets.sort_by(|left, right| left.path.cmp(&right.path));
+        let policy = FileProtectionPolicy {
+            version: FILE_PROTECTION_POLICY_VERSION,
+            topology_mode: FileProtectionTopologyMode::StaticAtApply,
+            targets,
+        };
+        match structured_plan(&policy) {
+            Ok(plan) => Self::encode(group, scope, plan, skipped),
+            Err(error) => Ok(TranslationOutcome::Rejected(error)),
+        }
+    }
+
     fn translate_binding(
         binding: &PreparedBinding,
         syntax: Option<&cedar_policy::pst::PolicySet>,
@@ -82,6 +143,15 @@ impl AgentSightTranslator {
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
         };
 
+        Self::encode(binding, scope, policy, skipped)
+    }
+
+    fn encode(
+        binding: &PreparedBinding,
+        scope: AgentSightScopePlan,
+        policy: AgentSightPolicyPlan,
+        skipped: Vec<asc_policy_types::binding::SkippedStatement>,
+    ) -> Result<TranslationOutcome, AdapterFault> {
         let target_plan = AgentSightBindingPlan {
             schema_version: match scope {
                 AgentSightScopePlan::ProcessTree { .. } => AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION,
@@ -141,6 +211,25 @@ fn compile_policy(
     syntax: Option<&cedar_policy::pst::PolicySet>,
     skipped: &mut Vec<asc_policy_types::binding::SkippedStatement>,
 ) -> Result<AgentSightPolicyPlan, TranslationRejection> {
+    if let PolicySource::SecCore(template) = &binding.policy.template
+        && !binding.scope.selector.is_cgroup()
+    {
+        if syntax.is_some() {
+            return Err(rejection("INVALID_CEDAR_POLICY"));
+        }
+        return Ok(AgentSightPolicyPlan {
+            media_type: ACTPLANE_POLICY_MEDIA_TYPE.into(),
+            content: compile_native(template)?,
+        });
+    }
+    structured_plan(&compile_files(binding, syntax, skipped)?)
+}
+
+fn compile_files(
+    binding: &PreparedBinding,
+    syntax: Option<&cedar_policy::pst::PolicySet>,
+    skipped: &mut Vec<asc_policy_types::binding::SkippedStatement>,
+) -> Result<FileProtectionPolicy, TranslationRejection> {
     match &binding.policy.template {
         PolicySource::Cedar(source) => {
             let mut files = if let Some(syntax) = syntax
@@ -188,20 +277,10 @@ fn compile_policy(
                 .collect();
             let (policy, _) =
                 asc_policy_cedar::file_protection::translate_pst(&files, cedar_target)?;
-            structured_plan(&policy)
+            Ok(policy)
         }
-        PolicySource::SecCore(template) => {
-            if syntax.is_some() {
-                return Err(rejection("INVALID_CEDAR_POLICY"));
-            }
-            if binding.scope.selector.is_cgroup() {
-                return container_deletion_plan(template);
-            }
-            Ok(AgentSightPolicyPlan {
-                media_type: ACTPLANE_POLICY_MEDIA_TYPE.into(),
-                content: compile_native(template)?,
-            })
-        }
+        PolicySource::SecCore(template) if syntax.is_none() => container_deletion_plan(template),
+        PolicySource::SecCore(_) => Err(rejection("INVALID_CEDAR_POLICY")),
     }
 }
 
@@ -262,7 +341,7 @@ fn deletion_pattern(
 // deletion subset without putting a PID-based DSL program on that route.
 fn container_deletion_plan(
     template: &asc_policy_types::authoring::PolicyTemplate,
-) -> Result<AgentSightPolicyPlan, TranslationRejection> {
+) -> Result<FileProtectionPolicy, TranslationRejection> {
     if template.rules.len() > 64 {
         return Err(rejection("AGENTSIGHT_FILE_TARGET_LIMIT_EXCEEDED"));
     }
@@ -287,7 +366,7 @@ fn container_deletion_plan(
             exclusions: Vec::new(),
         });
     }
-    structured_plan(&FileProtectionPolicy {
+    Ok(FileProtectionPolicy {
         version: FILE_PROTECTION_POLICY_VERSION,
         topology_mode: FileProtectionTopologyMode::StaticAtApply,
         targets,

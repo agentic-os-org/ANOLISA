@@ -11,6 +11,13 @@ use asc_policy_repository::{
 use rusqlite::{OptionalExtension, params};
 
 impl BindingStateRepository for SqlitePolicyRepository {
+    fn cgroup_attempt(
+        self: std::sync::Arc<Self>,
+        id: &ResourceId,
+    ) -> Result<Option<asc_policy_repository::CgroupAttempt>, StoreError> {
+        crate::cgroup::open(self, id)
+    }
+
     fn check_writable(&self) -> Result<(), StoreError> {
         self.check_storage().map_err(RepositoryError::store)
     }

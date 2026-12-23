@@ -1385,3 +1385,42 @@ fn registration_refusals_retain_the_deployment_on_every_attempt() {
         },
     );
 }
+
+#[test]
+fn only_absent_legacy_siblings_can_be_retired_by_a_group_update() {
+    let mut sibling = container_plan(7);
+    let mut doc: Value = serde_json::from_slice(&sibling.content).unwrap();
+    doc["source"]["bindingId"] = json!(REG);
+    doc["source"]["policyId"] = json!(POD);
+    sibling.content = serde_json::to_vec(&doc).unwrap();
+    for absent in [false, true] {
+        let mut script = vec![ok("capabilities", caps()), ok("capabilities", caps())];
+        if absent {
+            script.extend([
+                error("not_found"),
+                ok("registered", target()),
+                ok("bindings", json!([])),
+                ok("binding", status(ID8, 1)),
+                error("not_found"),
+            ]);
+        } else {
+            // An uncorrelated GET cannot be used to take over another source.
+            script.push(ok("binding", status(ID7, 1)));
+        }
+        let calls = server(script, |client, _| {
+            let previous = client.prepare_apply(&sibling).unwrap();
+            let next = client.prepare_apply(&container_plan(8)).unwrap();
+            let result = client.update(std::slice::from_ref(&previous.target), &next);
+            assert_eq!(result.error.is_none(), absent);
+            if absent {
+                assert!(
+                    result
+                        .observations
+                        .iter()
+                        .any(|o| o.target == previous.target && o.presence == Presence::Absent)
+                );
+            }
+        });
+        assert_eq!(calls.last().unwrap()["command"], "get_binding");
+    }
+}

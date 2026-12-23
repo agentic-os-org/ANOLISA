@@ -350,20 +350,41 @@ impl CgroupClient {
         let policy: FileProtectionPolicy = serde_json::from_slice(&prepared.content)
             .map_err(|_| reject("AGENTSIGHT_INVALID_PREPARED"))?;
         let old = self.keys(previous)?;
-        if old.iter().any(|prior| {
-            prior.instance != key.instance
-                || prior.source.binding_id != key.source.binding_id
+        for prior in &old {
+            if prior.instance != key.instance {
+                return Err(reject("AGENTSIGHT_INVALID_PREVIOUS_TARGETS"));
+            }
+            if prior.source.binding_id != key.source.binding_id
+                && prior.source.policy_id != key.source.policy_id
+            {
+                // A pre-aggregation conflict left a durable, unconfirmed
+                // sibling reference. Only a verified absence may be folded
+                // into this installation. Never take over a live sibling.
+                match self.get(prior) {
+                    Err(e) if e.code == "AGENTSIGHT_NOT_FOUND" => continue,
+                    Err(e) => return Err(e),
+                    Ok(_) => return Err(reject("AGENTSIGHT_CGROUP_BINDING_CONFLICT")),
+                }
+            }
+            if prior.source.binding_id != key.source.binding_id
                 || prior.source.binding_revision >= key.source.binding_revision
                 || prior.source.scope_id != key.source.scope_id
                 || prior.source.policy_id != key.source.policy_id
                 || prior.source.policy_revision >= key.source.policy_revision
-        }) {
-            return Err(reject("AGENTSIGHT_INVALID_PREVIOUS_TARGETS"));
+            {
+                return Err(reject("AGENTSIGHT_INVALID_PREVIOUS_TARGETS"));
+            }
         }
         let (target, registration) = self.register(&key.instance)?;
         let Reply::Bindings(records) = wire::call(&self.socket, &Operation::ListBindings)? else {
             return Err(mismatch());
         };
+        if old.iter().any(|prior| {
+            prior.source.binding_id != key.source.binding_id
+                && records.iter().any(|r| r.binding_id == prior.id())
+        }) {
+            return Err(reject("AGENTSIGHT_CGROUP_BINDING_CONFLICT"));
+        }
         let requested = key.id();
         let (generation, installed) = history(&records, &target, &key, &old)?;
         let current_generation = if installed {

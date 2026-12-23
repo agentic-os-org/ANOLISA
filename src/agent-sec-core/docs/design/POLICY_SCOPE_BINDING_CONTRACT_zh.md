@@ -111,7 +111,10 @@ PAP 在 `deployment.sessionIds` 中按来源语句 ID 保存会话归属，再�
 查询结果的 `spec.scope.sessionId` 标识会话。基线省略该字段，进程 Binding 禁止携带会话 ID。
 
 以[三份策略](../../v2/fixtures/reconciliation/session/)为例，P0 形成容器基线，P1 分别绑定 A、B，
-P2 单独绑定 A，共四个 Binding。从 P1 删除 A 的最后一条语句时，仅回收 P1 的 A 分组。
+P2 单独绑定 A。四个 Binding 按完整实例身份和可选会话 ID 合并为基线、A、B 三份部署计划。
+从 P1 删除 A 的最后一条语句时，SecCore 保留 A 的部署 ID，用 P2 的规则整体替换原计划。
+移除最后一份来源时才撤销对应部署。组内共享重试期限，提交回执时会再次核对全部来源及修订。
+见[聚合与回收测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/session_dispatch.rs)。
 应用需在会话结束时移除对应语句或策略。同一键重新出现时，须等待旧 Binding 清理完成，再创建新 Binding。
 见[分组和重启测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/session_groups.rs)。
 ActPlane 会话接口尚未接入，生产客户端拒绝会话计划，不能据此认定运行时隔离生效。
