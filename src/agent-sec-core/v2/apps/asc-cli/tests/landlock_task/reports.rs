@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use serde_json::Value;
 
-use super::{CLI, EXEC, Fixture, PYTHON, READ, READ_WRITE, file, launch, statement, tree};
+use super::{CLI, EXEC, Fixture, PYTHON, READ, READ_WRITE, WRITE, file, launch, statement, tree};
 
 fn kernel_tests_enabled() -> bool {
     std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_some()
@@ -343,6 +343,96 @@ fn unprojectable_execution_statements_cannot_enable_ambient_execution() {
                 "Permission denied",
             );
         }
+    }
+}
+
+#[test]
+fn symlink_alias_execution_restriction_withholds_execution_grants() {
+    let fixture = Fixture::new();
+    let granted = fixture.root.join("granted");
+    let payload = granted.join("payload.sh");
+    let alias = fixture.root.join("alias.sh");
+    let marker = fixture.root.join("marker");
+    fs::create_dir(&granted).unwrap();
+    fs::write(
+        &payload,
+        format!("#!/bin/sh\nprintf ran > \"{}\"\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&payload, &alias).unwrap();
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    let mut policy = statement("permit", READ, "when", &tree(Path::new("/")))
+        + &statement("permit", WRITE, "when", &tree(&fixture.root))
+        + &statement("permit", EXEC, "when", &tree(&granted))
+        + &statement("permit", EXEC, "when", &tree(shell.parent().unwrap()));
+    for runtime in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+        if let Ok(runtime) = fs::canonicalize(runtime) {
+            policy.push_str(&statement("permit", EXEC, "when", &tree(&runtime)));
+        }
+    }
+    policy.push_str("@id(\"alias-exec\")\n@message(\"alias blocked\")\n");
+    policy.push_str(&statement("forbid", EXEC, "when", &file(&alias)));
+    fs::write(&fixture.policy, policy).unwrap();
+
+    let check = |args: &[&str]| {
+        let output = launch(&fixture.policy)
+            .arg("--check")
+            .args(args)
+            .arg("--")
+            .arg(&alias)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status, report)
+    };
+    let assert_execution_report = |report: &Value| {
+        let diagnostic = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["statement_id"] == "alias-exec" && item["kind"] == "unenforced")
+            .expect("the alias execution restriction is reported");
+        assert!(
+            diagnostic["reason"]
+                .as_str()
+                .unwrap()
+                .contains("withholding all execution grants"),
+            "{diagnostic}"
+        );
+        assert!(report["projected"].as_array().unwrap().iter().all(|rule| {
+            !rule["access"]
+                .as_array()
+                .unwrap()
+                .contains(&"execute".into())
+        }));
+    };
+    let (status, strict) = check(&[]);
+    assert_eq!(status.code(), Some(1), "{strict}");
+    assert_eq!(strict["error"]["stage"], "policy");
+    assert_eq!(strict["installation"], "not_attempted");
+    assert_execution_report(&strict);
+
+    if kernel_tests_enabled() {
+        let (status, best_effort) = check(&["--best-effort"]);
+        assert!(status.success(), "{best_effort}");
+        assert_eq!(best_effort["decision"], "allow");
+        assert_eq!(best_effort["installation"], "installed");
+        assert_execution_report(&best_effort);
+        let launch_output = launch(&fixture.policy)
+            .arg("--best-effort")
+            .arg("--")
+            .arg(&alias)
+            .output()
+            .unwrap();
+        assert!(!launch_output.status.success());
+        assert!(launch_output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&launch_output.stderr).contains("Permission denied"),
+            "{}",
+            String::from_utf8_lossy(&launch_output.stderr)
+        );
+        assert!(!marker.exists(), "the forbidden payload ran");
     }
 }
 

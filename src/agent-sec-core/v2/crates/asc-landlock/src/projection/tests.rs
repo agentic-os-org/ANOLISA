@@ -282,3 +282,105 @@ when { resource.path == "/" || resource.path like "//*" };
         );
     }
 }
+
+#[test]
+fn execution_alias_restriction_withholds_every_execution_grant() {
+    let source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"
+@id("read")
+permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/" || resource.path like "/*" };
+@id("grant")
+permit(principal, action == SecCore::Action::"file.exec", resource is SecCore::File)
+when { resource.path == "/work/tool" || resource.path like "/work/tool/*" };
+@id("alias")
+@message("alias blocked")
+forbid(principal, action == SecCore::Action::"file.exec", resource is SecCore::File)
+when { resource.path == "/work/alias" };
+"#
+        .into(),
+    };
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/bash"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
+    assert!(plan.handles_execution);
+    assert!(
+        plan.access
+            .values()
+            .all(|rights| !rights.contains(AccessFs::Execute))
+    );
+    assert!(
+        plan.access
+            .get(&Scope::new("/", true).unwrap())
+            .is_some_and(|rights| rights.contains(AccessFs::ReadFile))
+    );
+    assert!(
+        plan.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::Unenforced
+                && diagnostic.statement_id == "alias"
+                && diagnostic
+                    .reason
+                    .contains("withholding all execution grants")
+        }),
+        "{:?}",
+        plan.diagnostics
+    );
+}
+
+#[test]
+fn read_alias_restriction_still_retains_grants() {
+    let source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"
+@id("public")
+permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/work/public" || resource.path like "/work/public/*" };
+@id("system")
+permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/usr" || resource.path like "/usr/*" };
+@id("private")
+forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/work/private" ||
+       resource.path like "/work/private/*" };
+"#
+        .into(),
+    };
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/bash"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
+    assert!(
+        plan.access
+            .get(&Scope::new("/usr", true).unwrap())
+            .is_some_and(|rights| rights.contains(AccessFs::ReadFile))
+    );
+    assert!(
+        plan.access
+            .get(&Scope::new("/work/public", true).unwrap())
+            .is_some_and(|rights| rights.contains(AccessFs::ReadFile))
+    );
+    assert!(
+        plan.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::Unenforced
+                && diagnostic.statement_id == "private"
+                && diagnostic
+                    .reason
+                    .contains("access through filesystem aliases is not ruled out")
+        }),
+        "{:?}",
+        plan.diagnostics
+    );
+    assert!(plan.diagnostics.iter().all(|diagnostic| {
+        !diagnostic
+            .reason
+            .contains("withholding all execution grants")
+    }));
+}
