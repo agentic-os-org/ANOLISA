@@ -42,7 +42,7 @@ echo ""
 
 # Check OS
 echo -e "${BLUE}Step 2: OS Verification${NC}"
-if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
+if LC_ALL=C grep -qiE '^[[:space:]]*(ID|ID_LIKE|NAME|PRETTY_NAME|VARIANT|VARIANT_ID|CPE_NAME)=.*(alinux|alnx)' /etc/os-release 2>/dev/null; then
     OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
     OS_NAME="${OS_NAME:-Alinux4}"
     echo -e "  ${GREEN}✓${NC} $OS_NAME"

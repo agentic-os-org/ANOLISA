@@ -134,6 +134,74 @@ class KernelDevOsReleaseAndEofTests(unittest.TestCase):
             self.assertIn("Not Alinux4 system", r_ver.stdout)
             self.assertNotIn("OS: ", r_ver.stdout)
 
+    def test_setup_and_install_deps_ignore_non_identity_os_release_fields(self) -> None:
+        """setup.sh and install-deps.sh must ignore comments and non-identity os-release fields."""
+        non_identity = (
+            '# Reference: alinux mirror\n'
+            'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04 LTS"\n'
+            'VERSION="22.04 (alinux-derived)"\n'
+            'HOME_URL="https://example.org/alinux/mirror"\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = _make_stub_env(root, os_release_text=non_identity)
+            setup = root / "setup.sh"
+            _rewrite_script_os_release(SCRIPTS_DIR / "setup.sh", setup, root / "os-release")
+            r_setup = subprocess.run(
+                ["bash", str(setup)],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_setup.returncode, 1)
+            self.assertIn("Not Alinux4 system", r_setup.stdout)
+            self.assertIn("Aborted: non-interactive input or EOF.", r_setup.stderr)
+            self.assertNotIn("Step 3: Privilege Check", r_setup.stdout)
+
+            shutil.copy(SCRIPTS_DIR / "packages.sh", root)
+            build_dir = root / "lib" / "modules" / "6.6.102-test" / "build"
+            build_dir.mkdir(parents=True)
+            (build_dir / "Makefile").write_text("all:\n", encoding="utf-8")
+            inst = root / "install-deps.sh"
+            inst_src = (
+                (SCRIPTS_DIR / "install-deps.sh")
+                .read_text(encoding="utf-8")
+                .replace('[ "$EUID" -ne 0 ]', "false")
+                .replace("/etc/os-release", str(root / "os-release"))
+                .replace("/lib/modules/", str(root / "lib" / "modules") + "/")
+            )
+            inst.write_text(inst_src, encoding="utf-8")
+            inst.chmod(0o755)
+            for tool in ("bash", "dirname", "grep"):
+                (root / "bin" / tool).symlink_to(shutil.which(tool))
+            r_inst = subprocess.run(
+                ["bash", str(inst)],
+                env={**env, "PATH": str(root / "bin")},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+            self.assertIn("Not an Alinux4 system", r_inst.stdout)
+
+            (root / "os-release").write_text("ID=alinux\nVERSION_ID=4\n", encoding="utf-8")
+            r_alinux = subprocess.run(
+                ["bash", str(inst)],
+                env={**env, "PATH": str(root / "bin")},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_alinux.returncode, 0, r_alinux.stdout + r_alinux.stderr)
+            self.assertNotIn("Not an Alinux4 system", r_alinux.stdout)
+
     def test_check_env_and_verify_env_fallback_to_alinux4_when_pretty_name_absent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
