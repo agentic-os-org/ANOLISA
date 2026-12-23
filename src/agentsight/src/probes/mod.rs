@@ -2,6 +2,7 @@
 pub(crate) mod budget;
 pub mod filewatch;
 pub mod filewrite;
+pub(crate) mod hotwrites;
 pub mod pidns;
 pub mod probes;
 pub mod procmon;
