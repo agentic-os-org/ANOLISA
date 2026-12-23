@@ -411,8 +411,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     _configure_stdio_utf8()
 
     parser = argparse.ArgumentParser(description="创建虚拟环境")
-    parser.add_argument("--check", action="store_true", help="仅检查状态")
-    parser.add_argument("--force", action="store_true", help="强制重建")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="仅检查状态")
+    mode.add_argument("--force", action="store_true", help="强制重建")
     args = parser.parse_args(argv)
 
     # 仅检查

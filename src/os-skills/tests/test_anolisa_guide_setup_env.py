@@ -84,6 +84,17 @@ class SetupEnvironmentTests(unittest.TestCase):
         self.assertIn("NOT_READY", output)
         self.assertEqual(calls, [])
 
+    def test_check_and_force_are_mutually_exclusive(self):
+        for flags in (("--check", "--force"), ("--force", "--check")):
+            with self.subTest(flags=flags):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    status, output, calls = self.run_setup(args=flags)
+                self.assertEqual(status, 2, err.getvalue())
+                self.assertEqual(output, "")
+                self.assertEqual(calls, [])
+                self.assertIn("not allowed with argument", err.getvalue())
+
     def test_existing_broken_venv_recreates_with_clear_without_force(self):
         spec = importlib.util.spec_from_file_location("guide_setup_clear", SCRIPT)
         guide = importlib.util.module_from_spec(spec)
