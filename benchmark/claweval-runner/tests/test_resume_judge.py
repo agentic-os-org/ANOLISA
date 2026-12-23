@@ -118,6 +118,36 @@ def test_changed_judge_stops_before_reusing_scores(
     assert before == {f: f.read_bytes() for f in traces.glob("*.json")}
 
 
+@pytest.mark.parametrize(
+    ("model", "credit"), [("judge-b", 1), ("judge-a", 0), ("judge-b", 0)]
+)
+def test_retry_requires_both_judge_and_grader_to_match(
+    batch: Batch, model: str, credit: int
+) -> None:
+    tasks, traces, work, gateway, scores, run = batch
+    grader = tasks / "T001" / "grader.py"
+    grader.write_text("credit = 1\n", encoding="utf-8")
+    _make_task_dir(tasks, "T002", "T002")
+    scores["T002", 1] = {"error": "timeout", "passed": False, "task_score": 0}
+    run("judge-a")
+    before = {f: f.read_bytes() for f in traces.glob("*.json")}
+    scores.clear()
+    work.clear()
+    gateway.clear()
+
+    grader.write_text(f"credit = {credit}\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        run(model, resume=True, retry=True)
+    assert error.value.code == 1
+    assert not gateway and not work
+    assert before == {f: f.read_bytes() for f in traces.glob("*.json")}
+
+    grader.write_text("credit = 1\n", encoding="utf-8")
+    run("judge-a", resume=True, retry=True)
+    assert work == [("T002", 1)]
+    assert outcomes(traces) == {"T001": 1.0, "T002": 1.0}
+
+
 def test_same_judge_after_key_rotation_only_grades_new_tasks(batch: Batch) -> None:
     tasks, traces, work, _, _, run = batch
     run("judge-a")

@@ -92,7 +92,7 @@ class _GradeTimer:
 
 
 def _collect_task_inputs(
-    task_dirs: list[str],
+    task_dirs: list[str], *, include_graders: bool = True
 ) -> tuple[list[str], dict[str, str], dict[str, dict[str, object]]]:
     """Validate identities before a batch allocates runtime or output state."""
     task_yamls: list[str] = []
@@ -128,6 +128,15 @@ def _collect_task_inputs(
             "task_name": task.get("task_name", "") or "",
             "difficulty": task.get("difficulty", "") or "",
         }
+        if include_graders:
+            # Match the pinned get_grader lookup, including renamed task folders.
+            grader = Path(directory).parent / task_id / "grader.py"
+            if not grader.exists():
+                grader = Path(directory) / "grader.py"
+            if grader.is_file():
+                with grader.open("rb") as source:
+                    digest = hashlib.file_digest(source, "sha256")
+                metadata[task_id]["task_grader_sha256"] = digest.hexdigest()
     return task_yamls, directory_map, metadata
 
 
@@ -308,13 +317,16 @@ def _run_batch(
             log("No tasks matched the given filters.")
             sys.exit(1)
 
+    dry_run = getattr(args, "dry_run", False)
     try:
-        task_yamls_unique, task_yaml_map, task_meta = _collect_task_inputs(task_dirs)
+        task_yamls_unique, task_yaml_map, task_meta = _collect_task_inputs(
+            task_dirs, include_graders=not dry_run
+        )
     except (OSError, ValueError, yaml.YAMLError) as error:
         log(f"[ERROR] Invalid batch task inputs: {error}")
         sys.exit(1)
 
-    if getattr(args, "dry_run", False):
+    if dry_run:
         log(f"Dry run: {len(task_dirs)} tasks x {trials} trials = {len(task_dirs) * trials} runs")
         for task_dir in task_dirs:
             log(f"  {os.path.basename(task_dir)}")

@@ -304,14 +304,17 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
-Before reusing a trial, the runner compares the selected `task.yaml` with
-the SHA-256 digest of its parsed YAML in `batch_checkpoint.json`. Moving a
-task or changing comments is fine. If the definition changed, restore it or
-start a new batch. This check also applies to successful trials retained by
-`--retry-failed`. It does not cover external fixtures or grader code.
-Older checkpoints and results without digests still match by task ID on
-first resume. Verify the selected definitions before that resume, since
-the next checkpoint records them as the baseline.
+Before reusing a trial, the runner compares the parsed `task.yaml` and the
+selected `grader.py` with their SHA-256 digests in `batch_checkpoint.json`.
+Moving the task or editing YAML comments is fine. A change to any byte of
+the grader requires restoring the original file or starting a new batch.
+This also applies to successful trials retained by `--retry-failed`. Tasks
+with no retained trials can use a new grader.
+
+The check covers the task's grader file at batch selection time. Imported
+helpers and external fixtures are outside its scope. Older checkpoints
+still use the digests they have. Verify any unrecorded inputs before the
+first resume, since the next checkpoint records them as the baseline.
 
 New checkpoints also record the judge model ID. To reuse grades, including
 failed grades retained by `--retry-failed`, keep that ID or start a new batch.

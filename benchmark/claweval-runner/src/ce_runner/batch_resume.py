@@ -252,6 +252,7 @@ def load_resume_state(
     raw_entries: list[dict[str, Any]] = []
     saved_definitions = None
     saved_judge = None
+    saved_graders = None
     recorded_dir = None
     legacy_warnings = {}
     if checkpoint_path.is_file():
@@ -293,6 +294,13 @@ def load_resume_state(
             saved_definitions = data["task_yaml_sha256"]
             if not isinstance(saved_definitions, dict):
                 raise ValueError(f"{checkpoint_path}: expected task_yaml_sha256 mapping")
+
+        if "task_grader_sha256" in data:
+            saved_graders = data["task_grader_sha256"]
+            if not isinstance(saved_graders, dict):
+                raise ValueError(
+                    f"{checkpoint_path}: expected task_grader_sha256 mapping"
+                )
 
         entries_raw = data.get("entries")
         if not isinstance(entries_raw, list):
@@ -395,6 +403,14 @@ def load_resume_state(
                 raise ValueError(
                     f"Task definition mismatch for {tid}. Restore the original "
                     "task.yaml or start a new trace directory."
+                )
+        if task_meta is not None and saved_graders is not None:
+            tid = key[0]
+            digest = task_meta[tid].get("task_grader_sha256")
+            if tid not in saved_graders or saved_graders[tid] != digest:
+                raise ValueError(
+                    f"Grader mismatch for {tid}. Restore the original grader.py "
+                    "or start a new trace directory."
                 )
         if "web_real_warned" not in entry:
             # Do not borrow a warning from a different revision of the trial.
@@ -528,6 +544,9 @@ def write_batch_checkpoint(
     if task_meta and all("task_yaml_sha256" in meta for meta in task_meta.values()):
         checkpoint_payload["task_yaml_sha256"] = {
             tid: meta["task_yaml_sha256"] for tid, meta in task_meta.items()
+        }
+        checkpoint_payload["task_grader_sha256"] = {
+            tid: meta.get("task_grader_sha256") for tid, meta in task_meta.items()
         }
     checkpoint_path = Path(trace_dir_str) / CHECKPOINT_FILENAME
     atomic_write_json(checkpoint_path, checkpoint_payload)
