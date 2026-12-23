@@ -559,6 +559,11 @@ are preserved. For example, with an offset of 50, a tool configured on
 for both native MCP and virtual mcporter calls. With saved audit data,
 `audit_snapshot.audit_url` uses the same offset without another request.
 
+The standalone converter reads audits directly from these loopback workers,
+ignoring HTTPX proxy and certificate environment settings for those requests.
+A failing required audit stops conversion even when a proxy could return
+a successful response. Remote audit URLs keep the default HTTPX behavior.
+
 If a task requires an action in `expected_actions` (`required` defaults to
 `true`), the runner needs that service's audit response to grade the trial.
 Grading stops if the request fails or the response is not a JSON object.

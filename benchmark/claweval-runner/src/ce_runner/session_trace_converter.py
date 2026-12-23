@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import yaml
@@ -64,10 +65,10 @@ except ImportError:
 
 
 if __package__:
-    from .mcp_mock_services import _shift_url
+    from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from .session_order import _event_sort_key, _event_time, _session_timestamp, normalize_timestamp
 else:  # Also support running session_trace_converter.py directly.
-    from mcp_mock_services import _shift_url
+    from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from session_order import _event_sort_key, _event_time, _session_timestamp, normalize_timestamp
 
 
@@ -232,7 +233,10 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
         if not svc_name or not audit_url:
             continue
         try:
-            resp = httpx.get(audit_url, timeout=10)
+            # Direct script execution skips the runner's proxy setup.
+            # Fetch evidence from the same local worker named in the trace.
+            local = urlsplit(audit_url).hostname in _LOOPBACK_HOSTS
+            resp = httpx.get(audit_url, timeout=10, trust_env=not local)
             resp.raise_for_status()
             snapshot = resp.json()
         except Exception as e:

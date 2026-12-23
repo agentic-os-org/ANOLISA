@@ -679,17 +679,17 @@ class TestAuditSnapshotUrls:
 
     @pytest.mark.parametrize("preloaded", [False, True], ids=["live", "saved"])
     @pytest.mark.parametrize(
-        ("service_url", "worker_url"),
+        ("service_url", "worker_url", "trust_env"),
         [
-            ("http://localhost:9101", "http://localhost:9151"),
-            ("http://127.0.0.1:9101", "http://127.0.0.1:9151"),
-            ("http://[::1]:9101", "http://[::1]:9151"),
-            ("http://LOCALHOST:9101", "http://LOCALHOST:9151"),
-            ("http://example.org/localhost:9101", "http://example.org/localhost:9101"),
+            ("http://localhost:9101", "http://localhost:9151", False),
+            ("http://127.0.0.1:9101", "http://127.0.0.1:9151", False),
+            ("http://[::1]:9101", "http://[::1]:9151", False),
+            ("http://LOCALHOST:9101", "http://LOCALHOST:9151", False),
+            ("http://example.org/localhost:9101", "http://example.org/localhost:9101", True),
         ],
     )
     def test_audit_snapshot_applies_mock_port_offset(
-        self, tmp_path, service_url, worker_url, preloaded
+        self, tmp_path, service_url, worker_url, trust_env, preloaded
     ):
         """Fetch and record the same worker's audit URL without refetching saved data."""
         from ce_runner.session_trace_converter import convert_session_to_trace
@@ -718,7 +718,9 @@ class TestAuditSnapshotUrls:
         if preloaded:
             mock_get.assert_not_called()
         else:
-            mock_get.assert_called_once_with(audit_url, timeout=10)
+            mock_get.assert_called_once_with(
+                audit_url, timeout=10, trust_env=trust_env
+            )
 
         events = map(json.loads, output.read_text(encoding="utf-8").splitlines())
         (snapshot,) = [event for event in events if event["type"] == "audit_snapshot"]
@@ -745,7 +747,9 @@ class TestAuditSnapshotUrls:
         with patch("ce_runner.session_trace_converter.httpx.get", return_value=resp) as mock_get:
             convert_session_to_trace(str(session_file), task, str(output_file))
 
-        mock_get.assert_called_once_with("http://localhost:9101/gmail/audit", timeout=10)
+        mock_get.assert_called_once_with(
+            "http://localhost:9101/gmail/audit", timeout=10, trust_env=False
+        )
         snapshots = [
             json.loads(line)
             for line in output_file.read_text(encoding="utf-8").splitlines()
