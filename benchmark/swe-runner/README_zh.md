@@ -477,6 +477,9 @@ reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 `<id>.trajectory.jsonl` 是轨迹附属文件，不是会话记录。它不计入用量，也不能
 替代仅使用 SQLite 的 profile 中缺少的会话 JSONL。
 
+未使用的 profile 可以没有 sessions 目录。如果无法检查或列出已有的 profile、
+agents 或 sessions 目录，补录会报告出错路径并停止，不会覆盖原有 trace 和 CSV。
+
 如果多个路径指向同一个 OpenClaw profile 目录，每次执行补录时只读取该目录一次。
 不同 profile 目录中的会话即使 ID 相同，也会分别计入统计。
 
