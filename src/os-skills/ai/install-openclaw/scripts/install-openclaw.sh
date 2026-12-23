@@ -3,12 +3,44 @@ set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# bash's [:space:] is locale-dependent: under LC_ALL=C it matches ASCII
+# whitespace only, while the Python side trims with locale-independent
+# str.strip(). An alias padded with U+00A0/U+3000 (common when pasting from a
+# web page) would therefore fall through to --provider-id with the plan's
+# name but the pay-as-you-go endpoint. Trim the Unicode spaces explicitly.
+UNICODE_SPACES=$'\xc2\x85\n\xc2\xa0\n\xe1\x9a\x80\n\xe1\xa0\x8e\n\xe2\x80\x80\n\xe2\x80\x81\n\xe2\x80\x82\n\xe2\x80\x83\n\xe2\x80\x84\n\xe2\x80\x85\n\xe2\x80\x86\n\xe2\x80\x87\n\xe2\x80\x88\n\xe2\x80\x89\n\xe2\x80\x8a\n\xe2\x80\xa8\n\xe2\x80\xa9\n\xe2\x80\xaf\n\xe2\x81\x9f\n\xe3\x80\x80'
+
+trim_provider_value() {
+  local value="$1" sequence head changed=1
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  while [ "$changed" = 1 ]; do
+    changed=0
+    while IFS= read -r sequence; do
+      head="${value#"$sequence"}"
+      if [ "$head" != "$value" ]; then
+        value="$head"
+        changed=1
+        continue
+      fi
+      head="${value%"$sequence"}"
+      if [ "$head" != "$value" ]; then
+        value="$head"
+        changed=1
+      fi
+    done <<< "$UNICODE_SPACES"
+  done
+  printf '%s' "$value"
+}
+
 append_provider() {
   local provider="$1"
   local normalized
-  normalized="${provider#"${provider%%[![:space:]]*}"}"
-  normalized="${normalized%"${normalized##*[![:space:]]}"}"
-  normalized="$(printf '%s' "$normalized" | tr '[:upper:]' '[:lower:]')"
+  normalized="$(trim_provider_value "$provider" | tr 'A-Z' 'a-z')"
+  [ -n "$normalized" ] || {
+    echo "missing value for --provider" >&2
+    exit 1
+  }
   case "$normalized" in
     aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go|standard|postpaid)
       args+=(--billing payg)
