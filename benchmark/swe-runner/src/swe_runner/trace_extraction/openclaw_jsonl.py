@@ -630,7 +630,10 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
 
 
 def _session_files_in_profile(profile_dir: Path) -> list[Path]:
-    return sorted(profile_dir.glob("agents/*/sessions/*.jsonl"))
+    # OpenClaw writes <id>.trajectory.jsonl beside the transcript. Counting
+    # that sidecar as a session also masks the SQLite-only diagnostic.
+    candidates = profile_dir.glob("agents/*/sessions/*.jsonl")
+    return sorted(path for path in candidates if not path.match("*.trajectory.jsonl"))
 
 
 def _reject_sqlite_only_profile(profile_dir: Path) -> None:
