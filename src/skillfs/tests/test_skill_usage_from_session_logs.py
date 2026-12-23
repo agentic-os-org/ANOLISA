@@ -1020,6 +1020,99 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         self.assertNotIn("web:", proc.stdout)
 
 
+class TestCatalogScanAvoidance(SessionLogsTestCase):
+    """Ordinary shell commands must not scan every installed skill."""
+
+    def import_script(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import skill_usage_from_session_logs as skill_usage
+
+        return skill_usage
+
+    def release_script(self):
+        sys.path.pop(0)
+        sys.modules.pop("skill_usage_from_session_logs", None)
+
+    def make_workspace(self):
+        workspace = self.logs_dir / "ws"
+        (workspace / "skills" / "web").mkdir(parents=True)
+        (workspace / "skills" / "web-search").mkdir(parents=True)
+        return workspace
+
+    def test_unrelated_commands_make_no_reference_scans(self):
+        workspace = self.make_workspace()
+        self.write_log(
+            [
+                json.dumps({"cwd": str(workspace)}),
+                *[
+                    tool_call(command)
+                    for command in (
+                        "git status",
+                        "pwd",
+                        "python -V",
+                        "ls docs",
+                        "cat docs/skill-notes.md",
+                    )
+                ],
+            ]
+        )
+        skill_usage = self.import_script()
+        try:
+            with mock.patch.object(
+                skill_usage, "_references_path", wraps=skill_usage._references_path
+            ) as references_path:
+                _, by_skill, _ = skill_usage.analyze_session_file(self.log)
+            self.assertEqual(by_skill, {})
+            self.assertEqual(references_path.call_count, 0)
+        finally:
+            self.release_script()
+
+    def test_mixed_session_scans_only_skill_commands_and_sorts_once(self):
+        workspace = self.make_workspace()
+        skill_root = workspace / "skills"
+        web = (skill_root / "web" / "run.py").as_posix()
+        web_search = (skill_root / "web-search" / "run.py").as_posix()
+        web_dir = (skill_root / "web").as_posix()
+        self.write_log(
+            [
+                json.dumps({"cwd": str(workspace)}),
+                *[
+                    tool_call(command)
+                    for command in ("git status", "pwd", "python -V", "ls docs")
+                ]
+                * 5,
+                tool_call(f"python {web}"),
+                tool_call(f"python {web_search}"),
+                # Both paths are named; the most specific skill must still win.
+                tool_call(f"python {web_search} && cd {web_dir}"),
+            ]
+        )
+        skill_usage = self.import_script()
+        try:
+            paths = {
+                "web": (skill_root / "web").as_posix(),
+                "web-search": (skill_root / "web-search").as_posix(),
+            }
+            with mock.patch.object(
+                skill_usage, "get_skill_paths", return_value=paths
+            ), mock.patch.object(
+                skill_usage,
+                "_sorted_skill_paths",
+                wraps=skill_usage._sorted_skill_paths,
+            ) as sorted_paths, mock.patch.object(
+                skill_usage, "_references_path", wraps=skill_usage._references_path
+            ) as references_path:
+                _, by_skill, _ = skill_usage.analyze_session_file(self.log)
+            self.assertEqual(by_skill, {"web": 1, "web-search": 2})
+            self.assertEqual(sorted_paths.call_count, 1)
+            # 20 unrelated commands would have caused 40 scans before; only the
+            # three skill-bearing commands may touch the sorted catalog.
+            self.assertGreaterEqual(references_path.call_count, 3)
+            self.assertLessEqual(references_path.call_count, 6)
+        finally:
+            self.release_script()
+
+
 class TestConfigWorkspaces(SessionLogsTestCase):
     def test_invalid_agent_records_do_not_hide_valid_workspaces(self):
         config = self.logs_dir / "openclaw.json"
