@@ -2,7 +2,7 @@
 //!
 //! Linux-only subcommands: token, cache, audit, discover, interruption,
 //! metrics, skill-metrics, summary, dashboard
-//! Cross-platform: serve, trace (branches internally on OS)
+//! Cross-platform: serve, trace and check-writes (Unix).
 
 #[cfg(target_os = "linux")]
 pub mod audit;
@@ -10,6 +10,8 @@ pub mod audit;
 pub mod aw_audit;
 #[cfg(target_os = "linux")]
 pub mod cache;
+#[cfg(unix)]
+pub mod check_writes;
 #[cfg(all(feature = "server", target_os = "linux"))]
 pub mod dashboard;
 #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 //! AgentSight CLI - AI Agent observability tool
 //!
 //! Linux: full eBPF observability (trace, discover, token, audit, etc.)
-//! macOS: trajectory collection (trace) + local viewer (serve)
+//! macOS: trajectory collection, local viewer and file metadata checks.
 #[cfg(target_os = "linux")]
 use agentsight::token_breakdown::AnalyzeChatmlCommand;
 use structopt::StructOpt;
@@ -36,6 +36,9 @@ use cli::{
     )
 )]
 pub enum Command {
+    /// Sample one regular file for repeated truncation and refill (JSON)
+    #[cfg(unix)]
+    CheckWrites(cli::check_writes::CheckWrites),
     /// Query token consumption data
     #[cfg(target_os = "linux")]
     Token(TokenCommand),
@@ -83,6 +86,13 @@ fn main() {
     let cmd = Command::from_args();
 
     match cmd {
+        #[cfg(unix)]
+        Command::CheckWrites(options) => {
+            if let Err(error) = options.execute() {
+                eprintln!("File write check failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
         #[cfg(target_os = "linux")]
         Command::Token(token_cmd) => token_cmd.execute(),
         #[cfg(target_os = "linux")]
