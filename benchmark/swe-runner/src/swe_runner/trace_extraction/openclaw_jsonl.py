@@ -36,6 +36,8 @@ DEFAULT_OPENCLAW_PROFILES_DIR = Path("output/run/openclaw-profiles")
 
 _LEGACY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _DECODER = json.JSONDecoder()
+_NS_FIELDS = ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs")
+_TIME_FIELDS = (*_NS_FIELDS, "timestamp", "created_at", "createdAt", "time")
 
 
 def _logical_records(physical_line: str) -> Iterable[str]:
@@ -90,20 +92,29 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
 
 
 def _timestamp_ns(entry: dict[str, Any]) -> int | None:
-    for key in ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs"):
+    for key in _TIME_FIELDS:
         value = entry.get(key)
-        if isinstance(value, int):
-            return value
-    for key in ("timestamp", "created_at", "createdAt", "time"):
-        value = entry.get(key)
-        # JSON numbers and their decimal strings use the same epoch units.
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            value = str(value)
-        if isinstance(value, str) and value.strip():
-            try:
-                return parse_time_value(value)
-            except ExtractionError as exc:
-                logger.warning("Skipping malformed OpenClaw timestamp field=%s value=%r error=%s", key, value, exc)
+        if value is None:
+            continue
+        try:
+            if isinstance(value, bool):
+                raise ValueError("expected a timestamp, got a boolean")
+            if key in _NS_FIELDS:
+                if not isinstance(value, int):
+                    continue
+                instant = value
+            elif isinstance(value, int) and value >= 0:
+                instant = parse_time_value(str(value))
+            elif isinstance(value, str) and value.strip():
+                instant = parse_time_value(value)
+            else:
+                continue
+            # Even a valid ISO fraction can round past year 9999. Check before
+            # this value can displace a usable fallback or affect the window.
+            ns_to_iso(instant)
+            return instant
+        except (ExtractionError, ValueError, OverflowError) as exc:
+            logger.warning("Skipping malformed OpenClaw timestamp field=%s value=%r error=%s", key, value, exc)
     return None
 
 
