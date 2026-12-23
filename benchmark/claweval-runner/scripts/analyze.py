@@ -279,21 +279,24 @@ def load_reports(report_dir: str) -> dict:
     return reports
 
 
-def _check_runner_means(summary: dict, groups: list, passes: list[int], k: int) -> None:
-    """Verify a complete runner batch even when a retry leaves counts unchanged."""
+def _check_runner_means(
+    summary: dict, groups: list, min_passes: int, max_passes: int, attempts: int
+) -> None:
+    """Check the recorded rate against known trials even in a partial archive."""
     # Older and native archives can use different score denominators.
     if "mean_pass_at_1" not in summary:
         return
     rate = summary["mean_pass_at_1"]
-    expected_rate = sum(passes) / (len(groups) * k)
+    low, high = min_passes / attempts, max_passes / attempts
     if (
         type(rate) not in (int, float)
         or not 0 <= rate <= 1
-        or not math.isclose(rate, expected_rate)
+        or (rate < low and not math.isclose(rate, low))
+        or (rate > high and not math.isclose(rate, high))
     ):
         raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
 
-    if "avg_score" not in summary:
+    if min_passes != max_passes or "avg_score" not in summary:
         return
     # Match batch_runner's sequential addition in result order. Using
     # sum() across tasks can change the last digit after rounding.
@@ -352,11 +355,13 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
     if not isinstance(summary, dict):
         raise ValueError("expected a JSON object")
 
-    def check(key: str, count: int, unknown: int = 0) -> None:
+    def check(key: str, minimum: int, maximum: int | None = None) -> None:
         if key not in summary:
             return
+        if maximum is None:
+            maximum = minimum
         value = summary[key]
-        if type(value) is not int or not count <= value <= count + unknown:
+        if type(value) is not int or not minimum <= value <= maximum:
             raise ValueError(f"{key} disagrees with batch_results.json")
 
     check("tasks", len(data))
@@ -365,7 +370,8 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
     # lower bound established by other tasks or prove an exact total.
     groups = [task["trials"] for task in data if task.get("trials")]
     errors = sum(any(t.get("error") for t in group) for group in groups)
-    check("errored", errors, len(data) - len(groups))
+    missing = len(data) - len(groups)
+    check("errored", errors, errors + missing)
 
     verified_time = None
     k = summary.get("trials_per_task")
@@ -374,16 +380,23 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             raise ValueError("trials_per_task must be a positive integer")
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
-        passes = [
-            count_passed_trials(group)
+        # One known pass proves pass_at_k, and one failure rules out pass_hat_k.
+        # Only trials without an error can still turn an unknown into a pass.
+        minimum = [count_passed_trials(group) for group in groups]
+        maximum = [
+            sum(not t.get("error") and t.get("passed") is not False for t in group)
             for group in groups
-            if all(isinstance(t.get("passed"), bool) for t in group)
         ]
-        unknown = len(data) - len(passes)
-        check(f"pass_at_{k}", sum(n > 0 for n in passes), unknown)
-        check(f"pass_hat_{k}", passes.count(k), unknown)
-        if groups and not unknown:
-            _check_runner_means(summary, groups, passes, k)
+        check(
+            f"pass_at_{k}",
+            sum(n > 0 for n in minimum),
+            sum(n > 0 for n in maximum) + missing,
+        )
+        check(f"pass_hat_{k}", minimum.count(k), maximum.count(k) + missing)
+        if groups:
+            _check_runner_means(
+                summary, groups, sum(minimum), sum(maximum) + missing * k, len(data) * k
+            )
         if groups and len(groups) == len(data):
             verified_time = _check_runner_wall_time(summary, groups)
     return payload, verified_time
