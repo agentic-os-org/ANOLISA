@@ -564,7 +564,7 @@ agent-sec-cli capabilities --agent hermes --capability pii-check --output json
 
 支持的 capability 名称固定为：`code-scan`、`prompt-scan`、`pii-check`、`skill-ledger` 和 `observability`。CLI 过滤参数不接受 `scan-code` 或 `pii-scan-user-input` 等插件内部 ID。
 
-对于 `observability`，该视图会对六种集成都应用 `OBSERVABILITY_TIMEOUT` 语义：默认值为 5 秒，非法值或非正数回退到 5，大于 5 的值封顶为 5。Hermes 插件配置仍可在未设置环境变量时指定更低的运行时 timeout；该配置不在此纯环境变量视图的解析范围内。
+对于 `observability`，该视图会对六种集成都应用 `OBSERVABILITY_TIMEOUT` 语义：默认值为 5 秒，非法值或非正数回退到 5，大于 5 的值封顶为 5。Hermes 插件配置仍可在未设置环境变量时指定更低的运行时 timeout；该配置不在此纯环境变量视图的解析范围内。对于 Codex，该视图还会应用 `PROMPT_SCANNER_TIMEOUT` 和 `SKILL_LEDGER_TIMEOUT` 的 hook 侧边界：非法值或非正数分别回退到 10 秒和 5 秒，大于 300 的值封顶为 300；其他集成保持原有超时语义。
 
 表格输出仅包含稳定的用户可见列：`CAPABILITY`、`ENABLED`、`MODE`、`SCAN_MODE`、`TIMEOUT(s)` 和 `DIAGNOSTICS`。JSON 输出保留同样的用户字段，并额外包含经过脱敏投影的 `env` 条目，其中只含 `effective` 和 `default`。两种格式都不会暴露 hook matcher 列表、source 标签、Agent config 内容、config 路径或原始环境变量值。诊断信息只说明哪个设置无效及 fallback 行为，不回显原始值。
 

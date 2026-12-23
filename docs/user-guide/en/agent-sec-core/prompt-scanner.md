@@ -166,14 +166,17 @@ the following environment variables control deployment-level behavior:
 | `PROMPT_SCANNER_HOOK_ENABLED` | `true` | All six | Set to `false` to short-circuit the hook before input is read |
 | `PROMPT_SCANNER_MODE` | `observe` | Qoder, Codex, Qwen Code | `observe` audits silently; `deny` blocks prompt-scanner `warn` or `deny` findings. `ask` and `block` are not valid prompt-scanner modes. |
 | `PROMPT_SCANNER_SCAN_MODE` | `standard` | All six | Scan strength passed to `scan-prompt`: `fast` / `standard` / `strict` |
-| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds |
+| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds; Codex falls back to `10` for non-positive values and caps values above `300` at `300` |
 
 cosh, Hermes, and OpenClaw read only `PROMPT_SCANNER_HOOK_ENABLED` and
 `PROMPT_SCANNER_SCAN_MODE`. Setting `PROMPT_SCANNER_MODE` or `PROMPT_SCANNER_TIMEOUT` has no
 effect there. OpenClaw derives its enforcement from `promptScanBlock` and uses a fixed
 10-second scanner timeout, while the Hermes `prompt-scan-user-input` capability is non-blocking
 by design and has no block switch; cosh has no prompt policy switch either. For Qoder, Codex,
-and Qwen Code, use `PROMPT_SCANNER_MODE=deny` to block prompt scanner findings.
+and Qwen Code, use `PROMPT_SCANNER_MODE=deny` to block prompt scanner findings. On Codex,
+`PROMPT_SCANNER_TIMEOUT` is bounded: non-positive or invalid values fall back to `10`, and valid
+values above `300` are capped at `300`; Qoder and Qwen Code retain their existing timeout
+semantics.
 
 Where an environment variable is read, it overrides the matching host configuration.
 The host Agent reads these variables when it loads the plugin, so restart the Agent process

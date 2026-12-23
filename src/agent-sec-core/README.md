@@ -616,7 +616,7 @@ agent-sec-cli capabilities --agent hermes --capability pii-check --output json
 
 Supported capability names are fixed: `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, and `observability`. Plugin-specific IDs such as `scan-code` or `pii-scan-user-input` are not accepted as CLI filters.
 
-For `observability`, the view applies `OBSERVABILITY_TIMEOUT` consistently across all six integrations: it defaults to `5` seconds, falls back to `5` for invalid or non-positive values, and caps larger values at `5`. A lower Hermes timeout from plugin configuration remains outside this environment-only view.
+For `observability`, the view applies `OBSERVABILITY_TIMEOUT` consistently across all six integrations: it defaults to `5` seconds, falls back to `5` for invalid or non-positive values, and caps larger values at `5`. A lower Hermes timeout from plugin configuration remains outside this environment-only view. For Codex, the view also applies the hook-side bounds for `PROMPT_SCANNER_TIMEOUT` and `SKILL_LEDGER_TIMEOUT`: invalid or non-positive values fall back to `10` and `5` seconds, and values above `300` are capped at `300`; other integrations retain their existing timeout semantics.
 
 Table output is limited to `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`. JSON output keeps the same user-facing fields and sanitized `env` entries containing only `effective` and `default` values. Neither output format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics identify the invalid setting and fallback behavior without echoing the original value.
 
