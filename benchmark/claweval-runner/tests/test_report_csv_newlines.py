@@ -350,6 +350,92 @@ class TestReportCsvNewlines(unittest.TestCase):
                     (self.run_output / summary.name).read_bytes(), summary.read_bytes()
                 )
 
+    def test_analyze_rejects_stale_retry_time_before_writing(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        data[0]["avg_score"] = 1.0
+        first, retry = data[0]["trials"]
+        first["wall_time_s"] = 2.25
+        retry.update(error="timeout", task_score=0, wall_time_s=1.25)
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        metrics = {
+            "trials_per_task": 2,
+            "errored": 1,
+            "mean_pass_at_1": 0.5,
+            "avg_score": 1.0,
+            "total_wall_time_s": 302.25,
+        }
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        self.run_output.mkdir(parents=True)
+        report = self.run_output / "report.json"
+        report.write_bytes(b"previous")
+        result = self.run_cli("analyze.py", *args, expected_returncode=1)
+        self.assertIn(b"total_wall_time_s", result.stderr)
+        self.assertEqual(report.read_bytes(), b"previous")
+        self.assertFalse((self.run_output / summary.name).exists())
+
+        metrics["total_wall_time_s"] = 3.5
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(
+            json.loads(report.read_bytes())["summary"]["total_time_s"], 3.5
+        )
+        self.assertEqual(
+            (self.run_output / summary.name).read_bytes(), summary.read_bytes()
+        )
+
+    def test_analyze_adds_trial_times_in_runner_order(self) -> None:
+        # Sorting by task ID or using Python 3.12's sum() gives 3.78 here.
+        data = [
+            {
+                "task_id": task,
+                "trials": [{"trial": 1, "passed": False, "wall_time_s": t}],
+            }
+            for task, t in (("T001", 1.1), ("T003", 1.2), ("T002", 1.475))
+        ]
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        metrics = {"trials_per_task": 1, "mean_pass_at_1": 0, "total_wall_time_s": 3.77}
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        self.run_cli("analyze.py", *args)
+        report = json.loads((self.run_output / "report.json").read_bytes())
+        self.assertEqual(report["summary"]["total_time_s"], 3.77)
+        metrics["total_wall_time_s"] = 3.78
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        result = self.run_cli("analyze.py", *args, expected_returncode=1)
+        self.assertIn(b"total_wall_time_s", result.stderr)
+
+        # Native archives can store the unrounded sum without a runner rate.
+        del metrics["mean_pass_at_1"]
+        native = sum((1.1, 1.2, 1.475))
+        metrics["total_wall_time_s"] = native
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        report = json.loads((self.run_output / "report.json").read_bytes())
+        self.assertEqual(report["summary"]["total_time_s"], round(native, 2))
+
+    def test_analyze_distinguishes_missing_time_from_zero(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        first, second = data[0]["trials"]
+        del first["wall_time_s"]
+        second["wall_time_s"] = 0
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        metrics = {"trials_per_task": 2, "mean_pass_at_1": 0.5, "total_wall_time_s": 1}
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        self.run_cli("analyze.py", *args)
+
+        first["wall_time_s"] = 0
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        result = self.run_cli("analyze.py", *args, expected_returncode=1)
+        self.assertIn(b"total_wall_time_s", result.stderr)
+        metrics["total_wall_time_s"] = 0
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+
     def test_reports_exclude_errored_pass_from_retry_rate(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         data[0]["trials"].append(
