@@ -43,16 +43,64 @@ fn segment_separator() -> &'static FancyRegex {
     })
 }
 
+fn find_closing_quote(chars: &[char], start: usize, quote: char, triple: bool) -> usize {
+    let n = chars.len();
+    let mut i = start + if triple { 3 } else { 1 };
+    while i < n {
+        if chars[i] == '\\' {
+            i = (i + 2).min(n);
+            continue;
+        }
+        if triple {
+            if i + 2 < n && chars[i] == quote && chars[i + 1] == quote && chars[i + 2] == quote {
+                return i + 3;
+            }
+        } else if chars[i] == quote {
+            return i + 1;
+        } else if chars[i] == '\n' {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
 /// Collapses newlines inside parentheses into spaces.
 ///
 /// Python allows implicit line continuation inside `()`, so a multi-line call
 /// like `open(\n '/etc/shadow'\n)` must read as one logical line for
-/// segment-level matching to see the call and its arguments together. Depth is
-/// updated before the newline test, exactly as V1 does.
+/// segment-level matching to see the call and its arguments together.
+/// Quoted strings (including triple-quoted and escaped quotes) and `#`
+/// comments are skipped so parens inside them do not affect nesting depth,
+/// and inline `#` comments inside open parens are stripped before collapsing
+/// the trailing newline so subsequent arguments remain visible.
 fn normalize_python_parens(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let n = chars.len();
     let mut result = String::with_capacity(code.len());
     let mut depth: usize = 0;
-    for ch in code.chars() {
+    let mut i: usize = 0;
+
+    while i < n {
+        let ch = chars[i];
+        if ch == '\'' || ch == '"' {
+            let triple = i + 2 < n && chars[i + 1] == ch && chars[i + 2] == ch;
+            let end = find_closing_quote(&chars, i, ch, triple);
+            result.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if ch == '#' {
+            let mut end = i + 1;
+            while end < n && chars[end] != '\n' {
+                end += 1;
+            }
+            if depth == 0 {
+                result.extend(&chars[i..end]);
+            }
+            i = end;
+            continue;
+        }
         match ch {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
@@ -63,6 +111,7 @@ fn normalize_python_parens(code: &str) -> String {
         } else {
             result.push(ch);
         }
+        i += 1;
     }
     result
 }
@@ -1221,6 +1270,37 @@ mod tests {
                 "{pattern} should use regex"
             );
         }
+    }
+
+    #[test]
+    fn python_parens_inside_strings_preserve_newlines() {
+        let code = "msg = \"hello (\"\nnext_line = 1\n";
+        assert_eq!(normalize_python_parens(code), code);
+
+        let triple = "doc = \"\"\"unclosed (\nstill doc\"\"\"\nafter = 2\n";
+        assert_eq!(normalize_python_parens(triple), triple);
+
+        let escaped = "s = \"a \\\" (\"\nline2 = 3\n";
+        assert_eq!(normalize_python_parens(escaped), escaped);
+    }
+
+    #[test]
+    fn python_parens_inside_comments_preserve_newlines() {
+        let code = "# comment with unclosed (\nopen_later = '/etc/shadow'\n";
+        assert_eq!(normalize_python_parens(code), code);
+    }
+
+    #[test]
+    fn python_multiline_open_with_inline_comment_matches_target() {
+        let code = "open(  # inline comment with )\n    '/etc/shadow'\n)";
+        let normalized = normalize_python_parens(code);
+        assert!(!normalized.contains('#'));
+        assert!(!normalized.contains('\n'));
+
+        let mut rule = plain_rule("py-open", r"\bopen\s*\(", Severity::Warn);
+        rule.target_regexes = Some(vec![r"/etc/shadow".to_string()]);
+        let findings = run_regex_rules(code, &[rule], Language::Python).unwrap();
+        assert_eq!(findings.len(), 1);
     }
 }
 

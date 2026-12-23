@@ -85,9 +85,41 @@ def _normalize_python_parens(code: str) -> str:
     calls such as ``open(\n    '/etc/shadow'\n)`` must be treated as a
     single logical line so that segment-level matching can see both the
     function call and its arguments together.
+
+    Quoted strings and ``#`` comments are skipped so unmatched parentheses
+    inside literals or comments do not collapse subsequent statements, and
+    comments inside parenthesised calls do not comment out later arguments
+    when newlines are collapsed.
     """
-    result, depth = [], 0
-    for ch in code:
+    result: list[str] = []
+    depth = 0
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "#":
+            nl = code.find("\n", i + 1)
+            if depth > 0:
+                if nl == -1:
+                    break
+                result.append(" ")
+                i = nl + 1
+            else:
+                if nl == -1:
+                    result.append(code[i:])
+                    break
+                result.append(code[i : nl + 1])
+                i = nl + 1
+            continue
+        if ch in ("'", '"'):
+            triple = code.startswith(ch * 3, i)
+            end_quote = _find_closing_quote(
+                code, i, ch, escape_in_single=True, triple=triple
+            )
+            if end_quote != -1:
+                result.append(code[i:end_quote])
+                i = end_quote
+                continue
         if ch == "(":
             depth += 1
         elif ch == ")":
@@ -96,6 +128,7 @@ def _normalize_python_parens(code: str) -> str:
             result.append(" ")
         else:
             result.append(ch)
+        i += 1
     return "".join(result)
 
 
