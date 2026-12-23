@@ -333,6 +333,24 @@ def test_aggregate_distinguishes_judge_outage_from_genuine_other(tmp_path, monke
         assert "Classification unavailable" in text and "other | unfinished notes" in text
 
 
+@pytest.mark.parametrize("invalid", [{}, {"category": "tool_error", "key_reason_zh": []}])
+def test_analysis_retries_incomplete_classification(tmp_path, monkeypatch, invalid):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    (tmp_path / "T001_a.jsonl").write_text(
+        json.dumps({"type": "grading_result", "passed": False, "scores": {}}), encoding="utf-8"
+    )
+    reports = tmp_path / "reports"
+    valid = {"category": "tool_error", "key_reason_zh": "timeout"}
+    responses = iter([invalid, valid])
+    monkeypatch.setattr(analyze, "llm_classify_failure", lambda *args: next(responses))
+    for _ in range(3):
+        analyze.generate_reports(tmp_path, tmp_path, reports, "", "", "offline")
+    saved = json.loads((reports / "T001_a.json").read_bytes())
+    assert saved["failure_classification"] == valid
+
+
 def test_analysis_counts_cached_verdicts_without_reclassifying(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

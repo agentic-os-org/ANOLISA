@@ -47,6 +47,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from generate_trial_reports import _valid_classification
 from report_formatting import (
     build_table as build_summary_table,
     classification_error,
@@ -261,10 +262,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                 if (
                     cached.get("evidence_sha256") == cache_key
                     and cached.get("status") == ("succ" if grading["passed"] else "fail")
-                    and isinstance(classification, dict)
-                    and not str(classification.get("key_reason_zh", "")).startswith(
-                        "LLM error:"
-                    )
+                    and (grading["passed"] or _valid_classification(classification))
                 ):
                     record_outcome(i, cached["status"])
                     continue
