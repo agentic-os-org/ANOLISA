@@ -65,8 +65,11 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
     if context.run_metadata_path is not None and not session_instances:
         raise ExtractionError("OpenClaw JSONL trace collection from run metadata requires session_ids")
 
+    explicit_profiles_root = _explicit_profiles_root(context)
     profiles_root = _resolve_profiles_root(context)
-    profile_dirs = _resolve_profile_dirs(metadata, profiles_root)
+    # Explicit --openclaw-profiles-dir overrides recorded per-profile paths;
+    # otherwise non-empty profile_dirs suppresses root discovery in the collector.
+    profile_dirs = None if explicit_profiles_root is not None else _resolve_profile_dirs(metadata, profiles_root)
 
     return OpenClawJsonlTraceSourcePlan(
         start_ns=context.start_ns,
@@ -79,9 +82,13 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
     )
 
 
-def _resolve_profiles_root(context: TraceSourceResolveContext) -> Path | None:
+def _explicit_profiles_root(context: TraceSourceResolveContext) -> Path | None:
     raw_profiles_root = context.source_options.get("openclaw_profiles_dir")
-    profiles_root = raw_profiles_root if isinstance(raw_profiles_root, Path) else None
+    return raw_profiles_root if isinstance(raw_profiles_root, Path) else None
+
+
+def _resolve_profiles_root(context: TraceSourceResolveContext) -> Path | None:
+    profiles_root = _explicit_profiles_root(context)
     if profiles_root is None and context.run_metadata_path is not None:
         profiles_root = context.run_metadata_path.parent / "openclaw-profiles"
     return profiles_root

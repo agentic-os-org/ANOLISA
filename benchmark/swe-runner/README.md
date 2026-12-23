@@ -613,6 +613,11 @@ swe-runner analyze-traces \
   --openclaw-profiles-dir ./output/run/openclaw-profiles
 ```
 
+When `--openclaw-profiles-dir` is passed with `--run-metadata`, trace collection
+scans that directory instead of the `openclaw_profile_dirs` paths recorded in
+`run_metadata.json`, while keeping the recorded `session_ids` and instance
+bindings.
+
 ### Analyze Options
 
 | Option | Default | Description |
