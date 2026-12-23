@@ -6237,21 +6237,26 @@ fn device_on_a_rotational_disk(
 /// itself, one of its partitions, or a mapper node recorded in its `holders`
 /// directory.
 ///
-/// A whole device or one of its partitions: nothing after the disk name
-/// (`/dev/sdb`), or a partition suffix (`2`, and `p2` as nvme/mmcblk write
-/// it). A bare prefix match would attribute `/dev/sdaa2` to a disk named `sda`
-/// and `/dev/sdb2bak` to `sdb`, and quietly drop the advice for the disk the
-/// area is really on.
+/// Linux inserts `p` before a partition number only when the disk name
+/// ends in a digit. Otherwise `sdap1` would match `sda` as well as `sdap`,
+/// and `md10` would look like a partition of `md1`.
 fn disk_backs_the_device(disk: &DiskInfo, name: &[u8]) -> bool {
-    disk.holders.iter().any(|holder| holder.as_bytes() == name)
-        || name.strip_prefix(disk.name.as_bytes()).is_some_and(|rest| {
-            rest.is_empty()
-                || rest
-                    .strip_prefix(b"p")
-                    .unwrap_or(rest)
-                    .iter()
-                    .all(|byte| byte.is_ascii_digit())
-        })
+    let whole = disk.name.as_bytes();
+    if name == whole || disk.holders.iter().any(|holder| holder.as_bytes() == name) {
+        return true;
+    }
+    let Some(suffix) = name.strip_prefix(whole) else {
+        return false;
+    };
+    let number = if whole.last().is_some_and(u8::is_ascii_digit) {
+        let Some(number) = suffix.strip_prefix(b"p") else {
+            return false;
+        };
+        number
+    } else {
+        suffix
+    };
+    !number.is_empty() && number.iter().all(u8::is_ascii_digit)
 }
 
 /// Whether the file at `area` lives on a rotational disk: the file's `st_dev`
@@ -20233,6 +20238,42 @@ mod tests {
         );
         // Already enabled: nothing to recommend.
         assert!(hardlockup_panic_recommendation(1, None).is_none());
+    }
+
+    #[test]
+    fn page_cluster_distinguishes_disks_from_partitions() {
+        let mut info = make_test_info();
+        let mut hdd = info.disks[0].clone();
+        hdd.disk_type = DiskType::HDD;
+        let mut ssd = info.disks[0].clone();
+        ssd.disk_type = DiskType::SSD;
+
+        for (short, long, hdd_part, ssd_part) in [
+            ("sda", "sdap", "sda12", "sdap1"),
+            ("md1", "md10", "md1p2", "md10p2"),
+        ] {
+            hdd.name = short.into();
+            ssd.name = long.into();
+            info.disks = vec![hdd.clone(), ssd.clone()];
+            // Depth zero isolates the inventory from the machine's sysfs.
+            let rotational =
+                |name: &str| device_on_a_rotational_disk(&info, name.as_bytes(), Path::new(""), 0);
+            assert_eq!(rotational(short), Some(true), "{short}");
+            assert_eq!(rotational(hdd_part), Some(true), "{hdd_part}");
+            assert_eq!(rotational(long), Some(false), "{long}");
+            assert_eq!(rotational(ssd_part), Some(false), "{ssd_part}");
+        }
+    }
+
+    #[test]
+    fn page_cluster_requires_a_partition_number_after_the_separator() {
+        let mut disk = make_test_info().disks[0].clone();
+        assert!(!disk_backs_the_device(&disk, b"nvme0n12"));
+        assert!(disk_backs_the_device(&disk, b"nvme0n1p2"));
+        disk.name = "mmcblk0".into();
+        assert!(disk_backs_the_device(&disk, b"mmcblk0p12"));
+        assert!(!disk_backs_the_device(&disk, b"mmcblk0p"));
+        assert!(!disk_backs_the_device(&disk, b"mmcblk0p1x"));
     }
 
     #[test]
