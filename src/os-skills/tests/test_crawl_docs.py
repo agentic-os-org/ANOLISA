@@ -431,6 +431,48 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             with self.subTest(case=label), contextlib.redirect_stdout(io.StringIO()):
                 self.assertIsNone(self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq"))
 
+    def test_guide_language_uses_the_first_valid_class_on_code_then_pre(self) -> None:
+        pre = mock.Mock()
+        pre.find_parent.return_value = None
+        pre.get.return_value = ["pre", "codeblock", "language-bash"]
+        code = pre.find.return_value
+        code.get.return_value = ["language-", "language-bad`", "language-c++"]
+        self.assertEqual(self.crawl_docs._fence_language(pre), "c++")
+        code.get.return_value = ["highlight"]
+        self.assertEqual(self.crawl_docs._fence_language(pre), "bash")
+        pre.find.return_value = None
+        self.assertEqual(self.crawl_docs._fence_language(pre), "bash")
+        pre.get.return_value = ["language-foo\nbar", "language-html>"]
+        self.assertEqual(self.crawl_docs._fence_language(pre), "")
+
+    def test_cached_examples_keep_their_own_fence_languages(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        html = (
+            '<div class="markdown-body">'
+            '<pre class="pre codeblock language-bash"><code>ws-ckpt --version</code></pre>'
+            '<pre class="language-text"><code class="language-json">{}</code></pre>'
+            '<pre class="language-md"><code>```\n  snippet\n```</code></pre>'
+            '<pre>plain</pre></div>'
+        )
+        content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
+        self.assertEqual(
+            content.strip(),
+            "```bash\nws-ckpt --version\n```\n\n```json\n{}\n```\n\n"
+            "````md\n```\n  snippet\n```\n````\n\n```\nplain\n```",
+        )
+
+    def test_table_pre_language_is_not_part_of_the_inline_example(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        html = (
+            '<div class="markdown-body"><table><tr><td>'
+            '<pre class="language-bash"><code>pwd</code></pre>'
+            '</td></tr></table></div>'
+        )
+        content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
+        self.assertIn("| ``` pwd ``` |", content)
+
     def test_embedded_fences_stay_inside_their_example(self) -> None:
         if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
             self.skipTest("requires markdownify")

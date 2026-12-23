@@ -289,9 +289,26 @@ def _escape_label(text: str) -> str:
     return re.sub(r"([\\\[\]`])", r"\\\1", text)
 
 
+def _fence_language(pre: Any) -> str:
+    """Prefer the code's language, falling back to the guide's pre class."""
+    # Table cells flatten newlines, so a fence label would become literal code.
+    if pre.find_parent(["td", "th"]):
+        return ""
+    for tag in (pre.find("code"), pre):
+        if tag is None:
+            continue
+        for name in tag.get("class", []):
+            if re.fullmatch(r"language-[\w.+#-]+", name):
+                return name[len("language-"):]
+    return ""
+
+
 def _convert_guide(html: str) -> str:
     """Preserve table markup and choose code fences before HTML boundaries are lost."""
-    options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
+    options = dict(
+        heading_style="ATX", bullets="-", strip=["script", "style"],
+        table_infer_header=True, code_language_callback=_fence_language,
+    )
     table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
     if "<pre" not in html and not has_labels and not table_markup:
@@ -323,12 +340,7 @@ def _convert_guide(html: str) -> str:
             if "```" not in text:
                 return super().convert_pre(el, text, *args, **kwargs)
             fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
-            language = ""
-            code = el.find("code")
-            for name in code.get("class", []) if code else []:
-                if re.fullmatch(r"language-[\w.+#-]+", name):
-                    language = name[len("language-"):]
-                    break
+            language = _fence_language(el)
             body = text.strip("\n")
             return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
 
