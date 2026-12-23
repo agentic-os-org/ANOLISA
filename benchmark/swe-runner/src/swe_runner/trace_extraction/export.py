@@ -24,7 +24,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 
-from swe_runner.trace_extraction.analysis import analyze_trace_files
+from swe_runner.trace_extraction.analysis import _usage_samples, analyze_trace_files
 from swe_runner.trace_extraction.helpers import ExtractionError, _format_metric, _mean, sanitize_path_component
 
 _DETAIL_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -133,9 +133,7 @@ def _model_summary_rows(per_trace_rows: list[dict[str, str | int]]) -> list[dict
         grouped.setdefault(str(row["model"]), []).append(row)
     summaries: list[dict[str, str | int]] = []
     for model, rows in sorted(grouped.items()):
-        inputs = [int(row["total_input_tokens"]) for row in rows]
-        outputs = [int(row["total_output_tokens"]) for row in rows]
-        totals = [input_count + output_count for input_count, output_count in zip(inputs, outputs, strict=True)]
+        steps, inputs, outputs, totals = _usage_samples(rows)
         summaries.append({
             "model": model,
             "instance_count": len({row["instance_id"] for row in rows}),
@@ -146,7 +144,7 @@ def _model_summary_rows(per_trace_rows: list[dict[str, str | int]]) -> list[dict
             "avg_input_tokens": _format_metric(_mean(inputs)),
             "avg_output_tokens": _format_metric(_mean(outputs)),
             "avg_total_tokens": _format_metric(_mean(totals)),
-            "avg_steps": _format_metric(_mean([int(row["total_steps"]) for row in rows])),
+            "avg_steps": _format_metric(_mean(steps)),
         })
     return summaries
 

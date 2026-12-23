@@ -549,6 +549,11 @@ Counts show each model's case coverage; means weight executions equally. A sessi
 multiple models stays in its reported model-combination group and is counted once. Traces
 without a recorded model use a blank model group.
 
+Both case and model summaries count each execution but exclude unreadable
+measurements from the affected statistic. Combined token totals and averages
+use only executions with both counts available. The detail CSV retains the
+original diagnostic text.
+
 Each instance has a CSV under `trace_details/`. If instance IDs map to the
 same filename, the exporter gives the unchanged ID priority and adds a
 short hash of the original ID to disambiguate other names. Use the instance ID in
