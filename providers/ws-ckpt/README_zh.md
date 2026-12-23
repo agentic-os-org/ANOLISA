@@ -49,7 +49,7 @@ AW_QODER="$(command -v qodercli)"
 或发行版本，在存放归档和 `SHA256SUMS` 的目录执行以下命令。`AW_VERSION` 填归档标明的版本。
 
 ```bash
-AW_VERSION=0.3.1
+AW_VERSION=0.3.2
 AW_PROVIDER_BUNDLE="aw-provider-ws-ckpt-$AW_VERSION-linux-$(uname -m)"
 AW_PROVIDER_BUNDLE_DIR="$PWD/$AW_PROVIDER_BUNDLE"
 AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"

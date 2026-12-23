@@ -946,12 +946,12 @@ The host owns policy readiness and propagation to each execution thread.
    tarball your application uses:
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.2.tgz
 # Optional framework adapters (install only when needed):
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.1.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.1.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.1.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.2.tgz
 ```
 
 2. Configure an absolute private state directory and socket path owned by the
