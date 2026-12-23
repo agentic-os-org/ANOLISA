@@ -3,6 +3,9 @@
 #[path = "support/daemon.rs"]
 mod support;
 
+#[path = "daemon_transport/recovery.rs"]
+mod recovery;
+
 use aw_provider::VERSION;
 use aw_provider_sec_core::{
     daemon_client::{
@@ -293,6 +296,7 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         let stop = Arc::clone(&stop);
         let connections = Arc::clone(&connections);
         let recorded = Arc::clone(&recorded);
+        let socket = sock.clone();
         let mode = Arc::clone(&mode);
         move || {
             while !stop.load(Ordering::Acquire) {
@@ -409,7 +413,16 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                     })
                     .unwrap()
                 };
-                writeln!(stream, "{resp}").unwrap();
+                if current_mode == "restart-between-scans" {
+                    // Hide the listener before the reply can trigger the next scan.
+                    let hidden = socket.with_extension("offline");
+                    fs::rename(&socket, &hidden).unwrap();
+                    writeln!(stream, "{resp}").unwrap();
+                    thread::sleep(Duration::from_millis(120));
+                    fs::rename(hidden, &socket).unwrap();
+                } else {
+                    writeln!(stream, "{resp}").unwrap();
+                }
             }
         }
     });
@@ -518,7 +531,17 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     assert_eq!(calls[0].params["redactOutput"], false);
 
     let mask = mask_request("contact SENSITIVE for delivery");
-    let result = invoke_binary_daemon(&sock, &mask);
+    // Publish the same listener after a short outage. The normal masking
+    // sequence below must still run exactly once without --wait-for-backend.
+    let hidden = dir.join("hidden.sock");
+    fs::rename(&sock, &hidden).unwrap();
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(60));
+            fs::rename(&hidden, &sock).unwrap();
+        });
+        invoke_binary_daemon(&sock, &mask)
+    });
     assert_eq!(
         result["effects"],
         json!([{"type":"replace_result","reason_code":"pii_risk",
@@ -555,7 +578,10 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         ("drop-redaction", "daemon_transport_error"),
     ] {
         *mode.lock().unwrap() = case.into();
+        let before = connections.load(Ordering::Relaxed);
         let reply = invoke_binary_daemon(&sock, &mask);
+        // Even on EOF after the request, send the redaction only once.
+        assert_eq!(connections.load(Ordering::Relaxed), before + 3);
         assert_eq!(reply["error_code"], error);
         assert!(reply.get("effects").is_none());
     }
@@ -585,6 +611,19 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         connections.load(Ordering::Relaxed),
         count_before_timeout + 1
     );
+
+    // Two 120 ms outages exhaust the shared 200 ms allowance. The value
+    // scan must not follow the serialized result and field name scans.
+    *mode.lock().unwrap() = "restart-between-scans".into();
+    recorded.lock().unwrap().clear();
+    let mut public = scan_tool_output_pii_request("public", 2000);
+    public.as_object_mut().unwrap().remove("input_digest");
+    public["event"]["tool"]["result"] = json!({"stdout":"public"});
+    let reply = invoke_binary_daemon(&sock, &support::bind_req(public));
+    assert_eq!(reply["error_code"], "daemon_transport_error", "{reply}");
+    let calls = std::mem::take(&mut *recorded.lock().unwrap());
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].params["text"], "stdout");
 
     stop.store(true, Ordering::Release);
     srv.join().unwrap();

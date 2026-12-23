@@ -13,6 +13,7 @@ mod startup;
 mod tool_pii;
 mod trace_context;
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -202,9 +203,16 @@ fn dispatch(
         return Ok(serde_json::Map::new());
     }
     remaining_budget(value, timeout, started)?;
+    let output_grace = Cell::new(Duration::from_millis(200));
     let backend_budget = || {
         if wait_for_backend {
             startup::wait(socket, remaining_budget(value, timeout, started)?)?;
+        } else if transport == Transport::Daemon && value["operation"] == "scan_tool_output" {
+            startup::wait_for_output(
+                socket,
+                remaining_budget(value, timeout, started)?,
+                &output_grace,
+            )?;
         }
         remaining_budget(value, timeout, started)
     };

@@ -165,6 +165,13 @@ request and retire the worker. A new worker needs its own binding.
 
 ## Overlap backend and Agent startup
 
+With `--transport daemon`, `scan_tool_output` waits for a missing socket
+before the first request of each scan. By default, all scans for one tool
+result share up to 200 ms of wait time within the original invocation
+deadline. If the path cannot fit in a Unix socket address, the Provider
+returns `daemon_transport_error` immediately. With `--wait-for-backend`,
+the wait can use the full remaining budget.
+
 Append `--wait-for-backend` to `transport.argv` to start `agent-sec-core` in parallel with the Agent while keeping AW readiness before protected work:
 
 ```text
@@ -172,7 +179,10 @@ aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backe
 ```
 
 - Waits only while `--socket` is absent (sharing the invoke budget; `describe`, `validate_config`, `observe_tool`, unmapped `observe` tools, plain Pi input, and empty prompts never wait).
-- In `--transport daemon`, PII operations (`scan_user_input`, `scan_tool_input`, `scan_tool_output`, `check_final_tool_output`) retry only on `scan_busy` before scan admission within the original deadline; `--transport cli` never retries.
+- With `--transport daemon`, the four PII operations (`scan_user_input`, `scan_tool_input`, `scan_tool_output`, `check_final_tool_output`) retry only if `scan_busy` confirms that the daemon rejected the request before scan admission.
+  The retry uses the original deadline and skips the socket wait.
+  The Provider does not retry after a connection failure, a lost reply or an unknown outcome.
+  With `--transport cli`, the Provider never retries.
 
 ## External backend and explicit health diagnostics
 
