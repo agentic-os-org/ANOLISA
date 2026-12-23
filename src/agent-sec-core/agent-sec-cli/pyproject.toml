@@ -55,11 +55,11 @@ agent-sec-cli = "agent_sec_cli.cli:main"
 agent-sec-daemon = "agent_sec_cli.daemon.server:main"
 
 [project.urls]
-Homepage = "https://github.com/alibaba/anolisa"
-Documentation = "https://github.com/alibaba/anolisa/tree/main/src/agent-sec-core"
-Repository = "https://github.com/alibaba/anolisa.git"
-Issues = "https://github.com/alibaba/anolisa/issues"
-Changelog = "https://github.com/alibaba/anolisa/blob/main/src/agent-sec-core/CHANGELOG.md"
+Homepage = "https://github.com/agentic-os-org/ANOLISA"
+Documentation = "https://github.com/agentic-os-org/ANOLISA/tree/main/src/agent-sec-core"
+Repository = "https://github.com/agentic-os-org/ANOLISA.git"
+Issues = "https://github.com/agentic-os-org/ANOLISA/issues"
+Changelog = "https://github.com/agentic-os-org/ANOLISA/blob/main/src/agent-sec-core/CHANGELOG.md"
 
 [tool.maturin]
 # Python source directory

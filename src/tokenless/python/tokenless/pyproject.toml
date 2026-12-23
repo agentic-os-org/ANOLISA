@@ -24,9 +24,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/alibaba/anolisa/tree/main/src/tokenless"
-Repository = "https://github.com/alibaba/anolisa.git"
-Issues = "https://github.com/alibaba/anolisa/issues"
+Homepage = "https://github.com/agentic-os-org/ANOLISA/tree/main/src/tokenless"
+Repository = "https://github.com/agentic-os-org/ANOLISA.git"
+Issues = "https://github.com/agentic-os-org/ANOLISA/issues"
 
 [tool.maturin]
 bindings = "pyo3"

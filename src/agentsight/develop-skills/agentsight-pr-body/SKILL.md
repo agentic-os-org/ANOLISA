@@ -7,7 +7,7 @@ description: 分析当前分支的全部变更，自动生成或更新 PR 标题
 
 ## 目标
 
-分析当前分支相对于 `main` 的全部变更（所有 commit，不仅是最新一条），生成或更新符合 `alibaba/anolisa` 规范的 PR 标题和正文。
+分析当前分支相对于 `main` 的全部变更（所有 commit，不仅是最新一条），生成或更新符合 `agentic-os-org/ANOLISA` 规范的 PR 标题和正文。
 
 ## 触发时自动执行
 
@@ -27,7 +27,7 @@ git diff --stat origin/main..HEAD
 git diff origin/main..HEAD
 
 # 是否已有 PR
-gh pr list --head $(git branch --show-current) --repo alibaba/anolisa --state open --json number,title,body
+gh pr list --head $(git branch --show-current) --repo agentic-os-org/ANOLISA --state open --json number,title,body
 ```
 
 ### 步骤 1.5：Code Review 自检
@@ -182,14 +182,14 @@ closes #<issue-number>
 
 1. 先创建 Issue：
 ```bash
-gh issue create --repo alibaba/anolisa \
+gh issue create --repo agentic-os-org/ANOLISA \
   --title "<从变更中提取的 issue 标题>" \
   --body "<issue 描述：背景、问题、期望>"
 ```
 2. 获取新建 Issue 编号，更新 PR body 中的 `closes #N`
 3. 创建 PR：
 ```bash
-gh pr create --repo alibaba/anolisa \
+gh pr create --repo agentic-os-org/ANOLISA \
   --title "type(sight): 描述" \
   --body "$(cat <<'EOF'
 <生成的 body，包含 closes #N>
@@ -200,7 +200,7 @@ EOF
 **选择「仅创建 PR」**：
 
 ```bash
-gh pr create --repo alibaba/anolisa \
+gh pr create --repo agentic-os-org/ANOLISA \
   --title "type(sight): 描述" \
   --body "$(cat <<'EOF'
 <生成的 body>
@@ -211,7 +211,7 @@ EOF
 **选择「更新已有 PR」**：
 
 ```bash
-gh pr edit <PR-NUMBER> --repo alibaba/anolisa \
+gh pr edit <PR-NUMBER> --repo agentic-os-org/ANOLISA \
   --title "type(sight): 描述" \
   --body "$(cat <<'EOF'
 <生成的 body>

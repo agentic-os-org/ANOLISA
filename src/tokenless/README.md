@@ -239,7 +239,7 @@ postinstall left no framework registration behind:
 ```bash
 npm install -g anolisa-tokenless
 
-curl -fsSL https://raw.githubusercontent.com/alibaba/anolisa/main/src/tokenless/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tokenless/scripts/install.sh | bash
 ```
 
 Because neither registers the component, `anolisa adapter enable` does not
@@ -295,8 +295,8 @@ Developers building from source can use:
 
 ```bash
 # Clone repo (no submodules needed)
-git clone <repo-url>
-cd Token-Less
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
+cd anolisa/src/tokenless
 
 # Full setup: build + install binaries + deploy all adapters
 make setup

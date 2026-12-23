@@ -1,6 +1,6 @@
 [Unit]
 Description=Agent memory MCP server (user %i)
-Documentation=https://github.com/alibaba/anolisa
+Documentation=https://github.com/agentic-os-org/ANOLISA
 After=default.target
 
 [Service]

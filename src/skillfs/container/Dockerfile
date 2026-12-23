@@ -70,7 +70,7 @@ FROM ${BASE_IMAGE} AS runtime
 
 ARG VERSION=unknown
 ARG REVISION=unknown
-ARG SOURCE_URL=https://github.com/alibaba/anolisa
+ARG SOURCE_URL=https://github.com/agentic-os-org/ANOLISA
 
 # fuse3 provides the fusermount3 helper and the libfuse3 runtime the fuser crate
 # links against. The rest are the exact utilities the entrypoint, preflight, and

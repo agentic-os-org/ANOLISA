@@ -52,7 +52,7 @@ ANOLISA是免费的操作系统镜像，但使用镜像时，需要支付其他�
 
 ## 核心组件简介
 
-Alibaba Cloud Linux 4 Agentic Edition（ANOLISA）包含四大核心组件：Copilot Shell、AgentSecCore、AgentSight、OS Skills，目前均已开源，开源链接[https://github.com/alibaba/anolisa](https://github.com/alibaba/anolisa)。
+Alibaba Cloud Linux 4 Agentic Edition（ANOLISA）包含四大核心组件：Copilot Shell、AgentSecCore、AgentSight、OS Skills，目前均已开源，开源链接[https://github.com/agentic-os-org/ANOLISA](https://github.com/agentic-os-org/ANOLISA)。
 
 ### **Cosh（Copilot Shell）**
 

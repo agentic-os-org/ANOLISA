@@ -101,9 +101,9 @@ hermes config set plugins.ws-ckpt.autoCheckpoint true
 
 ##### **Github 源安装：**
 
--   Skill 文件 github 链接：[https://github.com/alibaba/anolisa/blob/main/src/ws-ckpt/src/skills/ws-ckpt/SKILL.md](https://github.com/alibaba/anolisa/blob/main/src/ws-ckpt/src/skills/ws-ckpt/SKILL.md)
+-   Skill 文件 github 链接：[https://github.com/agentic-os-org/ANOLISA/blob/main/src/ws-ckpt/src/skills/ws-ckpt/SKILL.md](https://github.com/agentic-os-org/ANOLISA/blob/main/src/ws-ckpt/src/skills/ws-ckpt/SKILL.md)
     
--   对 agent 说：**“帮我安装**[**https://github.com/alibaba/anolisa/blob/main/src/ws-ckpt/src/skills/ws-ckpt/SKILL.md**](https://github.com/alibaba/anolisa/blob/main/src/ws-ckpt/src/skills/ws-ckpt/SKILL.md) **这个 skill”**
+-   对 agent 说：**“帮我安装**[**https://github.com/agentic-os-org/ANOLISA/blob/main/src/ws-ckpt/src/skills/ws-ckpt/SKILL.md**](https://github.com/agentic-os-org/ANOLISA/blob/main/src/ws-ckpt/src/skills/ws-ckpt/SKILL.md) **这个 skill”**
     
 
 **说明**

@@ -13,7 +13,7 @@ Summary:        LLM Token Optimization Toolkit - Schema/Response Compression + C
 # Tokenless and RTK are Apache-2.0; the statically linked toon-format
 # library crate is MIT.
 License:        Apache-2.0 AND MIT
-URL:            https://github.com/alibaba/anolisa
+URL:            https://github.com/agentic-os-org/ANOLISA
 Source0:        %{name}-%{version}.tar.gz
 
 # Build dependencies

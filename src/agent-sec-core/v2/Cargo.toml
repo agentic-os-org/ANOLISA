@@ -61,7 +61,7 @@ version = "1.5.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.89"
-repository = "https://github.com/alibaba/anolisa"
+repository = "https://github.com/agentic-os-org/ANOLISA"
 publish = false
 
 # Keep the daemon and its dependencies in a separate output directory so

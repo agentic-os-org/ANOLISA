@@ -69,6 +69,17 @@ hasnt() {
   pass "$3"
 }
 
+# --- Published install commands must not rely on GitHub redirects -------------
+repo="agentic-os-org/ANOLISA"
+for doc in "$DOC_EN_QUICKSTART" "$DOC_ZH_QUICKSTART" "$DOC_README_EN" "$DOC_README_ZH" "$DOC_SKILL"; do
+  has "$doc" "https://raw.githubusercontent.com/$repo/main/src/tokenless/scripts/install.sh" \
+    "$doc points to the canonical installer"
+done
+for doc in "$DOC_README_EN" "$DOC_README_ZH" "$TOKENLESS_ROOT/npm/README.md"; do
+  has "$doc" "git clone https://github.com/$repo.git anolisa" "$doc clones the canonical repository"
+  has "$doc" "cd anolisa/src/tokenless" "$doc enters the Tokenless source directory"
+done
+
 # --- QUICKSTART: curl prerequisites must match the execution path -------------
 hasnt "$DOC_EN_QUICKSTART" "One-liner, no prerequisites" "en QUICKSTART does not claim curl has no prerequisites"
 hasnt "$DOC_ZH_QUICKSTART" "无需前置依赖" "zh QUICKSTART does not claim curl has no prerequisites"
