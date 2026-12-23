@@ -372,6 +372,30 @@ def _escape_cell_pipes(text: str) -> str:
     return "".join(pieces)
 
 
+def _resolve_user_home() -> Path:
+    """Anchor HOME once so the parent and its cwd-shifted children agree.
+
+    An empty HOME resolved against the parent's working directory while the
+    child (spawned with cwd=SCRIPT_DIR) resolved it against the script
+    directory; the passwd entry keeps both processes on one cache root.
+    """
+    raw = os.environ.get("HOME", "")
+    if raw and os.path.isabs(raw):
+        return Path(raw)
+    if raw:
+        return Path(os.path.abspath(raw))
+    try:
+        import pwd
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        expanded = os.path.expanduser("~")
+        if os.path.isabs(expanded) and expanded.strip(os.sep):
+            return Path(expanded)
+        # No usable home to anchor to: never fall back to the caller's cwd.
+        uid = getattr(os, "getuid", lambda: 0)()
+        return Path(tempfile.gettempdir()) / f"anolisa-guide-{uid}"
+
+
 def _trailing_backslashes(text: str, end: int) -> int:
     """Count consecutive backslashes immediately preceding `end` in `text`."""
     cursor = end
@@ -833,7 +857,7 @@ def _resolve_default_output_dir(
     """Select the default output directory, preferring a writable/creatable user cache."""
     cache_stop_at: Optional[Path] = None
     if cache_dir is None:
-        cache_stop_at = Path(os.path.abspath(Path.home()))
+        cache_stop_at = _resolve_user_home()
         cache_dir = cache_stop_at / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
     if static_dir is None:
         static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")

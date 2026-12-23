@@ -21,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Tuple
@@ -53,7 +54,12 @@ def _resolve_user_home() -> Path:
         import pwd
         return Path(pwd.getpwuid(os.getuid()).pw_dir)
     except (ImportError, KeyError, OSError):
-        return Path(os.path.abspath("~"))
+        expanded = os.path.expanduser("~")
+        if os.path.isabs(expanded) and expanded.strip(os.sep):
+            return Path(expanded)
+        # No usable home to anchor to: never fall back to the caller's cwd.
+        uid = getattr(os, "getuid", lambda: 0)()
+        return Path(tempfile.gettempdir()) / f"anolisa-guide-{uid}"
 
 
 # 用户缓存目录
