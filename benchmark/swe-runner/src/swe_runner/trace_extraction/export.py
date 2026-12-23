@@ -15,11 +15,16 @@
 """CSV export for trace analysis results."""
 
 import csv
+import os
+import shutil
+import stat
+import tempfile
 from collections.abc import Iterable
+from contextlib import ExitStack
 from pathlib import Path
 
 from swe_runner.trace_extraction.analysis import analyze_trace_files
-from swe_runner.trace_extraction.helpers import sanitize_path_component
+from swe_runner.trace_extraction.helpers import ExtractionError, sanitize_path_component
 
 _DETAIL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("用例ID", "instance_id"),
@@ -121,12 +126,69 @@ def write_trace_analysis_csvs(
     )
 
     output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
+    try:
+        output_path.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output_path, prefix=".trace-csv-") as temp:
+            staged = Path(temp)
+            _write_csvs(staged, per_trace_rows, per_instance_rows)
+            _publish_csvs(staged, output_path)
+    except (OSError, UnicodeError) as exc:
+        raise ExtractionError(f"Could not export trace CSVs to {output_path}: {exc}") from exc
+    return output_path / "trace_details", output_path / "trace_summary.csv"
 
+
+def _publish_csvs(staged: Path, output: Path) -> None:
+    """Roll back ordinary publication failures, not crashes or concurrent exports."""
+    details = output / "trace_details"
+    metrics = output / "trace_metrics"
+    details.mkdir(exist_ok=True)
+    metrics.mkdir(exist_ok=True)
+    summary = output / "trace_summary.csv"
+    metrics_csv = metrics / "trace_metrics.csv"
+    # Keep prior files outside the auto-cleaned staging area: if restoration
+    # itself fails, never discard the remaining originals.
+    with ExitStack() as rollback:
+        backup = Path(tempfile.mkdtemp(dir=output, prefix=".trace-csv-backup-"))
+        rollback.callback(backup.rmdir)
+        for folder in (backup / details.name, backup / metrics.name):
+            folder.mkdir()
+            rollback.callback(folder.rmdir)
+
+        prior_details = [path for path in details.iterdir() if path.match("*.csv")]
+        for old in [*prior_details, summary, metrics_csv]:
+            try:
+                mode = old.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(mode) or not os.access(old, os.W_OK):
+                raise OSError(f"Not a writable regular CSV: {old}")
+            relative = old.relative_to(output)
+            replacement = staged / relative
+            if replacement.exists():
+                replacement.chmod(mode & 0o777)
+            saved = backup / relative
+            old.replace(saved)
+            rollback.callback(saved.replace, old)
+
+        for source in [
+            *(staged / details.name).iterdir(),
+            staged / metrics.name / metrics_csv.name,
+            staged / summary.name,
+        ]:
+            destination = output / source.relative_to(staged)
+            source.replace(destination)
+            rollback.callback(destination.unlink)
+        rollback.pop_all()
+    shutil.rmtree(backup)
+
+
+def _write_csvs(
+    output_path: Path,
+    per_trace_rows: list[dict[str, str | int]],
+    per_instance_rows: list[dict[str, str | int]],
+) -> None:
     detail_dir = output_path / "trace_details"
     detail_dir.mkdir(parents=True, exist_ok=True)
-    for stale_csv in detail_dir.glob("*.csv"):
-        stale_csv.unlink()
 
     grouped_trace_rows: dict[str, list[dict[str, str | int]]] = {}
     for row in per_trace_rows:
@@ -162,5 +224,3 @@ def write_trace_analysis_csvs(
         )
         writer.writeheader()
         writer.writerows(_localized_row(row, _METRIC_COLUMNS) for row in per_trace_rows)
-
-    return detail_dir, per_instance_csv
