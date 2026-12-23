@@ -613,6 +613,17 @@ def test_unreadable_log_does_not_discard_valid_reply(runner: Any, value: str, sa
     assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
 
 
+@pytest.mark.parametrize("argument", ["9" * 5000, "[" * 5000 + "]" * 5000])
+def test_bad_encoded_arguments_do_not_drop_valid_calls(runner: Any, argument: str) -> None:
+    reply = {"meta": {"toolCalls": [
+        {"name": "exec", "arguments": argument},
+        {"name": "exec", "arguments": {"command": "printf valid"}},
+    ]}}
+    result, _ = _run_loop(runner, [(0, json.dumps(reply), ""), _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf valid"]
+
+
 def test_log_metadata_does_not_hide_commands_or_session(runner: Any) -> None:
     warning = '{"level":"warn","meta":{"retry":1},"message":"retrying"}'
     _, reply, _ = _reply("```bash\nprintf done\n```")
