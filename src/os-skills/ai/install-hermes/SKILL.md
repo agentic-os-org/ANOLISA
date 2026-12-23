@@ -147,6 +147,8 @@ hermes          # 启动对话，确认 banner 显示正确模型
 | WhatsApp | 无需密钥（扫码） | WhatsApp Web 桥接 | `hermes gateway setup` |
 | Signal | 无需密钥 | Signal 桥接 | `hermes gateway setup` |
 
+> 安装脚本的网关启动检测会识别钉钉（`DINGTALK_CLIENT_ID`/`DINGTALK_CLIENT_SECRET`）、飞书（`FEISHU_APP_ID`/`FEISHU_APP_SECRET`）和企微（`WECOM_BOT_ID`/`WECOM_SECRET`）凭据，与 Telegram/Discord/Slack/WhatsApp 一样提示启动网关。
+
 ### Step 2: 收集凭证
 
 **中国平台凭证收集清单**：
