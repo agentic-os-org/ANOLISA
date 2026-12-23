@@ -1554,6 +1554,59 @@ def test_resume_does_not_relabel_completed_work(tmp_path, monkeypatch, change, r
     assert json.loads((out / "batch_summary.json").read_text())["avg_score"] == 0.85
 
 
+@pytest.mark.parametrize("by_id", [False, True])
+def test_resume_matches_the_selected_grader(tmp_path: Path, by_id: bool) -> None:
+    task = _make_task_dir(tmp_path / "tasks", "alias", "T001")
+    local = task / "grader.py"
+    local.write_text("credit = 0.5\n", encoding="utf-8")
+    selected = local
+    if by_id:
+        selected = task.parent / "T001" / "grader.py"
+        selected.parent.mkdir()
+        selected.write_text("credit = 1.0\n", encoding="utf-8")
+
+    def metadata() -> dict[str, dict[str, object]]:
+        return batch_runner._collect_task_inputs([str(task)])[2]
+
+    original = selected.read_bytes()
+    error = _trial_entry("T001", 2, score=0.0, passed=False, error="timeout")
+    checkpoint = Path(
+        batch_resume.write_batch_checkpoint(
+            tmp_path,
+            [_trial_entry("T001", 1), error],
+            task_meta=metadata(),
+            trials_per_task=2,
+            chunk_size=1,
+            n_chunks=1,
+        )
+    )
+    saved = checkpoint.read_bytes()
+
+    def pending() -> list[int]:
+        return batch_resume.load_resume_state(
+            tmp_path, ["T001"], 2, task_meta=metadata(), retry_failed=True
+        )[1]["T001"]
+
+    if by_id:
+        local.write_text("credit = 0.25\n", encoding="utf-8")
+    assert pending() == [2]
+    selected.write_text("credit = 0.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"T001.*grader\.py"):
+        pending()
+    selected.unlink()
+    with pytest.raises(ValueError, match=r"T001.*grader\.py"):
+        pending()
+    assert checkpoint.read_bytes() == saved
+
+    selected.write_bytes(original)
+    assert pending() == [2]
+    legacy = json.loads(saved)
+    legacy.pop("task_grader_sha256")
+    checkpoint.write_text(json.dumps(legacy), encoding="utf-8")
+    selected.write_text("credit = 0.75\n", encoding="utf-8")
+    assert pending() == [2]
+
+
 def test_changed_definition_can_replace_discarded_errors_only(tmp_path):
     task = _make_task_dir(tmp_path / "tasks", "T001", "T001")
     _, _, original = batch_runner._collect_task_inputs([str(task)])
