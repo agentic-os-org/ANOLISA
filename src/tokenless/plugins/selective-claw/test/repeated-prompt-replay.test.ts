@@ -121,3 +121,50 @@ it("does not collapse different prompt text on a timestamp tie", async () => {
   expect(archived).toHaveLength(5);
   expect(archived[4].content).toBe("Who is reviewing the release?");
 });
+
+
+it.each(["prefix", "suffix"] as const)("does not re-import a re-stamped %s with a new turn", async (windowKind) => {
+  const archived = windowKind === "prefix" ? initial.slice(0, 2) : initial;
+  await engine.bootstrap({ sessionId: "s", messages: archived });
+  const before = engine.getStore().getMessages("s");
+  const window = windowKind === "prefix" ? archived : archived.slice(2);
+  const replay = window.map(message => ({ ...message, timestamp: message.timestamp! + 500_000 }));
+  const newTurn: AgentMessage[] = [
+    { role: "user", content: "Run the next checks.", timestamp: firstTime + 600_000 },
+    { role: "assistant", content: "Checks passed.", timestamp: firstTime + 600_001 },
+  ];
+  const delivery = [...replay, ...newTurn];
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.slice(0, before.length)).toEqual(before);
+  expect(rows.map(row => row.turnSeq)).toEqual(windowKind === "prefix"
+    ? [1, 1, 2, 2] : [1, 1, 2, 2, 3, 3]);
+  expect(rows.slice(-2).map(row => JSON.parse(row.rawMessage!))).toEqual(newTurn);
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  expect(engine.getStore().getMessages("s")).toEqual(rows);
+});
+
+it("retains a repeated prompt at the boundary after a complete re-stamped turn", async () => {
+  await engine.bootstrap({ sessionId: "s", messages: initial });
+  const first = initial.slice(0, 2).map(message => ({ ...message, timestamp: message.timestamp! + 500_000 }));
+  const repeat: AgentMessage[] = [
+    { ...initial[2], timestamp: firstTime + 600_000 },
+    { role: "assistant", content: "New checks passed.", timestamp: firstTime + 600_001 },
+  ];
+  const delivery = [...first, ...repeat];
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.map(row => row.turnSeq)).toEqual([1, 1, 2, 2, 3, 3]);
+  expect(rows.slice(-2).map(row => JSON.parse(row.rawMessage!))).toEqual(repeat);
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  expect(engine.getStore().getMessages("s")).toEqual(rows);
+});
+
+it("continues an unfinished re-stamped prompt without duplicating it", async () => {
+  await engine.bootstrap({ sessionId: "s", messages: [initial[0]] });
+  const answer: AgentMessage = { role: "assistant", content: "Ready.", timestamp: nextTime + 1 };
+  await engine.afterTurn({ sessionId: "s", messages: [{ ...initial[0], timestamp: nextTime }, answer] });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.map(row => row.turnSeq)).toEqual([1, 1]);
+  expect(rows.map(row => row.content)).toEqual([prompt, "Ready."]);
+});
