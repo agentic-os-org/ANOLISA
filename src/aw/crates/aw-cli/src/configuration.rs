@@ -31,6 +31,24 @@ pub fn from_bytes(
     bytes: Vec<u8>,
     binding: Option<&Path>,
 ) -> crate::cli::Result<Loaded> {
+    expand(config, bytes, Binding::Selectable(binding), |path| {
+        crate::cli::read_file(path, aw_config::MAX_DOCUMENT_BYTES)
+    })
+}
+
+/// Only the primary policy accepts an explicit binding override.
+pub(crate) enum Binding<'a> {
+    Selectable(Option<&'a Path>),
+    Baseline,
+}
+
+/// Resolve the deployment for this input, preserving full configuration bytes.
+pub(crate) fn expand(
+    config: &Path,
+    bytes: Vec<u8>,
+    binding: Binding<'_>,
+    read_binding: fn(&Path) -> crate::cli::Result<Vec<u8>>,
+) -> crate::cli::Result<Loaded> {
     let value = aw_config::parse_value(&bytes)?;
     if value["apiVersion"] != "aw/v1alpha2" {
         aw_config::Validator::new()?.parse(&bytes)?;
@@ -42,19 +60,22 @@ pub fn from_bytes(
         });
     }
     let policy = ShortPolicy::parse(&bytes)?;
+    let (binding, recovery) = match binding {
+        Binding::Selectable(path) => (path, "pass --binding explicitly"),
+        Binding::Baseline => (None, "compare against an expanded aw/v1alpha1 baseline"),
+    };
     let binding_path = binding.map_or_else(|| default_binding(config), Path::to_path_buf);
-    let binding_bytes = crate::cli::read_file(&binding_path, aw_config::MAX_DOCUMENT_BYTES)
-        .map_err(|error| {
-            format!(
-                "short policy requires deployment binding {}: {error}",
-                binding_path.display()
-            )
-        })?;
+    let binding_bytes = read_binding(&binding_path).map_err(|error| {
+        format!(
+            "short policy requires deployment binding {}: {error}",
+            binding_path.display()
+        )
+    })?;
     let deployment = Deployment::parse(&binding_bytes)?;
     if let (None, Some(expected)) = (binding, deployment.policy_file()) {
         if config.file_name().and_then(|name| name.to_str()) != Some(expected) {
             return Err(format!(
-                "default deployment binding {} belongs to {expected:?}. Initialize a matching binding for {} or pass --binding explicitly.",
+                "default deployment binding {} belongs to {expected:?}. Initialize a matching binding for {} or {recovery}.",
                 binding_path.display(), config.display()
             ).into());
         }

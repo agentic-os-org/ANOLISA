@@ -155,8 +155,8 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | 参数 | 必填 / 默认值 | 含义 |
 | --- | --- | --- |
 | `--config FILE` | 必填 | 待校验配置（支持相对路径） |
-| `--against BASELINE_FILE` | 可选 | 校验变更是否属于允许的纯策略更新范围 |
-| `--binding FILE` | 可选（默认同目录 `.deployment.json`） | `aw/v1alpha2` 展开用绑定文件 |
+| `--against BASELINE_FILE` | 可选 | 校验策略更新范围。`aw/v1alpha2` 基线使用自身同目录下的 `<stem>.deployment.json`。也可使用已展开的 `aw/v1alpha1` 基线。 |
+| `--binding FILE` | 可选（默认同目录 `<stem>.deployment.json`） | 仅为 `aw/v1alpha2` 候选配置（`--config`）指定部署绑定。`--config`、`--against` 和所有部署绑定均须使用普通文件或指向普通文件的符号链接。 |
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
 每个目标在全部已启用事件中最多选择 **64 个已启用步骤**（已禁用的事件/步骤及被工具选择器排除的步骤不计入）。

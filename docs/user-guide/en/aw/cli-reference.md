@@ -155,8 +155,8 @@ Generator targets Qoder and OpenClaw; configure other Agents using [Agent guides
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
 | `--config FILE` | Required | Candidate configuration (relative paths accepted) |
-| `--against BASELINE_FILE` | Optional | Verify changes stay within allowed policy-only update scope |
-| `--binding FILE` | Optional (sibling `.deployment.json`) | Target and Provider binding for `aw/v1alpha2` |
+| `--against BASELINE_FILE` | Optional | Check the policy update scope. An `aw/v1alpha2` baseline uses its own sibling `<stem>.deployment.json`. You can also use an expanded `aw/v1alpha1` baseline. |
+| `--binding FILE` | Optional (sibling `<stem>.deployment.json`) | Deployment binding for the `aw/v1alpha2` candidate (`--config`) only. Use regular files or symlinks to regular files for `--config`, `--against` and all deployment bindings. |
 | Shared output options | Optional | See [Output options](#output-options) |
 
 Each target may select at most **64 enabled steps** across all enabled events (disabled events/steps and steps excluded by tool selectors do not count).
