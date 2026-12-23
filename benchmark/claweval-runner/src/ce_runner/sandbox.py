@@ -282,7 +282,10 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
 
     # Save the full snapshot as JSON for grader
     snapshot_json_path = snapshot_dir / "env_snapshot.json"
-    _atomic_write_json(snapshot_json_path, snapshot)
+    # Each attempt has its own capture directory, even for the same trial.
+    _atomic_write_json(
+        snapshot_json_path, {**snapshot, "env_snapshot_id": snapshot_dir.name}
+    )
 
     # Also save binary files (screenshots, etc.) without clobbering env_snapshot.json
     # or duplicate basenames from distinct sandbox directories.

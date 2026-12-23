@@ -358,6 +358,13 @@ contain the command results. If the snapshot or a declared command record
 is missing, grading stops before replacing the trace. A completed check
 that reports missing agent output still counts toward the grade.
 
+When a sandbox trial is first graded, `trace_start.env_snapshot_id`
+records the capture directory name. Use the `env_snapshot.json` from that
+directory, even if another attempt has the same trial number. The ID travels
+with the snapshot when you copy it. A missing or different ID stops regrading
+before the trace is replaced. Older graded traces without an ID still require
+you to check the attempt manually.
+
 For literal paths in `env_snapshot_files`, pass the same trial's snapshot
 even when there are no commands. Each such path needs a `file:` record.
 An absent record stops regrading before the trace is replaced. A read
