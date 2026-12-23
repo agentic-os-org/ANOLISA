@@ -439,11 +439,11 @@ def _strip_trailing_shell_comment(line: str) -> str:
     return line
 
 
-def _find_unquoted_heredoc(line: str) -> tuple[str, str, str] | None:
+def _find_unquoted_heredoc(line: str) -> tuple[str, str, str, bool] | None:
     """Locate the first <<MARK / <<'MARK' / <<"MARK" / <<-MARK operator outside quotes.
 
-    Returns (marker, before, after) — the text before and after the
-    operator — or None when the line has no unquoted heredoc operator. An
+    Returns (marker, before, after, strip_tabs) or None when the line
+    has no unquoted heredoc operator. Only <<- strips leading tabs. An
     operator inside a quoted string (echo "<<'EOF'") is data, not a
     heredoc: matching it would swallow the following commands as body.
     """
@@ -462,7 +462,7 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str] | None:
                     quote = None
         if quote is None:
             marker = m.group(2) or m.group(3) or m.group(4)
-            return marker, line[: m.start()], line[m.end():]
+            return marker, line[: m.start()], line[m.end() :], m.group(1) == "-"
     return None
 
 
@@ -1446,12 +1446,11 @@ class OpenClawExternalAgent(BaseAgent):
             # captured the target file as literally ">", and the other
             # forms let every body line leak into the steps as a
             # standalone command.
-            marker: str | None = None
             target_file: str | None = None
             cmd_text: str | None = None
             heredoc = _find_unquoted_heredoc(line)
             if heredoc:
-                marker, before, after = heredoc
+                marker, before, after, strip_tabs = heredoc
                 m = re.match(r"\s*(>>?)\s*(\S+)\s*$", after)
                 if m:
                     # "<cmd> <<'MARK' > file" / ">> file"  (redirect after)
@@ -1487,7 +1486,6 @@ class OpenClawExternalAgent(BaseAgent):
                             if args:
                                 target_file = args[-1]
 
-            if marker:
                 if target_file:
                     label = f"Write {target_file} with heredoc:"
                 else:
@@ -1498,11 +1496,12 @@ class OpenClawExternalAgent(BaseAgent):
                 i += 1
                 body_lines: list[str] = []
                 while i < len(lines):
-                    if lines[i].strip() == marker:
-                        i += 1
-                        break
-                    body_lines.append(lines[i])
+                    # Spaces and trailing tabs are significant even with <<-.
+                    body_line = lines[i].lstrip("\t") if strip_tabs else lines[i]
                     i += 1
+                    if body_line == marker:
+                        break
+                    body_lines.append(body_line)
                 body = "\n".join(body_lines)
                 if len(body) > OpenClawExternalAgent._MAX_HEREDOC_BODY_CHARS:
                     body = (
