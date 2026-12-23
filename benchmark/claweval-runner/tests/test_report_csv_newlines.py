@@ -276,6 +276,10 @@ class TestReportCsvNewlines(unittest.TestCase):
         args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
         for field, stale in (
             ("tasks", 2),
+            ("trials_per_task", True),
+            ("trials_per_task", 0),
+            ("trials_per_task", -1),
+            ("trials_per_task", "2"),
             ("trials_per_task", 3),
             ("pass_at_2", 0),
             ("pass_hat_2", 1),
