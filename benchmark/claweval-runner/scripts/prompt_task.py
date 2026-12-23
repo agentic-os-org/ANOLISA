@@ -86,7 +86,7 @@ def _parse_assistant_response(session_file: str) -> str:
     """Extract the last assistant text from the latest OpenClaw turn."""
     def reply(msg: dict) -> str | None:
         # A reused session can end before this prompt has an answer.
-        if msg["role"] == "user":
+        if msg["role"] == "user" or session_order.failed_stop_reason(msg):
             return ""
         return session_order.message_text(msg)
 

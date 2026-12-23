@@ -181,6 +181,12 @@ message stops the trial with `dialogue_reply_missing`. The runner checks
 the first turn and each follow-up, including the last allowed round.
 It skips grading so `--retry-failed` can rerun the trial.
 
+If the latest assistant reply in the transcript ends with `stopReason`
+`error` or `aborted`, the live dialogue stops before another simulated
+user turn. Retry the trial on `dialogue_turn_error` or `dialogue_turn_aborted`.
+`scripts/prompt_task.py` reports no response for that turn. A later
+successful reply already in the transcript still counts.
+
 For C tasks, `trace_end.user_agent_rounds` counts replies sent to OpenClaw.
 `user_agent_max_rounds` records the configured limit (default 8), and
 `user_agent_done` is true only when the simulated user explicitly ends the
