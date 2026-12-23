@@ -117,6 +117,18 @@ def build_env(
         build_dir.mkdir()
     elif build_dir_mode == "missing":
         pass
+    elif build_dir_mode == "unreadable_makefile":
+        build_dir.mkdir()
+        makefile = build_dir / "Makefile"
+        makefile.write_text("# stub kernel build tree\n")
+        makefile.chmod(0o000)
+    elif build_dir_mode == "unreadable_dir":
+        build_dir.mkdir()
+        (build_dir / "Makefile").write_text("# stub kernel build tree\n")
+        build_dir.chmod(0o000)
+    elif build_dir_mode == "broken_makefile_symlink":
+        build_dir.mkdir()
+        (build_dir / "Makefile").symlink_to(root / "usr" / "src" / "missing-Kbuild")
     else:
         raise ValueError(f"unsupported build_dir_mode: {build_dir_mode}")
 
@@ -303,6 +315,48 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, output)
         self.assertIn("Makefile", output)
         self.assertNotIn("Setup Complete", output)
+
+    @unittest.skipIf(
+        os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "Requires non-root POSIX permissions",
+    )
+    def test_unreadable_build_makefile_fails_setup(self) -> None:
+        """A mode-000 Kbuild Makefile must abort instead of reporting success."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash, build_dir_mode="unreadable_makefile")
+            os.chmod(root / "lib" / "modules" / KERNEL_VER / "build" / "Makefile", 0o644)
+
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Makefile is not readable", proc.stderr)
+        self.assertNotIn("Setup Complete", proc.stdout)
+        self.assertNotIn("environment is ready", proc.stdout)
+
+    @unittest.skipIf(
+        os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "Requires non-root POSIX permissions",
+    )
+    def test_unreadable_build_directory_fails_setup(self) -> None:
+        """A build directory this process cannot search must abort."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash, build_dir_mode="unreadable_dir")
+            os.chmod(root / "lib" / "modules" / KERNEL_VER / "build", 0o755)
+
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("not accessible", proc.stderr)
+        self.assertNotIn("Setup Complete", proc.stdout)
+
+    def test_broken_build_makefile_symlink_fails_setup(self) -> None:
+        """A dangling Makefile symlink must be named instead of reported as success."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp), with_gcc=True, bash=self.bash, build_dir_mode="broken_makefile_symlink"
+            )
+
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Makefile symlink is broken", proc.stderr)
+        self.assertNotIn("Setup Complete", proc.stdout)
 
     def test_missing_build_directory_fails_setup(self) -> None:
         """A missing build directory must fail setup cleanly."""

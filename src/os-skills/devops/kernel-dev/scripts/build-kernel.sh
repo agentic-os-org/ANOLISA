@@ -297,7 +297,8 @@ prepare_upstream_source() (
     local tarball="$PWD/$name.tar.xz" src_dir="$PWD/$name"
     local stage
 
-    if [ -s "$tarball" ] && [ -f "$src_dir/Makefile" ]; then
+    if [ -s "$tarball" ] && [ -d "$src_dir" ] && [ -r "$src_dir" ] && [ -x "$src_dir" ] \
+       && [ -f "$src_dir/Makefile" ] && [ -r "$src_dir/Makefile" ]; then
         success "Source directory exists: $src_dir"
         return 0
     fi
@@ -318,7 +319,8 @@ prepare_upstream_source() (
         success "Source tarball exists: $tarball"
     fi
 
-    if [ -d "$src_dir" ] && [ ! -f "$src_dir/Makefile" ]; then
+    if [ -d "$src_dir" ] && { [ ! -r "$src_dir" ] || [ ! -x "$src_dir" ] \
+       || [ ! -f "$src_dir/Makefile" ] || [ ! -r "$src_dir/Makefile" ]; }; then
         warn "Incomplete source directory: $src_dir; re-extracting"
         mv -T -- "$src_dir" "$stage/incomplete" || exit 1
     fi

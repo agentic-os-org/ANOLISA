@@ -108,5 +108,35 @@ class BuildKernelSourceCacheTest(unittest.TestCase):
             self.assertEqual(logs.read_text(encoding="utf-8").splitlines(), ["wget", "tar"])
 
 
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0,
+        "requires non-root POSIX permissions",
+    )
+    def test_unreadable_cached_makefile_is_reextracted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            work.mkdir()
+            (work / "linux-6.13.4.tar.xz").write_text("complete-archive", encoding="utf-8")
+            source = work / "linux-6.13.4"
+            source.mkdir()
+            makefile = source / "Makefile"
+            makefile.write_text("VERSION = 6\n", encoding="utf-8")
+            (source / "stale").write_text("old", encoding="utf-8")
+            logs = root / "calls.log"
+            makefile.chmod(0)
+            try:
+                result = self._run_prepare(work, logs)
+            finally:
+                if makefile.exists():
+                    makefile.chmod(0o644)
+                source.chmod(0o755)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((source / "Makefile").is_file())
+            self.assertTrue((source / "extracted").is_file())
+            self.assertFalse((source / "stale").exists())
+            self.assertEqual(logs.read_text(encoding="utf-8").splitlines(), ["tar"])
+
+
 if __name__ == "__main__":
     unittest.main()
