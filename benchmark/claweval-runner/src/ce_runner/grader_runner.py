@@ -97,6 +97,33 @@ def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
             ended = True
 
 
+def _bind_env_snapshot(events: list[dict], snapshot: dict | None) -> dict | None:
+    """Keep the runner's capture ID across regrades, outside task evidence."""
+    capture = None
+    if isinstance(snapshot, dict) and "env_snapshot_id" in snapshot:
+        snapshot = snapshot.copy()
+        capture = snapshot.pop("env_snapshot_id")
+        if not isinstance(capture, str) or not capture:
+            raise ValueError("Invalid capture ID in --env-snapshot")
+
+    # The pinned reader drops extra fields, so use the original trace header.
+    header = next(
+        (e for e in events if isinstance(e, dict) and e.get("type") == "trace_start"),
+        None,
+    )
+    if header is None:
+        return snapshot
+    if "env_snapshot_id" in header:
+        if header["env_snapshot_id"] != capture:
+            raise ValueError("Pass this trial's matching capture with --env-snapshot")
+    elif capture and not any(
+        isinstance(e, dict) and e.get("type") == "grading_result" for e in events
+    ):
+        # Do not infer provenance for an already graded legacy trace.
+        header["env_snapshot_id"] = capture
+    return snapshot
+
+
 def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> None:
     """Check the trial inputs independently of the reported command outcomes."""
     entries = snapshot if isinstance(snapshot, dict) else {}
@@ -268,6 +295,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
         raise _TraceChanged()
 
     _validate_single_trial(_existing, start.trace_id)
+    env_snapshot_data = _bind_env_snapshot(_existing, env_snapshot_data)
 
     # Standalone regrades need the same evidence as the original conversion.
     for action in getattr(task, "expected_actions", ()):

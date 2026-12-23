@@ -995,3 +995,70 @@ def test_missing_required_audit_stops_regrade_before_judge(
     assert grader_env.judge_inits == []
     assert len(grader_env.grade_calls) == 1
     assert sample_trace.read_bytes() == saved
+
+
+def test_retry_regrade_requires_its_own_snapshot(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ce_runner.sandbox import save_env_snapshot
+
+    grader_env.task.env_snapshot_commands = ["verify"]
+
+    def capture(attempt, stdout):
+        path = sample_trace.with_name(f"T001_t1_{attempt}.jsonl")
+        data = {"cmd:verify": {"stdout": stdout}}
+        return Path(save_env_snapshot(data, str(path), "T001"))
+
+    def grade(snapshot):
+        argv = [
+            "grader_runner.py",
+            "--trace",
+            str(sample_trace),
+            "--task-yaml",
+            "task.yaml",
+            "--env-snapshot",
+            str(snapshot),
+            "--judge-model",
+            "test",
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        grader_env.module.main()
+
+    earlier = capture("aabbccdd", "recovered")
+    retry = capture("11223344", "missing")
+    grade(retry)
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+    grader_env.judge_inits.clear()
+
+    with pytest.raises(ValueError, match="--env-snapshot"):
+        grade(earlier)
+    assert not grader_env.grade_calls
+    assert not grader_env.judge_inits
+    assert sample_trace.read_bytes() == saved
+    assert json.loads(saved.splitlines()[0])["env_snapshot_id"] == retry.parent.name
+    assert str(retry.parent.parent).encode() not in saved
+
+    unmarked = {"cmd:verify": {"stdout": "recovered"}}
+    with pytest.raises(ValueError, match="--env-snapshot"):
+        grader_env.module.grade_trace(
+            str(sample_trace), "task.yaml", env_snapshot_data=unmarked
+        )
+    assert sample_trace.read_bytes() == saved
+
+    moved = retry.rename(sample_trace.with_name("moved.json"))
+    grade(moved)
+    assert grader_env.grade_calls[0]["env_snapshot"] == {
+        "cmd:verify": {"stdout": "missing"}
+    }
+
+
+def test_regrade_does_not_guess_legacy_snapshot_id(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml")
+    grade(str(sample_trace), "task.yaml", env_snapshot_data={"env_snapshot_id": "new"})
+    assert "env_snapshot_id" not in json.loads(
+        sample_trace.read_bytes().splitlines()[0]
+    )
