@@ -384,7 +384,7 @@ def _command_from_tool_entry(entry: Any) -> str | None:
     if isinstance(raw_args, str):
         try:
             raw_args = json.loads(raw_args)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return None
     if not isinstance(raw_args, dict):
         return None
