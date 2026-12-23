@@ -215,6 +215,66 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
   per-reply Tasks, but rejects result replacement routes because public
   middleware cannot guard all native delivery channels.
 
+### Use the optional AgentSight v3 writer in QwenPaw
+
+The candidate requires Linux x86-64 and matching core and QwenPaw adapter
+wheels. The host must own reply dispatch and the session keys. For the
+16-byte registry table, use [the registry procedure](#attribute-native-tool-threads).
+
+1. Before startup, register one carrier with the QwenPaw plugin. Use your
+   AW `instance` and the native plugin `api`. The configuration factory
+   `QwenPawPlugin.from_config` also accepts `tid_carrier`.
+
+```python
+from aw_sdk_qwenpaw import QwenPawPlugin
+from aw_sdk_qwenpaw.sight import SightCarrier
+
+carrier = SightCarrier()
+plugin = QwenPawPlugin(instance, tid_carrier=carrier)
+plugin.register(api)
+```
+
+2. After registration, [map the v3 table](native-sdk.md#publish-an-agentsight-v3-digest).
+   Attach the resulting `writer` once. Wait for the matching policy before
+   dispatch. The trusted host supplies the original key for this session
+   lifetime and the expected native session ID. Implement `consume_reply`
+   to start, consume and close one reply inside the context.
+
+```python
+carrier.attach(writer)
+
+async def dispatch(native_id, session_key):
+    with carrier.request(native_id, session_key):
+        await consume_reply()
+```
+
+3. Check that each tool step publishes the expected digest on the executing
+   thread. A mismatched ID or missing active AW Scope blocks tool entry.
+   The carrier restores the previous marker at suspension, return or failure.
+   If a suspended coroutine loses its Scope, the carrier unwinds it under
+   the original key. If the Scope expires between chunks, the carrier
+   closes the stream under the same key. Its `finally` block can await
+   cleanup. New calls and each subsequent pull require a valid Scope.
+   Let cancellation and other termination signals propagate after cleanup.
+   The carrier preserves child failures in an `asyncio.TaskGroup`.
+   It covers wrapped tool bodies, child Tasks and work submitted via
+   `asyncio.to_thread` and `loop.run_in_executor`.
+4. For a synchronous callback or direct thread pool submission, call
+   `capture` inside the tool. Supply your event loop, pool and callbacks.
+   Wait for both callbacks before the tool returns. Independent submissions
+   without this wrapper have no automatic attribution.
+
+```python
+loop.call_soon(carrier.capture(complete), result)
+job = pool.submit(carrier.capture(read_file), path)
+data = await asyncio.wrap_future(job)
+```
+
+Drain all work before plugin shutdown. Shutdown closes the writer. Retire
+the worker on restore failure or replacement of the AW instance. Restart
+without the carrier to disable this integration. Verify access decisions
+separately with the policy service.
+
 ### Attribute native tool threads
 
 Enable the

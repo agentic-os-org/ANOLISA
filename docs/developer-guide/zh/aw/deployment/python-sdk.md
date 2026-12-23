@@ -175,6 +175,55 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
   已获策略的请求可继续执行未命中工具并隐藏未核验的受保护结果；后台控制器恢复连接后新请求自动恢复。
   直接 `QwenPawPlugin(instance)` 支持 `native_fallback` 与单回复 Task，但因公开中间件无法覆盖全部原生交付通道而拒绝结果替换路由。
 
+### 在 QwenPaw 中使用可选的 AgentSight v3 写入器
+
+此候选功能需要 Linux x86-64 和版本匹配的核心及 QwenPaw 适配包。
+宿主必须控制回复派发和会话键。使用 16 字节注册表时，请按[原生工具线程归属](#发布原生工具线程归属)操作。
+
+1. 启动前，使用 AW 实例 `instance` 和原生插件 `api` 注册一个载体。
+   配置工厂 `QwenPawPlugin.from_config` 也接受 `tid_carrier`。
+
+```python
+from aw_sdk_qwenpaw import QwenPawPlugin
+from aw_sdk_qwenpaw.sight import SightCarrier
+
+carrier = SightCarrier()
+plugin = QwenPawPlugin(instance, tid_carrier=carrier)
+plugin.register(api)
+```
+
+2. 完成实例登记后，[映射 v3 线程表](native-sdk.md#发布-agentsight-v3-身份摘要)。
+   将得到的 `writer` 绑定一次。等待匹配的策略生效后再派发。
+   可信宿主提供本次会话生命周期的原始键和预期的原生会话 ID。
+   在 `consume_reply` 内启动、消费并关闭一次回复。所有步骤都须在下列上下文内完成。
+
+```python
+carrier.attach(writer)
+
+async def dispatch(native_id, session_key):
+    with carrier.request(native_id, session_key):
+        await consume_reply()
+```
+
+3. 确认每个工具步骤在执行线程发布预期摘要。会话 ID 不匹配或缺少有效 AW Scope 时拒绝进入工具。
+   挂起、返回或异常退出时恢复原标记。如果协程在挂起时失去 Scope，载体用原会话键
+   驱动协程退出。如果在两次输出之间失去 Scope，载体用原会话键关闭流。
+   `finally` 块可以等待异步清理。新工具调用和后续读取仍需有效的 Scope。
+   清理后应继续传递取消和其他退出信号。载体保留 `asyncio.TaskGroup` 中的子任务异常。
+   载体覆盖已包装的工具体、子 Task、
+   `asyncio.to_thread` 和 `loop.run_in_executor` 提交的任务。
+4. 同步回调和直接提交给线程池的任务需要在工具内调用 `capture`。
+   使用应用的事件循环、线程池和回调。工具返回前等待两个回调完成。直接提交未包装的回调无法自动归属。
+
+```python
+loop.call_soon(carrier.capture(complete), result)
+job = pool.submit(carrier.capture(read_file), path)
+data = await asyncio.wrap_future(job)
+```
+
+关闭插件前先排空所有任务。插件关闭时会关闭写入器。恢复标记失败或 AW 实例更换时停用相关工作进程。
+如需停用，移除载体后重启应用。访问判权需另行与策略服务联验。
+
 ### 发布原生工具线程归属
 
 先启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，如果消费者使用宿主机 ID，请让受信任的 Linux 应用运行在宿主机 PID 命名空间。
