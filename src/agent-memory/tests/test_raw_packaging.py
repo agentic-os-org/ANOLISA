@@ -60,6 +60,11 @@ class RawPackaging(unittest.TestCase):
         result = subprocess.run(
             [
                 sys.executable,
+                # Catch implicit encodings in package.py even on UTF-8 hosts.
+                "-X",
+                "warn_default_encoding",
+                "-W",
+                "error::EncodingWarning:__main__",
                 str(PACKAGER),
                 "--source-dir",
                 str(self.source),
@@ -126,10 +131,9 @@ class RawPackaging(unittest.TestCase):
                 mcp_path = "share/anolisa/mcp-servers/agent-memory.json"
                 mcp = json.loads(files[mcp_path])
                 self.assertEqual(mcp["command"], "{bindir}/agent-memory")
-                self.assertEqual(
-                    json.loads((self.source / "config/mcp-server.json").read_text())["command"],
-                    "/usr/bin/agent-memory",
-                )
+                source_mcp = json.loads((self.source / "config/mcp-server.json").read_bytes())
+                self.assertEqual(source_mcp["command"], "/usr/bin/agent-memory")
+                self.assertEqual(mcp["description"], source_mcp["description"])
                 mcp_mapping = next(
                     item for item in contract["component"]["layout"]["files"]
                     if item.get("source") == mcp_path
