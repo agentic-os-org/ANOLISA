@@ -28,6 +28,7 @@ pub trait ScannerProvider: Send + Sync {
     /// `model` is the caller's optional L2 backend override after blank
     /// trimming; `None` selects the preset's built-in backend. It is part of
     /// the cache identity because a different backend is a different scanner.
+    /// A request-specific service origin must not reuse or populate the default cache.
     ///
     /// # Errors
     ///
@@ -37,6 +38,7 @@ pub trait ScannerProvider: Send + Sync {
         &self,
         mode: ScanMode,
         model: Option<&str>,
+        base_url: Option<&str>,
     ) -> Result<Arc<PromptScanner>, ScannerError>;
 }
 
@@ -80,8 +82,16 @@ impl ScannerProvider for CachingScannerProvider {
         &self,
         mode: ScanMode,
         model: Option<&str>,
+        base_url: Option<&str>,
     ) -> Result<Arc<PromptScanner>, ScannerError> {
         let canonical_model = canonical_cache_model(mode, model)?;
+        // Addresses are caller-controlled. Caching them would allow unbounded
+        // growth, and reusing the default scanner would silently ignore them.
+        if mode != ScanMode::Fast
+            && let Some(url) = base_url
+        {
+            return PromptScanner::with_endpoint(mode, canonical_model, Some(url)).map(Arc::new);
+        }
         let key = ScannerKey {
             mode,
             model: canonical_model,
@@ -163,12 +173,13 @@ impl CapabilityWarmup for PromptScanWarmup {
             ));
         };
         let model = normalize_model(request.model.as_deref());
-        let scanner = match self.provider.scanner(mode, model) {
+        let base_url = request.model_service_base_url.as_deref();
+        let scanner = match self.provider.scanner(mode, model, base_url) {
             Ok(scanner) => scanner,
             Err(error) => {
-                // A configuration error names a caller mistake (an unknown
-                // model); anything else is a backing-service failure.
-                return if matches!(error, ScannerError::Config(_)) {
+                return if matches!(error, ScannerError::Config(_))
+                    || (base_url.is_some() && matches!(error, ScannerError::ModelService(_)))
+                {
                     WarmupStatus::InvalidParameter(error.to_string())
                 } else {
                     WarmupStatus::Unavailable(error.to_string())
@@ -270,8 +281,12 @@ impl CapabilityExecutor for PromptScanExecutor {
         // cache identity) sees the same normalized value; it stays inert in
         // modes without `ml_classifier`, matching the V1 CLI behaviour.
         let model = normalize_model(request.model.as_deref());
-        let scanner = match self.provider.scanner(mode, model) {
+        let base_url = request.model_service_base_url.as_deref();
+        let scanner = match self.provider.scanner(mode, model, base_url) {
             Ok(scanner) => scanner,
+            Err(error @ ScannerError::ModelService(_)) if base_url.is_some() => {
+                return project_scan(Err(error));
+            }
             Err(error) => {
                 let error_type = if matches!(error, ScannerError::Config(_)) {
                     "ErrInvalidModel"
@@ -373,6 +388,7 @@ mod tests {
             &self,
             mode: ScanMode,
             model: Option<&str>,
+            _base_url: Option<&str>,
         ) -> Result<Arc<PromptScanner>, ScannerError> {
             self.requested
                 .lock()
@@ -399,6 +415,7 @@ mod tests {
             mode: mode.map(str::to_owned),
             source: source.map(str::to_owned),
             model: None,
+            model_service_base_url: None,
             assistant_response: None,
             history: None,
         }
@@ -410,6 +427,7 @@ mod tests {
             mode: Some("multi_turn".to_owned()),
             source: None,
             model: None,
+            model_service_base_url: None,
             assistant_response: Some("previous answer".to_owned()),
             history,
         }
@@ -550,6 +568,7 @@ mod tests {
         let status = warmup.warmup(&PromptScanWarmupRequest {
             mode: Some("strict".to_owned()),
             model: request.model,
+            model_service_base_url: None,
         });
         let diagnostic = format!("invalid scanner configuration: {expected}");
         assert_eq!(status, WarmupStatus::InvalidParameter(diagnostic));
@@ -623,17 +642,30 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_overrides_are_isolated_from_the_default_cache() {
+        let provider = CachingScannerProvider::default();
+        let mode = ScanMode::Standard;
+        let default = provider.scanner(mode, None, None).unwrap();
+        let endpoint = Some("http://127.0.0.1:18434");
+        let custom = provider.scanner(mode, None, endpoint).unwrap();
+        assert!(!Arc::ptr_eq(&default, &custom));
+        let again = provider.scanner(mode, None, None).unwrap();
+        assert!(Arc::ptr_eq(&default, &again));
+        assert_eq!(provider.scanners.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn caching_provider_builds_one_scanner_per_mode_and_model() {
         let provider = CachingScannerProvider::default();
         let first = provider
-            .scanner(ScanMode::Fast, None)
+            .scanner(ScanMode::Fast, None, None)
             .expect("fast scanner");
         let second = provider
-            .scanner(ScanMode::Fast, None)
+            .scanner(ScanMode::Fast, None, None)
             .expect("fast scanner");
         assert!(Arc::ptr_eq(&first, &second));
         let standard = provider
-            .scanner(ScanMode::Standard, None)
+            .scanner(ScanMode::Standard, None, None)
             .expect("standard scanner");
         assert!(!Arc::ptr_eq(&first, &standard));
         // A different L2 backend is a different scanner, so the override is
@@ -642,7 +674,7 @@ mod tests {
         // macOS against an unreachable Ollama (availability is checked at scan
         // time), keeping this test deterministic.
         let overridden = provider
-            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN))
+            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN), None)
             .expect("overridden scanner");
         assert!(!Arc::ptr_eq(&standard, &overridden));
     }
@@ -668,6 +700,7 @@ mod tests {
                 &self,
                 _mode: ScanMode,
                 _model: Option<&str>,
+                _base_url: Option<&str>,
             ) -> Result<Arc<PromptScanner>, ScannerError> {
                 Err(ScannerError::LayerNotAvailable("no rules".to_owned()))
             }
@@ -683,30 +716,32 @@ mod tests {
     fn caching_provider_bounds_cache_keys_against_arbitrary_model_strings() {
         let provider = CachingScannerProvider::default();
         let baseline = provider
-            .scanner(ScanMode::Fast, None)
+            .scanner(ScanMode::Fast, None, None)
             .expect("fast scanner");
         for i in 0..32 {
             let attacker_model = format!("attacker-model-{i}-{}", "x".repeat(64));
             let reused = provider
-                .scanner(ScanMode::Fast, Some(&attacker_model))
+                .scanner(ScanMode::Fast, Some(&attacker_model), None)
                 .expect("fast mode ignores model override");
             assert!(Arc::ptr_eq(&baseline, &reused));
         }
         assert_eq!(provider.scanners.lock().unwrap().len(), 1);
 
         // Case variations of a supported L2 model share one canonical entry.
+        let upper_name = MODEL_WARDEN_GEN.to_uppercase();
         let upper = provider
-            .scanner(ScanMode::Standard, Some(&MODEL_WARDEN_GEN.to_uppercase()))
+            .scanner(ScanMode::Standard, Some(&upper_name), None)
             .expect("supported model");
         let canonical = provider
-            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN))
+            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN), None)
             .expect("canonical model");
         assert!(Arc::ptr_eq(&upper, &canonical));
         assert_eq!(provider.scanners.lock().unwrap().len(), 2);
 
         // Unsupported models fail closed without polluting the cache.
+        let invalid = Some("not-a-supported-model");
         assert!(matches!(
-            provider.scanner(ScanMode::Standard, Some("not-a-supported-model")),
+            provider.scanner(ScanMode::Standard, invalid, None),
             Err(ScannerError::Config(_))
         ));
         assert_eq!(provider.scanners.lock().unwrap().len(), 2);

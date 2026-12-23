@@ -53,8 +53,12 @@ run `agent-sec-cli scan-prompt warmup` to verify the model is available before t
 
 ### The model service must be local
 
-The L2/L4 model service endpoint comes from `AGENT_SEC_MODEL_SERVICE_BASE_URL`
-(default `http://localhost:11434`). Only loopback hosts — `localhost`,
+For L2/L4 scans and warmup, set `AGENT_SEC_MODEL_SERVICE_BASE_URL` in
+the CLI environment to override the endpoint for that invocation. An unset
+or blank value uses the daemon's configuration (default `http://localhost:11434`).
+Fast mode uses no model. The override accepts an HTTP or HTTPS origin with
+an optional port. Omit credentials, paths, queries and fragments. The daemon
+does not follow redirects for overrides. Only loopback hosts — `localhost`,
 `127.x.x.x`, `::1` — are accepted. Prompts handed to the scanner routinely
 contain credentials and personal data, so the scanner refuses to send them
 anywhere but the local machine. The host is resolved with the same URL parser

@@ -7,13 +7,13 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::config::{ScanConfig, ScanMode};
-use crate::detectors::ml_classifier::MlClassifier;
+use crate::detectors::ml_classifier::{MlClassifier, build_classifier};
 use crate::detectors::multi_turn_intent::MultiTurnIntentDetector;
 use crate::detectors::rule_engine::RuleEngine;
 use crate::detectors::{Conversation, DetectInput, DetectionLayer};
 use crate::error::ScannerError;
 use crate::models::Classifier;
-use crate::models::multi_turn_intent::Turn;
+use crate::models::multi_turn_intent::{MultiTurnIntentClassifier, Turn, model_name_from_env};
 use crate::preprocessor::Preprocessor;
 use crate::result::{LayerResult, ScanResult, ThreatType, Verdict};
 use crate::verdict::determine_verdict;
@@ -88,7 +88,7 @@ impl PromptScanner {
     /// - [`ScannerError::LayerNotAvailable`] when a mandatory layer's
     ///   dependencies are missing.
     pub fn new(config: ScanConfig) -> Result<Self, ScannerError> {
-        Self::build(config, None)
+        Self::build(config, None, None)
     }
 
     /// Build a scanner from an explicit config with an injected L2 classifier.
@@ -117,7 +117,7 @@ impl PromptScanner {
                 "with_classifier requires a config that enables ml_classifier".to_owned(),
             ));
         }
-        Self::build(config, Some(classifier))
+        Self::build(config, Some(classifier), None)
     }
 
     /// Shared construction: every layer is built from `config`, with the
@@ -125,6 +125,7 @@ impl PromptScanner {
     fn build(
         config: ScanConfig,
         mut injected: Option<Box<dyn Classifier>>,
+        base_url: Option<&str>,
     ) -> Result<Self, ScannerError> {
         let t_init = Instant::now();
         let preprocessor = Preprocessor::new(config.detect_encoding);
@@ -132,12 +133,20 @@ impl PromptScanner {
         for name in &config.layers {
             let detector: Box<dyn DetectionLayer> = match name.as_str() {
                 "rule_engine" => Box::new(RuleEngine::new()?),
-                "ml_classifier" => match injected.take() {
-                    Some(classifier) => Box::new(MlClassifier::with_classifier(classifier)),
-                    None => Box::new(MlClassifier::new(&config.model_name)?),
-                },
+                "ml_classifier" => {
+                    let classifier = match injected.take() {
+                        Some(classifier) => classifier,
+                        None => build_classifier(&config.model_name, base_url)?,
+                    };
+                    Box::new(MlClassifier::with_classifier(classifier))
+                }
                 "multi_turn_intent" => {
-                    Box::new(MultiTurnIntentDetector::new(config.multi_turn_threshold)?)
+                    let classifier = MultiTurnIntentClassifier::with_client(
+                        config.multi_turn_threshold,
+                        model_name_from_env(),
+                        asc_model_client::create_client_with_base_url(base_url)?,
+                    );
+                    Box::new(MultiTurnIntentDetector::with_classifier(classifier))
                 }
                 other => return Err(ScannerError::Config(format!("Unknown detector: {other}"))),
             };
@@ -180,11 +189,19 @@ impl PromptScanner {
     ///   claims (see [`crate::detectors::ml_classifier`]).
     /// - All errors of [`PromptScanner::new`].
     pub fn with_mode_and_model(mode: ScanMode, model: Option<&str>) -> Result<Self, ScannerError> {
+        Self::with_endpoint(mode, model, None)
+    }
+
+    pub(crate) fn with_endpoint(
+        mode: ScanMode,
+        model: Option<&str>,
+        base_url: Option<&str>,
+    ) -> Result<Self, ScannerError> {
         let mut config = ScanConfig::preset(mode);
         if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
             model.clone_into(&mut config.model_name);
         }
-        PromptScanner::new(config)
+        Self::build(config, None, base_url)
     }
 
     /// Check every layer's prerequisites before the first scan.

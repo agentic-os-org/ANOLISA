@@ -393,6 +393,14 @@ HTTP 200 的响应体还必须是已解析的 JSON chat 信封：顶层为对象
 未知字段忽略。非 multi-turn 调用 Rust native `scan_prompt`；multi-turn 把 history 作为
 JSON，并和 user text、assistant response 一起调用 Rust native `scan_multi_turn`。
 
+**[V2]** `action.prompt_scan` 和 `action.prompt_scan.warmup` 接受可选字符串
+`modelServiceBaseUrl`。CLI 仅在启用 L2/L4 且调用进程配置了非空
+`AGENT_SEC_MODEL_SERVICE_BASE_URL` 时发送它。缺省沿用 Daemon 配置。
+Daemon 只接受 HTTP(S) 回环地址和可选端口，拒绝凭据、非根路径、查询参数和片段，
+且不跟随请求指定地址的重定向。覆盖仅对当前请求生效，不写入共享扫描器缓存或审计请求。
+地址无效时扫描返回 `verdict: "error"`（CLI 退出 1），预热返回 `invalid_argument`。
+`fast` 不使用模型服务。
+
 ### 8.2 Data schema 1.0
 
 ```json
