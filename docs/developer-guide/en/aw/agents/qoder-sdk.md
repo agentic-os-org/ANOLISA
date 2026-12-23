@@ -4,7 +4,8 @@
 
 Use this guide to integrate `@qoder-ai/qoder-agent-sdk` (`1.0.56` / Worker
 `1.1.78` verified baseline; `1.0.57` / Worker `1.1.81` for the final tool-result
-gate) with AW on Node.js 22+. For application-owned startup with explicit
+gate) with AW on Node.js 22+. The optional [shared worker preload](#bind-tools-inside-a-shared-nodejs-daemon)
+has a higher minimum version. For application-owned startup with explicit
 `native_fallback`, see the [TypeScript SDK](../deployment/native-sdk.md).
 
 Choose your integration mode:
@@ -161,6 +162,68 @@ aw update --agent sdk
 execFileSync("aw", ["instance", "release", "--binding", instance.binding],
   { encoding: "utf8", timeout: 10000 });
 ```
+
+## Bind tools inside a shared Node.js daemon
+
+The optional preload requires [`module.registerHooks`](https://nodejs.org/api/module.html#moduleregisterhooksoptions).
+Use Node.js 22.15.0 or later in the 22.x line, or Node.js 23.5.0 or later.
+Installation fails before the worker starts if the API is unavailable.
+
+The experimental `@anolisa/aw-sdk-qoder/session` preload propagates a
+trusted session binding in one Node.js worker. Keep per-call authorization
+in the public `PreToolUse` Hook and native permission checks. A tool can
+inspect a file before this Hook runs. Enforce private file access at the
+resource and reject missing markers there.
+
+The worker must import `AsyncLocalStorage` from the ESM `async_hooks` module
+and enter the same store with the native session ID for each tool. The first
+registered ID selects that store without a calibration Query. Other imports
+keep the Node implementation. Verify each build before deployment. Tests with
+SDK 1.0.56 and Worker 1.1.78 covered Read, Write and foreground Bash on
+Global and CN. Verify tool results as well as session completion. Concurrent
+sessions that reused a tool call ID had intermittent shell failures with
+and without the preload. The adapter does not use tool call IDs.
+
+File metadata checks such as `stat` can run outside a binding during
+session recovery. Check background work, child processes and kernel
+enforcement separately.
+
+1. Use a trusted manifest for the absolute worker path and its lowercase
+   SHA-256 digest. For direct startup, set `launcher` to `undefined`. For an
+   ESM launcher, use `{ path, sha256, runtimePath }` with absolute paths and
+   the approved launcher digest. Load the following module with `--import`
+   in the `executableArgs` of `startDaemon`. Keep existing arguments.
+
+   ```js
+   import { installQoderSessionDispatch } from "@anolisa/aw-sdk-qoder/session";
+
+   const dispatch = installQoderSessionDispatch({ runtimeSha256, launcher });
+   ```
+
+2. Wait for daemon readiness and `dispatch.loaded`. The flag confirms that
+   the verified worker requested the scoped import. Stop the daemon on
+   failure or timeout. Before each new or resumed session, send the exact
+   native ID (`resume ?? sessionId`) and the trusted binding to this worker
+   through a private host channel. In the worker, bind the admitted Task
+   and original key with a carrier that supports `bindSession`. The released
+   0.3.1 SDK lacks that method.
+
+   ```js
+   const binding = carrier.bindSession(task, sessionKey);
+   const release = dispatch.bind(nativeSessionId, binding);
+   ```
+
+3. Acknowledge registration only after `bind` succeeds. Require confirmation
+   for this daemon and session before **every** submission. Before the first
+   match, an unknown ID can run without a marker. Reject unconfirmed work at
+   the host. Never infer a binding from model output or tool arguments.
+4. Stop new submissions and call `binding.close()` to reject new dispatches.
+   Keep the registration while requests are queued or running. Honor native
+   cancellation. After all requests drain, call `release()` and retire the
+   Task. An early release can leave work unmarked or attach it to a new
+   binding. `dispatch.active` counts only calls inside the adapter. Release
+   all registrations before `dispatch.close()`. To disable the preload,
+   restart the daemon without it.
 
 ## Native configuration
 
