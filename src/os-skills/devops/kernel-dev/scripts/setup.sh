@@ -111,11 +111,21 @@ echo ""
 # Verify installation
 echo -e "${BLUE}Step 5: Verification${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ]; then
+if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] \
+   && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} Kernel build directory: $REAL_PATH"
 elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
     echo -e "  ${RED}✗${NC} Kernel build directory symlink is broken: $BUILD_DIR" >&2
+    exit 1
+elif [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
+    echo -e "  ${RED}✗${NC} Kernel build directory is not accessible: $BUILD_DIR" >&2
+    exit 1
+elif [ -d "$BUILD_DIR" ] && [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build Makefile symlink is broken: $BUILD_DIR/Makefile" >&2
+    exit 1
+elif [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ ! -r "$BUILD_DIR/Makefile" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build Makefile is not readable: $BUILD_DIR/Makefile" >&2
     exit 1
 elif [ -d "$BUILD_DIR" ]; then
     echo -e "  ${RED}✗${NC} Kernel build directory is incomplete (missing Makefile): $BUILD_DIR" >&2
