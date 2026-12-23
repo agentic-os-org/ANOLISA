@@ -501,7 +501,7 @@ show_status() {
     
     echo ""
     info "Running Build Processes:"
-    ps aux | grep -E "make.*kernel|rpmbuild" | grep -v grep | head -5 || warn "No active builds found"
+    ps aux | grep -E "make.*kernel|rpmbuild" | grep -v grep | awk 'NR <= 5' || warn "No active builds found"
 }
 
 # Print usage
