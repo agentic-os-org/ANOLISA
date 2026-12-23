@@ -442,7 +442,7 @@ fn restore_v3_bindings(db: &rusqlite::Connection) {
         .map(|c| c.name)
         .collect::<Vec<_>>()
         .join(",");
-    db.execute_batch("ALTER TABLE bindings RENAME TO test_bindings; DROP INDEX bindings_by_scope")
+    db.execute_batch("DROP TABLE cgroup_deployments; ALTER TABLE bindings RENAME TO test_bindings; DROP INDEX bindings_by_scope")
         .unwrap();
     db.execute_batch(&old.create_table_sql()).unwrap();
     db.execute_batch(&old.create_index_sql(&old.indexes[0]))
@@ -1177,7 +1177,7 @@ fn cedar_snapshots_reload_after_update_delete_and_restart_using_their_saved_sche
     assert_eq!(
         db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        5
+        6
     );
     let saved: String = db
         .query_row("SELECT spec_json FROM bindings", [], |r| r.get(0))
@@ -1719,7 +1719,7 @@ fn v2_responsibilities_survive_upgrade_without_synthesized_stage_results() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
 }
 

@@ -170,3 +170,44 @@ fn missing_or_forged_session_cannot_install_a_residual_as_a_baseline() {
         }
     }
 }
+
+#[test]
+fn group_checks_the_full_identity_and_counts_distinct_targets_after_merging() {
+    let base = binding(None);
+    let mut other = base.clone();
+    let BindingInstance::Cgroup(instance) = &mut other.scope.instance else {
+        unreachable!()
+    };
+    instance.hierarchy = CgroupHierarchy::MemoryV1;
+    for invalid in [binding(Some("A")), other] {
+        assert!(matches!(
+            AgentSightTranslator.translate_group(&base, &[base.clone(), invalid]).unwrap(),
+            TranslationOutcome::Rejected(e) if e.code == "INVALID_CGROUP_MEMBER"
+        ));
+    }
+    let mut sources: Vec<_> = (0..64)
+        .map(|i| {
+            let mut source = base.clone();
+            let PolicySource::Cedar(cedar) = &mut source.policy.template else {
+                unreachable!()
+            };
+            cedar.text = cedar.text.replace("/base", &format!("/path-{i}"));
+            source
+        })
+        .collect();
+    sources.push(sources[0].clone());
+    let TranslationOutcome::Translated(plan) = AgentSightTranslator
+        .translate_group(&base, &sources)
+        .unwrap()
+    else {
+        panic!("duplicate targets should merge")
+    };
+    let plan: AgentSightBindingPlan = serde_json::from_slice(&plan.content).unwrap();
+    let policy: FileProtectionPolicy = serde_json::from_str(&plan.policy.content).unwrap();
+    assert_eq!(policy.targets.len(), 64);
+    sources.push(base.clone());
+    assert!(matches!(
+        AgentSightTranslator.translate_group(&base, &sources).unwrap(),
+        TranslationOutcome::Rejected(e) if e.code == "TARGET_LIMIT_EXCEEDED"
+    ));
+}

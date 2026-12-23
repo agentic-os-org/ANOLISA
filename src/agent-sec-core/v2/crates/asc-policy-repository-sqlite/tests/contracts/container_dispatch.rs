@@ -106,6 +106,14 @@ fn reconciler(
     db: &Arc<SqlitePolicyRepository>,
     backend: &Arc<impl TargetDeploymentClient + 'static>,
 ) -> BindingReconciler {
+    reconciler_with_attempts(db, backend, 1)
+}
+
+fn reconciler_with_attempts(
+    db: &Arc<SqlitePolicyRepository>,
+    backend: &Arc<impl TargetDeploymentClient + 'static>,
+    max_attempts: u32,
+) -> BindingReconciler {
     let client: Arc<dyn TargetDeploymentClient> = backend.clone();
     BindingReconciler::new(
         db.clone(),
@@ -119,7 +127,7 @@ fn reconciler(
         CGROUP_ROUTE.into(),
         Arc::new(Now),
         RetryPolicy {
-            max_attempts: 1,
+            max_attempts,
             base_delay_ms: 1,
             max_delay_ms: 10,
         },

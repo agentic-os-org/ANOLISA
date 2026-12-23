@@ -39,7 +39,10 @@ It never falls back to a whole-cgroup plan.
 
 Structured file policies use payload version 1. Native authoring keeps
 `specVersion: "0.1"`, and Cedar stays at revision 3. The policy database
-migrates to SQLite schema version 5 to persist the optional session ID.
+migrates to SQLite schema version 6 for session IDs and shared deployments.
+The Translator compiles each source independently, then merges compatible
+targets for the same instance and session. Statement IDs are local to the source.
+The resulting plan carries the deployment ID and revision for replacement.
 The file payload types, version and media type are defined once in
 SecCore's `asc-agentsight-protocol`, which the Translator and Client both use.
 The crate depends only on `serde`; fixed JSON fixtures check the wire contract.

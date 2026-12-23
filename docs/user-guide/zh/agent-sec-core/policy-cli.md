@@ -804,7 +804,9 @@ when { principal has kubernetes && principal.kubernetes.containerName == "agent"
 `principal.kubernetes has podUid && principal.kubernetes.podUid == "<pod-uuid>"`。
 单机选择器改用 `principal has cgroupId && principal.cgroupId == "5690"`，不能同时指定容器。
 单机下发需执行端支持，当前 Sight 预览版仅验证了 Kubernetes 的免挂载拦截。
-同一容器的多份 Policy 共用 Scope，各有独立 Binding。当前每个登记只能有一条活动 Binding。
+同一容器的多份 Policy 共用 Scope，各有独立 Binding。SecCore 将同一已核验实例、同一会话的文件规则合并为一份计划，整个 cgroup 的基线单独生成计划。
+删除 Policy 只重算受影响的计划，最后一个来源移除后撤销对应部署。
+如果同一路径的类型或排除项不一致，或合并后超过 64 个目标，先调整规则再重试。
 需要生成会话级 Binding 时，在同一条 `when` 中加上 `principal has sessionId && principal.sessionId == "A"`。
 ID 区分大小写，最长 256 个 UTF-8 字节。生产客户端对会话计划返回 `AGENTSIGHT_SESSION_UNSUPPORTED`，当前还不能依靠它实现运行时隔离。
 创建成功后，核对当前容器实例和策略修订对应的 Binding 是否为 `READY`。
@@ -972,7 +974,7 @@ agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 Binding 和各路由的 `error.code` 由 1 至 96 个 ASCII 大写字母、数字或下划线组成。
 格式不符的错误码显示为 `RECONCILE_INTERNAL_ERROR`，`error.kind` 保留原值。
 
-升级 daemon 时，请同步升级使用旧版 `BindingView` 严格解码响应的客户端。这类客户端遇到含部署明细的 `binding get` 响应会解码失败，`binding list` 一页中只要有一项含明细，整页就会解码失败。首次启动会将策略数据库的 SQLite schema 升到版本 5，请提前做好一致性备份。回退到无法打开版本 5 数据库的 daemon 时，先恢复升级前的备份，再启动旧版服务。
+升级 daemon 时，请同步升级使用旧版 `BindingView` 严格解码响应的客户端。这类客户端遇到含部署明细的 `binding get` 响应会解码失败，`binding list` 一页中只要有一项含明细，整页就会解码失败。首次启动会将策略数据库的 SQLite schema 升到版本 6，请提前做好一致性备份。回退到无法打开版本 6 数据库的 daemon 时，先恢复升级前的备份，再启动旧版服务。
 
 应用从 `PENDING_APPLY` 经 `APPLYING` 到 `READY`。永久或预算耗尽的失败显示为
 `APPLY_FAILED`/`DELETE_FAILED`，原因在 `status.error`；查询命令仍成功退出。

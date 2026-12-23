@@ -266,7 +266,10 @@ fn extract_rule(
     Ok(branches)
 }
 
-fn merge(targets: &mut Vec<FileProtectionTarget>, item: FileProtectionTarget) -> Result<()> {
+/// Combine independently lowered literal file scopes under the same target limit.
+/// # Errors
+/// Ambiguous exclusions and incompatible target kinds cannot be represented safely.
+pub fn merge(targets: &mut Vec<FileProtectionTarget>, item: FileProtectionTarget) -> Result<()> {
     if let Some(existing) = targets.iter_mut().find(|target| target.path == item.path) {
         if existing.kind != item.kind || existing.exclusions != item.exclusions {
             return Err("CONFLICTING_TARGET_SCOPES");
