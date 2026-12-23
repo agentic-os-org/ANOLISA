@@ -659,7 +659,8 @@ def test_run_batch_concurrent_worker_error_skips_unstarted_instances(tmp_path: P
     shutdown_calls: list[tuple[bool, bool]] = []
     lock, both_running, release_second = threading.Lock(), threading.Barrier(2, timeout=5), threading.Event()
     agent = FakeAdapter(output=SAMPLE_DIFF)
-    orchestrator = Orchestrator(agent, Settings(agent=AgentConfig(name="fake", workers=2)))
+    completed: list[InstanceResult] = []
+    orchestrator = Orchestrator(agent, Settings(agent=AgentConfig(name="fake", workers=2)), on_result=completed.append)
 
     def fake_run_single(instance: SWEInstance, _output_dir: Path) -> InstanceResult:
         with lock:
@@ -681,4 +682,5 @@ def test_run_batch_concurrent_worker_error_skips_unstarted_instances(tmp_path: P
         orchestrator.run_batch([make_instance(f"inst-{i}") for i in range(4)], tmp_path)
 
     assert shutdown_calls == [(True, True)] and set(started) == {"inst-0", "inst-1"}
+    assert [result.instance.instance_id for result in completed] == ["inst-1"]
     mock_post.assert_called_once_with()
