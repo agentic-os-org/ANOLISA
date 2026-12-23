@@ -239,8 +239,27 @@ def _nonfinite_judge_score(choice: Any) -> bool:
         return False
 
 
+def _has_email_labels(choices: Any, expected: dict[str, Any]) -> bool:
+    """Check the same first flat object read by the pinned email graders."""
+    message = getattr(choices[0], "message", None) if choices else None
+    content = getattr(message, "content", None)
+    if not isinstance(content, str):
+        return False
+    match = re.search(r"\{[^{}]*\}", content)
+    if not match:
+        return False
+    try:
+        labels = json.loads(match.group())
+    except ValueError:
+        return False
+    # Even emails the assistant omitted get an explicit "unmentioned" label.
+    return all(
+        isinstance(labels.get(key), str) and labels[key].strip() for key in expected
+    )
+
+
 @contextmanager
-def _track_completions(judge: _TrialJudge | None):
+def _track_completions(judge: _TrialJudge | None, expected: dict[str, Any] | None):
     # The pinned judge can parse a numeric score from truncated JSON and
     # drops finish_reason. Some task graders also call the client directly.
     client = getattr(judge, "client", None)
@@ -251,6 +270,14 @@ def _track_completions(judge: _TrialJudge | None):
     completions = client.chat.completions
     create = completions.create
     pending_direct = None
+
+    def remember_failure(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        nonlocal pending_direct
+        # Snapshot the request in case the caller reuses a mutable prompt.
+        try:
+            pending_direct = deepcopy((args, kwargs))
+        except (TypeError, ValueError, RecursionError):
+            judge.failed_method = "chat.completions.create"
 
     def tracked(*args: Any, **kwargs: Any) -> Any:
         nonlocal pending_direct
@@ -263,13 +290,7 @@ def _track_completions(judge: _TrialJudge | None):
             reply = create(*args, **kwargs)
         except Exception:
             if not judge.in_evaluation:
-                # The email graders catch the last exception and return zero.
-                # Keep a snapshot in case the caller reuses a mutable prompt.
-                try:
-                    pending_direct = deepcopy((args, kwargs))
-                except (TypeError, ValueError, RecursionError):
-                    # An opaque request cannot establish a matching retry.
-                    judge.failed_method = "chat.completions.create"
+                remember_failure(args, kwargs)
             raise
         choices = getattr(reply, "choices", None)
         reason = getattr(choices[0], "finish_reason", None) if choices else None
@@ -284,6 +305,10 @@ def _track_completions(judge: _TrialJudge | None):
         elif incomplete:
             # Direct client calls have no enclosing retry boundary.
             judge.failed_method = "chat.completions.create"
+        elif expected and not _has_email_labels(choices, expected):
+            # Parse failures can be retried inside the task grader, which
+            # otherwise falls back to zero accuracy after the last attempt.
+            remember_failure(args, kwargs)
         return reply
 
     completions.create = tracked
@@ -456,7 +481,8 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     if "env_snapshot" in params:
         kwargs["env_snapshot"] = env_snapshot_data
 
-    with _track_completions(judge):
+    expected = getattr(grader, "EXPECTED_CLASSIFICATIONS", None)
+    with _track_completions(judge, expected):
         scores = grader.grade(messages, dispatches, task, **kwargs)
     if judge is not None and judge.failed_method:
         raise RuntimeError(

@@ -423,10 +423,12 @@ If a configured judge cannot start or an evaluation returns no result after
 retries, grading fails without replacing the trace. Use `--retry-failed` to
 rerun affected batch trials. A returned score of zero is a valid result.
 
-For email triage (T001zh and T002), a judge outage during classification
-also fails grading. An immediate retry of the same request can recover.
-A different prompt cannot supply the missing classification. A completed
-classification with every category wrong still counts as a real zero.
+For email triage (T001zh and T002), the judge must return a nonempty
+label for each message, including those the assistant never mentioned.
+An outage, an unreadable reply or missing labels leave the previous grade
+intact. An immediate retry of the same request can recover. A different
+prompt cannot supply the missing classification. A complete classification
+with every category wrong still counts as a real zero.
 
 For text, action and visual evaluations, the runner checks the raw JSON
 score before the judge limits it to the range 0–1. A non-finite score
