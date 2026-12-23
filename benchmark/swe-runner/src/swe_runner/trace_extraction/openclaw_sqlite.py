@@ -45,7 +45,6 @@ logger = logging.getLogger(__name__)
 AGENT_STORE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
 
 _TURN_TABLE = "transcript_events"
-_AGGREGATE_TABLE = "trajectory_runtime_events"
 # Both events carry an identical session total; either alone is enough to
 # cross-check the per-turn sum, and reading both guards against one being absent
 # on an aborted run.
@@ -197,11 +196,20 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
     return session_id if isinstance(session_id, str) else "", turns
 
 
-def _read_aggregate(connection: sqlite3.Connection, expected: dict[str, int]) -> dict[str, int] | None:
+def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: dict[str, int]) -> dict[str, int] | None:
     """Return a conflicting measurement if present, otherwise the first corroborating one."""
     first = None
-    query = f"SELECT event_json FROM {_AGGREGATE_TABLE} ORDER BY rowid"  # noqa: S608
-    for (event_json,) in connection.execute(query):
+    # Older stores lack session IDs. Without a billed turn, keep checking
+    # all aggregates so nonzero usage still contradicts an empty transcript.
+    columns = connection.execute("PRAGMA table_info(trajectory_runtime_events)")
+    if session_id and any(row[1] == "session_id" for row in columns):
+        events = connection.execute(
+            "SELECT event_json FROM trajectory_runtime_events WHERE session_id = ? ORDER BY rowid",
+            (session_id,),
+        )
+    else:
+        events = connection.execute("SELECT event_json FROM trajectory_runtime_events ORDER BY rowid")
+    for (event_json,) in events:
         try:
             event = json.loads(event_json)
         except (TypeError, ValueError):
@@ -245,7 +253,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
                 connection.execute("BEGIN")
             session_id, turns = _read_turns(connection, store_path)
             usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
-            usage.reported = _read_aggregate(connection, usage.billing_totals)
+            usage.reported = _read_aggregate(connection, session_id, usage.billing_totals)
     except sqlite3.Error as exc:
         raise SqliteUsageError(f"cannot read OpenClaw agent store {store_path}: {exc}") from exc
 

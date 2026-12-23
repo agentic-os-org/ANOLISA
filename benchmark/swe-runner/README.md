@@ -633,6 +633,17 @@ bindings.
 | `--end` | `now` | Trace collection window end |
 | `--run-metadata` | none | `run_metadata.json` produced by `run` |
 
+## `swe-runner token-report`
+
+When the runtime events table has a `session_id` column, only aggregates
+from the billed session can confirm or contradict its turn totals.
+If only other sessions have aggregates, the instance appears in
+`instances_without_aggregate`. A disagreement within the billed session
+still produces a report and a nonzero exit. Stores without that column
+retain the store-wide check. This check also applies when there are no
+billed turns, so missing turns cannot hide nonzero usage. Multiple billed
+sessions remain an error.
+
 ## Output Layout
 
 The default output root is `./output`. Each command writes to its own subdir:

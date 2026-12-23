@@ -583,6 +583,14 @@ swe-runner analyze-traces \
 | `--end` | `now` | 补录窗口结束时间 |
 | `--run-metadata` | 无 | `run` 命令生成的 `run_metadata.json` |
 
+## `swe-runner token-report`
+
+运行事件表包含 `session_id` 列时，命令只用计量会话自身的汇总核对逐轮用量。
+如果只有其他会话提供汇总，该实例会列入 `instances_without_aggregate`。
+同一会话内的用量不一致时，命令仍生成报告并以非零状态退出。
+缺少该列的旧库仍按整个数据库核对。没有计量轮次时也会核对全库，避免漏掉非零用量。
+多个会话都包含计量记录时，命令仍会报错。
+
 ## 输出目录
 
 默认输出根目录是 `./output`。每个命令会写入自己的子目录：
