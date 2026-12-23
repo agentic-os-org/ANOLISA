@@ -663,6 +663,10 @@ skillfs classify /path/to/skills --dry-run
 即使日志在扫描期间发生轮转，其硬链接也受保护。若提示输出文件与输入冲突，
 请更换输出文件后重试。
 
+脚本会跳过非普通文件输入，不会阻塞或中止：`openclaw.json` 为 FIFO 或其他特殊文件时
+会给出警告并忽略；名为 `agents` 的普通文件会按缺少 agents 目录处理；`sessions`
+不是目录时会跳过该 agent。普通文件以及指向普通文件的符号链接保持原有行为。
+
 对于 copilot-shell 聊天日志，`skill_usage_from_chat_logs.py` 按技能调用次数从高到低排列，
 次数相同时按名称升序排列，再截取 `--top N`（默认 50）项。
 `--all-tools` 增加的工具列表也单独按此规则展示。

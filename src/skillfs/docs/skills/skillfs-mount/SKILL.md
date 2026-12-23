@@ -44,6 +44,8 @@ OpenClaw 报告按请求估算使用次数。`cat skills/triage/SKILL.md` 和用
 读取 `skills/triage/SKILL.md` 各计入 `triage` 一次，即使读取最终失败也会计数。
 原生 `read` 使用 `path`，缺少该字段时使用 `file_path`。
 读取 `docs/soft-skills/communication/SKILL.md` 不计入技能调用。
+`openclaw.json` 为 FIFO 等非普通文件时会给出警告并忽略；`agents` 不是目录或
+`sessions` 不是目录时会跳过对应条目，不会阻塞或中止报告。
 
 输出示例：
 ```

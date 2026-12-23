@@ -1190,5 +1190,113 @@ class TestUtf8JsonBoundaries(SessionLogsTestCase):
         self.assertIn(workspace.encode("utf-8"), output.read_bytes())
 
 
+class TestNonRegularInputs(SessionLogsTestCase):
+    """Non-regular config and directory entries must not block or abort."""
+
+    def run_python(
+        self, code: str, timeout: int = 5
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def test_agents_regular_file_does_not_abort_report(self) -> None:
+        (self.logs_dir / "agents").rename(self.logs_dir / "agents-old")
+        (self.logs_dir / "agents").write_text("not a directory", encoding="utf-8")
+        proc = self.run_cli("--mode", "summary")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Agents directory not found", proc.stdout)
+        self.assertIn("Total skill calls: 0", proc.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks")
+    def test_agents_symlink_to_file_is_not_a_directory(self) -> None:
+        target = self.logs_dir / "agents-target"
+        target.write_text("not a directory", encoding="utf-8")
+        (self.logs_dir / "agents").rename(self.logs_dir / "agents-old")
+        (self.logs_dir / "agents").symlink_to(target)
+        proc = self.run_cli("--mode", "summary")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Agents directory not found", proc.stdout)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFO support")
+    def test_config_fifo_is_ignored_without_blocking(self) -> None:
+        self.write_log([tool_call("cat /skills/web/SKILL.md")])
+        os.mkfifo(self.logs_dir / "openclaw.json")
+        proc = self.run_cli("--mode", "summary", timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Ignoring non-regular config", proc.stdout)
+        self.assertIn("web: 1", proc.stdout)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFO support")
+    def test_direct_session_fifo_returns_without_blocking(self) -> None:
+        fifo = self.logs_dir / "fifo.jsonl"
+        os.mkfifo(fifo)
+        code = (
+            "import importlib.util\n"
+            "from pathlib import Path\n"
+            f"spec = importlib.util.spec_from_file_location('usage', {str(SCRIPT)!r})\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            f"path = Path({str(fifo)!r})\n"
+            "print(module.get_workspace_from_session(path))\n"
+            "print(module.analyze_session_file(path))\n"
+        )
+        proc = self.run_python(code, timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.strip().splitlines()
+        self.assertEqual(lines[0], "None")
+        self.assertEqual(lines[-1], "('unknown', {}, {})")
+
+    def test_sessions_regular_file_is_skipped(self) -> None:
+        sessions = self.logs_dir / "agents" / "agent-1" / "sessions"
+        for child in sessions.iterdir():
+            child.unlink()
+        sessions.rmdir()
+        sessions.write_text("not a directory", encoding="utf-8")
+        proc = self.run_cli("--mode", "summary")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("Analyzing agent", proc.stdout)
+        self.assertIn("Total skill calls: 0", proc.stdout)
+
+    def test_unreadable_agents_directory_reports_warning(self) -> None:
+        spec = importlib.util.spec_from_file_location("usage_unreadable", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            stdout = io.StringIO()
+            with mock.patch("sys.stdout", stdout):
+                results = module.analyze_all_sessions(self.logs_dir)
+        self.assertEqual(dict(results["by_agent"]), {})
+        self.assertIn("Could not read agents directory", stdout.getvalue())
+
+    def test_regular_config_and_session_are_unchanged(self) -> None:
+        config = self.logs_dir / "openclaw.json"
+        config.write_text(
+            json.dumps({"agents": {"list": [{"id": "agent-1", "workspace": "/ws"}]}}),
+            encoding="utf-8",
+        )
+        self.write_log([tool_call("cat /skills/web/SKILL.md")])
+        proc = self.run_cli("--mode", "summary")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("agent-1: /ws", proc.stdout)
+        self.assertIn("web: 1", proc.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks")
+    def test_symlink_to_regular_config_is_followed(self) -> None:
+        real = self.logs_dir / "real-config.json"
+        real.write_text(
+            json.dumps({"agents": {"list": [{"id": "agent-1", "workspace": "/ws"}]}}),
+            encoding="utf-8",
+        )
+        (self.logs_dir / "openclaw.json").symlink_to(real)
+        self.write_log([tool_call("cat /skills/web/SKILL.md")])
+        proc = self.run_cli("--mode", "summary")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("agent-1: /ws", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

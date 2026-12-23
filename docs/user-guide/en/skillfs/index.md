@@ -755,6 +755,12 @@ separate report file. The script replaces an existing report but rejects
 link to a log rotated during the scan. If the script reports a conflict,
 choose a different output file and run it again.
 
+The script skips non-regular inputs instead of blocking or aborting: a FIFO or
+other special file at `openclaw.json` is ignored with a warning, a regular file
+named `agents` is reported as a missing agents directory, and a non-directory
+`sessions` entry is skipped. Regular files and symlinks to regular files keep
+working as before.
+
 For copilot-shell chat logs, `skill_usage_from_chat_logs.py` ranks skills by
 decreasing call count, then by ascending name before applying `--top N`
 (default: 50). The optional `--all-tools` list uses the same rule separately.

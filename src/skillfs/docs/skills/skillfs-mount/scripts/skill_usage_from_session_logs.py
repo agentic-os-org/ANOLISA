@@ -52,6 +52,24 @@ class _ExportInputs:
         return None
 
 
+def _open_regular(path: Path, flags: int) -> int | None:
+    """Open a regular file without blocking on FIFOs or special files."""
+    descriptor = os.open(
+        path,
+        flags
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            return None
+    except OSError:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 def load_config_workspaces(
     config_file: Path, sources: _ExportInputs | None = None
 ) -> dict:
@@ -59,7 +77,11 @@ def load_config_workspaces(
     workspaces = {}
     if config_file.exists():
         try:
-            with open(config_file, encoding="utf-8") as f:
+            descriptor = _open_regular(config_file, os.O_RDONLY)
+            if descriptor is None:
+                print(f"Warning: Ignoring non-regular config {config_file}")
+                return workspaces
+            with os.fdopen(descriptor, encoding="utf-8") as f:
                 if sources is not None:
                     sources.remember(config_file, f.fileno())
                 config = json.load(f)
@@ -94,7 +116,10 @@ def get_workspace_from_session(
     """Read cwd from the first event of a session file."""
     try:
         # Binary line reading keeps decoding confined to the first non-empty header.
-        with open(session_file, "rb") as f:
+        descriptor = _open_regular(session_file, os.O_RDONLY)
+        if descriptor is None:
+            return None
+        with os.fdopen(descriptor, "rb") as f:
             if sources is not None:
                 sources.remember(session_file, f.fileno())
             for first_line in f:
@@ -360,7 +385,11 @@ def analyze_session_file(
 
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
-        with open(session_file, "rb") as f:
+        descriptor = _open_regular(session_file, os.O_RDONLY)
+        if descriptor is None:
+            print(f"Error reading {session_file}: not a regular file")
+            return workspace or "unknown", {}, {}
+        with os.fdopen(descriptor, "rb") as f:
             if sources is not None:
                 sources.remember(session_file, f.fileno())
             for line in f:
@@ -425,18 +454,23 @@ def analyze_all_sessions(
         "workspaces": configured.copy(),
     }
 
-    if not agents_dir.exists():
+    if not agents_dir.is_dir():
         print(f"Agents directory not found: {agents_dir}")
         return results
+    try:
+        agent_dirs = sorted(agents_dir.iterdir())
+    except OSError as error:
+        print(f"Warning: Could not read agents directory {agents_dir}: {error}")
+        return results
 
-    for agent_dir in agents_dir.iterdir():
+    for agent_dir in agent_dirs:
         if not agent_dir.is_dir():
             continue
 
         agent_id = agent_dir.name
         sessions_dir = agent_dir / "sessions"
 
-        if not sessions_dir.exists():
+        if not sessions_dir.is_dir():
             continue
 
         session_files = [path for path in sessions_dir.glob("*.jsonl") if path.is_file()]
