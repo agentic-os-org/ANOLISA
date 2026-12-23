@@ -68,6 +68,11 @@ It also runs the script before each task; if the script fails for another
 reason, the log shows a warning and the task continues without the ClawEval
 defaults.
 
+`scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
+it would have to rewrite such a config. It still cleans up leftover processes,
+containers and directories, then exits with 2. Without `--fix`, the script only
+reads the config and accepts any number.
+
 ### Running a unit test without a gateway
 
 From `benchmark/claweval-runner`, this task-inventory test uses temporary task
