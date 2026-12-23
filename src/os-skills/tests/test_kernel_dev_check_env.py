@@ -55,7 +55,7 @@ def _restore_tree_perms(root: Path) -> None:
 
 class TestCheckEnvBuildDir(unittest.TestCase):
     def _run_check_env(
-        self, setup_build_entry, *, unprivileged: bool = False
+        self, setup_build_entry, *, unprivileged: bool = False, missing: str | None = None
     ) -> subprocess.CompletedProcess[str]:
         run_kwargs: dict = {}
         if unprivileged:
@@ -75,7 +75,14 @@ class TestCheckEnvBuildDir(unittest.TestCase):
                 fake_bin / "uname",
                 f"#!/bin/sh\ncase \"$1\" in\n-m) echo x86_64 ;;\n-r) echo {KERNEL_VER} ;;\nesac\n",
             )
-            _write_exe(fake_bin / "rpm", "#!/bin/sh\necho 1.0.0\nexit 0\n")
+            rpm_body = "#!/bin/sh\necho 1.0.0\nexit 0\n"
+            if missing is not None:
+                rpm_body = (
+                    "#!/bin/sh\n"
+                    f'[ "$2" = "{missing}" ] && exit 1\n'
+                    "echo 1.0.0\nexit 0\n"
+                )
+            _write_exe(fake_bin / "rpm", rpm_body)
             _write_exe(fake_bin / "gcc", "#!/bin/sh\necho 'gcc (fake) 12.0'\n")
 
             mod_dir = root / "lib" / "modules" / KERNEL_VER
@@ -214,6 +221,18 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("(not found)", proc.stdout)
         self.assertIn(f"sudo yum install -y kernel-devel-{KERNEL_VER}", proc.stdout)
+
+    def test_missing_common_only_package_fails(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        for missing in ("git", "ccache", "dwarves", "wget", "curl"):
+            with self.subTest(missing=missing):
+                proc = self._run_check_env(valid_build, missing=missing)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(f"{missing} (missing)", proc.stdout)
+                self.assertNotIn("All dependencies are installed!", proc.stdout)
 
 
 if __name__ == "__main__":
