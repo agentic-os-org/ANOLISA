@@ -151,11 +151,65 @@ def test_virtual_dispatch_respects_joined_results(
     assert all(event["response_body"] == "\n".join(blocks) for event in dispatches)
 
 
+@pytest.mark.parametrize(
+    ("name", "payload", "failed"),
+    [
+        ("ce-sb-T093__Read", {"error": "File not found"}, True),
+        ("ce-sb-T093__Edit", {"error": "No matching text"}, True),
+        ("ce-sb-T093__Read", {"content": '{"error":"file data"}'}, False),
+        ("ce-sb-T093__Read", {"error": ""}, False),
+        ("ce-sb-T093__Read", {"error": {"field": "value"}}, False),
+        ("ce-mock-T093__lookup", {"error": "domain data"}, False),
+        ("lookup", {"error": "domain data"}, False),
+    ],
+)
+def test_sandbox_operation_error_in_normal_mcp_reply(
+    tmp_path: Path, name: str, payload: dict[str, Any], failed: bool
+) -> None:
+    body = json.dumps(payload)
+    content = [{"type": "text", "text": body}]
+    with patch.object(json, "loads", wraps=json.loads) as loads:
+        events = _convert(tmp_path, content, tool_name=name)
+
+    result = next(
+        event["message"]["content"][0]
+        for event in events
+        if event["type"] == "message" and event["message"]["role"] == "user"
+    )
+    dispatch = next(event for event in events if event["type"] == "tool_dispatch")
+    assert result["is_error"] is failed
+    assert result["content"] == content
+    assert dispatch["response_status"] == (500 if failed else 200)
+    assert dispatch["response_body"] == body
+    assert sum(call.args[0] == body for call in loads.call_args_list) == 1
+
+
+def test_sandbox_validation_status_preserves_explicit_tool_error(
+    tmp_path: Path,
+) -> None:
+    body = '{"detail":[{"type":"missing","loc":[],"msg":"required"}]}'
+    events = _convert(
+        tmp_path,
+        [{"type": "text", "text": body}],
+        is_error=True,
+        tool_name="ce-sb-T093__Read",
+    )
+    result = next(
+        event["message"]["content"][0]
+        for event in events
+        if event["type"] == "message" and event["message"]["role"] == "user"
+    )
+    dispatch = next(event for event in events if event["type"] == "tool_dispatch")
+    assert result["is_error"] is True
+    assert dispatch["response_status"] == 422
+
+
 def _convert(
     tmp_path: Path,
     content: list[dict[str, Any]],
     is_error: bool = False,
     exec_command: str | None = None,
+    tool_name: str = "lookup",
 ) -> list[dict[str, Any]]:
     session = tmp_path / "session.jsonl"
     events = [
@@ -168,7 +222,7 @@ def _convert(
                     {
                         "type": "toolCall",
                         "id": "call-1",
-                        "name": "exec" if exec_command else "lookup",
+                        "name": "exec" if exec_command else tool_name,
                         "arguments": {"command": exec_command} if exec_command else {},
                     }
                 ],
@@ -180,7 +234,7 @@ def _convert(
             "message": {
                 "role": "toolResult",
                 "toolCallId": "call-1",
-                "toolName": "lookup",
+                "toolName": tool_name,
                 "isError": is_error,
                 "content": content,
             },
@@ -192,7 +246,7 @@ def _convert(
     output = tmp_path / "trace.jsonl"
     convert_session_to_trace(
         str(session),
-        {"task_id": "T001", "tools": [{"name": "lookup"}]},
+        {"task_id": "T001", "tools": [{"name": tool_name}]},
         str(output),
         preloaded_audit_data={},
     )
