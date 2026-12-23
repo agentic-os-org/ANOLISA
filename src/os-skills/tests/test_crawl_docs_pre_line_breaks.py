@@ -75,6 +75,10 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             self.crawl_docs.save_markdown_file(page, path)
             return path.read_text(encoding="utf-8")
 
+    def test_inline_command_preserves_spaces_in_quoted_arguments(self):
+        saved = self._saved('<p>Run <code>printf "a  b"</code> now.</p>')
+        self.assertIn('printf "a  b"', saved)
+
     def test_cached_command_has_one_break_per_source_newline(self) -> None:
         for newline in ("\r\n", "\r", "\n"):
             with self.subTest(newline=newline):

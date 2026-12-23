@@ -294,10 +294,16 @@ def _convert_guide(html: str) -> str:
     options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
     table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
-    if "<pre" not in html and not has_labels and not table_markup:
+    if "<pre" not in html and "<code" not in html and not has_labels and not table_markup:
         return markdownify.markdownify(html, **options)
 
     class GuideConverter(markdownify.MarkdownConverter):
+
+        def process_text(self, el: Any, parent_tags: Any = None) -> str:
+            # Quoted arguments can contain significant repeated spaces.
+            if parent_tags and "code" in parent_tags and "pre" not in parent_tags:
+                parent_tags = parent_tags | {"pre"}
+            return super().process_text(el, parent_tags)
 
         def escape(self, text: str, parent_tags: Any) -> str:
             escape = super().escape
