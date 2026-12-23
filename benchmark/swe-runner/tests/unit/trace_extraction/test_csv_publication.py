@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -121,3 +122,67 @@ def test_failed_restore_leaves_original_summary_for_recovery(tmp_path: Path, mon
     assert saved.read_bytes() == original.pop(Path("trace_summary.csv"))
     for path, content in original.items():
         assert (output / path).read_bytes() == content
+
+
+@pytest.mark.parametrize("blocked", [".", "z-case"])
+def test_incomplete_scan_preserves_previous_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked: str
+) -> None:
+    root, output = tmp_path / "traces", tmp_path / "out"
+    _trace(root, "a-case", total_input_tokens=5)
+    _trace(root, "z-case", total_input_tokens=7)
+    write_trace_analysis_csvs(root, output)
+    original = _files(output)
+    _trace(root, "a-case", total_input_tokens=99)
+    denied = root / blocked
+    scandir, listdir = os.scandir, os.listdir
+
+    # Simulate the OS refusing to list a directory. pathlib uses different
+    # calls for iterdir and glob depending on the Python version.
+    def checked_scandir(path):
+        if path == denied or path == str(denied):
+            raise PermissionError("scan denied")
+        return scandir(path)
+
+    def checked_listdir(path):
+        if path == denied or path == str(denied):
+            raise PermissionError("scan denied")
+        return listdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", checked_scandir)
+        patch.setattr(os, "listdir", checked_listdir)
+        with pytest.raises(ExtractionError, match="scan denied") as error:
+            write_trace_analysis_csvs(root, output)
+        assert str(denied) in str(error.value)
+    assert _files(output) == original
+
+    write_trace_analysis_csvs(root, output)
+    assert b"99" in (output / "trace_details/a-case.csv").read_bytes()
+    assert (output / "trace_details/z-case.csv").is_file()
+
+
+def test_offline_scan_rejects_an_uninspectable_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, output = tmp_path / "traces", tmp_path / "out"
+    _trace(root, "case")
+    stat = Path.stat
+
+    def unavailable(path: Path, **kwargs: bool) -> os.stat_result:
+        if path == root / "case":
+            raise PermissionError("cannot inspect case")
+        return stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", unavailable)
+    with pytest.raises(ExtractionError, match="cannot inspect case"):
+        write_trace_analysis_csvs(root, output)
+    assert not output.exists()
+
+
+def test_offline_scan_ignores_non_traces_and_empty_directories(tmp_path: Path) -> None:
+    root, output = tmp_path / "traces", tmp_path / "out"
+    _trace(root, "case")
+    (root / "empty").mkdir()
+    for path in (root / "trace.json", root / "case/notrace.json", root / "case/trace.json.tmp"):
+        path.write_text("not JSON", encoding="utf-8")
+    details, _ = write_trace_analysis_csvs(root, output)
+    assert [path.name for path in details.iterdir()] == ["case.csv"]

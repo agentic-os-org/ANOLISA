@@ -17,6 +17,7 @@
 import json
 import logging
 import os
+import stat
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -87,11 +88,23 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
 def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
     """Yield trace JSON files under <trace_root>/<instance_id>/trace*.json."""
     root = Path(trace_root)
-    if not root.exists():
-        raise ExtractionError(f"Trace directory not found: {root}")
+    try:
+        children = sorted(root.iterdir())
+    except FileNotFoundError as exc:
+        raise ExtractionError(f"Trace directory not found: {root}") from exc
+    except OSError as exc:
+        raise ExtractionError(f"Cannot scan trace directory {root}: {exc}") from exc
 
-    for instance_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-        for trace_file in sorted(instance_dir.glob("trace*.json")):
+    for instance_dir in children:
+        # glob can hide scan errors. An unreadable case would look empty,
+        # causing the exporter to retire its previous detail CSV.
+        try:
+            if not stat.S_ISDIR(instance_dir.stat().st_mode):
+                continue
+            traces = sorted(path for path in instance_dir.iterdir() if path.match("trace*.json"))
+        except OSError as exc:
+            raise ExtractionError(f"Cannot scan trace directory {instance_dir}: {exc}") from exc
+        for trace_file in traces:
             yield instance_dir.name, trace_file
 
 
