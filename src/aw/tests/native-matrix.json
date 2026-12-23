@@ -4957,6 +4957,22 @@
           "tests": 4
         },
         {
+          "name": "sight-carrier",
+          "argv": [
+            "env",
+            "AW_TID_NATIVE_TEST=1",
+            "AW_TEST_BINARY={bin}/aw",
+            "{python}",
+            "-m",
+            "unittest",
+            "-v",
+            "sdk/python-adapters/qwenpaw/tests/test_qwenpaw_sight.py"
+          ],
+          "timeout_seconds": 120,
+          "report": "unittest",
+          "tests": 11
+        },
+        {
           "name": "middleware",
           "argv": [
             "{python}",

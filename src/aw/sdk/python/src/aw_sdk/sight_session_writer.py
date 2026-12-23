@@ -85,7 +85,7 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
             raise AwError("tid_carrier_binding_mismatch")
         super().__init__()
         self._instance = aw_instance_id
-        self._active: dict[threading.Thread, bool] = {}
+        self._active: dict[threading.Thread, object] = {}
         self._lock = threading.Lock()
         self._region = map_region(fd, _STRIDE, launcher_verified=test_file is not True)
         try:
@@ -123,13 +123,13 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
         return self._run(self._publish_sync, marker, function, *args, **kwargs)
 
     def _publish_sync(self, identity: SessionKeyIdentity | None) -> bool:
-        return self._publish(identity, sync=True)
+        return self._publish(identity, stack=True)
 
     def __call__(self, identity: SessionKeyIdentity | None) -> bool:
         """Publish or clear a key for a host that owns the restore stack."""
-        return self._publish(identity, sync=False)
+        return self._publish(identity, stack=False)
 
-    def _publish(self, identity: SessionKeyIdentity | None, *, sync: bool) -> bool:
+    def _publish(self, identity: SessionKeyIdentity | None, *, stack: object) -> bool:
         self._check_process()
         if identity is None:
             payload = bytes(48)
@@ -153,7 +153,7 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
             active = thread in self._active
             if active:
                 # Two independent restore stacks cannot share an active marker.
-                if self._active[thread] != sync or load(owner, 2) != local:
+                if self._active[thread] is not stack or load(owner, 2) != local:
                     raise AwError("tid_carrier_slot_collision")
             elif (
                 identity is None
@@ -167,7 +167,7 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
                 if not active:
                     store(owner, 0, 3)
                 raise AwError("tid_carrier_invalid_sequence")
-            self._active[thread] = sync
+            self._active[thread] = stack
             advance(sequence, 1, 4)  # acquire-release
             self._region[offset + 16 : offset + _STRIDE] = payload
             advance(sequence, 1, 3)  # release
