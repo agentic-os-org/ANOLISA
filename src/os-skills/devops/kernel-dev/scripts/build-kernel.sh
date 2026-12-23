@@ -155,12 +155,10 @@ install_deps() {
 get_latest_kernel() {
     local version
     version=$(
-        curl -sL https://kernel.org/ 2>/dev/null \
+        curl -fsSL https://kernel.org/ 2>/dev/null \
             | grep -o 'linux-[0-9.]*\.tar\.xz' \
-            | head -1 \
-            | sed 's/linux-//;s/\.tar\.xz//' \
-            || true
-    )
+            | sed -n '1{s/linux-//;s/\.tar\.xz//;p;}'
+    ) || version=""
 
     if [ -z "$version" ]; then
         version="6.12.9"  # Fallback version
