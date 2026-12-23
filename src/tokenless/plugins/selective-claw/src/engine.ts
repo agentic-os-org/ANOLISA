@@ -372,13 +372,26 @@ export class SelectiveContextEngine implements ContextEngine {
         overlap: suffixOverlap(stored.slice(prefix), incoming.slice(prefix), compareWindowTimes),
       };
     };
-    // A complete content match is a replay even if the gateway re-stamped it.
-    // Only use timestamps to resolve the overlap when content leaves new work.
-    const contentOnly = scan(false);
-    const { prefix: matchLen, overlap } =
-      compareTimes && contentOnly.prefix + contentOnly.overlap < incoming.length
-        ? scan(true)
-        : contentOnly;
+    // Preserve content-matched history even when the gateway re-stamps it and
+    // appends new work. A complete replay or a completed matched turn is not
+    // made new by a timestamp change.
+    let { prefix: matchLen, overlap } = scan(false);
+    // Only revisit the ambiguous user at a divergent prefix boundary. If its
+    // archived turn already has a response and the incoming response differs,
+    // a distinct timestamp can indicate a later repeated question. Do not
+    // discard earlier matched turns or an unfinished archived user message.
+    // Without a stable host ID, identical-timestamp or re-stamped rewritten
+    // responses cannot always be distinguished from genuine repeated turns.
+    if (compareTimes && overlap === 0 && matchLen > 0 &&
+      matchLen < incoming.length && matchLen < stored.length &&
+      incoming[matchLen - 1].role === "user" &&
+      incoming[matchLen - 1].compareTimestamp &&
+      stored[matchLen - 1].compareTimestamp &&
+      incoming[matchLen].role !== "user" && incoming[matchLen].role !== "system" &&
+      records[matchLen].turnSeq === records[matchLen - 1].turnSeq &&
+      !messagesMatch(stored[matchLen - 1], incoming[matchLen - 1], true)) {
+      matchLen--;
+    }
     const toImport = messages.slice(matchLen + overlap);
     this.importMessages(sessionId, toImport);
     const imported = this.store.getMessages(sessionId).slice(stored.length);
