@@ -470,6 +470,39 @@ def resolve_api_key(args, plan):
 _FORBIDDEN_HOST_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
 
 
+def _is_invalid_ipv4_host(host):
+    """Tell whether Node's URL parser would reject a decoded host as a bad IPv4 address.
+
+    A host whose last label is a number is always read as IPv4 there. Short,
+    octal and hexadecimal forms such as 127.1 are valid.
+    """
+    labels = host.lower().split(".")
+    if len(labels) > 1 and not labels[-1]:
+        labels.pop()
+    if not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]):
+        return False
+    if len(labels) > 4:
+        return True
+    numbers = []
+    for label in labels:
+        # Leading zeros mean octal. Ten decimal digits already exceed any address.
+        match = re.fullmatch(r"0x([0-9a-f]*)|0([0-7]*)|([1-9][0-9]{0,9})", label)
+        if not match:
+            return True
+        hexadecimal, octal, decimal = match.groups()
+        if decimal:
+            numbers.append(int(decimal))
+        elif octal is not None:
+            numbers.append(int(octal or "0", 8))
+        else:
+            numbers.append(int(hexadecimal or "0", 16))
+    # The last number fills every byte that the earlier ones leave open.
+    return (
+        any(number > 255 for number in numbers[:-1])
+        or numbers[-1] >= 256 ** (5 - len(numbers))
+    )
+
+
 def validate_base_url(value, flag="--base-url"):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty http:// or https:// URL, got {value!r}.")
@@ -559,6 +592,12 @@ def validate_base_url(value, flag="--base-url"):
         if _FORBIDDEN_HOST_CHAR.search(decoded_host):
             raise SystemExit(
                 f"Invalid value for {flag}: could not parse URL {display_url!r} (forbidden character in host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            )
+        if _is_invalid_ipv4_host(decoded_host):
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {display_url!r} "
+                "(invalid IPv4 address in host; check each number, and put a colon before the port). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
     try:
