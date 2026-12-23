@@ -123,8 +123,10 @@ sysinfo = "0.33"
 [dev-dependencies]
 dirs = { workspace = true }
 actix-web = { version = "4", features = ["macros"] }
-agentsight-enforcer = { path = "crates/agentsight-enforcer", default-features = false, features = ["mock-backend"] }
 criterion = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+agentsight-enforcer = { path = "crates/agentsight-enforcer", default-features = false, features = ["mock-backend"] }
 
 # Linux-only dependencies (eBPF, process inspection, HTTP parsing, etc.)
 [target.'cfg(target_os = "linux")'.dependencies]
