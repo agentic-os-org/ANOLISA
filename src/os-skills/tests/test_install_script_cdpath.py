@@ -112,5 +112,47 @@ class InstallScriptCdpathTests(unittest.TestCase):
             self.assertIn("launch-finished", events)
 
 
+class InstallScriptWrapperMissingValueCdpathTests(unittest.TestCase):
+    """Missing wrapper values stay clean errors when the script runs by relative path."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bash = shutil.which("bash")
+        if not cls.bash:
+            raise unittest.SkipTest("bash not available")
+
+    def test_relative_invocation_reports_missing_values_cleanly(self) -> None:
+        for flag in ("--apikey", "--provider"):
+            with self.subTest(flag=flag):
+                env = dict(os.environ)
+                env["CDPATH"] = "."
+                result = subprocess.run(
+                    [self.bash, "scripts/install-openclaw.sh", flag],
+                    cwd=str(OPENCLAW_DIR),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stderr.strip(), f"missing value for {flag}")
+                self.assertNotIn("install-openclaw.sh: line", result.stderr)
+
+    def test_relative_invocation_with_values_is_not_rejected_as_missing(self) -> None:
+        env = dict(os.environ)
+        env["CDPATH"] = "."
+        result = subprocess.run(
+            [self.bash, "scripts/install-openclaw.sh", "--provider", "aliyun", "--help"],
+            cwd=str(OPENCLAW_DIR),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertNotIn("missing value for --provider", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -78,7 +78,11 @@ while [ "$#" -gt 0 ]; do
       break
       ;;
     --apikey)
-      args+=(--api-key "${2:?missing value for --apikey}")
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "missing value for --apikey" >&2
+        exit 1
+      fi
+      args+=(--api-key "$2")
       shift 2
       ;;
     --apikey=*)
@@ -91,7 +95,11 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --provider)
-      provider="${2:?missing value for --provider}"
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "missing value for --provider" >&2
+        exit 1
+      fi
+      provider="$2"
       append_provider "$provider"
       shift 2
       ;;
