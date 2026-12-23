@@ -133,10 +133,18 @@ def resolve_task_id(trace_filename: str) -> str:
     return parts[0] if len(parts) == 2 else base
 
 
+def _trial_files(directory: Path):
+    """Match the standalone reporter, including for offline archives."""
+    return (
+        path for path in directory.glob("*.jsonl")
+        if not path.name.startswith(".") and path.is_file()
+    )
+
+
 def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                      judge_api_key: str, judge_base_url: str, judge_model_id: str):
     """Generate per-trial JSON reports. Returns count of processed files."""
-    trace_files = sorted(Path(trace_dir).glob("*.jsonl"))
+    trace_files = sorted(_trial_files(Path(trace_dir)))
     if not trace_files:
         print(f"No .jsonl trace files found in: {trace_dir}", file=sys.stderr)
         return 0
@@ -512,7 +520,7 @@ Examples:
     if not trace_name:
         parser.error("a filesystem root cannot supply a trace directory name")
 
-    has_traces = any(trace_path.glob("*.jsonl"))
+    has_traces = any(_trial_files(trace_path))
     if has_traces:
         if not settings["judge_api_key"]:
             print(

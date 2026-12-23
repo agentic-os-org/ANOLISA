@@ -261,6 +261,12 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.run_cached_analyze()
         self.assert_csv_records(self.run_output / "summary.csv")
 
+    def test_nontraces_do_not_require_a_judge(self) -> None:
+        (self.trace_dir / ".staging.jsonl").write_text("partial", encoding="utf-8")
+        (self.trace_dir / "backup.jsonl").mkdir()
+        self.run_cached_analyze()
+        self.assert_csv_records(self.run_output / "summary.csv")
+
     def test_analyze_rejects_stale_counts_before_replacing_reports(self) -> None:
         summary = self.trace_dir / "batch_summary.json"
         counts = {
