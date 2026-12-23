@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1160,14 +1161,29 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
     existing = {}
     raw_existing = None
     try:
-        raw_existing = config_path.read_bytes()
+        config_stat = config_path.stat()
     except FileNotFoundError:
-        raw_existing = None
+        config_stat = None
     except OSError as exc:
         raise SystemExit(
             f"Cannot read OpenClaw config {config_path}: {exc}. "
             "Fix the path or permissions, then rerun the installer."
         ) from exc
+    if config_stat is not None and not stat.S_ISREG(config_stat.st_mode):
+        raise SystemExit(
+            f"Cannot read OpenClaw config {config_path}: not a regular file. "
+            "Fix the path or permissions, then rerun the installer."
+        )
+    if config_stat is not None:
+        try:
+            raw_existing = config_path.read_bytes()
+        except FileNotFoundError:
+            raw_existing = None
+        except OSError as exc:
+            raise SystemExit(
+                f"Cannot read OpenClaw config {config_path}: {exc}. "
+                "Fix the path or permissions, then rerun the installer."
+            ) from exc
 
     if raw_existing is not None:
         try:
@@ -1323,6 +1339,16 @@ def resolved_config_path(args):
     expanded = expand_config_path(validate_config_path(args.config))
     if "\x00" in os.fspath(expanded):
         raise SystemExit("Invalid --config path: expanded path must not contain NUL bytes.")
+    try:
+        config_stat = expanded.stat()
+    except OSError:
+        pass
+    else:
+        if not stat.S_ISREG(config_stat.st_mode):
+            raise SystemExit(
+                f"Cannot read OpenClaw config {expanded}: not a regular file. "
+                "Fix the path or permissions, then rerun the installer."
+            )
     return expanded
 
 
