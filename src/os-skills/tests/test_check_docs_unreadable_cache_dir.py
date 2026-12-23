@@ -54,7 +54,6 @@ class UnreadableCacheDirTests(unittest.TestCase):
     def test_unreadable_cache_is_reported_and_no_work_is_started(self) -> None:
         static, user_cache, cache = self._fixture()
         module = _load()
-        calls: list[str] = []
         real_scandir = os.scandir
 
         def failing_scandir(path, *args, **kwargs):
@@ -76,7 +75,6 @@ class UnreadableCacheDirTests(unittest.TestCase):
         self.assertNotIn("文档不完整（0/13）", printed, printed)
         venv_mock.assert_not_called()
         crawl_mock.assert_not_called()
-        self.assertEqual(calls, [], f"no venv or crawl work may start: {calls}")
         self.assertIn("[兜底] 使用静态文档", printed)
 
 
