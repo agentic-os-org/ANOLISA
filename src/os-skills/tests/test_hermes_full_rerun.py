@@ -18,6 +18,8 @@ class HermesFullRerunTest(unittest.TestCase):
         script = source[: source.index("# Helper functions")]
         script += "VENV_DEPS_OK=false\n"
         for name in (
+            "can_reuse_venv",
+            "can_rebuild_venv",
             "check_venv_deps_satisfied",
             "setup_venv",
             "install_deps",
@@ -44,6 +46,7 @@ install_deps
             root = Path(directory)
             bin_dir = root / "venv/bin"
             bin_dir.mkdir(parents=True)
+            (root / "venv/pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
             # A minimal editable install passes both health checks.
             python = bin_dir / "python"
             python.write_text(

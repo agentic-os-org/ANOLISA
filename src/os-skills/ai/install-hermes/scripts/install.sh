@@ -975,10 +975,20 @@ show_manual_install_hint() {
 # Global flag: set to true when venv already has all deps satisfied
 VENV_DEPS_OK=false
 
+can_reuse_venv() {
+    # Never execute an interpreter through a symlinked venv component.
+    [ -d venv ] && [ ! -L venv ] &&
+        [ -d venv/bin ] && [ ! -L venv/bin ] &&
+        [ -f venv/pyvenv.cfg ] && [ ! -L venv/pyvenv.cfg ]
+}
+
 check_venv_deps_satisfied() {
     # Returns 0 (true) if the venv exists and all Python dependencies are intact.
     # Returns 1 (false) if anything is missing or broken.
     if [ "$USE_VENV" = false ]; then
+        return 1
+    fi
+    if ! can_reuse_venv; then
         return 1
     fi
 
@@ -1056,7 +1066,7 @@ clone_repo() {
                 fi
                 # A retry marker must not be the first write into an unrelated directory.
                 if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}" &&
-                    { can_rebuild_venv || check_venv_deps_satisfied; }; then
+                    can_rebuild_venv; then
                     mkdir -p venv/.hermes-deps-pending
                 fi
             fi
@@ -1156,7 +1166,7 @@ setup_venv() {
         return 0
     fi
 
-    if [ -d venv ] && check_venv_deps_satisfied; then
+    if can_reuse_venv && check_venv_deps_satisfied; then
         log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
         VENV_DEPS_OK=true
         return 0
