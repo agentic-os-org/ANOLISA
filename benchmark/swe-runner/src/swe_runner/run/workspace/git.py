@@ -62,11 +62,17 @@ def run_git(
     timeout: float | None = None,
     check: bool = False,
     preserve_newlines: bool = False,
+    preserve_stdout_bytes: bool = False,
 ) -> CommandResult:
     """Run a git command with normalized execution and optional error mapping."""
     command = _git_command(args, work_dir=work_dir, config=config)
     try:
-        result = run_command(command, timeout=timeout, preserve_newlines=preserve_newlines)
+        result = run_command(
+            command,
+            timeout=timeout,
+            preserve_newlines=preserve_newlines,
+            preserve_stdout_bytes=preserve_stdout_bytes,
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitCommandError(command, output=str(exc).strip() or type(exc).__name__) from exc
     if check and result.returncode != 0:
@@ -116,7 +122,7 @@ def cached_diff(
     base_revision: str | None = None,
     pathspecs: Sequence[str] = (),
 ) -> str:
-    """Return the cached text diff for *work_dir*."""
+    """Return the cached diff with undecodable bytes preserved until patch filtering."""
     args = ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"]
     if base_revision:
         args.append(base_revision)
@@ -147,6 +153,6 @@ def cached_diff(
             ("diff.submodule", "short"),
         ),
         check=True,
-        preserve_newlines=True,
+        preserve_stdout_bytes=True,
     )
     return result.stdout

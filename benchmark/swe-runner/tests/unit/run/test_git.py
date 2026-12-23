@@ -45,9 +45,10 @@ def test_run_git_adds_worktree_and_config_options() -> None:
         )
 
     mock_run.assert_called_once_with(
-        ("git", "-C", "/tmp/repo", "-c", "core.quotepath=off", "diff"),
+        ("git", "-C", str(Path("/tmp/repo")), "-c", "core.quotepath=off", "diff"),
         timeout=5,
         preserve_newlines=False,
+        preserve_stdout_bytes=False,
     )
     assert result.stdout == "ok\n"
 

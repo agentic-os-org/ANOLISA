@@ -132,6 +132,24 @@ def test_run_command_check_true_preserve_newlines_decodes_error_streams(tmp_path
     assert "bad utf8 \ufffd detail" in str(exc)
 
 
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_preserve_stdout_bytes_keeps_diagnostics_readable(returncode: int) -> None:
+    script = (
+        "import sys\n"
+        "sys.stdout.buffer.write(b'out \\xff\\r\\n')\n"
+        "sys.stderr.buffer.write(b'err \\xff\\r\\n')\n"
+        f"sys.exit({returncode})"
+    )
+    result = run_command([sys.executable, "-c", script], preserve_stdout_bytes=True)
+
+    assert result.returncode == returncode
+    assert result.stderr == "err \ufffd\r\n"
+    if returncode == 0:
+        assert result.stdout.encode("utf-8", "surrogateescape") == b"out \xff\r\n"
+    else:
+        assert result.stdout == "out \ufffd\r\n"
+
+
 def test_run_command_check_true_returns_result_on_zero_exit() -> None:
     result = run_command([sys.executable, "-c", "print('ok')"], check=True)
     assert result.returncode == 0

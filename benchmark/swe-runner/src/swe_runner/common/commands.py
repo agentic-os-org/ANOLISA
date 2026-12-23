@@ -78,6 +78,7 @@ def run_command(
     encoding: str = "utf-8",
     errors: str = "replace",
     preserve_newlines: bool = False,
+    preserve_stdout_bytes: bool = False,
 ) -> CommandResult:
     """Run a text command and return a normalized result.
 
@@ -85,9 +86,13 @@ def run_command(
     them to their own domain errors; nonzero checked exits raise
     :class:`CommandExecutionError` (a ``subprocess.CalledProcessError``
     subclass) so ``str(exc)`` retains stderr/stdout diagnostics.
+
+    ``preserve_stdout_bytes`` captures successful stdout without newline
+    translation and decodes it with surrogateescape. Stderr and failed
+    commands still use the configured diagnostic error policy.
     """
     normalized_args = tuple(args)
-    if preserve_newlines:
+    if preserve_newlines or preserve_stdout_bytes:
         # Text mode translates CRLF and bare CR even on Linux. For data
         # such as a diff, those bytes can be part of a hunk's context.
         raw = subprocess.run(
@@ -97,10 +102,11 @@ def run_command(
             timeout=timeout,
             check=False,
         )
+        stdout_errors = "surrogateescape" if preserve_stdout_bytes and raw.returncode == 0 else errors
         result = CommandResult(
             args=normalized_args,
             returncode=raw.returncode,
-            stdout=_decode_stream(raw.stdout, encoding=encoding, errors=errors),
+            stdout=_decode_stream(raw.stdout, encoding=encoding, errors=stdout_errors),
             stderr=_decode_stream(raw.stderr, encoding=encoding, errors=errors),
         )
     else:

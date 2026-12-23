@@ -212,6 +212,10 @@ run before execution. The file is read once into the run settings. Matching
 instances retain dataset order, then `--filter` and `--slice` apply as usual;
 IDs absent from the selected dataset do not match any instance.
 
+The Git diff kept after patch filtering must be valid UTF-8. If it contains
+undecodable bytes, the instance fails with a post-processing error instead
+of submitting a prediction with altered bytes or only part of the edit.
+
 ### Resume and Rerun
 
 By default, runner checks `<output>/run/results/*.json` and skips instances that
