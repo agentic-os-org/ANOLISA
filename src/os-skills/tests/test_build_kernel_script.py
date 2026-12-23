@@ -63,6 +63,29 @@ class BuildKernelScriptTestCase(unittest.TestCase):
         self.assertNotIn("\x1b", offline.stdout)
         self.assertIn("using fallback: 6.12.9", offline.stderr)
 
+    def test_latest_kernel_ignores_a_partial_transfer(self):
+        result = self._run_bash(
+            f"""
+            source "{SCRIPT}"
+            curl() {{ echo linux-5.10.1.tar.xz; return 18; }}
+            get_latest_kernel
+            """
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "6.12.9\n")
+        self.assertIn("using fallback", result.stderr)
+
+    def test_latest_kernel_drains_long_release_lists(self):
+        result = self._run_bash(
+            f"""
+            source "{SCRIPT}"
+            curl() {{ echo linux-6.14.3.tar.xz; printf 'linux-6.12.%s.tar.xz\\n' {{1..5000}}; }}
+            get_latest_kernel
+            """
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "6.14.3\n")
+
     def test_cli_rejects_unknown_config_type_before_starting_build(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
