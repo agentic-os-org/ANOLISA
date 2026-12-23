@@ -360,6 +360,18 @@ fn load_all_tasks(svc: &MemoryService) -> Result<Vec<Task>> {
 /// `root_fd` like every other content tool (see `safe_fs`'s module doc): a
 /// symlink planted at `tasks/<id>.md` must fail with `PathOutsideMount`,
 /// never redirect the write outside the mount.
+fn parse_task_status(s: &str) -> Result<TaskStatus> {
+    match s {
+        "in-progress" => Ok(TaskStatus::InProgress),
+        "blocked" => Ok(TaskStatus::Blocked),
+        "done" => Ok(TaskStatus::Done),
+        "cancelled" => Ok(TaskStatus::Cancelled),
+        _ => Err(MemoryError::InvalidArgument(format!(
+            "unknown status '{s}'; expected in-progress, blocked, done, or cancelled"
+        ))),
+    }
+}
+
 fn save_task(svc: &MemoryService, task: &Task) -> Result<()> {
     let rel = std::path::Path::new(TASKS_DIR).join(format!("{}.md", task.id));
     // Same pattern as tools/write.rs: validate the parent path against
@@ -474,17 +486,7 @@ pub fn memory_task_save(
         task.title = title.to_string();
     }
     if let Some(s) = status {
-        task.status = match s {
-            "in-progress" => TaskStatus::InProgress,
-            "blocked" => TaskStatus::Blocked,
-            "done" => TaskStatus::Done,
-            "cancelled" => TaskStatus::Cancelled,
-            _ => {
-                return Err(MemoryError::InvalidArgument(format!(
-                    "unknown status '{s}'; expected in-progress, blocked, done, or cancelled"
-                )));
-            }
-        };
+        task.status = parse_task_status(s)?;
     }
     if let Some(p) = progress {
         task.progress = p.min(100);
@@ -593,13 +595,14 @@ pub fn memory_task_resume(svc: &MemoryService, id: &str) -> Result<String> {
 
 /// List tasks, optionally filtered by status.
 pub fn memory_task_list(svc: &MemoryService, status_filter: Option<&str>) -> Result<String> {
+    let parsed_status = status_filter.map(parse_task_status).transpose()?;
     let tasks = load_all_tasks(svc)?;
 
     let filtered: Vec<TaskSummary> = tasks
         .iter()
         .filter(|t| {
-            if let Some(filter) = status_filter {
-                t.status.to_string() == filter
+            if let Some(status) = parsed_status {
+                t.status == status
             } else {
                 // Default: show active tasks (in-progress + blocked).
                 matches!(t.status, TaskStatus::InProgress | TaskStatus::Blocked)
@@ -810,6 +813,42 @@ mod tests {
         }
         assert!(parse_task("---\r\ntitle: Plan\r\n---extra\r\n").is_err());
         assert!(parse_task("---\r\ntitle: Plan\r\n").is_err());
+    }
+
+    #[test]
+    fn list_tasks_rejects_unknown_status() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Documented status",
+            Some("in-progress"),
+            Some(40),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let listed = memory_task_list(&svc, Some("in-progress")).unwrap();
+        assert!(listed.contains("Documented status"));
+
+        let active = memory_task_list(&svc, None).unwrap();
+        assert!(active.contains("Documented status"));
+
+        for bad in ["in_progress", "inprogress", "IN-PROGRESS", "unknown"] {
+            let err = memory_task_list(&svc, Some(bad)).unwrap_err();
+            assert!(
+                matches!(err, MemoryError::InvalidArgument(_)),
+                "expected InvalidArgument for {bad:?}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(&format!("unknown status '{bad}'")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
