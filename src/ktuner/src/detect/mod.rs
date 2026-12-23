@@ -9,6 +9,27 @@ mod java_application_argument_regressions {
     use super::*;
 
     #[test]
+    fn marker_priority_and_misses_survive_repeated_lookups() {
+        for _ in 0..2 {
+            for (cmdline, expected) in [
+                (
+                    "java\0org.apache.hadoop.hbase.master.HMaster",
+                    Some("hbase"),
+                ),
+                ("node\0/opt/kafkajs/index.js", None),
+                ("java\0org.apache.hadoop.yarn.server.Main", Some("hadoop")),
+                ("python3\0/opt/hadoop/worker.py", None),
+            ] {
+                assert_eq!(
+                    runtime_service_from_cmdline(cmdline),
+                    expected,
+                    "{cmdline:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn java_application_arguments_do_not_name_a_service() {
         for cmdline in [
             "java\0-jar\0/opt/client/report.jar\0kafka",
@@ -2470,10 +2491,14 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
         }
     }
 
-    let marker_tokens: Vec<Vec<String>> = RUNTIME_SERVICE_MARKERS
-        .iter()
-        .map(|(marker, _)| name_tokens(marker))
-        .collect();
+    // Only the fixed service markers are shared. Candidate names stay local
+    // to the process being inspected, and the table keeps its priority order.
+    static MARKER_TOKENS: std::sync::LazyLock<Vec<Vec<String>>> = std::sync::LazyLock::new(|| {
+        RUNTIME_SERVICE_MARKERS
+            .iter()
+            .map(|(marker, _)| name_tokens(marker))
+            .collect()
+    });
     let names: Vec<CandidateName> = candidates
         .iter()
         .map(|c| {
@@ -2488,7 +2513,7 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
         })
         .collect();
 
-    for ((_, svc), needle) in RUNTIME_SERVICE_MARKERS.iter().zip(marker_tokens.iter()) {
+    for ((_, svc), needle) in RUNTIME_SERVICE_MARKERS.iter().zip(MARKER_TOKENS.iter()) {
         if names.iter().any(|name| name.matches(needle)) {
             return Some(svc);
         }
