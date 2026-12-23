@@ -21,6 +21,8 @@ edition = "2024"
 # reference these via `{ workspace = true }`; the root crate is being
 # migrated to workspace deps incrementally.
 [workspace.dependencies]
+glob = "0.3.1"
+cc = "1.1.31"
 url = "2"
 anyhow = "1.0.86"
 actplane-ifc-compiler = { git = "https://github.com/eunomia-bpf/ActPlane.git", rev = "a62e5d9d96f91101cda019519053e950d532380a" }
@@ -62,7 +64,7 @@ edition = "2024"
 [features]
 default = ["server", "bpf-build"]
 # Disable for macOS cross builds so Linux host tools are not compiled.
-bpf-build = ["dep:libbpf-cargo", "dep:bindgen", "dep:cc", "dep:cbindgen"]
+bpf-build = ["dep:libbpf-cargo", "dep:bindgen", "dep:cbindgen"]
 server = [
     "dep:actix-web",
     "dep:actix-cors",
@@ -77,6 +79,7 @@ crate-type = ["cdylib", "rlib"]
 
 # Cross-platform dependencies (compile on all OSes)
 [dependencies]
+glob = { workspace = true }
 memchr = { workspace = true }
 url = { workspace = true }
 agentsight-audit = { path = "crates/agentsight-audit" }
@@ -148,7 +151,6 @@ clru = "0.6.2"
 moka = { version = "0.12.10", features = ["sync"] }
 num_cpus = "1.16.0"
 ctor = "0.2.8"
-glob = "0.3.1"
 uname = "0.1.1"
 httparse = "1.10.1"
 hpack = "0.3"
@@ -179,11 +181,13 @@ harness = false
 [profile.dev]
 debug-assertions = false
 
+[build-dependencies]
+cc = { workspace = true }
+
 # Linux-only build dependencies (eBPF skeleton + C header generation)
 [target.'cfg(target_os = "linux")'.build-dependencies]
 libbpf-cargo = { version = "0.23.3", optional = true }
 bindgen = { version = "0.69.4", optional = true }
-cc = { version = "1.1.31", optional = true }
 cbindgen = { version = "0.27", optional = true }
 
 # Redirect the pinned ActPlane git dependencies to the reviewed vendored copies.

@@ -2,7 +2,7 @@
 //!
 //! Linux: full eBPF-based tracing (probes → parser → aggregator → storage), or
 //! trajectory collection only when `--no-ebpf` is passed.
-//! macOS: trajectory collection only (JSONL file scanning → ATIF → SQLite).
+//! macOS: local trajectory collection and optional native resource sampling.
 
 use structopt::StructOpt;
 
