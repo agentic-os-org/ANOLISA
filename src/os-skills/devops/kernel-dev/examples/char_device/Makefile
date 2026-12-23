@@ -79,13 +79,13 @@ test: all install status
 	@echo ""
 	@echo "=== Testing Device Read ==="
 	@echo "Reading from /dev/$(DEVICE_NAME):"
-	@sudo cat /dev/$(DEVICE_NAME) || echo "Read test failed"
+	@sudo cat /dev/$(DEVICE_NAME) || { echo "Read test failed"; exit 1; }
 	@echo ""
 	@echo "=== Testing Device Write ==="
 	@echo "Writing to /dev/$(DEVICE_NAME):"
 	@echo "Test message from user" | sudo tee /dev/$(DEVICE_NAME) > /dev/null
 	@echo "Reading back:"
-	@sudo cat /dev/$(DEVICE_NAME) || echo "Read back failed"
+	@sudo cat /dev/$(DEVICE_NAME) || { echo "Read back failed"; exit 1; }
 	@echo ""
 	@$(MAKE) -f "$(MAKEFILE_PATH)" KERNEL_DIR="$(KERNEL_DIR)" status
 
