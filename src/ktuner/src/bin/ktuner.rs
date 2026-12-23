@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use ktuner_engine::{
@@ -329,9 +331,9 @@ fn check_selection<'a>(exclude: &'a [String], only: &'a [String]) -> Result<Sele
         anyhow::bail!("check takes either --only or --exclude, not both");
     }
     Ok(if !only.is_empty() {
-        Selection::Only(only)
+        Selection::only(only)
     } else if !exclude.is_empty() {
-        Selection::Except(exclude)
+        Selection::except(exclude)
     } else {
         Selection::All
     })
@@ -388,65 +390,110 @@ fn param_matches(candidate: &str, requested: &str) -> bool {
     candidate == requested || normalize_param(candidate) == normalize_param(requested)
 }
 
+/// Batch lookup index for parameter names. Verbatim spellings and normalized
+/// aliases are indexed once, so checking many recommendations or many requested
+/// names does not repeat the same normalization for every pair.
+struct NameIndex<'a> {
+    exact: HashSet<&'a str>,
+    normalized: HashSet<String>,
+}
+
+impl<'a> NameIndex<'a> {
+    fn from_strs(values: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut exact = HashSet::new();
+        let mut normalized = HashSet::new();
+        for value in values {
+            exact.insert(value);
+            normalized.insert(normalize_param(value));
+        }
+        Self { exact, normalized }
+    }
+
+    fn contains(&self, candidate: &str) -> bool {
+        self.exact.contains(candidate) || self.normalized.contains(&normalize_param(candidate))
+    }
+}
+
 /// Whether one of `names` addresses `param`: the one predicate behind every
 /// operator selection. `--exclude` drops the parameters its names address,
 /// `--only` drops the ones they do not.
+#[cfg(test)]
 fn is_excluded(param: &str, names: &[String]) -> bool {
-    names.iter().any(|name| param_matches(param, name))
+    NameIndex::from_strs(names.iter().map(String::as_str)).contains(param)
 }
 
 /// The operator's plan selection: `--exclude` names the recommendations to
 /// leave out, `--only` names the ones to keep, and neither flag selects the
-/// whole plan. Both flags name parameters the same way (the shared
-/// [`is_excluded`] predicate) and feed the same [`skip_reason`] classification
-/// and [`would_skip_json`] list, so they differ only in the sense of a match.
-#[derive(Clone, Copy)]
+/// whole plan. Both flags name parameters the same way and feed the same
+/// [`skip_reason`] classification and [`would_skip_json`] list, so they differ
+/// only in the sense of a match.
 enum Selection<'a> {
     /// No flag: every in-scope recommendation is selected.
     All,
     /// `--exclude`: everything but the named parameters.
-    Except(&'a [String]),
+    Except(&'a [String], NameIndex<'a>),
     /// `--only`: nothing but the named parameters.
-    Only(&'a [String]),
+    Only(&'a [String], NameIndex<'a>),
 }
 
 impl<'a> Selection<'a> {
+    fn only(names: &'a [String]) -> Self {
+        Self::Only(
+            names,
+            NameIndex::from_strs(names.iter().map(String::as_str)),
+        )
+    }
+
+    fn except(names: &'a [String]) -> Self {
+        Self::Except(
+            names,
+            NameIndex::from_strs(names.iter().map(String::as_str)),
+        )
+    }
+
     /// The names the operator gave, whichever flag carried them.
-    fn names(self) -> &'a [String] {
+    fn names(&self) -> &'a [String] {
         match self {
             Selection::All => &[],
-            Selection::Except(names) | Selection::Only(names) => names,
+            Selection::Except(names, _) | Selection::Only(names, _) => names,
+        }
+    }
+
+    fn index(&self) -> Option<&NameIndex<'a>> {
+        match self {
+            Selection::All => None,
+            Selection::Except(_, index) | Selection::Only(_, index) => Some(index),
         }
     }
 
     /// Whether the operator's instruction drops `param`: `--exclude` drops
     /// what its names address, `--only` drops what they do not.
-    fn drops(self, param: &str) -> bool {
-        let named = is_excluded(param, self.names());
+    fn drops(&self, param: &str) -> bool {
+        let named = self.index().is_some_and(|index| index.contains(param));
         match self {
             Selection::All => false,
-            Selection::Except(_) => named,
-            Selection::Only(_) => !named,
+            Selection::Except(_, _) => named,
+            Selection::Only(_, _) => !named,
         }
     }
 
     /// The reason a dropped entry is reported with, or `None` when no flag
     /// dropped anything.
-    fn drop_reason(self) -> Option<&'static str> {
+    fn drop_reason(&self) -> Option<&'static str> {
         match self {
             Selection::All => None,
-            Selection::Except(_) => Some(EXCLUDED),
-            Selection::Only(_) => Some(NOT_SELECTED),
+            Selection::Except(_, _) => Some(EXCLUDED),
+            Selection::Only(_, _) => Some(NOT_SELECTED),
         }
     }
 
     /// The key the inert-name report is published under, or `None` when no
     /// flag was given.
-    fn unmatched_key(self) -> Option<&'static str> {
+    fn unmatched_key(&self) -> Option<&'static str> {
         match self {
             Selection::All => None,
-            Selection::Except(_) => Some("unmatched_exclude"),
-            Selection::Only(_) => Some("unmatched_only"),
+            Selection::Except(_, _) => Some("unmatched_exclude"),
+            Selection::Only(_, _) => Some("unmatched_only"),
         }
     }
 
@@ -454,7 +501,7 @@ impl<'a> Selection<'a> {
     /// the names that addressed no in-scope recommendation, in the order
     /// given. `None` when no flag was given or every name matched.
     fn unmatched_report(
-        self,
+        &self,
         in_scope: &[Recommendation],
     ) -> Option<(&'static str, serde_json::Value)> {
         let key = self.unmatched_key()?;
@@ -470,7 +517,7 @@ where
     T: AsRef<[String]> + ?Sized,
 {
     fn from(names: &'a T) -> Self {
-        Selection::Except(names.as_ref())
+        Selection::except(names.as_ref())
     }
 }
 
@@ -479,11 +526,7 @@ where
 /// short-circuit counts and the dry-run preview classify one list
 /// identically. The operator's own selection outranks the environment
 /// reasons: it is the reason THIS run drops the entry.
-fn skip_reason<'a>(
-    rec: &Recommendation,
-    selection: impl Into<Selection<'a>>,
-) -> Option<&'static str> {
-    let selection = selection.into();
+fn skip_reason<'a>(rec: &Recommendation, selection: &Selection<'a>) -> Option<&'static str> {
     if selection.drops(&rec.param) {
         selection.drop_reason()
     } else if !rec.writable {
@@ -509,7 +552,7 @@ fn skip_reason<'a>(
 fn predicted_score(eval: &rules::EvalResult, view: &[Recommendation]) -> usize {
     let applicable: Vec<Recommendation> = view
         .iter()
-        .filter(|rec| skip_reason(rec, &[]).is_none())
+        .filter(|rec| skip_reason(rec, &Selection::All).is_none())
         .cloned()
         .collect();
     eval.score_after_applying(&applicable)
@@ -519,9 +562,8 @@ fn predicted_score(eval: &rules::EvalResult, view: &[Recommendation]) -> usize {
 /// leave out, in plan order, with the reason it is left out.
 fn would_skip_json<'a>(
     in_scope: &[Recommendation],
-    selection: impl Into<Selection<'a>>,
+    selection: &Selection<'a>,
 ) -> Vec<serde_json::Value> {
-    let selection = selection.into();
     in_scope
         .iter()
         .filter_map(|rec| {
@@ -543,13 +585,13 @@ fn would_skip_json<'a>(
 /// exact old shape.
 fn unmatched_exclude_json<'a>(
     in_scope: &[Recommendation],
-    selection: impl Into<Selection<'a>>,
+    selection: &Selection<'a>,
 ) -> Option<serde_json::Value> {
-    let selection = selection.into();
+    let index = NameIndex::from_strs(in_scope.iter().map(|rec| rec.param.as_str()));
     let unmatched: Vec<&str> = selection
         .names()
         .iter()
-        .filter(|name| !in_scope.iter().any(|rec| param_matches(&rec.param, name)))
+        .filter(|name| !index.contains(name))
         .map(String::as_str)
         .collect();
     (!unmatched.is_empty()).then(|| json!(unmatched))
@@ -566,9 +608,8 @@ fn unmatched_exclude_json<'a>(
 fn tune_short_circuit<'a>(
     in_scope: &[Recommendation],
     applicable: usize,
-    selection: impl Into<Selection<'a>>,
+    selection: &Selection<'a>,
 ) -> Option<(serde_json::Value, i32)> {
-    let selection = selection.into();
     if applicable > 0 {
         return None;
     }
@@ -676,9 +717,8 @@ fn would_clear_json(applicable: &[Recommendation]) -> Vec<&'static str> {
 fn dry_run_output<'a>(
     in_scope: &[Recommendation],
     applicable: &[Recommendation],
-    selection: impl Into<Selection<'a>>,
+    selection: &Selection<'a>,
 ) -> serde_json::Value {
-    let selection = selection.into();
     let recs_json: Vec<serde_json::Value> = applicable.iter().map(rec_json).collect();
     let would_skip = would_skip_json(in_scope, selection);
     let mut body = json!({
@@ -717,9 +757,8 @@ fn dry_run_output<'a>(
 fn dry_run_preview<'a>(
     mut body: serde_json::Value,
     in_scope: &[Recommendation],
-    selection: impl Into<Selection<'a>>,
+    selection: &Selection<'a>,
 ) -> serde_json::Value {
-    let selection = selection.into();
     if let Some(object) = body.as_object_mut() {
         object.insert("dry_run".to_string(), json!(true));
         object
@@ -753,9 +792,8 @@ fn tune_output<'a>(
     outcome: &tuner::ApplyOutcome,
     score_before: usize,
     score_after: usize,
-    selection: impl Into<Selection<'a>>,
+    selection: &Selection<'a>,
 ) -> serde_json::Value {
-    let selection = selection.into();
     let failed: Vec<serde_json::Value> = outcome
         .failed
         .iter()
@@ -840,9 +878,9 @@ fn cmd_tune(
         anyhow::bail!("tune takes either --only or --exclude, not both");
     }
     let selection = if !only.is_empty() {
-        Selection::Only(&only)
+        Selection::only(&only)
     } else if !exclude.is_empty() {
-        Selection::Except(&exclude)
+        Selection::except(&exclude)
     } else {
         Selection::All
     };
@@ -866,12 +904,12 @@ fn cmd_tune(
     // after the category/conservative filters.
     let applicable: Vec<Recommendation> = recs
         .iter()
-        .filter(|r| skip_reason(r, selection).is_none())
+        .filter(|r| skip_reason(r, &selection).is_none())
         .cloned()
         .collect();
-    if let Some((output, code)) = tune_short_circuit(&recs, applicable.len(), selection) {
+    if let Some((output, code)) = tune_short_circuit(&recs, applicable.len(), &selection) {
         let output = if dry_run {
-            dry_run_preview(output, &recs, selection)
+            dry_run_preview(output, &recs, &selection)
         } else {
             output
         };
@@ -880,7 +918,7 @@ fn cmd_tune(
     }
 
     if dry_run {
-        let output = dry_run_output(&recs, &applicable, selection);
+        let output = dry_run_output(&recs, &applicable, &selection);
         print_json(&output)?;
         return Ok(0);
     }
@@ -889,7 +927,7 @@ fn cmd_tune(
     let (_, eval_after) = gather()?;
     let score_after = eval_after.score();
 
-    let output = tune_output(&recs, &outcome, score_before, score_after, selection);
+    let output = tune_output(&recs, &outcome, score_before, score_after, &selection);
     print_json(&output)?;
     // Mirror `check`'s exit convention (1 = attention needed): a tune that
     // failed some or all writes must not report success — the old code exited
@@ -898,11 +936,28 @@ fn cmd_tune(
     Ok(if outcome.failed.is_empty() { 0 } else { 1 })
 }
 
+#[cfg(test)]
+thread_local! {
+    static NORMALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_normalize_calls() {
+    NORMALIZE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+fn normalize_calls() -> usize {
+    NORMALIZE_CALLS.with(|calls| calls.get())
+}
+
 /// Normalize a user-supplied parameter name for lookup: sysfs names
 /// (`block/...`, `transparent_hugepage/...`) are filesystem identities and
 /// must stay verbatim. Sysctl namespaces accept slash/dot and case variants,
 /// but network interface identities retain their case and literal dots.
 fn normalize_param(param: &str) -> String {
+    #[cfg(test)]
+    NORMALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
     if param.starts_with("block/") || param.starts_with("transparent_hugepage/") {
         return param.to_string();
     }
@@ -974,7 +1029,7 @@ fn fix_target<'a>(eval: &'a rules::EvalResult, param: &str) -> Result<&'a Recomm
     // The excludes are empty because a single fix has no --exclude, so only
     // the two environment reasons can come back — unwritable outranks
     // runtime-dangerous exactly as it does in the plan.
-    match skip_reason(rec, &[]) {
+    match skip_reason(rec, &Selection::All) {
         Some(UNWRITABLE) => anyhow::bail!("parameter {param} is read-only in this environment"),
         Some(RUNTIME_DANGEROUS) => anyhow::bail!(
             "parameter {param} is dangerous to write at runtime, persist to /etc/sysctl.d instead"
@@ -1199,7 +1254,7 @@ fn why_with(
         // runtime-dangerous knob told the agent the opposite of what every
         // apply path does. `why` is read-only and has no `--exclude`, so no
         // exclusion applies to this classification.
-        if let Some(reason) = skip_reason(rec, &[]) {
+        if let Some(reason) = skip_reason(rec, &Selection::All) {
             output["skip_reason"] = json!(reason);
         }
         return Ok((output, 1));
@@ -1556,7 +1611,7 @@ fn rec_json(r: &Recommendation) -> serde_json::Value {
         "subcategory": category::param_subcategory(&r.param),
         "writable": r.writable,
     });
-    if let Some(reason) = skip_reason(r, &[]) {
+    if let Some(reason) = skip_reason(r, &Selection::All) {
         value["skip_reason"] = json!(reason);
     }
     value
@@ -2179,7 +2234,8 @@ mod tests {
     fn tune_short_circuit_optimal_when_nothing_recommended() {
         // True optimal: no recommendations in scope at all — the output and
         // exit code must stay byte-identical to today's.
-        let (output, code) = tune_short_circuit(&[], 0, &[]).expect("must short-circuit");
+        let (output, code) =
+            tune_short_circuit(&[], 0, &Selection::All).expect("must short-circuit");
         assert_eq!(code, 0);
         assert_eq!(output, json!({ "status": "optimal", "applied": 0 }));
     }
@@ -2195,7 +2251,7 @@ mod tests {
             rec("net.core.somaxconn", false),
         ];
         let (output, code) =
-            tune_short_circuit(&recs, 0, &[]).expect("must short-circuit when blocked");
+            tune_short_circuit(&recs, 0, &Selection::All).expect("must short-circuit when blocked");
         assert_eq!(code, 1);
         assert_eq!(
             output,
@@ -2220,7 +2276,7 @@ mod tests {
         // vm.nr_hugepages: writable, but excluded from runtime writes.
         let recs = vec![rec("vm.nr_hugepages", true)];
         let (output, code) =
-            tune_short_circuit(&recs, 0, &[]).expect("must short-circuit when blocked");
+            tune_short_circuit(&recs, 0, &Selection::All).expect("must short-circuit when blocked");
         assert_eq!(code, 1);
         assert_eq!(output["status"], json!("blocked"));
         assert_eq!(output["blocked_runtime_dangerous"], json!(1));
@@ -2238,7 +2294,7 @@ mod tests {
             rec("vm.nr_hugepages", true),
             rec("kernel.shmmax", false), // dangerous AND unwritable
         ];
-        let (output, _) = tune_short_circuit(&recs, 0, &[]).expect("blocked");
+        let (output, _) = tune_short_circuit(&recs, 0, &Selection::All).expect("blocked");
         assert_eq!(output["recommendations"], json!(4));
         assert_eq!(output["blocked_unwritable"], json!(3));
         assert_eq!(output["blocked_runtime_dangerous"], json!(1));
@@ -2258,7 +2314,7 @@ mod tests {
             rec("fs.file-max", false),
             rec("net.core.somaxconn", true),
         ];
-        assert!(tune_short_circuit(&recs, 1, &[]).is_none());
+        assert!(tune_short_circuit(&recs, 1, &Selection::All).is_none());
     }
 
     #[test]
@@ -2273,7 +2329,8 @@ mod tests {
             rec("vm.swappiness", false),  // unwritable
             rec("vm.nr_hugepages", true), // writable but runtime-dangerous
         ];
-        let (output, code) = tune_short_circuit(&recs, 0, &[]).expect("all blocked short-circuits");
+        let (output, code) =
+            tune_short_circuit(&recs, 0, &Selection::All).expect("all blocked short-circuits");
         assert_eq!(code, 1);
         assert_eq!(
             output["would_skip"],
@@ -2305,7 +2362,7 @@ mod tests {
             boot_unit_enabled: true,
             cleared: Vec::new(),
         };
-        let output = tune_output(&in_scope, &outcome, 30, 35, &[]);
+        let output = tune_output(&in_scope, &outcome, 30, 35, &Selection::All);
         assert_eq!(output["applied"], json!(1));
         assert_eq!(output["failed"], json!([]));
         assert_eq!(
@@ -2324,7 +2381,13 @@ mod tests {
             in_scope.len() as u64
         );
         // A host with nothing filtered reports the same keys, empty list.
-        let clean = tune_output(&[rec("vm.swappiness", true)], &outcome, 30, 35, &[]);
+        let clean = tune_output(
+            &[rec("vm.swappiness", true)],
+            &outcome,
+            30,
+            35,
+            &Selection::All,
+        );
         assert_eq!(clean["would_skip"], json!([]));
     }
 
@@ -2346,14 +2409,14 @@ mod tests {
             boot_unit_enabled: true,
             cleared: vec!["vm.dirty_ratio".to_string()],
         };
-        let output = tune_output(&in_scope, &outcome, 30, 35, &[]);
+        let output = tune_output(&in_scope, &outcome, 30, 35, &Selection::All);
         assert_eq!(output["cleared"], json!(["vm.dirty_ratio"]));
         // Nothing cleared: the key is absent and the body is the one it was.
         let quiet = tuner::ApplyOutcome {
             cleared: Vec::new(),
             ..outcome
         };
-        let output = tune_output(&in_scope, &quiet, 30, 35, &[]);
+        let output = tune_output(&in_scope, &quiet, 30, 35, &Selection::All);
         assert!(output.get("cleared").is_none(), "{output}");
     }
 
@@ -2376,7 +2439,7 @@ mod tests {
             boot_unit_enabled: true,
             cleared: vec!["vm.dirty_ratio".to_string()],
         };
-        let output = tune_output(&in_scope, &outcome, 30, 32, &[]);
+        let output = tune_output(&in_scope, &outcome, 30, 32, &Selection::All);
         assert_eq!(
             output["written"],
             json!([
@@ -2412,7 +2475,7 @@ mod tests {
             boot_unit_enabled: true,
             cleared: Vec::new(),
         };
-        let output = tune_output(&in_scope, &outcome, 40, 39, &[]);
+        let output = tune_output(&in_scope, &outcome, 40, 39, &Selection::All);
         assert_eq!(
             output["written"],
             json!([{ "param": "vm.ktuner_probe", "previous": null, "applied": "10" }])
@@ -2426,7 +2489,7 @@ mod tests {
             boot_unit_enabled: true,
             cleared: Vec::new(),
         };
-        let output = tune_output(&in_scope, &empty, 40, 40, &[]);
+        let output = tune_output(&in_scope, &empty, 40, 40, &Selection::All);
         assert_eq!(output["written"], json!([]), "present and empty: {output}");
         assert_eq!(output["applied"], json!(0));
     }
@@ -2449,7 +2512,7 @@ mod tests {
             boot_unit_enabled: true,
             cleared: Vec::new(),
         };
-        let output = tune_output(&in_scope, &outcome, 30, 31, &[]);
+        let output = tune_output(&in_scope, &outcome, 30, 31, &Selection::All);
         assert_eq!(
             output["written"],
             json!([{ "param": "vm.swappiness", "previous": "60", "applied": "50" }]),
@@ -2471,7 +2534,7 @@ mod tests {
             rec("net.core.somaxconn", false),
             rec("fs.file-max", true),
         ];
-        let output = dry_run_output(&in_scope, &recs, &[]);
+        let output = dry_run_output(&in_scope, &recs, &Selection::All);
         assert_eq!(output["dry_run"], json!(true));
         assert_eq!(output["status"], json!("planned"));
         assert_eq!(output["blocked"], json!(1));
@@ -2481,7 +2544,7 @@ mod tests {
             json!([{ "param": "net.core.somaxconn", "reason": "unwritable" }])
         );
         // A fully applicable plan reports nothing blocked or skipped.
-        let full = dry_run_output(&recs, &recs, &[]);
+        let full = dry_run_output(&recs, &recs, &Selection::All);
         assert_eq!(full["status"], json!("planned"));
         assert_eq!(full["blocked"], json!(0));
         assert_eq!(full["would_skip"], json!([]));
@@ -2498,7 +2561,7 @@ mod tests {
             rec("fs.file-max", false),    // unwritable
             rec("vm.nr_hugepages", true), // writable but runtime-dangerous
         ];
-        let output = dry_run_output(&in_scope, &[rec("vm.swappiness", true)], &[]);
+        let output = dry_run_output(&in_scope, &[rec("vm.swappiness", true)], &Selection::All);
         assert_eq!(
             output["would_skip"],
             json!([
@@ -2514,7 +2577,7 @@ mod tests {
         // A parameter that is both unwritable and runtime-dangerous counts as
         // unwritable only, exactly like the short-circuit partition.
         let both = vec![rec("vm.nr_hugepages", false)];
-        let output = dry_run_output(&both, &[], &[]);
+        let output = dry_run_output(&both, &[], &Selection::All);
         assert_eq!(
             output["would_skip"],
             json!([{ "param": "vm.nr_hugepages", "reason": "unwritable" }])
@@ -2535,7 +2598,7 @@ mod tests {
             rec("vm.swappiness", true),
             rec("vm.overcommit_ratio", true),
         ];
-        let output = dry_run_output(&recs, &recs, &[]);
+        let output = dry_run_output(&recs, &recs, &Selection::All);
         assert_eq!(
             output["would_clear"],
             json!(["vm.dirty_ratio", "vm.overcommit_kbytes"])
@@ -2553,13 +2616,13 @@ mod tests {
             rec("vm.dirty_background_ratio", true),
         ];
         assert_eq!(
-            dry_run_output(&duplicate, &duplicate, &[])["would_clear"],
+            dry_run_output(&duplicate, &duplicate, &Selection::All)["would_clear"],
             json!(["vm.dirty_background_bytes"])
         );
         // A plan whose parameters have no twin keeps the shape it always had:
         // the key is absent, exactly like `fix --dry-run`'s.
         let plain = vec![rec("vm.swappiness", true)];
-        let output = dry_run_output(&plain, &plain, &[]);
+        let output = dry_run_output(&plain, &plain, &Selection::All);
         assert!(output.get("would_clear").is_none(), "{output}");
         // The skipped entries' params do not contribute: only the writes the
         // plan would actually make clear a twin.
@@ -2567,7 +2630,7 @@ mod tests {
             rec("vm.overcommit_kbytes", true),
             rec("vm.swappiness", false),
         ];
-        let output = dry_run_output(&in_scope, &in_scope[..1], &[]);
+        let output = dry_run_output(&in_scope, &in_scope[..1], &Selection::All);
         assert_eq!(output["would_clear"], json!(["vm.overcommit_ratio"]));
     }
 
@@ -2579,11 +2642,11 @@ mod tests {
         // has no other way to tell "nothing to plan" from "the flag was
         // ignored", and `would_skip` names the parameters it is missing.
         let recs = vec![rec("vm.swappiness", false)];
-        let (blocked, code) =
-            tune_short_circuit(&recs, 0, &[]).expect("everything blocked short-circuits");
+        let (blocked, code) = tune_short_circuit(&recs, 0, &Selection::All)
+            .expect("everything blocked short-circuits");
         assert_eq!(code, 1);
 
-        let preview = dry_run_preview(blocked, &recs, &[]);
+        let preview = dry_run_preview(blocked, &recs, &Selection::All);
         assert_eq!(preview["dry_run"], json!(true));
         assert_eq!(preview["would_apply"], json!([]));
         assert_eq!(
@@ -2600,9 +2663,10 @@ mod tests {
         assert_eq!(preview["blocked_unwritable"], json!(1));
 
         // The truly-optimal body takes the same keys, with an empty list.
-        let (optimal, code) = tune_short_circuit(&[], 0, &[]).expect("nothing to recommend");
+        let (optimal, code) =
+            tune_short_circuit(&[], 0, &Selection::All).expect("nothing to recommend");
         assert_eq!(code, 0);
-        let preview = dry_run_preview(optimal, &[], &[]);
+        let preview = dry_run_preview(optimal, &[], &Selection::All);
         assert_eq!(preview["dry_run"], json!(true));
         assert_eq!(preview["would_apply"], json!([]));
         assert_eq!(preview["would_skip"], json!([]));
@@ -2653,26 +2717,29 @@ mod tests {
         // kernel.shmmax is both unwritable and runtime-dangerous in the
         // fixtures below; the exclusion still wins.
         assert_eq!(
-            skip_reason(&rec("kernel.shmmax", false), &excludes),
+            skip_reason(&rec("kernel.shmmax", false), &Selection::except(&excludes)),
             Some(EXCLUDED)
         );
         assert_eq!(
-            skip_reason(&rec("kernel.shmmax", false), &[]),
+            skip_reason(&rec("kernel.shmmax", false), &Selection::All),
             Some(UNWRITABLE),
             "without an exclusion the environment reasons are unchanged"
         );
         assert_eq!(
-            skip_reason(&rec("vm.nr_hugepages", true), &[]),
+            skip_reason(&rec("vm.nr_hugepages", true), &Selection::All),
             Some(RUNTIME_DANGEROUS)
         );
         assert_eq!(
             skip_reason(
                 &rec("vm.nr_hugepages", true),
-                &["vm.nr_hugepages".to_string()]
+                &Selection::except(&["vm.nr_hugepages".to_string()])
             ),
             Some(EXCLUDED)
         );
-        assert_eq!(skip_reason(&rec("vm.swappiness", true), &[]), None);
+        assert_eq!(
+            skip_reason(&rec("vm.swappiness", true), &Selection::All),
+            None
+        );
     }
 
     #[test]
@@ -2688,7 +2755,7 @@ mod tests {
         assert_eq!(
             json!(would_skip_json(
                 &in_scope,
-                &["vm.swappiness".to_string(), "vm.nr_hugepages".to_string()]
+                &Selection::except(&["vm.swappiness".to_string(), "vm.nr_hugepages".to_string(),])
             )),
             json!([
                 { "param": "vm.swappiness", "reason": "excluded" },
@@ -2708,7 +2775,7 @@ mod tests {
         let output = dry_run_output(
             &in_scope,
             &[rec("net.core.somaxconn", true)],
-            &["vm.swappiness".to_string()],
+            &Selection::except(&["vm.swappiness".to_string()]),
         );
         assert_eq!(output["status"], json!("planned"));
         assert_eq!(output["would_apply"].as_array().map(Vec::len), Some(1));
@@ -2718,7 +2785,7 @@ mod tests {
         );
         assert_eq!(output["blocked"], json!(1));
         // A run without --exclude keeps the exact old body: no new keys.
-        let plain = dry_run_output(&in_scope, &in_scope, &[]);
+        let plain = dry_run_output(&in_scope, &in_scope, &Selection::All);
         assert_eq!(plain["would_skip"], json!([]));
         assert_eq!(plain["blocked"], json!(0));
         assert!(
@@ -2735,8 +2802,8 @@ mod tests {
         // alongside the environment partitions.
         let in_scope = vec![rec("vm.swappiness", true), rec("fs.file-max", true)];
         let excludes = vec!["vm.swappiness".to_string(), "fs/file-max".to_string()];
-        let (output, code) =
-            tune_short_circuit(&in_scope, 0, &excludes).expect("nothing applicable short-circuits");
+        let (output, code) = tune_short_circuit(&in_scope, 0, &Selection::except(&excludes))
+            .expect("nothing applicable short-circuits");
         assert_eq!(code, 1);
         assert_eq!(output["status"], json!("blocked"));
         assert_eq!(output["recommendations"], json!(2));
@@ -2758,8 +2825,9 @@ mod tests {
             rec("vm.nr_hugepages", true),
             rec("fs.file-max", true),
         ];
-        let (output, code) = tune_short_circuit(&mixed, 0, &["fs.file-max".to_string()])
-            .expect("blocked short-circuits");
+        let (output, code) =
+            tune_short_circuit(&mixed, 0, &Selection::except(&["fs.file-max".to_string()]))
+                .expect("blocked short-circuits");
         assert_eq!(code, 1);
         assert_eq!(
             output["would_skip"],
@@ -2782,7 +2850,8 @@ mod tests {
 
         // Without --exclude the blocked body keeps its exact key set: the
         // count of an operator's exclusion cannot appear on its own.
-        let (plain, _) = tune_short_circuit(&mixed, 0, &[]).expect("blocked short-circuits");
+        let (plain, _) =
+            tune_short_circuit(&mixed, 0, &Selection::All).expect("blocked short-circuits");
         assert!(
             plain.get("blocked_excluded").is_none() && plain.get("unmatched_exclude").is_none(),
             "the compatibility shape must not grow the new keys: {plain}"
@@ -2804,7 +2873,7 @@ mod tests {
             boot_unit_enabled: false,
             cleared: Vec::new(),
         };
-        let output = tune_output(&in_scope, &unarmed, 30, 34, &[]);
+        let output = tune_output(&in_scope, &unarmed, 30, 34, &Selection::All);
         assert_eq!(
             output["boot_unit_enabled"],
             json!(false),
@@ -2816,7 +2885,7 @@ mod tests {
             cleared: Vec::new(),
             ..unarmed
         };
-        let output = tune_output(&in_scope, &armed, 30, 34, &[]);
+        let output = tune_output(&in_scope, &armed, 30, 34, &Selection::All);
         assert_eq!(output["boot_unit_enabled"], json!(true));
     }
 
@@ -2833,7 +2902,13 @@ mod tests {
             boot_unit_enabled: true,
             cleared: Vec::new(),
         };
-        let output = tune_output(&in_scope, &outcome, 30, 35, &["fs/file-max".to_string()]);
+        let output = tune_output(
+            &in_scope,
+            &outcome,
+            30,
+            35,
+            &Selection::except(&["fs/file-max".to_string()]),
+        );
         assert_eq!(output["applied"], json!(1));
         assert_eq!(
             output["would_skip"],
@@ -2844,7 +2919,7 @@ mod tests {
                 + output["would_skip"].as_array().unwrap().len() as u64,
             in_scope.len() as u64
         );
-        let plain = tune_output(&in_scope, &outcome, 30, 35, &[]);
+        let plain = tune_output(&in_scope, &outcome, 30, 35, &Selection::All);
         assert_eq!(plain["would_skip"], json!([]));
         assert!(
             plain.get("unmatched_exclude").is_none(),
@@ -2864,19 +2939,22 @@ mod tests {
         assert_eq!(
             unmatched_exclude_json(
                 &in_scope,
-                &["no_such_param".to_string(), "vm/swappiness".to_string()]
+                &Selection::only(&["no_such_param".to_string(), "vm/swappiness".to_string(),])
             ),
             Some(json!(["no_such_param"]))
         );
         assert_eq!(
-            unmatched_exclude_json(&in_scope, &["vm.swappiness".to_string()]),
+            unmatched_exclude_json(
+                &in_scope,
+                &Selection::except(&["vm.swappiness".to_string()])
+            ),
             None
         );
-        assert_eq!(unmatched_exclude_json(&in_scope, &[]), None);
+        assert_eq!(unmatched_exclude_json(&in_scope, &Selection::All), None);
         // A recommendation outside --category/--conservative is not in scope,
         // so its exclusion is inert too.
         assert_eq!(
-            unmatched_exclude_json(&[], &["vm.swappiness".to_string()]),
+            unmatched_exclude_json(&[], &Selection::except(&["vm.swappiness".to_string()])),
             Some(json!(["vm.swappiness"]))
         );
     }
@@ -2889,7 +2967,8 @@ mod tests {
         // every given name is inert — the key cannot vanish exactly on the
         // hosts where the caller has the least output to reconcile it with.
         let excludes = vec!["vm.swappiness".to_string(), "no_such_param".to_string()];
-        let (output, code) = tune_short_circuit(&[], 0, &excludes).expect("nothing to recommend");
+        let (output, code) = tune_short_circuit(&[], 0, &Selection::except(&excludes))
+            .expect("nothing to recommend");
         assert_eq!(code, 0);
         assert_eq!(
             output,
@@ -2900,7 +2979,7 @@ mod tests {
             })
         );
         // The preview keeps its keys and inherits the report.
-        let preview = dry_run_preview(output, &[], &excludes);
+        let preview = dry_run_preview(output, &[], &Selection::except(&excludes));
         assert_eq!(preview["dry_run"], json!(true));
         assert_eq!(preview["status"], json!("optimal"));
         assert_eq!(preview["applied"], json!(0));
@@ -2913,11 +2992,12 @@ mod tests {
         );
         // Without --exclude the optimal shape stays byte-identical: no new
         // key can appear on its own.
-        let (plain, code) = tune_short_circuit(&[], 0, &[]).expect("nothing to recommend");
+        let (plain, code) =
+            tune_short_circuit(&[], 0, &Selection::All).expect("nothing to recommend");
         assert_eq!(code, 0);
         assert_eq!(plain, json!({ "status": "optimal", "applied": 0 }));
         assert_eq!(
-            dry_run_preview(plain, &[], &[]),
+            dry_run_preview(plain, &[], &Selection::All),
             json!({
                 "dry_run": true,
                 "status": "optimal",
@@ -2948,7 +3028,7 @@ mod tests {
         // reported as an inert exclusion, not spread to its ratio twin.
         let excludes = vec!["vm.dirty_bytes".to_string()];
         assert_eq!(
-            unmatched_exclude_json(&in_scope, &excludes),
+            unmatched_exclude_json(&in_scope, &Selection::except(&excludes)),
             Some(json!(["vm.dirty_bytes"]))
         );
         for entry in &in_scope {
@@ -2958,13 +3038,38 @@ mod tests {
         // dimension's knob keeps its advice.
         let excludes = vec!["vm.dirty_ratio".to_string()];
         assert_eq!(
-            skip_reason(&rec("vm.dirty_ratio", true), &excludes),
+            skip_reason(&rec("vm.dirty_ratio", true), &Selection::except(&excludes)),
             Some(EXCLUDED)
         );
         assert_eq!(
-            skip_reason(&rec("vm.dirty_background_ratio", true), &excludes),
+            skip_reason(
+                &rec("vm.dirty_background_ratio", true),
+                &Selection::except(&excludes)
+            ),
             None
         );
+    }
+
+    #[test]
+    fn batch_selection_normalizes_each_name_once() {
+        let names: Vec<String> = (0..1_000)
+            .map(|index| format!("net.ipv4.conf.port{index}.forwarding"))
+            .collect();
+        let in_scope: Vec<Recommendation> = (0..40)
+            .map(|index| rec(&format!("vm.test_{index}"), true))
+            .collect();
+
+        reset_normalize_calls();
+        let selection = Selection::only(&names);
+        assert_eq!(normalize_calls(), names.len());
+
+        for recommendation in &in_scope {
+            assert!(selection.drops(&recommendation.param));
+        }
+        assert_eq!(normalize_calls(), names.len() + in_scope.len());
+
+        assert!(selection.unmatched_report(&in_scope).is_some());
+        assert_eq!(normalize_calls(), names.len() * 2 + in_scope.len() * 2);
     }
 
     #[test]
@@ -2977,7 +3082,7 @@ mod tests {
             assert_eq!(
                 skip_reason(
                     &rec("vm.swappiness", true),
-                    Selection::Only(&[spelling.to_string()])
+                    &Selection::only(&[spelling.to_string()])
                 ),
                 None,
                 "{spelling} must select vm.swappiness"
@@ -2989,7 +3094,7 @@ mod tests {
         assert_eq!(
             skip_reason(
                 &rec("block/Disk.0/scheduler", true),
-                Selection::Only(&["block.Disk.0.scheduler".to_string()])
+                &Selection::only(&["block.Disk.0.scheduler".to_string()])
             ),
             Some(NOT_SELECTED)
         );
@@ -2999,14 +3104,14 @@ mod tests {
         assert_eq!(
             skip_reason(
                 &rec("net/ipv4/conf/Br0.100/forwarding", true),
-                Selection::Only(&["net.ipv4.conf.Br0.100.forwarding".to_string()])
+                &Selection::only(&["net.ipv4.conf.Br0.100.forwarding".to_string()])
             ),
             None
         );
         assert_eq!(
             skip_reason(
                 &rec("net/ipv4/conf/Br0.100/forwarding", true),
-                Selection::Only(&["net.ipv4.conf.br0.100.forwarding".to_string()])
+                &Selection::only(&["net.ipv4.conf.br0.100.forwarding".to_string()])
             ),
             Some(NOT_SELECTED)
         );
@@ -3021,31 +3126,31 @@ mod tests {
         // selection does name keeps its environment classification.
         let only = vec!["vm.swappiness".to_string()];
         assert_eq!(
-            skip_reason(&rec("kernel.shmmax", false), Selection::Only(&only)),
+            skip_reason(&rec("kernel.shmmax", false), &Selection::only(&only)),
             Some(NOT_SELECTED)
         );
         assert_eq!(
-            skip_reason(&rec("vm.nr_hugepages", true), Selection::Only(&only)),
+            skip_reason(&rec("vm.nr_hugepages", true), &Selection::only(&only)),
             Some(NOT_SELECTED)
         );
         assert_eq!(
-            skip_reason(&rec("vm.swappiness", false), Selection::Only(&only)),
+            skip_reason(&rec("vm.swappiness", false), &Selection::only(&only)),
             Some(UNWRITABLE)
         );
         assert_eq!(
             skip_reason(
                 &rec("vm.nr_hugepages", true),
-                Selection::Only(&["vm.nr_hugepages".to_string()])
+                &Selection::only(&["vm.nr_hugepages".to_string()])
             ),
             Some(RUNTIME_DANGEROUS)
         );
         assert_eq!(
-            skip_reason(&rec("vm.swappiness", true), Selection::Only(&only)),
+            skip_reason(&rec("vm.swappiness", true), &Selection::only(&only)),
             None
         );
         // Without a selection the environment reasons are unchanged.
         assert_eq!(
-            skip_reason(&rec("kernel.shmmax", false), &[]),
+            skip_reason(&rec("kernel.shmmax", false), &Selection::All),
             Some(UNWRITABLE)
         );
     }
@@ -3064,7 +3169,7 @@ mod tests {
         assert_eq!(
             json!(would_skip_json(
                 &in_scope,
-                Selection::Only(&["vm.swappiness".to_string(), "fs.file-max".to_string()])
+                &Selection::only(&["vm.swappiness".to_string(), "fs.file-max".to_string()])
             )),
             json!([
                 { "param": "fs.file-max", "reason": "unwritable" },
@@ -3083,7 +3188,7 @@ mod tests {
         let output = dry_run_output(
             &in_scope,
             &[rec("vm.swappiness", true)],
-            Selection::Only(&["vm.swappiness".to_string()]),
+            &Selection::only(&["vm.swappiness".to_string()]),
         );
         assert_eq!(output["status"], json!("planned"));
         assert_eq!(output["would_apply"].as_array().map(Vec::len), Some(1));
@@ -3097,12 +3202,12 @@ mod tests {
         let inert = dry_run_output(
             &in_scope,
             &[rec("vm.swappiness", true)],
-            Selection::Only(&["vm.swappiness".to_string(), "no_such_param".to_string()]),
+            &Selection::only(&["vm.swappiness".to_string(), "no_such_param".to_string()]),
         );
         assert_eq!(inert["unmatched_only"], json!(["no_such_param"]));
         assert!(inert.get("unmatched_exclude").is_none());
         // A run without --only keeps the exact old body: no new keys.
-        let plain = dry_run_output(&in_scope, &in_scope, &[]);
+        let plain = dry_run_output(&in_scope, &in_scope, &Selection::All);
         assert_eq!(plain["would_skip"], json!([]));
         assert!(
             plain.get("unmatched_only").is_none() && plain.get("blocked_not_selected").is_none(),
@@ -3118,7 +3223,7 @@ mod tests {
         // new count names the reason alongside the environment partitions.
         let in_scope = vec![rec("vm.swappiness", true), rec("fs.file-max", true)];
         let only = vec!["net.core.somaxconn".to_string()];
-        let (output, code) = tune_short_circuit(&in_scope, 0, Selection::Only(&only))
+        let (output, code) = tune_short_circuit(&in_scope, 0, &Selection::only(&only))
             .expect("nothing applicable short-circuits");
         assert_eq!(code, 1);
         assert_eq!(output["status"], json!("blocked"));
@@ -3146,7 +3251,7 @@ mod tests {
             rec("fs.file-max", false),
         ];
         let (output, _) =
-            tune_short_circuit(&mixed, 0, Selection::Only(&["fs.file-max".to_string()]))
+            tune_short_circuit(&mixed, 0, &Selection::only(&["fs.file-max".to_string()]))
                 .expect("blocked short-circuits");
         assert_eq!(output["recommendations"], json!(3));
         assert_eq!(output["blocked_not_selected"], json!(2));
@@ -3161,7 +3266,8 @@ mod tests {
 
         // Without --only the blocked body keeps its exact key set: the
         // selection's count cannot appear on its own.
-        let (plain, _) = tune_short_circuit(&mixed, 0, &[]).expect("blocked short-circuits");
+        let (plain, _) =
+            tune_short_circuit(&mixed, 0, &Selection::All).expect("blocked short-circuits");
         assert!(
             plain.get("blocked_not_selected").is_none() && plain.get("unmatched_only").is_none(),
             "the compatibility shape must not grow the new keys: {plain}"
@@ -3186,7 +3292,7 @@ mod tests {
             &outcome,
             30,
             35,
-            Selection::Only(&["vm/swappiness".to_string()]),
+            &Selection::only(&["vm/swappiness".to_string()]),
         );
         assert_eq!(output["applied"], json!(1));
         assert_eq!(
@@ -3211,21 +3317,21 @@ mod tests {
         assert_eq!(
             unmatched_exclude_json(
                 &in_scope,
-                Selection::Only(&["no_such_param".to_string(), "vm/swappiness".to_string()])
+                &Selection::only(&["no_such_param".to_string(), "vm/swappiness".to_string()])
             ),
             Some(json!(["no_such_param"]))
         );
         assert_eq!(
-            unmatched_exclude_json(&in_scope, Selection::Only(&["vm.swappiness".to_string()])),
+            unmatched_exclude_json(&in_scope, &Selection::only(&["vm.swappiness".to_string()])),
             None
         );
         // An empty plan selects nothing, so every given name is inert.
         assert_eq!(
-            unmatched_exclude_json(&[], Selection::Only(&["vm.swappiness".to_string()])),
+            unmatched_exclude_json(&[], &Selection::only(&["vm.swappiness".to_string()])),
             Some(json!(["vm.swappiness"]))
         );
         // No flag: no report, whatever the plan.
-        assert_eq!(unmatched_exclude_json(&in_scope, &[]), None);
+        assert_eq!(unmatched_exclude_json(&in_scope, &Selection::All), None);
     }
 
     #[test]
@@ -3237,7 +3343,7 @@ mod tests {
         // hosts where the caller has the least output to reconcile it with.
         let only = vec!["vm.swappiness".to_string(), "no_such_param".to_string()];
         let (output, code) =
-            tune_short_circuit(&[], 0, Selection::Only(&only)).expect("nothing to recommend");
+            tune_short_circuit(&[], 0, &Selection::only(&only)).expect("nothing to recommend");
         assert_eq!(code, 0);
         assert_eq!(
             output,
@@ -3247,7 +3353,7 @@ mod tests {
                 "unmatched_only": ["vm.swappiness", "no_such_param"],
             })
         );
-        let preview = dry_run_preview(output, &[], Selection::Only(&only));
+        let preview = dry_run_preview(output, &[], &Selection::only(&only));
         assert_eq!(preview["status"], json!("optimal"));
         assert_eq!(preview["would_apply"], json!([]));
         assert_eq!(preview["would_skip"], json!([]));
@@ -3286,13 +3392,14 @@ mod tests {
         // own — the new vocabulary belongs to the flag that introduced it.
         let in_scope = vec![rec("vm.swappiness", true), rec("fs.file-max", false)];
         let skip = json!([{ "param": "fs.file-max", "reason": "unwritable" }]);
-        let dry = dry_run_output(&in_scope, &in_scope[..1], &[]);
+        let dry = dry_run_output(&in_scope, &in_scope[..1], &Selection::All);
         assert_eq!(dry["would_skip"], skip);
         assert!(
             dry.get("unmatched_only").is_none() && dry.get("blocked_not_selected").is_none(),
             "a no-flag preview must keep its old key set: {dry}"
         );
-        let (blocked, _) = tune_short_circuit(&in_scope, 0, &[]).expect("blocked short-circuits");
+        let (blocked, _) =
+            tune_short_circuit(&in_scope, 0, &Selection::All).expect("blocked short-circuits");
         assert_eq!(
             blocked,
             json!({
@@ -3304,7 +3411,7 @@ mod tests {
                 "would_skip": [{ "param": "fs.file-max", "reason": "unwritable" }],
             })
         );
-        let preview = dry_run_preview(blocked, &in_scope, &[]);
+        let preview = dry_run_preview(blocked, &in_scope, &Selection::All);
         assert!(
             preview.get("unmatched_only").is_none()
                 && preview.get("blocked_not_selected").is_none(),
@@ -3317,7 +3424,7 @@ mod tests {
             boot_unit_enabled: true,
             cleared: Vec::new(),
         };
-        let real = tune_output(&in_scope, &outcome, 30, 35, &[]);
+        let real = tune_output(&in_scope, &outcome, 30, 35, &Selection::All);
         assert_eq!(real["would_skip"], skip);
         assert!(
             real.get("unmatched_only").is_none() && real.get("blocked_not_selected").is_none(),
@@ -3336,7 +3443,7 @@ mod tests {
         // carries a skip_reason; the skipped-entry shape is covered by
         // check_entries_carry_the_reason_the_plan_skips_them.
         let recs = vec![rec("vm.swappiness", true), rec("net.core.somaxconn", true)];
-        let output = dry_run_output(&recs, &recs, &[]);
+        let output = dry_run_output(&recs, &recs, &Selection::All);
         let entries = output["would_apply"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         // The recovered fields carry real values, not nulls.
@@ -3429,7 +3536,7 @@ mod tests {
     fn tune_short_circuit_empty_after_category_filter_is_optimal() {
         // "blocked" only fires when recommendations exist IN SCOPE, so
         // `--category net` on a net-clean host keeps today's optimal output.
-        let (output, code) = tune_short_circuit(&[], 0, &[]).expect("short-circuits");
+        let (output, code) = tune_short_circuit(&[], 0, &Selection::All).expect("short-circuits");
         assert_eq!(code, 0);
         assert_eq!(output["status"], json!("optimal"));
     }
@@ -3446,7 +3553,8 @@ mod tests {
         let in_scope =
             ktuner_engine::category::filter_by_categories(recs, &["net".into(), "mem".into()]);
         assert!(in_scope.is_empty());
-        let (output, code) = tune_short_circuit(&in_scope, 0, &[]).expect("short-circuits");
+        let (output, code) =
+            tune_short_circuit(&in_scope, 0, &Selection::All).expect("short-circuits");
         assert_eq!(code, 0);
         assert_eq!(output, json!({ "status": "optimal", "applied": 0 }));
     }
@@ -3464,7 +3572,8 @@ mod tests {
         let in_scope =
             ktuner_engine::category::filter_by_categories(recs, &["network".into(), "内存".into()]);
         assert_eq!(in_scope.len(), 2);
-        let (output, code) = tune_short_circuit(&in_scope, 0, &[]).expect("short-circuits");
+        let (output, code) =
+            tune_short_circuit(&in_scope, 0, &Selection::All).expect("short-circuits");
         assert_eq!(code, 1);
         assert_eq!(output["status"], json!("blocked"));
         assert_eq!(output["recommendations"], json!(2));
@@ -3486,11 +3595,11 @@ mod tests {
         assert!(matches!(check_selection(&[], &[]), Ok(Selection::All)));
         assert!(matches!(
             check_selection(&[], &["vm.swappiness".to_string()]),
-            Ok(Selection::Only(_))
+            Ok(Selection::Only(_, _))
         ));
         assert!(matches!(
             check_selection(&["vm.swappiness".to_string()], &[]),
-            Ok(Selection::Except(_))
+            Ok(Selection::Except(_, _))
         ));
         let err = match check_selection(
             &["vm.dirty_ratio".to_string()],
@@ -3571,7 +3680,7 @@ mod tests {
         ];
         let (kept, unmatched) = apply_check_selection(
             in_scope.clone(),
-            Selection::Only(&["fs.file-max".to_string(), "vm/swappiness".to_string()]),
+            Selection::only(&["fs.file-max".to_string(), "vm/swappiness".to_string()]),
         );
         assert_eq!(
             kept.iter().map(|r| r.param.as_str()).collect::<Vec<_>>(),
@@ -3582,7 +3691,7 @@ mod tests {
 
         let (kept, unmatched) = apply_check_selection(
             in_scope.clone(),
-            Selection::Except(&["net/core/somaxconn".to_string()]),
+            Selection::except(&["net/core/somaxconn".to_string()]),
         );
         assert_eq!(
             kept.iter().map(|r| r.param.as_str()).collect::<Vec<_>>(),
@@ -3605,7 +3714,7 @@ mod tests {
         // under the flag's own key.
         let (kept, unmatched) = apply_check_selection(
             vec![rec("vm.swappiness", true)],
-            Selection::Only(&[
+            Selection::only(&[
                 "net.core.somaxconn".to_string(),
                 "vm/swappiness".to_string(),
             ]),
@@ -3617,7 +3726,7 @@ mod tests {
         );
 
         let (kept, unmatched) =
-            apply_check_selection(vec![], Selection::Except(&["vm.swappiness".to_string()]));
+            apply_check_selection(vec![], Selection::except(&["vm.swappiness".to_string()]));
         assert!(kept.is_empty());
         assert_eq!(
             unmatched,
@@ -3916,11 +4025,15 @@ mod tests {
             ("vm.nr_hugepages", RUNTIME_DANGEROUS),
         ] {
             let recommendation = find_recommendation(&eval, param).unwrap();
-            assert_eq!(skip_reason(recommendation, &[]), Some(reason), "{param}");
+            assert_eq!(
+                skip_reason(recommendation, &Selection::All),
+                Some(reason),
+                "{param}"
+            );
             assert!(fix_target(&eval, param).is_err(), "{param}");
         }
         let writable = find_recommendation(&eval, "fs.file-max").unwrap();
-        assert_eq!(skip_reason(writable, &[]), None);
+        assert_eq!(skip_reason(writable, &Selection::All), None);
         assert_eq!(
             fix_target(&eval, "fs.file-max").unwrap().param,
             "fs.file-max"
