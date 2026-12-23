@@ -66,13 +66,21 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                         -qpl) echo kernel.spec ;;
                     esac
                 }}
-                rpmbuild() {{ return 0; }}
+                rpmbuild() {{
+                    if [ "$1" = -bc ]; then
+                        printf '%s\\n' "$@" > "{tmp}/compile-args"
+                    fi
+                }}
                 build_srpm
                 """
             )
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
             self.assertIn("Building kernel: 6.6.102-5.2.alnx4.x86_64", res.stdout)
             self.assertNotIn("Building kernel: latest", res.stdout)
+            args = (tmp / "compile-args").read_text().splitlines()
+            defines = [value for key, value in zip(args, args[1:]) if key == "--define"]
+            self.assertIn("_smp_build_ncpus 2", defines)
+            self.assertIn("_smp_mflags -j2", defines)
             self.assertFalse(
                 yd_marker.exists(),
                 "cached SRPM for running kernel should be reused without calling yumdownloader",

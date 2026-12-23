@@ -262,6 +262,8 @@ build_srpm() {
         set -o pipefail
         rpmbuild -bc kernel.spec \
             --define "_topdir $OUTPUT_DIR" \
+            --define "_smp_build_ncpus $PARALLEL_JOBS" \
+            --define "_smp_mflags -j$PARALLEL_JOBS" \
             --define "with_debug 0" \
             --define "with_doc 0" \
             --define "with_headers 1" \
