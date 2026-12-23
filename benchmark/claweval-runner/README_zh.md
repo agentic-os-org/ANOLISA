@@ -472,6 +472,10 @@ Agent 前重置服务。如果已通过健康检查的服务未响应其声明�
 `tool_dispatch.endpoint_url` 中都会显示为 `localhost:9150`。使用已保存的审计数据时，
 `audit_snapshot.audit_url` 采用相同的偏移，转换器不会再次发起审计请求。
 
+独立运行转换器时，会直接从上述回环地址读取审计数据，这些请求会忽略
+HTTPX 的代理和证书环境设置。必需的审计请求失败时，即使代理能返回成功响应，
+转换器也会停止转换。远程审计地址仍使用 HTTPX 的默认行为。
+
 当任务在 `expected_actions` 中指定必需操作（`required` 默认为 `true`）时，
 评分需要对应服务的审计响应。若请求返回 HTTP 错误、超时或响应无法解析为 JSON 对象，
 本次试验会停止评分。`ce-runner run` 会报错退出，`ce-runner batch` 会在
