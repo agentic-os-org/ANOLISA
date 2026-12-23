@@ -559,10 +559,13 @@ Counts show each model's case coverage; means weight executions equally. A sessi
 multiple models stays in its reported model-combination group and is counted once. Traces
 without a recorded model use a blank model group.
 
-Both case and model summaries count each execution but exclude unreadable
-measurements from the affected statistic. Combined token totals and averages
-use only executions with both counts available. The detail CSV retains the
-original diagnostic text.
+Case and model summaries count every execution. When a trace JSON file
+contains a negative or unreadable count, the detail CSV keeps the value
+for diagnosis and the summaries exclude it from the affected statistics.
+For example, if the input count is negative, a valid output count still
+contributes to the output average. Combined totals and averages require both counts
+to be valid in the same execution. Missing and blank counts still default
+to zero.
 
 Each instance has a CSV under `trace_details/`. If instance IDs map to the
 same filename, the exporter gives the unchanged ID priority and adds a

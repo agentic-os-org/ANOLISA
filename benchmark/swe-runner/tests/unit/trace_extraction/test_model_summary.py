@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from swe_runner.trace_extraction import export
+from swe_runner.trace_extraction.analysis import analyze_trace_files
 
 
 def _trace(root: Path, instance: str, number: int, **values: Any) -> None:
@@ -143,6 +144,43 @@ def test_model_totals_only_pair_valid_counts_from_the_same_trace(tmp_path: Path)
     assert row["平均总Token数"] == "40.00"
     assert row["平均执行步骤数"] == "1.00"
     assert "n/a" in (output / "trace_details" / "case.csv").read_text(encoding="utf-8")
+
+
+def test_negative_counts_remain_diagnostics_in_case_summaries(tmp_path: Path) -> None:
+    _trace(tmp_path, "case", 1, total_input_tokens=30, total_output_tokens=5, total_steps=3, tool_call_count=4)
+    _trace(tmp_path, "case", 2, total_input_tokens=-100, total_output_tokens=8, total_steps="-2", tool_call_count=-0.5)
+
+    details, (case,) = analyze_trace_files(tmp_path, include_metrics=True)
+
+    assert case["execution_count"] == 2
+    assert case["min_steps"] == 3
+    assert case["avg_input_tokens"] == "30.00"
+    assert case["avg_output_tokens"] == "6.50"
+    assert case["min_total_tokens"] == 35
+    assert case["trimmed_avg_total_tokens"] == "35.00"
+    assert case["avg_tool_call_count"] == "4.00"
+    assert details[1]["total_input_tokens"] == "-100"
+    assert details[1]["total_steps"] == "-2"
+    assert details[1]["tool_call_count"] == "-0.5"
+
+
+def test_model_totals_exclude_negative_counts_but_keep_zero_and_missing_defaults(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case", 1, model="m", total_input_tokens=30, total_output_tokens=5, total_steps=3.9)
+    _trace(root, "case", 2, model="m", total_input_tokens="-100", total_output_tokens=8, total_steps=-2)
+    _trace(root, "case", 3, model="m", total_input_tokens=0, total_output_tokens=-0.5)
+    output = tmp_path / "report"
+
+    (row,) = _model_rows(root, output)
+
+    assert row["执行次数"] == "3"
+    assert row["总输入Token数"] == "30"
+    assert row["总输出Token数"] == "13"
+    assert row["总Token数"] == "35"
+    assert row["平均输入Token数"] == "15.00"
+    assert row["平均输出Token数"] == "6.50"
+    assert row["平均总Token数"] == "35.00"
+    assert row["平均执行步骤数"] == "1.50"
 
 
 def test_unreadable_steps_do_not_abort_other_models(tmp_path: Path) -> None:
