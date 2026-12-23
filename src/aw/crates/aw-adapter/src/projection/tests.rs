@@ -310,6 +310,7 @@ fn qoder_sdk_bash_failure_replaces_only_returned_exit_diagnostics() {
         unsupported[key] = value;
         assert!(project("qoder-sdk", &unsupported).is_none());
         assert!(reply("qoder-sdk", &unsupported, "safe").is_err());
+        assert!(qoder_withheld(&unsupported).is_none());
     }
 }
 

@@ -151,11 +151,14 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
   exit code in text, and replaces structured exit metadata with
   `isHardFailure: true`. Unchanged failures keep their original metadata, and
   application callbacks still receive the original error. For longer diagnostics,
-  the Worker sends a truncated prefix; AW records `incomplete_input` and skips
-  the replacement Provider call. With `tool_output_mask: best_effort`, a failed
-  check can still deliver sensitive original text. A resident Query with
-  `on_error: withhold_result` closes before delivery; an unavailable protected
-  check on the public bridge returns `block`. Because the Worker rethrows direct
+  the Worker sends a truncated prefix. AW records `incomplete_input` and skips
+  the replacement Provider call. For protected results with `on_error: report`,
+  AW uses the exit header and a fixed notice as the block reason if the Service
+  records truncation or a recoverable Provider failure. The Query can continue
+  without setting `integration.failure`. With `tool_output_mask: best_effort`, a
+  failed check can still deliver sensitive original text. A resident Query with
+  `on_error: withhold_result` closes before delivery. The public bridge returns
+  `block` if the protected check is unavailable. Because the Worker rethrows direct
   tool exceptions after callbacks, sanitize them at source. Interrupts, PTYs,
   and background output (including timeout-backgrounded commands) are outside
   this boundary.

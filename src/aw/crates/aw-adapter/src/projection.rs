@@ -33,7 +33,7 @@ pub(crate) fn project_within_limit(event: &mut Value, projection: Value) -> Resu
 
 enum BashExit<'a> {
     Complete(&'a str),
-    Truncated,
+    Truncated(&'a str),
 }
 
 // Worker 1.1.78 accepts a block reason for returned failures but rethrows exceptions.
@@ -55,17 +55,35 @@ fn qoder_bash_exit(native: &Value) -> Option<BashExit<'_>> {
     }
     // The Worker appends a notice after slicing the first 10,000 UTF-16 units.
     Some(if error.encode_utf16().nth(10_000).is_some() {
-        BashExit::Truncated
+        BashExit::Truncated(header)
     } else {
         BashExit::Complete(header)
     })
+}
+
+/// Withhold the whole result. A clipped diagnostic still has a verified exit header.
+pub(crate) fn qoder_withheld(native: &Value) -> Option<HookOutput> {
+    const NOTICE: &str =
+        "AW could not check the tool output. The tool already ran. Its result was withheld.";
+    let reply = if native["hook_event_name"] == "PostToolUse" {
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "updatedToolOutput": NOTICE
+        }})
+    } else {
+        let (BashExit::Complete(header) | BashExit::Truncated(header)) = qoder_bash_exit(native)?;
+        json!({"decision":"block", "reason":format!("{header}\n{NOTICE}")})
+    };
+    encode(reply).ok()
 }
 
 /// A partial callback cannot establish that the original result passed a check.
 pub fn incomplete_result(event: &Value) -> bool {
     event["name"] == "tool.after"
         && event["agent"]["adapter"] == "qoder-sdk"
-        && matches!(qoder_bash_exit(&event["native"]), Some(BashExit::Truncated))
+        && matches!(
+            qoder_bash_exit(&event["native"]),
+            Some(BashExit::Truncated(_))
+        )
 }
 
 fn result<'a>(adapter: &str, native: &'a Value) -> &'a Value {
