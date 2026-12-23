@@ -1779,3 +1779,74 @@ def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict, unscored
             documents = generate(options)
             assert "66.7%" in documents["tokenless-report_zh.md"]
             assert all("task-two" not in text for text in documents.values())
+
+
+@pytest.mark.parametrize("bad", [{"json_cleanup": False}, "json_cleanup", [None], ["ok", 1]])
+def test_l2_rejects_malformed_applied_operations(tmp_path, bad):
+    path = data(tmp_path)["l2"]
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["rows"][0]["row"]["entry"]["post_tool"]["applied_operations"] = bad
+    save(path, doc)
+    with pytest.raises(ReportError, match="L2 行 0 的 applied_operations 必须是字符串数组"):
+        l2(path)
+
+
+@pytest.mark.parametrize("bad", [{"json_cleanup": False}, "json_cleanup", [None], ["ok", 1]])
+def test_l3_rejects_malformed_tokenless_operations(tmp_path, bad):
+    path = data(tmp_path)["l3"]
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["scenarios"][0]["tokenless_lifecycle"] = {"operations": bad}
+    save(path, doc)
+    with pytest.raises(ReportError, match="L3 行 0 的 operations 必须是字符串数组"):
+        l3(path)
+
+
+@pytest.mark.parametrize("bad", [{"json_cleanup": False}, "json_cleanup", [None], ["ok", 1]])
+def test_l3_rejects_malformed_headroom_strategies(tmp_path, bad):
+    path = data(tmp_path)["l3"]
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["scenarios"][0]["headroom_strategies"] = bad
+    save(path, doc)
+    with pytest.raises(ReportError, match="L3 行 0 的 headroom_strategies 必须是字符串数组"):
+        l3(path)
+
+
+def test_valid_and_absent_operation_lists_keep_joining(tmp_path):
+    inputs = data(tmp_path)
+    l2_path = inputs["l2"]
+    assert l2(l2_path)[0].mechanism == "ContentRouter"
+    for value in (None, []):
+        doc = json.loads(l2_path.read_text(encoding="utf-8"))
+        doc["rows"][0]["row"]["entry"]["post_tool"]["applied_operations"] = value
+        save(l2_path, doc)
+        assert l2(l2_path)[0].mechanism == "ContentRouter"
+    doc = json.loads(l2_path.read_text(encoding="utf-8"))
+    doc["rows"][0]["row"]["entry"]["post_tool"]["applied_operations"] = ["json_cleanup", "dedupe"]
+    save(l2_path, doc)
+    assert l2(l2_path)[0].mechanism == "json_cleanup + dedupe"
+    l3_path = inputs["l3"]
+    doc = json.loads(l3_path.read_text(encoding="utf-8"))
+    doc["scenarios"][0]["tokenless_lifecycle"] = {"operations": ["json_cleanup", "dedupe"]}
+    doc["scenarios"][0]["headroom_strategies"] = ["json_cleanup", "dedupe"]
+    save(l3_path, doc)
+    rows = l3(l3_path)
+    assert next(row for row in rows if row.side == "tokenless").mechanism == "json_cleanup + dedupe"
+    assert next(row for row in rows if row.side == "headroom").mechanism == "json_cleanup + dedupe"
+
+
+@pytest.mark.parametrize(("layer", "field"), [("l2", "applied_operations"), ("l3", "operations")])
+def test_malformed_operation_list_writes_no_reports(tmp_path, capsys, layer, field):
+    inputs = data(tmp_path)
+    path = inputs[layer]
+    out = tmp_path / "reports"
+    if layer == "l2":
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["rows"][0]["row"]["entry"]["post_tool"][field] = {"json_cleanup": False}
+    else:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["scenarios"][0]["tokenless_lifecycle"] = {"operations": {"json_cleanup": False}}
+    save(path, doc)
+    assert main([f"--{layer}", str(path), "--out", str(out)]) == 2
+    error = capsys.readouterr().err
+    assert f"{layer.upper()} 行 0 的 {field} 必须是字符串数组" in error
+    assert not out.exists()
