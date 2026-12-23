@@ -1028,6 +1028,27 @@ const carrier = new AsyncSessionCarrier(publish);
 const data = await carrier.runTool(task, sessionKey, () => readFile(path));
 ```
 
+For repeated or concurrent calls, bind the trusted key once. Each
+`binding.run` uses the original Task and connection. If either changes,
+create a new binding after admission. This example reads the files in
+`paths` with the same `signal` that you passed to `instance.task({ signal })`.
+
+```js
+const binding = carrier.bindSession(task, sessionKey);
+try {
+  for (const path of paths) {
+    await binding.run(() => readFile(path, { signal }));
+  }
+} finally {
+  binding.close();
+}
+```
+
+`close()` permanently rejects new calls with `tid_carrier_closed`. Keep the
+Task open until all accepted calls finish. To cancel work in progress, pass
+the Task signal to each tool. Use `AbortSignal.any` to include a tool's own
+signal. Enforce access independently at the point of use.
+
 The carrier records the active dispatch when Node creates an asynchronous
 resource. It publishes that identity on callback entry and restores the
 previous marker at each return, including nested calls on the same resource.
@@ -1038,7 +1059,8 @@ writers on the same thread.
 
 A shared EventEmitter calls listeners in the sender's context. For a listener
 owned by the registering dispatch, call `carrier.bindCallback(onMessage)`
-inside `runTool`. Use the returned function for registration and removal.
+inside `runTool` or `binding.run`. Use the returned function for registration
+and removal.
 In this example, `emitter` is shared, `onMessage` handles the event, and
 `drain()` waits for all work that belongs to this dispatch.
 
