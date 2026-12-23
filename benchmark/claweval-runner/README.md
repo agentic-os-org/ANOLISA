@@ -171,6 +171,11 @@ If any of these messages lacks a usable timestamp, the readers use file
 order for the whole dialogue. A new user prompt clears the previous answer
 until the assistant replies.
 
+In a live C task, a transcript with no assistant reply to the latest user
+message stops the trial with `dialogue_reply_missing`. The runner checks
+the first turn and each follow-up, including the last allowed round.
+It skips grading so `--retry-failed` can rerun the trial.
+
 For C tasks, `trace_end.user_agent_rounds` counts replies sent to OpenClaw.
 `user_agent_max_rounds` records the configured limit (default 8), and
 `user_agent_done` is true only when the simulated user explicitly ends the
