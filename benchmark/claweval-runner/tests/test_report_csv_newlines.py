@@ -484,6 +484,55 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertEqual(summary.read_bytes(), original)
         self.assert_csv_records(self.trace_dir / "summary.csv")
 
+    def test_analyze_cannot_inherit_a_summary_from_another_archive(self) -> None:
+        other = self.root / "archive" / self.trace_dir.name
+        other.mkdir(parents=True)
+        (other / "batch_results.json").write_text("[]", encoding="utf-8")
+        (other / "batch_summary.json").write_text('{"tasks": 0}', encoding="utf-8")
+        self.run_cli("analyze.py", "-t", str(other), "-o", str(self.output_base))
+
+        def exported_files() -> dict[str, bytes]:
+            return {
+                str(path.relative_to(self.run_output)): path.read_bytes()
+                for path in self.run_output.rglob("*")
+                if path.is_file()
+            }
+
+        original = exported_files()
+        self.assertIn("batch_summary.json", original)
+        result = self.run_cli(
+            "analyze.py",
+            "-t",
+            str(self.trace_dir),
+            "-o",
+            str(self.output_base),
+            expected_returncode=1,
+        )
+        self.assertIn(b"batch_summary.json", result.stderr)
+        self.assertIn(b"--output-dir", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertEqual(exported_files(), original)
+
+        fresh = self.root / "fresh"
+        self.run_cli("analyze.py", "-t", str(self.trace_dir), "-o", str(fresh))
+        self.assert_csv_records(fresh / self.trace_dir.name / "summary.csv")
+        self.assertFalse((fresh / self.trace_dir.name / "batch_summary.json").exists())
+
+    def test_analyze_missing_summary_stops_before_creating_reports(self) -> None:
+        self.run_output.mkdir(parents=True)
+        destination = self.run_output / "batch_summary.json"
+        destination.write_bytes(b'{"tasks": 1}')
+        self.run_cli(
+            "analyze.py",
+            "-t",
+            str(self.trace_dir),
+            "-o",
+            str(self.output_base),
+            expected_returncode=1,
+        )
+        self.assertEqual(list(self.run_output.iterdir()), [destination])
+        self.assertEqual(destination.read_bytes(), b'{"tasks": 1}')
+
     def test_analyze_refreshes_a_separate_batch_summary(self) -> None:
         original = b'{"total_tasks": 1}\n'
         (self.trace_dir / "batch_summary.json").write_bytes(original)

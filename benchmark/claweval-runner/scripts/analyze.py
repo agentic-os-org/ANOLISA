@@ -556,6 +556,22 @@ Examples:
     output_base = args.output_dir or "results"
     output_dir = os.path.join(output_base, trace_name)
 
+    # Different archives can share a trace name. Without a source summary
+    # we can neither replace an existing one nor assume it belongs to us.
+    batch_summary_dst = Path(output_dir) / "batch_summary.json"
+    if summary_bytes is None:
+        try:
+            batch_summary_dst.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            sys.exit(f"Error: cannot check {batch_summary_dst}: {error}")
+        else:
+            sys.exit(
+                f"Error: no input batch_summary.json to replace {batch_summary_dst}. "
+                "Choose a fresh --output-dir."
+            )
+
     report_dir = Path(output_dir) / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
     if has_traces:
@@ -609,7 +625,6 @@ Examples:
         json.dump(structured, f, indent=2, ensure_ascii=False)
 
     # The output base can be the parent of the trace directory.
-    batch_summary_dst = Path(output_dir) / "batch_summary.json"
     if summary_bytes is not None and (
         not batch_summary_dst.exists()
         or not batch_summary_src.samefile(batch_summary_dst)
