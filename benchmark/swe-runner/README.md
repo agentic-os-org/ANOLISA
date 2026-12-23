@@ -507,6 +507,10 @@ Files named `<id>.trajectory.jsonl` are trajectory sidecars, not session
 transcripts. They neither contribute usage nor make a SQLite-only profile
 readable by the JSONL collector.
 
+An unused profile need not have a sessions directory. If the collector
+cannot inspect or list an existing profile, agents or sessions directory,
+it reports the path and stops before replacing prior traces or CSVs.
+
 If multiple paths point to the same OpenClaw profile directory, collection
 reads it once per invocation. Distinct profile directories still count
 separately even when they contain matching session IDs.

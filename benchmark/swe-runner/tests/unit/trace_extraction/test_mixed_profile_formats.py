@@ -15,7 +15,9 @@
 """Profile discovery must visit each selected directory exactly once."""
 
 import json
+import os
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -146,6 +148,10 @@ def test_trajectory_is_not_a_second_session(tmp_path: Path, explicit: bool) -> N
     assert sum(trace["total_input_tokens"] for trace in traces) == 10
 
 
+def _artifacts(output: Path) -> dict[Path, bytes]:
+    return {p: p.read_bytes() for p in output.rglob("*") if p.suffix in {".csv", ".json"}}
+
+
 def test_trajectory_does_not_hide_sqlite_or_replace_previous_export(tmp_path: Path) -> None:
     profiles = tmp_path / "profiles"
     output = tmp_path / "output"
@@ -156,10 +162,7 @@ def test_trajectory_does_not_hide_sqlite_or_replace_previous_export(tmp_path: Pa
     first = runner.invoke(app, args)
     assert first.exit_code == 0, first.output
 
-    def artifacts() -> dict[Path, bytes]:
-        return {p: p.read_bytes() for p in output.rglob("*") if p.suffix in {".csv", ".json"}}
-
-    saved = artifacts()
+    saved = _artifacts(output)
     assert any(p.name == "case-b.csv" for p in saved)
     _sqlite_profile(profiles, "case-b")
     sessions = profile / "agents/case-b/sessions"
@@ -167,4 +170,80 @@ def test_trajectory_does_not_hide_sqlite_or_replace_previous_export(tmp_path: Pa
     (sessions / "session.trajectory.jsonl").write_text('{"type":"trajectory"}\n', encoding="utf-8")
     rerun = runner.invoke(app, args)
     assert rerun.exit_code == 1 and "SQLite" in rerun.output
-    assert artifacts() == saved
+    assert _artifacts(output) == saved
+
+
+def _deny_listing(monkeypatch: pytest.MonkeyPatch, denied: Path) -> None:
+    original = Path.iterdir
+
+    def fail_scan(path: Path) -> Iterator[Path]:
+        if path == denied:
+            raise PermissionError("cannot enumerate sessions")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", fail_scan)
+
+
+@pytest.mark.parametrize("blocked", ["agents", "agents/case-b/sessions"])
+def test_failed_session_scan_preserves_previous_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked: str
+) -> None:
+    profiles = tmp_path / "profiles"
+    _jsonl_profile(profiles, "case-a")
+    second = _jsonl_profile(profiles, "case-b")
+    output = tmp_path / "output"
+    runner = CliRunner()
+    args = ["analyze-traces", "--start", "0", "--openclaw-profiles-dir", str(profiles), "--output", str(output)]
+    initial = runner.invoke(app, args)
+    assert initial.exit_code == 0, initial.output
+    saved = _artifacts(output)
+    assert any(p.name == "case-b.csv" for p in saved)
+
+    denied = second / blocked
+    _deny_listing(monkeypatch, denied)
+    rerun = runner.invoke(app, args)
+    assert rerun.exit_code == 1, rerun.output
+    assert str(denied) in rerun.output
+    assert _artifacts(output) == saved
+
+
+@pytest.mark.parametrize("blocked", ["agents", "agents/case-b/sessions"])
+def test_explicit_sessions_do_not_return_a_partial_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked: str
+) -> None:
+    first = _jsonl_profile(tmp_path, "case-a")
+    second = _jsonl_profile(tmp_path, "case-b")
+    denied = second / blocked
+    _deny_listing(monkeypatch, denied)
+    with pytest.raises(ExtractionError) as error:
+        iter_openclaw_jsonl_traces(
+            profiles_root=None, profile_dirs=[first, second], session_ids={"case-a", "case-b"}, start_ns=0, end_ns=2
+        )
+    assert str(denied) in str(error.value)
+
+
+def test_stat_error_does_not_hide_a_sqlite_only_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _jsonl_profile(tmp_path, "case-a")
+    profile = _sqlite_profile(tmp_path, "case-b")
+    store = profile / "agents/case-b/agent/openclaw-agent.sqlite"
+    original = Path.stat
+
+    def fail_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == store:
+            raise PermissionError("cannot inspect store")
+        return original(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", fail_stat)
+    with pytest.raises(ExtractionError) as error:
+        iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2)
+    assert str(store) in str(error.value)
+    assert "cannot inspect store" in str(error.value)
+
+
+def test_unused_profile_without_sessions_is_optional(tmp_path: Path) -> None:
+    _jsonl_profile(tmp_path, "case-a")
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "unused/agents/idle").mkdir(parents=True)
+    (tmp_path / "unused/agents/notes.txt").touch()
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2)
+    assert [trace["session_id"] for trace in traces] == ["case-a"]

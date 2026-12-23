@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import re
+import stat
 from collections import Counter
 from collections.abc import Generator, Iterable
 from contextlib import closing
@@ -32,13 +33,6 @@ from swe_runner.trace_extraction.token_counting import count_tokens
 logger = logging.getLogger(__name__)
 
 DEFAULT_OPENCLAW_PROFILES_DIR = Path("output/run/openclaw-profiles")
-
-# OpenClaw 2026.8.2 keeps transcripts in SQLite and writes no session JSONL at
-# all. A profile that has the SQLite store but no JSONL is not an empty run --
-# it is a run this extractor cannot read, and reporting zero traces for it was
-# indistinguishable from an agent that did nothing.
-_AGENT_SQLITE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
-
 
 _LEGACY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _DECODER = json.JSONDecoder()
@@ -629,22 +623,46 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
     }
 
 
+def _profile_path_mode(path: Path) -> int:
+    """Treat absent optional paths as missing, not inaccessible ones."""
+    try:
+        return path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    except OSError as exc:
+        raise ExtractionError(f"Cannot inspect OpenClaw path {path}: {exc}") from exc
+
+
+def _profile_entries(directory: Path, *, optional: bool = True) -> list[Path]:
+    # Path.glob suppresses scan errors. Once a directory is present, even
+    # an error midway through enumeration must abort the whole collection.
+    if optional and not stat.S_ISDIR(_profile_path_mode(directory)):
+        return []
+    try:
+        return sorted(directory.iterdir())
+    except OSError as exc:
+        raise ExtractionError(f"Cannot scan OpenClaw directory {directory}: {exc}") from exc
+
+
 def _session_files_in_profile(profile_dir: Path) -> list[Path]:
+    agents = _profile_entries(profile_dir / "agents")
     # OpenClaw writes <id>.trajectory.jsonl beside the transcript. Counting
     # that sidecar as a session also masks the SQLite-only diagnostic.
-    candidates = profile_dir.glob("agents/*/sessions/*.jsonl")
-    return sorted(path for path in candidates if not path.match("*.trajectory.jsonl"))
+    sessions = [
+        path
+        for agent in agents
+        for path in _profile_entries(agent / "sessions")
+        if path.match("*.jsonl") and not path.match("*.trajectory.jsonl")
+    ]
+    if not sessions:
+        _reject_sqlite_only_profile(profile_dir, agents)
+    return sessions
 
 
-def _reject_sqlite_only_profile(profile_dir: Path) -> None:
-    """Fail when a profile stores its transcript somewhere this reader cannot see.
-
-    Raises:
-        ExtractionError: The profile holds an agent SQLite store but no session
-            JSONL, so a silently empty trace set could be mistaken for a run
-            with nothing to record.
-    """
-    stores = sorted(profile_dir.glob(_AGENT_SQLITE_GLOB))
+def _reject_sqlite_only_profile(profile_dir: Path, agents: list[Path]) -> None:
+    """Don't mistake SQLite-only transcripts for an empty run."""
+    candidates = (agent / "agent/openclaw-agent.sqlite" for agent in agents)
+    stores = [store for store in candidates if _profile_path_mode(store)]
     if not stores:
         return
     raise ExtractionError(
@@ -663,28 +681,31 @@ def _iter_session_files(
         if profiles_root is None:
             return []
         profiles_root = profiles_root.expanduser()
-        if not profiles_root.exists():
+        if not _profile_path_mode(profiles_root):
             logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
             return []
-        candidates: Iterable[Path] = sorted(path for path in profiles_root.iterdir() if path.is_dir())
+        candidates: Iterable[Path] = _profile_entries(profiles_root, optional=False)
     else:
         candidates = (Path(path).expanduser() for path in profile_dirs)
 
     session_files: list[Path] = []
     seen_profiles: set[Path] = set()
     for profile_dir in candidates:
-        if not profile_dir.exists():
+        mode = _profile_path_mode(profile_dir)
+        if not mode:
             logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
             continue
+        if not stat.S_ISDIR(mode):
+            continue
         # Use the resolved path for identity but retain the selected path in each trace.
-        resolved = profile_dir.resolve()
+        try:
+            resolved = profile_dir.resolve()
+        except OSError as exc:
+            raise ExtractionError(f"Cannot resolve OpenClaw profile {profile_dir}: {exc}") from exc
         if resolved in seen_profiles:
             continue
         seen_profiles.add(resolved)
-        found = _session_files_in_profile(profile_dir)
-        if not found:
-            _reject_sqlite_only_profile(profile_dir)
-        session_files.extend(found)
+        session_files.extend(_session_files_in_profile(profile_dir))
     return sorted(session_files)
 
 
