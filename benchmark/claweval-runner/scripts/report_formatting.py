@@ -137,6 +137,11 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
                 )
 
 
+def count_passed_trials(trials: list[dict[str, Any]]) -> int:
+    """Match the runner even when a retained error still carries a pass."""
+    return sum(1 for t in trials if not t.get("error") and t.get("passed"))
+
+
 def count_passed_tasks(data: list[dict[str, Any]]) -> int:
     """Count recorded passes unless a task-level error takes precedence."""
     return sum(1 for t in data if t.get("avg_passed") and not t.get("error"))

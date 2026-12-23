@@ -51,6 +51,7 @@ from report_formatting import (
     build_table as build_summary_table,
     classification_error,
     count_passed_tasks,
+    count_passed_trials,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
@@ -342,11 +343,6 @@ def load_reports(report_dir: str) -> dict:
     return reports
 
 
-def _count_passes(trials: list[dict]) -> int:
-    """Match the runner even when a retained error still carries a pass."""
-    return sum(1 for t in trials if not t.get("error") and t.get("passed"))
-
-
 def _check_runner_means(summary: dict, groups: list, passes: list[int], k: int) -> None:
     """Verify a complete runner batch even when a retry leaves counts unchanged."""
     # Older and native archives can use different score denominators.
@@ -408,7 +404,7 @@ def checked_batch_summary(path: Path, data: list) -> bytes | None:
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
         passes = [
-            _count_passes(group)
+            count_passed_trials(group)
             for group in groups
             if all(isinstance(t.get("passed"), bool) for t in group)
         ]
@@ -427,7 +423,7 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
     total_tasks = len(data)
     passed_tasks = count_passed_tasks(data)
     total_trials = sum(len(t.get("trials", [])) for t in data)
-    passed_trials = sum(_count_passes(t.get("trials", [])) for t in data)
+    passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
 
     # Aggregate token/time stats from batch data
     total_input = sum(tr.get("input_tokens", 0) for t in data for tr in t.get("trials", []))
@@ -649,7 +645,7 @@ Examples:
     total_tasks = len(data)
     passed_tasks = count_passed_tasks(data)
     total_trials = sum(len(t.get("trials", [])) for t in data)
-    passed_trials = sum(_count_passes(t.get("trials", [])) for t in data)
+    passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
     # 空/零试次批次（batch_results.json 为 [] 或 trials 全空）不得在报表
     # 生成后以 ZeroDivisionError 毁掉输出——守卫与 build_structured_data
     # 及 batch_runner 的既有写法一致
