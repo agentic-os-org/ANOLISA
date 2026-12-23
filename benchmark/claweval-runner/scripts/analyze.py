@@ -404,7 +404,9 @@ def checked_batch_summary(path: Path, data: list) -> bytes | None:
     check("errored", errors, len(data) - len(groups))
 
     k = summary.get("trials_per_task")
-    if type(k) is int and k > 0:
+    if "trials_per_task" in summary:
+        if type(k) is not int or k <= 0:
+            raise ValueError("trials_per_task must be a positive integer")
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
         passes = [
