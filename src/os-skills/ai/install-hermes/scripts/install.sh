@@ -2072,11 +2072,43 @@ maybe_start_gateway() {
         # kill -0 also succeeds for an unreaped zombie, so a launcher that
         # exited immediately (missing or unusable entry point) would still
         # look alive.
+        # Existing gateway harnesses keep a short PATH. Prefer PATH tools, then
+        # the absolute locations those harnesses still allow, and do not abort
+        # when sleep, ps, or tr are absent.
+        gateway_pause() {
+            if command -v sleep >/dev/null 2>&1; then
+                sleep 2
+            elif [ -x /bin/sleep ]; then
+                /bin/sleep 2
+            elif [ -x /usr/bin/sleep ]; then
+                /usr/bin/sleep 2
+            fi
+        }
         gateway_process_is_live() {
-            local pid="$1" state
+            local pid="$1" stat_line="" state="" ps_bin=""
             kill -0 "$pid" 2>/dev/null || return 1
-            state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
-            [ -n "$state" ] && [ "${state#Z}" = "$state" ]
+            if [ -r "/proc/$pid/stat" ]; then
+                IFS= read -r stat_line < "/proc/$pid/stat" || return 1
+                state="${stat_line##*) }"
+                state="${state%% *}"
+            else
+                if command -v ps >/dev/null 2>&1; then
+                    ps_bin="ps"
+                elif [ -x /bin/ps ]; then
+                    ps_bin="/bin/ps"
+                elif [ -x /usr/bin/ps ]; then
+                    ps_bin="/usr/bin/ps"
+                else
+                    return 0
+                fi
+                state="$("$ps_bin" -o stat= -p "$pid" 2>/dev/null || true)"
+                state="${state//[[:space:]]/}"
+                [ -n "$state" ] || return 1
+            fi
+            case "$state" in
+                Z*) return 1 ;;
+            esac
+            return 0
         }
 
         HERMES_CMD="$(get_hermes_command_path)"
@@ -2101,7 +2133,7 @@ maybe_start_gateway() {
             fi
             nohup "$HERMES_CMD" gateway > "$HERMES_HOME/logs/gateway.log" 2>&1 &
             GATEWAY_PID=$!
-            sleep 2
+            gateway_pause
             if ! gateway_process_is_live "$GATEWAY_PID"; then
                 log_warn "Gateway did not start (PID $GATEWAY_PID). Check ~/.hermes/logs/gateway.log"
                 log_info "Start it later with: hermes gateway"
