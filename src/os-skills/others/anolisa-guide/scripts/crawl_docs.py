@@ -265,6 +265,9 @@ def extract_markdown(html, url, final_url=None):
             if "(" in resolved or ")" in resolved:
                 resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
             tag[attribute] = resolved
+            title = tag.get("title")
+            if isinstance(title, str):
+                tag["title"] = _sanitize_link_title(title)
 
     _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
@@ -307,6 +310,9 @@ def _fence_language(pre: Any) -> str:
             if re.fullmatch(r"language-[\w.+#-]+", name):
                 return name[len("language-"):]
     return ""
+def _sanitize_link_title(title: str) -> str:
+    """Keep control characters in a link title from breaking Markdown."""
+    return re.sub(r"[\x00-\x1f\x7f]", " ", title)
 
 
 def _convert_guide(html: str) -> str:
