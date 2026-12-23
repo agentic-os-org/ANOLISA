@@ -183,6 +183,57 @@ fn index_of_utc_parts(seconds: i64, nanos_in_second: u32) -> (f64, i64) {
     (epoch, rounded_rank(nanos_in_second))
 }
 
+/// Parses a timezone-aware observation, preserving the supplied UTC offset.
+///
+/// Unlike [`parse_iso`], this accepts the observation wire spellings (including
+/// an underscore separator) and never infers a timezone or a Unix epoch unit.
+///
+/// # Errors
+///
+/// Returns [`TimestampError::MissingTimezone`] for a naive datetime and
+/// [`TimestampError::InvalidFormat`] for an invalid date or unpublished leap second.
+pub fn parse_iso_with_offset(
+    value: &str,
+    field_name: &str,
+) -> Result<DateTime<FixedOffset>, TimestampError> {
+    let invalid = || TimestampError::InvalidFormat {
+        field: field_name.to_owned(),
+        value: value.to_owned(),
+    };
+    let parsed = if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
+        parsed
+    } else {
+        // Preserve the existing offset-bearing variants without accepting epoch strings.
+        let normalized = value.replace('_', "T").replace(',', ".");
+        let parsed = [
+            "%Y-%m-%dT%H:%M:%S%.f%#z",
+            "%Y-%m-%d %H:%M:%S%.f%#z",
+            "%Y-%m-%dT%H:%M%#z",
+            "%Y-%m-%d %H:%M%#z",
+        ]
+        .into_iter()
+        .find_map(|pattern| DateTime::parse_from_str(&normalized, pattern).ok());
+        match parsed {
+            Some(parsed) => parsed,
+            None if ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+                .into_iter()
+                .any(|pattern| NaiveDateTime::parse_from_str(value, pattern).is_ok()) =>
+            {
+                return Err(TimestampError::MissingTimezone {
+                    field: field_name.to_owned(),
+                });
+            }
+            None => return Err(invalid()),
+        }
+    };
+    if parsed.timestamp_subsec_nanos() >= 1_000_000_000
+        && !DateTime::<Utc>::from_timestamp(parsed.timestamp(), 0).is_some_and(is_leap_second_base)
+    {
+        return Err(invalid());
+    }
+    Ok(parsed)
+}
+
 /// Parses the Issue #7902 compatibility subset of v1's
 /// `datetime.fromisoformat` (Python 3.11) spellings.
 ///

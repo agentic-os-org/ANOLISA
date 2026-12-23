@@ -536,6 +536,11 @@ agent-sec-cli observability report --last
 agent-sec-cli observability report --session-id <id> --format json
 ```
 
+V2 `observability record` requires a date-time string with a timezone for
+`observedAt`, such as `"2030-01-02T03:04:05Z"`. If you previously supplied a Unix
+timestamp, convert it using the source unit (seconds or milliseconds) before
+sending it. Numbers and numeric strings are rejected without writing a record.
+
 V2 reports include records with an empty `runId`. Use `--session-id ""` to
 select a session with an empty `sessionId`. The `--last` option can also select
 that session.
