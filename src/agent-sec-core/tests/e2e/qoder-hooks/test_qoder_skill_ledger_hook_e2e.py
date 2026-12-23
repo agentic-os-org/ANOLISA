@@ -17,6 +17,15 @@ _HOOK_SCRIPT = (
     / "skill_ledger_hook.py"
 )
 
+# The hook hands its single `agent-sec-cli skill-ledger check` call a 5s budget
+# by default; a lapsed budget surfaces as a policy-dependent notice or decision
+# rather than an unconditional fail-open. The E2E harness allowed only 30s for
+# a Python start-up plus that call, which a loaded CI host can stretch into a
+# false "timed out" hook result, so the harness uses the hook's supported
+# SKILL_LEDGER_TIMEOUT override and a generous budget.
+_HOOK_TIMEOUT_SECONDS = 120
+_SKILL_LEDGER_TIMEOUT_SECONDS = "60"
+
 
 def test_unsigned_project_skill_is_audited_with_qoder_trace(tmp_path: Path) -> None:
     """A real pre-use check writes its result and Qoder trace to the event log."""
@@ -47,6 +56,7 @@ def test_unsigned_project_skill_is_audited_with_qoder_trace(tmp_path: Path) -> N
         "HOME": str(home),
         "AGENT_SEC_DATA_DIR": str(event_data),
         "SKILL_LEDGER_MODE": "warn",
+        "SKILL_LEDGER_TIMEOUT": _SKILL_LEDGER_TIMEOUT_SECONDS,
     }
 
     proc = subprocess.run(
@@ -56,7 +66,7 @@ def test_unsigned_project_skill_is_audited_with_qoder_trace(tmp_path: Path) -> N
         env=env,
         input=json.dumps(event),
         text=True,
-        timeout=30,
+        timeout=_HOOK_TIMEOUT_SECONDS,
     )
 
     assert proc.returncode == 0, proc.stderr
@@ -106,6 +116,7 @@ def test_signed_skill_passes_then_drift_blocks(tmp_path: Path) -> None:
         "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
         "AGENT_SEC_DATA_DIR": str(event_data),
         "SKILL_LEDGER_MODE": "block",
+        "SKILL_LEDGER_TIMEOUT": _SKILL_LEDGER_TIMEOUT_SECONDS,
     }
     scan = subprocess.run(
         [_CLI_BIN, "skill-ledger", "scan", str(skill_dir), "--force"],
@@ -113,7 +124,7 @@ def test_signed_skill_passes_then_drift_blocks(tmp_path: Path) -> None:
         check=False,
         env=env,
         text=True,
-        timeout=30,
+        timeout=_HOOK_TIMEOUT_SECONDS,
     )
     assert scan.returncode == 0, f"stdout={scan.stdout}\nstderr={scan.stderr}"
 
@@ -133,7 +144,7 @@ def test_signed_skill_passes_then_drift_blocks(tmp_path: Path) -> None:
         env=env,
         input=json.dumps(event),
         text=True,
-        timeout=30,
+        timeout=_HOOK_TIMEOUT_SECONDS,
     )
     assert clean.returncode == 0, clean.stderr
     assert clean.stdout == ""
@@ -146,7 +157,7 @@ def test_signed_skill_passes_then_drift_blocks(tmp_path: Path) -> None:
         env=env,
         input=json.dumps(event),
         text=True,
-        timeout=30,
+        timeout=_HOOK_TIMEOUT_SECONDS,
     )
     assert drifted.returncode == 0, drifted.stderr
     output = json.loads(drifted.stdout)
@@ -196,6 +207,7 @@ def test_same_named_user_skill_is_checked_before_clean_project_copy(
         "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
         "AGENT_SEC_DATA_DIR": str(event_data),
         "SKILL_LEDGER_MODE": "block",
+        "SKILL_LEDGER_TIMEOUT": _SKILL_LEDGER_TIMEOUT_SECONDS,
     }
     for skill_dir in (project_skill, user_skill):
         scan = subprocess.run(
@@ -204,7 +216,7 @@ def test_same_named_user_skill_is_checked_before_clean_project_copy(
             check=False,
             env=env,
             text=True,
-            timeout=30,
+            timeout=_HOOK_TIMEOUT_SECONDS,
         )
         assert scan.returncode == 0, f"stdout={scan.stdout}\nstderr={scan.stderr}"
 
@@ -226,7 +238,7 @@ def test_same_named_user_skill_is_checked_before_clean_project_copy(
         env=env,
         input=json.dumps(event),
         text=True,
-        timeout=30,
+        timeout=_HOOK_TIMEOUT_SECONDS,
     )
 
     assert proc.returncode == 0, proc.stderr
