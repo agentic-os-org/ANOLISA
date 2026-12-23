@@ -95,13 +95,20 @@ def _separate_cell_paragraphs(body):
 
 
 def _cell_span(cell, attribute, limit):
-    """Return a span as markdownify reads colspan: ASCII digits, else 1."""
+    """Return a bounded span and normalize the attribute for markdownify."""
     value = cell.get(attribute)
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+    if not isinstance(value, str):
         return 1
-    # Clamp the text first: int() rejects very long digit strings.
+    value = value.strip()
+    if not re.fullmatch(r"[0-9]+", value):
+        return 1
+    # Clamp the text first: int() rejects very long digit strings. Keep the
+    # DOM attribute in sync so markdownify's colspan reader sees the same
+    # bounded value as the row-span layout pass.
     value = value.lstrip("0") or "0"
-    return limit if len(value) > len(str(limit)) else min(int(value), limit)
+    span = limit if len(value) > len(str(limit)) else min(int(value), limit)
+    cell[attribute] = str(span)
+    return span
 
 
 def _child_tags(tag, names):

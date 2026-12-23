@@ -180,6 +180,23 @@ class CrawlDocsRowSpanTests(unittest.TestCase):
             [["Key", "Value"], ["[doc](https://help.aliyun.com/doc)", "one"], ["both", ""]],
         )
 
+    def test_colspan_whitespace_is_used_by_layout_and_markdownify(self) -> None:
+        content = self.convert(
+            "<table><tr><th>A</th><th>B</th><th>C</th></tr>"
+            '<tr><td colspan=" 2 ">both</td><td>c</td></tr></table>'
+        )
+        self.assertEqual(_rows(content), [["A", "B", "C"], ["both", "", "c"]])
+
+    def test_overlong_colspan_is_clamped_before_markdownify_reads_it(self) -> None:
+        content = self.convert(
+            "<table><tr><th>A</th><th>B</th></tr>"
+            f'<tr><td colspan="{"9" * 5000}">wide</td><td>c</td></tr></table>'
+        )
+        rows = _rows(content)
+        self.assertEqual(rows[1][0], "wide")
+        self.assertEqual(rows[1][-1], "c")
+        self.assertEqual(len(rows[1]), 1001)
+
 
 if __name__ == "__main__":
     unittest.main()
