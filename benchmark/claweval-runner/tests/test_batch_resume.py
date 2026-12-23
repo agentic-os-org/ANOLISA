@@ -1237,8 +1237,9 @@ def test_interrupted_batch_keeps_drained_grades_for_resume(
     assert executed == [("T001", trial) for trial in retry]
 
 
+@pytest.mark.parametrize("skip_cleanup_agent_dirs", [None, True])
 def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, skip_cleanup_agent_dirs: bool | None
 ) -> None:
     exit_hooks = []
     monkeypatch.setattr(
@@ -1271,9 +1272,11 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     )
 
     cleaned = []
+    cleanup_flags: list[bool] = []
 
-    def record_cleanup(_config, setup, **_kwargs):
+    def record_cleanup(_config, setup, **kwargs):
         cleaned.extend(slot["task_id"] for slot in setup["task_slots"].values())
+        cleanup_flags.append(kwargs.get("skip_dirs"))
 
     monkeypatch.setattr(batch_runner, "cleanup_parallel_workers", record_cleanup)
     restart_calls = {"count": 0}
@@ -1286,7 +1289,18 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
 
     monkeypatch.setattr(batch_runner, "restart_gateway", flaky_restart)
 
+    config_path = None
+    if skip_cleanup_agent_dirs is not None:
+        cfg_yaml = tmp_path / "config.yaml"
+        cfg_yaml.write_text(
+            "runner:\n  skip_cleanup_agent_dirs: true\njudge: null\nmodel: null\n",
+            encoding="utf-8",
+        )
+        config_path = str(cfg_yaml)
+    expected_skip_dirs = bool(skip_cleanup_agent_dirs)
+
     args = _make_batch_args(tasks_root, trials=1)
+    args.config = config_path
     with pytest.raises(SystemExit) as exc:
         batch_runner.run_batch(
             args,
@@ -1299,6 +1313,7 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     assert executed == [("T001_first", 1)]
 
     assert cleaned == ["T001_first", "T002_second"]
+    assert cleanup_flags == [expected_skip_dirs, expected_skip_dirs]
     assert not exit_hooks
     assert sweep_threads() == original_sweeps
 
@@ -1310,6 +1325,7 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     # Resuming from the crashed directory finishes only chunk 2
     monkeypatch.setattr(batch_runner, "restart_gateway", lambda *_a, **_kw: True)
     resume_args = _make_batch_args(tasks_root, trials=1, resume_from=str(trace_out))
+    resume_args.config = config_path
     batch_runner.run_batch(
         resume_args,
         get_judge_config=lambda _c: {"api_key": "k", "base_url": "u", "model": "m"},
