@@ -435,7 +435,10 @@ For text, action and visual evaluations, the runner checks the raw JSON
 score before the judge limits it to the range 0–1. A non-finite score
 such as `"NaN"`, `"Infinity"` or `1e400` cannot replace a saved grade.
 Check the judge response and use `--retry-failed` to retry affected trials.
-Finite numeric strings and genuine zero scores remain valid.
+A score without a reason keeps its full numeric value. For example,
+`{"score":1e-2}` means 0.01. A boolean or a repeated `score` field stops
+grading and preserves the previous grade. Finite numeric strings and
+genuine zero scores remain valid.
 
 If a judge uses a completion marked `length` or `content_filter`, grading
 fails even when the partial reply contains a parseable score. The previous
