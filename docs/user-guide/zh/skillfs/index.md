@@ -1259,7 +1259,7 @@ mount-session summary 仍共享同一个文件。
 | `--trusted-writer-exe <PATH>` | 固定可信 mount-path writer |
 | `--ledger-backing-root <PATH>` | 提供 daemon 可见的 source view |
 | `--decision-command <CMD>` | 使用旧 external decision 模式。必须同时指定 `--security`。 |
-| `--pid-file <PATH>` | 写进程 pid file |
+| `--pid-file <PATH>` | 将进程 ID 写入普通文件。如果路径的最后一级是符号链接，挂载启动失败。 |
 | `--allow-other` | 允许其他用户访问 FUSE mount |
 | `--read-only` | FUSE 挂载以 `EROFS` 拒绝修改；独立的物理源目录仍可由其所有者写入 |
 | `--config <PATH>` | 加载 SkillFS TOML 配置 |

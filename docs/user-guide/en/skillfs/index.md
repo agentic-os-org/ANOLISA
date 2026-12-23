@@ -1448,7 +1448,7 @@ shares the same file for compatibility.
 | `--trusted-writer-exe <PATH>` | Pin a trusted mount-path writer |
 | `--ledger-backing-root <PATH>` | Provide a daemon-visible source view |
 | `--decision-command <CMD>` | Use legacy external decision mode. Requires `--security`. |
-| `--pid-file <PATH>` | Write a process pid file |
+| `--pid-file <PATH>` | Write the process ID to a regular file. Mount startup fails if the final path component is a symbolic link. |
 | `--allow-other` | Allow other users to access the FUSE mount |
 | `--read-only` | Reject mutations through the FUSE mount with `EROFS`; the separate physical source remains writable by its owner |
 | `--config <PATH>` | Load SkillFS TOML configuration |

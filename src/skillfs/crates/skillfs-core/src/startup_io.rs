@@ -33,12 +33,12 @@ pub fn open_log(path: &Path) -> io::Result<File> {
     )
 }
 
-/// Replace the contents of the PID file after checking its type.
+/// Write the PID to a regular file without following a final symbolic link.
 pub fn write_pid(path: &Path, pid: u32) -> io::Result<()> {
     let mut file = open_regular(
         path,
         File::options().create(true).write(true).truncate(false),
-        0,
+        libc::O_NOFOLLOW,
     )?;
     file.set_len(0)?;
     writeln!(file, "{pid}")
