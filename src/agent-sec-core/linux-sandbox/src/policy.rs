@@ -424,6 +424,18 @@ fn resolve_gitdir_from_file(dot_git: &AbsolutePathBuf) -> Option<AbsolutePathBuf
         return None;
     }
 
+    // A gitdir equal to or above the writable root would make the entire root
+    // read-only when it is added to the deny list. Ignore such pointers rather
+    // than allowing an untrusted `.git` file to cause a policy-wide denial.
+    if base.starts_with(gitdir_path.as_path()) {
+        error!(
+            "Resolved gitdir path {path} contains the writable root {base}",
+            path = gitdir_path.as_path().display(),
+            base = base.display()
+        );
+        return None;
+    }
+
     Some(gitdir_path)
 }
 
@@ -474,5 +486,42 @@ mod tests {
                 .map(AbsolutePathBuf::as_path),
             Some(target.as_path())
         );
+    }
+
+    #[test]
+    fn gitdir_equal_to_or_above_writable_root_does_not_lock_root() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = AbsolutePathBuf::from_absolute_path(dir.path()).expect("absolute root");
+        let payload = root.join("payload").expect("payload path");
+        let dot_git = root.join(".git").expect("git pointer path");
+        let policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
+            path: FileSystemPath::Path { path: root.clone() },
+            access: FileSystemAccessMode::Write,
+        }]);
+
+        for target in [".", "..", "/"] {
+            std::fs::write(&dot_git, format!("gitdir: {target}\n")).expect("write git pointer");
+            let roots = policy.get_writable_roots_with_cwd(root.as_path());
+            assert_eq!(roots.len(), 1, "one writable root for {target}");
+            assert!(
+                roots[0].is_path_writable(payload.as_path()),
+                "gitdir: {target} must not make the writable root read-only"
+            );
+            assert!(!roots[0].read_only_subpaths.contains(&root));
+            assert!(
+                roots[0].read_only_subpaths.contains(&dot_git),
+                "the .git file must stay read-only for {target}"
+            );
+        }
+
+        let gitdir = root.join("metadata").expect("gitdir path");
+        std::fs::create_dir(&gitdir).expect("create gitdir");
+        std::fs::write(&dot_git, "gitdir: metadata\n").expect("write git pointer");
+        let roots = policy.get_writable_roots_with_cwd(root.as_path());
+        assert_eq!(roots.len(), 1);
+        assert!(roots[0].read_only_subpaths.contains(&dot_git));
+        assert!(roots[0].read_only_subpaths.contains(&gitdir));
+        assert!(!roots[0].is_path_writable(&gitdir.as_path().join("config")));
+        assert!(roots[0].is_path_writable(payload.as_path()));
     }
 }
