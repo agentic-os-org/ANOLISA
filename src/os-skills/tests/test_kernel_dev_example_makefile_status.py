@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 
 sys.dont_write_bytecode = True
 
@@ -19,12 +20,32 @@ MODULES = ("char_device", "hello_module", "param_module", "proc_module")
 
 
 class KernelDevExampleMakefileStatusTests(unittest.TestCase):
-    def _run_status(self, module_name: str, lsmod_output: str, dmesg_output: str = "") -> subprocess.CompletedProcess:
+    def _run_status(
+        self,
+        module_name: str,
+        lsmod_output: str,
+        dmesg_output: str = "",
+        *,
+        target: str = "status",
+        lsmod_exit: int = 0,
+        lsmod_stderr: str = "",
+        lsmod_log: Optional[Path] = None,
+    ) -> subprocess.CompletedProcess:
         makefile = EXAMPLES_DIR / module_name / "Makefile"
         with tempfile.TemporaryDirectory() as tmp:
             bindir = Path(tmp)
+            (bindir / "lsmod.out").write_text(lsmod_output, encoding="utf-8")
+            (bindir / "lsmod.err").write_text(lsmod_stderr, encoding="utf-8")
+            log_line = f'echo call >> "{lsmod_log}"\n' if lsmod_log is not None else ""
             lsmod = bindir / "lsmod"
-            lsmod.write_text(f"#!/bin/sh\nprintf '%s' '{lsmod_output}'\n", encoding="utf-8")
+            lsmod.write_text(
+                f"#!/bin/sh\n"
+                f"{log_line}"
+                f'cat "{bindir / "lsmod.out"}"\n'
+                f'cat "{bindir / "lsmod.err"}" >&2\n'
+                f"exit {lsmod_exit}\n",
+                encoding="utf-8",
+            )
             lsmod.chmod(0o755)
             dmesg = bindir / "dmesg"
             (bindir / "dmesg.txt").write_text(dmesg_output, encoding="utf-8")
@@ -32,7 +53,7 @@ class KernelDevExampleMakefileStatusTests(unittest.TestCase):
             dmesg.chmod(0o755)
             env = dict(os.environ, PATH=f"{bindir}:{os.environ.get('PATH', '')}")
             return subprocess.run(
-                ["make", "-f", str(makefile), "status", "KERNEL_DIR=/tmp"],
+                ["make", "-f", str(makefile), target, "KERNEL_DIR=/tmp"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -96,6 +117,40 @@ class KernelDevExampleMakefileStatusTests(unittest.TestCase):
                 self.assertIn("No logs found", script_res.stdout)
                 self.assertNotIn("sibling suffix noise", script_res.stdout)
                 self.assertNotIn("sibling prefix noise", script_res.stdout)
+
+    def test_lsmod_failure_exits_nonzero_instead_of_reporting_unloaded(self):
+        for mod in MODULES:
+            for target in ("status", "status-after-unload"):
+                with self.subTest(module=mod, target=target):
+                    res = self._run_status(
+                        mod,
+                        "",
+                        target=target,
+                        lsmod_exit=2,
+                        lsmod_stderr="lsmod: failed to open /proc/modules\n",
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("Failed to query loaded modules (lsmod exited 2)", res.stderr)
+                    self.assertNotIn("Module is not loaded", res.stdout)
+                    self.assertNotIn("Module is loaded", res.stdout)
+
+    def test_lsmod_failure_with_partial_matching_output_still_fails(self):
+        for mod in MODULES:
+            with self.subTest(module=mod):
+                res = self._run_status(mod, f"{mod} 16384 0\n", lsmod_exit=1)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("Failed to query loaded modules (lsmod exited 1)", res.stderr)
+                self.assertNotIn("Module is loaded", res.stdout)
+
+    def test_lsmod_invoked_once_and_matches_tab_delimiter(self):
+        for mod in MODULES:
+            with self.subTest(module=mod), tempfile.TemporaryDirectory() as tmp:
+                calls = Path(tmp) / "lsmod.calls"
+                res = self._run_status(mod, f"{mod}\t16384\t0\n", lsmod_log=calls)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("Module is loaded", res.stdout)
+                self.assertIn(f"{mod}\t16384\t0", res.stdout)
+                self.assertEqual(len(calls.read_text(encoding="utf-8").splitlines()), 1)
 
 
 if __name__ == "__main__":
