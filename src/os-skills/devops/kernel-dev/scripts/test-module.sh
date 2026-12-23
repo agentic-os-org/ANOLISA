@@ -50,16 +50,52 @@ BASE_DIR="$(dirname "$SCRIPT_DIR")"
 
 # Search for module file in examples directories
 MODULE_FILE=""
+MODULE_DIR=""
 for dir in "$BASE_DIR/examples/$MODULE_NAME" "$BASE_DIR/examples/hello_module" "$BASE_DIR/examples/param_module" "$BASE_DIR/examples/proc_module" "$BASE_DIR/examples/char_device" "$SCRIPT_DIR"; do
     if [ -f "$dir/${MODULE_NAME}.ko" ]; then
         MODULE_FILE="$dir/${MODULE_NAME}.ko"
+        MODULE_DIR="$dir"
         break
     fi
 done
 
 if [ -z "$MODULE_FILE" ]; then
     MODULE_FILE="${SCRIPT_DIR}/${MODULE_NAME}.ko"
+    MODULE_DIR="$SCRIPT_DIR"
 fi
+
+# The examples create /dev/chardev and /proc/hello_proc, not entries named
+# after the module, so resolve DEVICE_NAME/PROC_NAME from the example's
+# Makefile or C source before checking the filesystem.
+resolve_entry_name() {
+    local kind="$1" dir="$2" name="" line trimmed
+    if [ -n "$dir" ] && [ -f "$dir/Makefile" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            if [[ "$trimmed" =~ ^${kind}_NAME[[:space:]]*:=[[:space:]]*([^[:space:]]+) ]]; then
+                name="${BASH_REMATCH[1]}"
+                break
+            fi
+        done < "$dir/Makefile"
+    fi
+    if [ -z "$name" ] && [ -n "$dir" ] && [ -f "$dir/${MODULE_NAME}.c" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            if [[ "$trimmed" =~ ^#define[[:space:]]+${kind}_NAME[[:space:]]+\"([^\"]*)\" ]]; then
+                name="${BASH_REMATCH[1]}"
+                break
+            fi
+        done < "$dir/${MODULE_NAME}.c"
+    fi
+    if [ -n "$name" ]; then
+        printf '%s\n' "$name"
+        return 0
+    fi
+    printf '%s\n' "$MODULE_NAME"
+    return 1
+}
 
 echo "========================================"
 echo "  Kernel Module Test Suite"
@@ -154,17 +190,41 @@ echo ""
 
 # Check for device or proc entries (if applicable)
 echo -e "${BLUE}Step 5: Check Device/Proc Entries${NC}"
-DEVICE_FILE="/dev/${MODULE_NAME}"
-PROC_FILE="/proc/${MODULE_NAME}"
+DEVICE_DECLARED=1
+DEVICE_NAME=$(resolve_entry_name DEVICE "$MODULE_DIR") || DEVICE_DECLARED=0
+PROC_DECLARED=1
+PROC_NAME=$(resolve_entry_name PROC "$MODULE_DIR") || PROC_DECLARED=0
+DEVICE_FILE="/dev/${DEVICE_NAME}"
+PROC_FILE="/proc/${PROC_NAME}"
 
-if [ -c "$DEVICE_FILE" ]; then
-    echo -e "${GREEN}✓${NC} Character device found: $DEVICE_FILE"
-    ls -l "$DEVICE_FILE"
-elif [ -f "$PROC_FILE" ]; then
-    echo -e "${GREEN}✓${NC} Proc entry found: $PROC_FILE"
-    ls -l "$PROC_FILE"
-else
-    echo -e "${YELLOW}ℹ${NC} No device or proc entry (this may be normal)"
+if [ "$DEVICE_DECLARED" -eq 1 ]; then
+    if [ -c "$DEVICE_FILE" ]; then
+        echo -e "${GREEN}✓${NC} Character device found: $DEVICE_FILE"
+        ls -l "$DEVICE_FILE"
+    else
+        echo -e "${RED}✗${NC} Expected device entry not found: $DEVICE_FILE"
+        exit 1
+    fi
+fi
+if [ "$PROC_DECLARED" -eq 1 ]; then
+    if [ -f "$PROC_FILE" ]; then
+        echo -e "${GREEN}✓${NC} Proc entry found: $PROC_FILE"
+        ls -l "$PROC_FILE"
+    else
+        echo -e "${RED}✗${NC} Expected proc entry not found: $PROC_FILE"
+        exit 1
+    fi
+fi
+if [ "$DEVICE_DECLARED" -eq 0 ] && [ "$PROC_DECLARED" -eq 0 ]; then
+    if [ -c "$DEVICE_FILE" ]; then
+        echo -e "${GREEN}✓${NC} Character device found: $DEVICE_FILE"
+        ls -l "$DEVICE_FILE"
+    elif [ -f "$PROC_FILE" ]; then
+        echo -e "${GREEN}✓${NC} Proc entry found: $PROC_FILE"
+        ls -l "$PROC_FILE"
+    else
+        echo -e "${YELLOW}ℹ${NC} No device or proc entry (this may be normal)"
+    fi
 fi
 echo ""
 
