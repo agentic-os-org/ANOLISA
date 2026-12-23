@@ -42,7 +42,7 @@ set_package_lists
 echo "Operating System:"
 if [ "$PKG_MGR" = apt-get ]; then
     echo "  Debian package system"
-elif grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
+elif grep -qiE '^(ID|ID_LIKE|NAME|PRETTY_NAME|VARIANT|VARIANT_ID|CPE_NAME)=.*(alinux|alnx)' /etc/os-release 2>/dev/null; then
     OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
     OS_NAME="${OS_NAME:-Alinux4}"
     echo -e "  ${GREEN}✓${NC} $OS_NAME"

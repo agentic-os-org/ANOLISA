@@ -101,6 +101,39 @@ class KernelDevOsReleaseAndEofTests(unittest.TestCase):
             )
             self.assertIn("Step 3: Privilege Check", res_y.stdout)
 
+    def test_non_identity_os_release_fields_do_not_make_the_host_alinux4(self) -> None:
+        """A mirror URL or a VERSION mentioning alinux must not flip the verdict."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = _make_stub_env(
+                root,
+                os_release_text=(
+                    'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04 LTS"\n'
+                    'VERSION="22.04 (alinux-derived)"\n'
+                    'HOME_URL="https://example.org/alinux/mirror"\n'
+                ),
+            )
+            shutil.copy(SCRIPTS_DIR / "packages.sh", root)
+            chk = root / "check-env.sh"
+            ver = root / "verify-env.sh"
+            _rewrite_script_os_release(SCRIPTS_DIR / "check-env.sh", chk, root / "os-release")
+            _rewrite_script_os_release(SCRIPTS_DIR / "verify-env.sh", ver, root / "os-release")
+
+            for tool in ("bash", "dirname", "grep", "head", "cut"):
+                (root / "bin" / tool).symlink_to(shutil.which(tool))
+            r_chk = subprocess.run(
+                ["bash", str(chk)], env={**env, "PATH": str(root / "bin")},
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertIn("Not Alinux4 system", r_chk.stdout)
+            self.assertNotIn("Alinux4", r_chk.stdout.replace("Not Alinux4 system", ""))
+
+            r_ver = subprocess.run(
+                ["bash", str(ver)], env=env, capture_output=True, text=True, encoding="utf-8", check=False
+            )
+            self.assertIn("Not Alinux4 system", r_ver.stdout)
+            self.assertNotIn("OS: ", r_ver.stdout)
+
     def test_check_env_and_verify_env_fallback_to_alinux4_when_pretty_name_absent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
