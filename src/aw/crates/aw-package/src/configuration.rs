@@ -256,6 +256,12 @@ pub(crate) fn configure_using(
         "state must be a directory distinct from the configuration file",
     )?;
     require(
+        !config
+            .ancestors()
+            .any(|entry| paths::is_reserved_state_entry(entry, state)),
+        "configuration path is reserved for the AW service. Choose a different --config path",
+    )?;
+    require(
         !config.starts_with(prefix) && !overlaps_reserved_prefix_path(state, prefix),
         "configuration must be outside the prefix, and state must not overlap installed payloads or registration metadata",
     )?;

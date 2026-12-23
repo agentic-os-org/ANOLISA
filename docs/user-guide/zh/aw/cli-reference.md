@@ -148,6 +148,11 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | `-- CHECK_ARGS...` | `--provider command` 可选 | 传给 `--check` 的字面参数 |
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
+将 `--config` 放在 `--state-dir` 内时，可使用 `settings.yaml` 等文件名。
+AW 服务在 `--state-dir` 的第一层保留 `aw.sock`、`io.sock`、`.aw.tmp`、`.io.tmp`、`service.log`、`service.lock`、`launch.lock`、`journal` 和 `config-<hash>.yaml`。
+其中 `<hash>` 由 64 位小写十六进制数字组成。
+完整模式和 `--short` 模式都会拒绝这些路径及其所有子路径。通过绑定挂载访问同一状态目录时，此规则仍然适用。
+
 生成器支持 Qoder 与 OpenClaw；其他 Agent 按[集成指南](../../../developer-guide/zh/aw/native-agents.md)编写。模板说明见[配置与启动](configuration.md)。
 
 ### `aw config validate`
