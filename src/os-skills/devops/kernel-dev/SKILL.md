@@ -399,6 +399,7 @@ sudo ./scripts/install-deps.sh
 
 # 仅在 Alinux4 上一键搭建环境
 sudo ./scripts/setup.sh
+`setup.sh` 在使用 `uname -r` 拼软件包名和 `/lib/modules/<release>/build` 之前，会拒绝空值、`.`、`..`、以 `-` 开头，或含 `/`、空白的内核版本。
 ```
 
 ### Alinux4 常见问题
