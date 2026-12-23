@@ -65,6 +65,20 @@ def test_latest_install_is_private_persistent_and_checked(
     assert agents.validate(tmp_path, selected)["installation"] == "incompatible"
 
 
+@pytest.mark.parametrize("value", ["", "relative"])
+def test_invalid_xdg_cache_uses_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    agents = load("agent_installation")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CACHE_HOME", value)
+    server(agents, monkeypatch)
+    agents.install("latest")
+    assert (tmp_path / "home/.cache/anolisa-omarchy/qoder").is_dir()
+    assert not (tmp_path / value / "anolisa-omarchy").exists()
+
+
 @pytest.mark.parametrize("change", ["url", "checksum", "version"])
 def test_bad_manifest_is_rejected(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     agents = load("agent_installation")

@@ -13,6 +13,12 @@ from typing import Any
 from i18n import tr
 
 
+def xdg_directory(name: str, fallback: Path) -> Path:
+    """An empty or relative XDG base must never resolve against the checkout."""
+    path = Path(os.environ.get(name, ""))
+    return path if path.is_absolute() else fallback
+
+
 def private_directory(path: Path) -> None:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()
