@@ -207,14 +207,14 @@ Use **Details** on any row to open the step-by-step trajectory of that session o
 
 | Requirement | Value |
 |---|---|
-| OS | Linux (x86_64); macOS runs a reduced trajectory-only mode |
+| OS | Linux (x86_64) or macOS with local trajectories and file checks |
 | Kernel | >= 5.8 with BTF enabled |
 | Privileges | root (or `CAP_BPF` + `CAP_PERFMON`) for `agentsight trace` |
 | Install mode | system mode — eBPF needs root |
 | Disk | A few hundred MB under `/var/log/sysak/.agentsight` (size-capped, see [Data and storage](data-and-storage.md)) |
 
-> **macOS**: only `agentsight trace` (scans local Agent JSONL session files, no eBPF) and
-> `agentsight serve` (Dashboard) are available. Every other command needs the Linux eBPF pipeline.
+> **macOS** supports `agentsight trace` (local trajectories without eBPF), `agentsight serve`
+> (Dashboard) and `agentsight check-writes` (file metadata). Enable resource sampling to monitor matched processes on macOS.
 
 ## How it works
 

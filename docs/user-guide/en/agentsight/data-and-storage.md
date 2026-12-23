@@ -208,6 +208,72 @@ Removing the directory also removes the Dashboard token, so a new one is generat
 start. To keep the history instead, copy the directory somewhere safe and browse it later with
 `agentsight serve --db /path/to/genai_events.db`.
 
+## Resource anomalies
+
+On Linux and macOS, enable `features.resource_sampling` and `features.sqlite_storage.enabled` in the
+[configuration](configuration.md) and restart trace. Linux uses the usual eBPF privileges. macOS samples accessible processes using native resource counters.
+Sampling defaults to off. Verify that Agent auto-discovery covers the writer. For Antigravity CLI,
+add `{"rule":["agy"],"agent_name":"Antigravity"}` or `{"rule":["*/agy"],"agent_name":"Antigravity"}`
+to your existing `cmdline.allow` according to the first argument. Keep the other rules. Check the
+actual service process separately for desktop deployments. Disable sampling and restart to stop.
+
+The detector reads each process every second. After the initial discovery point, ordinary CPU, RSS and write rates are stored as sample means for each UTC minute. `sample_count` and `window_start_ms` identify each summary in the trend API; missing write counters leave its rate null. A transition or manual capture commits the preceding 30 seconds and the event immediately, then retains individual points for 30 seconds. Overlapping windows share points. A sampling gap, exit or clean shutdown seals partial minutes. A forced stop can lose the in-memory lead-in and incomplete minute. Existing history remains readable.
+
+On macOS, a 15-second file capture inspects writable regular-file descriptors for the selected process. During capture, AgentSight checks for newly opened descriptors every few milliseconds and backs off when inspecting a busy descriptor table takes longer. This polling ends with the capture. The Dashboard lists candidate paths and observed modification-time changes. Other writers may change the same file, and a file opened and closed between snapshots may be missed. Linux uses VFS probes for per-file successful write counts and bytes.
+
+`GET /api/metrics/resource-anomalies` returns `observations` newest first, including background
+activity after the last model call. Optional filters are inclusive Unix nanoseconds `start_ns` and
+`end_ns` (default last 24 hours), positive `pid`, exact `agent_name` and `limit` (1–500, default 100).
+Each observation stores the timestamp, PID, process start ticks, Agent name and an `events` array
+in the GenAI resource history. The same retention policy applies.
+
+The [Resource alerts page](dashboard.md#resource-alerts) reads `GET /api/metrics/resource-trend`
+with the observation's `pid` and `process_start_ticks` and an inclusive `start_ns` to `end_ns`
+range of up to ten minutes. Its `points` contain Unix milliseconds (`time_ms`), `cpu_percent`
+and bytes written per second (`write_bps`). A null rate indicates missing coverage.
+
+| Event | Trigger |
+| --- | --- |
+| `sustained_disk_write` | At least 1 MiB/s averaged over each of three consecutive 10-second windows |
+| `disk_write_budget` | At least 1 GiB within the past hour, evaluated at completed window boundaries |
+| `sustained_cpu` | At least 95% of one CPU core across each of three consecutive 10-second windows |
+
+The sampler records `triggered` once and `recovered` when a completed window falls below the
+threshold. Process exit, lost counter access and sampling gaps can end coverage without recovery.
+Write events include changes in Linux process counters for storage writes (`write_bytes`),
+cancelled writeback, logical bytes and write calls. These may include reaped children. A build
+can legitimately cross a threshold. The counters cannot establish SSD wear.
+
+With `features.auto_file_diagnosis` enabled, when either disk rule triggers, refresh the same query after about 15 seconds. The original
+observation's `file_diagnosis.status` starts as `pending`. On Linux, inspect `file_diagnosis.top_files`
+for up to ten regular files ranked by successful logical write bytes (`written_bytes`).
+Each row identifies a device and inode, the first observed `basename` (up to 95 bytes) and a
+`path_suffix` with up to four parent directories (63 bytes each, within the filesystem).
+Treat the suffix as a hint. Names can be sensitive and share the resource history's retention.
+Compare `empty_starts` with `write_calls`. Frequent writes at offset zero to an empty file
+suggest repeated truncation. Confirm with [check-writes](cli-reference.md#agentsight-check-writes).
+
+For a manual capture, choose a recent process from `GET /api/metrics/resource-targets`.
+Send an authenticated JSON `POST /api/metrics/file-diagnosis` with its `pid` and `process_start_ticks`.
+A 202 response contains a string `request_id`. Match it to a `manual_file_diagnosis` event in the observations.
+A 409 indicates stale samples, a duplicate or a cooldown. Unclaimed requests expire after ten seconds.
+
+Manual requests and opted-in disk alerts load these temporary eBPF probes. They filter by process, aggregate in
+kernel memory and collect no file contents. The 15-second window covers subsequent
+`vfs_write` and, when available, `vfs_writev` calls. Even a `complete` result can be empty
+if writes stopped, came from children or bypassed those hooks (for example, memory mappings).
+`partial` indicates missing vector coverage or recorded drops (`map_drops`). Each window tracks
+up to 256 file identities and 256 concurrent threads. Two jobs may run at once (`busy` for excess).
+Triggers within 60 seconds for the same process report `cooldown` and the earlier `trigger_ns`.
+`unavailable` can indicate missing privileges, unsupported hooks or process exit. Collector
+shutdown can return `cancelled`.
+
+The VFS hooks are system-wide. During diagnosis, other processes that write frequently
+can also use more CPU, even though only the selected process contributes to the file totals.
+AgentSight prefers `fentry`/`fexit` to reduce this cost. If those hooks are unavailable for
+vector writes, it tries `kprobe`/`kretprobe` for vector writes alone. If the scalar hooks
+are unavailable, it tries the same fallback for both paths.
+
 ## HTTP API
 
 The server publishes its own route inventory, so you never have to guess:

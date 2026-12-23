@@ -18,7 +18,7 @@ use. The reference copy shipped with the source is `src/agentsight/agentsight.js
 
 ```json
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "storage": {
     "base_path": "/var/log/sysak/.agentsight",
     "max_total_size_mb": 2200,
@@ -48,6 +48,7 @@ use. The reference copy shipped with the source is `src/agentsight/agentsight.js
     "session_mapping": { "enabled": true, "max_entries": 10000 },
     "sqlite_storage": { "enabled": true, "batch": { "max_size": 100, "flush_ms": 100 } },
     "resource_sampling": false,
+    "auto_file_diagnosis": false,
     "interruption_detection": { "enabled": true },
     "audit": true,
     "token_consumption": false,
@@ -122,7 +123,7 @@ does not run `VACUUM`, so freed pages remain on the SQLite freelist for later wr
 
 `check_interval_inserts` is no longer supported. When `schema_version` is missing or older than the
 current version, AgentSight backs up the file, overlays its top-level keys on the current defaults,
-and sets `schema_version` to `6`. This is a shallow merge: an existing section such as `storage`
+and sets `schema_version` to `7`. This is a shallow merge: an existing section such as `storage`
 replaces the corresponding default section in full, so removed nested keys are not migrated
 automatically. Start custom files from the shipped `agentsight.json` and do not copy obsolete keys
 into the merged file.
@@ -138,7 +139,8 @@ instantiated at all, so it costs no memory and no I/O.
 | Local tokenizer | `features.tokenizer.enabled` | `false` | Hugging Face tokenizer fallback when the provider returns no usage block |
 | Session mapping | `features.session_mapping.enabled` | `true` | Maps provider response IDs to Agent session IDs |
 | SQLite storage | `features.sqlite_storage.enabled` | `true` | Local persistence; off means a no-op store and an empty Dashboard |
-| Resource sampling | `features.resource_sampling` | `false` | Samples Agent CPU/RSS once per second; requires SQLite storage |
+| Resource sampling | `features.resource_sampling` | `false` | On Linux and macOS, sample CPU, RSS and write counters every second. Requires SQLite. |
+| Automatic hot-file diagnosis | `features.auto_file_diagnosis` | `false` | Inspect files for 15 seconds on disk alerts (Linux write accounting or macOS writable file candidates). With only sampling enabled, use the Dashboard to request a capture. Restart trace after changing either flag. |
 | Interruption detection | `features.interruption_detection.enabled` | `true` | Detects failures, stalls, and loops |
 | Audit | `features.audit` | `true` | Persists LLM calls and process actions |
 | Token consumption records | `features.token_consumption` | `false` | Extra aggregated consumption records |
@@ -338,7 +340,7 @@ this table. If a new Codex release is not captured, regenerate the entry with
 
 ## schema_version and upgrades
 
-`schema_version` (currently `6`) marks the config format. On start, AgentSight compares it with the
+`schema_version` (currently `7`) marks the config format. On start, AgentSight compares it with the
 built-in version:
 
 - equal or newer → your file is left untouched;
