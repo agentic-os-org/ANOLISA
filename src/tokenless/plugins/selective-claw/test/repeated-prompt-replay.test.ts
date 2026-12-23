@@ -54,13 +54,34 @@ it("does not duplicate the same turn when a legacy snapshot drops user timestamp
   expect(engine.getStore().getMessageCount("s")).toBe(4);
 });
 
-it("treats equivalent legacy ISO and native epoch timestamps as the same replay", async () => {
-  const older = [{
-    ...initial[0], timestamp: "2026-12-16T09:00:00+08:00",
-  } as unknown as AgentMessage, initial[1]];
+it.each([
+  ["2026-12-16T09:00:00+08:00", firstTime],
+  ["2026-12-16T01:00:00.123456Z", firstTime + 123],
+  ["2026-12-16T01:00:00.123456789Z", firstTime + 123],
+] as const)("reconciles equivalent ISO %s and epoch time, but retains later turns", async (iso, epoch) => {
+  const older = [{ ...initial[0], timestamp: iso } as unknown as AgentMessage, initial[1]];
   await engine.bootstrap({ sessionId: "s", messages: older });
-  await engine.afterTurn({ sessionId: "s", messages: initial.slice(0, 2) });
-  expect(engine.getStore().getMessageCount("s")).toBe(2);
+  const rewritten: AgentMessage[] = [
+    { ...initial[0], timestamp: epoch },
+    { role: "assistant", content: "Updated reply." },
+  ];
+  await engine.afterTurn({ sessionId: "s", messages: rewritten });
+  expect(engine.getStore().getMessages("s").map(row => row.turnSeq)).toEqual([1, 1, 1]);
+  await engine.afterTurn({ sessionId: "s", messages: recent });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.map(row => row.turnSeq)).toEqual([1, 1, 1, 2, 2]);
+  expect(rows.slice(-2).map(row => JSON.parse(row.rawMessage!))).toEqual(recent);
+});
+
+it("does not infer a repeated user turn from regenerated synthetic timestamps", async () => {
+  const synthetic = { ...initial[0], synthetic: true };
+  await engine.bootstrap({ sessionId: "s", messages: [synthetic, initial[1]] });
+  const rewritten = [{ ...synthetic, timestamp: nextTime }, recent[1]];
+  await engine.afterTurn({ sessionId: "s", messages: rewritten });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.map(row => row.turnSeq)).toEqual([1, 1, 1]);
+  await engine.afterTurn({ sessionId: "s", messages: rewritten });
+  expect(engine.getStore().getMessages("s")).toEqual(rows);
 });
 
 it("does not re-import an identical tool turn after every timestamp shifts", async () => {
@@ -167,4 +188,64 @@ it("continues an unfinished re-stamped prompt without duplicating it", async () 
   const rows = engine.getStore().getMessages("s");
   expect(rows.map(row => row.turnSeq)).toEqual([1, 1]);
   expect(rows.map(row => row.content)).toEqual([prompt, "Ready."]);
+});
+
+
+it.each([false, true])("preserves a later prompt whose reply overlaps an unrelated archived turn (extra work=%s)", async (extraWork) => {
+  await engine.bootstrap({ sessionId: "s", messages: initial });
+  const before = engine.getStore().getMessages("s");
+  const repeated: AgentMessage[] = [recent[0], { ...initial[3], timestamp: nextTime + 1 }];
+  const extra: AgentMessage[] = extraWork ? [
+    { role: "user", content: "Run the next checks.", timestamp: nextTime + 2 },
+    { role: "assistant", content: "Checks passed.", timestamp: nextTime + 3 },
+  ] : [];
+  const delivery = [...repeated, ...extra];
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.slice(0, before.length)).toEqual(before);
+  expect(rows.map(row => row.turnSeq)).toEqual(extraWork
+    ? [1, 1, 2, 2, 3, 3, 4, 4] : [1, 1, 2, 2, 3, 3]);
+  expect(rows.slice(before.length).map(row => JSON.parse(row.rawMessage!))).toEqual(delivery);
+  expect(engine.expandTurns("s", [3]).turns[0].messages).toEqual([
+    { role: "user", content: prompt }, { role: "assistant", content: initial[3].content },
+  ]);
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  expect(engine.getStore().getMessages("s")).toEqual(rows);
+});
+
+it("reuses a coherent suffix turn after restamping and appends only new work", async () => {
+  const repeated: AgentMessage[] = [recent[0], { ...initial[3], timestamp: nextTime + 1 }];
+  await engine.bootstrap({ sessionId: "s", messages: [...initial, ...repeated] });
+  const before = engine.getStore().getMessages("s");
+  const restamped = repeated.map(message => ({ ...message, timestamp: message.timestamp! + 500_000 }));
+  const extra: AgentMessage[] = [
+    { role: "user", content: "Run the next checks.", timestamp: nextTime + 600_000 },
+    { role: "assistant", content: "Checks passed.", timestamp: nextTime + 600_001 },
+  ];
+  await engine.afterTurn({ sessionId: "s", messages: [...restamped, ...extra] });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.slice(0, before.length)).toEqual(before);
+  expect(rows.map(row => row.turnSeq)).toEqual([1, 1, 2, 2, 3, 3, 4, 4]);
+  expect(rows.slice(-2).map(row => JSON.parse(row.rawMessage!))).toEqual(extra);
+  await engine.afterTurn({ sessionId: "s", messages: [...restamped, ...extra] });
+  expect(engine.getStore().getMessages("s")).toEqual(rows);
+});
+
+it("retains a repeated prompt after a complete prefix even when its reply overlaps another turn", async () => {
+  const end: AgentMessage[] = [
+    { role: "user", content: "Inspect the logs.", timestamp: firstTime + 4 },
+    { role: "assistant", content: "Done.", timestamp: firstTime + 5 },
+  ];
+  await engine.bootstrap({ sessionId: "s", messages: [...initial, ...end] });
+  const before = engine.getStore().getMessages("s");
+  const replay = initial.slice(0, 2).map(message => ({ ...message, timestamp: message.timestamp! + 500_000 }));
+  const repeat: AgentMessage[] = [{ ...initial[2], timestamp: nextTime }, { ...end[1], timestamp: nextTime + 1 }];
+  const delivery = [...replay, ...repeat];
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.slice(0, before.length)).toEqual(before);
+  expect(rows.map(row => row.turnSeq)).toEqual([1, 1, 2, 2, 3, 3, 4, 4]);
+  expect(rows.slice(-2).map(row => JSON.parse(row.rawMessage!))).toEqual(repeat);
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  expect(engine.getStore().getMessages("s")).toEqual(rows);
 });

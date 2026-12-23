@@ -24,25 +24,26 @@ type ReconcileMessage = {
   role: string;
   content: string;
   toolIdentity: string | null;
-  compareTimestamp: boolean;
+  timestampIsIdentity: boolean;
   userTimestamp: number | null;
 };
 
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+// Require an explicit timezone; fractional precision beyond milliseconds is truncated by Date.parse.
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 function userReplayTime(message: AgentMessage): {
-  compareTimestamp: boolean;
+  timestampIsIdentity: boolean;
   userTimestamp: number | null;
 } {
-  const compareTimestamp = message.role === "user" &&
-    !("synthetic" in message && message.synthetic === true);
+  // A host-generated synthetic user message may be regenerated with a new timestamp.
+  const timestampIsIdentity = message.role === "user" && message.synthetic !== true;
   const raw: unknown = message.timestamp;
   const timestamp = typeof raw === "string" && ISO_TIMESTAMP.test(raw)
     ? Date.parse(raw)
     : raw;
   return {
-    compareTimestamp,
-    userTimestamp: compareTimestamp &&
+    timestampIsIdentity,
+    userTimestamp: timestampIsIdentity &&
       typeof timestamp === "number" && Number.isSafeInteger(timestamp)
       ? timestamp
       : null,
@@ -60,21 +61,15 @@ function toolIdentity(message: AgentMessage): string | null {
   ]);
 }
 
-function messagesMatch(
-  left: ReconcileMessage,
-  right: ReconcileMessage,
-  compareTimes: boolean,
-): boolean {
+function messagesMatch(left: ReconcileMessage, right: ReconcileMessage): boolean {
   return left.role === right.role &&
     left.content === right.content &&
-    left.toolIdentity === right.toolIdentity &&
-    (!compareTimes || left.userTimestamp === right.userTimestamp);
+    left.toolIdentity === right.toolIdentity;
 }
 
 function suffixOverlap(
   stored: ReconcileMessage[],
   incoming: ReconcileMessage[],
-  compareTimes: boolean,
 ): number {
   if (stored.length === 0 || incoming.length === 0) return 0;
 
@@ -82,19 +77,19 @@ function suffixOverlap(
   const fallback = new Array<number>(incoming.length).fill(0);
   let matched = 0;
   for (let i = 1; i < incoming.length; i++) {
-    while (matched > 0 && !messagesMatch(incoming[i], incoming[matched], compareTimes)) {
+    while (matched > 0 && !messagesMatch(incoming[i], incoming[matched])) {
       matched = fallback[matched - 1];
     }
-    if (messagesMatch(incoming[i], incoming[matched], compareTimes)) matched++;
+    if (messagesMatch(incoming[i], incoming[matched])) matched++;
     fallback[i] = matched;
   }
 
   matched = 0;
   for (const message of stored) {
-    while (matched > 0 && (matched === incoming.length || !messagesMatch(message, incoming[matched], compareTimes))) {
+    while (matched > 0 && (matched === incoming.length || !messagesMatch(message, incoming[matched]))) {
       matched = fallback[matched - 1];
     }
-    if (messagesMatch(message, incoming[matched], compareTimes)) matched++;
+    if (messagesMatch(message, incoming[matched])) matched++;
   }
   return matched;
 }
@@ -354,43 +349,40 @@ export class SelectiveContextEngine implements ContextEngine {
       toolIdentity: toolIdentity(message),
       ...userReplayTime(message),
     }));
-    // A wildcard comparison for a single missing timestamp would not be
-    // transitive and would invalidate the prefix table. Preserve the legacy
-    // comparison for the entire window if either side lacks user timestamps.
+    // Keep legacy content reconciliation when either window lacks reliable
+    // user timestamps. The linear overlap scan always compares content, not time.
     const canCompareTime = (message: ReconcileMessage) =>
-      !message.compareTimestamp || message.userTimestamp !== null;
-    const compareTimes = stored.every(canCompareTime) && incoming.every(canCompareTime);
+      !message.timestampIsIdentity || message.userTimestamp !== null;
+    const compareWindowTimes = stored.every(canCompareTime) && incoming.every(canCompareTime);
 
-    const scan = (compareWindowTimes: boolean) => {
-      let prefix = 0;
-      const minLen = Math.min(stored.length, incoming.length);
-      while (prefix < minLen && messagesMatch(stored[prefix], incoming[prefix], compareWindowTimes)) {
-        prefix++;
-      }
-      return {
-        prefix,
-        overlap: suffixOverlap(stored.slice(prefix), incoming.slice(prefix), compareWindowTimes),
-      };
-    };
     // Preserve content-matched history even when the gateway re-stamps it and
     // appends new work. A complete replay or a completed matched turn is not
     // made new by a timestamp change.
-    let { prefix: matchLen, overlap } = scan(false);
+    let matchLen = 0;
+    const minLen = Math.min(stored.length, incoming.length);
+    while (matchLen < minLen && messagesMatch(stored[matchLen], incoming[matchLen])) {
+      matchLen++;
+    }
+    let overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
     // Only revisit the ambiguous user at a divergent prefix boundary. If its
     // archived turn already has a response and the incoming response differs,
     // a distinct timestamp can indicate a later repeated question. Do not
     // discard earlier matched turns or an unfinished archived user message.
     // Without a stable host ID, identical-timestamp or re-stamped rewritten
     // responses cannot always be distinguished from genuine repeated turns.
-    if (compareTimes && overlap === 0 && matchLen > 0 &&
+    if (compareWindowTimes && matchLen > 0 &&
       matchLen < incoming.length && matchLen < stored.length &&
       incoming[matchLen - 1].role === "user" &&
-      incoming[matchLen - 1].compareTimestamp &&
-      stored[matchLen - 1].compareTimestamp &&
+      incoming[matchLen - 1].timestampIsIdentity &&
+      stored[matchLen - 1].timestampIsIdentity &&
       incoming[matchLen].role !== "user" && incoming[matchLen].role !== "system" &&
       records[matchLen].turnSeq === records[matchLen - 1].turnSeq &&
-      !messagesMatch(stored[matchLen - 1], incoming[matchLen - 1], true)) {
+      stored[matchLen - 1].userTimestamp !== incoming[matchLen - 1].userTimestamp) {
+      // An overlap starting at the reply might belong to another user turn.
+      // Recompute from the user boundary, so a coherent archived suffix is
+      // reused but an unrelated reply alone cannot swallow the new question.
       matchLen--;
+      overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
     }
     const toImport = messages.slice(matchLen + overlap);
     this.importMessages(sessionId, toImport);
