@@ -225,6 +225,7 @@ def load_resume_state(
     trials: int,
     *,
     retry_failed: bool = False,
+    task_meta: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Load completed trials from *resume_dir* and compute remaining trials per task.
 
@@ -242,6 +243,7 @@ def load_resume_state(
 
     recorded_task_ids: set[str] = set()
     raw_entries: list[dict[str, Any]] = []
+    saved_definitions = None
     recorded_dir = None
     legacy_warnings = {}
     if checkpoint_path.is_file():
@@ -275,6 +277,10 @@ def load_resume_state(
                 f"{checkpoint_path}: expected 'selected_tasks' to list non-empty task IDs"
             )
         recorded_task_ids.update(saved_tasks)
+        if "task_yaml_sha256" in data:
+            saved_definitions = data["task_yaml_sha256"]
+            if not isinstance(saved_definitions, dict):
+                raise ValueError(f"{checkpoint_path}: expected task_yaml_sha256 mapping")
 
         entries_raw = data.get("entries")
         if not isinstance(entries_raw, list):
@@ -356,6 +362,16 @@ def load_resume_state(
     for key, entry in latest_by_key.items():
         if retry_failed and entry["trial"].get("error"):
             continue
+        # Only retained evidence needs to match. A task with no completed
+        # trials, or only discarded errors, can start with a new definition.
+        if task_meta is not None and saved_definitions is not None:
+            tid = key[0]
+            current = task_meta[tid]["task_yaml_sha256"]
+            if saved_definitions.get(tid) != current:
+                raise ValueError(
+                    f"Task definition mismatch for {tid}. Restore the original "
+                    "task.yaml or start a new trace directory."
+                )
         if "web_real_warned" not in entry:
             # Do not borrow a warning from a different revision of the trial.
             entry["web_real_warned"] = entry["trial"] in legacy_warnings.get(key[0], [])
@@ -482,6 +498,10 @@ def write_batch_checkpoint(
         "completed_runs": len(snapshot),
         "entries": snapshot,
     }
+    if task_meta and all("task_yaml_sha256" in meta for meta in task_meta.values()):
+        checkpoint_payload["task_yaml_sha256"] = {
+            tid: meta["task_yaml_sha256"] for tid, meta in task_meta.items()
+        }
     checkpoint_path = Path(trace_dir_str) / CHECKPOINT_FILENAME
     atomic_write_json(checkpoint_path, checkpoint_payload)
 

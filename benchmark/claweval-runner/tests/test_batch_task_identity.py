@@ -273,6 +273,9 @@ def test_valid_task_order_and_metadata_are_preserved(
     )
     assert yamls == [str(first / "task.yaml"), str(second / "task.yaml")]
     assert directory_map == {yamls[0]: str(first), yamls[1]: str(second)}
+    for values in metadata.values():
+        digest = values.pop("task_yaml_sha256")
+        assert len(bytes.fromhex(digest)) == 32
     assert metadata == {
         "T002": {"task_name": "second", "difficulty": "hard"},
         "T001": {"task_name": "", "difficulty": ""},
