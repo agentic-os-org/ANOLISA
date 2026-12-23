@@ -161,6 +161,18 @@ For an image prompt, the runner checks the gateway stream before accepting
 the session. A top-level error event fails the trial even under HTTP 200.
 A stream that ends before `[DONE]` also fails. The grader skips both cases.
 
+If the OS rejects the CLI argument list before launch (`E2BIG`), the
+runner passes the full text through a private temporary file. It keeps
+the same agent, session, timeout and `--thinking high` for the first turn
+and follow-ups. It removes the file when the CLI finishes. A turn that
+already started is never replayed.
+
+This requires `openclaw agent --message-file` or the standard npm
+installation of OpenClaw 2026.4.22. For that release, Node reads the
+file into the CLI's `--message` argument after process creation.
+The CLI and gateway still enforce their own input limits. Image
+prompts continue to use HTTP.
+
 On the first turn, the runner looks for a transcript created or updated during
 the request. If neither the CLI nor the image gateway writes one, the trial
 reports `session_file_missing` and skips grading. An unchanged transcript from

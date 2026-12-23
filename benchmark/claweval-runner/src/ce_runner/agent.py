@@ -17,14 +17,19 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import mimetypes
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -424,6 +429,84 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
+# The tested npm release predates --message-file. Supply only a path to
+# exec, then restore --message in the CLI process. A second exec would hit
+# the same argument limit. The prompt is data, never part of the program.
+_PINNED_CLI = """
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const value = process.argv.indexOf("--message") + 1;
+process.argv[value] = readFileSync(process.argv[value], "utf8");
+process.env.OPENCLAW_NO_RESPAWN = "1";
+await import(pathToFileURL(process.argv[1]).href);
+"""
+
+
+def _pinned_cli_entry() -> Path | None:
+    """Recognize only the standard npm entry point of the tested legacy CLI."""
+    executable = shutil.which("openclaw")
+    if not executable:
+        return None
+    entry = Path(executable).resolve()
+    if entry.name != "openclaw.mjs":
+        return None
+    try:
+        manifest = json.loads(entry.with_name("package.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or manifest.get("name") != "openclaw":
+        return None
+    return entry if manifest.get("version") == "2026.4.22" else None
+
+
+@contextmanager
+def _agent_cli(
+    session_id: str,
+    message: str,
+    timeout: int,
+    agent_id: str | None,
+    result_path: str,
+    err_log: str,
+) -> Iterator[subprocess.Popen | None]:
+    """Keep the prompt file alive until the caller has reaped the CLI."""
+    flags = ["--thinking", "high", "--timeout", str(timeout), "--json"]
+    if agent_id:
+        flags.extend(["--agent", agent_id])
+    target = ["agent", "--session-id", session_id]
+    cmd = ["openclaw", *target, "--message", message, *flags]
+    with open(result_path, "w") as out, open(err_log, "w") as err:
+        try:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=err, start_new_session=True)
+        except OSError as exc:
+            if exc.errno != errno.E2BIG:
+                raise
+        else:
+            yield proc
+            return
+
+        # Only exec rejected the argument list. Never replay a started turn.
+        with tempfile.TemporaryDirectory(prefix="ce-prompt-") as folder:
+            path = Path(folder) / "message.txt"
+            path.write_bytes(message.encode("utf-8"))
+            entry = _pinned_cli_entry()
+            if entry is None:
+                cmd = ["openclaw", *target, "--message-file", str(path), *flags]
+            else:
+                node = ["node", "--input-type=module", "--eval", _PINNED_CLI, "--"]
+                cmd = [*node, str(entry), *target, "--message", str(path), *flags]
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=out, stderr=err, start_new_session=True
+                )
+            except OSError as exc:
+                if exc.errno != errno.E2BIG:
+                    raise
+                _set_agent_error("cli_argument_list_too_long")
+                yield None
+                return
+            yield proc
+
+
 def run_agent(session_id: str, task_yaml: str, timeout: int,
               agent_id: str | None = None) -> str:
     """Run openclaw agent and return session file path (or empty on failure).
@@ -485,23 +568,14 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     # Process timeout = agent timeout + 60s grace for gateway response + cleanup
     proc_timeout = timeout + 60
 
-    cmd = [
-        "openclaw", "agent",
-        "--session-id", session_id,
-        "--message", message,
-        "--thinking", "high",
-        "--timeout", str(timeout),
-        "--json",
-    ]
-    if agent_id:
-        cmd.extend(["--agent", agent_id])
-
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     before = SessionSnapshot(Path(sessions_dir))
     timed_out = False
-    with open(result_path, "w") as out, open(err_log, "w") as err:
-        proc = subprocess.Popen(cmd, stdout=out, stderr=err,
-                                start_new_session=True)
+    with _agent_cli(
+        session_id, message, timeout, agent_id, result_path, err_log
+    ) as proc:
+        if proc is None:
+            return ""
         try:
             proc.communicate(timeout=proc_timeout)
         except subprocess.TimeoutExpired:
@@ -770,26 +844,17 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     target_id = transcript_id or session_id
     proc_timeout = timeout + 60
 
-    cmd = [
-        "openclaw", "agent",
-        "--session-id", target_id,
-        "--message", message,
-        "--thinking", "high",
-        "--timeout", str(timeout),
-        "--json",
-    ]
-    if agent_id:
-        cmd.extend(["--agent", agent_id])
-
     _clear_agent_error()
     # A previous round already created the target. The gateway may also
     # return a different ID, so take the snapshot before each continuation.
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     before = SessionSnapshot(Path(sessions_dir))
     timed_out = False
-    with open(result_path, "w") as out, open(err_log, "w") as err:
-        proc = subprocess.Popen(cmd, stdout=out, stderr=err,
-                                start_new_session=True)
+    with _agent_cli(
+        target_id, message, timeout, agent_id, result_path, err_log
+    ) as proc:
+        if proc is None:
+            return ""
         try:
             proc.communicate(timeout=proc_timeout)
         except subprocess.TimeoutExpired:
