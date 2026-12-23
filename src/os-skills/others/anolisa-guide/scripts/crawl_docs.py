@@ -328,6 +328,15 @@ def _convert_guide(html: str) -> str:
                 parent_tags = parent_tags | {"pre"}
             return super().process_text(el, parent_tags)
 
+        def convert_hN(self, n: int, el: Any, text: str, parent_tags: Any) -> str:
+            if "_inline" in parent_tags or el.find("code") is None:
+                return super().convert_hN(n, el, text, parent_tags)
+            # markdownify collapses whitespace again across the whole heading.
+            # Keep ATX headings on one line and let _normalize_heading clean prose.
+            hashes = "#" * max(1, min(6, n))
+            title = text.strip().replace("\n", " ")
+            return f"\n\n{hashes} {title}\n\n"
+
         def escape(self, text: str, parent_tags: Any) -> str:
             escape = super().escape
             if "a" in parent_tags:
