@@ -275,8 +275,9 @@ def test_missing_cli_reply_stops_without_reprompt(
     assert result["harbor_executions"] == []
 
 
-def test_empty_payloads_preserve_explicit_failure(runner: Any) -> None:
-    failure = {"payloads": [], "meta": {"stopReason": "error"}}
+@pytest.mark.parametrize("envelope", [{}, {"payloads": []}])
+def test_empty_payloads_preserve_explicit_failure(runner: Any, envelope: dict[str, Any]) -> None:
+    failure = {**envelope, "meta": {"stopReason": "error"}}
     _, stale, _ = _reply("```bash\nprintf stale\n```")
     result, calls = _run_loop(runner, [(0, json.dumps(failure), stale)])
     assert len(calls) == 1
