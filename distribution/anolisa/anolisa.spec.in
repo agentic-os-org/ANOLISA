@@ -152,7 +152,12 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Sun Dec 20 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Wed Dec 23 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Diagnose quarantined records and preserve the system prefix in retry commands.
+- Fix quiet status output and avoid misleading login upgrade prompts.
+- Restore shared telemetry log permissions and refresh the component catalog.
+
+* Sun Dec 20 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.5.2-1
 - Ship a dedicated telemetry worker and refresh bundled contracts on binary updates.
 - Protect QwenPaw plugins and discover services in split RPM packages.
 - Fix log filters, local status checks and doctor recovery commands.
