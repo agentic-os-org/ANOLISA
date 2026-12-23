@@ -40,6 +40,7 @@ struct TestBackend {
     create_calls: AtomicUsize,
     diff_calls: AtomicUsize,
     rollback_calls: AtomicUsize,
+    fail_generation_after_rollback: AtomicBool,
     rollback_error: Mutex<Option<String>>,
     admission_refused: AtomicBool,
     diff_error: Mutex<Option<anyhow::Error>>,
@@ -58,6 +59,7 @@ impl TestBackend {
             create_calls: AtomicUsize::new(0),
             diff_calls: AtomicUsize::new(0),
             rollback_calls: AtomicUsize::new(0),
+            fail_generation_after_rollback: AtomicBool::new(false),
             rollback_error: Mutex::new(None),
             admission_refused: AtomicBool::new(false),
             diff_error: Mutex::new(None),
@@ -165,6 +167,11 @@ impl StorageBackend for TestBackend {
 
     async fn live_generation(&self, _: &str) -> anyhow::Result<WorkspaceGenerationTokenV2> {
         self.generation_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_generation_after_rollback.load(Ordering::SeqCst)
+            && self.rollback_calls.load(Ordering::SeqCst) > 0
+        {
+            anyhow::bail!("injected generation read failure after rollback");
+        }
         Ok(self.generation)
     }
 }
@@ -1666,6 +1673,46 @@ async fn uncertain_guarded_rollback_is_durable_and_never_replayed() {
         Response::GuardedRollbackV2Uncertain { .. }
     ));
     assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn completed_rollback_updates_live_head_when_generation_read_fails() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    fixture.add_snapshot("previous-head").await;
+    {
+        let workspace = fixture.state.get_by_wsid(WS_ID).unwrap();
+        let mut workspace = workspace.write().await;
+        workspace
+            .index
+            .snapshots
+            .get_mut("previous-head")
+            .unwrap()
+            .child_ids
+            .push(ws_ckpt_common::LIVE_CHILD.to_string());
+    }
+    let digest = preview_digest(&fixture, 1000).await;
+    fixture
+        .backend
+        .fail_generation_after_rollback
+        .store(true, Ordering::SeqCst);
+
+    let response = switch(&fixture, 1000, digest).await;
+    assert!(matches!(
+        response,
+        Response::GuardedRollbackV2Uncertain { evidence }
+            if matches!(evidence.outcome, GuardedRollbackOutcomeV2::Unknown { .. })
+    ));
+
+    let workspace = fixture.state.get_by_wsid(WS_ID).unwrap();
+    let workspace = workspace.read().await;
+    assert_eq!(workspace.index.head.as_deref(), Some(TARGET_ID));
+    assert!(!workspace.index.snapshots["previous-head"]
+        .child_ids
+        .contains(&ws_ckpt_common::LIVE_CHILD.to_string()));
+    assert!(workspace.index.snapshots[TARGET_ID]
+        .child_ids
+        .contains(&ws_ckpt_common::LIVE_CHILD.to_string()));
 }
 
 #[test]

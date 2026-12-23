@@ -670,6 +670,9 @@ pub(crate) async fn rollback(
         )
         .await;
     }
+    // The backend has switched the live workspace even if the generation read
+    // below cannot confirm the resulting generation.
+    update_live_head(&mut workspace.index, target_snapshot_id);
     let resulting_generation = match state.backend.live_generation(ws_id).await {
         Ok(generation) => generation,
         Err(error) => {
@@ -683,7 +686,6 @@ pub(crate) async fn rollback(
         }
     };
 
-    update_live_head(&mut workspace.index, target_snapshot_id);
     let succeeded = GuardedRollbackOutcomeV2::Succeeded {
         resulting_generation,
     };
