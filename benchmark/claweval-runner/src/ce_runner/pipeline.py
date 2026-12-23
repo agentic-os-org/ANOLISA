@@ -181,6 +181,15 @@ def _read_grading_scores(
                         if type(count) is int and count >= 0:
                             scores[field] = count
                 elif use_grade and event.get("type") == "grading_result":
+                    passed = event.get("passed")
+                    # Older traces also encode verdicts as integer flags.
+                    if type(passed) is int and passed in (0, 1):
+                        passed = bool(passed)
+                    if not isinstance(passed, bool):
+                        # A replacement supersedes the earlier grade, not trace_end usage.
+                        scores.update(empty)
+                        grading_result_seen = False
+                        continue
                     raw_s = event.get("scores")
                     s = raw_s if isinstance(raw_s, dict) else {}
                     for key in ("completion", "robustness", "communication", "safety"):
@@ -196,7 +205,7 @@ def _read_grading_scores(
                         if isinstance(ts, (int, float)) and not isinstance(ts, bool)
                         else 0.0
                     )
-                    scores["passed"] = bool(event.get("passed", False))
+                    scores["passed"] = passed
                     grading_result_seen = True
     except Exception:
         pass

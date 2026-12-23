@@ -123,6 +123,46 @@ def test_successfully_graded_zero_and_positive_scores_remain_authoritative(
     assert result["passed"] is (score >= 0.75)
 
 
+@pytest.mark.parametrize("verdict", ["false", "true", None, [], {}, 2, 1.0])
+def test_invalid_replacement_discards_grade_but_keeps_usage(
+    pipeline: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: Any
+) -> None:
+    trace = tmp_path / "replacement.jsonl"
+    events = [
+        {"type": "trace_start"},
+        {"type": "trace_end", "input_tokens": 42, "output_tokens": 7},
+        {
+            "type": "grading_result", "passed": True, "task_score": 1,
+            "scores": {"completion": 1},
+        },
+        {"type": "grading_result", "passed": verdict, "task_score": 0},
+    ]
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    monkeypatch.setattr(
+        pipeline.subprocess, "run", lambda *a, **kw: types.SimpleNamespace(returncode=0)
+    )
+    result = pipeline.phase_grade(str(trace), "task.yaml", None)
+    assert result["error"] == "grader_result_unavailable"
+    assert result["passed"] is False
+    assert result["task_score"] == result["completion"] == 0
+    assert (result["input_tokens"], result["output_tokens"]) == (42, 7)
+
+
+@pytest.mark.parametrize("verdict", [False, True, 0, 1])
+def test_valid_grade_after_invalid_verdict(
+    pipeline: Any, tmp_path: Path, verdict: bool | int
+) -> None:
+    trace = tmp_path / "recovered.jsonl"
+    events = [
+        {"type": "grading_result", "passed": "false"},
+        {"type": "grading_result", "passed": verdict, "task_score": 0.25},
+    ]
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    scores, seen = pipeline._read_grading_scores(str(trace))
+    assert seen and scores["passed"] is bool(verdict)
+    assert scores["task_score"] == 0.25
+
+
 @pytest.mark.parametrize("returncode", [1, 2])
 def test_failed_regrade_does_not_return_a_previous_score(
     pipeline: Any,
