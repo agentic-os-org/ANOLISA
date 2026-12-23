@@ -299,12 +299,20 @@ def test_host_config_null_fields_bom_and_private_permissions(
         assert stat.S_IMODE(trial_models_path.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize("config", [
+    "{corrupt-json",
+    '{"ignored":' + "[" * 1500 + "]" * 1500 + "}",
+    '{"ignored":' + "9" * 5000 + "}",
+    '{"ignored":' + "[" * 600 + "]" * 600 + "}",
+], ids=["syntax", "nesting", "integer", "copy"])
+@pytest.mark.parametrize("relative", ["openclaw.json", "agents/main/agent/models.json"])
 def test_malformed_host_openclaw_json_falls_back_cleanly(
-    runner: Any, tmp_path: Path
+    runner: Any, tmp_path: Path, config: str, relative: str
 ) -> None:
     oc_dir = tmp_path / ".openclaw"
-    oc_dir.mkdir()
-    (oc_dir / "openclaw.json").write_text("{corrupt-json", encoding="utf-8")
+    source = oc_dir / relative
+    source.parent.mkdir(parents=True)
+    source.write_text(config, encoding="utf-8")
 
     agent = runner.OpenClawExternalAgent()
     agent._profile_name = "cfg-corrupt"
@@ -316,6 +324,7 @@ def test_malformed_host_openclaw_json_falls_back_cleanly(
     )
     result = asyncio.run(agent._run_agent_loop("task", object()))
     assert result["returncode"] == 0
+    assert source.read_text(encoding="utf-8") == config
 
 
 # ---------------------------------------------------------------------------
