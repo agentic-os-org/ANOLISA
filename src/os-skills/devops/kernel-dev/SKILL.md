@@ -49,6 +49,9 @@ sudo ./scripts/install-deps.sh
 
 ### 编译内核（可选）
 
+SRPM 编译会将指定的并行数传给 RPM 的 `_smp_build_ncpus` 和 `_smp_mflags` 宏。
+如果 spec 自行指定并行数，则以 spec 的设置为准。
+
 `build-kernel.sh` 会单独安装编译工具。软件包索引更新或依赖安装失败时，脚本退出并跳过编译。
 
 ```bash
