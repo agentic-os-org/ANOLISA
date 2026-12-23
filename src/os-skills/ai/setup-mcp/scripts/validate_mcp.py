@@ -649,6 +649,18 @@ def _has_invalid_ipv4_host(value: str) -> bool:
 def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        ):
+            print(
+                f"ERROR: [{name!r}] server name must be a non-empty string "
+                "without ASCII control characters",
+                file=sys.stderr,
+            )
+            ok = False
+            continue
         if not isinstance(cfg, dict):
             print(f"ERROR: [{name}] not a JSON object", file=sys.stderr)
             ok = False

@@ -123,5 +123,69 @@ class TestMergeShapeGuards(unittest.TestCase):
         self.assertEqual(merged["mcp"], {"k": "v"})
 
 
+class TestServerNameValidation(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.config = os.path.join(self._tmp.name, "mcp.json")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_blank_and_control_char_server_names_rejected_on_check(self):
+        write_config(
+            self.config,
+            {
+                "mcpServers": {
+                    "": {"command": "echo"},
+                    "   ": {"command": "echo"},
+                    "a\x01b": {"command": "echo"},
+                    "a\nb": {"command": "echo"},
+                    "a\x7fb": {"command": "echo"},
+                }
+            },
+        )
+        result = run("--check", self.config)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("ERROR", result.stderr)
+        self.assertNotIn("OK:", result.stdout)
+
+    def test_blank_and_control_char_server_names_rejected_on_merge(self):
+        payload = json.dumps({"mcpServers": {"  ": {"command": "echo"}, "a\u0001b": {"command": "echo"}}})
+        result = run(payload, "--merge", self.config)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("ERROR", result.stderr)
+        self.assertFalse(os.path.exists(self.config))
+
+    def test_non_string_server_name_rejected(self):
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr
+
+        spec = importlib.util.spec_from_file_location("validate_mcp_mod", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ok = mod._check_servers(
+                {123: {"command": "echo"}}, warn_unsupported=True, check_args=True
+            )
+        self.assertFalse(ok)
+        self.assertIn("ERROR", err.getvalue())
+
+    def test_valid_server_names_still_pass(self):
+        write_config(
+            self.config,
+            {
+                "mcpServers": {
+                    "my-mcp_server.1": {"command": "echo"},
+                    "中文服务": {"command": "echo"},
+                }
+            },
+        )
+        result = run("--check", self.config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OK: 2 server(s)", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
