@@ -47,7 +47,7 @@ def package(args: argparse.Namespace) -> Path:
     plugin = (args.plugin_dir / "index.js").read_bytes()
     if not plugin:
         raise ValueError("plugin bundle is empty")
-    metadata = tomllib.loads(args.metadata.read_text())
+    metadata = tomllib.loads(args.metadata.read_text(encoding="utf-8"))
     for key, expected in (
         ("version", version),
         ("target_os", "linux"),
@@ -60,7 +60,9 @@ def package(args: argparse.Namespace) -> Path:
     if metadata["plugin"]["sha256"] != hashlib.sha256(plugin).hexdigest():
         raise ValueError("plugin hash does not match build metadata")
     contract = (
-        (root / "packaging/anolisa/raw/component.toml.in").read_text().replace("@VERSION@", version)
+        (root / "packaging/anolisa/raw/component.toml.in")
+        .read_text(encoding="utf-8")
+        .replace("@VERSION@", version)
     )
     platform = tomllib.loads(contract)["component"]["platform"]
     if "linux" not in platform["os"] or args.target_arch not in platform["arch"]:
@@ -89,7 +91,7 @@ def package(args: argparse.Namespace) -> Path:
             (root / source).read_bytes(),
             0o755 if source.endswith(".sh") else 0o644,
         )
-    mcp = json.loads((root / "config/mcp-server.json").read_text())
+    mcp = json.loads((root / "config/mcp-server.json").read_text(encoding="utf-8"))
     mcp["command"] = "{bindir}/agent-memory"
     files["share/anolisa/mcp-servers/agent-memory.json"] = (
         (json.dumps(mcp, indent=2, ensure_ascii=False) + "\n").encode(),
