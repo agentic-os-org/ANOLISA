@@ -148,6 +148,10 @@ fn main() {
             std::io::stderr().is_terminal(),
         ) {
             Invocation::Help => runtime::help::run_cli(),
+            Invocation::Version => {
+                println!("cosh {}", env!("CARGO_PKG_VERSION"));
+                0
+            }
             Invocation::ExecShell(plan) => {
                 if !cosh_entry
                     && matches!(subcommand, Some("--" | "raw"))
