@@ -123,12 +123,18 @@ def _separate_cell_paragraphs(body):
 def _cell_span(cell, attribute, limit):
     """Read a bounded span from an HTML attribute, defaulting to one."""
     value = cell.get(attribute)
-    if isinstance(value, str):
-        value = value.strip(" \t\n\r\f")
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+    if not isinstance(value, str):
+        return 1
+    value = value.strip(" \t\n\r\f")
+    if value.startswith("-"):
+        return 1
+    if value.startswith("+"):
+        value = value[1:]
+    digits = re.match(r"[0-9]+", value)
+    if digits is None:
         return 1
     # Clamp the text first: int() rejects very long digit strings.
-    value = value.lstrip("0") or "0"
+    value = digits.group(0).lstrip("0") or "0"
     return limit if len(value) > len(str(limit)) else min(int(value), limit)
 
 
@@ -152,6 +158,36 @@ def _table_row_groups(table):
         yield rows
 
 
+def _next_carried_column(carried, column):
+    """Return the first carried column at or after `column`, or None."""
+    starts = [start for start in carried if start >= column]
+    return min(starts) if starts else None
+
+
+def _insert_gap_cells(row, count, tag_name, before=None):
+    """Insert empty cells so later cells keep their column."""
+    for _ in range(count):
+        gap = row.new_tag(tag_name)
+        if before is None:
+            row.append(gap)
+        else:
+            before.insert_before(gap)
+
+
+def _place_carried_cells(row, carried, column, before=None):
+    """Insert carried rowspan clones at `column`, returning the next column."""
+    while column in carried:
+        _, cell, width = carried.pop(column)
+        clone = copy.copy(cell)
+        del clone["rowspan"]
+        if before is None:
+            row.append(clone)
+        else:
+            before.insert_before(clone)
+        column += width
+    return column
+
+
 def _expand_row_spans(body):
     """Repeat each cell that spans rows in every row it covers."""
     # Markdown tables have no rowspan. Without the copy, the next row starts
@@ -165,21 +201,12 @@ def _expand_row_spans(body):
                 carried = dict(pending)
                 column = 0
 
-                def fill(before):
-                    nonlocal column
-                    while column in carried:
-                        _, cell, width = carried.pop(column)
-                        clone = copy.copy(cell)
-                        del clone["rowspan"]
-                        if before is None:
-                            row.append(clone)
-                        else:
-                            before.insert_before(clone)
-                        column += width
-
                 for cell in _child_tags(row, ("td", "th")):
-                    fill(cell)
+                    column = _place_carried_cells(row, carried, column, cell)
                     width = max(1, _cell_span(cell, "colspan", 1000))
+                    limit = _next_carried_column(carried, column)
+                    if limit is not None and column + width > limit:
+                        width = limit - column
                     # Hand the renderer the same bounded width used for
                     # layout. It would parse the original attribute again.
                     if cell.get("colspan") is not None:
@@ -192,9 +219,14 @@ def _expand_row_spans(body):
                         pending[column] = [span - 1, cell, width]
                     column += width
                 for start in sorted(carried):
-                    if start >= column:
+                    if start < column:
+                        continue
+                    if start > column:
+                        _insert_gap_cells(
+                            row, start - column, carried[start][1].name
+                        )
                         column = start
-                        fill(None)
+                    column = _place_carried_cells(row, carried, column)
                 for start, entry in started.items():
                     entry[0] -= 1
                     if not entry[0] and pending.get(start) is entry:

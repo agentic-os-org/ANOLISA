@@ -74,6 +74,21 @@ class _SimpleTag:
     def __setitem__(self, key: str, value: str) -> None:
         self.attrs[key] = value
 
+    def __delitem__(self, key: str) -> None:
+        del self.attrs[key]
+
+    def __copy__(self) -> _SimpleTag:
+        clone = _SimpleTag(self.name, dict(self.attrs), self.parent)
+        clone.children = list(self.children)
+        return clone
+
+    def append(self, child: _SimpleTag) -> None:
+        child.parent = self
+        self.children.append(child)
+
+    def new_tag(self, name: str) -> _SimpleTag:
+        return _SimpleTag(name, {})
+
     def _matches(self, name=None, attrs=None, class_=None) -> bool:
         if name is not None:
             names = name if isinstance(name, (list, tuple, set)) else (name,)
@@ -100,10 +115,14 @@ class _SimpleTag:
         text = "".join(c if isinstance(c, str) else c.get_text(False) for c in self.children)
         return text.strip() if strip else text
 
-    def insert_before(self, text: str) -> None:
+    def insert_before(self, node: _SimpleTag | str) -> None:
         assert self.parent is not None
         siblings = self.parent.children
-        siblings.insert(siblings.index(self), html.escape(text))
+        if isinstance(node, _SimpleTag):
+            node.parent = self.parent
+            siblings.insert(siblings.index(self), node)
+        else:
+            siblings.insert(siblings.index(self), html.escape(node))
 
     def replace_with(self, text: str) -> None:
         self.insert_before(text)
