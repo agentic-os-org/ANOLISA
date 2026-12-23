@@ -915,11 +915,17 @@ If the archive has no `batch_summary.json` but the destination already has
 one, use a fresh `--output-dir`. Analysis stops before writing any reports
 rather than leaving another batch’s metrics beside the new results.
 
-For runner summaries with `mean_pass_at_1` and complete trial verdicts,
-the check also compares that rate. An errored trial counts as an attempt
-but cannot count as a pass, even if it retains a positive verdict.
-With complete trial scores, the script verifies `avg_score` using the
-mean of each task's valid scores. This catches retries that change
+When the summary specifies `trials_per_task` as N, the analyzer checks
+`pass_at_N`, `pass_hat_N` and `mean_pass_at_1` against the range allowed
+by the recorded trials. A missing or null verdict leaves that attempt
+undecided. For example, with one pass and one unknown, the task counts
+toward `pass_at_2`. With one failure and one unknown, it cannot count
+toward `pass_hat_2`. An errored trial counts as an attempt but cannot
+pass, even if it retains a positive verdict.
+
+If the summary includes `mean_pass_at_1` and the pass counts and trial
+scores are known, the script checks `avg_score` by averaging each task's
+mean score over its valid trials. This catches retries that change
 the metrics while leaving counts unchanged. Keep the original task order
 in `batch_results.json`. Like the runner, the script adds unrounded task
 means in file order, skips tasks with no valid trials and rounds the

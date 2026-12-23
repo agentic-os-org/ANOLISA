@@ -557,6 +557,48 @@ class TestReportCsvNewlines(unittest.TestCase):
         )
         self.assertEqual(json.loads(summary.read_bytes())["errored"], 1)
 
+    def test_partial_verdicts_still_bound_batch_pass_metrics(self) -> None:
+        tasks = [
+            {"task_id": "A", "trials": [{"passed": True}, {"passed": None}]},
+            {"task_id": "B", "trials": [{"passed": False}, {}]},
+            {"task_id": "C", "trials": [{"error": "timeout"}, {"error": "reset"}]},
+            {"task_id": "D", "error": "worker unavailable", "trials": []},
+        ]
+        self.input_file.write_text(json.dumps(tasks), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        self.run_output.mkdir(parents=True)
+        previous = self.run_output / "report.json"
+        previous.write_bytes(b"previous")
+        for key, value in (
+            ("pass_at_2", 0),
+            ("pass_at_2", 4),
+            ("pass_hat_2", 3),
+            ("mean_pass_at_1", 0.0),
+            ("mean_pass_at_1", 6 / 8),
+        ):
+            with self.subTest(key=key, value=value):
+                summary.write_text(
+                    json.dumps({"trials_per_task": 2, key: value}), encoding="utf-8"
+                )
+                result = self.run_cli("analyze.py", *args, expected_returncode=1)
+                self.assertIn(key.encode(), result.stderr)
+                self.assertEqual(previous.read_bytes(), b"previous")
+
+        # Unknown trials can all fail or all pass. Errored trials cannot pass.
+        for any_pass, all_pass, rate in ((1, 0, 1 / 8), (3, 2, 5 / 8)):
+            metrics = {
+                "trials_per_task": 2,
+                "pass_at_2": any_pass,
+                "pass_hat_2": all_pass,
+                "mean_pass_at_1": rate,
+            }
+            summary.write_text(json.dumps(metrics), encoding="utf-8")
+            self.run_cli("analyze.py", *args)
+            self.assertEqual(
+                (self.run_output / summary.name).read_bytes(), summary.read_bytes()
+            )
+
     def test_empty_worker_does_not_hide_known_counts(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         data[0]["trials"][1]["error"] = "timeout"
