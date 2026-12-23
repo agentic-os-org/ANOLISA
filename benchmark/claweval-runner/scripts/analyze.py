@@ -74,6 +74,7 @@ try:
         index_report_tasks,
         load_grading_result,
         load_task_info,
+        resolve_task_id,
     )
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
@@ -126,12 +127,6 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
         return json.loads(text)
     except Exception as e:
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
-
-
-def resolve_task_id(trace_filename: str) -> str:
-    base = trace_filename.removesuffix(".jsonl")
-    parts = base.rsplit("_", 1)
-    return parts[0] if len(parts) == 2 else base
 
 
 def _trial_files(directory: Path):

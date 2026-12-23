@@ -650,6 +650,11 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 为 JSON 布尔值。若缺少该字段，或其值为 `"false"` 等其他类型，试验报告会标记为
 `status: "error"`。脚本会跳过该试验的分类并继续处理其余 trace。
 
+若存在 `trace_start.task_id`，它必须与文件名中的任务 ID 一致。例如，
+`calendar_week_ab12.jsonl` 对应的任务 ID 是 `calendar_week`。两者不一致时，
+两个脚本都会把该试验标记为错误，跳过成绩复用和模型分类。旧版 trace 可以
+省略文件头或其中的任务 ID。
+
 同一个 trace 文件中的事件若带有不同的 `trace_id`，即使任务 ID 相同，两个脚本也会
 将该试验标记为错误，跳过缓存成绩和模型分类。请将不同试验的记录分开保存后重新
 生成报告。旧版事件可以省略 `trace_id`。
