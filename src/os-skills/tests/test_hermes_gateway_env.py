@@ -102,12 +102,30 @@ class HermesGatewayEnvTests(unittest.TestCase):
             b"MY_TELEGRAM_BOT_TOKEN=real-token\n",
             b"TELEGRAM_BOT_TOKEN_OLD=real-token\n",
             b"WHATSAPP_ENABLED_EXTRA=true\n",
+            b'DINGTALK_CLIENT_ID=""\n',
+            b"DINGTALK_CLIENT_SECRET='your-token-here'\n",
+            b"FEISHU_APP_ID=   \n",
+            b"FEISHU_APP_SECRET= # comment\n",
+            b"WECOM_BOT_ID=your-token-here\n",
+            b'WECOM_SECRET="   "\n',
         )
         for content in cases:
             with self.subTest(content=content):
                 result = self._run_gateway(content)
                 output = result.stdout.decode("utf-8")
                 self.assertEqual(output, "")
+
+    def test_cn_messaging_credentials_trigger_gateway(self) -> None:
+        cases = (
+            b"DINGTALK_CLIENT_ID=ding-id\nDINGTALK_CLIENT_SECRET=ding-secret\n",
+            b"FEISHU_APP_ID=cli_app\nFEISHU_APP_SECRET=feishu-secret\n",
+            b"WECOM_BOT_ID=wecom-id\nWECOM_SECRET=wecom-secret\n",
+        )
+        for content in cases:
+            with self.subTest(content=content):
+                result = self._run_gateway(content)
+                output = result.stdout.decode("utf-8")
+                self.assertIn("Messaging platform token detected!", output)
 
     def test_enabled_whatsapp_variants_trigger_gateway_and_pairing(
         self,
