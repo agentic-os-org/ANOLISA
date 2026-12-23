@@ -52,14 +52,20 @@ def _resolve_user_home() -> Path:
         return Path(os.path.abspath(raw))
     try:
         import pwd
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
     except (ImportError, KeyError, OSError):
+        pw_dir = ""
+    if isinstance(pw_dir, str) and os.path.isabs(pw_dir) and pw_dir.strip(os.sep):
+        return Path(pw_dir)
+    try:
         expanded = os.path.expanduser("~")
-        if os.path.isabs(expanded) and expanded.strip(os.sep):
-            return Path(expanded)
-        # No usable home to anchor to: never fall back to the caller's cwd.
-        uid = getattr(os, "getuid", lambda: 0)()
-        return Path(tempfile.gettempdir()) / f"anolisa-guide-{uid}"
+    except OSError:
+        expanded = ""
+    if os.path.isabs(expanded) and expanded.strip(os.sep):
+        return Path(expanded)
+    # No usable home to anchor to: never fall back to the caller's cwd.
+    uid = getattr(os, "getuid", lambda: 0)()
+    return Path(tempfile.gettempdir()) / f"anolisa-guide-{uid}"
 
 
 # 用户缓存目录

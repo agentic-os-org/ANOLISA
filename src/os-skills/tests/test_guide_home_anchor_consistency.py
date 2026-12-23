@@ -119,5 +119,58 @@ class HomeAnchorTests(unittest.TestCase):
             )
             self.assertEqual(cache_root.parent.resolve(), Path(tempfile.gettempdir()).resolve(), cache_root)
 
+    def _load_with_passwd(self, getpwuid):
+        stub = types.ModuleType("pwd")
+        stub.getpwuid = getpwuid
+        saved = sys.modules.get("pwd")
+        sys.modules["pwd"] = stub
+        try:
+            return _load("check_docs"), _load("setup_env")
+        finally:
+            if saved is None:
+                sys.modules.pop("pwd", None)
+            else:
+                sys.modules["pwd"] = saved
+
+    def test_empty_and_relative_passwd_homes_are_rejected(self) -> None:
+        for pw_dir in ("", "relative-home"):
+            with self.subTest(pw_dir=pw_dir):
+                with patched_home(""):
+                    check_docs, setup_env = self._load_with_passwd(
+                        lambda *_args, pw_dir=pw_dir, **_kwargs: types.SimpleNamespace(pw_dir=pw_dir)
+                    )
+                self.assertEqual(check_docs.USER_CACHE_DIR, setup_env.USER_CACHE_DIR)
+                for module in (check_docs, setup_env):
+                    cache_root = module.USER_CACHE_DIR.parent.parent
+                    self.assertTrue(cache_root.is_absolute(), cache_root)
+                    self.assertNotEqual(str(cache_root), pw_dir)
+                    self.assertNotEqual(cache_root.resolve(), Path.cwd().resolve())
+
+    def test_unset_home_survives_passwd_oserror(self) -> None:
+        saved_home = os.environ.pop("HOME", None)
+        try:
+            with mock_expanduser_oserror():
+                check_docs, setup_env = self._load_with_passwd(_raise_passwd_oserror)
+        finally:
+            if saved_home is not None:
+                os.environ["HOME"] = saved_home
+        self.assertEqual(check_docs.USER_CACHE_DIR, setup_env.USER_CACHE_DIR)
+        cache_root = check_docs.USER_CACHE_DIR.parent.parent
+        self.assertTrue(cache_root.is_absolute(), cache_root)
+        self.assertEqual(cache_root.parent.resolve(), Path(tempfile.gettempdir()).resolve(), cache_root)
+
+
+def _raise_passwd_oserror(*_args: object, **_kwargs: object) -> None:
+    raise OSError("passwd unavailable")
+
+
+@contextlib.contextmanager
+def mock_expanduser_oserror():
+    from unittest import mock
+
+    with mock.patch("os.path.expanduser", side_effect=OSError("passwd unavailable")):
+        yield
+
+
 if __name__ == "__main__":
     unittest.main()
