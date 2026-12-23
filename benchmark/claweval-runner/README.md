@@ -407,6 +407,11 @@ If a configured judge cannot start or an evaluation returns no result after
 retries, grading fails without replacing the trace. Use `--retry-failed` to
 rerun affected batch trials. A returned score of zero is a valid result.
 
+For email triage (T001zh and T002), a judge outage during classification
+also fails grading. An immediate retry of the same request can recover.
+A different prompt cannot supply the missing classification. A completed
+classification with every category wrong still counts as a real zero.
+
 If a judge uses a completion marked `length` or `content_filter`, grading
 fails even when the partial reply contains a parseable score. The previous
 trace stays intact. A completed retry within the same evaluation can still

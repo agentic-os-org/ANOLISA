@@ -507,6 +507,68 @@ def test_incomplete_judge_completion(
         ]
 
 
+@pytest.mark.parametrize(
+    ("attempts", "reject"),
+    [
+        (["timeout", "timeout"], True),
+        (["timeout", "unrelated"], True),
+        (["timeout", "recovered"], False),
+        (["zero"], False),
+    ],
+)
+def test_direct_judge_outage(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attempts: list[str],
+    reject: bool,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    replies = iter(attempts)
+
+    def create(**kwargs):
+        if next(replies) == "timeout":
+            raise TimeoutError("offline")
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")])
+
+    endpoint = SimpleNamespace(create=create)
+
+    class Judge(module.LLMJudge):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint))
+
+    def grade(*args, judge, **kwargs):
+        # Like the email graders, return zero after catching the final timeout.
+        messages = [{"role": "user", "content": "classify"}]
+        for attempt in attempts:
+            if attempt == "unrelated":
+                messages[0]["content"] = "summarize"
+            try:
+                judge.client.chat.completions.create(model="test", messages=messages)
+            except TimeoutError:
+                continue
+            if attempt == "recovered":
+                return grader_env.scores
+        grader_env.scores.completion = 0.0
+        return grader_env.scores
+
+    monkeypatch.setattr(module, "LLMJudge", Judge)
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    if reject:
+        with pytest.raises(RuntimeError, match="Judge chat.completions.create"):
+            module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert sample_trace.read_bytes() == saved
+    else:
+        result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert result["completion"] == (0.0 if attempts == ["zero"] else 0.8)
+    assert endpoint.create is create
+
+
 def test_real_zero_judge_score_keeps_call_log(
     grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
