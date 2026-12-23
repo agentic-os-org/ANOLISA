@@ -130,6 +130,7 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - With `--skip-install-openclaw`, an existing OpenClaw CLI is required for Gateway startup or `--install-dingtalk-plugin`. If it is missing, dependency precheck stops before model pre-flight or configuration changes. Configuration-only runs (`--skip-gateway` without `--install-dingtalk-plugin`) and `--dry-run` previews do not require the CLI.
 - Uses npm registry `https://registry.npmmirror.com` by default; override with `--npm-registry`.
 - Writes only OpenClaw schema-supported config fields.
+- Rejects a non-regular config path (FIFO, directory, device) with an explicit error instead of blocking on read.
 - Validates `--context-window` and `--max-tokens` as positive integers and requires `--max-tokens <= --context-window` for custom models not in the built-in catalog; built-in models always keep their catalog defaults.
 - Serializes config merges between local installer processes. If the script reports `OpenClaw config busy`, wait for the other installer to finish before retrying the same command. The busy attempt leaves the config and its backup untouched.
 - Writes Alibaba Cloud Model Studio config with `api = anthropic-messages`; an empty, whitespace-only, or control-character `--provider-api` value is rejected before any config is written instead of silently disabling the model pre-flight check.

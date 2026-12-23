@@ -309,7 +309,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     existing = {}
     backup_path = None
     try:
-        os.stat(config_path)
+        config_stat = os.stat(config_path)
     except OSError as e:
         if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
             config_exists = False
@@ -319,6 +319,13 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
             sys.exit(1)
     else:
+        if not stat.S_ISREG(config_stat.st_mode):
+            # open() blocks forever on a FIFO and raises on a directory.
+            print(
+                f"ERROR: Cannot read {config_path}: not a regular file",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         config_exists = True
     if config_exists:
         try:
@@ -465,8 +472,19 @@ def check(config_path):
     _validate_config_path(config_path)
     _reject_trailing_separator(config_path)
     _reject_unfollowable_dots(config_path)
-    if not os.path.exists(config_path):
-        print(f"ERROR: File not found: {config_path}", file=sys.stderr)
+    try:
+        config_stat = os.stat(config_path)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            print(f"ERROR: File not found: {config_path}", file=sys.stderr)
+        else:
+            print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not stat.S_ISREG(config_stat.st_mode):
+        print(
+            f"ERROR: Cannot read {config_path}: not a regular file",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     try:
