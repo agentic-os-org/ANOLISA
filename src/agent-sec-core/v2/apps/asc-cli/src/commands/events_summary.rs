@@ -206,6 +206,18 @@ fn has_hardening_stats(event: &Value) -> bool {
     result_u64(event, "total") > 0
 }
 
+fn hardening_timestamp_after(event: &Value, reference: &Value) -> bool {
+    let event_ts = str_of(event, "timestamp");
+    let reference_ts = str_of(reference, "timestamp");
+    match (
+        chrono::DateTime::parse_from_rfc3339(event_ts),
+        chrono::DateTime::parse_from_rfc3339(reference_ts),
+    ) {
+        (Ok(event_moment), Ok(reference_moment)) => event_moment > reference_moment,
+        _ => event_ts > reference_ts,
+    }
+}
+
 fn has_actionable_hardening_failure(event: &Value) -> bool {
     let result = result_of(event);
     let Some(failures) = result.get("failures").and_then(Value::as_array) else {
@@ -310,7 +322,7 @@ fn summarize_hardening(events: &[Value]) -> String {
 
         let mut fixed_count = 0_u64;
         for event in &reinforcements {
-            if has_hardening_stats(event) {
+            if has_hardening_stats(event) && hardening_timestamp_after(event, latest_scan) {
                 fixed_count += result_u64(event, "fixed");
             }
         }
@@ -1120,6 +1132,74 @@ mod tests {
         );
         assert!(text.contains("harden --reinforce"), "{text}");
         assert!(text.contains("System Status: Needs attention"), "{text}");
+    }
+
+    #[test]
+    fn hardening_compliance_ignores_reinforcements_older_than_latest_scan() {
+        let mut older_scan = scan_event(
+            "hardening",
+            "succeeded",
+            &json!({"result": {"mode": "scan", "passed": 8, "total": 10, "failures": [
+                {"rule_id": "r-1", "status": "FAIL"}
+            ]}}),
+        );
+        older_scan["timestamp"] = json!("2026-01-02T03:00:00+00:00");
+        let mut reinforce = scan_event(
+            "hardening",
+            "succeeded",
+            &json!({"result": {"mode": "reinforce", "fixed": 2, "total": 10}}),
+        );
+        reinforce["timestamp"] = json!("2026-01-02T04:00:00+00:00");
+        let mut latest_scan = scan_event(
+            "hardening",
+            "succeeded",
+            &json!({"result": {"mode": "scan", "passed": 10, "total": 10}}),
+        );
+        latest_scan["timestamp"] = json!("2026-01-02T05:00:00+00:00");
+
+        let text = format_summary(&[latest_scan, reinforce.clone(), older_scan], "last 24 hours");
+
+        assert!(
+            text.contains("Compliance: 10/10 rules passed (100.0%)"),
+            "{text}"
+        );
+        assert!(!text.contains("+ 2 fixed"), "{text}");
+
+        let mut latest_scan = scan_event(
+            "hardening",
+            "succeeded",
+            &json!({"result": {"mode": "scan", "passed": 8, "total": 10, "failures": [
+                {"rule_id": "r-1", "status": "FAIL"}
+            ]}}),
+        );
+        latest_scan["timestamp"] = json!("2026-01-02T05:00:00+00:00");
+        let mut older_reinforce = reinforce.clone();
+        older_reinforce["timestamp"] = json!("2026-01-02T04:00:00+00:00");
+        let text = format_summary(&[latest_scan, older_reinforce], "last 24 hours");
+        assert!(
+            text.contains("Check system status using `agent-sec-cli harden --scan`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Compliance: 8/10 rules passed (80.0%)"),
+            "{text}"
+        );
+
+        let mut new_reinforce = reinforce;
+        new_reinforce["timestamp"] = json!("2026-01-02T06:00:00+00:00");
+        let mut latest_scan = scan_event(
+            "hardening",
+            "succeeded",
+            &json!({"result": {"mode": "scan", "passed": 8, "total": 10, "failures": [
+                {"rule_id": "r-1", "status": "FAIL"}
+            ]}}),
+        );
+        latest_scan["timestamp"] = json!("2026-01-02T05:00:00+00:00");
+        let text = format_summary(&[latest_scan, new_reinforce], "last 24 hours");
+        assert!(
+            text.contains("Compliance: 10/10 rules passed (8 passed + 2 fixed, 100.0%)"),
+            "{text}"
+        );
     }
 
     #[test]

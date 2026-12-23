@@ -122,7 +122,7 @@ fn latest_scan_result(latest: &SecurityEvent, reinforcements: &[&SecurityEvent])
     // Reinforce runs repair rules, so their fixes count towards compliance.
     let fixed: i64 = reinforcements
         .iter()
-        .filter(|event| has_hardening_stats(event))
+        .filter(|event| event.timestamp > latest.timestamp && has_hardening_stats(event))
         .map(|event| int_field(result_of(event), "fixed"))
         .sum();
     let effective = passed + fixed;
@@ -516,6 +516,27 @@ mod tests {
             !rendered.contains("harden --scan"),
             "a repaired system must not still be told to scan"
         );
+    }
+
+    #[test]
+    fn reinforcements_before_the_latest_scan_are_not_double_counted() {
+        let old_reinforce = event(
+            "hardening",
+            "2026-01-02T04:00:00+00:00",
+            json!({"result": {"mode": "reinforce", "total": 10, "fixed": 2}}),
+        );
+        let later_scan = event(
+            "hardening",
+            "2026-01-02T05:00:00+00:00",
+            json!({"result": {"mode": "scan", "passed": 10, "total": 10}}),
+        );
+        let rendered = hardening(&[&later_scan, &old_reinforce]);
+        assert!(
+            rendered.contains("Compliance: 10/10 rules passed (100.0%)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("120.0%"), "{rendered}");
+        assert!(!rendered.contains("harden --scan"), "{rendered}");
     }
 
     /// Compliance percentages round the way Python's `f"{pct:.1f}"` does.
