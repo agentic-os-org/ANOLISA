@@ -16,26 +16,55 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check-sec-core-macos:
-    name: Check AgentSecCore V2 on macOS
-    runs-on: macos-15
+    name: Check sec-core V2 for macOS from Linux
+    runs-on: anolisa-k8s-general-ci-x64
     timeout-minutes: 20
     defaults:
       run:
         working-directory: src/agent-sec-core/v2
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: src/agent-sec-core
       - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-bin: false
+          key: sec-core-v2-darwin-zig-0.14.1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src/agent-sec-core/v2
-      - name: Compile V2 workspace targets available on macOS
-        run: >-
-          cargo check --locked --workspace --all-targets
-          --exclude asc-lua-lsm-client
-          --exclude asc-lua-lsm
-      - name: Test SkillSec ledger entry identity checks
+      - name: Cross-check V2 workspace targets for Apple Silicon
+        shell: bash
+        run: |
+          # Even cargo check builds C code for ring and bundled SQLite.
+          tools=$(mktemp -d)
+          trap 'rm -rf "$tools"' EXIT
+          curl -fsSL --retry 3 --max-time 180 \
+            https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz -o "$tools/zig.tar.xz"
+          echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  $tools/zig.tar.xz" | sha256sum -c -
+          tar -xf "$tools/zig.tar.xz" --strip-components=1 -C "$tools"
+          export PATH="$tools:$PATH"
+
+          # Compiler probes must invoke zig cc, not the top-level Zig driver.
+          printf '%s\n' '#!/bin/sh' 'exec zig cc -target aarch64-macos "$@"' > "$tools/darwin-cc"
+          printf '%s\n' '#!/bin/sh' 'exec zig ar "$@"' > "$tools/darwin-ar"
+          chmod +x "$tools/darwin-cc" "$tools/darwin-ar"
+          export CC_aarch64_apple_darwin="$tools/darwin-cc"
+          export AR_aarch64_apple_darwin="$tools/darwin-ar"
+          # Avoid implicit sccache wrapping and conflicting Apple SDK flags.
+          unset RUSTC_WRAPPER
+          export CRATE_CC_NO_DEFAULTS=1
+          cargo check --locked --workspace --all-targets --target aarch64-apple-darwin \
+            --exclude asc-lua-lsm-client --exclude asc-lua-lsm
+      - name: Test SkillSec ledger entry identity checks on Linux
         run: cargo test --locked -p asc-capability-skill-sec --lib ledger::storage::tests
-      - name: Test SQLite policy path identity checks
+      - name: Test SQLite policy path identity checks on Linux
         run: cargo test --locked -p asc-policy-repository-sqlite --lib lease_verification_
