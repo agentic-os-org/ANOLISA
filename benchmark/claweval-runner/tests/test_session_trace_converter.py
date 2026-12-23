@@ -862,3 +862,29 @@ def test_terminal_assistant_failure_stops_conversion_but_allows_retries(
         with pytest.raises(ValueError, match=reason):
             convert(*rows)
         assert output.read_bytes() == saved
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["last", "middle"])
+def test_incomplete_session_object_preserves_trace(tmp_path, later):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+    draft = '{"type":"message","message":{"role":"assistant","content":"draft"}}'
+    final = draft.replace("draft", "final")
+    prefix = f"diagnostic\n{draft}\n\n  "
+
+    def convert(text):
+        session.write_text(text, encoding="utf-8-sig")
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+
+    # A complete object needs no trailing newline.
+    convert(prefix + final)
+    saved = output.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "final"
+
+    broken = final.replace("final", "private message")[:-1]
+    with pytest.raises(ValueError, match="line 4") as exc:
+        convert(prefix + broken + ("\n" + final if later else ""))
+    assert "private message" not in str(exc.value)
+    assert output.read_bytes() == saved

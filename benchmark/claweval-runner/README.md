@@ -308,6 +308,11 @@ For standalone trace conversion, give `--output` a path separate from
 of these inputs and replaces an existing trace only after writing the
 complete JSONL file. A symlink to a separate destination keeps its target.
 
+If a session line starts with `{` after whitespace but is not valid JSON,
+conversion reports its line number and preserves the previous trace. Restore
+the complete session and retry. Blank lines and plain diagnostic text are
+still ignored. A complete final record needs no trailing newline.
+
 If the last assistant turn in trace order has `stopReason` set to `aborted`
 or `error`, conversion stops without replacing the trace. Retry the failed
 turn. A later successful response supersedes the earlier failure, even
