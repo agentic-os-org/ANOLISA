@@ -227,6 +227,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | `unmapped_tool` | Optional: `error` (default -> `tool_unmapped`) or `observe` (-> `observe/tool_unmapped`) |
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
+| `pii.min_severity` | Optional. Use `warn` (default) for both `warn` and `deny` findings. Use `deny` for `deny` findings only. |
 | `skill` | Optional boolean (default `false`); enables `check_skill` |
 | `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash_approval` and `sandbox_bash` |
 | `bash_sandbox_approval` | Optional boolean (default `false`); when `true`, enables `sandbox_bash_approval` and makes `sandbox_bash` consume its one-time approval. Requires `bash_sandbox`; when omitted or `false`, `sandbox_bash` runs single-step |
@@ -304,6 +305,38 @@ input.submit:
 - Ordinary resident mode only (`--reloadable` rejects `input.submit`). Choose one owner (AW or native) per check to avoid duplicate scans.
 
 ## Tool PII policy
+
+### Select an output capability
+
+For an [`aw/v1alpha2` short policy](../configuration.md), select one output capability under `providers.sec-core`.
+For example, set `shell_output_mask: enforce` to mask results from the mapped Shell tools.
+Other tools, including MCP tools outside that mapping, skip this check.
+Refresh the deployment binding if its manifest lacks the selected capability.
+
+| Shell tools only | All tools | Action | Minimum severity |
+| --- | --- | --- | --- |
+| `shell_output_observe` | `tool_output_observe` | Report risk and keep the result | `warn` |
+| `shell_output_mask` | `tool_output_mask` | Mask detected spans | `warn` |
+| `shell_output_withhold` | `tool_output_withhold` | Replace the entire text slot with a notice | `warn` |
+| `shell_secret_mask` | `tool_secret_mask` | Mask detected spans | `deny` |
+
+Use `best_effort` for observation. For masking or withholding, use `enforce` to withhold the result on failure or `best_effort` to keep the native result on failure.
+Only one step can replace results per target. You can also enable `shell_scan` to check commands before execution.
+
+### Set the PII threshold
+
+In `aw/v1alpha1`, set `config.pii.min_severity` for user input, tool input, tool output and final output checks.
+For example, `pii: {input_mode: block, output_mode: mask, min_severity: deny}` lets a warning pass with `pii_pass`.
+The backend rules determine the severity. Omit `min_severity` to restore the default threshold.
+
+In `mask` mode, a `deny` finding triggers V2 masking of all detected spans, including warnings.
+If the authorized slot contains the entire JSON result, this includes email addresses in other fields.
+If masking changes a retained field such as `stderr`, even for a warning, the Provider returns `unsupported_pii_result` without a replacement.
+This rule applies to single and paired text paths even when only the decoded text triggers `deny`.
+
+For `shell_secret_mask` and `tool_secret_mask`, `best_effort` reports this error and keeps the original result, including the credential.
+To prevent delivery of the original result, use `enforce` on an entrypoint that supports withholding.
+In `aw/v1alpha1`, set `on_error: withhold_result` on the output step for the same protection.
 
 Start from [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml) (`scan_tool_input` with `on_error: block`; `scan_tool_output` with `on_error: withhold_result`).
 

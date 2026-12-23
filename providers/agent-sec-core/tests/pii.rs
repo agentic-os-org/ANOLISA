@@ -5,6 +5,8 @@
 mod openclaw;
 #[path = "pii/ruleset.rs"]
 mod ruleset;
+#[path = "pii/severity.rs"]
+mod severity;
 #[path = "support/fixture.rs"]
 mod support;
 use aw_provider::{Protocol, VERSION};

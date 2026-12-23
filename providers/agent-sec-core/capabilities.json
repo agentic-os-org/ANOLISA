@@ -62,6 +62,179 @@
           ]
         }
       ]
+    },
+    "shell_output_observe": {
+      "modes": [
+        "best_effort"
+      ],
+      "tool_class": "shell",
+      "config": {
+        "pii": {
+          "input_mode": "observe",
+          "output_mode": "observe"
+        }
+      },
+      "bindings": [
+        {
+          "id": "observe-output",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "scan_tool_output",
+          "effects": [
+            "observe"
+          ]
+        }
+      ]
+    },
+    "shell_output_mask": {
+      "modes": [
+        "enforce",
+        "best_effort"
+      ],
+      "tool_class": "shell",
+      "config": {
+        "pii": {
+          "input_mode": "observe",
+          "output_mode": "mask"
+        }
+      },
+      "bindings": [
+        {
+          "id": "mask-output",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "scan_tool_output",
+          "effects": [
+            "observe",
+            "replace_result"
+          ]
+        }
+      ]
+    },
+    "shell_output_withhold": {
+      "modes": [
+        "enforce",
+        "best_effort"
+      ],
+      "tool_class": "shell",
+      "config": {
+        "pii": {
+          "input_mode": "observe",
+          "output_mode": "replace_result"
+        }
+      },
+      "bindings": [
+        {
+          "id": "withhold-output",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "scan_tool_output",
+          "effects": [
+            "observe",
+            "replace_result"
+          ]
+        }
+      ]
+    },
+    "shell_secret_mask": {
+      "modes": [
+        "enforce",
+        "best_effort"
+      ],
+      "tool_class": "shell",
+      "config": {
+        "pii": {
+          "input_mode": "observe",
+          "output_mode": "mask",
+          "min_severity": "deny"
+        }
+      },
+      "bindings": [
+        {
+          "id": "mask-secrets",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "scan_tool_output",
+          "effects": [
+            "observe",
+            "replace_result"
+          ]
+        }
+      ]
+    },
+    "tool_output_observe": {
+      "modes": [
+        "best_effort"
+      ],
+      "tool_class": "all",
+      "config": {
+        "pii": {
+          "input_mode": "observe",
+          "output_mode": "observe"
+        }
+      },
+      "bindings": [
+        {
+          "id": "observe-output",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "scan_tool_output",
+          "effects": [
+            "observe"
+          ]
+        }
+      ]
+    },
+    "tool_output_withhold": {
+      "modes": [
+        "enforce",
+        "best_effort"
+      ],
+      "tool_class": "all",
+      "config": {
+        "pii": {
+          "input_mode": "observe",
+          "output_mode": "replace_result"
+        }
+      },
+      "bindings": [
+        {
+          "id": "withhold-output",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "scan_tool_output",
+          "effects": [
+            "observe",
+            "replace_result"
+          ]
+        }
+      ]
+    },
+    "tool_secret_mask": {
+      "modes": [
+        "enforce",
+        "best_effort"
+      ],
+      "tool_class": "all",
+      "config": {
+        "pii": {
+          "input_mode": "observe",
+          "output_mode": "mask",
+          "min_severity": "deny"
+        }
+      },
+      "bindings": [
+        {
+          "id": "mask-secrets",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "scan_tool_output",
+          "effects": [
+            "observe",
+            "replace_result"
+          ]
+        }
+      ]
     }
   }
 }
