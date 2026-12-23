@@ -668,6 +668,8 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 出错的试验即使保留了通过标记，也只计入尝试总数，不计入通过次数。
 如果试验分数齐全，还会先计算各任务的有效试验均分，再对这些均分求平均，核对 `avg_score`。
 即使重试前后各项计数不变，脚本也能发现这两个指标与结果不一致。
+请保留 `batch_results.json` 中的原始任务顺序。脚本与运行器都会按文件顺序累加未经舍入的
+任务均分，跳过没有有效试验的任务，最后将总平均分保留四位小数。调整顺序可能改变最后一位小数。
 
 在 `batch_results.json` 中，任务的 `avg_passed` 和试次的 `passed` 应使用 JSON 布尔值。
 字段缺失或为 `null` 时，结果仍为未知。遇到 `"false"`、`1` 等其他值时，两个汇总工具

@@ -360,16 +360,18 @@ def _check_runner_means(summary: dict, groups: list, passes: list[int], k: int) 
 
     if "avg_score" not in summary:
         return
-    # Mirror batch_runner: average valid trials within each task, then
-    # average the unrounded task scores, excluding entirely errored tasks.
-    means = []
+    # Match batch_runner's sequential addition in result order. Using
+    # sum() across tasks can change the last digit after rounding.
+    score_sum = 0.0
+    finished_tasks = 0
     for group in groups:
         scores = [trial.get("task_score") for trial in group if not trial.get("error")]
         if any(type(score) not in (int, float) for score in scores):
             return  # A partial archive cannot establish the score.
         if scores:
-            means.append(sum(scores) / len(scores))
-    expected = round(sum(means) / len(means), 4) if means else 0.0
+            score_sum += sum(scores) / len(scores)
+            finished_tasks += 1
+    expected = round(score_sum / finished_tasks, 4) if finished_tasks else 0.0
     average = summary["avg_score"]
     if type(average) not in (int, float) or average != expected:
         raise ValueError("avg_score disagrees with batch_results.json")

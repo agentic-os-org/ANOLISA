@@ -780,7 +780,10 @@ the check also compares that rate. An errored trial counts as an attempt
 but cannot count as a pass, even if it retains a positive verdict.
 With complete trial scores, the script verifies `avg_score` using the
 mean of each task's valid scores. This catches retries that change
-the metrics while leaving counts unchanged.
+the metrics while leaving counts unchanged. Keep the original task order
+in `batch_results.json`. Like the runner, the script adds unrounded task
+means in file order, skips tasks with no valid trials and rounds the
+final average to four decimal places. Reordering can change the last digit.
 
 Both summary tools reject repeated JSON fields in batch results before
 writing output. The analyzer checks the batch summary too. Keep one value
