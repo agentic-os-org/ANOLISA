@@ -111,8 +111,13 @@ def project_task(task_id: str, data: dict) -> dict[str, Any]:
     }
 
 
+def resolve_task_id(trace_filename: str) -> str:
+    """Drop only the final trial suffix, preserving underscores in task IDs."""
+    return trace_filename.removesuffix(".jsonl").rsplit("_", 1)[0]
+
+
 class ConflictingTraceId(ValueError):
-    """A trial report cannot combine events from different traces."""
+    """A trial report cannot combine evidence from different tasks or traces."""
 
 
 def load_grading_result(
@@ -123,11 +128,21 @@ def load_grading_result(
     trace_end = None
     missing = object()
     trace_id = missing
+    task_id = resolve_task_id(Path(trace_path).name)
     with open(trace_path, encoding="utf-8") as file:
         for number, line in enumerate(file, 1):
             event = json.loads(line)
             if not isinstance(event, dict):
                 continue
+            # Filenames select the task and rubric. Legacy grades may carry
+            # no task ID, leaving the header as the only identity check.
+            if (
+                event.get("type") == "trace_start"
+                and event.get("task_id", task_id) != task_id
+            ):
+                raise ConflictingTraceId(
+                    f"Conflicting trace_start task_id at line {number}"
+                )
             # Legacy events may omit the ID. A later grade cannot undo a conflict.
             if "trace_id" in event:
                 if trace_id is missing:

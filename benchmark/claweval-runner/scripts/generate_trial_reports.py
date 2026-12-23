@@ -57,6 +57,7 @@ try:
         index_report_tasks,
         load_grading_result,
         load_task_info,
+        resolve_task_id,
     )
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
@@ -106,16 +107,6 @@ def get_llm_client(api_key: str, base_url: str):
         api_key=api_key,
         base_url=base_url,
     )
-
-
-def resolve_task_id(trace_filename: str) -> str:
-    """Extract task_id from trace filename.
-
-    E.g. 'C01zh_mortgage_prepay_49bda690.jsonl' -> 'C01zh_mortgage_prepay'
-    """
-    base = trace_filename.removesuffix(".jsonl")
-    parts = base.rsplit("_", 1)
-    return parts[0] if len(parts) == 2 else base
 
 
 def select_task_traces(trace_files: list[str], task_ids: list[str] | None) -> list[str]:

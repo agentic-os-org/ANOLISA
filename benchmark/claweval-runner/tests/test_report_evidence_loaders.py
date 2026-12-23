@@ -511,9 +511,19 @@ def test_cli_reads_utf8_trace_under_ascii_locale(tmp_path, entry, conversation):
 
 
 @pytest.mark.parametrize("passed", [True, False])
+@pytest.mark.parametrize(
+    ("field", "matching", "foreign"),
+    [("trace_id", "B", "A"), ("task_id", "calendar", "notes")],
+)
 def test_conflicting_trial_ids_do_not_reuse_scores_or_call_judge(
-    reporter, tmp_path, monkeypatch, passed
-):
+    reporter: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    passed: bool,
+    field: str,
+    matching: str,
+    foreign: str,
+) -> None:
     traces = tmp_path / "traces"
     traces.mkdir()
     reports = tmp_path / "reports"
@@ -523,15 +533,15 @@ def test_conflicting_trial_ids_do_not_reuse_scores_or_call_judge(
         "passed": passed, "task_score": 0.75, "scores": {"accuracy": 1},
     }
 
-    def write_trial(header_id):
+    def write_trial(header_id: str) -> None:
         events = [
-            {"type": "trace_start", "trace_id": header_id},
+            {"type": "trace_start", field: header_id},
             {"type": "trace_end", "total_turns": 2},
             grade,
         ]
         trace.write_text("".join(json.dumps(event) + "\n" for event in events))
 
-    def report():
+    def report() -> dict:
         if hasattr(reporter, "process_one_trace"):
             settings = {
                 "tasks_dir": str(tmp_path), "judge_api_key": "unused",
@@ -541,26 +551,39 @@ def test_conflicting_trial_ids_do_not_reuse_scores_or_call_judge(
         reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
         return json.loads((reports / "calendar_ab12.json").read_text())
 
-    def unexpected_call(*args):
+    def unexpected_call(*args: object) -> None:
         pytest.fail("Conflicting trial evidence must not reach the classifier")
 
     monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
     if passed:
         # Prime the analysis cache. Only the header changes, not the grade or end.
-        write_trial("B")
+        write_trial(matching)
         assert report()["status"] == "succ"
 
-    write_trial("A")
+    write_trial(foreign)
     original = trace.read_bytes()
     result = report()
     assert result["status"] == "error"
     assert result["task_score"] == 0 and result["scores"] == {}
-    assert "trace_id" in result["failure_reason"][0]["message"]
+    assert field in result["failure_reason"][0]["message"]
     assert trace.read_bytes() == original
 
     if passed:
-        write_trial("B")
+        write_trial(matching)
         assert report()["task_score"] == 0.75
+
+
+def test_legacy_grade_cannot_pass_under_another_task_name(
+    reporter: ModuleType, tmp_path: Path
+) -> None:
+    trace = tmp_path / "calendar_week_ab12.jsonl"
+    trace.write_text(
+        '{"type":"trace_start","task_id":"calendar"}\n'
+        '{"type":"grading_result","passed":true}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="task_id at line 1"):
+        reporter.load_grading_result(str(trace))
 
 
 def test_matching_regrade_cannot_hide_a_foreign_trace_end(reporter, tmp_path):
