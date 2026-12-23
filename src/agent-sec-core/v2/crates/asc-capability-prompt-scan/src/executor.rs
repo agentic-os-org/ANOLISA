@@ -187,7 +187,7 @@ impl CapabilityWarmup for PromptScanWarmup {
 /// `multi_turn` runs the L4 conversation-triple pipeline; it accepts the same
 /// request shape, with `history`/`assistantResponse` carrying the triple.
 fn parse_mode(literal: &str) -> Option<ScanMode> {
-    match literal {
+    match literal.to_ascii_lowercase().as_str() {
         "fast" => Some(ScanMode::Fast),
         "standard" => Some(ScanMode::Standard),
         "strict" => Some(ScanMode::Strict),
@@ -500,6 +500,50 @@ mod tests {
             *provider.requested.lock().expect("test mode log lock"),
             vec![(ScanMode::Fast, None)]
         );
+    }
+
+    #[test]
+    fn mode_names_are_case_insensitive_for_scan_and_warmup() {
+        for (literal, expected) in [
+            ("fast", ScanMode::Fast),
+            ("FAST", ScanMode::Fast),
+            ("Fast", ScanMode::Fast),
+            ("standard", ScanMode::Standard),
+            ("STANDARD", ScanMode::Standard),
+            ("StAnDaRd", ScanMode::Standard),
+            ("strict", ScanMode::Strict),
+            ("STRICT", ScanMode::Strict),
+            ("Strict", ScanMode::Strict),
+            ("multi_turn", ScanMode::MultiTurn),
+            ("MULTI_TURN", ScanMode::MultiTurn),
+            ("Multi_Turn", ScanMode::MultiTurn),
+        ] {
+            let provider = Arc::new(ModeRecordingProvider::default());
+            let executor = PromptScanExecutor::new(provider.clone());
+            let outcome = execute(&executor, &request("hello", Some(literal), None));
+            assert!(outcome.success, "{literal}: {:?}", outcome.error);
+            let warmup = PromptScanWarmup::new(provider.clone());
+            let status = warmup.warmup(&PromptScanWarmupRequest {
+                mode: Some(literal.to_owned()),
+                model: None,
+            });
+            assert_eq!(status, WarmupStatus::Ready);
+            assert_eq!(
+                *provider.requested.lock().expect("test mode log lock"),
+                vec![(expected, None), (expected, None)]
+            );
+        }
+        for literal in ["turbo", "FASTEST", ""] {
+            assert_eq!(parse_mode(literal), None);
+            let outcome = execute(&executor(), &request("hello", Some(literal), None));
+            assert_eq!(outcome.error_type, "ErrInvalidMode");
+            let warmup = PromptScanWarmup::new(Arc::new(CachingScannerProvider::default()));
+            let status = warmup.warmup(&PromptScanWarmupRequest {
+                mode: Some(literal.to_owned()),
+                model: None,
+            });
+            assert!(matches!(status, WarmupStatus::InvalidParameter(_)));
+        }
     }
 
     #[test]
