@@ -217,6 +217,11 @@ swe-runner run --agent cosh --subset lite --redo
 重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
 条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
 
+如果批次在保存部分结果后中止，运行器仍会报错。退出前，它会尝试把已完成的
+尝试写入 `run/run_metadata.json`，以免续跑跳过这些实例时丢失追踪关联。
+排队但未开始的实例不计入尝试次数。如果进程被强制终止或元数据文件不可写，
+记录仍可能不完整。
+
 ### Docker registry
 
 如果需要从指定 registry 拉取 SWE-bench 镜像，可以使用

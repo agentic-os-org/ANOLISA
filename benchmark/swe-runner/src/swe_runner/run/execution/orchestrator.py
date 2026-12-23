@@ -47,6 +47,7 @@ class Orchestrator:
         redo: bool = False,
         retry_failed: bool = False,
         progress_factory: Callable[[int], BatchProgressReporter] = RichBatchProgress,
+        on_result: Callable[[InstanceResult], None] | None = None,
     ) -> None:
         if redo and retry_failed:
             raise ValueError("redo and retry_failed are mutually exclusive")
@@ -55,6 +56,7 @@ class Orchestrator:
         self._redo = redo
         self._retry_failed = retry_failed
         self._progress_factory = progress_factory
+        self._on_result = on_result
 
     def run_single(self, instance: SWEInstance, output_dir: Path) -> InstanceResult:
         """Run one instance through docker, agent, patch extraction, and output."""
@@ -104,6 +106,7 @@ class Orchestrator:
         results: list[InstanceResult] = []
         with self._progress_factory(len(instances)) as progress:
             stop_requested = threading.Event()
+            result_lock = threading.Lock()
 
             def _process(instance: SWEInstance) -> InstanceResult | None:
                 if stop_requested.is_set():
@@ -116,6 +119,11 @@ class Orchestrator:
                 )
                 try:
                     result = self.run_single(instance, output_dir)
+                    # A saved result is resumable even if progress reporting fails
+                    # or the main thread stops consuming futures during shutdown.
+                    if self._on_result is not None:
+                        with result_lock:
+                            self._on_result(result)
                     progress.record_completion(result, workers=workers)
                     return result
                 except BaseException:

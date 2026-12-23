@@ -225,6 +225,12 @@ When a rerun fails to produce a prediction, its previous entry is removed from
 `run/preds.json` so evaluation reflects the latest saved attempt. Predictions
 for other instances are retained.
 
+If a batch aborts after saving results, the runner still reports the error.
+It tries to include completed attempts in `run/run_metadata.json` before
+exiting so a resume can skip them without losing their trace bindings.
+Queued cases that never started do not count as attempts. A hard process
+kill or an unwritable metadata file can still leave the record incomplete.
+
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.
