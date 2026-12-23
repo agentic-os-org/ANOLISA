@@ -1199,6 +1199,10 @@ protocol events JSONL。这两个选项填写实际日志文件的路径。若�
 符号链接，日志写入器会拒绝打开，挂载启动失败。全局选项 `--log-file` 指定的
 进程日志也要求直接填写文件名。
 
+如果日志文件有多个硬链接，使用 `--audit-log`、`--activation-events-log` 或
+`--events-log` 时挂载启动失败。使用 `--log-file` 时，SkillFS 会报告错误并将
+进程日志写入 stderr。请为每种日志指定独立的新文件。
+
 请为 `--audit-log`、`--activation-events-log`、`--events-log`、`--log-file` 和
 `--pid-file` 使用普通文件。如果指定命名管道，即使已有读端连接，`skillfs mount`
 也会以状态码 1 退出。如果打开进程日志时发生其他错误，CLI 会报告错误并继续将日志写入 stderr。

@@ -524,6 +524,50 @@ fn unknown_views_fields_block_explain_and_mount() {
 }
 
 #[test]
+fn startup_logs_reject_external_hard_links_to_a_manifest() {
+    let temp = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")))
+        .unwrap();
+    let root = temp.path();
+    let manifest = skill(&root.join("source"), "demo", VALID);
+    fs::hard_link(&manifest, root.join("log")).unwrap();
+
+    for (flag, expected) in [
+        ("--audit-log", "failed to open audit log"),
+        (
+            "--activation-events-log",
+            "failed to open --activation-events-log",
+        ),
+    ] {
+        let mut cmd = command(root);
+        cmd.args(["mount", "source", "mnt", "--foreground", flag, "log"]);
+        if flag == "--activation-events-log" {
+            cmd.args(["--security", "--activation-mode", "file"]);
+        }
+        // A directory as the PID file stops startup before FUSE on regression.
+        let output = cmd.args(["--pid-file", "."]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(expected) && stderr.contains("hard links"),
+            "{stderr}"
+        );
+    }
+
+    let output = command(root)
+        .args(["list", "source", "--log-file", "log"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("falling back to stderr") && stderr.contains("hard links"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), VALID);
+}
+
+#[test]
 fn startup_files_reject_fifos_without_waiting_for_a_peer() {
     // The daemon must be able to see the activation log outside PrivateTmp.
     let temp = tempfile::tempdir_in("/dev/shm")
