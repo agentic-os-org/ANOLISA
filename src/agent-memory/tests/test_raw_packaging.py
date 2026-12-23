@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import runpy
 import shutil
 import struct
 import subprocess
@@ -165,6 +167,64 @@ class RawPackaging(unittest.TestCase):
     def test_wrong_architecture(self) -> None:
         self.assertIn("architecture", self.run_package("aarch64", success=False).stderr)
         self.run_package("riscv64", success=False)
+
+    def test_verify_release_in_ascii_locale(self) -> None:
+        cargo = self.source / "Cargo.toml"
+        cargo.write_bytes(cargo.read_bytes() + "\n# révision\n".encode("utf-8"))
+        result = subprocess.run(
+            [sys.executable, PACKAGER.with_name("verify-release.py"), self.source],
+            env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), self.version.encode())
+
+    def test_invalid_release_inputs_fail_through_packager(self) -> None:
+        verify = runpy.run_path(str(PACKAGER))["release"].verify
+        lock = "adapters/agent-memory/openclaw/package-lock.json"
+        for relative, content in (
+            ("Cargo.toml", "package = []"),
+            ("Cargo.toml", 'x = ' + '[' * 5000 + ']' * 5000),
+            ("config/mcp-server.json", "null"),
+            ("config/mcp-server.json", "[" * 20000 + "]" * 20000),
+            (lock, json.dumps({"version": self.version, "packages": []})),
+            (lock, json.dumps({"version": self.version, "packages": {"": None}})),
+            ("packaging/anolisa/raw/component.toml.in", "component = 1"),
+        ):
+            with self.subTest(file=relative, size=len(content)):
+                path = self.source / relative
+                original = path.read_bytes()
+                try:
+                    path.write_text(content, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        verify(self.source)
+                    error = self.run_package(success=False).stderr
+                    self.assertIn("ERROR:", error)
+                    self.assertNotIn("Traceback", error)
+                finally:
+                    path.write_bytes(original)
+
+    def test_reject_unsafe_version_before_comparison(self) -> None:
+        verify = runpy.run_path(str(PACKAGER))["release"].verify
+        for version in (123, "", " ", "1 2", "1\x7f", '1"', "1\\", "1/2", "1&2"):
+            with self.subTest(version=version):
+                (self.source / "Cargo.toml").write_text(
+                    f'[package]\nname = "agent-memory"\nversion = {json.dumps(version)}\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "invalid Cargo version"):
+                    verify(self.source)
+
+    def test_contract_requires_version_placeholder_in_component(self) -> None:
+        for kind in ("raw", "rpm"):
+            with self.subTest(kind=kind):
+                path = self.source / f"packaging/anolisa/{kind}/component.toml.in"
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(original.replace(b"@VERSION@", self.version.encode()) + b"\n# @VERSION@\n")
+                    self.assertIn("@VERSION@", self.run_package(success=False).stderr)
+                finally:
+                    path.write_bytes(original)
 
     def test_version_drift_fails_without_repair(self) -> None:
         path = self.source / "config/mcp-server.json"
