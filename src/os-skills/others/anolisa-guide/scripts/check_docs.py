@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import tempfile
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,7 +53,12 @@ def _resolve_user_home() -> Path:
         import pwd
         return Path(pwd.getpwuid(os.getuid()).pw_dir)
     except (ImportError, KeyError, OSError):
-        return Path(os.path.abspath("~"))
+        expanded = os.path.expanduser("~")
+        if os.path.isabs(expanded) and expanded.strip(os.sep):
+            return Path(expanded)
+        # No usable home to anchor to: never fall back to the caller's cwd.
+        uid = getattr(os, "getuid", lambda: 0)()
+        return Path(tempfile.gettempdir()) / f"anolisa-guide-{uid}"
 
 
 USER_CACHE_DIR = _resolve_user_home() / ".cache" / "anolisa"
