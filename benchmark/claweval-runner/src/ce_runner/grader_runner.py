@@ -219,24 +219,39 @@ class _TrialJudge:
         return checked
 
 
-def _nonfinite_judge_score(choice: Any) -> bool:
-    """Check the score before the pinned judge clamps NaN and infinity to 0 or 1."""
-    content = getattr(getattr(choice, "message", None), "content", None)
+def _prepare_judge_score(choice: Any) -> str | None:
+    """Keep the pinned judge from losing a score's exponent or coercing a flag."""
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", None)
     if not isinstance(content, str):
-        return False
-    # evaluate, evaluate_actions and evaluate_visual read the first flat
-    # JSON object, including when it is wrapped in Markdown or prose.
+        return None
+    # All three evaluation methods select the first flat JSON object.
     match = re.search(r"\{[^{}]*\}", content)
     if not match:
-        return False
+        return None
     try:
-        score = json.loads(match.group())["score"]
-        return not math.isfinite(float(score))
+        pairs = json.loads(match.group(), object_pairs_hook=list)
+        scores = [value for key, value in pairs if key == "score"]
+        if not scores:
+            return None
+        if len(scores) > 1:
+            return "duplicate score"
+        score = scores[0]
+        if isinstance(score, bool):
+            return "boolean score"
+        if not math.isfinite(float(score)):
+            return "non-finite score"
     except OverflowError:
-        return True
-    except (KeyError, TypeError, ValueError):
-        # Leave malformed replies and the judge's fallback parser alone.
-        return False
+        return "non-finite score"
+    except (TypeError, ValueError):
+        # Leave malformed replies to the judge's existing retry logic.
+        return None
+
+    if "reasoning" not in dict(pairs):
+        # A missing reason selects a decimal-only fallback that reads 1e-2
+        # as 1. Supply the same empty reason it would use, keeping the number.
+        message.content = json.dumps({"score": score, "reasoning": ""})
+    return None
 
 
 def _has_email_labels(choices: Any, expected: dict[str, Any]) -> bool:
@@ -300,8 +315,8 @@ def _track_completions(judge: _TrialJudge | None, expected: dict[str, Any] | Non
             judge.reply_error = None
             if incomplete:
                 judge.reply_error = "incomplete reply"
-            elif choices and _nonfinite_judge_score(choices[0]):
-                judge.reply_error = "non-finite score"
+            elif choices:
+                judge.reply_error = _prepare_judge_score(choices[0])
         elif incomplete:
             # Direct client calls have no enclosing retry boundary.
             judge.failed_method = "chat.completions.create"

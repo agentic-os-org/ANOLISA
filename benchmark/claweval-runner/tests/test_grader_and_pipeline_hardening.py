@@ -17,6 +17,7 @@
 import ast
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -621,6 +622,71 @@ def test_email_judge_must_return_classifications(
     else:
         result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
         assert result["completion"] == 0.0
+    assert endpoint.create is create
+
+
+@pytest.mark.parametrize("method", ["evaluate", "evaluate_actions", "evaluate_visual"])
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ('{"score":1e-2}', 0.01),
+        ('```json\n{"score":2.5E-1}\n```', 0.25),
+        ('{"score":0}', 0.0),
+        ('{"score":1e-2,"reasoning":"ok"}', 0.01),
+        ('{"score":true,"reasoning":"ok"}', None),
+        ('{"score":0,"score":1}', None),
+    ],
+)
+def test_judge_preserves_the_selected_score(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    content: str,
+    expected: float | None,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+
+    def create() -> SimpleNamespace:
+        choice = SimpleNamespace(
+            finish_reason="stop", message=SimpleNamespace(content=content)
+        )
+        return SimpleNamespace(choices=[choice])
+
+    def evaluate(self: Any) -> SimpleNamespace:
+        reply = self.client.chat.completions.create()
+        text = reply.choices[0].message.content
+        raw = text[text.index("{") : text.index("}") + 1]
+        parsed = json.loads(raw)
+        if "reasoning" in parsed:
+            score = parsed["score"]
+        else:
+            # The pinned judge's fallback only reads digits and periods.
+            match = re.search(r'"score"\s*:\s*([0-9.]+)', raw)
+            assert match
+            score = match.group(1)
+        return SimpleNamespace(score=min(1.0, float(score)))
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        grader_env.scores.completion = getattr(judge, method)().score
+        return grader_env.scores
+
+    endpoint = SimpleNamespace(create=create)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint))
+    monkeypatch.setattr(module.LLMJudge, "client", client, raising=False)
+    monkeypatch.setattr(module.LLMJudge, method, evaluate, raising=False)
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    if expected is None:
+        with pytest.raises(RuntimeError, match=method):
+            module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert sample_trace.read_bytes() == saved
+    else:
+        result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert result["completion"] == expected
     assert endpoint.create is create
 
 
@@ -1298,4 +1364,5 @@ def test_nonfinite_verdict_cannot_replace_a_grade(
 )
 def test_raw_verdict_checks_only_the_selected_score(grader_env, content, invalid):
     choice = SimpleNamespace(message=SimpleNamespace(content=content))
-    assert grader_env.module._nonfinite_judge_score(choice) is invalid
+    error = grader_env.module._prepare_judge_score(choice)
+    assert error == ("non-finite score" if invalid else None)
