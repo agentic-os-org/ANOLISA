@@ -232,6 +232,12 @@ fn generate_c_header(crate_dir: &str) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/local/vnode.c");
+        cc::Build::new()
+            .file("src/local/vnode.c")
+            .compile("agentsight_vnode");
+    }
     #[cfg(all(target_os = "linux", feature = "bpf-build"))]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         let mut out =
