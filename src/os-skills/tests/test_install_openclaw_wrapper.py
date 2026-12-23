@@ -260,5 +260,78 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
         )
 
 
+class TestInstallOpenclawWrapperMissingValueMessages(unittest.TestCase):
+    """A missing --apikey/--provider value prints the same clean message as --flag=."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bash = shutil.which("bash")
+        if not cls.bash:
+            raise unittest.SkipTest("bash not available")
+
+    def _run(self, argv: list[str]) -> tuple[subprocess.CompletedProcess[str], bool]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "python-invoked"
+            bindir = root / "bin"
+            bindir.mkdir()
+            stub = bindir / "python3"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                "import os\n"
+                "open(os.environ['WRAPPER_MARKER'], 'w').close()\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+            env["WRAPPER_MARKER"] = str(marker)
+            proc = subprocess.run(
+                [self.bash, str(WRAPPER_SH), *argv],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            return proc, marker.exists()
+
+    def test_missing_separate_value_matches_empty_equals_message(self) -> None:
+        for flag in ("--apikey", "--provider"):
+            with self.subTest(flag=flag):
+                separate, invoked_sep = self._run([flag])
+                equals, invoked_eq = self._run([flag + "="])
+                self.assertEqual(separate.returncode, 1, separate.stderr)
+                self.assertEqual(equals.returncode, 1, equals.stderr)
+                self.assertEqual(separate.stderr.strip(), f"missing value for {flag}")
+                self.assertEqual(separate.stderr, equals.stderr)
+                self.assertFalse(invoked_sep)
+                self.assertFalse(invoked_eq)
+
+    def test_missing_value_has_no_shell_line_diagnostic(self) -> None:
+        for flag in ("--apikey", "--provider"):
+            with self.subTest(flag=flag):
+                proc, invoked = self._run(["--skip-install-openclaw", flag])
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertNotIn("install-openclaw.sh: line", proc.stderr)
+                self.assertNotIn("parameter null", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertFalse(invoked)
+
+    def test_empty_separate_value_is_rejected_like_a_missing_one(self) -> None:
+        for flag in ("--apikey", "--provider"):
+            with self.subTest(flag=flag):
+                proc, invoked = self._run([flag, ""])
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(proc.stderr.strip(), f"missing value for {flag}")
+                self.assertFalse(invoked)
+
+    def test_present_separate_values_still_reach_python(self) -> None:
+        proc, invoked = self._run(["--apikey", "sk-test-value", "--provider", "aliyun"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(invoked)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
