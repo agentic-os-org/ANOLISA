@@ -154,6 +154,36 @@ def test_overall_errors_and_trial_error_counts_are_distinguished(tmp_path: Path)
     assert row["candidate_trials"] == row["candidate_error_trials"] == "1"
 
 
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+@pytest.mark.parametrize("bad", [False, 0, ["failed"], {"reason": "timeout"}])
+def test_invalid_trial_error_preserves_comparison(
+    tmp_path: Path, side: str, bad: object
+) -> None:
+    valid = [task("first", True)]
+    invalid = [*valid, task("last", True, trials=[{}, {"error": bad}])]
+    before, after = (invalid, valid) if side == "baseline" else (valid, invalid)
+    output = tmp_path / "comparison.csv"
+    output.write_bytes(b"previous comparison")
+
+    for args in ((), ("--output", str(output))):
+        result, _, _ = invoke(tmp_path, before, after, *args)
+        assert result.returncode == 1, result.stderr
+        assert f"{side}.json" in result.stderr
+        assert "last" in result.stderr and "trials[1].error" in result.stderr
+        assert result.stdout == ""
+        assert output.read_bytes() == b"previous comparison"
+
+
+def test_only_nonempty_trial_error_strings_count(tmp_path: Path) -> None:
+    trials = [{}, {"error": None}, {"error": ""}, {"error": "timeout"}]
+    result, _, _ = invoke(tmp_path, [], [task("t", True, trials=trials)])
+    assert result.returncode == 0, result.stderr
+    row = next(csv.DictReader(io.StringIO(result.stdout)))
+    assert row["candidate_trials"] == "4"
+    assert row["candidate_error_trials"] == "1"
+    assert row["candidate_status"] == "pass"
+
+
 @pytest.mark.parametrize("trial_error", [None, "new failure"])
 def test_summary_matches_comparison_on_task_errors_with_trials(
     tmp_path: Path, trial_error: str | None
