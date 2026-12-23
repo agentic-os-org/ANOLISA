@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 fn open_regular(path: &Path, options: &mut OpenOptions, flags: i32) -> io::Result<File> {
@@ -24,13 +24,22 @@ pub fn read_config(path: &Path) -> io::Result<String> {
     io::read_to_string(open_regular(path, File::options().read(true), 0)?)
 }
 
-/// Append to a log without following a link at the final name.
+/// Open a regular log file for append. Reject final symlinks and hard-link aliases.
 pub fn open_log(path: &Path) -> io::Result<File> {
-    open_regular(
+    let file = open_regular(
         path,
         File::options().create(true).append(true),
         libc::O_NOFOLLOW,
-    )
+    )?;
+    // An external log name can share an inode with a source manifest.
+    let links = file.metadata()?.nlink();
+    if links > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("log file has {links} hard links. Use a file with a single link"),
+        ));
+    }
+    Ok(file)
 }
 
 /// Replace the contents of the PID file after checking its type.

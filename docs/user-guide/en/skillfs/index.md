@@ -1383,6 +1383,10 @@ file. If the final name is a symbolic link, the writer refuses to open it and
 mount startup fails. The global `--log-file` option applies the same filename
 rule to process logs.
 
+If a log file has multiple hard links, mount startup fails for `--audit-log`,
+`--activation-events-log`, and `--events-log`. For `--log-file`, SkillFS reports
+the error and writes process logs to stderr. Use a new file for each log.
+
 Use regular files for `--audit-log`, `--activation-events-log`, `--events-log`,
 `--log-file`, and `--pid-file`. A named pipe causes `skillfs mount` to exit
 with status 1, even when a reader is connected. For other errors opening
