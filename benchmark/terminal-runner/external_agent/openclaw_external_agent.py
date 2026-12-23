@@ -116,7 +116,9 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
 _FALSE_TASK_COMPLETE_RE = re.compile(
-    r"""\bTASK_COMPLETE\b["']?[ \t\r\n]*[:=][ \t\r\n]*["']?(?:false\b|null\b|no\b|0(?![\w.]))""", re.IGNORECASE
+    r"""\bTASK_COMPLETE\b["']?[ \t\r\n]*[:=][ \t\r\n]*["']?"""
+    r"(?:false\b|null\b|no\b|-?0(?:\.0+)?(?:e[+-]?[0-9]+)?(?![\w.]))",
+    re.IGNORECASE,
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
