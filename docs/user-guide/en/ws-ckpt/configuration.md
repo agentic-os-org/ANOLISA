@@ -137,6 +137,10 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 ws-ckpt config -g --enable-auto-cleanup --auto-cleanup-keep 20
 ```
 
+Count and age retention applies only to unpinned snapshots without guarded
+checkpoint evidence. Auto-cleanup leaves checkpoints with retained guarded
+evidence in place.
+
 The global config file is read by the daemon, so `config -g` does more than write it: after saving `/etc/ws-ckpt/config.toml` it asks the daemon to reload, then compares what the daemon actually loaded against what was written. On any mismatch the command lists each differing field and exits non-zero instead of reporting success. If the connection drops before the reply arrives, the local file has been saved. The command exits non-zero because the daemon’s settings could not be verified.
 
 This matters most in a Kubernetes sidecar deployment, where the CLI (app container) and the daemon run in separate containers with separate filesystems. Mount `/etc/ws-ckpt` on a volume shared by both containers (an `emptyDir` is enough); otherwise the CLI's settings may not reach the daemon, which keeps using its own view of the configuration (built-in defaults when no file exists). The CLI reports any mismatch and exits non-zero; its local file has still been saved. Fix the shared volume, rerun the configuration command, and confirm success. The bundled `k8s-sidecar-example.yaml` already wires this shared volume up.

@@ -207,9 +207,11 @@ fn age_cutoff(
         .and_then(|delta| now.checked_sub_signed(delta))
 }
 
-/// Auto-cleanup: purge non-pinned snapshots per `CleanupRetention` (pinned always kept).
-/// - `Count(n)`: keep n newest per workspace.
+/// Auto-cleanup: purge eligible snapshots per `CleanupRetention`.
+/// - `Count(n)`: keep n newest eligible snapshots per workspace.
 /// - `Age { secs, .. }`: delete if older than `secs` (strict, no count floor).
+///
+/// Pinned snapshots and checkpoints with guarded evidence are never eligible.
 ///
 /// Each workspace pass holds its mutation mutex from planning through persistence;
 /// workspace `RwLock` guards are acquired only inside that serialized region.
@@ -237,7 +239,9 @@ async fn auto_cleanup(state: &DaemonState) {
                 .index
                 .snapshots
                 .iter()
-                .filter(|(_, meta)| !meta.pinned && !meta.missing)
+                .filter(|(id, meta)| {
+                    !meta.pinned && !meta.missing && !ws.index.governed_evidence.contains_key(*id)
+                })
                 .map(|(id, meta)| (id.clone(), meta.created_at))
                 .collect();
             unpinned.sort_by_key(|(_, ts)| *ts);
@@ -1460,6 +1464,86 @@ mod tests {
         error_state.seed_health_advisory_snapshot(2, 10, 1, std::time::Duration::from_secs(61));
         assert!(error_state.refresh_health_advisory().await.is_err());
         assert!(error_state.health_advisory_snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_cleanup_preserves_governed_evidence_snapshots() {
+        use super::auto_cleanup;
+        use crate::index_store;
+        use crate::state::DaemonState;
+        use std::sync::Arc;
+        use ws_ckpt_common::{
+            GuardedCheckpointEvidenceV2, GuardedCheckpointOutcomeV2, SnapshotIndex, SnapshotMeta,
+            WorkspaceGenerationTokenV2,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut backend = UsageProbeBackend::new(Ok((100, 1)), Ok(vec![]));
+        backend.data_root = temp.path().join("data");
+        backend.snapshots_root = temp.path().join("snapshots");
+        let backend = Arc::new(backend);
+        let ws_id = "ws-governed-cleanup";
+        let live = backend.data_root.join(ws_id);
+        std::fs::create_dir_all(&live).unwrap();
+        let workspace_path = temp.path().join("workspace");
+        std::os::unix::fs::symlink(&live, &workspace_path).unwrap();
+
+        let snapshot_ids = ["governed", "ordinary-old", "newest"];
+        let snapshots_root = backend.snapshots_root.join(ws_id);
+        for id in snapshot_ids {
+            std::fs::create_dir_all(snapshots_root.join(id)).unwrap();
+        }
+
+        let now = chrono::Utc::now();
+        let mut index = SnapshotIndex::new(workspace_path.clone());
+        for (id, age_days) in [("governed", 3), ("ordinary-old", 2), ("newest", 1)] {
+            index.snapshots.insert(
+                id.to_string(),
+                SnapshotMeta {
+                    message: None,
+                    metadata: None,
+                    pinned: false,
+                    created_at: now - chrono::Duration::days(age_days),
+                    missing: false,
+                    parent_id: None,
+                    child_ids: Vec::new(),
+                },
+            );
+        }
+        index.governed_evidence.insert(
+            "governed".to_string(),
+            GuardedCheckpointEvidenceV2 {
+                ws_id: ws_id.to_string(),
+                registered_path: workspace_path.to_string_lossy().into_owned(),
+                generation: WorkspaceGenerationTokenV2::from_bytes([1; 32]),
+                checkpoint_id: "governed".to_string(),
+                operation_digest: [2; 32],
+                caller_uid: 1000,
+                outcome: GuardedCheckpointOutcomeV2::Created {
+                    snapshot_id: "governed".to_string(),
+                },
+            },
+        );
+
+        let state = Arc::new(DaemonState::new(
+            cfg(true, CleanupRetention::Count(1)),
+            backend,
+            temp.path().join("state"),
+        ));
+        state
+            .register_workspace(ws_id.to_string(), workspace_path, index)
+            .unwrap();
+
+        auto_cleanup(&state).await;
+
+        let index = index_store::load(&state.index_dir(ws_id)).await.unwrap();
+        assert!(index.snapshots.contains_key("governed"));
+        assert!(index.governed_evidence.contains_key("governed"));
+        assert!(!index.snapshots.contains_key("ordinary-old"));
+        assert!(index.snapshots.contains_key("newest"));
+        assert!(snapshots_root.join("governed").exists());
+        assert!(!snapshots_root.join("ordinary-old").exists());
+        assert!(snapshots_root.join("newest").exists());
     }
 
     #[tokio::test]
