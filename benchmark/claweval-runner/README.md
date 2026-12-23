@@ -296,6 +296,12 @@ Older checkpoints and results without digests still match by task ID on
 first resume. Verify the selected definitions before that resume, since
 the next checkpoint records them as the baseline.
 
+New checkpoints also record the judge model ID. To reuse grades, including
+failed grades retained by `--retry-failed`, keep that ID or start a new batch.
+You can rotate credentials or switch models when only errors remain. The
+check cannot detect a different deployment behind the same ID. For older
+checkpoints without an ID, verify the judge yourself before resuming.
+
 Only one batch can write to a trace directory at a time. If a new run or
 another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for

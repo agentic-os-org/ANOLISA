@@ -73,6 +73,7 @@ def _aggregate_completed_trials(entries: list[dict[str, Any]], *, report_context
         )
         context.update(
             results_lock=threading.Lock(),
+            judge_config={"model": "fixture-judge"},
             write_batch_checkpoint=write_batch_checkpoint,
             atomic_write_json=atomic_write_json,
             detach_log_file=lambda: None,
@@ -197,6 +198,8 @@ def test_summary_files_and_console_share_single_draw_metric(tmp_path, trials, ou
         "trace_dir": str(tmp_path),
     })
     tasks = json.loads((tmp_path / "batch_results.json").read_text())
+    checkpoint = json.loads((tmp_path / "batch_checkpoint.json").read_text())
+    assert checkpoint["judge_model"] == "fixture-judge"
     summary = json.loads((tmp_path / "batch_summary.json").read_text())
     expected = sum(task["pass_at_1"] for task in tasks) / len(tasks)
     assert summary["mean_pass_at_1"] == expected
