@@ -59,9 +59,14 @@ After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`,
 `scripts/configure_openclaw.py` exits with an error and leaves `openclaw.json`
 unchanged if the file contains `NaN`, `Infinity` or a number that would change
 when rewritten, such as `1e400` or a decimal with too many digits. Correct that
-number and run the script again. `ce-runner` also runs this script before a task;
-if it fails there, the log shows a warning and the task continues without the
-ClawEval defaults.
+number and run the script again.
+
+`ce-runner` follows the same rule when it registers or removes task tools. It
+does not start a task with such a config, and cleanup logs an error and keeps
+`openclaw.json`, `openclaw.json.last-good` and `openclaw.json.bak` as they are.
+It also runs the script before each task; if the script fails for another
+reason, the log shows a warning and the task continues without the ClawEval
+defaults.
 
 ### Running a unit test without a gateway
 

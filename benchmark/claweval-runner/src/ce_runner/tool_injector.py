@@ -63,6 +63,7 @@ from typing import Any
 
 from ._common import (OPENCLAW_CONFIG, _PYTHON, _agent_sessions_dir,
                        atomic_write_config, init_config_defaults,
+                       load_config_for_update,
                        load_task_yaml, log,
                        mock_mcp_name, sandbox_mcp_name, task_agent_id)
 from .skill_generator import cleanup_task_skill
@@ -143,8 +144,7 @@ def _coerce_max_concurrent(raw: object, floor: int, default_existing: int = 4) -
 def _load_openclaw_config(config_path: str) -> dict[str, Any]:
     if not os.path.exists(config_path):
         return {}
-    with open(config_path, encoding="utf-8") as f:
-        loaded = json.load(f)
+    loaded = load_config_for_update(config_path)
     if not isinstance(loaded, dict):
         raise ValueError(
             f"Expected JSON object in OpenClaw config {config_path}, got {type(loaded).__name__}"
@@ -313,6 +313,9 @@ class ToolInjector:
         agent_id = task_agent_id(task_id)
         mcp_name = mock_mcp_name(task_id)
         sandbox_mcp = None
+
+        # Refuse an unusable config before the CLI creates anything.
+        _load_openclaw_config(self.config_path)
 
         # Step 1: Create agent via CLI (best-effort; config is written directly below)
         workspace = self._state_dir() / f"workspace-{agent_id.lower()}"
