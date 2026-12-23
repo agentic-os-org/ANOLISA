@@ -148,6 +148,11 @@ All `aw config` commands run offline without starting Providers, Agents, or serv
 | `-- CHECK_ARGS...` | Optional for `--provider command` | Literal args passed to `--check` |
 | Shared output options | Optional | See [Output options](#output-options) |
 
+If you put `--config` inside `--state-dir`, you can use a name such as `settings.yaml`.
+The AW service reserves `aw.sock`, `io.sock`, `.aw.tmp`, `.io.tmp`, `service.log`, `service.lock`, `launch.lock`, `journal`, and `config-<hash>.yaml` directly under `--state-dir`.
+The value of `<hash>` is 64 lowercase hexadecimal digits.
+Both full and `--short` modes reject these paths and all paths below them. This rule also applies to bind mounts of the state directory.
+
 Generator targets Qoder and OpenClaw; configure other Agents using [Agent guides](../../../developer-guide/en/aw/native-agents.md). See [Configuration and launch](configuration.md) for templates.
 
 ### `aw config validate`

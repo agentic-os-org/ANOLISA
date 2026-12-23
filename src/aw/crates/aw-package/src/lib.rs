@@ -17,6 +17,7 @@ pub use crate::store::{
     Payload, RecoveryState, Result,
 };
 pub use configuration::{configure, configure_short, document, Policy, Settings};
+pub use filesystem::is_reserved_state_entry;
 
 fn require_aw_database(paths: &database::DatabasePaths) -> Result<()> {
     require(
