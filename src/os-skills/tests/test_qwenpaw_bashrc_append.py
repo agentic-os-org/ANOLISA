@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -29,7 +30,9 @@ class QwenPawBashrcAppendTests(unittest.TestCase):
         if not cls.bash:
             raise unittest.SkipTest("bash not available")
 
-    def _run_fresh_install(self, initial_bashrc: bytes | None) -> str:
+    def _run_fresh_install(
+        self, initial_bashrc: bytes | None, read_only: bool = False
+    ) -> str:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
@@ -40,6 +43,8 @@ class QwenPawBashrcAppendTests(unittest.TestCase):
             log.touch()
             if initial_bashrc is not None:
                 (home / ".bashrc").write_bytes(initial_bashrc)
+                if read_only:
+                    (home / ".bashrc").chmod(0o444)
 
             _write_stub(stubs / "pgrep", "exit 1")
             _write_stub(stubs / "sleep", "exit 0")
@@ -96,6 +101,11 @@ class QwenPawBashrcAppendTests(unittest.TestCase):
     def test_missing_bashrc_creates_clean_file(self) -> None:
         updated = self._run_fresh_install(None)
         self.assertEqual(updated, f"{PATH_LINE}\n")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write read-only fixtures")
+    def test_read_only_bashrc_does_not_abort_install(self) -> None:
+        updated = self._run_fresh_install(b"alias ll='ls -l'\n", read_only=True)
+        self.assertEqual(updated, "alias ll='ls -l'\n")
 
 
 if __name__ == "__main__":
