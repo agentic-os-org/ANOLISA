@@ -795,7 +795,8 @@ def convert_session_to_trace(
             for tc_info in calls:
                 _append_tool_dispatch(tool_call_id, tc_info)
 
-    if last_stop_reason in ("aborted", "error"):
+    # The model still owes a final reply after receiving a tool result.
+    if last_stop_reason in ("aborted", "error", "toolUse"):
         raise ValueError(
             f"Final assistant turn ended with stopReason={last_stop_reason}"
         )

@@ -353,10 +353,11 @@ conversion reports its line number and preserves the previous trace. Restore
 the complete session and retry. Blank lines and plain diagnostic text are
 still ignored. A complete final record needs no trailing newline.
 
-If the last assistant turn in trace order has `stopReason` set to `aborted`
-or `error`, conversion stops without replacing the trace. Retry the failed
-turn. A later successful response supersedes the earlier failure, even
-when the session rows arrive out of order.
+If the last assistant turn in trace order has `stopReason` set to `aborted`,
+`error` or `toolUse`, conversion stops without replacing the trace. A tool
+result alone leaves the assistant turn unfinished. Restore the complete
+session or retry the trial with `--retry-failed`. A later completed reply
+counts even when the session rows arrive out of order.
 
 If a tool result appears before its call in the session file, the converter
 can still match them when the call ID is unique and the timestamps show
