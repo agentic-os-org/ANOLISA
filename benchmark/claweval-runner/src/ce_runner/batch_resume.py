@@ -109,9 +109,15 @@ def _validate_recorded_outcome(task_id: str, trial: Mapping[str, Any], source: s
     as the string ``"false"`` slipped through as a truthy value and was counted
     as a pass, inflating pass@k on resume; a ``null`` ``task_score`` instead
     broke average-score aggregation only after other tasks had already run.
-    Validate both here, at the same boundary as the trial number, so a corrupt
-    resume fails before any task is re-executed or scored.
+    Validate the error marker here too, before its truth value determines
+    which trials are retried.
     """
+    error = trial.get("error")
+    if error is not None and not isinstance(error, str):
+        raise ValueError(
+            f"{source}: expected string or null 'error' for task {task_id!r}, "
+            f"got {type(error).__name__}"
+        )
     if "passed" in trial:
         passed = trial["passed"]
         if not isinstance(passed, bool):
