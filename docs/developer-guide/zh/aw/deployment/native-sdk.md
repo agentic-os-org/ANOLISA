@@ -119,8 +119,11 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
   的诊断：返回 `decision: "block"` 并将审核后文本写入 `reason`，Worker 加 `Error:` 前缀后交付，
   保留 `is_error: true` 与正文退出码，并将结构化退出元数据改为 `isHardFailure: true`。
   无需替换的失败保留原元数据，应用回调仍收到原错误。超长诊断被 Worker 截断后，AW 记录
-  `incomplete_input` 并跳过替换 Provider 调用。配置 `tool_output_mask: best_effort` 时，检查失败可能放行敏感原文；
-  常驻 Query 配 `on_error: withhold_result` 会在交付前关闭；公开桥接上受保护检查不可用时返回阻断决定。
+  `incomplete_input` 并跳过替换 Provider 调用。受保护结果配置 `on_error: report` 时，如果 Service
+  记录了诊断截断或可恢复的 Provider 故障，AW 仅用退出码首行和固定提示作为阻断原因。
+  当前 Query 可继续运行，AW 不设置 `integration.failure`。
+  配置 `tool_output_mask: best_effort` 时，检查失败可能放行敏感原文。
+  常驻 Query 配置 `on_error: withhold_result` 时会在交付前关闭。公开桥接上受保护检查不可用时返回阻断决定。
   Worker 会在回调后重新抛出工具直接抛出的异常，请在源头脱敏。中断、PTY 和后台输出（含超时转后台命令）不在覆盖范围内。
 - **辅助观察上限**：当工具某阶段无配置检查且辅助观察触及大小或次数上限时，AW 核实调用身份、
   记录审计缺口并放行工具。未命中任何选择器的超限回调在 Service 核实关联身份、受管调用参数且确认无已有事件占用后也可放行。
