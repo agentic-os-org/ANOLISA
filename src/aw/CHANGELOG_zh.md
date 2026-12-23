@@ -2,6 +2,53 @@
 
 [English](CHANGELOG.md)
 
+## [0.3.2] - 2026-12-24
+
+### 从 0.3.1 升级
+
+1. 重启 AW 前，导出需要保留的审计记录。服务只保留最近释放的 4,096 条审计链。
+   升级后定期运行 `aw audit-export`。
+2. 将策略和部署绑定文件放在服务保留路径之外。运行 `aw config validate` 检查替换顺序。
+   使用 `--against` 比较两份短策略时，为基线策略单独提供部署绑定。
+3. 检查 `aw/v1alpha1` 策略中标有 `required: true` 的事件。即使所有步骤都使用
+   `best_effort`，AW 也会拒绝为这些事件配置 `native_fallback`。
+4. 在 Python 中，用列表传入 ACP 权限选项。传入元组会触发 `invalid_acp_permission`。
+5. 为仅使用 `best_effort` 的 AgentScope 或 Qoder CLI 注册添加强制检查时，
+   请创建新实例。`aw update` 会拒绝此类变更。
+
+### 新增
+
+- `aw config profile` 可离线生成工具配置。该命令会导入目标模块，请只使用可信的
+  Python 或 JavaScript 软件包。`aw instance exec` 启动应用后，应用沿用 AW 的 PID。
+- Qoder 可用 `--resume ID` 恢复已保存的会话。共享的 Node.js 工作进程可将工具调用
+  绑定到已准入的会话。
+- sec-core Provider 可单独检查 Shell 输出。将 `pii.min_severity` 设为 `deny`
+  可放行仅触发警告的内容。
+- 本地命令 Hook 可用 `reply: decision` 返回拒绝原因。设置
+  `include_process_identity: true` 可向 Provider 提供已核验的 Agent 进程信息。
+- Python 和 Node.js 宿主可向 AgentSight v3 发布会话标识。
+  QwenPaw 可将一次回复中的工具调用绑定到原始会话。
+- AW 的 RPM 构建新增 `aw-provider-ws-ckpt` 包。自动检查点仍需显式启用。
+
+### 修复
+
+- 仅配置 `best_effort` Hook 时，AW 服务退出后，已注册的 AgentScope 工作进程和
+  Qoder CLI 会话仍可继续运行。已执行的工具保留结果，且不会重复执行。
+- Python 和 TypeScript 的 `LanguageSource.create()` 在注册和打开任务 Scope 时
+  都需要发现 Provider。两项操作的默认等待时间分别延长至 5 秒。
+- Node.js 应用完成工作后，即使 `instance.start()` 仍在后台尝试连接，进程也可退出。
+- TypeScript SDK 会拒绝包含无效 UTF-8 的 RPC 响应。
+- 受保护的前台 Bash 命令以非零状态退出时，若策略使用 `on_error: report`，
+  检查失败或诊断信息截断后，Qoder SDK 会保留退出码，用固定提示替换正文。
+  同一会话的后续工具仍可执行。
+- 默认情况下，sec-core 守护进程的 socket 暂时缺失时，同一次 Provider 调用中的输出扫描
+  合计最多等待 200 毫秒，且受原截止时间限制。响应丢失后不会重发请求。
+- SDK 清理时保留工具结果、异常、取消状态和退出码。Pi 工作进程关闭会话失败后
+  仍可接受新会话。
+- 慢客户端占用工作线程时，AW 仍可处理管理请求。重复审批只会恢复同一步骤一次。
+- `aw instance setup` 更新失败时会提示原设置的恢复路径。
+  移除时会保留其他进程已替换的文件。
+
 ## [0.3.1] - 2026-12-17
 
 ### 新增
