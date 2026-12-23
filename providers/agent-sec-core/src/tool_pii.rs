@@ -2,7 +2,7 @@
 
 use crate::{
     admitted,
-    config::{Config, Mode, OutputMode},
+    config::{Config, Mode, OutputMode, Pii, Severity},
     pii::{self, Source, Verdict},
     trace_context,
 };
@@ -71,7 +71,7 @@ pub(super) fn invoke(
         }
         Ok(report)
     };
-    let check = |text: &str| Ok(scan(text, false)?.verdict);
+    let check = |text: &str| Ok(scan(text, false)?.verdict(policy.min_severity));
     let ScanOutcome {
         verdict,
         serialized_json_risk,
@@ -95,20 +95,15 @@ pub(super) fn invoke(
                     value,
                     slot,
                     paths,
-                    policy.output_mode,
+                    policy,
                     serialized_json_risk,
                     &check,
                     |text| scan(text, true),
                 )?
             } else {
-                replacement(
-                    value,
-                    slot,
-                    policy.output_mode,
-                    serialized_json_risk,
-                    &check,
-                    |text| scan(text, true),
-                )?
+                replacement(value, slot, policy, serialized_json_risk, &check, |text| {
+                    scan(text, true)
+                })?
             }
         } else {
             WITHHELD.into()
@@ -121,13 +116,42 @@ pub(super) fn invoke(
     ]))
 }
 
+struct FullRedaction {
+    text: String,
+    compare_slot: bool,
+}
+
+// A decoded deny can trigger masking when the JSON scan sees only a warning.
+// Check retained fields for every finding. Only a scan that reached the
+// threshold can also require the slot to match its redaction.
+fn full_redaction(
+    raw: &str,
+    report: pii::ScannedText,
+    minimum: Severity,
+    serialized_risk: bool,
+) -> Result<Option<FullRedaction>, &'static str> {
+    let compare_slot = report.verdict(minimum) == Verdict::Risk;
+    if serialized_risk && !compare_slot {
+        return Err("unsupported_pii_result");
+    }
+    if report.verdict(Severity::Warn) == Verdict::Pass {
+        return Ok(None);
+    }
+    Ok(Some(FullRedaction {
+        text: report
+            .changed_redaction(raw)
+            .ok_or("unsupported_pii_result")?,
+        compare_slot,
+    }))
+}
+
 // Explicit aliases must agree. The complete original is scanned in serialized
 // context too: removing an alias before this check could conceal a retained risk.
 fn paired_replacement(
     result: &Value,
     slot: &str,
     paths: &Value,
-    mode: OutputMode,
+    policy: &Pii,
     serialized_risk: bool,
     check: &impl Fn(&str) -> Result<Verdict, &'static str>,
     redact: impl Fn(&str) -> Result<pii::ScannedText, &'static str>,
@@ -163,27 +187,26 @@ fn paired_replacement(
     }
 
     let raw = result.to_string();
-    let candidate = if mode == OutputMode::Mask {
+    let candidate = if policy.output_mode == OutputMode::Mask {
         redact(slot)?.changed_redaction(slot)
     } else {
         None
     };
     let mut text = candidate.as_deref().unwrap_or(WITHHELD);
-    if mode == OutputMode::Mask || serialized_risk {
-        let full = redact(&raw)?;
-        if full.verdict == Verdict::Risk {
-            let masked = full
-                .changed_redaction(&raw)
-                .ok_or("unsupported_pii_result")?;
-            let mut decoded = aw_provider::view::decode(masked.as_bytes())
+    if policy.output_mode == OutputMode::Mask || serialized_risk {
+        if let Some(full) =
+            full_redaction(&raw, redact(&raw)?, policy.min_severity, serialized_risk)?
+        {
+            let mut decoded = aw_provider::view::decode(full.text.as_bytes())
                 .map_err(|_| "unsupported_pii_result")?;
             let canonical = decoded.to_string();
-            if canonical != masked {
+            if canonical != full.text {
                 return Err("unsupported_pii_result");
             }
-            if paths
-                .iter()
-                .any(|p| decoded.pointer(p).and_then(Value::as_str) != Some(text))
+            if full.compare_slot
+                && paths
+                    .iter()
+                    .any(|p| decoded.pointer(p).and_then(Value::as_str) != Some(text))
             {
                 text = WITHHELD;
             }
@@ -191,8 +214,6 @@ fn paired_replacement(
             if decoded != retained {
                 return Err("unsupported_pii_result");
             }
-        } else if serialized_risk {
-            return Err("unsupported_pii_result");
         }
     }
     loop {
@@ -212,7 +233,7 @@ fn paired_replacement(
 fn replacement(
     result: &Value,
     slot: &str,
-    mode: OutputMode,
+    policy: &Pii,
     serialized_json_risk: bool,
     check: &impl Fn(&str) -> Result<Verdict, &'static str>,
     redact: impl Fn(&str) -> Result<pii::ScannedText, &'static str>,
@@ -230,7 +251,7 @@ fn replacement(
     if scan_value(&envelope, check)?.verdict == Verdict::Risk {
         return Err("unsupported_pii_result");
     }
-    if mode != OutputMode::Mask {
+    if policy.output_mode != OutputMode::Mask {
         return Ok(WITHHELD.into());
     }
     let mut candidate = redact(slot)?.changed_redaction(slot);
@@ -241,10 +262,12 @@ fn replacement(
     }
     if let Some(raw) = raw_json.filter(|_| !whole_projection) {
         // Even the fixed notice retains fields outside this slot.
-        let full = redact(&raw)?;
-        if serialized_json_risk && full.verdict == Verdict::Pass {
-            return Err("unsupported_pii_result");
-        }
+        let full = full_redaction(
+            &raw,
+            redact(&raw)?,
+            policy.min_severity,
+            serialized_json_risk,
+        )?;
         return nested_replacement(result, slot, &raw, full, candidate, check);
     }
     let Some(text) = candidate else {
@@ -267,7 +290,7 @@ fn nested_replacement(
     result: &Value,
     slot: &str,
     raw: &str,
-    full: pii::ScannedText,
+    full: Option<FullRedaction>,
     candidate: Option<String>,
     check: &impl Fn(&str) -> Result<Verdict, &'static str>,
 ) -> Result<String, &'static str> {
@@ -286,25 +309,20 @@ fn nested_replacement(
         .strip_prefix(&quoted_slot)
         .ok_or("unsupported_pii_result")?;
 
-    let full_text = if full.verdict == Verdict::Risk {
-        let masked = full
-            .changed_redaction(raw)
-            .ok_or("unsupported_pii_result")?;
+    if let Some(masked) = &full {
         masked
+            .text
             .strip_prefix(prefix)
             .and_then(|s| s.strip_suffix(suffix))
             .ok_or("unsupported_pii_result")?;
-        Some(masked)
-    } else {
-        None
-    };
+    }
     let Some(text) = candidate else {
         return Ok(WITHHELD.into());
     };
     let quoted = serde_json::to_string(&text).map_err(|_| "unsupported_pii_result")?;
     let reconstructed = format!("{prefix}{quoted}{suffix}");
     if reconstructed.len() > aw_provider::MAX_MESSAGE_BYTES
-        || full_text.is_some_and(|masked| masked != reconstructed)
+        || full.is_some_and(|masked| masked.compare_slot && masked.text != reconstructed)
         || check(&reconstructed)? == Verdict::Risk
     {
         return Ok(WITHHELD.into());

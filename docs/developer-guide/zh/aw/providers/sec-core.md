@@ -216,6 +216,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `unmapped_tool` | 可选：`error`（默认 -> `tool_unmapped`）或 `observe`（-> `observe/tool_unmapped`） |
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
+| `pii.min_severity` | 可选。默认值 `warn` 处理 `warn` 和 `deny` 两档风险。设为 `deny` 时仅由 `deny` 触发处置。 |
 | `skill` | 可选布尔值（默认 `false`），启用 `check_skill` |
 | `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash_approval` 与 `sandbox_bash` |
 | `bash_sandbox_approval` | 可选布尔值（默认 `false`）；设为 `true` 时启用 `sandbox_bash_approval`，并让 `sandbox_bash` 消费其一次性批准。须同时配置 `bash_sandbox`；省略时 `sandbox_bash` 采用单步模式 |
@@ -288,6 +289,38 @@ input.submit:
 - 仅限普通 resident 模式（`--reloadable` 拒绝 `input.submit`）；每项检查只保留 AW 或原生其一，避免重复扫描。
 
 ## 工具 PII 策略
+
+### 选择输出能力
+
+使用 [`aw/v1alpha2` 短策略](../configuration.md) 时，在 `providers.sec-core` 下选择一项输出能力。
+例如，设置 `shell_output_mask: enforce` 可对已映射的 Shell 工具结果脱敏。
+其余工具（包括映射范围外的 MCP 工具）跳过此项检查。
+如果部署绑定中的清单缺少所选能力，请更新部署绑定。
+
+| 仅 Shell 工具 | 全部工具 | 处置方式 | 最低严重度 |
+| --- | --- | --- | --- |
+| `shell_output_observe` | `tool_output_observe` | 报告风险，保留原始结果 | `warn` |
+| `shell_output_mask` | `tool_output_mask` | 遮盖命中片段 | `warn` |
+| `shell_output_withhold` | `tool_output_withhold` | 用提示语替换整个文本槽 | `warn` |
+| `shell_secret_mask` | `tool_secret_mask` | 遮盖命中片段 | `deny` |
+
+仅观察时使用 `best_effort`。脱敏或扣留时，选择 `enforce` 可在检查失败时扣留结果，选择 `best_effort` 可在检查失败时保留原始结果。
+每个目标只允许一个步骤替换结果。需要在执行前检查命令时，可同时启用 `shell_scan`。
+
+### 设置 PII 阈值
+
+在 `aw/v1alpha1` 中，`config.pii.min_severity` 适用于用户输入、工具输入、工具输出和最终输出检查。
+例如，设置 `pii: {input_mode: block, output_mode: mask, min_severity: deny}` 后，仅命中 `warn` 时返回 `pii_pass` 并放行。
+严重度由后端规则决定。省略 `min_severity` 可恢复默认阈值。
+
+在 `mask` 模式下，命中 `deny` 时，V2 后端会遮盖全部命中片段，包括仅触发 `warn` 的片段。
+如果获准文本槽包含整个 JSON 结果，其他字段中的邮箱地址也会一并遮盖。
+如果脱敏改写了 `stderr` 等保留字段，即使该字段仅触发 `warn`，Provider 也会返回 `unsupported_pii_result`，不提供替换文本。
+即使只有解码后的文本触发 `deny`，单路径和双路径也都遵循这一规则。
+
+使用 `shell_secret_mask` 或 `tool_secret_mask` 时，`best_effort` 会报告此错误，保留含凭据的原始结果。
+如需阻止原文交付，请在支持扣留结果的入口使用 `enforce`。
+在 `aw/v1alpha1` 中，请为输出步骤设置 `on_error: withhold_result`，以获得相同的保护。
 
 参考 [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml)（输入用 `scan_tool_input` + `on_error: block`，输出用 `scan_tool_output` + `on_error: withhold_result`）。
 

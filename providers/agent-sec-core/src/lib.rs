@@ -296,33 +296,35 @@ fn dispatch(
             }
         }
         (Some("scan_user_input"), Some("input.submit")) => {
-            let mode = config.pii.as_ref().ok_or("pii_not_configured")?.input_mode;
-            if mode == Mode::Block && !admitted(value, "block") {
+            let policy = config.pii.as_ref().ok_or("pii_not_configured")?;
+            if policy.input_mode == Mode::Block && !admitted(value, "block") {
                 return Err("block_not_admitted");
             }
             let text = event["input"]["text"]
                 .as_str()
                 .ok_or("invalid_user_input")?;
             let trace = trace_context::from_event(event);
-            let verdict = match transport {
-                Transport::Cli => pii::call(
+            let report = match transport {
+                Transport::Cli => pii::scan_cli(
                     cli,
                     socket,
                     text,
                     pii::Source::UserInput,
                     &trace,
                     backend_budget()?,
+                    false,
                 ),
-                Transport::Daemon => pii::call_daemon(
+                Transport::Daemon => pii::scan_daemon(
                     socket,
                     text,
                     pii::Source::UserInput,
                     &trace,
                     backend_budget()?,
+                    false,
                 ),
             }
             .map_err(|error| error.code())?;
-            match (mode, verdict) {
+            match (policy.input_mode, report.verdict(policy.min_severity)) {
                 (Mode::Block, pii::Verdict::Risk) => ("block", "pii_risk"),
                 (_, pii::Verdict::Risk) => ("observe", "pii_risk"),
                 (_, pii::Verdict::Pass) => ("observe", "pii_pass"),

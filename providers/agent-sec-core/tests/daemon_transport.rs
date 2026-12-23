@@ -379,10 +379,16 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                         }
                         "action.pii_scan" => {
                             let text = req.params["text"].as_str().unwrap();
-                            let risky = text.contains("SENSITIVE");
+                            let verdict = if text.contains("SENSITIVE") {
+                                "deny"
+                            } else if text.contains("EMAIL") {
+                                "warn"
+                            } else {
+                                "pass"
+                            };
                             let mut report = json!({
                                 "ok": true,
-                                "verdict": if risky { "deny" } else { "pass" },
+                                "verdict": verdict,
                                 "summary": {
                                     "source": req.params["source"],
                                     "ruleset_id": "fixture-v2",
@@ -391,8 +397,9 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                                 }
                             });
                             if redact {
-                                report["redacted_text"] =
-                                    json!(text.replace("SENSITIVE", "[MASKED]"));
+                                report["redacted_text"] = json!(text
+                                    .replace("SENSITIVE", "[MASKED]")
+                                    .replace("EMAIL", "[MASKED]"));
                                 if current_mode == "omitted" {
                                     report["summary"]["redacted_text_omitted"] = json!(true);
                                 }
@@ -520,6 +527,19 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         request["event"]["tool"]["result"] = json!(text);
         support::bind_req(request)
     };
+    for (text, expected) in [
+        ("EMAIL", json!({"type":"observe","reason_code":"pii_pass"})),
+        (
+            "EMAIL SENSITIVE",
+            json!({"type":"replace_result","reason_code":"pii_risk","text":"[MASKED] [MASKED]"}),
+        ),
+    ] {
+        let mut request = mask_request(text);
+        request.as_object_mut().unwrap().remove("input_digest");
+        request["config"]["pii"]["min_severity"] = json!("deny");
+        let reply = invoke_binary_daemon(&sock, &support::bind_req(request));
+        assert_eq!(reply["effects"][0], expected);
+    }
     recorded.lock().unwrap().clear();
     let pass = invoke_binary_daemon(&sock, &mask_request("public"));
     assert_eq!(
