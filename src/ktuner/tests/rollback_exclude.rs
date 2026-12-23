@@ -301,7 +301,7 @@ fn rollback_exclude_keeps_the_whole_recorded_pair() {
 fn rollback_exclude_reports_an_unmatched_name_and_restores_all() {
     assert_eq!(unsafe { libc::geteuid() }, 0, "requires root");
     let scratch = scratch_fixture("exclude-unmatched");
-    let out = isolated_run(&scratch, &["rollback", "--exclude", "vm.typo"]);
+    let out = isolated_run(&scratch, &["rollback", "--exclude", "VM/Typo"]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -318,7 +318,7 @@ fn rollback_exclude_reports_an_unmatched_name_and_restores_all() {
             "restored_params": ["net.core.somaxconn", "vm.dirty_bytes", "vm.dirty_ratio", "vm.swappiness"],
             "skipped": 0,
             "status": "Full",
-            "unmatched_exclude": ["vm.typo"],
+            "unmatched_exclude": ["VM/Typo"],
         }),
         "the inert name is reported and every entry is still restored: {body}"
     );
@@ -456,12 +456,12 @@ fn rollback_list_exclude_previews_the_restore_set() {
     assert_eq!(body["pending"][0]["param"], "net.core.somaxconn");
 
     // A name the ledger does not record comes back and excludes nothing.
-    let out = isolated_run(&scratch, &["rollback", "--list", "--exclude", "vm.typo"]);
+    let out = isolated_run(&scratch, &["rollback", "--list", "--exclude", "VM/Typo"]);
     assert_eq!(out.status.code(), Some(0));
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     assert_eq!(
         body["unmatched_exclude"],
-        serde_json::json!(["vm.typo"]),
+        serde_json::json!(["VM/Typo"]),
         "{body}"
     );
     assert_eq!(body["count"], 4, "{body}");
