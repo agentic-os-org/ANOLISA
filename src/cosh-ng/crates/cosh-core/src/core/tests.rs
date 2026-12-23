@@ -8,6 +8,10 @@ use std::sync::{
 };
 use tokio::io::BufReader;
 
+#[cfg(unix)]
+#[path = "tests/patched_input.rs"]
+mod patched_input;
+
 #[path = "tests/skill_approval.rs"]
 mod skill_approval;
 
@@ -37,6 +41,7 @@ fn hook_failure_audit_is_distinct_from_real_allow() {
     let allow = crate::hook::PreToolUseResult {
         decision: crate::hook::HookDecision::Allow,
         tool_input_patch: None,
+        sensitive_patch_fields: Vec::new(),
         notifications: Vec::new(),
         approval_reasons: Vec::new(),
         hook_failures: Vec::new(),
@@ -50,6 +55,7 @@ fn hook_failure_audit_is_distinct_from_real_allow() {
     let fail_open = crate::hook::PreToolUseResult {
         decision: crate::hook::HookDecision::Allow,
         tool_input_patch: None,
+        sensitive_patch_fields: Vec::new(),
         notifications: Vec::new(),
         approval_reasons: Vec::new(),
         hook_failures: vec![crate::hook::HookFailure {

@@ -313,7 +313,7 @@ fn append_policy_args(args: &mut Vec<(String, String)>, key: &str, value: &serde
     args.push((key.to_string(), value));
 }
 
-fn narrow_outcome(current: Outcome, candidate: Outcome) -> Outcome {
+pub(super) fn narrow_outcome(current: Outcome, candidate: Outcome) -> Outcome {
     match (current, candidate) {
         (Outcome::Deny, _) | (_, Outcome::Deny) => Outcome::Deny,
         (Outcome::RequireApproval, _) | (_, Outcome::RequireApproval) => Outcome::RequireApproval,

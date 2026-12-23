@@ -77,6 +77,9 @@ pub struct HookOutput {
     pub system_message: Option<String>,
     #[serde(alias = "hookSpecificOutput")]
     pub hook_specific_output: Option<Value>,
+    // Preserve only the classification of write fields, never their raw values.
+    #[serde(skip)]
+    sensitive_patch_fields: Vec<&'static str>,
 }
 
 fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -194,6 +197,7 @@ pub struct HookNotification {
 pub struct PreToolUseResult {
     pub decision: HookDecision,
     pub tool_input_patch: Option<Value>,
+    pub sensitive_patch_fields: Vec<&'static str>,
     pub notifications: Vec<HookNotification>,
     /// Bounded, redacted explanations from hooks that requested approval for
     /// this tool call. These are safe to return to the model if the user denies
@@ -645,6 +649,7 @@ impl HookSystem {
             return PreToolUseResult {
                 decision: HookDecision::Passthrough,
                 tool_input_patch: None,
+                sensitive_patch_fields: Vec::new(),
                 notifications: vec![],
                 approval_reasons: vec![],
                 hook_failures: vec![],
@@ -662,6 +667,7 @@ impl HookSystem {
             return PreToolUseResult {
                 decision: HookDecision::Passthrough,
                 tool_input_patch: None,
+                sensitive_patch_fields: Vec::new(),
                 notifications: vec![],
                 approval_reasons: vec![],
                 hook_failures: vec![],
@@ -1322,6 +1328,17 @@ impl HookSystem {
             .system_message
             .map(|value| crate::redaction::redact_text(&value));
         if let Some(value) = &mut output.hook_specific_output {
+            if let Some(patch) = value.get("tool_input") {
+                for field in ["content", "fact"] {
+                    if patch
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::redaction::contains_sensitive_text)
+                    {
+                        output.sensitive_patch_fields.push(field);
+                    }
+                }
+            }
             crate::redaction::redact_value_with_schemas(
                 value,
                 crate::redaction::TOOL_DECLARATION_PATHS,
@@ -1339,6 +1356,7 @@ impl HookSystem {
     ) -> PreToolUseResult {
         let mut decision = HookDecision::Passthrough;
         let mut tool_input_patch: Option<Value> = None;
+        let mut sensitive_patch_fields = Vec::new();
         let mut notifications = Vec::new();
         let mut approval_reasons = Vec::new();
         let mut hook_failures = Vec::new();
@@ -1378,6 +1396,11 @@ impl HookSystem {
 
             if let Some(ref specific) = out.hook_specific_output {
                 if let Some(patch) = specific.get("tool_input") {
+                    // Mirror merge_json: a later writer replaces the classification
+                    // of that field, and a non-object replaces the entire input.
+                    sensitive_patch_fields
+                        .retain(|&field| patch.is_object() && patch.get(field).is_none());
+                    sensitive_patch_fields.extend(out.sensitive_patch_fields);
                     tool_input_patch = Some(match tool_input_patch {
                         Some(existing) => merge_json(existing, patch.clone()),
                         None => patch.clone(),
@@ -1389,6 +1412,7 @@ impl HookSystem {
         PreToolUseResult {
             decision,
             tool_input_patch,
+            sensitive_patch_fields,
             notifications,
             approval_reasons,
             hook_failures,
