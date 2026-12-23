@@ -109,6 +109,7 @@ def test_command_labels_alone_exceed_budget(runner: Any, tmp_path: Path) -> None
     ("field", "cap"),
     [("页" * 2000, 102400), ('"\\\n' * 600, 65536)],
 )
+@pytest.mark.parametrize("trial_override", [False, True])
 def test_echoed_feedback_leaves_room_for_reply(
     runner: Any,
     tmp_path: Path,
@@ -117,11 +118,14 @@ def test_echoed_feedback_leaves_room_for_reply(
     batches: tuple[int, ...],
     field: str,
     cap: int,
+    trial_override: bool,
 ) -> None:
-    agent = runner.OpenClawExternalAgent(logs_dir=tmp_path / "logs")
+    key = f"OPENCLAW_MAX_{stream}_BYTES"
+    extra = {key: str(cap)} if trial_override else {}
+    agent = runner.OpenClawExternalAgent(logs_dir=tmp_path / "logs", extra_env=extra)
     agent._profile_name = "echo"
     agent._harbor_container_id = "trial"
-    monkeypatch.setenv(f"OPENCLAW_MAX_{stream}_BYTES", str(cap))
+    monkeypatch.setenv(key, str(2 * cap if trial_override else cap))
     monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", str(len(batches) + 1))
     commands = [
         [f"cat round-{n}/report-{i}" for i in range(count)]
