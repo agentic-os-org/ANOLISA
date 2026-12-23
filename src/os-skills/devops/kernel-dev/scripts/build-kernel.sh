@@ -437,7 +437,13 @@ install_kernel() {
         local had_nullglob=0
         shopt -q nullglob && had_nullglob=1
         shopt -s nullglob
-        local -a rpms=("$rpm_dir/"kernel-*.rpm)
+        local -a rpms=()
+        local package
+        for package in "$rpm_dir/"kernel-*.rpm; do
+            if [ -f "$package" ]; then
+                rpms+=("$package")
+            fi
+        done
         [ "$had_nullglob" -eq 1 ] || shopt -u nullglob
         if [ "${#rpms[@]}" -eq 0 ]; then
             error "No kernel RPM packages found in $rpm_dir/"
