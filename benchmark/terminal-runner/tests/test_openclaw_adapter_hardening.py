@@ -698,3 +698,20 @@ def test_harbor_compose_project_selection(
         listing = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(output, b"")))
         monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", AsyncMock(return_value=listing))
         assert asyncio.run(agent._detect_harbor_container(env)) == expected
+
+
+@pytest.mark.parametrize("session", ["task__abc", None])
+def test_failed_docker_listing_cannot_select_a_partial_match(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, session: str | None
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(session_id=session, environment_name="task__abc")
+    listing = types.SimpleNamespace(
+        returncode=1,
+        communicate=AsyncMock(return_value=(b"first task__abc-main-1\n", b"listing failed")),
+    )
+    inspected = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+    docker = AsyncMock(side_effect=[listing, inspected])
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
+    assert asyncio.run(agent._detect_harbor_container(env)) is None
+    assert docker.await_count == 1

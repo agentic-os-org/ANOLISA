@@ -1850,6 +1850,10 @@ class OpenClawExternalAgent(BaseAgent):
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await proc.communicate()
+            # Partial output cannot establish that a match is unique.
+            if proc.returncode != 0:
+                self.logger.warning("%s: docker ps exited with %s", _LOG_PREFIX, proc.returncode)
+                return None
             rows = [
                 parts
                 for line in stdout.decode(errors="replace").splitlines()
