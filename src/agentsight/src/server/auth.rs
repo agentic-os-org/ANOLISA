@@ -420,6 +420,7 @@ fn is_credential_required_path(method: &actix_web::http::Method, path: &str) -> 
                 path,
                 "/api/enforcement/bindings"
                     | "/api/tokenless/refresh"
+                    | "/api/metrics/file-diagnosis"
                     | "/api/enforcement/file-bindings"
                     | "/api/enforcement/file-read-bindings"
                     | "/api/enforcement/credential-bindings"
