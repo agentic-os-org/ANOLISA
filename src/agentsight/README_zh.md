@@ -4,7 +4,7 @@
 
 基于 eBPF 的 AI Agent 可观测性工具，在 Linux 系统上提供零侵入式的 LLM API 调用监控、Token 用量统计、进程行为追踪和 SSL/TLS 流量捕获。AgentSight 是 [ANOLISA](../../README_zh.md) 的可观测性组件。
 
-> **macOS 支持**：在 macOS 上，AgentSight 编译为两个命令 — `agentsight trace`（轨迹采集器，扫描本地 JSONL 会话文件 → ATIF → SQLite，无 eBPF）和 `agentsight serve`（Dashboard UI + 轨迹查看器）。同一份源码通过操作系统条件编译，在 Linux 上生成完整功能 eBPF 二进制，在 macOS 上生成轨迹采集+查看二进制。
+> **macOS** 支持本地轨迹采集（`trace`）、Dashboard（`serve`）和文件元数据检查（`check-writes`）。macOS 也可采集进程资源数据。eBPF 流水线需要 Linux。
 
 ## 特性
 
@@ -75,7 +75,9 @@ agentsight/
 
 ## CLI 命令
 
-> `token`、`audit`、`discover`、`metrics`、`interruption`、`skill-metrics`、`summary` 依赖 Linux eBPF，在 macOS 上不可用。`trace` 和 `serve` 跨平台可用：Linux 上 `trace` 运行完整 eBPF 管线，macOS 上仅运行轨迹采集器（无 eBPF）。
+可用 [`agentsight check-writes`](../../docs/user-guide/zh/agentsight/cli-reference.md#agentsight-check-writes) 核查指定日志是否反复重写。Linux 和 macOS 上均可开启[资源监控](../../docs/user-guide/zh/agentsight/data-and-storage.md#资源异常)，发现最后一次模型调用之后的持续高 CPU 或高写入。
+
+> `token`、`audit`、`discover`、`metrics`、`interruption`、`skill-metrics`、`summary` 依赖 Linux eBPF，在 macOS 上不可用。`trace` 和 `serve` 跨平台可用：Linux 上 `trace` 运行完整 eBPF 管线，macOS 上采集轨迹，并可按需监测进程资源。
 
 ### `agentsight trace`
 
@@ -85,7 +87,7 @@ agentsight/
 
 **Linux 无特权环境**：`--no-ebpf` 跳过探针，仅运行轨迹采集器，使无特权沙箱与容器同样可以采集轨迹。采集器支持 Claude Agent SDK/Claude Code、Qoder、Codex 和 Cursor JSONL 会话，以及 Hermes `state.db`；非标准 SDK 配置目录通过 `CLAUDE_CONFIG_DIR` 暴露，多租户工作区根目录通过 `features.trajectory_collection.scan_dirs` 指定。该参数会强制启用轨迹采集，不受 `features.trajectory_collection.enabled` 影响，因为此模式下它是唯一的数据来源。依赖 eBPF 的数据 —— Token 计量、审计事件、中断检测 —— 在此模式下不可用。
 
-**macOS**：仅轨迹采集 — 扫描本地 JSONL 会话文件（Claude Code、Qoder、Codex、Cursor），转换为 ATIF v1.7 格式，存入 `trajectories.db`。无 eBPF。
+**macOS**：可选进程资源监测。轨迹采集器扫描本地 JSONL 会话文件（Claude Code、Qoder、Codex、Cursor），转换为 ATIF v1.7 格式，存入 `trajectories.db`。无 eBPF。
 
 ```bash
 # 前台模式
@@ -145,7 +147,7 @@ agentsight audit --db /backup/agentsight/agentsight.db
 
 启动 HTTP API 服务器，同时提供嵌入式 Dashboard UI。
 
-> **macOS**：从 `trajectories.db` 读取数据（由 `agentsight trace` 写入）。`--db` 和 `--config` 参数仅 Linux 可用。
+> **macOS**：从 `trajectories.db` 读取数据（由 `agentsight trace` 写入）。可用 `--config` 为 trace 和 serve 选择相同的存储目录。
 
 ```bash
 # 使用默认配置启动（绑定到 127.0.0.1:7396）
@@ -446,7 +448,7 @@ agentsight serve --host 0.0.0.0 --port 8080
 
 打开 `http://127.0.0.1:7396` 查看 Dashboard。`trace` 扫描本地 AI Agent 会话文件（Claude Code、Qoder、Codex、Cursor），转换为 ATIF 轨迹存入 `trajectories.db`。`serve` 从同一数据库读取数据展示。
 
-> **macOS 限制**：eBPF 相关命令（`discover`、`token`、`audit`、`metrics`、`interruption`、`skill-metrics`、`summary`）仅 Linux 可用。`--db` 和 `--config` 参数也仅 Linux 可用。macOS 上 `trace` 仅采集轨迹（无 eBPF），`serve` 从 `trajectories.db` 读取数据。
+> **macOS 限制**：eBPF 相关命令（`discover`、`token`、`audit`、`metrics`、`interruption`、`skill-metrics`、`summary`）仅 Linux 可用。macOS 上 trace 和 serve 均支持 `--config`，开启采样后进程资源记录保存在 `genai_events.db` 中。
 
 ### 开始追踪
 
@@ -493,7 +495,8 @@ AgentSight 通过 `agentsight.json` 配置文件进行统一管理（默认路�
 | 本地 Tokenizer | `features.tokenizer.enabled` | `false` | HuggingFace 模型 fallback 计数（每个模型 50–100 MB） |
 | Session 映射 | `features.session_mapping.enabled` | `true` | responseId → sessionId 关联（LRU 10,000 条） |
 | SQLite 存储 | `features.sqlite_storage.enabled` | `true` | 持久化到磁盘 SQLite；关闭后用内存 noop store |
-| 资源采样 | `features.resource_sampling` | `false` | 每秒采集 Agent CPU/RSS；依赖 SQLite 存储 |
+| 资源采样 | `features.resource_sampling` | `false` | Linux 和 macOS 每秒采集 CPU、RSS 和写入计数，依赖 SQLite。 |
+| 自动热点文件诊断 | `features.auto_file_diagnosis` | `false` | 磁盘异常时诊断 15 秒。Linux 统计文件写入量，macOS 记录可写文件线索。只开启资源采样时，可在 Dashboard 手动发起诊断。修改开关后重启 trace。 |
 | 中断检测 | `features.interruption_detection.enabled` | `true` | 死循环 / 崩溃 / 上下文溢出检测 |
 | 审计 | `features.audit` | `true` | LLM 调用审计事件持久化 |
 | Token 消费 | `features.token_consumption` | `false` | 聚合 Token 消费记录 |

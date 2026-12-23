@@ -266,12 +266,13 @@ lands; it is not available yet — keep `hostPID: true` until then.
 
 ## macOS
 
-macOS builds contain no eBPF. Two commands exist:
+macOS builds contain no eBPF. The following commands are available.
 
 | Command | Behaviour on macOS |
 |---|---|
-| `agentsight trace` | Trajectory collector only: scans local Agent JSONL session files, converts them to ATIF v1.7, stores them in `trajectories.db` |
+| `agentsight trace` | Optionally samples process resources and scans local Agent JSONL session files, converts them to ATIF v1.7, stores them in `trajectories.db` |
 | `agentsight serve` | Dashboard and trajectory viewer over that database |
+| `agentsight check-writes` | Checks one local file for repeated truncation and refill |
 
 ```bash
 cd src/agentsight && make build-mac
@@ -279,7 +280,7 @@ cd src/agentsight && make build-mac
 ./target/release/agentsight serve     # terminal 2
 ```
 
-`--db` and `--config` are Linux-only, and Token/audit/interruption commands are unavailable.
+Pass the same `--config` to trace and serve for resource monitoring, and Token/audit/interruption commands are unavailable.
 
 ## Upgrade
 
