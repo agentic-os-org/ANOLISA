@@ -1372,10 +1372,20 @@ fn normalize_params(params: &[String]) -> Vec<String> {
 /// shape `tune --exclude` uses, and it appears only when a name addressed no
 /// ledger entry, so a run whose exclusions all matched keeps exactly the keys
 /// the same invocation answers without the flag.
-fn with_unmatched_exclude(body: serde_json::Value, unmatched: &[String]) -> serde_json::Value {
-    let mut body = body;
+fn with_unmatched_exclude(
+    mut body: serde_json::Value,
+    supplied: &[String],
+    unmatched: &[String],
+) -> serde_json::Value {
     if !unmatched.is_empty() {
-        body["unmatched_exclude"] = json!(unmatched);
+        // The engine matches normalized keys. Report each original spelling,
+        // including repeated aliases, in the caller's order.
+        let misses: std::collections::HashSet<_> = unmatched.iter().collect();
+        let names: Vec<_> = supplied
+            .iter()
+            .filter(|name| misses.contains(&normalize_param(name)))
+            .collect();
+        body["unmatched_exclude"] = json!(names);
     }
     body
 }
@@ -1468,7 +1478,7 @@ fn cmd_rollback(
             entries
         };
         let output = with_unclassified(
-            with_unmatched_exclude(rollback_list_output(&entries), &unmatched),
+            with_unmatched_exclude(rollback_list_output(&entries), exclude, &unmatched),
             &unclassified,
         );
         print_json(&output)?;
@@ -1483,6 +1493,7 @@ fn cmd_rollback(
         let output = with_unclassified(
             with_unmatched_exclude(
                 rollback_body(0, &[], &selection.outcome),
+                exclude,
                 &selection.unmatched,
             ),
             &selection.unclassified,
@@ -1495,7 +1506,7 @@ fn cmd_rollback(
         // full-rollback keys and adds the inert-name report only when a name
         // addressed no ledger entry.
         let (unmatched, outcome) = tuner::rollback_excluding(&normalize_params(exclude))?;
-        let output = with_unmatched_exclude(rollback_body(0, &[], &outcome), &unmatched);
+        let output = with_unmatched_exclude(rollback_body(0, &[], &outcome), exclude, &unmatched);
         print_json(&output)?;
         return Ok(rollback_exit_code(&outcome));
     }
@@ -1907,15 +1918,43 @@ mod tests {
     }
 
     #[test]
+    fn rollback_exclude_echoes_original_misses_in_order() {
+        let given = [
+            "VM/Typo",
+            "vm/swappiness",
+            "vm.typo",
+            "net/IPV4/conf/Br0/X",
+            "VM/Typo",
+        ]
+        .map(String::from);
+        let normalized = normalize_params(&given);
+        assert_eq!(normalized[1], "vm.swappiness");
+        assert_eq!(normalized[3], "net.ipv4.conf.Br0.x");
+        // Only swappiness matched a ledger entry.
+        let misses: Vec<_> = normalized
+            .into_iter()
+            .filter(|n| n != "vm.swappiness")
+            .collect();
+        let body = with_unmatched_exclude(json!({}), &given, &misses);
+        assert_eq!(
+            body["unmatched_exclude"],
+            json!(["VM/Typo", "vm.typo", "net/IPV4/conf/Br0/X", "VM/Typo"])
+        );
+    }
+
+    #[test]
     fn unmatched_exclude_extends_the_body_only_when_there_is_one() {
         // The report is the only thing `--exclude` adds to a body, and it
         // exists only when a name addressed no ledger entry: a run whose
         // exclusions all matched keeps exactly the keys the invocation
         // answers without the flag.
         let body = json!({ "count": 0, "pending": [] });
-        assert_eq!(with_unmatched_exclude(body.clone(), &[]), body);
         assert_eq!(
-            with_unmatched_exclude(body, &["vm.typo".to_string()]),
+            with_unmatched_exclude(body.clone(), &["vm/swappiness".into()], &[]),
+            body
+        );
+        assert_eq!(
+            with_unmatched_exclude(body, &["vm.typo".into()], &["vm.typo".into()]),
             json!({ "count": 0, "pending": [], "unmatched_exclude": ["vm.typo"] })
         );
     }
@@ -4676,7 +4715,7 @@ mod tests {
             // plus their own reports, added by the same wrapper.
             (
                 "exclude",
-                with_unmatched_exclude(rollback_body(0, &[], &outcome), &excluded),
+                with_unmatched_exclude(rollback_body(0, &[], &outcome), &excluded, &excluded),
             ),
         ] {
             assert_eq!(
