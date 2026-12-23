@@ -1730,13 +1730,23 @@ install_node_deps() {
 
         # Install WhatsApp Bridge dependencies if present.
         # NOTE: @whiskeysockets/baileys is fetched directly from GitHub (not npm registry),
-        # so --registry mirror does NOT help. We use a timeout to avoid hanging.
+        # so --registry mirror does NOT help. Use a timeout when available to avoid hanging.
         if [ -f "$INSTALL_DIR/scripts/whatsapp-bridge/package.json" ]; then
-            log_info "Installing WhatsApp Bridge dependencies (timeout 120s)..."
+            local -a bridge_timeout=()
+            if command -v timeout >/dev/null 2>&1; then
+                bridge_timeout=(timeout 120)
+            elif command -v gtimeout >/dev/null 2>&1; then
+                bridge_timeout=(gtimeout 120)
+            fi
+            if [ "${#bridge_timeout[@]}" -gt 0 ]; then
+                log_info "Installing WhatsApp Bridge dependencies (timeout 120s)..."
+            else
+                log_info "Installing WhatsApp Bridge dependencies (no timeout command available)..."
+            fi
             log_warn "Note: WhatsApp Bridge has a GitHub dependency (@whiskeysockets/baileys)."
             log_warn "This step may be slow or fail in environments with restricted GitHub access."
             cd "$INSTALL_DIR/scripts/whatsapp-bridge"
-            if timeout 60 npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null; then
+            if "${bridge_timeout[@]}" npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null; then
                 log_success "WhatsApp Bridge dependencies installed"
             else
                 log_warn "WhatsApp Bridge npm install timed out or failed (WhatsApp tools will not work)"
