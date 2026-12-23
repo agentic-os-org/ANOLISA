@@ -686,6 +686,71 @@ def counter_delta(values: Sequence[float | None] | None) -> float | None:
     return counter_increase(observed) if observed else None
 
 
+def counter_kpi_delta(values: Sequence[float | None] | None) -> float | None:
+    """Require two observed samples before reporting a counter increase."""
+    if values is None:
+        return None
+    observed = [value for value in values if value is not None]
+    return counter_delta(observed) if len(observed) >= 2 else None
+
+
+def process_status(
+    summary: dict[str, Any],
+    columns: dict[str, list[float | None]],
+    safety_stop: bool,
+) -> bool | None:
+    """Return liveness from the summary or every sample, else None when unrecorded."""
+    recorded = summary.get("process_survived")
+    if isinstance(recorded, bool):
+        return recorded and not safety_stop
+    alive = columns.get("process_alive")
+    observed = [value for value in alive if value is not None] if alive else []
+    if not observed:
+        return False if safety_stop else None
+    return min(observed) >= 1.0 and not safety_stop
+
+
+def counter_kpi_state(
+    delta: float | None, positive_status: str = "warning"
+) -> tuple[str, str, str]:
+    """Return the value, status, and label for a cumulative counter KPI."""
+    if delta is None:
+        return "—", "warning", "未记录"
+    return (
+        fmt_value(delta, "", 0),
+        positive_status if delta > 0 else "good",
+        "有" if delta > 0 else "无",
+    )
+
+
+def drop_delta(columns: dict[str, list[float | None]]) -> float | None:
+    """Sum drop-counter deltas, requiring both core event-drop counters."""
+    core = ("ring_buffer_dropped", "channel_dropped")
+    if not all(key in columns for key in core):
+        return None
+    deltas = [counter_kpi_delta(columns[key]) for key in core]
+    if "ffi_dropped" in columns:
+        deltas.append(counter_kpi_delta(columns["ffi_dropped"]))
+    if any(delta is None for delta in deltas):
+        return None
+    return sum(deltas)
+
+
+def loss_state(columns: dict[str, list[float | None]]) -> tuple[str, str]:
+    """Classify loss counters as missing, clean, or insufficient evidence."""
+    keys = ("eviction_count", "ring_buffer_dropped", "channel_dropped", "ffi_dropped")
+    recorded = [columns[key] for key in keys if key in columns]
+    if not recorded:
+        return "missing", "未记录连接淘汰、Ring buffer 丢弃、Channel 丢弃或 FFI 丢弃"
+    core = ("ring_buffer_dropped", "channel_dropped")
+    if all(
+        key in columns and len([value for value in columns[key] if value is not None]) >= 2
+        for key in core
+    ) and not any(value not in (None, 0.0) for values in recorded for value in values):
+        return "clean", "无丢失"
+    return "insufficient", "未检测到丢失增量，无法确认无丢失"
+
+
 def read_text_file(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
@@ -947,7 +1012,10 @@ def resource_leak_section(summary: dict[str, Any]) -> str:
         first = item.get("first")
         last = item.get("last")
         maximum = item.get("max")
-        verdict = "未增长（窗口过短）" if isinstance(slope, (int, float)) and slope <= 0 else "需关注"
+        if isinstance(slope, (int, float)):
+            verdict = "未增长（窗口过短）" if slope <= 0 else "需关注"
+        else:
+            verdict = "样本不足"
         rows.append(
             f"<tr><td>{html.escape(label)}</td>"
             f"<td>{fmt_value(first, '', 0)}</td><td>{fmt_value(last, '', 0)}</td>"
@@ -1075,13 +1143,13 @@ def render(args: argparse.Namespace) -> Path:
         for key, label, color in loss_keys
         if key in columns and any(value not in (None, 0.0) for value in columns[key])
     ]
-    loss_total = sum(counter_delta(plot.values) or 0.0 for plot in loss_series)
-    if not loss_series or loss_total <= 0:
+    if not loss_series:
+        kind, message = loss_state(columns)
+        status = "good" if kind == "clean" else "warning"
         sections.setdefault("丢失", []).append(
             '<article class="card"><h3>丢失计数</h3>'
-            f'<div class="empty"><span class="status status-good">{status_icon("good")}'
-            "<span>未记录连接淘汰、Ring buffer 丢弃、Channel 丢弃或 FFI 丢弃"
-            "</span></span></div></article>"
+            f'<div class="empty"><span class="status status-{status}">{status_icon(status)}'
+            f"<span>{html.escape(message)}</span></span></div></article>"
         )
     else:
         chart_id = "chart-loss"
@@ -1144,11 +1212,8 @@ def render(args: argparse.Namespace) -> Path:
     rss = stats(times, columns.get("rss_mb", []))
     cpu = stats(times, columns.get("cpu_pct", []))
     pending = stats(times, columns.get("pending_connection_count", []))
-    evictions = counter_delta(columns.get("eviction_count"))
-    drops = sum(
-        counter_delta(columns.get(key)) or 0.0
-        for key in ("ring_buffer_dropped", "channel_dropped", "ffi_dropped")
-    )
+    evictions = counter_kpi_delta(columns.get("eviction_count"))
+    drops = drop_delta(columns)
     duration = summary.get("measured_seconds")
     if not isinstance(duration, (int, float)):
         duration = max((time for time in times if time is not None), default=0.0)
@@ -1159,15 +1224,10 @@ def render(args: argparse.Namespace) -> Path:
     token_accuracy = report.get("token_accuracy")
     if not isinstance(token_accuracy, (int, float)):
         token_accuracy = summary.get("token_accuracy")
-    process_survived = summary.get("process_survived")
     safety_stop = (args.metrics.parent / "safety-stop.json").is_file()
     if not safety_stop:
         safety_stop = (args.metrics.parent.parent / "safety-stop.json").is_file()
-    if isinstance(process_survived, bool):
-        survived = process_survived and not safety_stop
-    else:
-        alive = columns.get("process_alive")
-        survived = (first_value(alive) == 1.0 if alive else True) and not safety_stop
+    survived = process_status(summary, columns, safety_stop)
 
     sent = report.get("sent")
     complete = report.get("complete")
@@ -1400,6 +1460,8 @@ def render(args: argparse.Namespace) -> Path:
         "</section>"
     )
 
+    eviction_value, eviction_status, eviction_label = counter_kpi_state(evictions)
+    drop_value, drop_status, drop_label = counter_kpi_state(drops, "critical")
     kpis = [
         kpi("有效 QPS", fmt_value(summary_effective_qps, "", 1), f"目标 {fmt_value(summary_input_qps, '', 1)}"),
         kpi("Token 吞吐", fmt_value(summary_tps.get("generated"), "", 1), f"tok/s · 采集 {fmt_value(summary_tps.get('captured'), '', 1)}"),
@@ -1433,28 +1495,22 @@ def render(args: argparse.Namespace) -> Path:
             fmt_value(pending["max"], "", 0),
             "连接或流",
         ),
-        kpi(
-            "淘汰次数",
-            fmt_value(evictions, "", 0),
-            "运行期间累计",
-            "warning" if (evictions or 0) > 0 else "good",
-            "有" if (evictions or 0) > 0 else "无",
-        ),
+        kpi("淘汰次数", eviction_value, "运行期间累计", eviction_status, eviction_label),
         kpi(
             "丢弃次数",
-            fmt_value(drops, "", 0),
+            drop_value,
             "Ring buffer + Channel + FFI",
-            "critical" if drops > 0 else "good",
-            "有" if drops > 0 else "无",
+            drop_status,
+            drop_label,
         ),
         kpi("事件丢弃率", drop_rate_text, summary_drop_source),
         kpi("请求丢失率", capture_loss_text, "1 - trace completeness"),
         kpi(
             "进程状态",
-            "存活" if survived else "未存活",
+            "存活" if survived is True else "未存活" if survived is False else "—",
             "未触发安全停止" if not safety_stop else "触发了安全停止",
-            "good" if survived else "critical",
-            "正常" if survived else "检查日志",
+            "good" if survived is True else "critical" if survived is False else "warning",
+            "正常" if survived is True else "检查日志" if survived is False else "未记录",
         ),
         kpi(
             "有效完整率",
