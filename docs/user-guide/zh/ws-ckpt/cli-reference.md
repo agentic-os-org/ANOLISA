@@ -23,7 +23,7 @@
 | `ws-ckpt diff -w <workspace> -f <from> [-t <to>] [--format text\|json]` | 显示文件变化；省略 `-t` 时与当前工作区比较 |
 | `ws-ckpt delete [-w <workspace>] -s <complete-id> [--force]` | 删除指定检查点 |
 | `ws-ckpt status [-w <workspace>] [--format table\|json]` | 查看工作区状态 |
-| `ws-ckpt cleanup -w <workspace> [--keep 20]` | 清理旧检查点 |
+| `ws-ckpt cleanup -w <workspace> [--keep 20] [--preview]` | 清理旧检查点，或预览将清理哪些 |
 | `ws-ckpt config [-g \| -w <workspace>] [--enable-auto-cleanup] [--auto-cleanup-keep <N\|Nd>]` | 查看/编辑配置 |
 | `ws-ckpt plugin install --runtime openclaw\|hermes` | 安装运行时插件 |
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | 卸载运行时插件 |
@@ -110,6 +110,9 @@ ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview
 # 以 JSON 格式预览回滚
 ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview --json
 
+# 预览将清理哪些检查点
+ws-ckpt cleanup -w /home/user/projects/my-project --keep 20 --preview
+
 # 清理旧检查点，保留最近 20 个
 ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
 
@@ -118,6 +121,22 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 ```
 
 如果 daemon 返回了非预期的响应，文本格式的回滚预览会以非零状态退出，并在 stderr 报错。
+
+### 预览手动清理
+
+`cleanup` 保留最新的 `--keep` 个未固定快照。它不会删除固定快照，并会跳过存储已经缺失的
+条目。创建时间相同的快照按 ID 排序。
+
+加上 `--preview` 可以只查看结果，不删除任何快照。输出包括：
+
+- 将删除的快照数量，以及其中最旧的至多 20 个 ID
+- 将保留的未固定快照数量，以及其中最旧的一个
+- 跳过的固定快照和缺失条目的数量
+
+预览只反映当时的快照。之后执行清理时会重新选择，新建、删除或新固定的快照都可能改变结果。
+
+预览需要更新 CLI 和 daemon。遇到旧版 daemon 时，命令会以非零状态退出，不删除任何快照。
+预览不涉及定期清理。
 
 ### 从快照创建独立工作区
 
@@ -274,7 +293,7 @@ CLI 不从标准输入读取操作。创建成功时，返回实际创建的快�
 每个工作区最多保留 1000 条 Guarded 快照凭据。全部名额被有效快照占用时，创建会返回
 `EvidenceCapacityReached`。清理前请先核对需要保留的快照。例如，
 `ws-ckpt cleanup -w <workspace> --keep 100` 会清理整个工作区较旧且符合条件的快照，
-其中也可能包括手动快照。定期清理默认关闭，默认间隔为 24 小时，打点频繁时可能在两次清理之间达到上限。
+其中也可能包括手动快照，可先加 `--preview` 核对。定期清理默认关闭，默认间隔为 24 小时，打点频繁时可能在两次清理之间达到上限。
 
 ### 查询大量快照
 

@@ -222,7 +222,7 @@ pub async fn ensure_index_dir(dir: &PathBuf, label: &str) -> bool {
     true
 }
 
-fn workspace_not_found(workspace: &str) -> Response {
+pub(crate) fn workspace_not_found(workspace: &str) -> Response {
     Response::Error {
         code: ErrorCode::WorkspaceNotFound,
         message: format!("workspace not found: {}", workspace),
@@ -1073,8 +1073,6 @@ pub async fn cleanup_snapshots(
     workspace: &str,
     keep: Option<u32>,
 ) -> anyhow::Result<Response> {
-    let keep = keep.unwrap_or(20) as usize;
-
     let arc = match state.resolve_workspace(workspace).await {
         Some(a) => a,
         None => return Ok(workspace_not_found(workspace)),
@@ -1096,26 +1094,11 @@ pub async fn cleanup_snapshots(
         let ws = arc.read().await;
         let snap_dir = state.index_dir(&ws_id);
 
-        // `missing` entries are skipped: their subvolume is already gone
-        // (flagged by reconcile or by a NotFound cleanup, #3053 review P2),
-        // re-selecting them would retry-and-warn on every pass forever.
-        let mut unpinned: Vec<(String, chrono::DateTime<chrono::Utc>)> = ws
-            .index
-            .snapshots
-            .iter()
-            .filter(|(_, meta)| !meta.pinned && !meta.missing)
-            .map(|(id, meta)| (id.clone(), meta.created_at))
+        let to_remove_ids: Vec<String> = crate::cleanup_plan::plan(&ws.index, keep)
+            .remove
+            .into_iter()
+            .map(|(_, id)| id.to_owned())
             .collect();
-        unpinned.sort_by_key(|(_, ts)| *ts);
-
-        let to_remove_ids: Vec<String> = if unpinned.len() > keep {
-            unpinned[..unpinned.len() - keep]
-                .iter()
-                .map(|(id, _)| id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         (to_remove_ids, snap_dir)
     };
@@ -1573,6 +1556,10 @@ mod tests {
 
             let resp = cleanup_snapshots(&fx.state, &ws_ref, None).await.unwrap();
             assert_detach_error(resp, "cleanup_snapshots", expect_dir_note);
+
+            fx.state.mark_bootstrapped();
+            let resp = crate::cleanup_plan::preview(&fx.state, &ws_ref, None).await;
+            assert_detach_error(resp, "cleanup preview", expect_dir_note);
         }
     }
 
@@ -2894,6 +2881,136 @@ mod tests {
             Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "snap-3")
         ));
+    }
+
+    /// Every path below `root` with its type, mtime and file content.
+    fn tree(root: &std::path::Path) -> Vec<(PathBuf, std::fs::FileType, i64, i64, Vec<u8>)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let content = if meta.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            if meta.is_dir() {
+                pending.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            }
+            found.push((
+                path,
+                meta.file_type(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                content,
+            ));
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    #[tokio::test]
+    async fn cleanup_preview_matches_cleanup_and_writes_nothing() {
+        for keep in [Some(0), Some(2), Some(25), Some(30), None] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_root = tmp.path().join("data");
+            let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+            let state = Arc::new(DaemonState::new(
+                test_config(),
+                backend.clone(),
+                tmp.path().join("state"),
+            ));
+            state.mark_bootstrapped();
+            let subvol = data_root.join("ws-preview");
+            std::fs::create_dir_all(&subvol).unwrap();
+            let ws_path = tmp.path().join("ws-link");
+            std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+            // 25 eligible snapshots in groups of five with equal timestamps.
+            let now = Utc::now();
+            let mut idx = SnapshotIndex::new(ws_path.clone());
+            for i in 0..25 {
+                idx.snapshots.insert(
+                    format!("snap-{i:02}"),
+                    make_snapshot_meta_at(false, now + Duration::seconds(i / 5)),
+                );
+            }
+            idx.snapshots
+                .insert("pinned".into(), make_snapshot_meta_at(true, now));
+            let mut gone = make_snapshot_meta_at(false, now);
+            gone.missing = true;
+            idx.snapshots.insert("gone".into(), gone);
+            state
+                .register_workspace("ws-preview".into(), ws_path.clone(), idx)
+                .unwrap();
+            let arc = state.get_by_wsid("ws-preview").unwrap();
+            // A cleanup would retry this save, so a preview must leave it pending.
+            arc.write().await.cleanup_index_pending_persist = true;
+
+            let files = tree(tmp.path());
+            let index = serde_json::to_value(&arc.read().await.index).unwrap();
+            let ws_ref = ws_path.to_str().unwrap();
+            let Response::CleanupPreviewOk { preview } =
+                crate::cleanup_plan::preview(&state, ws_ref, keep).await
+            else {
+                panic!("expected a preview for keep {keep:?}");
+            };
+
+            assert_eq!(backend.call_count(), 0, "preview must not reach deletion");
+            assert_eq!(tree(tmp.path()), files, "preview must not write files");
+            assert_eq!(
+                serde_json::to_value(&arc.read().await.index).unwrap(),
+                index
+            );
+            assert!(arc.read().await.cleanup_index_pending_persist);
+            assert_eq!(preview.keep, keep.unwrap_or(20));
+            assert_eq!(preview.ws_id, "ws-preview");
+            assert_eq!((preview.pinned_count, preview.missing_count), (1, 1));
+            assert_eq!(preview.remove_count + preview.retain_count, 25);
+            assert_eq!(preview.remove.len() as u64, preview.remove_count.min(20));
+            assert_eq!(preview.oldest_retained.is_none(), keep == Some(0));
+
+            let Response::CleanupOk { mut removed } =
+                cleanup_snapshots(&state, ws_ref, keep).await.unwrap()
+            else {
+                panic!("expected cleanup to succeed for keep {keep:?}");
+            };
+            removed.sort();
+            assert_eq!(removed.len() as u64, preview.remove_count);
+            // IDs follow the creation order here, so the oldest ones come first.
+            let previewed: Vec<_> = preview.remove.into_iter().map(|snap| snap.id).collect();
+            assert_eq!(previewed, removed[..previewed.len()]);
+            if let Some(oldest) = preview.oldest_retained {
+                assert!(arc.read().await.index.snapshots.contains_key(&oldest.id));
+                assert!(removed.iter().all(|id| *id < oldest.id));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_preview_does_not_set_up_storage() {
+        let fx = GuardFixture::new("ws-cold");
+        fx.add_snapshot("snap-1").await;
+        let files = tree(fx._temp.path());
+
+        let resp =
+            crate::cleanup_plan::preview(&fx.state, fx.ws_link.to_str().unwrap(), Some(0)).await;
+
+        assert!(
+            matches!(
+                &resp,
+                Response::Error { code: ErrorCode::InternalError, message }
+                    if message.contains("snapshot storage is not ready")
+            ),
+            "{resp:?}"
+        );
+        assert!(!fx.state.is_bootstrapped());
+        assert_eq!(tree(fx._temp.path()), files);
     }
 
     #[tokio::test]

@@ -24,7 +24,7 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 | `ws-ckpt diff -w <workspace> -f <from> [-t <to>] [--format text\|json]` | Show file changes; omit `-t` to compare with the current workspace |
 | `ws-ckpt delete [-w <workspace>] -s <complete-id> [--force]` | Delete a specific checkpoint |
 | `ws-ckpt status [-w <workspace>] [--format table\|json]` | Show current workspace status |
-| `ws-ckpt cleanup -w <workspace> [--keep 20]` | Remove old checkpoints |
+| `ws-ckpt cleanup -w <workspace> [--keep 20] [--preview]` | Remove old checkpoints, or show which ones would be removed |
 | `ws-ckpt config [-g \| -w <workspace>] [--enable-auto-cleanup] [--auto-cleanup-keep <N\|Nd>]` | View/edit configuration |
 | `ws-ckpt plugin install --runtime openclaw\|hermes` | Install runtime plugin |
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | Uninstall runtime plugin |
@@ -128,6 +128,9 @@ ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview
 # Preview rollback with JSON output
 ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview --json
 
+# Show which checkpoints a cleanup would remove
+ws-ckpt cleanup -w /home/user/projects/my-project --keep 20 --preview
+
 # Cleanup old checkpoints, keep last 20
 ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
 
@@ -137,6 +140,24 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 
 If the daemon returns an unexpected reply, the text rollback preview exits
 nonzero and reports the error on stderr.
+
+### Previewing a manual cleanup
+
+`cleanup` keeps the newest `--keep` unpinned snapshots. It never removes pinned
+snapshots, and skips entries whose storage is already missing. Snapshots with the
+same creation time are ordered by ID.
+
+Add `--preview` to see the result without deleting anything. The output shows:
+
+- how many snapshots would be removed, with the IDs of up to 20 of the oldest
+- how many unpinned snapshots would be kept, and the oldest of them
+- how many pinned and missing entries are skipped
+
+The preview reflects the snapshots at that moment. A later cleanup selects them
+again, so new, deleted or newly pinned snapshots can change the result.
+
+Preview needs an updated CLI and daemon. With an older daemon, the command exits
+nonzero and deletes nothing. It does not cover scheduled cleanup.
 
 ### Creating an independent workspace from a snapshot
 
@@ -326,6 +347,7 @@ A workspace can retain 1000 guarded checkpoint receipts. If all slots are occupi
 by live snapshots, creation stops with `EvidenceCapacityReached`. Review snapshots
 before deleting any. For example, `ws-ckpt cleanup -w <workspace> --keep 100`
 deletes older eligible snapshots across the workspace, including manual ones.
+Add `--preview` to check the selection first.
 Scheduled cleanup is off by default. Its default interval is 24 hours, so a busy
 workspace can fill up between runs.
 

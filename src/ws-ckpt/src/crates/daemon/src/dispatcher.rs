@@ -289,6 +289,9 @@ pub(crate) async fn dispatch_with_context(
             Err(e) => Err(e),
             Ok(()) => crate::snapshot_mgr::cleanup_snapshots(state, &workspace, keep).await,
         },
+        Request::CleanupPreview { workspace, keep } => {
+            Ok(crate::cleanup_plan::preview(state, &workspace, keep).await)
+        }
         Request::Config => Ok(handle_config(state)),
         Request::ReloadConfig => Ok(handle_reload_config(state).await),
         Request::ReloadGlobalConfig => Ok(handle_reload_global_config(state)),
@@ -743,6 +746,7 @@ async fn authorize_request(
         }
         | Request::Diff { workspace, .. }
         | Request::Cleanup { workspace, .. }
+        | Request::CleanupPreview { workspace, .. }
         | Request::ReloadWorkspacePolicy { workspace }
         | Request::GetWorkspacePolicy { workspace }
         | Request::ResetWorkspacePolicy { workspace }
@@ -4033,6 +4037,70 @@ mod tests {
                 other => panic!("expected StatusOk for uid {allowed_uid}, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_preview_requires_the_workspace_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(JoinRecordingBackend::new(temp.path()));
+        let live = backend.data_root().join("ws-abc123");
+        std::fs::create_dir_all(&live).unwrap();
+        let link = temp.path().join("ws");
+        std::os::unix::fs::symlink(&live, &link).unwrap();
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            backend,
+            temp.path().join("state"),
+        ));
+        state.mark_bootstrapped();
+        let mut index = ws_ckpt_common::SnapshotIndex::new(link.clone());
+        index.owner_uid = Some(1000);
+        state
+            .register_workspace("ws-abc123".into(), link.clone(), index)
+            .unwrap();
+        let owner = workspace_owner_uid(&state.get_by_wsid("ws-abc123").unwrap())
+            .await
+            .unwrap();
+
+        for workspace in ["ws-abc123", link.to_str().unwrap()] {
+            for uid in [0, owner, owner + 1] {
+                let request = Request::CleanupPreview {
+                    workspace: workspace.into(),
+                    keep: Some(0),
+                };
+                let response =
+                    dispatch_with_context(&state, request, DispatchContext::new(Some(uid))).await;
+                if uid == 0 || uid == owner {
+                    assert!(
+                        matches!(response, Response::CleanupPreviewOk { .. }),
+                        "{uid}: {response:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            response,
+                            Response::Error {
+                                code: ErrorCode::PermissionDenied,
+                                ..
+                            }
+                        ),
+                        "{uid}: {response:?}"
+                    );
+                }
+            }
+        }
+
+        let request = Request::CleanupPreview {
+            workspace: temp.path().join("unknown").to_str().unwrap().into(),
+            keep: None,
+        };
+        assert!(matches!(
+            dispatch(&state, request).await,
+            Response::Error {
+                code: ErrorCode::WorkspaceNotFound,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

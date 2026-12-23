@@ -906,6 +906,11 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Whether storage is set up, for read-only callers that must not start it.
+    pub(crate) fn is_bootstrapped(&self) -> bool {
+        self.bootstrapped.get().is_some()
+    }
+
     /// Seed the OnceCell after startup already called bootstrap directly.
     pub fn mark_bootstrapped(&self) {
         if self.bootstrapped.set(()).is_err() {

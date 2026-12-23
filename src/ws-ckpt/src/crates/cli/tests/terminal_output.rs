@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, escape_terminal_text, CleanupRetention, ConfigReport,
-    EffectivePolicy, ErrorCode, GlobalPolicySnapshot, GuardedRollbackEvidenceV2,
+    decode_payload, encode_frame, escape_terminal_text, CleanupPreview, CleanupRetention,
+    ConfigReport, EffectivePolicy, ErrorCode, GlobalPolicySnapshot, GuardedRollbackEvidenceV2,
     GuardedRollbackOutcomeV2, GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response,
-    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy, WorkspaceTreeNode,
-    GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
+    SnapshotRef, StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy,
+    WorkspaceTreeNode, GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
 struct SocketDir(PathBuf);
@@ -469,6 +469,140 @@ fn rollback_preview_requires_a_preview_reply() {
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("unexpected response type while reading rollback preview"));
+}
+
+const CLEANUP_PREVIEW: [&str; 6] = ["cleanup", "-w", "ws-abc123", "--keep", "2", "--preview"];
+
+#[test]
+fn cleanup_preview_lists_a_bounded_selection() {
+    let snapshot = |id: &str, secs| SnapshotRef {
+        id: id.into(),
+        created_at: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+    };
+    // Shown in local time, like `list`.
+    let time = |secs| {
+        chrono::DateTime::from_timestamp(secs, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+    };
+    let preview = CleanupPreview {
+        ws_id: "ws-abc123".into(),
+        keep: 2,
+        remove_count: 31,
+        remove: vec![snapshot("old\x1b[2J", 0), snapshot("s2", 60)],
+        retain_count: 2,
+        oldest_retained: Some(snapshot("s3", 120)),
+        pinned_count: 1,
+        missing_count: 4,
+    };
+    let output = run_cli(
+        &SocketDir::new(),
+        &CLEANUP_PREVIEW,
+        vec![Response::CleanupPreviewOk { preview }],
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for line in [
+        "no snapshots deleted".to_string(),
+        "Would remove 31 snapshot(s)".into(),
+        format!("  - old\\u{{1b}}[2J  {}", time(0)),
+        format!("  - s2  {}", time(60)),
+        "  ... and 29 newer snapshot(s)".into(),
+        "Would keep 2 unpinned snapshot(s) (--keep 2)".into(),
+        format!("  oldest kept: s3  {}", time(120)),
+        "Skipped: 1 pinned (always kept), 4 missing".into(),
+        "Cleanup selects them again when it runs.".into(),
+    ] {
+        assert!(stdout.contains(&line), "{line:?} not in {stdout}");
+    }
+
+    let empty = CleanupPreview {
+        ws_id: "ws-abc123".into(),
+        keep: 2,
+        remove_count: 0,
+        remove: vec![],
+        retain_count: 0,
+        oldest_retained: None,
+        pinned_count: 0,
+        missing_count: 0,
+    };
+    let output = run_cli(
+        &SocketDir::new(),
+        &CLEANUP_PREVIEW,
+        vec![Response::CleanupPreviewOk { preview: empty }],
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Would remove 0 snapshot(s)"), "{stdout}");
+    assert!(
+        !stdout.contains("newer") && !stdout.contains("oldest"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn cleanup_preview_requires_a_preview_reply() {
+    for (reply, expected) in [
+        (
+            Response::CleanupOk {
+                removed: vec!["s1".into()],
+            },
+            "unexpected response type while reading cleanup preview",
+        ),
+        (
+            Response::Error {
+                code: ErrorCode::WorkspaceNotFound,
+                message: "workspace not found: ws-abc123".into(),
+            },
+            "Cleanup preview failed [WorkspaceNotFound]",
+        ),
+    ] {
+        let output = run_cli_with_input(&SocketDir::new(), &CLEANUP_PREVIEW, vec![reply], None);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
+fn cleanup_preview_never_falls_back_to_cleanup() {
+    // An older daemon cannot decode the request and closes the connection.
+    let socket_dir = SocketDir::new();
+    let socket = socket_dir.0.join("ckpt.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut len = [0; 4];
+        stream.read_exact(&mut len).unwrap();
+        let mut payload = vec![0; u32::from_le_bytes(len) as usize];
+        stream.read_exact(&mut payload).unwrap();
+        drop(stream);
+        (decode_payload::<Request>(&payload).unwrap(), listener)
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+        .env("WS_CKPT_SOCKET", &socket)
+        .args(CLEANUP_PREVIEW)
+        .output()
+        .unwrap();
+
+    let (request, listener) = daemon.join().unwrap();
+    assert!(matches!(
+        request,
+        Request::CleanupPreview { workspace, keep: Some(2) } if workspace == "ws-abc123"
+    ));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the CLI must not send a second request"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no snapshot was deleted") && stderr.contains("too old"),
+        "{stderr}"
+    );
 }
 
 #[test]
