@@ -206,6 +206,8 @@ def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path, r
         b"\xff",
         b'{"example-1":',
         b'{"example-1":{"resolved":1}}',
+        b'{"example-1":{"resolved":false,"resolved":true}}',
+        b'{"example-1":{"resolved":true},"example-1":{"resolved":false}}',
         b'{"other":{"resolved":true}}',
         b'{"example-1":{"resolved":"false"}}',
         b'{"example-1":null}',

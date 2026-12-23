@@ -173,6 +173,14 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
         )
 
 
+def _unique_report_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous instance IDs and verdicts before json drops an earlier value."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in completed report")
+    return fields
+
+
 def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict]) -> None:
     """Verify both the verdict and the patch before SWE-bench skips an instance."""
     from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
@@ -200,8 +208,8 @@ def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[s
         try:
             if not stat.S_ISREG(report_info.st_mode) or not directory.resolve().is_relative_to(logs.resolve()):
                 raise PredictionInputError(report_error)
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            report = json.loads(report_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_report_fields)
+        except (OSError, ValueError, RecursionError) as exc:
             raise PredictionInputError(report_error) from exc
         verdict = report.get(instance) if isinstance(report, dict) else None
         if not isinstance(verdict, dict) or not isinstance(verdict.get("resolved"), bool):
