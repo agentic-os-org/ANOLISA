@@ -875,9 +875,20 @@ A running QwenPaw hot-loads the plugin; otherwise start QwenPaw. Schema compress
 
 New installations carry a `.tokenless-owner` marker. On upgrade, the installer preserves the complete old directory under `<working dir>/plugins/.anolisa-tokenless-backup.<random>/tokenless` and prints its location; extra user files remain in that backup and are not copied into the new bundle. If the three bundle files already match, the directory and extra files remain untouched; no dependencies are reinstalled on this path. An older installation without the marker, or a foreign directory, is left unchanged when its files differ. To explicitly replace such a directory while retaining it as a backup, set `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1` for the install command. A destination symlink or regular file is always refused. If publication fails, the installer attempts to restore the previous directory and reports the backup location if another path prevents restoration. Preserve anything needed before uninstalling.
 
-An unmarked legacy directory with different files also stops `make setup` at
-the adapter-install step. Move it aside or use the backup-preserving override
-above after inspecting its contents. Frozen QwenPaw desktop builds have not
+When upgrading from 0.9.10 or earlier, an unmarked directory with different
+files stops `make setup` at the QwenPaw step with `ownership is unverified`.
+Check the path and contents. If you originally used the bundled Tokenless
+script, retry just this step once from `src/tokenless` with the same install
+settings. For a default installation, run
+
+```bash
+ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install
+```
+
+Note the backup path and restart QwenPaw to load the new plugin. If you used
+`anolisa adapter enable tokenless qwenpaw`, keep using that command for upgrades.
+
+Frozen QwenPaw desktop builds have not
 been validated: versions that install dependencies inside the temporary profile
 could lose them when that profile is removed.
 

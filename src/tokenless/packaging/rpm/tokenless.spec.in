@@ -423,7 +423,13 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Sat Dec 19 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Wed Dec 23 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Preserve pytest skip reasons and tool descriptions within their limits
+- Keep Hermes JSON valid and preserve native shell and MCP results
+- Back up QwenPaw plugins on upgrade and protect local files on removal
+- Handle long Claude Code and Codex marketplace listings
+
+* Sat Dec 19 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.10-1
 - Compact Git status, history, large patches and Vitest logs
 - Preserve duplicate JSON keys and exact numeric constraints
 - Support DSH 0.3 profiles and retain host error status
