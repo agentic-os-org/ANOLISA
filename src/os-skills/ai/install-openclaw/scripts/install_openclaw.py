@@ -739,12 +739,27 @@ def validate_dingtalk_policy(value, flag):
     return normalized
 
 
+def clean_dingtalk_credential(value, flag):
+    """Trim a DingTalk credential; reject whitespace-only or control-character input.
+
+    The value is never echoed, since it may be the client secret.
+    """
+    normalized = value.strip()
+    if not normalized:
+        raise SystemExit(f"Invalid value for {flag}: must not be empty or whitespace-only.")
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+        raise SystemExit(f"Invalid value for {flag}: must not contain control characters.")
+    return normalized
+
+
 def build_dingtalk_channel(args):
+    client_id = clean_dingtalk_credential(args.dingtalk_client_id, "--dingtalk-client-id")
+    robot_code = args.dingtalk_robot_code.strip()
     return {
         "enabled": True,
-        "clientId": args.dingtalk_client_id,
-        "clientSecret": args.dingtalk_client_secret,
-        "robotCode": args.dingtalk_robot_code or args.dingtalk_client_id,
+        "clientId": client_id,
+        "clientSecret": clean_dingtalk_credential(args.dingtalk_client_secret, "--dingtalk-client-secret"),
+        "robotCode": clean_dingtalk_credential(robot_code, "--dingtalk-robot-code") if robot_code else client_id,
         "dmPolicy": validate_dingtalk_policy(args.dingtalk_dm_policy, "--dingtalk-dm-policy"),
         "groupPolicy": validate_dingtalk_policy(args.dingtalk_group_policy, "--dingtalk-group-policy"),
         "messageType": validate_dingtalk_policy(args.dingtalk_message_type, "--dingtalk-message-type"),
