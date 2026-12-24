@@ -21,6 +21,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from math import floor, isfinite
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,20 @@ def parse_time_value(value: str) -> int:
     fraction = _ISO_SUBMICROSECONDS.match(normalized)
     remainder_ns = int(fraction[1].ljust(3, "0")) if fraction else 0
     return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000 + remainder_ns
+
+
+def _read_unique_json(path: Path, *, kind: str, encoding: str = "utf-8") -> object:
+    """Detect repeated fields before the JSON decoder discards earlier values."""
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ExtractionError(f"{path}: duplicate {kind} field {key!r}")
+            fields[key] = value
+        return fields
+
+    return json.loads(path.read_text(encoding=encoding), object_pairs_hook=unique_fields)
 
 
 def parse_json_column(raw: str | None) -> list[Any]:

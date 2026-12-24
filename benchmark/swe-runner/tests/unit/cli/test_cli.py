@@ -780,6 +780,37 @@ def test_analyze_traces_dry_run_rejects_invalid_and_end_only_windows(tmp_path):
     assert "--end requires --start or --run-metadata" in end_only.output
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    ("bindings", "field"),
+    [
+        ('"session_ids":{"case":"first"},"session_ids":{"case":"second"}', "session_ids"),
+        (r'"session_ids":{"case":"first","c\u0061se":"second"}', "case"),
+    ],
+)
+def test_analyze_traces_rejects_duplicate_metadata_before_collection(
+    tmp_path: Path, bindings: str, field: str, dry_run: bool
+) -> None:
+    metadata = tmp_path / "run_metadata.json"
+    metadata.write_text('{"started_at_ns":1,"ended_at_ns":2,' + bindings + "}", encoding="utf-8-sig")
+    output = tmp_path / "out"
+    summary = output / "analyze-traces" / "trace_summary.csv"
+    summary.parent.mkdir(parents=True)
+    summary.write_bytes(b"previous report\n")
+    args = ["analyze-traces", "--run-metadata", str(metadata), "--output", str(output)]
+    if dry_run:
+        args.append("--dry-run")
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1
+    message = result.output.replace("\n", "")
+    assert str(metadata) in message
+    assert f"duplicate run metadata field {field!r}" in message
+    assert list(summary.parent.iterdir()) == [summary]
+    assert summary.read_bytes() == b"previous report\n"
+
+
 def test_analyze_traces_dry_run_rejects_malformed_metadata_without_output_dirs(tmp_path):
     metadata_path = tmp_path / "run_metadata.json"
     metadata_path.write_text("{not valid json", encoding="utf-8")
