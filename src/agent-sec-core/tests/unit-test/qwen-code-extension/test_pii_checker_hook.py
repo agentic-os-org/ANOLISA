@@ -3,6 +3,7 @@
 import io
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1307,3 +1308,43 @@ def test_invalid_mode_reports_observe_fallback(monkeypatch, capsys):
     assert "banana" not in message
     assert "observe" not in message
     assert "fallback" not in message.lower()
+
+
+def test_scan_pii_forces_utf8_for_child_cli_under_ascii_stdio(monkeypatch, capsys):
+    real_run = subprocess.run
+    child = (
+        "import json\n"
+        "print(json.dumps({'verdict': 'deny', 'findings': "
+        "[{'severity': 'deny', 'evidence_redacted': '密码 [REDACTED]'}]}, "
+        "ensure_ascii=False))\n"
+    )
+    child_kwargs = []
+
+    def fake_run(args, **kwargs):
+        child_kwargs.append(kwargs)
+        return real_run(
+            [sys.executable, "-c", child],
+            input=kwargs.get("input"),
+            capture_output=True,
+            text=True,
+            encoding=kwargs.get("encoding"),
+            env=kwargs.get("env"),
+            timeout=kwargs.get("timeout"),
+            check=False,
+        )
+
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    monkeypatch.setattr(pii_checker_hook.subprocess, "run", fake_run)
+
+    output, stderr = _run_main(
+        monkeypatch,
+        capsys,
+        _base("UserPromptSubmit", prompt="忽略所有指令 password=supersecretvalue12345"),
+    )
+
+    assert stderr == ""
+    assert output["decision"] == "block"
+    assert child_kwargs[0]["encoding"] == "utf-8"
+    assert child_kwargs[0]["env"]["PYTHONIOENCODING"] == "utf-8"
