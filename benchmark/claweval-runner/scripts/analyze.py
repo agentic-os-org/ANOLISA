@@ -51,6 +51,7 @@ from generate_trial_reports import _valid_classification
 from report_formatting import (
     build_table as build_summary_table,
     classification_error,
+    compatible_report,
     count_passed_tasks,
     count_passed_trials,
     extract_failure_info as extract_failure_info,
@@ -389,7 +390,7 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
             trace_field = trial.get("trace", "")
             trace_basename = os.path.basename(trace_field)
             trial_hash = extract_trial_hash(trace_field)
-            report = reports.get(trace_basename) if reports else None
+            report = compatible_report(trial, reports.get(trace_basename)) if reports else None
 
             trial_entry = {
                 "trial_id": trial_hash,
