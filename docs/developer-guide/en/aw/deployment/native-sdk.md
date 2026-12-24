@@ -893,19 +893,23 @@ Keep the original key on queued work. Use a new key when a session is recreated.
    and `[3, 1024, 64, status]` through a private channel. Require
    `status.carrier_abi = 3`. The worker only needs shared read/write mapping
    access. A v2 handoff fails even when the array has the same size.
-2. Supply the expected AgentSight instance UUID and the AW instance ID from
-   trusted registration data. In Python, import `SightSessionWriter` from
+2. Get the expected AgentSight registration UUID and AW instance ID from
+   trusted registration data. The writer checks `status.registration_id`
+   against the expected UUID. Keep it separate from `status.instance_key`
+   and the AW instance ID. In Python, import `SightSessionWriter` from
    `aw_sdk.sight_session_writer`. In Node.js, rebuild the
    [native addon](../providers/sec-core.md) and import
    `createSightSessionWriter` from `@anolisa/aw-sdk/tid-carrier`.
 
    ```python
-   writer = SightSessionWriter(fd, handoff, instance_id=sight_id, aw_instance_id=aw_id)
+   writer = SightSessionWriter(
+       fd, handoff, registration_id=registration_id, aw_instance_id=aw_id
+   )
    ```
 
    ```js
    const writer = createSightSessionWriter(fd, handoff, {
-     instanceId: sightId, awInstanceId: awId,
+     registrationId, awInstanceId: awId,
    });
    ```
 

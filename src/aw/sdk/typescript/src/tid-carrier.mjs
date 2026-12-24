@@ -328,11 +328,11 @@ export function createSightSessionWriter(fd, handoff, binding) {
       handoff[0] !== 3 || handoff[1] !== 1024 || handoff[2] !== 64 ||
       handoff[3]?.carrier_abi !== 3)
     throw new AwError("tid_carrier_invalid_abi");
-  const { instanceId, awInstanceId } = binding ?? {};
-  if (typeof instanceId !== "string" ||
-      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(instanceId) ||
-      instanceId === "00000000-0000-0000-0000-000000000000" ||
-      handoff[3].instance_id !== instanceId ||
+  const { registrationId, awInstanceId } = binding ?? {};
+  if (typeof registrationId !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(registrationId) ||
+      registrationId === "00000000-0000-0000-0000-000000000000" ||
+      handoff[3].registration_id !== registrationId ||
       typeof awInstanceId !== "string" || !awInstanceId.trim())
     throw new AwError("tid_carrier_binding_mismatch");
   const { sightV3 } = addon();

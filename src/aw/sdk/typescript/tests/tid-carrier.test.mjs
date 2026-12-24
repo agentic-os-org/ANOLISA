@@ -294,9 +294,14 @@ if (!isMainThread) {
       const tid = nativeTid();
       writeFileSync(file, Buffer.alloc(1024 * 64), { mode: 0o600 });
       const fd = openSync(file, "r+");
-      const instanceId = "00000000-0000-4000-8000-000000000010";
-      const binding = { instanceId, awInstanceId: "root" };
-      const status = { instance_id: instanceId, carrier_abi: 3 };
+      const registrationId = "00000000-0000-4000-8000-000000000010";
+      const binding = { registrationId, awInstanceId: "root" };
+      const status = {
+        registration_id: registrationId,
+        instance_key: "00000000-0000-4000-8000-000000000020",
+        coverage_ready: false,
+        carrier_abi: 3,
+      };
       const handoff = [3, 1024, 64, status];
       let write, other;
       try {
@@ -310,9 +315,16 @@ if (!isMainThread) {
           assert.throws(() => createSightSessionWriter(fd, [...row, status], binding), { code: "tid_carrier_invalid_abi" });
         const old = [3, 1024, 64, { ...status, carrier_abi: 2 }];
         assert.throws(() => createSightSessionWriter(fd, old, binding), { code: "tid_carrier_invalid_abi" });
-        for (const delta of [{ instanceId: instanceId.slice(0, -1) + "1" }, { awInstanceId: " " }])
+        for (const delta of [{ registrationId: status.instance_key }, { awInstanceId: " " }])
           assert.throws(() => createSightSessionWriter(fd, handoff, { ...binding, ...delta }),
             { code: "tid_carrier_binding_mismatch" });
+        for (const invalid of [
+          { carrier_abi: 3, instance_id: registrationId },
+          { ...status, registration_id: status.instance_key, instance_id: registrationId },
+        ]) {
+          assert.throws(() => createSightSessionWriter(fd, [3, 1024, 64, invalid], binding),
+            { code: "tid_carrier_binding_mismatch" });
+        }
         write = createSightSessionWriter(fd, handoff, binding);
         t.after(write.close);
         other = createSightSessionWriter(fd, handoff, binding);

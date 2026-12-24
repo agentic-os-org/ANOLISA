@@ -66,7 +66,7 @@ export interface SessionKeyIdentity {
 
 /** Bind the authenticated AgentSight v3 table to one AW instance. */
 export function createSightSessionWriter(fd: number, handoff: unknown, binding: {
-  instanceId: string;
+  registrationId: string;
   awInstanceId: string;
   /** Allow a private 0600 file for ABI tests only. */
   testFile?: boolean;
