@@ -639,6 +639,14 @@ git commit -m "Initial kernel module"
 ./scripts/build-kernel.sh install upstream
 ```
 
+**test-module.sh 用法：**
+```bash
+sudo ./scripts/test-module.sh hello_module
+sudo ./scripts/test-module.sh param_module 'greeting=Hello World' repeat_count=3
+```
+
+脚本会在加载模块前拒绝非法模块名，并按原样输出传入的名称（包括反斜杠转义），不会把名称中的 `\c`、`\n`、`\033` 当作终端控制序列解释；模块文件路径缺失时也会完整输出路径。
+
 ---
 
 ## Documentation

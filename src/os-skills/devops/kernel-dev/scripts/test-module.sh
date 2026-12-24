@@ -13,10 +13,19 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
+# Print colored diagnostics without interpreting backslash escapes in values.
+print_colored() {
+    printf '%b%s%b\n' "$1" "$2" "$NC"
+}
+
+print_status() {
+    printf '%b%s%b %s\n' "$1" "$2" "$NC" "$3"
+}
+
 # Parse arguments
 MODULE_NAME="${1:?Usage: $0 <module_name> [module_params...]}"
 if [[ ! "$MODULE_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
-    echo -e "${RED}✗ Invalid module name: $MODULE_NAME${NC}" >&2
+    print_colored "$RED" "✗ Invalid module name: $MODULE_NAME" >&2
     exit 1
 fi
 # Kbuild normalizes dashes in loaded names, but the .ko filename keeps them.
@@ -74,7 +83,7 @@ echo ""
 
 # Check if module file exists
 if [ ! -f "$MODULE_FILE" ]; then
-    echo -e "${RED}✗ Module file not found: $MODULE_FILE${NC}"
+    print_colored "$RED" "✗ Module file not found: $MODULE_FILE"
     echo "Please compile the module first: make"
     exit 1
 fi
@@ -101,7 +110,7 @@ query_lsmod() {
     local lsmod_rc=0
     LSMOD_OUTPUT="$(lsmod)" || lsmod_rc=$?
     if [ "$lsmod_rc" -ne 0 ]; then
-        echo -e "${RED}✗${NC} Failed to query loaded modules (lsmod exited with status $lsmod_rc)" >&2
+        print_status "$RED" "✗" "Failed to query loaded modules (lsmod exited with status $lsmod_rc)" >&2
         exit 1
     fi
 }
@@ -116,13 +125,13 @@ query_lsmod
 if is_module_loaded; then
     echo -e "${YELLOW}⚠${NC} Module is already loaded, unloading..."
     if ! rmmod "$MODULE_NAME"; then
-        echo -e "${RED}✗${NC} Failed to unload existing module: $MODULE_NAME" >&2
+        print_status "$RED" "✗" "Failed to unload existing module: $MODULE_NAME" >&2
         exit 1
     fi
     sleep 1
     query_lsmod
     if is_module_loaded; then
-        echo -e "${RED}✗${NC} Module is still loaded after unload attempt: $MODULE_NAME" >&2
+        print_status "$RED" "✗" "Module is still loaded after unload attempt: $MODULE_NAME" >&2
         exit 1
     fi
 fi
@@ -158,10 +167,10 @@ DEVICE_FILE="/dev/${MODULE_NAME}"
 PROC_FILE="/proc/${MODULE_NAME}"
 
 if [ -c "$DEVICE_FILE" ]; then
-    echo -e "${GREEN}✓${NC} Character device found: $DEVICE_FILE"
+    print_status "$GREEN" "✓" "Character device found: $DEVICE_FILE"
     ls -l "$DEVICE_FILE"
 elif [ -f "$PROC_FILE" ]; then
-    echo -e "${GREEN}✓${NC} Proc entry found: $PROC_FILE"
+    print_status "$GREEN" "✓" "Proc entry found: $PROC_FILE"
     ls -l "$PROC_FILE"
 else
     echo -e "${YELLOW}ℹ${NC} No device or proc entry (this may be normal)"
@@ -206,4 +215,4 @@ echo "========================================"
 echo -e "  ${GREEN}Test Complete!${NC}"
 echo "========================================"
 echo ""
-echo -e "${GREEN}✓${NC} All tests passed for $MODULE_NAME"
+print_status "$GREEN" "✓" "All tests passed for $MODULE_NAME"
