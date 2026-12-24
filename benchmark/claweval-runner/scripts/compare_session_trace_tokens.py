@@ -245,7 +245,8 @@ def main():
     for option, value in (("--root", args.root), ("--run", args.run), ("--csv", args.csv)):
         if value is not None and (not value.strip() or "\0" in value):
             ap.error(f"{option} requires a non-blank path without NUL bytes")
-    if args.csv and args.csv.endswith(("/", "\\")):
+    # Path.resolve() would turn "report.csv/." into "report.csv".
+    if args.csv and (args.csv.endswith(("/", "\\")) or os.path.basename(args.csv) in (".", "..")):
         ap.error("--csv must name a file")
     try:
         root = Path(args.root).resolve()
