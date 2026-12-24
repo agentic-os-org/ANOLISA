@@ -43,6 +43,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -576,6 +577,55 @@ def build_structured_data(
     }
 
 
+def _cleanup_export_dir(path: Path) -> None:
+    """Report leftover files without changing the export or recovery result."""
+    try:
+        shutil.rmtree(path)
+    except OSError as error:
+        print(f"Warning: could not clean up {path}: {error}", file=sys.stderr)
+
+
+def _publish_aggregates(stage: Path, targets: list[Path]) -> None:
+    """Replace completed files, undoing earlier replacements on I/O errors."""
+    backup = Path(tempfile.mkdtemp(prefix=".report-backup-", dir=stage.parent))
+    saved = {}
+    published = []
+    failures = []
+    try:
+        # The last replacement either fails without changing its destination
+        # or completes the set. This also keeps the optional summary copy out
+        # of the backup reads. Only the prechecked reports need saving.
+        for target in targets[:-1]:
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                continue
+            saved[target] = backup / target.name
+            shutil.copy2(target, saved[target], follow_symlinks=False)
+
+        for target in targets:
+            (stage / target.name).replace(target)
+            published.append(target)
+    except OSError as error:
+        for target in reversed(published):
+            try:
+                if target in saved:
+                    saved[target].replace(target)
+                else:
+                    target.unlink(missing_ok=True)
+            except OSError as restore_error:
+                failures.append(f"{target.name}: {restore_error}")
+        if failures:
+            raise OSError(
+                f"{error}. Rollback failed for {', '.join(failures)}. "
+                f"Backups retained at {backup}"
+            ) from error
+        raise
+    finally:
+        if not failures:
+            _cleanup_export_dir(backup)
+
+
 # ── Main orchestration ──────────────────────────────────────────────────────
 
 def main():
@@ -700,12 +750,13 @@ Examples:
                 "Choose a fresh --output-dir."
             )
 
-    # These three files are opened in place. Check all of them before
-    # generating trial reports or truncating any part of a previous export.
+    # Check all destinations before generating any trial reports.
     txt_path = Path(output_dir) / "summary.txt"
     csv_path = Path(output_dir) / "summary.csv"
     json_path = Path(output_dir) / "report.json"
-    for target in (txt_path, csv_path, json_path):
+    targets = [txt_path, csv_path, json_path]
+    modes = {}
+    for target in targets:
         try:
             info = target.lstat()
         except FileNotFoundError:
@@ -717,6 +768,15 @@ Examples:
                 f"Error: expected a regular file without links at {target}. "
                 "Choose a fresh --output-dir."
             )
+
+        if not os.access(target, os.W_OK):
+            sys.exit(f"Error: cannot write {target}. Choose a fresh --output-dir.")
+        modes[target] = info.st_mode & 0o777
+
+    if summary_bytes is not None and batch_summary_dst.is_dir():
+        sys.exit(
+            f"Error: expected a file at {batch_summary_dst}. Choose a fresh --output-dir."
+        )
 
     report_dir = Path(output_dir) / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -761,28 +821,35 @@ Examples:
         data, reports, trace_name, verified_time=verified_time, totals=totals
     )
 
-    # Save all formats
-    with open(txt_path, "w", encoding="utf-8") as f:
-        f.write(summary_text)
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        f.write(summary_csv)
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(structured, f, indent=2, ensure_ascii=False)
-
-    # The output base can be the parent of the trace directory.
-    if summary_bytes is not None and (
-        not batch_summary_dst.exists()
-        or not batch_summary_src.samefile(batch_summary_dst)
-    ):
-        # A resumed run can replace the source while the judge is running.
-        stream = tempfile.NamedTemporaryFile(dir=output_dir, delete=False)
-        temporary = Path(stream.name)
+    # Finish every write (including buffered close) before replacing any
+    # aggregate. Each rename publishes one complete file on the same filesystem.
+    try:
+        stage = Path(tempfile.mkdtemp(dir=output_dir))
         try:
-            with stream:
-                stream.write(summary_bytes)
-            temporary.replace(batch_summary_dst)
+            (stage / txt_path.name).write_text(summary_text, encoding="utf-8")
+            (stage / csv_path.name).write_text(
+                summary_csv, encoding="utf-8", newline=""
+            )
+            with (stage / json_path.name).open("w", encoding="utf-8") as stream:
+                json.dump(structured, stream, indent=2, ensure_ascii=False)
+
+            # Keep in-place inputs untouched. Copy the verified bytes even
+            # when a resume has changed the source since we read it.
+            if summary_bytes is not None and (
+                not batch_summary_dst.exists()
+                or not batch_summary_src.samefile(batch_summary_dst)
+            ):
+                (stage / batch_summary_dst.name).write_bytes(summary_bytes)
+                targets.append(batch_summary_dst)
+                modes[batch_summary_dst] = 0o600
+
+            for target, mode in modes.items():
+                (stage / target.name).chmod(mode)
+            _publish_aggregates(stage, targets)
         finally:
-            temporary.unlink(missing_ok=True)
+            _cleanup_export_dir(stage)
+    except (OSError, ValueError) as error:
+        sys.exit(f"Error: cannot export batch reports to {output_dir}: {error}")
 
     print(f"\nResults saved to: {output_dir}/")
     print(f"  Summary:  {txt_path}")

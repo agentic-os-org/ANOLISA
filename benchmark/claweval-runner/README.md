@@ -1066,6 +1066,17 @@ hard links. A symbolic link or a directory at any of these paths also
 stops analysis before it writes reports. Choose a fresh `--output-dir`
 to keep linked files intact.
 
+The analyzer finishes writing the three aggregate reports and any copy
+of `batch_summary.json` before replacing previous files. Allow space for
+the new files and backups of reports that might need restoring. A write
+or backup error leaves the previous aggregates intact. If a replacement
+fails, the analyzer restores earlier files and removes newly created ones.
+If recovery fails, check the affected filenames and backup directory in
+the error message before trying again. A cleanup warning identifies a
+temporary directory to inspect and leaves the export status unchanged.
+Each replacement is atomic per file. After a process crash, rerun the
+export to refresh the whole set.
+
 When the summary specifies `trials_per_task` as N, the analyzer checks
 `pass_at_N`, `pass_hat_N` and `mean_pass_at_1` against the range allowed
 by the recorded trials. A missing or null verdict leaves that attempt

@@ -325,6 +325,207 @@ def test_analysis_checks_all_summary_targets_before_writing(
         assert target.samefile(source)
 
 
+@pytest.mark.parametrize("existing", [True, False])
+def test_analysis_keeps_all_outputs_on_late_encoding_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    # A task without trials or aggregates appears only in report.json.
+    source = batch / "batch_results.json"
+    source.write_bytes(b'[{"task_id":"T01","task_name":"half\\ud800","trials":[]}]')
+    (batch / "batch_summary.json").write_bytes(b'{"tasks":1}')
+    target = tmp_path / "out" / batch.name
+    (target / "reports").mkdir(parents=True)
+    if existing:
+        for name in ("summary.txt", "summary.csv", "report.json", "batch_summary.json"):
+            (target / name).write_bytes(b"previous")
+    saved = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(target.parent)]
+    )
+
+    with pytest.raises(SystemExit, match="UTF-8|utf-8"):
+        module.main()
+
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == saved
+    assert [p.name for p in target.iterdir() if p.is_dir()] == ["reports"]
+
+
+def test_analysis_preserves_failed_write_and_existing_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    reports = [batch / name for name in ("summary.txt", "summary.csv", "report.json")]
+    for path in reports:
+        path.write_bytes(b"previous")
+        path.chmod(0o640)
+    modes = [path.stat().st_mode for path in reports]
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(tmp_path)]
+    )
+
+    def fail_dump(data, stream, **kwargs):
+        stream.write("{")
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.json, "dump", fail_dump)
+        with pytest.raises(SystemExit, match="disk full"):
+            module.main()
+    assert all(path.read_bytes() == b"previous" for path in reports)
+
+    module.main()
+    assert all(path.read_bytes() != b"previous" for path in reports)
+    assert [path.stat().st_mode for path in reports] == modes
+    assert json.loads(reports[-1].read_bytes())["tasks"] == []
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("fail_at", [2, 4])
+def test_analysis_undoes_partial_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool, fail_at: int
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    (batch / "batch_summary.json").write_bytes(b'{"tasks":0}')
+    target = tmp_path / "out" / batch.name
+    (target / "reports").mkdir(parents=True)
+    names = ("summary.txt", "summary.csv", "report.json", "batch_summary.json")
+    if existing:
+        for name in names:
+            (target / name).write_bytes(f"previous {name}".encode())
+            (target / name).chmod(0o640)
+
+    def snapshot():
+        return {
+            p: (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+            for p in tmp_path.rglob("*")
+        }
+
+    before = snapshot()
+    replace = Path.replace
+
+    def fail_publish(src, dest):
+        if dest == target / names[fail_at - 1]:
+            raise OSError(errno.ENOSPC, "publication failed")
+        return replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", fail_publish)
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(target.parent)]
+    )
+    with pytest.raises(SystemExit, match="publication failed"):
+        module.main()
+    assert snapshot() == before
+
+
+def test_analysis_keeps_backups_and_continues_after_restore_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    (batch / "batch_summary.json").write_bytes(b'{"tasks":0}')
+    target = tmp_path / "out" / batch.name
+    target.mkdir(parents=True)
+    for name in ("summary.txt", "summary.csv", "batch_summary.json"):
+        (target / name).write_bytes(b"previous")
+    replace = Path.replace
+
+    def fail_publish_and_restore(src, dest):
+        if dest == target / "batch_summary.json":
+            raise OSError(errno.ENOSPC, "publication failed")
+        if dest == target / "summary.csv" and src.read_bytes() == b"previous":
+            raise OSError(errno.EIO, "restore failed")
+        return replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", fail_publish_and_restore)
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(target.parent)]
+    )
+    with pytest.raises(SystemExit, match="publication failed") as error:
+        module.main()
+
+    message = str(error.value)
+    assert "restore failed" in message and "summary.csv" in message
+    assert (target / "summary.txt").read_bytes() == b"previous"
+    assert (target / "batch_summary.json").read_bytes() == b"previous"
+    assert not (target / "report.json").exists()
+    (backup,) = target.glob("*/summary.csv")
+    assert backup.read_bytes() == b"previous"
+    assert str(backup.parent) in message
+
+
+@pytest.mark.parametrize("fail_publish", [False, True])
+@pytest.mark.parametrize("directory", ["stage", "backup"])
+def test_analysis_cleanup_warning_preserves_export_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fail_publish: bool,
+    directory: str,
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    previous = batch / "summary.txt"
+    previous.write_bytes(b"previous")
+    replace = Path.replace
+    rmtree = module.shutil.rmtree
+    leftovers = []
+
+    def fail_cleanup(path, *args, **kwargs):
+        path = Path(path)
+        is_backup = path.name.startswith(".report-backup-")
+        if path.parent == batch and is_backup == (directory == "backup"):
+            leftovers.append(path)
+            raise OSError(errno.EACCES, "cleanup denied")
+        return rmtree(path, *args, **kwargs)
+
+    def publish(src, dest):
+        if fail_publish and dest == batch / "summary.csv":
+            raise OSError(errno.ENOSPC, "publication failed")
+        return replace(src, dest)
+
+    monkeypatch.setattr(module.shutil, "rmtree", fail_cleanup)
+    monkeypatch.setattr(Path, "replace", publish)
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(tmp_path)]
+    )
+    if fail_publish:
+        with pytest.raises(SystemExit, match="publication failed"):
+            module.main()
+        assert previous.read_bytes() == b"previous"
+        assert not (batch / "summary.csv").exists()
+    else:
+        module.main()
+        assert previous.read_bytes() != b"previous"
+        assert json.loads((batch / "report.json").read_bytes())["tasks"] == []
+    output = capsys.readouterr()
+    assert ("Results saved" in output.out) == (not fail_publish)
+    (leftover,) = leftovers
+    assert "Warning" in output.err and "cleanup denied" in output.err
+    assert str(leftover) in output.err
+
+
+def test_analysis_checks_summary_copy_before_publishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    (batch / "batch_summary.json").write_bytes(b'{"tasks":0}')
+    target = tmp_path / "out" / batch.name
+    (target / "batch_summary.json").mkdir(parents=True)
+    (target / "summary.txt").write_bytes(b"previous")
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(target.parent)]
+    )
+    with pytest.raises(SystemExit, match="batch_summary.json"):
+        module.main()
+    assert (target / "summary.txt").read_bytes() == b"previous"
+    assert not (target / "report.json").exists()
+
+
 def test_analysis_rejects_unnamed_trace_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
