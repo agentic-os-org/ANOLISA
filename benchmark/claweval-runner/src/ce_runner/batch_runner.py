@@ -36,9 +36,9 @@ from typing import Any
 
 import yaml
 
-from ._common import (OPENCLAW_CONFIG, _REPO_DIR, attach_log_file,
-                       detach_log_file, is_sandbox_task, load_config,
-                       load_task_yaml, log, make_trace_dir,
+from ._common import (OPENCLAW_CONFIG, _REPO_DIR, _resolve_openclaw_config_path,
+                       attach_log_file, detach_log_file, is_sandbox_task,
+                       load_config, load_task_yaml, log, make_trace_dir,
                        require_valid_config, task_agent_id)
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
@@ -64,6 +64,17 @@ from .sandbox import (
     trial_error_message,
 )
 from .session_trace_converter import fetch_audit_data
+
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+
+
+def _resolve_batch_openclaw_config() -> str:
+    """Resolve the active OpenClaw config path for batch execution."""
+    if OPENCLAW_CONFIG is not None and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        override = str(os.fspath(OPENCLAW_CONFIG)).strip()
+        if override:
+            return os.path.expanduser(override)
+    return _resolve_openclaw_config_path()
 
 
 @dataclass
@@ -370,9 +381,10 @@ def _run_batch(
         sys.exit(1)
 
     # Check gateway only when there is pending work to execute
+    openclaw_config_path = _resolve_batch_openclaw_config()
     gateway_port = None
     if pending_task_yamls:
-        gateway_port = check_gateway(OPENCLAW_CONFIG)
+        gateway_port = check_gateway(openclaw_config_path)
         if not gateway_port:
             log("[ERROR] openclaw gateway is not running")
             sys.exit(1)
@@ -549,13 +561,13 @@ def _run_batch(
         if si:
             try:
                 cleanup_parallel_workers(
-                    OPENCLAW_CONFIG, si, skip_dirs=skip_cleanup_dirs)
+                    openclaw_config_path, si, skip_dirs=skip_cleanup_dirs)
                 log("[atexit-cleanup] cleanup_parallel_workers succeeded")
             except Exception as e:
                 log(f"[atexit-cleanup] cleanup_parallel_workers failed: {e}")
         if gateway_port:
             try:
-                restart_gateway(OPENCLAW_CONFIG, gateway_port)
+                restart_gateway(openclaw_config_path, gateway_port)
                 log("[atexit-cleanup] restart_gateway succeeded")
             except Exception as e:
                 log(f"[atexit-cleanup] restart_gateway failed: {e}")
@@ -838,7 +850,7 @@ def _run_batch(
 
         # ── Phase 1: Setup this chunk ─────────────────────────────────────
         setup_info = setup_parallel_workers(
-            chunk_tasks, parallel, OPENCLAW_CONFIG,
+            chunk_tasks, parallel, openclaw_config_path,
             sandbox_image=sandbox_image,
         )
         task_slots = setup_info["task_slots"]
@@ -853,7 +865,7 @@ def _run_batch(
         # Restart gateway to pick up this chunk's MCP + agent config
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Restarting gateway to load chunk config...")
         try:
-            gw_ok = restart_gateway(OPENCLAW_CONFIG, gateway_port)
+            gw_ok = restart_gateway(openclaw_config_path, gateway_port)
         except RuntimeError as e:
             log(f"[FATAL] {e}")
             sys.exit(1)
@@ -978,7 +990,7 @@ def _run_batch(
         cleanup_mock_services()
         kill_mcp_bridges()
         cleanup_parallel_workers(
-            OPENCLAW_CONFIG, setup_info, skip_dirs=skip_cleanup_dirs)
+            openclaw_config_path, setup_info, skip_dirs=skip_cleanup_dirs)
         reap_orphan_agent_processes()
         _current_setup_info["ref"] = None
 
@@ -1014,7 +1026,7 @@ def _run_batch(
     # Final gateway restart to restore clean state
     if gateway_port:
         try:
-            restart_gateway(OPENCLAW_CONFIG, gateway_port)
+            restart_gateway(openclaw_config_path, gateway_port)
         except RuntimeError as e:
             log(f"[WARN] Final gateway restart skipped: {e}")
 
