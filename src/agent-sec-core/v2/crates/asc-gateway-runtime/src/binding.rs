@@ -1246,16 +1246,16 @@ impl GatewayService {
                 "cleanup belongs to another process instance",
             ));
         }
-        // Routing sees the candidate without this responsibility. Failed persistence restores
-        // the old responsibility in memory, but never resumes the old routing.
+        // Routing sees the candidate without this responsibility. A cleanup or persistence
+        // failure restores the old responsibility, but never resumes the old routing.
         let original = std::mem::replace(&mut inner.state, desired);
-        let mut empty = Vec::new();
         let result = (|| {
             if inner.state.enabled {
                 let plans = self.active_plans(&mut inner)?;
                 self.route(&mut inner, &plans)?;
             }
             if let Some((uid, attachment)) = &detached {
+                let mut empty = Vec::new();
                 let state = &mut inner.state;
                 let referenced: BTreeSet<_> = state
                     .scopes
@@ -1293,6 +1293,13 @@ impl GatewayService {
                         );
                     }
                 }
+                // Keep the binding durable until all empty scopes have been cleaned up.
+                // A retry can safely revisit a scope that has already disappeared.
+                for cgroup in empty {
+                    if let Some(scope) = cgroup.rsplit('/').next() {
+                        self.host.remove_scope(scope)?;
+                    }
+                }
             }
             inner.state.save(&self.config.state_dir)?;
             Ok(())
@@ -1302,11 +1309,6 @@ impl GatewayService {
             return Err(self.fail_closed(&mut inner, error));
         }
         inner.pins.remove(&cleanup.binding_id);
-        for cgroup in empty {
-            if let Some(scope) = cgroup.rsplit('/').next() {
-                self.host.remove_scope(scope)?;
-            }
-        }
         // Never kills or moves a process, and never retires a Scope fake.
         Ok(())
     }

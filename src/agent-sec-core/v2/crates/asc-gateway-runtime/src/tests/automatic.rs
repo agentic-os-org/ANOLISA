@@ -520,6 +520,53 @@ fn grant_for(
 }
 
 #[test]
+fn detach_retries_empty_scope_cleanup_before_forgetting_the_binding() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let scope = grant_for(&fixture, "grant", 1, UID, &fixture.pair_id(), "auto");
+    publish(&service, None, &scope, &[]).unwrap();
+    service.enable().unwrap();
+    let client = GatewayBindingClient::new(service.clone());
+    let binding = fixture.instance(&scope, 77, &[]).remove(0);
+    let prepared = Fixture::prepared(&client, &binding);
+    assert!(client.create(&prepared).error.is_none());
+    fixture.transition(&binding, BindingStatus::Ready);
+    fixture.transition(&binding, BindingStatus::Deleting);
+    let process = fixture.host.log().processes.remove(&77).unwrap();
+    let unit = process.cgroup.rsplit('/').next().unwrap();
+    let target = [prepared.target];
+    let saved = || {
+        crate::state::State::load(&fixture.config.state_dir, &fixture.config.ports)
+            .unwrap()
+            .scopes
+            .values()
+            .any(|domain| domain.bindings.contains_key(&binding.binding_id))
+    };
+    assert!(saved());
+    assert!(service.lock().pins.contains_key(&binding.binding_id));
+
+    fixture.host.log().failed_operation = Some("remove scope");
+    assert!(client.delete(&target).error.unwrap().is_recoverable());
+    assert_eq!(fixture.host.log().scope_removals, [unit]);
+    assert!(saved(), "failed cleanup must retain the persisted binding");
+    assert!(service.lock().pins.contains_key(&binding.binding_id));
+    assert!(
+        service.status(UID).scopes[0]
+            .bindings
+            .contains(&binding.binding_id)
+    );
+    assert_eq!(fixture.rules(), crate::nft::render_delete());
+
+    fixture.host.log().failed_operation = None;
+    assert!(client.delete(&target).error.is_none());
+    assert!(!saved());
+    assert!(!service.lock().pins.contains_key(&binding.binding_id));
+    assert!(client.delete(&target).error.is_none());
+    assert_eq!(fixture.host.log().scope_removals, [unit, unit]);
+}
+
+#[test]
 fn detach_retries_if_pap_retires_a_scope_during_routing() {
     let fixture = Fixture::new();
     fixture.key(REAL);

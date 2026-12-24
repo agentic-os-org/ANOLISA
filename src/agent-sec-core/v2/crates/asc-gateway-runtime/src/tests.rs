@@ -90,6 +90,7 @@ struct HostLog {
     moves: Vec<u32>,
     rules: Vec<String>,
     operations: Vec<&'static str>,
+    scope_removals: Vec<String>,
     failed_operation: Option<&'static str>,
     changed_on_attach: Option<u32>,
     failed_attach: Option<u32>,
@@ -236,7 +237,12 @@ impl Host for FakeHost {
         }
         Ok(())
     }
-    fn remove_scope(&self, _: &str) -> Result<(), GatewayError> {
+    fn remove_scope(&self, scope: &str) -> Result<(), GatewayError> {
+        let mut log = self.log();
+        log.scope_removals.push(scope.to_owned());
+        if log.failed_operation == Some("remove scope") {
+            return Err(GatewayError::unavailable("cannot remove scope"));
+        }
         Ok(())
     }
     fn process_tree(&self, root: u32) -> Result<Vec<ProcessIdentity>, GatewayError> {
