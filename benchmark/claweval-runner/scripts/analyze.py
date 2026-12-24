@@ -279,12 +279,17 @@ def load_reports(report_dir: str) -> dict:
 
 
 def _check_runner_means(
-    summary: dict, groups: list, min_passes: int, max_passes: int, attempts: int
+    summary: dict, groups: list, min_passes: int, max_passes: int, attempts: int,
+    *, implied_min: int | None = None, implied_max: int | None = None,
 ) -> None:
     """Check the recorded rate against known trials even in a partial archive."""
     # Older and native archives can use different score denominators.
     if "mean_pass_at_1" not in summary:
         return
+    if implied_min is not None:
+        min_passes = max(min_passes, implied_min)
+    if implied_max is not None:
+        max_passes = min(max_passes, implied_max)
     rate = summary["mean_pass_at_1"]
     low, high = min_passes / attempts, max_passes / attempts
     if (
@@ -386,15 +391,33 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             sum(not t.get("error") and t.get("passed") is not False for t in group)
             for group in groups
         ]
+        pass_at_key = f"pass_at_{k}"
+        pass_hat_key = f"pass_hat_{k}"
         check(
-            f"pass_at_{k}",
+            pass_at_key,
             sum(n > 0 for n in minimum),
             sum(n > 0 for n in maximum) + missing,
         )
-        check(f"pass_hat_{k}", minimum.count(k), maximum.count(k) + missing)
-        if groups:
+        check(pass_hat_key, minimum.count(k), maximum.count(k) + missing)
+        implied_min = implied_max = None
+        if pass_at_key in summary and pass_hat_key in summary:
+            any_passed = summary[pass_at_key]
+            all_passed = summary[pass_hat_key]
+            # Every all-pass task passed at least one trial.
+            if all_passed > any_passed:
+                raise ValueError(f"{pass_hat_key} exceeds {pass_at_key}")
+            observed_min = sum(minimum)
+            observed_max = sum(maximum) + missing * k
+            implied_min = max(observed_min, any_passed + all_passed * (k - 1))
+            implied_max = min(observed_max, all_passed + any_passed * (k - 1))
+            if implied_min > implied_max:
+                raise ValueError(
+                    f"{pass_at_key} and {pass_hat_key} disagree with batch_results.json"
+                )
+        if len(data):
             _check_runner_means(
-                summary, groups, sum(minimum), sum(maximum) + missing * k, len(data) * k
+                summary, groups, sum(minimum), sum(maximum) + missing * k,
+                len(data) * k, implied_min=implied_min, implied_max=implied_max,
             )
         if groups and len(groups) == len(data):
             verified_time = _check_runner_wall_time(summary, groups)

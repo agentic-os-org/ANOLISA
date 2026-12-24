@@ -1,0 +1,101 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def _analyze(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location(
+        "batch_summary_analyze", SCRIPTS / "analyze.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _check(tmp_path: Path, module, data: list, summary: dict):
+    path = tmp_path / "batch_summary.json"
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    return module.checked_batch_summary(path, data)
+
+
+def test_rejects_all_pass_count_above_any_pass_count(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{}, {}]}]
+    summary = {"trials_per_task": 2, "pass_at_2": 0, "pass_hat_2": 1}
+    with pytest.raises(ValueError, match="pass_hat_2"):
+        _check(tmp_path, module, data, summary)
+
+
+def test_rejects_mean_above_implied_pass_maximum(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{}, {}]}]
+    summary = {
+        "trials_per_task": 2,
+        "pass_at_2": 1,
+        "pass_hat_2": 0,
+        "mean_pass_at_1": 0.75,
+    }
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, summary)
+
+
+def test_rejects_mean_below_implied_pass_minimum(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{}, {}]}]
+    summary = {
+        "trials_per_task": 2,
+        "pass_at_2": 1,
+        "pass_hat_2": 0,
+        "mean_pass_at_1": 0.25,
+    }
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, summary)
+
+
+def test_accepts_mean_at_implied_bound_for_partial_archive(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{}, {}]}, {"task_id": "B"}]
+    summary = {
+        "trials_per_task": 2,
+        "pass_at_2": 1,
+        "pass_hat_2": 1,
+        "mean_pass_at_1": 0.5,
+    }
+    _check(tmp_path, module, data, summary)
+
+
+def test_accepts_partial_report_with_one_counter(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{}, {}]}]
+    for summary in (
+        {"trials_per_task": 2, "pass_at_2": 1},
+        {"trials_per_task": 2, "pass_hat_2": 1},
+    ):
+        _check(tmp_path, module, data, summary)
+
+
+def test_rejects_counts_incompatible_with_observed_trials(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{"passed": True}, {"passed": False}]}]
+    summary = {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 1}
+    with pytest.raises(ValueError, match="pass_hat_2"):
+        _check(tmp_path, module, data, summary)
