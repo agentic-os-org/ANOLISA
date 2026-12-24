@@ -792,6 +792,11 @@ report an error for that trial even when the task IDs match. They skip cached
 scores and classification for the affected trial. Keep each trial in its own
 file and regenerate the reports. Older events may omit `trace_id`.
 
+Duplicate fields within one trace JSON event, such as two different `passed`
+values, also produce a trial error instead of letting the last value win.
+Separate `grading_result` events with matching `trace_id` values still use the
+last verdict.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default

@@ -120,6 +120,19 @@ class ConflictingTraceId(ValueError):
     """A trial report cannot combine evidence from different tasks or traces."""
 
 
+class DuplicateTraceField(ValueError):
+    """A trace event cannot carry two values for the same JSON field."""
+
+
+def _unique_trace_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise DuplicateTraceField(f"duplicate field {key!r} in trace JSON object")
+        fields[key] = value
+    return fields
+
+
 def load_grading_result(
     trace_path: str,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -131,7 +144,10 @@ def load_grading_result(
     task_id = resolve_task_id(Path(trace_path).name)
     with open(trace_path, encoding="utf-8") as file:
         for number, line in enumerate(file, 1):
-            event = json.loads(line)
+            try:
+                event = json.loads(line, object_pairs_hook=_unique_trace_fields)
+            except DuplicateTraceField as exc:
+                raise DuplicateTraceField(f"{exc} at line {number}") from exc
             if not isinstance(event, dict):
                 continue
             # Filenames select the task and rubric. Legacy grades may carry

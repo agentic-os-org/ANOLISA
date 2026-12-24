@@ -596,3 +596,72 @@ def test_matching_regrade_cannot_hide_a_foreign_trace_end(reporter, tmp_path):
     trace.write_text("".join(json.dumps(event) + "\n" for event in events))
     with pytest.raises(ValueError, match="trace_id at line 2"):
         reporter.load_grading_result(str(trace))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"type":"grading_result","passed":false,"passed":true,"task_score":0}',
+        '{"type":"grading_result","passed":true,"passed":false,"task_score":1}',
+    ],
+)
+def test_duplicate_fields_in_one_trace_event_are_rejected(reporter, tmp_path, raw):
+    trace = tmp_path / "trial.jsonl"
+    trace.write_text(raw + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"duplicate field 'passed'.*line 1"):
+        reporter.load_grading_result(str(trace))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"type":"grading_result","task_id":"calendar","passed":false,"passed":true,"task_score":0}',
+        '{"type":"grading_result","task_id":"calendar","passed":true,"passed":false,"task_score":1}',
+    ],
+)
+def test_contradictory_verdict_in_one_event_is_a_trial_error(
+    reporter, tmp_path, monkeypatch, raw
+):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    reports = tmp_path / "reports"
+    trace = traces / "calendar_ab12.jsonl"
+
+    def report():
+        if hasattr(reporter, "process_one_trace"):
+            settings = {
+                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
+                "judge_base_url": "", "judge_model_id": "fixture",
+            }
+            return reporter.process_one_trace(str(trace), settings)[1]
+        reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
+        return json.loads((reports / "calendar_ab12.json").read_text())
+
+    def unexpected_call(*args):
+        pytest.fail("An ambiguous grading event must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    valid = {"type": "grading_result", "task_id": "calendar",
+             "passed": True, "task_score": 0.75}
+    trace.write_text(json.dumps(valid) + "\n", encoding="utf-8")
+    assert report()["status"] == "succ"
+    trace.write_text(raw + "\n", encoding="utf-8")
+
+    result = report()
+
+    assert result["status"] == "error"
+    assert result["task_score"] == 0 and result["scores"] == {}
+    assert "duplicate field 'passed'" in result["failure_reason"][0]["message"]
+
+
+def test_separate_grading_events_still_use_the_last_verdict(reporter, tmp_path):
+    trace = tmp_path / "trial.jsonl"
+    trace.write_text(
+        "\n".join([
+            json.dumps({"type": "grading_result", "passed": False}),
+            json.dumps({"type": "grading_result", "passed": True}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    grading, _ = reporter.load_grading_result(str(trace))
+    assert grading["passed"] is True
