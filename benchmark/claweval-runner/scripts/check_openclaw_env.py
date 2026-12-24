@@ -211,13 +211,22 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
 _MOCK_PROC_RE = re.compile(r"mock_services[/\\][\w-]+[/\\]server\.py")
 
 
-def _load_json_noting_numbers(stream: Any, number_problems: list[str]) -> Any:
-    """Parse JSON, noting each number that would change when written back.
+def _load_json_noting_rewrite_problems(stream: Any, rewrite_problems: list[str]) -> Any:
+    """Parse JSON, noting each number or repeated key that a rewrite would lose.
 
-    A read-only check does not need exact numbers, so they never fail the load.
-    The rule is the one in ``configure_openclaw.py``; both scripts run
-    standalone. The notes do not repeat the number.
+    A read-only check only needs the parsed values, so these never fail the
+    load. The rules are the ones in ``configure_openclaw.py``; both scripts run
+    standalone. The notes do not repeat the number or the key.
     """
+
+    def object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            rewrite_problems.append(
+                "it contains an object with a repeated key, "
+                "and rewriting it would keep only the last value"
+            )
+        return fields
 
     def parse_float(token: str) -> float:
         value = float(token)
@@ -227,7 +236,7 @@ def _load_json_noting_numbers(stream: Any, number_problems: list[str]) -> Any:
         except InvalidOperation:
             exact = False
         if not exact:
-            number_problems.append(
+            rewrite_problems.append(
                 "it contains a number that cannot be rewritten without changing its value"
             )
         return value
@@ -236,26 +245,30 @@ def _load_json_noting_numbers(stream: Any, number_problems: list[str]) -> Any:
         try:
             return int(token)
         except ValueError:  # beyond Python's limit on integer digits
-            number_problems.append("it contains an integer that is too long to rewrite")
+            rewrite_problems.append("it contains an integer that is too long to rewrite")
             return float(token)
 
     def parse_constant(token: str) -> float:
-        number_problems.append(
+        rewrite_problems.append(
             "it contains NaN or Infinity, which standard JSON does not allow"
         )
         return float(token)
 
     return json.load(
-        stream, parse_float=parse_float, parse_int=parse_int, parse_constant=parse_constant
+        stream,
+        object_pairs_hook=object_pairs_hook,
+        parse_float=parse_float,
+        parse_int=parse_int,
+        parse_constant=parse_constant,
     )
 
 
 def _load_config(
-    resolved_config: Path, number_problems: list[str] | None = None
+    resolved_config: Path, rewrite_problems: list[str] | None = None
 ) -> tuple[dict | None, str | None]:
     """Load openclaw.json as a dict; returns ``(None, None)`` if absent or ``(None, err)`` if invalid.
 
-    Numbers that a rewrite would change are added to *number_problems*.
+    Content that a rewrite would change is noted in *rewrite_problems*.
     """
     try:
         is_symlink, exists = resolved_config.is_symlink(), resolved_config.exists()
@@ -269,8 +282,8 @@ def _load_config(
         return None, f"config path is a directory: {resolved_config}"
     try:
         with open(resolved_config, encoding="utf-8") as f:
-            config = _load_json_noting_numbers(
-                f, [] if number_problems is None else number_problems
+            config = _load_json_noting_rewrite_problems(
+                f, [] if rewrite_problems is None else rewrite_problems
             )
     except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
         kind = (
@@ -746,8 +759,8 @@ def fix_env(config_path: str | Path | None = None) -> bool:
     actions: list[str] = []
     resolved_config = resolve_openclaw_config_path(config_path)
 
-    number_problems: list[str] = []
-    config, config_error = _load_config(resolved_config, number_problems)
+    rewrite_problems: list[str] = []
+    config, config_error = _load_config(resolved_config, rewrite_problems)
     if config_error is not None:
         print(f"  ⚠️  {config_error}, skipping config cleanup")
     elif config is None:
@@ -761,8 +774,8 @@ def fix_env(config_path: str | Path | None = None) -> bool:
         # Write back if config changed
         if config_actions:
             try:
-                if number_problems:
-                    raise ValueError(number_problems[0])
+                if rewrite_problems:
+                    raise ValueError(rewrite_problems[0])
                 atomic_write_config(resolved_config, config)
                 actions += config_actions
                 actions.append(f"wrote updated config: {resolved_config}")

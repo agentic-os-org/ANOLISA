@@ -58,9 +58,11 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 
 如果 `openclaw.json` 含有 `NaN`、`Infinity`，或重写后数值会改变的数字（例如 `1e400`
 或位数过多的小数），`scripts/configure_openclaw.py` 会报错退出，并保持文件不变。
-请修正该数字后重新运行。
+请修正该数字后重新运行。同一个对象内出现重复键（例如两个顶层 `agents`）时也会这样
+处理，因为重写后只会留下最后一项。请合并这些内容，或删除不需要的一项。报错不会显示
+键名，许多编辑器会标出 JSON 中的重复键。
 
-`ce-runner` 注册或移除任务工具时遵循同一规则：配置含有这类数字时不会启动任务；
+`ce-runner` 注册或移除任务工具时遵循同样的规则：配置含有这类内容时不会启动任务；
 清理时会记录错误，并保持 `openclaw.json`、`openclaw.json.last-good` 和
 `openclaw.json.bak` 不变。`ce-runner` 在每个任务前也会针对当前生效的
 `openclaw.json` 路径运行此脚本；如果脚本因其他原因失败，日志会给出警告，任务会
@@ -70,7 +72,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 
 如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
-只读取配置，接受任何数字。
+只读取配置，接受这样的文件。
 
 ### 不启动网关，单独运行单元测试
 

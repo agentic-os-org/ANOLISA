@@ -541,17 +541,33 @@ def _parse_exact_float(token: str) -> float:
     return value
 
 
+def _reject_repeated_keys(pairs: list[tuple[str, Any]]) -> dict:
+    """Refuse an object that would lose all but the last value of a key."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        # Do not name the key: errors may end up in shared logs.
+        raise ValueError(
+            "it contains an object with a repeated key, "
+            "and rewriting it would keep only the last value"
+        )
+    return fields
+
+
 def load_config_for_update(config_path: str | Path) -> Any:
     """Read an OpenClaw config that will be written back.
 
-    Raises ValueError if a number would change when rewritten, following the
-    rule of ``scripts/configure_openclaw.py``. That script runs standalone, so
-    it keeps its own copy. The message does not repeat the number.
+    Raises ValueError if a number would change or a repeated key would lose a
+    value when rewritten, following the rules of ``scripts/configure_openclaw.py``.
+    That script runs standalone, so it keeps its own copy. The message does not
+    repeat the number or the key.
     """
     with open(config_path, encoding="utf-8") as f:
         try:
             return json.load(
-                f, parse_float=_parse_exact_float, parse_constant=_reject_constant
+                f,
+                object_pairs_hook=_reject_repeated_keys,
+                parse_float=_parse_exact_float,
+                parse_constant=_reject_constant,
             )
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise
