@@ -24,6 +24,34 @@ from scripts import run_task_compare
 from tests.helpers import find_latest_trace
 
 
+def test_compare_requires_exact_case_for_ambiguous_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(run_task_compare, "TASKS_DIR", tmp_path)
+    first = tmp_path / "T001_lookup"
+    second = tmp_path / "T001_LOOKUP"
+    first.mkdir()
+    if second.exists():
+        pytest.skip("requires a case-sensitive filesystem")
+    (first / "task.yaml").write_text("task_id: T001_lookup\n", encoding="utf-8")
+    second.mkdir()
+    query = "t001_Lookup"
+    assert run_task_compare.find_task_dir(query) == first
+    (second / "task.yaml").write_text("task_id: T001_LOOKUP\n", encoding="utf-8")
+    assert run_task_compare.find_task_dir(first.name) == first
+    assert run_task_compare.find_task_dir(second.name) == second
+
+    runner = Mock(return_value=None)
+    monkeypatch.setattr(run_task_compare, "run_native", runner)
+    monkeypatch.setattr(sys, "argv", ["compare", "--mode", "native", query])
+    with pytest.raises(SystemExit) as error:
+        run_task_compare.main()
+    runner.assert_not_called()
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "ambiguous" in message and query in message
+
+
 @pytest.mark.parametrize("task_id", ["T001_lookup", "T001_[a]"])
 def test_latest_trace_matches_full_task_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task_id: str
