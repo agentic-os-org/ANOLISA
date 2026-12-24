@@ -177,10 +177,24 @@ def trace_totals(path: Path) -> dict:
         "end_total": [],
     }
     readable = True
+    missing = object()
+    trace_id: Any = missing
+    trace_id_conflict = False
     for rec in _iter_jsonl_records(path):
         if rec is None:
             readable = False
             continue
+        # Legacy records may omit trace_id; when declared, every record must
+        # agree with the first declared identity without discarding counts.
+        if "trace_id" in rec:
+            declared = rec["trace_id"]
+            if trace_id is missing:
+                trace_id = declared
+            elif type(declared) is not type(trace_id) or declared != trace_id:
+                readable = False
+                if not trace_id_conflict:
+                    trace_id_conflict = True
+                    print(f"{path}: conflicting trace_id", file=sys.stderr)
         t = rec.get("type")
         if t == "message":
             msg = rec.get("message")
