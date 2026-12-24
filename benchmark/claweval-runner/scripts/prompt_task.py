@@ -101,8 +101,12 @@ def _resolve_sessions_dir(
     config_path: str | Path | None,
     resolved_config: Path,
 ) -> Path:
-    """Resolve the agent sessions directory, honoring explicit/env config isolation."""
-    if config_path or os.environ.get("OPENCLAW_CONFIG", "").strip():
+    """Resolve the agent sessions directory, honoring explicit/patched/env config isolation."""
+    if (
+        config_path
+        or OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG
+        or os.environ.get("OPENCLAW_CONFIG", "").strip()
+    ):
         return resolved_config.parent / "agents" / agent_id.lower() / "sessions"
     from ce_runner._common import _agent_sessions_dir
 
@@ -152,11 +156,11 @@ def _send_prompt(
             trust_env=False,
         )
         resp.raise_for_status()
-    except httpx.HTTPError as exc:
-        log(f"  [ERROR] HTTP API call failed: {exc}")
-        return ""
     except httpx.TimeoutException:
         log(f"  [ERROR] HTTP API call timed out after {api_timeout}s")
+        return ""
+    except httpx.HTTPError as exc:
+        log(f"  [ERROR] HTTP API call failed: {exc}")
         return ""
 
     session = before.latest()
@@ -184,6 +188,10 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.timeout <= 0:
+        log(f"[ERROR] --timeout must be a positive integer, got {args.timeout}")
+        sys.exit(1)
+
     resolved_config = resolve_openclaw_config_path(args.config)
     resolved_config_str = str(resolved_config)
 
@@ -201,8 +209,11 @@ def main():
     if not Path(task_yaml).exists():
         log(f"[ERROR] Task not found: {task_path}")
         sys.exit(1)
-    if not task_yaml.endswith(".yaml"):
+    if Path(task_yaml).is_dir():
         task_yaml = os.path.join(task_yaml, "task.yaml")
+    if not Path(task_yaml).is_file():
+        log(f"[ERROR] task.yaml not found: {task_yaml}")
+        sys.exit(1)
 
     task = load_task_yaml(task_yaml)
     task_id = task["task_id"]
