@@ -35,6 +35,11 @@ pub(crate) async fn dispatch_with_context(
     request: Request,
     context: DispatchContext,
 ) -> Response {
+    if let Request::Init { workspace } = &request {
+        if let Some(error) = crate::workspace_mgr::validate_init_workspace(workspace) {
+            return error;
+        }
+    }
     if let Some(peer_uid) = context.peer_uid().filter(|&uid| uid != 0) {
         if let Some(denied) = authorize_request(state, &request, peer_uid).await {
             return denied;
@@ -115,11 +120,15 @@ pub(crate) async fn dispatch_with_context(
     }
 
     let reverse_list = matches!(request, Request::ListPageReverse { .. });
+    let non_root_uid = context.peer_uid().filter(|&uid| uid != 0);
     let init_auth = match (&request, context.peer_uid) {
         (Request::Init { workspace }, Some(peer_uid))
         | (Request::Checkpoint { workspace, .. }, Some(peer_uid))
             if peer_uid != 0 && state.resolve_workspace(workspace).await.is_none() =>
         {
+            if let Some(error) = crate::workspace_mgr::validate_init_workspace(workspace) {
+                return error;
+            }
             match capture_init_authorization(workspace, peer_uid) {
                 Ok(auth) => Some(auth),
                 Err(reason) => return permission_denied_for_request(&request, reason),
@@ -314,15 +323,20 @@ pub(crate) async fn dispatch_with_context(
         ),
         Request::Recover { workspace } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => crate::workspace_mgr::recover_workspace(state, &workspace).await,
+            Ok(()) => {
+                crate::workspace_mgr::recover_workspace(state, &workspace, non_root_uid).await
+            }
         },
         Request::RecoverPreview { workspace } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => crate::recover_preview::preview(state, &workspace).await,
+            Ok(()) => crate::recover_preview::preview(state, &workspace, non_root_uid).await,
         },
         Request::RecoverConfirmed { preview } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => crate::workspace_mgr::recover_workspace_confirmed(state, &preview).await,
+            Ok(()) => {
+                crate::workspace_mgr::recover_workspace_confirmed(state, &preview, non_root_uid)
+                    .await
+            }
         },
         Request::Unregister { workspace } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
@@ -524,7 +538,7 @@ fn permission_denied_for_request(request: &Request, reason: impl Into<String>) -
 /// Returns `None` for a dangling symlink (such as a root-owned registration
 /// symlink whose live btrfs subvolume is missing) so callers fail closed
 /// instead of mistaking the root daemon's symlink for a root-owned workspace.
-fn live_or_real_path_owner_uid(path: &std::path::Path) -> Option<u32> {
+pub(crate) fn live_or_real_path_owner_uid(path: &std::path::Path) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     if let Ok(meta) = std::fs::metadata(path) {
         return Some(meta.uid());
@@ -537,7 +551,7 @@ fn live_or_real_path_owner_uid(path: &std::path::Path) -> Option<u32> {
     None
 }
 
-async fn workspace_owner_uid(
+pub(crate) async fn workspace_owner_uid(
     workspace: &Arc<tokio::sync::RwLock<crate::state::WorkspaceState>>,
 ) -> Option<u32> {
     let (path, recorded_owner) = {
@@ -574,99 +588,15 @@ fn authorize_unregistered_path(
     workspace: &str,
     peer_uid: u32,
 ) -> Option<Response> {
-    use std::os::unix::fs::MetadataExt;
-    let path = std::path::Path::new(workspace);
-    let target_meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(err) => {
-            return Some(permission_denied_for_request(
-                request,
-                format!("cannot inspect workspace path {workspace:?}: {err}"),
-            ));
+    if matches!(request, Request::Init { .. } | Request::Checkpoint { .. }) {
+        if let Some(error) = crate::workspace_mgr::validate_init_workspace(workspace) {
+            return Some(error);
         }
-    };
-    if target_meta.file_type().is_symlink() {
-        return Some(permission_denied_for_request(
-            request,
-            format!(
-                "non-root caller uid {peer_uid} may not use symlink workspace path {workspace:?}"
-            ),
-        ));
     }
-    if target_meta.uid() != peer_uid {
-        return Some(permission_denied_for_request(
-            request,
-            format!("caller uid {peer_uid} does not own workspace {workspace:?}"),
-        ));
-    }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+    if let Err(reason) =
+        crate::backends::btrfs_common::authorize_unregistered_path(workspace, peer_uid)
     {
-        match std::fs::symlink_metadata(parent) {
-            Ok(parent_meta) if parent_meta.uid() != peer_uid => {
-                return Some(permission_denied_for_request(
-                    request,
-                    format!("caller uid {peer_uid} does not own parent directory of {workspace:?}"),
-                ));
-            }
-            Ok(_) => {}
-            Err(err) => {
-                return Some(permission_denied_for_request(
-                    request,
-                    format!("cannot inspect parent directory of {workspace:?}: {err}"),
-                ));
-            }
-        }
-    }
-    // Also verify the canonical target and its canonical parent so an ancestor
-    // symlink cannot redirect an unregistered operation onto another UID's tree.
-    let canonical = match std::fs::canonicalize(path) {
-        Ok(c) => c,
-        Err(err) => {
-            return Some(permission_denied_for_request(
-                request,
-                format!("cannot canonicalize workspace path {workspace:?}: {err}"),
-            ));
-        }
-    };
-    match std::fs::symlink_metadata(&canonical) {
-        Ok(canon_meta) if canon_meta.uid() != peer_uid => {
-            return Some(permission_denied_for_request(
-                request,
-                format!("caller uid {peer_uid} does not own canonical workspace {canonical:?}"),
-            ));
-        }
-        Ok(_) => {}
-        Err(err) => {
-            return Some(permission_denied_for_request(
-                request,
-                format!("cannot inspect canonical workspace {canonical:?}: {err}"),
-            ));
-        }
-    }
-    if let Some(canon_parent) = canonical
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        match std::fs::symlink_metadata(canon_parent) {
-            Ok(parent_meta) if parent_meta.uid() != peer_uid => {
-                return Some(permission_denied_for_request(
-                    request,
-                    format!(
-                        "caller uid {peer_uid} does not own canonical parent directory of {canonical:?}"
-                    ),
-                ));
-            }
-            Ok(_) => {}
-            Err(err) => {
-                return Some(permission_denied_for_request(
-                    request,
-                    format!("cannot inspect canonical parent directory of {canonical:?}: {err}"),
-                ));
-            }
-        }
+        return Some(permission_denied_for_request(request, reason));
     }
     None
 }
@@ -722,21 +652,21 @@ async fn authorize_request(
         Request::Init { workspace }
         | Request::Checkpoint { workspace, .. }
         | Request::Recover { workspace }
-        | Request::RecoverPreview { workspace }
-        | Request::WorkspaceIdentityV2 {
-            registration_path: workspace,
-        } => authorize_workspace_path(state, request, workspace, peer_uid, true).await,
+        | Request::RecoverPreview { workspace } => {
+            authorize_workspace_path(state, request, workspace, peer_uid, true).await
+        }
         Request::RecoverConfirmed { preview } => {
             if let Some(ws_id) = preview.ws_id.as_deref() {
-                if let Some(denied) = authorize_workspace_id(state, request, ws_id, peer_uid).await
-                {
-                    return Some(denied);
-                }
+                authorize_workspace_id(state, request, ws_id, peer_uid).await
+            } else {
+                authorize_workspace_path(state, request, &preview.registration_path, peer_uid, true)
+                    .await
             }
-            authorize_workspace_path(state, request, &preview.registration_path, peer_uid, true)
-                .await
         }
-        Request::Rollback { workspace, .. }
+        Request::WorkspaceIdentityV2 {
+            registration_path: workspace,
+        }
+        | Request::Rollback { workspace, .. }
         | Request::RollbackPreview { workspace, .. }
         | Request::Fork { workspace, .. }
         | Request::ManageWorkspace { workspace, .. }
@@ -797,7 +727,12 @@ fn capture_init_authorization(
     peer_uid: u32,
 ) -> Result<crate::workspace_mgr::InitAuthorization, String> {
     use std::os::unix::fs::MetadataExt;
-    let path = std::path::Path::new(workspace);
+    let trimmed = match workspace.trim_end_matches('/') {
+        "" if !workspace.is_empty() => "/",
+        s => s,
+    };
+    crate::backends::btrfs_common::authorize_unregistered_path(trimmed, peer_uid)?;
+    let path = std::path::Path::new(trimmed);
     let target_meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -4391,5 +4326,246 @@ mod tests {
             .unwrap();
         let ws_none = state.get_by_wsid("ws-none").unwrap();
         assert_eq!(workspace_owner_uid(&ws_none).await, None);
+    }
+
+    #[tokio::test]
+    async fn non_root_orphan_recovery_enforces_ownership_and_rejects_parent_symlinks() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            Arc::new(crate::backends::btrfs_base::BtrfsBaseBackend::new(
+                dir.path().join("data"),
+                crate::backends::btrfs_base::BtrfsBaseScenario::InPlace,
+            )),
+            dir.path().join("state"),
+        ));
+        let owned_parent = dir.path().join("owned");
+        let ws = owned_parent.join("proj");
+        let bak = owned_parent.join("proj.pre-init-bak");
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::write(bak.join("secret.txt"), "keep").unwrap();
+        let owner_uid = std::fs::symlink_metadata(&owned_parent).unwrap().uid();
+        let attacker_uid = if owner_uid == 65_534 { 65_533 } else { 65_534 };
+        let ws_str = ws.to_string_lossy().to_string();
+
+        for req in [
+            Request::RecoverPreview {
+                workspace: ws_str.clone(),
+            },
+            Request::Recover {
+                workspace: ws_str.clone(),
+            },
+            Request::RecoverConfirmed {
+                preview: ws_ckpt_common::RecoveryPreview {
+                    ws_id: None,
+                    registration_path: ws_str.clone(),
+                    snapshot_count: 0,
+                    confirmation_digest: [0; 32],
+                },
+            },
+            Request::Init {
+                workspace: ws_str.clone(),
+            },
+            Request::Checkpoint {
+                workspace: ws_str.clone(),
+                id: "s1".into(),
+                message: None,
+                metadata: Default::default(),
+                pin: false,
+            },
+        ] {
+            let resp = dispatch_with_context(
+                &state,
+                req,
+                DispatchContext {
+                    peer_uid: Some(attacker_uid),
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    resp,
+                    Response::Error {
+                        code: ErrorCode::PermissionDenied,
+                        ..
+                    }
+                ),
+                "foreign caller must be denied: {resp:?}"
+            );
+        }
+
+        let alias_root = dir.path().join("alias-root");
+        std::fs::create_dir_all(&alias_root).unwrap();
+        symlink(&owned_parent, alias_root.join("sym")).unwrap();
+        let via_symlink = alias_root.join("sym/proj").to_string_lossy().to_string();
+        assert!(matches!(
+            dispatch_with_context(
+                &state,
+                Request::Recover {
+                    workspace: via_symlink
+                },
+                DispatchContext {
+                    peer_uid: Some(owner_uid)
+                },
+            )
+            .await,
+            Response::Error {
+                code: ErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+        assert!(bak.join("secret.txt").is_file());
+
+        // Owner preview + confirmed recovery succeeds when owner_uid != 0; root (0) always succeeds.
+        let effective_peer = (owner_uid != 0).then_some(owner_uid).or(Some(0));
+        let Response::RecoverPreviewOk { preview } = dispatch_with_context(
+            &state,
+            Request::RecoverPreview {
+                workspace: ws_str.clone(),
+            },
+            DispatchContext {
+                peer_uid: effective_peer,
+            },
+        )
+        .await
+        else {
+            panic!("expected RecoverPreviewOk for authorized caller");
+        };
+        assert!(matches!(
+            dispatch_with_context(
+                &state,
+                Request::RecoverConfirmed { preview },
+                DispatchContext {
+                    peer_uid: effective_peer
+                },
+            )
+            .await,
+            Response::RecoverWithWarning { .. }
+        ));
+        assert!(ws.join("secret.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn non_root_preserves_v2_identity_init_syntax_and_stale_recovery_codes() {
+        use std::os::unix::fs::MetadataExt;
+        use ws_ckpt_common::GuardedCheckpointRejectionCodeV2;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            Arc::new(crate::backends::btrfs_base::BtrfsBaseBackend::new(
+                dir.path().join("data"),
+                crate::backends::btrfs_base::BtrfsBaseScenario::InPlace,
+            )),
+            dir.path().join("state"),
+        ));
+        let caller_uid = std::fs::symlink_metadata(dir.path())
+            .unwrap()
+            .uid()
+            .max(1000);
+        let foreign_uid = caller_uid + 1;
+
+        assert!(matches!(
+            dispatch_with_context(
+                &state,
+                Request::Init {
+                    workspace: "relative/ws".into()
+                },
+                DispatchContext {
+                    peer_uid: Some(caller_uid)
+                },
+            )
+            .await,
+            Response::Error {
+                code: ErrorCode::InvalidPath,
+                ..
+            }
+        ));
+        assert!(matches!(
+            dispatch_with_context(
+                &state,
+                Request::WorkspaceIdentityV2 {
+                    registration_path: dir.path().join("missing").to_string_lossy().into(),
+                },
+                DispatchContext {
+                    peer_uid: Some(foreign_uid)
+                },
+            )
+            .await,
+            Response::GuardedCheckpointV2Rejected {
+                code: GuardedCheckpointRejectionCodeV2::WorkspaceNotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            dispatch_with_context(
+                &state,
+                Request::WorkspaceIdentityV2 {
+                    registration_path: "relative/path".into(),
+                },
+                DispatchContext {
+                    peer_uid: Some(foreign_uid)
+                },
+            )
+            .await,
+            Response::GuardedCheckpointV2Rejected {
+                code: GuardedCheckpointRejectionCodeV2::InvalidRegistrationPath,
+                ..
+            }
+        ));
+
+        let reg_path = dir.path().join("reg");
+        std::fs::create_dir(&reg_path).unwrap();
+        let mut idx = ws_ckpt_common::SnapshotIndex::new(reg_path.clone());
+        idx.owner_uid = Some(caller_uid);
+        state
+            .register_workspace("ws-owned".into(), reg_path.clone(), idx)
+            .unwrap();
+        assert!(matches!(
+            dispatch_with_context(
+                &state,
+                Request::WorkspaceIdentityV2 {
+                    registration_path: reg_path.to_string_lossy().into(),
+                },
+                DispatchContext {
+                    peer_uid: Some(foreign_uid)
+                },
+            )
+            .await,
+            Response::GuardedCheckpointV2Rejected {
+                code: GuardedCheckpointRejectionCodeV2::CallerMismatch,
+                ..
+            }
+        ));
+
+        // Stale registered preview must return WorkspaceNotFound without orphan fallback.
+        let bak = dir.path().join("reg.pre-init-bak");
+        std::fs::create_dir_all(&bak).unwrap();
+        state.unregister_workspace("ws-owned").await;
+        let stale_preview = ws_ckpt_common::RecoveryPreview {
+            ws_id: Some("ws-owned".into()),
+            registration_path: reg_path.to_string_lossy().into(),
+            snapshot_count: 0,
+            confirmation_digest: [0; 32],
+        };
+        assert!(matches!(
+            dispatch_with_context(
+                &state,
+                Request::RecoverConfirmed {
+                    preview: stale_preview
+                },
+                DispatchContext {
+                    peer_uid: Some(caller_uid)
+                },
+            )
+            .await,
+            Response::Error {
+                code: ErrorCode::WorkspaceNotFound,
+                ..
+            }
+        ));
+        assert!(bak.is_dir());
     }
 }

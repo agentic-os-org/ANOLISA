@@ -11,19 +11,42 @@ use ws_ckpt_common::{ErrorCode, RecoveryPreview, Response};
 
 use crate::state::{DaemonState, WorkspaceState};
 
-pub(crate) async fn preview(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<Response> {
+pub(crate) async fn preview(
+    state: &Arc<DaemonState>,
+    workspace: &str,
+    peer_uid: Option<u32>,
+) -> anyhow::Result<Response> {
+    crate::workspace_mgr::map_orphan_error(preview_inner(state, workspace, peer_uid).await)
+}
+
+async fn preview_inner(
+    state: &Arc<DaemonState>,
+    workspace: &str,
+    peer_uid: Option<u32>,
+) -> anyhow::Result<Response> {
     let _init_guard = state.init_lock.lock().await;
     if let Some(arc) = state.resolve_workspace(workspace).await {
         let Some((_, _mutation_guard)) = state.lock_workspace_mutation_if_current(&arc).await
         else {
             return Ok(not_found(workspace));
         };
+        if let Some(uid) = peer_uid {
+            if crate::dispatcher::workspace_owner_uid(&arc).await != Some(uid) {
+                return Ok(Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    message: format!(
+                        "permission denied: caller uid {uid} is not authorized for workspace {workspace:?}"
+                    ),
+                });
+            }
+        }
         let ws = arc.read().await;
         return Ok(Response::RecoverPreviewOk {
             preview: registered_preview(state, &ws).await?,
         });
     }
-    if let Some(original) = crate::workspace_mgr::orphan_workspace_path(workspace).await? {
+    if let Some(original) = crate::workspace_mgr::orphan_workspace_path(workspace, peer_uid).await?
+    {
         if state.registration_path_is_internal(&original)? || original == Path::new("/") {
             return Ok(Response::Error {
                 code: ErrorCode::InvalidPath,
@@ -31,7 +54,7 @@ pub(crate) async fn preview(state: &Arc<DaemonState>, workspace: &str) -> anyhow
             });
         }
         return Ok(Response::RecoverPreviewOk {
-            preview: orphan_preview(state, &original).await?,
+            preview: orphan_preview(state, &original, peer_uid).await?,
         });
     }
     Ok(not_found(workspace))
@@ -108,16 +131,25 @@ pub(crate) async fn registered_preview(
 pub(crate) async fn orphan_preview(
     _state: &Arc<DaemonState>,
     original: &Path,
+    peer_uid: Option<u32>,
 ) -> anyhow::Result<RecoveryPreview> {
     let registration_path = original
         .to_str()
         .context("workspace path is not valid UTF-8")?
         .to_string();
-    let backup = crate::backends::btrfs_common::backup_path_for(&registration_path);
     let mut digest = Sha256::new();
     digest_field(&mut digest, b"orphan-recovery");
     digest_field(&mut digest, registration_path.as_bytes());
-    digest_entry(&mut digest, Path::new(&backup)).await?;
+    match crate::backends::btrfs_common::inspect_orphan_backup_entry(&registration_path, peer_uid)
+        .await?
+    {
+        Some((dev, ino)) => {
+            digest.update([1]);
+            digest.update(dev.to_le_bytes());
+            digest.update(ino.to_le_bytes());
+        }
+        None => digest.update([0]),
+    }
     Ok(RecoveryPreview {
         ws_id: None,
         registration_path,
