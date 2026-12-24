@@ -176,6 +176,58 @@ def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> 
             )
 
 
+def _select_recorded_frames(task: TaskDefinition, snapshot: dict) -> dict:
+    """Give the visual grader only the frames written by take_recording.py."""
+    directory = "/workspace/grading_frames/"
+    if directory + "*.png" not in getattr(task, "env_snapshot_files", ()):
+        return snapshot
+
+    for command in task.env_snapshot_commands:
+        argv = command.split(maxsplit=2)
+        if len(argv) < 2 or argv[1] != "/workspace/fixtures/take_recording.py":
+            continue
+        # The recorder reuses the directory. The pinned graders sort every
+        # image in it, and some select only the first three.
+        prefix = f"file:{directory}"
+        selected = {k: v for k, v in snapshot.items() if not k.startswith(prefix)}
+        result = snapshot[f"cmd:{command}"]
+        code = result.get("exit_code", 0)
+        if type(code) is not int:
+            raise ValueError("Invalid recording exit code in env_snapshot.json")
+        if code > 0:
+            # A failed recording supplies no frames. Keep the command outcome.
+            return selected
+        try:
+            report = json.loads(result.get("stdout", ""))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Unreadable recording report in env_snapshot.json"
+            ) from exc
+
+        count = report.get("frames") if isinstance(report, dict) else None
+        if (
+            type(count) is not int
+            or count < 1
+            or report.get("ok") is not True
+            or report.get("output_dir") not in (directory, directory.rstrip("/"))
+        ):
+            raise ValueError("Invalid recording report in env_snapshot.json")
+
+        for index in range(count):
+            key = f"{prefix}frame_{index:03d}.png"
+            frame = snapshot.get(key)
+            if (
+                not isinstance(frame, dict)
+                or frame.get("encoding") != "base64"
+                or not isinstance(frame.get("content"), str)
+                or not frame["content"].strip()
+            ):
+                raise ValueError(f"Missing recorded frame {key} in env_snapshot.json")
+            selected[key] = frame
+        return selected
+    return snapshot
+
+
 def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
     """Normalize judge config, accepting ``model_id`` or ``model``."""
     if not isinstance(judge_config, dict):
@@ -514,6 +566,8 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
                 f"Sandbox snapshot file capture failed for {task.task_id}. "
                 "See env_snapshot.json for details."
             )
+
+        env_snapshot_data = _select_recorded_frames(task, env_snapshot_data)
 
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)

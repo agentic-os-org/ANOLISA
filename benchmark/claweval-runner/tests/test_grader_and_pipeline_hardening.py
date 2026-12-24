@@ -298,6 +298,94 @@ def test_literal_file_regrade_keeps_missing_outputs_and_empty_globs(
     assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
 
 
+def recording_snapshot(task: SimpleNamespace) -> dict:
+    command = "python /workspace/fixtures/take_recording.py page --frames 2"
+    task.env_snapshot_commands = [command]
+    directory = "/workspace/grading_frames/"
+    task.env_snapshot_files = [directory + "*.png", "/workspace/output.html"]
+    report = {"ok": True, "frames": 2, "output_dir": directory}
+    return {
+        f"cmd:{command}": {"exit_code": 0, "stdout": json.dumps(report) + "\n"},
+        "file:/workspace/output.html": {"content": "current page"},
+        f"file:{directory}draft.png": {"encoding": "base64", "content": "b2xk"},
+        f"file:{directory}frame_000.png": {"encoding": "base64", "content": "YQ=="},
+        f"file:{directory}frame_001.png": {"encoding": "base64", "content": "Yg=="},
+        f"file:{directory}frame_002.png": {"encoding": "base64", "content": "b2xk"},
+    }
+
+
+def test_visual_grader_only_receives_recorded_frames(grader_env, sample_trace):
+    snapshot = recording_snapshot(grader_env.task)
+    saved = json.dumps(snapshot)
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    received = grader_env.grade_calls[-1]["env_snapshot"]
+    assert sorted(k.rsplit("/", 1)[-1] for k in received if k.startswith("file:")) == [
+        "frame_000.png",
+        "frame_001.png",
+        "output.html",
+    ]
+    assert received["file:/workspace/grading_frames/frame_001.png"]["content"] == "Yg=="
+    assert json.dumps(snapshot) == saved
+
+    # Other tasks use the same glob with a different producer and naming scheme.
+    grader_env.task.env_snapshot_commands = ["ffmpeg"]
+    snapshot["cmd:ffmpeg"] = {"exit_code": 0, "stdout": ""}
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    assert grader_env.grade_calls[-1]["env_snapshot"] == snapshot
+
+
+@pytest.mark.parametrize("lost", [None, {"error": "missing"}, {"content": ""}])
+def test_regrade_cannot_substitute_a_preview_for_a_lost_frame(
+    grader_env, sample_trace, lost
+):
+    snapshot = recording_snapshot(grader_env.task)
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    key = "file:/workspace/grading_frames/frame_001.png"
+    if lost is None:
+        del snapshot[key]
+    else:
+        snapshot[key] = lost
+    with pytest.raises(ValueError, match="frame_001.png"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
+def test_failed_recording_cannot_supply_previews(grader_env, sample_trace):
+    snapshot = recording_snapshot(grader_env.task)
+    key = "cmd:" + grader_env.task.env_snapshot_commands[0]
+    snapshot[key] = {"exit_code": 1, "stdout": '{"ok":false,"error":"no page"}'}
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    assert grader_env.grade_calls[-1]["env_snapshot"] == {
+        key: snapshot[key],
+        "file:/workspace/output.html": {"content": "current page"},
+    }
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "",
+        "{}",
+        '{"ok":true,"frames":true,"output_dir":"/workspace/grading_frames/"}',
+        '{"ok":true,"frames":2,"output_dir":"/workspace/other/"}',
+    ],
+)
+def test_invalid_recorder_report_stops_before_grading(grader_env, sample_trace, stdout):
+    snapshot = recording_snapshot(grader_env.task)
+    snapshot["cmd:" + grader_env.task.env_snapshot_commands[0]]["stdout"] = stdout
+    with pytest.raises(ValueError, match="recording"):
+        grader_env.module.grade_trace(
+            str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+        )
+    assert not grader_env.grade_calls
+
+
 def test_completed_snapshot_command_can_report_missing_output(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:

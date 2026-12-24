@@ -339,6 +339,12 @@ For `env_snapshot_files`, a failed request or unreadable response from
 An empty match list or a completed read reporting a missing file still
 goes to the task grader.
 
+For webpage tasks using `take_recording.py`, only the numbered frames
+reported by the recorder go to the visual judge. Preview images stay in
+the saved snapshot. A failed recording supplies no frames. If a successful
+recording lacks a readable report or a reported frame, grading stops and
+keeps the previous grade. Restore the complete snapshot or retry the trial.
+
 For visual comparisons such as M084–M086, the reference image comes from
 `local_grader_files` on the host. If the comparison lacks that image, the
 runner stops before sending the candidate to the judge and preserves any
