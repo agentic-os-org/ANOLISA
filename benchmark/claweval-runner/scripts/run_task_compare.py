@@ -135,14 +135,26 @@ def run_ce_runner(task_dir: Path, config: str | None = None,
     print(f"  [ce-runner] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
-    before = _trace_snapshot([task_dir.name])
+    import yaml
+
+    task_yaml = task_dir / "task.yaml"
+    try:
+        with task_yaml.open(encoding="utf-8") as stream:
+            task = yaml.safe_load(stream)
+    except yaml.YAMLError as error:
+        raise ValueError(f"{task_yaml}: invalid task YAML") from error
+    task_id = task.get("task_id") if isinstance(task, dict) else None
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"{task_yaml}: expected a nonempty string task_id")
+
+    before = _trace_snapshot([task_id])
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
 
     if result.returncode != 0:
         print(f"\n[ce-runner] ❌ Failed with exit code {result.returncode}")
         return None
 
-    return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
+    return _find_latest_trace(task_id, dir_pattern=None, before=before)
 
 
 _TraceSnapshot = dict[Path, tuple[int, int, int]]
@@ -451,9 +463,13 @@ Batch mode:
         results["native"] = trace
 
     if args.mode in ("ce-runner", "both"):
-        trace = run_ce_runner(task_dir, config=args.config,
-                             sandbox=args.sandbox, sandbox_image=args.sandbox_image,
-                             timeout=args.timeout)
+        try:
+            trace = run_ce_runner(task_dir, config=args.config,
+                                 sandbox=args.sandbox, sandbox_image=args.sandbox_image,
+                                 timeout=args.timeout)
+        except (OSError, ValueError) as error:
+            print(f"Cannot run ce-runner: {error}", file=sys.stderr)
+            sys.exit(1)
         results["ce-runner"] = trace
 
     elapsed = time.time() - start_time

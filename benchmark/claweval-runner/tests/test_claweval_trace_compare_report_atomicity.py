@@ -98,8 +98,11 @@ def test_task_compare_ignores_stale_traces_and_exits_nonzero_on_failure(
     assert mod.run_native(tmp_path / "tasks" / "T001") is None
 
     fresh = old_dir / "T001_fresh.jsonl"
+    task_dir = tmp_path / "tasks" / "T001"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.yaml").write_text("task_id: T001\n", encoding="utf-8")
     monkeypatch.setattr(mod.subprocess, "run", lambda *a, **kw: (fresh.write_text("new\n", encoding="utf-8"), SimpleNamespace(returncode=0))[1])
-    assert mod.run_ce_runner(tmp_path / "tasks" / "T001") == fresh
+    assert mod.run_ce_runner(task_dir) == fresh
 
     fresh_n = old_dir / "T001_fresh_n.jsonl"
     fresh_c = old_dir / "T001_fresh_c.jsonl"
