@@ -311,6 +311,11 @@ def load_resume_state(
             entry = _normalize_entry(
                 item.get("task_id"), item.get("trial"), trials, str(checkpoint_path)
             )
+            if "user_agent_model" in item:
+                model = item["user_agent_model"]
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError(f"{checkpoint_path}: invalid user_agent_model")
+                entry["user_agent_model"] = model
             if "web_real_warned" in item:
                 entry["web_real_warned"] = item["web_real_warned"] is True
             raw_entries.append(entry)
@@ -396,8 +401,8 @@ def load_resume_state(
             )
         # Only retained evidence needs to match. A task with no completed
         # trials, or only discarded errors, can start with a new definition.
+        tid = key[0]
         if task_meta is not None and saved_definitions is not None:
-            tid = key[0]
             current = task_meta[tid]["task_yaml_sha256"]
             if saved_definitions.get(tid) != current:
                 raise ValueError(
@@ -405,13 +410,22 @@ def load_resume_state(
                     "task.yaml or start a new trace directory."
                 )
         if task_meta is not None and saved_graders is not None:
-            tid = key[0]
             digest = task_meta[tid].get("task_grader_sha256")
             if tid not in saved_graders or saved_graders[tid] != digest:
                 raise ValueError(
                     f"Grader mismatch for {tid}. Restore the original grader.py "
                     "or start a new trace directory."
                 )
+        if (
+            task_meta is not None
+            and "user_agent_model" in entry
+            and not entry["trial"].get("error")
+            and entry["user_agent_model"] != task_meta[tid].get("user_agent_model")
+        ):
+            raise ValueError(
+                f"UserAgent model mismatch for {tid} trial {key[1]}. "
+                "Restore the original simulator or start a new trace directory."
+            )
         if "web_real_warned" not in entry:
             # Do not borrow a warning from a different revision of the trial.
             entry["web_real_warned"] = entry["trial"] in legacy_warnings.get(key[0], [])
@@ -522,6 +536,13 @@ def write_batch_checkpoint(
         {
             "task_id": item["task_id"],
             "trial": copy.deepcopy(item["trial"]),
+            # Retained legacy grades have no known simulator. Never infer it
+            # from this run, even if another trial of the same task used it.
+            **(
+                {"user_agent_model": item["user_agent_model"]}
+                if "user_agent_model" in item
+                else {}
+            ),
             "web_real_warned": item.get("web_real_warned", item["task_id"] in warned),
         }
         for item in list(batch_results)
