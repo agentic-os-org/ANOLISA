@@ -47,7 +47,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from generate_trial_reports import _valid_classification
+from generate_trial_reports import _valid_classification, parse_classification
 from report_formatting import (
     build_table as build_summary_table,
     classification_error,
@@ -129,9 +129,7 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
             max_tokens=256,
         )
         text = resp.choices[0].message.content.strip()
-        if text.startswith("```"):
-            text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        return json.loads(text)
+        return parse_classification(text)
     except Exception as e:
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
 
