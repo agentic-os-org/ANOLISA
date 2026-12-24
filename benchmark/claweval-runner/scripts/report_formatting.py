@@ -188,6 +188,12 @@ def count_passed_trials(trials: list[dict[str, Any]]) -> int:
     return sum(1 for t in trials if not t.get("error") and t.get("passed"))
 
 
+def reported_trial_pass(trial: dict[str, Any]) -> bool | None:
+    """Remove a stale pass from trial details while preserving unknown outcomes."""
+    passed = trial.get("passed")
+    return False if passed is True and trial.get("error") else passed
+
+
 def count_passed_tasks(data: list[dict[str, Any]]) -> int:
     """Count recorded passes unless a task-level error takes precedence."""
     return sum(1 for t in data if t.get("avg_passed") and not t.get("error"))
@@ -286,7 +292,7 @@ def build_table(
                 fmt(trial.get("communication")),
                 fmt(trial.get("safety")),
                 fmt(trial.get("task_score")),
-                fmt(trial.get("passed")),
+                fmt(reported_trial_pass(trial)),
                 *(summary if i == 1 else [""] * len(summary)),
             ]
             if show_failure_reason:
