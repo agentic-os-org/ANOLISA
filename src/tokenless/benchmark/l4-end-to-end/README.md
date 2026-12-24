@@ -506,9 +506,11 @@ Evaluation completion is bound to the predictions SHA-256. Changed predictions
 are scored under a distinct run id; pending or failed attempts cannot reuse a
 prior completion marker. Solve-rate collection selects only the matching report
 for fingerprinted cells, without changing the official FAIL_TO_PASS/PASS_TO_PASS
-criterion. The collector also compares the marker with the current `preds.json`;
-use `--runs <collected-run-root>` when runs and evaluations were collected into
-separate directories. Unbound historical reports require explicit
+criterion. The collector also compares the marker with the current `preds.json` and verifies
+that every `resolved_ids` entry has a usable non-blank `model_patch` in the
+current predictions document (rejecting corrupt, undecodable, or patchless
+predictions before writing `solve_rate.json`); use `--runs <collected-run-root>`
+when runs and evaluations were collected into separate directories. Unbound historical reports require explicit
 `--allow-legacy` and are labeled `legacy_unverified`; without a selected-task
 denominator they can be inspected but cannot yield a solve rate. The denominator
 comes from `selection.json` or run metadata, not just submitted patches, so

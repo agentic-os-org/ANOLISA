@@ -380,7 +380,7 @@ def test_evaluation_completion_tracks_predictions(tmp_path: Path) -> None:
     preds = work / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
     preds.parent.mkdir(parents=True)
     (preds.parents[2] / "arm-a.backup").mkdir()
-    preds.write_text('{"revision":1}')
+    preds.write_text('{"fixture":{"instance_id":"fixture","model_patch":"diff-rev-1"}}')
     (preds.parent / "run_metadata.json").write_text('{"instance_ids":["fixture"]}')
     runner = work / "venv-swe" / "bin" / "swe-runner"
     runner.parent.mkdir(parents=True)
@@ -416,11 +416,11 @@ exit "${STUB_EVAL_RC:-0}"
     assert evaluate().returncode == 0
     assert evaluate().returncode == 0
     assert (work / "evaluation-calls").read_text().splitlines() == ["called"]
-    preds.write_text('{"revision":2}')
+    preds.write_text('{"fixture":{"instance_id":"fixture","model_patch":"diff-rev-2"}}')
     assert evaluate().returncode == 0
     assert json.loads(
         (work / "eval" / "repeat-1-arm-a" / "scored.json").read_text()
-    ) == {"revision": 2}
+    ) == {"fixture": {"instance_id": "fixture", "model_patch": "diff-rev-2"}}
     assert len((work / "evaluation-calls").read_text().splitlines()) == 2
     spec = importlib.util.spec_from_file_location(
         "l4_solve_review", SCRIPTS / "analyze_solve_rate.py"
@@ -428,7 +428,7 @@ exit "${STUB_EVAL_RC:-0}"
     solve = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(solve)
     assert len(solve.load_reports(str(work / "eval"))) == 1
-    preds.write_text('{"revision":3}')
+    preds.write_text('{"fixture":{"instance_id":"fixture","model_patch":"diff-rev-3"}}')
     pending, = solve.load_reports(str(work / "eval"))
     assert pending["evaluation_status"] == "unscored"
     assert pending["resolved"] == [] and pending["unscored"] == ["fixture"]
@@ -1990,7 +1990,7 @@ def test_solve_rate_retains_collected_host_identity(tmp_path: Path, explicit_run
         run = repeat / "arm-a" / "run"
         run.mkdir(parents=True)
         (run.parent / "selection.json").write_text('{"instance_ids":["case"]}', encoding="utf-8")
-        predictions = b"{}"
+        predictions = b'{"case":{"instance_id":"case","model_patch":"diff --git a/f b/f"}}'
         (run / "preds.json").write_bytes(predictions)
         evaluation = host / "eval" / "repeat-1-arm-a"
         (evaluation / "evaluate").mkdir(parents=True)

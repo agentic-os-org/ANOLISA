@@ -76,36 +76,63 @@ def selected_tasks(run_dir):
     return None, False
 
 
+def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate JSON keys before json.load silently drops earlier values."""
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        fields[key] = value
+    return fields
+
+
 def submitted_task_ids(run_dir):
     preds_path = os.path.join(run_dir, "preds.json")
     if not os.path.isfile(preds_path):
         return None
     try:
-        with open(preds_path, encoding="utf-8") as predictions:
-            preds = json.load(predictions)
-    except (OSError, json.JSONDecodeError):
-        return None
-    if isinstance(preds, dict):
-        ids = set()
-        for key, value in preds.items():
-            if (
-                isinstance(value, dict)
-                and isinstance(value.get("instance_id"), str)
-                and value["instance_id"]
-            ):
-                ids.add(value["instance_id"])
-            elif isinstance(key, str) and key:
-                ids.add(key)
-        return ids
+        with open(preds_path, encoding="utf-8-sig") as predictions:
+            preds = json.load(predictions, object_pairs_hook=_unique_json_fields)
+    except (OSError, ValueError, RecursionError):
+        raise SystemExit(f"invalid predictions document: {preds_path}") from None
+
+    keyed: dict[str, object] = {}
     if isinstance(preds, list):
-        return {
-            item["instance_id"]
-            for item in preds
-            if isinstance(item, dict)
-            and isinstance(item.get("instance_id"), str)
-            and item["instance_id"]
-        }
-    return None
+        # Match swe-runner evaluation normalization: when a list contains
+        # repeated instance_id records, the last record wins.
+        for item in preds:
+            if not isinstance(item, dict):
+                continue
+            iid = item.get("instance_id")
+            if isinstance(iid, str) and iid.strip():
+                keyed[iid] = item
+    elif isinstance(preds, dict):
+        for key, value in preds.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if isinstance(value, dict) and "instance_id" in value:
+                raw_id = value["instance_id"]
+                if (
+                    raw_id is not None
+                    and (not isinstance(raw_id, str) or raw_id != key)
+                ):
+                    raise SystemExit(f"invalid predictions document: {preds_path}")
+            keyed[key] = value
+    else:
+        raise SystemExit(f"invalid predictions document: {preds_path}")
+
+    usable = set()
+    for iid, pred in keyed.items():
+        if not isinstance(pred, dict):
+            continue
+        patch = pred.get("model_patch")
+        if patch is None:
+            continue
+        if not isinstance(patch, str):
+            raise SystemExit(f"invalid predictions document: {preds_path}")
+        if patch.strip():
+            usable.add(iid)
+    return usable
 
 
 def unscored_cells(evals, runs, seen_runs):
@@ -266,8 +293,13 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "evaluation report marks the same ID as both resolved and error: "
                 f"{sorted(resolved & error)} in {path}"
             )
+        submitted_ids = submitted_task_ids(run_dir)
+        if submitted_ids is not None and not resolved <= submitted_ids:
+            raise SystemExit(
+                "evaluation resolved IDs lack usable submitted patches: "
+                f"{sorted(resolved - submitted_ids)} in {path}"
+            )
         if selected is not None:
-            submitted_ids = submitted_task_ids(run_dir)
             if submitted_ids is not None:
                 # Only submitted predictions can lack a harness verdict; unsubmitted
                 # timeouts remain unresolved model failures.
