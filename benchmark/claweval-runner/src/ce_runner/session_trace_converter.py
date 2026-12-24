@@ -436,6 +436,61 @@ def _parse_mcporter_call(
     return tool_name, input_params, standalone
 
 
+def _branch_endpoints(events: list[dict], tools: set[str], urls: dict) -> set[str]:
+    """Find task endpoints in a transcript without pairing replies across branches."""
+    endpoints = set()
+    for event in events:
+        message = event.get("message")
+        if event.get("type") != "message" or not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if message.get("role") != "assistant" or not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "toolCall":
+                continue
+            name = block.get("name")
+            if not isinstance(name, str):
+                continue
+            if name == "exec":
+                args = parse_openclaw_arguments(block.get("arguments", {}))
+                if not isinstance(args, dict):
+                    continue
+                parsed = _parse_mcporter_call(args.get("command", ""), tools)
+                if not parsed:
+                    continue
+                name = parsed[0]
+            else:
+                name = name.split("__", 1)[-1]
+            if name in tools and isinstance(urls.get(name), str):
+                endpoints.add(urls[name])
+    return endpoints
+
+
+def _check_branch_audit(
+    task: dict, audits: dict, audit_urls: dict, discarded: set[str]
+) -> None:
+    """A service reset spans the trial, not individual session branches."""
+    if not discarded:
+        return
+    paths = {urlsplit(url)[:3] for url in discarded}
+    for action in task.get("expected_actions") or []:
+        if not isinstance(action, dict) or not action.get("required", True):
+            continue
+        service = action.get("service")
+        audit = audits.get(service)
+        if not isinstance(audit, dict) or not audit.get(action.get("action_key")):
+            continue
+        origin = urlsplit(audit_urls.get(service, ""))[:2]
+        for call in audit.get("calls") or []:
+            endpoint = call.get("endpoint") if isinstance(call, dict) else None
+            if isinstance(endpoint, str) and (*origin, endpoint) in paths:
+                raise RequiredAuditError(
+                    f"Required {service} audit includes a call from a discarded "
+                    "session branch. Retry the trial with fresh services."
+                )
+
+
 def _usage_count(usage: dict, field: str) -> int:
     """Keep the audit's integral counts usable by the integer-only grading reader."""
     value = usage.get(field, 0)
@@ -515,7 +570,8 @@ def convert_session_to_trace(
                     message["content"] = [{"type": "text", "text": text}] if text else []
                 session_events.append(event)
 
-    session_events = list(active_entries(session_events, lambda event: event))
+    records = session_events
+    session_events = list(active_entries(records, lambda event: event))
 
     # 1. Use the same time bounds for trace_start and elapsed time.
     first_ts = now_iso()
@@ -558,6 +614,14 @@ def convert_session_to_trace(
         if isinstance(url, str):
             url = _shift_url(url, mock_port_offset)
         endpoint_urls.setdefault(endpoint.get("tool_name"), url)
+
+    # Audits cover the full trial. A rewritten suffix may keep the same
+    # endpoints, so only check calls absent from the entire active path.
+    discarded = set()
+    if len(records) != len(session_events) and _required_audit_services(task):
+        discarded = _branch_endpoints(records, task_tools, endpoint_urls)
+        discarded -= _branch_endpoints(session_events, task_tools, endpoint_urls)
+    del records
 
     # --- mcporter extraction helper ---
     def _try_extract_mcporter_dispatch(
@@ -882,6 +946,7 @@ def convert_session_to_trace(
             service_audit_urls[svc_name] = _service_audit_url(
                 svc, port_offset=mock_port_offset
             )
+    _check_branch_audit(task, audit_data, service_audit_urls, discarded)
     for svc_name, svc_audit in audit_data.items():
         output_events.append({
             "type": "audit_snapshot",

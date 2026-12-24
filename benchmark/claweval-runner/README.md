@@ -378,6 +378,12 @@ conversion at that line and leaves the previous trace intact, even if both
 headers use the same ID. Split combined archives into separate files
 before retrying. Headerless sessions are still supported.
 
+A service audit can still include calls from a discarded session branch.
+If a required action is present and the audit lists an endpoint used only
+on a discarded branch, conversion stops and preserves the previous trace.
+Retry with fresh services. Shortening a result while keeping the same
+call on the active branch remains supported.
+
 If a session line starts with `{` after whitespace but is not valid JSON,
 conversion reports its line number and preserves the previous trace. Restore
 the complete session and retry. Blank lines and plain diagnostic text are
