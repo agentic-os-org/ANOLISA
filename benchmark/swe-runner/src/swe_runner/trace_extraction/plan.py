@@ -16,14 +16,13 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Any, cast
 
 from pydantic import BaseModel
 
-from swe_runner.trace_extraction.helpers import ExtractionError, parse_time_value
+from swe_runner.trace_extraction.helpers import ExtractionError, _read_unique_json, parse_time_value
 from swe_runner.trace_extraction.sources import TraceSourcePlan, TraceSourceResolveContext, resolve_trace_source_plan
 
 logger = logging.getLogger(__name__)
@@ -122,8 +121,8 @@ def _load_metadata(run_metadata_path: Path | None) -> dict[str, object] | None:
     if run_metadata_path is None:
         return None
     try:
-        payload = json.loads(run_metadata_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        payload = _read_unique_json(run_metadata_path, kind="run metadata", encoding="utf-8-sig")
+    except (OSError, ValueError) as exc:
         raise ExtractionError(f"Failed to load run metadata: {run_metadata_path}") from exc
     if not isinstance(payload, dict):
         raise ExtractionError(f"Run metadata must be a JSON object: {run_metadata_path}")

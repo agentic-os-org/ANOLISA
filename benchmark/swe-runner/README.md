@@ -601,9 +601,11 @@ Counts show each model's case coverage; means weight executions equally. A sessi
 multiple models stays in its reported model-combination group and is counted once. Traces
 without a recorded model use a blank model group.
 
-If an object in a trace JSON file repeats a field, analysis stops and
-reports the file path and field name. Separate objects can use the same
-field names.
+If an object in a trace JSON file or `run_metadata.json` repeats a field,
+analysis stops and reports the file path and field name. Both normal and
+`--dry-run` invocations check metadata before collecting sessions. A case
+can appear in both `session_ids` and `openclaw_profile_dirs`, but only once
+in each object.
 
 Case and model summaries count every execution. When a trace JSON file
 contains a negative or unreadable count, the detail CSV keeps the value
