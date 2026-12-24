@@ -36,6 +36,17 @@ finally:
     sys.path.pop(0)
 
 
+class _DuplicateField(ValueError):
+    """A JSON object contains more than one value for the same key."""
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise _DuplicateField
+    return fields
+
+
 def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
     """Stream physical records without buffering the complete transcript."""
     with path.open("rb") as source:
@@ -49,7 +60,12 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
             if not line.strip():
                 continue
             try:
-                record = json.loads(line)
+                record = json.loads(line, object_pairs_hook=_unique_fields)
+            except _DuplicateField:
+                # Never certify a pair after silently discarding an earlier count.
+                print(f"{path}:{number}: duplicate JSON field", file=sys.stderr)
+                yield None
+                continue
             except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):

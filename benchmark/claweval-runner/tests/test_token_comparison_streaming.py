@@ -421,3 +421,35 @@ def test_bom_and_invalid_bytes(
     assert (result["input"], result["output"]) == (6, 4)
     assert not result["has_usage_evidence"]
     assert f"{path}:2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("reader", "ambiguous"),
+    [
+        (
+            "session_totals",
+            '{"message":{"role":"assistant","usage":{"input":99,"input":3,"output":2}}}',
+        ),
+        (
+            "trace_totals",
+            (
+                '{"type":"message","message":{"role":"assistant"},'
+                '"usage":{"input_tokens":99,"input_tokens":3,"output_tokens":2}}'
+            ),
+        ),
+        (
+            "trace_totals",
+            '{"type":"trace_end","total_tokens":99,"total_tokens":5}',
+        ),
+    ],
+)
+def test_duplicate_fields_cannot_hide_token_mismatches(
+    tmp_path: Path, reader: str, ambiguous: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    valid = json.dumps(_record(reader))
+    path.write_text(ambiguous + "\n" + valid + "\n", encoding="utf-8")
+    result = getattr(MODULE, reader)(path)
+    assert not result["has_usage_evidence"]
+    assert (result["assistants"], result["input"], result["output"]) == (1, 3, 2)
+    assert f"{path}:1" in capsys.readouterr().err
