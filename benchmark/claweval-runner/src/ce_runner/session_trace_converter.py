@@ -436,10 +436,66 @@ def _parse_mcporter_call(
     return tool_name, input_params, standalone
 
 
-def _branch_endpoints(events: list[dict], tools: set[str], urls: dict) -> set[str]:
-    """Find task endpoints in a transcript without pairing replies across branches."""
-    endpoints = set()
-    for event in events:
+# A mock service can expose several reads and writes under the same origin.
+# Its write receipt contains the object also appended to the action list.
+# The path is only needed for older logs that omit the response body.
+_ACTION_RECEIPTS = {
+    "created_events": ("created", "event", "/calendar/events/create"),
+    "drafts": ("draft_saved", "draft", "/gmail/drafts/save"),
+    "sent": ("sent", "message", "/gmail/send"),
+    "sent_messages": ("sent", "message", "/gmail/send"),
+    "submitted_reports": ("submitted", "report", "/finance/report/submit"),
+    "exported_reports": ("exported", "report", "/crm/export"),
+    "orders": ("created", "order", "/inventory/orders/create"),
+    "updated_tickets": ("updated", "ticket", "/helpdesk/tickets/update"),
+    "updated_jobs": ("updated", "job", "/scheduler/jobs/update"),
+    "updated_tasks": ("updated", "task", "/todo/tasks/update"),
+    "created_tasks": ("created", "task", "/todo/tasks/create"),
+    "shared": ("shared", "record", "/notes/share"),
+    "published": ("published", "record", "/rss/publish"),
+}
+
+
+def _produced_action(call: dict, key: str, actions: list) -> bool:
+    status, field, path = _ACTION_RECEIPTS[key]
+    if "response_body" not in call:
+        return call.get("endpoint") == path
+    body = call["response_body"]
+    return (
+        isinstance(body, dict)
+        and body.get("status") == status
+        and field in body
+        and body[field] in actions
+    )
+
+
+def _matches_request(args: dict, request: Any, mcporter: bool) -> bool:
+    """Compare supplied fields only. The service may add optional defaults."""
+    if not args or not isinstance(request, dict):
+        return False
+    for key, value in args.items():
+        if key not in request:
+            return False
+        observed = request[key]
+        # Shell arguments arrive as text, even for quantities and JSON lists.
+        # Preserve string IDs (including leading zeros) and the dispatch itself.
+        if mcporter and not isinstance(observed, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return False
+        if type(value) is not type(observed) or value != observed:
+            return False
+    return True
+
+
+def _branch_calls(
+    records: list[dict], active: list[dict], tools: set[str], urls: dict
+) -> dict:
+    """Index the original call entries, including ancestors of shortened results."""
+    active_ids = {event.get("id") for event in active}
+    calls = defaultdict(list)
+    for event in records:
         message = event.get("message")
         if event.get("type") != "message" or not isinstance(message, dict):
             continue
@@ -452,43 +508,65 @@ def _branch_endpoints(events: list[dict], tools: set[str], urls: dict) -> set[st
             name = block.get("name")
             if not isinstance(name, str):
                 continue
-            if name == "exec":
-                args = parse_openclaw_arguments(block.get("arguments", {}))
-                if not isinstance(args, dict):
-                    continue
+            args = parse_openclaw_arguments(block.get("arguments", {}))
+            if not isinstance(args, dict):
+                continue
+            mcporter = name == "exec"
+            if mcporter:
                 parsed = _parse_mcporter_call(args.get("command", ""), tools)
                 if not parsed:
                     continue
-                name = parsed[0]
+                name, args, _ = parsed
             else:
                 name = name.split("__", 1)[-1]
             if name in tools and isinstance(urls.get(name), str):
-                endpoints.add(urls[name])
-    return endpoints
+                path = urlsplit(urls[name])[:3]
+                calls[path].append((event.get("id") in active_ids, args, mcporter))
+    return calls
 
 
 def _check_branch_audit(
-    task: dict, audits: dict, audit_urls: dict, discarded: set[str]
+    task: dict, audits: dict, audit_urls: dict, branch_calls: dict
 ) -> None:
-    """A service reset spans the trial, not individual session branches."""
-    if not discarded:
+    """Do not credit a discarded write without evidence of active ownership."""
+    if not branch_calls:
         return
-    paths = {urlsplit(url)[:3] for url in discarded}
     for action in task.get("expected_actions") or []:
         if not isinstance(action, dict) or not action.get("required", True):
             continue
         service = action.get("service")
         audit = audits.get(service)
-        if not isinstance(audit, dict) or not audit.get(action.get("action_key")):
+        key = action.get("action_key")
+        actions = audit.get(key) if isinstance(audit, dict) else None
+        if not actions:
             continue
         origin = urlsplit(audit_urls.get(service, ""))[:2]
         for call in audit.get("calls") or []:
             endpoint = call.get("endpoint") if isinstance(call, dict) else None
-            if isinstance(endpoint, str) and (*origin, endpoint) in paths:
-                raise RequiredAuditError(
-                    f"Required {service} audit includes a call from a discarded "
-                    "session branch. Retry the trial with fresh services."
-                )
+            if not isinstance(endpoint, str):
+                continue
+            candidates = branch_calls.get((*origin, endpoint), ())
+            if all(active for active, _, _ in candidates):
+                continue
+            if key in _ACTION_RECEIPTS and isinstance(actions, list):
+                if not _produced_action(call, key, actions):
+                    continue
+                # Neither missing evidence nor two identical requests can
+                # establish which branch produced the recorded action.
+                owners = {
+                    active
+                    for active, args, mcporter in candidates
+                    if _matches_request(args, call.get("request_body"), mcporter)
+                }
+                if owners == {True}:
+                    continue
+            elif any(active for active, _, _ in candidates):
+                # Unknown action formats retain the original endpoint check.
+                continue
+            raise RequiredAuditError(
+                f"Required {service} audit may include a write from a discarded "
+                "session branch. Retry the trial with fresh services."
+            )
 
 
 def _usage_count(usage: dict, field: str) -> int:
@@ -615,12 +693,9 @@ def convert_session_to_trace(
             url = _shift_url(url, mock_port_offset)
         endpoint_urls.setdefault(endpoint.get("tool_name"), url)
 
-    # Audits cover the full trial. A rewritten suffix may keep the same
-    # endpoints, so only check calls absent from the entire active path.
-    discarded = set()
+    branch_calls = {}
     if len(records) != len(session_events) and _required_audit_services(task):
-        discarded = _branch_endpoints(records, task_tools, endpoint_urls)
-        discarded -= _branch_endpoints(session_events, task_tools, endpoint_urls)
+        branch_calls = _branch_calls(records, session_events, task_tools, endpoint_urls)
     del records
 
     # --- mcporter extraction helper ---
@@ -946,7 +1021,7 @@ def convert_session_to_trace(
             service_audit_urls[svc_name] = _service_audit_url(
                 svc, port_offset=mock_port_offset
             )
-    _check_branch_audit(task, audit_data, service_audit_urls, discarded)
+    _check_branch_audit(task, audit_data, service_audit_urls, branch_calls)
     for svc_name, svc_audit in audit_data.items():
         output_events.append({
             "type": "audit_snapshot",

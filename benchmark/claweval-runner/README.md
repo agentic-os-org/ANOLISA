@@ -379,10 +379,16 @@ headers use the same ID. Split combined archives into separate files
 before retrying. Headerless sessions are still supported.
 
 A service audit can still include calls from a discarded session branch.
-If a required action is present and the audit lists an endpoint used only
-on a discarded branch, conversion stops and preserves the previous trace.
-Retry with fresh services. Shortening a result while keeping the same
-call on the active branch remains supported.
+ClawEval matches a required action to the write response and the request
+arguments recorded by the mock service. A discarded read does not invalidate
+an active write. If a discarded branch used the write endpoint, the
+request must match the active branch alone. Missing or ambiguous evidence
+stops conversion and preserves the previous trace. Retry with fresh services.
+
+For older logs without a response body, the converter uses the known write
+endpoint. For unknown action formats, it still rejects an audited endpoint
+used only by a discarded branch. Shortened results with the original call
+remain supported.
 
 If a session line starts with `{` after whitespace but is not valid JSON,
 conversion reports its line number and preserves the previous trace. Restore

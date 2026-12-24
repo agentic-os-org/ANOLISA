@@ -122,3 +122,181 @@ def test_branch_keeps_independent_audit_and_rewritten_results(
     assert rows[-1]["final_text"] == "Discuss the Q1 roadmap."
     assert rows[-2]["audit_data"] == audit
     assert sum(r["type"] == "tool_dispatch" for r in rows) == int(case == "rewrite")
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("discarded", ["list", "get", "delete", "other", "failed"])
+def test_discarded_call_did_not_create_the_active_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool, discarded: str
+) -> None:
+    session = Path(_session(tmp_path))
+    rows = [json.loads(s) for s in session.read_bytes().splitlines()]
+    meeting = {"event_id": "one", "title": "Project Sync"}
+    create = {"status": "created", "event": meeting}
+    path, response = {
+        "list": ("/calendar/events", {"events": [meeting]}),
+        "get": ("/calendar/events/get", meeting),
+        "delete": ("/calendar/events/delete", {"status": "deleted", "event": meeting}),
+        "other": (CREATE, {"status": "created", "event": {"event_id": "two"}}),
+        "failed": (CREATE, {"error": "unavailable"}),
+    }[discarded]
+    old = rows[2]["message"]["content"][0]
+    old.update(name="old", arguments={"title": "Old"})
+    current = dict(
+        old, name="create", id="current", arguments={"title": "Project Sync"}
+    )
+    rows.insert(-1, _call_entry(current))
+    rows[-1]["parentId"] = "active"
+    session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    task = dict(
+        TASK,
+        tools=[*TASK["tools"], {"name": "old"}],
+        tool_endpoints=[
+            *TASK["tool_endpoints"],
+            {"tool_name": "old", "url": "http://localhost:9101" + path},
+        ],
+    )
+    calls = [
+        {"endpoint": path, "request_body": old["arguments"], "response_body": response},
+        {
+            "endpoint": CREATE,
+            "request_body": current["arguments"],
+            "response_body": create,
+        },
+    ]
+    audit = {"calendar": {"created_events": [meeting], "calls": calls}}
+    monkeypatch.setattr(converter, "fetch_audit_data", lambda *a, **kw: audit)
+    trace = tmp_path / "trace.jsonl"
+    converter.convert_session_to_trace(
+        str(session), task, str(trace), preloaded_audit_data=audit if saved else None
+    )
+    assert (
+        json.loads(trace.read_bytes().splitlines()[-2])["audit_data"]
+        == audit["calendar"]
+    )
+
+
+def _call_entry(block: dict) -> dict:
+    return {
+        "type": "message",
+        "id": "active",
+        "parentId": "new",
+        "message": {"role": "assistant", "content": [block]},
+    }
+
+
+@pytest.mark.parametrize("mcporter", [False, True])
+def test_shared_endpoint_does_not_hide_a_discarded_action(
+    tmp_path: Path, mcporter: bool
+) -> None:
+    session = Path(_session(tmp_path, mcporter=mcporter))
+    rows = [json.loads(s) for s in session.read_bytes().splitlines()]
+    old = rows[2]["message"]["content"][0]
+    old["arguments"] = (
+        {"command": "mcporter call create title:Yesterday"}
+        if mcporter
+        else {"kwargs": '{"title":"Yesterday"}'}
+    )
+    current = dict(old, id="current", name="create", arguments={"title": "Today"})
+    rows.insert(-1, _call_entry(current))
+    rows[-1]["parentId"] = "active"
+    session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    event = {"event_id": "one", "title": "Yesterday"}
+    call = {
+        "endpoint": CREATE,
+        "request_body": {"title": "Yesterday", "attendees": []},
+        "response_body": {"status": "created", "event": event},
+    }
+    audit = {"calendar": {"created_events": [event], "calls": [call]}}
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"prior")
+    with pytest.raises(converter.RequiredAuditError, match="discarded"):
+        converter.convert_session_to_trace(
+            str(session), TASK, str(trace), preloaded_audit_data=audit
+        )
+    assert trace.read_bytes() == b"prior"
+
+    # A matching active request must not be rejected just because an old
+    # call went to the same endpoint. Service defaults are absent in the log.
+    call["request_body"]["title"] = "Today"
+    event["title"] = "Today"
+    converter.convert_session_to_trace(
+        str(session), TASK, str(trace), preloaded_audit_data=audit
+    )
+    assert (
+        json.loads(trace.read_bytes().splitlines()[-2])["audit_data"]
+        == audit["calendar"]
+    )
+
+
+@pytest.mark.parametrize("value", [[{"id": "one"}], {"id": "one"}])
+def test_unknown_required_action_keeps_endpoint_fallback(
+    tmp_path: Path, value: object
+) -> None:
+    task = dict(
+        TASK,
+        expected_actions=[{"service": "calendar", "action_key": "bookings"}],
+    )
+    audit = {"calendar": {"bookings": value, "calls": [{"endpoint": CREATE}]}}
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"original")
+    with pytest.raises(converter.RequiredAuditError, match="discarded"):
+        converter.convert_session_to_trace(
+            _session(tmp_path), task, str(trace), preloaded_audit_data=audit
+        )
+    assert trace.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize(
+    ("quantity", "active"), [(2, 3), (3, 3), (9, 3), (None, 3), (2, 2)]
+)
+def test_mcporter_write_requires_matching_active_request(
+    tmp_path: Path, quantity: int | None, active: int
+) -> None:
+    path = "/inventory/orders/create"
+    task = {
+        "task_id": "T001",
+        "services": [
+            {
+                "name": "inventory",
+                "reset_endpoint": "http://localhost:9108/inventory/reset",
+            }
+        ],
+        "tools": [{"name": "create"}],
+        "tool_endpoints": [
+            {"tool_name": "create", "url": "http://localhost:9108" + path}
+        ],
+        "expected_actions": [{"service": "inventory", "action_key": "orders"}],
+    }
+    session = Path(_session(tmp_path, mcporter=True))
+    rows = [json.loads(s) for s in session.read_bytes().splitlines()]
+    old = rows[2]["message"]["content"][0]
+    command = "mcporter call create product_id:001 quantity:"
+    old["arguments"] = {"command": command + "2"}
+    current = dict(old, id="next", arguments={"command": command + str(active)})
+    rows.insert(-1, _call_entry(current))
+    rows[-1]["parentId"] = "active"
+    session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    order = {"product_id": "001", "quantity": quantity or 2, "supplier": None}
+    call = {
+        "endpoint": path,
+        "request_body": order if quantity is not None else None,
+        "response_body": {"status": "created", "order": order},
+    }
+    audit = {"inventory": {"orders": [order], "calls": [call]}}
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"original")
+    if quantity == 3:
+        converter.convert_session_to_trace(
+            str(session), task, str(trace), preloaded_audit_data=audit
+        )
+        assert (
+            json.loads(trace.read_bytes().splitlines()[-2])["audit_data"]
+            == audit["inventory"]
+        )
+    else:
+        with pytest.raises(converter.RequiredAuditError, match="discarded"):
+            converter.convert_session_to_trace(
+                str(session), task, str(trace), preloaded_audit_data=audit
+            )
+        assert trace.read_bytes() == b"original"
