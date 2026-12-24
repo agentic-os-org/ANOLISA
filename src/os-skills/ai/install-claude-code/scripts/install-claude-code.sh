@@ -633,6 +633,66 @@ try_nvm_install() {
 # =============================================================================
 # Configuration
 # =============================================================================
+api_key_has_control_chars() {
+  local key="$1"
+  (
+    export LC_ALL=C
+    if [[ "$key" == *[[:cntrl:]]* ]]; then
+      exit 0
+    fi
+    # UTF-8 C1 control characters U+0080..U+009F encode as 0xC2 followed by
+    # 0x80..0x9F. In valid UTF-8, 0xC2 is only ever a 2-byte lead byte, so
+    # scanning for that exact byte pair cannot false-positive on printable UTF-8.
+    rest="$key"
+    while [[ "$rest" == *$'\xc2'* ]]; do
+      rest="${rest#*$'\xc2'}"
+      case "$rest" in
+        $'\x80'*|$'\x81'*|$'\x82'*|$'\x83'*|$'\x84'*|$'\x85'*|$'\x86'*|$'\x87'*|\
+        $'\x88'*|$'\x89'*|$'\x8a'*|$'\x8b'*|$'\x8c'*|$'\x8d'*|$'\x8e'*|$'\x8f'*|\
+        $'\x90'*|$'\x91'*|$'\x92'*|$'\x93'*|$'\x94'*|$'\x95'*|$'\x96'*|$'\x97'*|\
+        $'\x98'*|$'\x99'*|$'\x9a'*|$'\x9b'*|$'\x9c'*|$'\x9d'*|$'\x9e'*|$'\x9f'*)
+          exit 0
+          ;;
+      esac
+    done
+    exit 1
+  )
+}
+
+api_key_is_blank() {
+  local key="$1"
+  (
+    export LC_ALL=C
+    # Strip ASCII whitespace and UTF-8 encodings of Unicode whitespace plus
+    # BOM (U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F,
+    # U+3000, U+FEFF) from the front; if nothing remains, the key is blank.
+    trimmed="$key"
+    while [[ -n "$trimmed" ]]; do
+      case "$trimmed" in
+        [[:space:]]*)
+          trimmed="${trimmed:1}"
+          ;;
+        $'\xc2'$'\xa0'*)
+          trimmed="${trimmed:2}"
+          ;;
+        $'\xe1'$'\x9a'$'\x80'*|\
+        $'\xe2'$'\x80'$'\x80'*|$'\xe2'$'\x80'$'\x81'*|$'\xe2'$'\x80'$'\x82'*|\
+        $'\xe2'$'\x80'$'\x83'*|$'\xe2'$'\x80'$'\x84'*|$'\xe2'$'\x80'$'\x85'*|\
+        $'\xe2'$'\x80'$'\x86'*|$'\xe2'$'\x80'$'\x87'*|$'\xe2'$'\x80'$'\x88'*|\
+        $'\xe2'$'\x80'$'\x89'*|$'\xe2'$'\x80'$'\x8a'*|\
+        $'\xe2'$'\x80'$'\xa8'*|$'\xe2'$'\x80'$'\xa9'*|$'\xe2'$'\x80'$'\xaf'*|\
+        $'\xe2'$'\x81'$'\x9f'*|$'\xe3'$'\x80'$'\x80'*|$'\xef'$'\xbb'$'\xbf'*)
+          trimmed="${trimmed:3}"
+          ;;
+        *)
+          exit 1
+          ;;
+      esac
+    done
+    exit 0
+  )
+}
+
 write_config() {
   local api_key="${CLAUDE_API_KEY:-}"
 
@@ -652,6 +712,24 @@ write_config() {
     return 0
   fi
 
+  local settings_file="$HOME/.claude/settings.json"
+
+  # Reject control characters and whitespace-only keys before creating ~/.claude
+  # or branching on python3: writing either produces a broken ANTHROPIC_AUTH_TOKEN
+  # (invalid HTTP header value or blank token) and would rotate a working config.
+  if api_key_has_control_chars "$api_key"; then
+    CONFIG_WRITE_FAILED=true
+    warn "CLAUDE_API_KEY contains control characters — leaving $settings_file untouched."
+    warn "Remove newlines, tabs, or other control characters from the key, then re-run --config."
+    return 0
+  fi
+  if api_key_is_blank "$api_key"; then
+    CONFIG_WRITE_FAILED=true
+    warn "CLAUDE_API_KEY is blank (whitespace-only) — leaving $settings_file untouched."
+    warn "Provide a non-empty API key, then re-run --config."
+    return 0
+  fi
+
   # A regular file at ~/.claude (or an unwritable HOME) makes mkdir fail;
   # under `set -e` that used to abort the whole install before the tokenless
   # step and the final banner. Report it like the other configuration
@@ -661,7 +739,6 @@ write_config() {
     err "$HOME/.claude could not be created (not a usable directory) — leaving the API configuration unwritten."
     return 0
   fi
-  local settings_file="$HOME/.claude/settings.json"
 
   # The four keys go into the document the user already has, not over it: this
   # file carries their permissions, hooks and status line, and "Also write ..."
@@ -681,15 +758,7 @@ write_config() {
       fi
       return 0
     fi
-    # Nothing to merge into: escape the key so the document stays parseable.
-    # A control character has no hand-written JSON escape here, and writing a
-    # document Claude Code rejects is the defect this script exists to fix.
-    if [[ "$api_key" == *[[:cntrl:]]* ]]; then
-      CONFIG_WRITE_FAILED=true
-      warn "CLAUDE_API_KEY contains control characters — leaving $settings_file untouched."
-      warn "Install python3, or set the key by hand, then re-run --config."
-      return 0
-    fi
+    # Nothing to merge into: escape `"` and `\` so the document stays parseable.
     local escaped_key
     escaped_key="$(printf '%s' "$api_key" | sed 's/[\"]/\\&/g')"
     # Stage privately (umask 077 + mktemp) and rename into place so the
@@ -752,7 +821,17 @@ path = sys.argv[1]
 backup = sys.argv[2] if len(sys.argv) > 2 else ""
 # The key travels in the environment, not in argv: /proc/<pid>/cmdline is
 # world-readable, while /proc/<pid>/environ is restricted to the same user.
-api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
+# Read raw UTF-8 bytes when available so LC_ALL=C without locale coercion still
+# decodes Unicode whitespace/C1 controls instead of surrogate-escaping them.
+raw_api_key = os.environb.get(b"CLAUDE_SETTINGS_API_KEY") if hasattr(os, "environb") else None
+if raw_api_key is not None:
+    try:
+        api_key = raw_api_key.decode("utf-8")
+    except UnicodeDecodeError:
+        print("CLAUDE_API_KEY is not valid UTF-8", file=sys.stderr)
+        sys.exit(4)
+else:
+    api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
 
 
 def publish_backup(staging, target):
@@ -866,6 +945,12 @@ def _validate_unicode(document):
 
 
 def merge():
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in api_key):
+        print("CLAUDE_API_KEY contains control characters", file=sys.stderr)
+        sys.exit(4)
+    if not api_key or all(ch.isspace() or ch == "\ufeff" for ch in api_key):
+        print("CLAUDE_API_KEY is blank (whitespace-only)", file=sys.stderr)
+        sys.exit(4)
     raw_existing = None
     try:
         info = os.stat(path)
@@ -974,6 +1059,7 @@ PYEOF
   case "$merge_rc" in
     0) ok "Configuration written to $settings_file" ;;
     3) CONFIG_WRITE_FAILED=true; warn "left $settings_file untouched — it is not a JSON document this script can merge into." ;;
+    4) CONFIG_WRITE_FAILED=true; warn "left $settings_file untouched — CLAUDE_API_KEY is invalid." ;;
     *) CONFIG_WRITE_FAILED=true; err "Failed to update $settings_file (python3 exited $merge_rc)"; return 0 ;;
   esac
 }
