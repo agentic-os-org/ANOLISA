@@ -192,17 +192,15 @@ def _safe_int(value: object) -> int | None:
     return None
 
 
-def _mean(values: list[int]) -> float:
-    """Return the arithmetic mean for a non-empty list, else 0.0."""
-    if not values:
-        return 0.0
-    return sum(values) / len(values)
+def _mean(values: list[int]) -> Fraction:
+    """Keep integer counts exact until the CSV precision is known."""
+    return Fraction(sum(values), len(values)) if values else Fraction(0)
 
 
-def _trimmed_mean(values: list[int], trim_ratio: float) -> float:
+def _trimmed_mean(values: list[int], trim_ratio: float) -> Fraction:
     """Return the trimmed mean for a list, falling back to the mean when needed."""
     if not values:
-        return 0.0
+        return Fraction(0)
 
     ordered = sorted(values)
     trim_count = floor(len(ordered) * Fraction(str(trim_ratio)))
@@ -211,6 +209,9 @@ def _trimmed_mean(values: list[int], trim_ratio: float) -> float:
     return _mean(ordered[trim_count:-trim_count])
 
 
-def _format_metric(value: float) -> str:
-    """Format a metric value for CSV output."""
-    return f"{value:.2f}"
+def _format_metric(value: Fraction) -> str:
+    """Round once to hundredths, including exact ties to even."""
+    hundredths = round(value * 100)
+    whole, remainder = divmod(abs(hundredths), 100)
+    sign = "-" if hundredths < 0 else ""
+    return f"{sign}{whole}.{remainder:02d}"
