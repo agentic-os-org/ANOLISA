@@ -252,9 +252,10 @@ def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
 def _usage_int(usage: dict[str, Any], *keys: str) -> int:
     for key in keys:
         value = usage.get(key)
-        if isinstance(value, int) and not isinstance(value, bool):
+        # A negative fraction would otherwise become zero and hide a usable alias.
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             return value
-        if isinstance(value, float) and math.isfinite(value):
+        if isinstance(value, float) and math.isfinite(value) and value >= 0:
             return int(value)
     return 0
 

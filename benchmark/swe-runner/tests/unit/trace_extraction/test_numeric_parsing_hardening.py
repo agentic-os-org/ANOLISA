@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 
 import pytest
 
@@ -26,6 +27,34 @@ from swe_runner.trace_extraction.openclaw_jsonl import (
 @pytest.mark.parametrize("value", [True, False])
 def test_usage_int_ignores_bool(value: bool) -> None:
     assert _usage_int({"input": value}, "input") == 0
+
+
+@pytest.mark.parametrize("invalid", [-5, -0.5])
+def test_negative_turn_cannot_reduce_session_usage(tmp_path: Path, invalid: float) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "session.jsonl"
+    turns = [
+        {"input": 12, "output": 3, "cacheRead": 4, "totalTokens": 19},
+        {
+            "input": invalid,
+            "prompt_tokens": 8,
+            "output": 0,
+            "completion_tokens": 7,
+            "cacheRead": invalid,
+            "totalTokens": invalid,
+            "total": 8,
+        },
+    ]
+    path.write_text("".join(json.dumps({"usage": turn}) + "\n" for turn in turns), encoding="utf-8")
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["total_input_tokens"] == 20
+    assert trace["total_output_tokens"] == 3
+    assert trace["total_cache_read_tokens"] == 4
+    assert trace["total_reported_tokens"] == 27
+    assert trace["steps"][1]["input_tokens"] == 8
 
 
 def test_usage_int_bool_falls_through_to_next_alias() -> None:
