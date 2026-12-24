@@ -117,8 +117,8 @@ if ! command -v qwenpaw &>/dev/null \
   && [ -x "${QWENPAW_DIR}/bin/qwenpaw" ]; then
   export PATH="$PATH:${QWENPAW_DIR}/bin"
 fi
-if command -v qwenpaw &>/dev/null; then
-  echo "  qwenpaw 已安装: $(qwenpaw --version 2>/dev/null || echo '未知版本')"
+if qwenpaw_version="$(qwenpaw --version 2>/dev/null)" && [ -n "$qwenpaw_version" ]; then
+  echo "  qwenpaw 已安装: $qwenpaw_version"
 else
   uv_pip_args=(pip install qwenpaw)
   if [ -z "${VIRTUAL_ENV:-}" ]; then
@@ -131,6 +131,10 @@ else
     curl -fsSL https://qwenpaw.agentscope.io/install.sh | bash
   fi
   export PATH="$HOME/.qwenpaw/bin:$PATH"
+  if ! qwenpaw_version="$(qwenpaw --version 2>/dev/null)" || [ -z "$qwenpaw_version" ]; then
+    echo "  错误: 安装后无法运行 qwenpaw --version，请检查 Python 环境和 PATH。" >&2
+    exit 1
+  fi
   # 写入 bashrc（如果还没有的话）
   if ! grep -qF -- '.qwenpaw/bin' "$HOME/.bashrc" 2>/dev/null; then
     # A read-only ~/.bashrc must not abort the remaining steps under set -e.
@@ -140,7 +144,7 @@ else
       echo '  警告: 无法写入 ~/.bashrc，请手动添加: export PATH="$HOME/.qwenpaw/bin:$PATH"' >&2
     fi
   fi
-  echo "  安装完成: $(qwenpaw --version 2>/dev/null || echo '请重新打开终端')"
+  echo "  安装完成: $qwenpaw_version"
 fi
 
 # ── 步骤 3: 创建目录结构 ──────────────────────────────────

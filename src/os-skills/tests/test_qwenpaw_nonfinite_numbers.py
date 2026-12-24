@@ -39,7 +39,15 @@ class QwenPawNonfiniteNumbersTests(unittest.TestCase):
             ("uv", "echo 'uv 0.6.0-stub'"),
             ("sleep", "exit 0"),
             ("curl", "printf 200"),
-            ("qwenpaw", f'[ "$1" = app ] && : > "{self.started}"\nexit 0'),
+            (
+                "qwenpaw",
+                'if [ "$1" = --version ]; then\n'
+                '  echo "qwenpaw 0.1.0-stub"\n'
+                '  exit 0\n'
+                'fi\n'
+                f'[ "$1" = app ] && : > "{self.started}"\n'
+                'exit 0',
+            ),
         ):
             stub = self.stubs / name
             stub.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
