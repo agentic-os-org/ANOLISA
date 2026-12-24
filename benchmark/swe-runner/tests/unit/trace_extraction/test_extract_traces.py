@@ -1096,6 +1096,31 @@ def test_empty_usage_preserves_cost_and_ignores_non_model_messages(tmp_path: Pat
     assert trace["providers"] == ["p"]
 
 
+@pytest.mark.parametrize(
+    "ambiguous",
+    [
+        '{"usage":{"input":3,"input":900}}',
+        '{"usage":{"input":3},"usage":{"output":900}}',
+        '{"message":{"role":"user","role":"assistant","usage":{"input":900}}}',
+    ],
+)
+def test_duplicate_session_fields_cannot_replace_usage(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, ambiguous: str
+) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "session.jsonl"
+    lines = ['{"usage":{"input":7}}', ambiguous, '{"usage":{"input":8}}']
+    path.write_text("\n".join(lines), encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["total_steps"] == 2
+    assert trace["total_input_tokens"] == 15
+    assert trace["total_output_tokens"] == 0
+    assert "line=2" in caplog.text
+    assert "duplicate" in caplog.text
+
+
 def test_usage_overflow_does_not_break_trace_export():
     from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
 

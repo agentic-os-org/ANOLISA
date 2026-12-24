@@ -584,10 +584,11 @@ nonblank model names from the `steps` array in first-seen order. If `steps`
 is missing or is not an array, the model cell stays empty and analysis
 continues with the other metrics.
 
-If an OpenClaw JSONL record exceeds Python's integer conversion or JSON
-nesting limit, the reader logs the file and record number, skips that record,
-and continues. Check these warnings before comparing token totals because
-skipped turns do not contribute to the report.
+If an OpenClaw JSONL record repeats a field in one object or exceeds
+Python's integer conversion or JSON nesting limit, the reader logs
+the file and record number, skips that record, and continues. Check
+these warnings before comparing token totals because skipped turns
+do not contribute to the report.
 
 Concurrent recorders publish each completed session under a distinct `traceN.json` name.
 Analysis can run during recording and reads only numbered traces whose contents have

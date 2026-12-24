@@ -538,7 +538,8 @@ JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容�
 `steps` 数组中的非空白模型名并去重。如果 `steps` 缺失或类型不是数组，
 模型列留空，其他指标继续统计。
 
-如果 OpenClaw JSONL 记录超出 Python 的整数转换或 JSON 嵌套深度限制，
+如果 OpenClaw JSONL 记录在同一对象中含有重复字段，
+或超出 Python 的整数转换或 JSON 嵌套深度限制，
 读取器会记录文件名和记录序号，跳过该条记录并继续读取。被跳过的轮次不计入
 报告，比较 token 总量前请先检查这些警告。
 
