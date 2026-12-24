@@ -257,6 +257,43 @@ def test_analysis_names_output_after_selected_batch(
     assert report["trace_name"] == batch.name
 
 
+@pytest.mark.parametrize("name", ["summary.txt", "summary.csv", "report.json"])
+@pytest.mark.parametrize("kind", ["hardlink", "symlink", "directory"])
+def test_analysis_checks_all_summary_targets_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, kind: str
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    source = batch / "batch_results.json"
+    target = batch / name
+    if kind == "directory":
+        target.mkdir()
+    else:
+        try:
+            if kind == "hardlink":
+                target.hardlink_to(source)
+            else:
+                target.symlink_to(source)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"{kind} unavailable: {exc}")
+
+    for other in ("summary.txt", "summary.csv", "report.json"):
+        if other != name:
+            (batch / other).write_bytes(b"previous")
+    saved = {p: p.read_bytes() for p in batch.iterdir() if p.is_file()}
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(tmp_path)]
+    )
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert name in str(error.value)
+    assert "--output-dir" in str(error.value)
+    assert {p: p.read_bytes() for p in saved} == saved
+    assert not (batch / "reports").exists()
+    if kind != "directory":
+        assert target.samefile(source)
+
+
 def test_analysis_rejects_unnamed_trace_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

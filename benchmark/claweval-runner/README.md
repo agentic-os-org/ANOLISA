@@ -981,6 +981,12 @@ If the archive has no `batch_summary.json` but the destination already has
 one, use a fresh `--output-dir`. Analysis stops before writing any reports
 rather than leaving another batch’s metrics beside the new results.
 
+You can still export in place. If `summary.txt`, `summary.csv` or
+`report.json` already exists, it must be a regular file with no other
+hard links. A symbolic link or a directory at any of these paths also
+stops analysis before it writes reports. Choose a fresh `--output-dir`
+to keep linked files intact.
+
 When the summary specifies `trials_per_task` as N, the analyzer checks
 `pass_at_N`, `pass_hat_N` and `mean_pass_at_1` against the range allowed
 by the recorded trials. A missing or null verdict leaves that attempt
