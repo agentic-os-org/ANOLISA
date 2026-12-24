@@ -28,13 +28,13 @@ def find_latest_batch_dir(trace_root: Path) -> Path | None:
     except OSError:
         return None
 
-    candidates: list[tuple[float, float, str, Path]] = []
+    candidates: list[tuple[int, int, str, Path]] = []
     for child in entries:
         try:
             results = child / "batch_results.json"
             if child.is_dir() and results.is_file():
                 candidates.append(
-                    (results.stat().st_mtime, child.stat().st_mtime, child.name, child)
+                    (results.stat().st_mtime_ns, child.stat().st_mtime_ns, child.name, child)
                 )
         except OSError:
             continue
