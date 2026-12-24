@@ -5,10 +5,10 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct PreparedOperation {
+pub(in crate::extension) struct PreparedOperation {
     pub(super) schema_version: u32,
     pub(super) preflight: ExtensionPreflight,
-    pub(super) prepared_at: chrono::DateTime<Utc>,
+    pub(in crate::extension) prepared_at: chrono::DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -793,26 +793,7 @@ impl ExtensionInstaller {
         &self,
         operation_id: &str,
     ) -> Result<PreparedOperation, InstallerError> {
-        let path = self.store.operation(operation_id);
-        let bytes = fs::read(&path).map_err(|error| {
-            InstallerError::new(
-                "extension_operation_not_found",
-                format!("failed to read {}: {error}", path.display()),
-            )
-        })?;
-        let operation: PreparedOperation = serde_json::from_slice(&bytes).map_err(|error| {
-            InstallerError::new(
-                "extension_operation_invalid",
-                format!("failed to parse {}: {error}", path.display()),
-            )
-        })?;
-        if operation.schema_version != OPERATION_SCHEMA_VERSION {
-            return Err(InstallerError::new(
-                "extension_operation_schema_unsupported",
-                format!("unsupported operation schema {}", operation.schema_version),
-            ));
-        }
-        Ok(operation)
+        read_operation(&self.store, operation_id)
     }
 
     fn write_receipt(
@@ -1064,4 +1045,30 @@ impl ExtensionInstaller {
         })?;
         remove_file_if_exists(&self.store.pending_commit_journal(operation_id))
     }
+}
+
+pub(in crate::extension) fn read_operation(
+    store: &StorePaths,
+    operation_id: &str,
+) -> Result<PreparedOperation, InstallerError> {
+    let path = store.operation(operation_id);
+    let bytes = fs::read(&path).map_err(|error| {
+        InstallerError::new(
+            "extension_operation_not_found",
+            format!("failed to read {}: {error}", path.display()),
+        )
+    })?;
+    let operation: PreparedOperation = serde_json::from_slice(&bytes).map_err(|error| {
+        InstallerError::new(
+            "extension_operation_invalid",
+            format!("failed to parse {}: {error}", path.display()),
+        )
+    })?;
+    if operation.schema_version != OPERATION_SCHEMA_VERSION {
+        return Err(InstallerError::new(
+            "extension_operation_schema_unsupported",
+            format!("unsupported operation schema {}", operation.schema_version),
+        ));
+    }
+    Ok(operation)
 }
