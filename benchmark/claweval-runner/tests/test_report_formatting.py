@@ -406,10 +406,10 @@ def test_archive_keeps_unknown_and_boolean_pass_flags(
     entrypoint: ModuleType,
 ) -> None:
     data = [
-        {"trials": [{}]},
-        {"avg_passed": None, "trials": [{"passed": None}]},
-        {"avg_passed": False, "trials": [{"passed": False}]},
-        {"avg_passed": True, "trials": [{"passed": True}]},
+        {"task_id": "T001", "trials": [{}]},
+        {"task_id": "T002", "avg_passed": None, "trials": [{"passed": None}]},
+        {"task_id": "T003", "avg_passed": False, "trials": [{"passed": False}]},
+        {"task_id": "T004", "avg_passed": True, "trials": [{"passed": True}]},
     ]
     entrypoint.validate_pass_flags(data)
     assert entrypoint.count_passed_tasks(data) == 1
@@ -572,7 +572,7 @@ def test_load_reports_collects_only_valid_sources(
 @pytest.mark.parametrize("error", [None, "", "timeout"])
 def test_batch_error_markers_keep_recorded_meaning(entrypoint, error):
     trial = {"error": error, "passed": True}
-    task = {"error": error, "avg_passed": True, "trials": [trial]}
+    task = {"task_id": "T001", "error": error, "avg_passed": True, "trials": [trial]}
     entrypoint.validate_pass_flags([task])
     assert entrypoint.count_passed_tasks([task]) == int(not error)
     assert entrypoint.count_passed_trials([trial]) == int(not error)
@@ -614,3 +614,58 @@ def test_structured_report_never_credits_an_errored_trial(entrypoint: ModuleType
     assert trials[0]["passed"] is False
     assert trials[1]["passed"] is True
     assert report["summary"]["passed_trials"] == 1
+
+
+@pytest.mark.parametrize(
+    ("batch", "field"),
+    [
+        ([{"avg_passed": True, "trials": [{"passed": True}]}], r"task\[0\]\.task_id"),
+        ([{"task_id": None, "avg_passed": True, "trials": [{"passed": True}]}], r"task\[0\]\.task_id"),
+        ([{"task_id": "", "avg_passed": True, "trials": [{"passed": True}]}], r"task\[0\]\.task_id"),
+        ([{"task_id": "  ", "avg_passed": True, "trials": [{"passed": True}]}], r"task\[0\]\.task_id"),
+        ([{"task_id": "\t\n", "avg_passed": True, "trials": [{"passed": True}]}], r"task\[0\]\.task_id"),
+        ([{"task_id": 123, "avg_passed": True, "trials": [{"passed": True}]}], r"task\[0\]\.task_id"),
+        ([{"task_id": True, "avg_passed": True, "trials": [{"passed": True}]}], r"task\[0\]\.task_id"),
+        ([{"task_id": ["T001"], "avg_passed": True, "trials": [{"passed": True}]}], r"task\[0\]\.task_id"),
+        (
+            [
+                {"task_id": "T001", "trials": []},
+                {"task_id": "  ", "avg_passed": True, "trials": [{"passed": True}]},
+            ],
+            r"task\[1\]\.task_id",
+        ),
+    ],
+)
+def test_unidentified_tasks_rejected_and_preserve_previous_summary(
+    entrypoint: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: object,
+    field: str,
+) -> None:
+    trace = tmp_path / "batch"
+    trace.mkdir()
+    _expect_rejected_archive(entrypoint, trace, tmp_path, monkeypatch, batch, field)
+
+
+def test_valid_task_ids_preserved_exact_without_trimming_or_case_folding(
+    entrypoint: ModuleType,
+) -> None:
+    data = [
+        {"task_id": "T001", "avg_passed": True, "trials": [{"passed": True}]},
+        {"task_id": "t001", "avg_passed": False, "trials": [{"passed": False}]},
+        {"task_id": " T001 ", "avg_passed": True, "trials": [{"passed": True}]},
+    ]
+    entrypoint.validate_pass_flags(data)
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    rows = list(csv.DictReader(entrypoint.render_csv(build(data)).splitlines()))
+    header_ids = [row["Task ID"] for row in rows if row["Task ID"]]
+    assert header_ids == [" T001 ", "T001", "t001"]
+
+    with pytest.raises(ValueError, match="duplicate task_id:  T001 "):
+        entrypoint.validate_pass_flags(
+            [
+                {"task_id": " T001 ", "trials": []},
+                {"task_id": " T001 ", "trials": []},
+            ]
+        )
