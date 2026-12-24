@@ -847,5 +847,51 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
             )
 
 
+class VisibleContextSerializationTest(unittest.TestCase):
+    """_serialize_visible_context keeps healthy messages when one element fails."""
+
+    def setUp(self) -> None:
+        self.serialize = importlib.import_module(
+            "tokenless_agentscope._v2"
+        )._serialize_visible_context
+
+    def test_normal_message_list_keeps_json_array(self) -> None:
+        messages = [{"role": "user", "content": "hello"}]
+        self.assertEqual(json.loads(self.serialize(messages)), messages)
+
+    def test_cyclic_list_falls_back_to_repr(self) -> None:
+        cyclic: list = []
+        cyclic.append(cyclic)
+        self.assertEqual(self.serialize(cyclic), "[[...]]")
+
+    def test_deeply_nested_messages_fall_back_to_empty_string(self) -> None:
+        nested: object = 0
+        for _ in range(sys.getrecursionlimit() * 50):
+            nested = [nested]
+        self.assertEqual(self.serialize(nested), "")
+
+    def test_mixed_list_keeps_markers_from_healthy_messages(self) -> None:
+        marker = "0123456789abcdef01234567"
+        nested: object = 0
+        for _ in range(sys.getrecursionlimit() * 50):
+            nested = [nested]
+        messages = [{"role": "user", "content": f"recover {marker}"}, nested]
+        serialized = self.serialize(messages)
+        self.assertIn(marker, serialized)
+        self.assertEqual(
+            serialized.splitlines()[0], json.dumps(messages[0], ensure_ascii=False)
+        )
+
+    def test_raising_str_does_not_escape(self) -> None:
+        class Boom:
+            def __str__(self) -> str:
+                raise RuntimeError("boom")
+
+            def __repr__(self) -> str:
+                raise RuntimeError("boom")
+
+        self.assertEqual(self.serialize([Boom()]), "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ from anolisa_tokenless import (
 from tokenless_agentscope._contracts import (
     RetrieveToolDeclaration,
     ToolContract,
+    _serialize_visible_context,
     build_tool_contracts,
     retrieve_tool_declaration,
 )
@@ -55,17 +56,6 @@ def _decode_tool_arguments(raw: Any) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise TypeError("AgentScope tool input must decode to a JSON object")
     return arguments
-
-
-def _serialize_visible_context(messages: Any) -> str:
-    """Serialize model messages without letting deep or cyclic values escape."""
-    try:
-        return json.dumps(messages, ensure_ascii=False, default=str)
-    except (TypeError, ValueError, RecursionError):
-        try:
-            return repr(messages)
-        except Exception:
-            return ""
 
 
 def _marker_state(state: Any, session_markers: dict[str, frozenset[str]]) -> frozenset[str]:

@@ -168,14 +168,36 @@ def _decode_tool_arguments(raw: Any, tool_name: str) -> dict[str, Any]:
 
 
 def _serialize_visible_context(messages: Any) -> str:
-    """Serialize model messages without letting deep or cyclic values escape."""
+    """Serialize model messages without letting deep or cyclic values escape.
+
+    A whole-value json.dumps keeps the existing JSON string for normal message
+    lists. When that fails, each message is serialized on its own so one
+    pathological element cannot drop markers carried by its healthy neighbors;
+    an element that still cannot be serialized falls back to repr() and then
+    to an empty string.
+    """
     try:
         return json.dumps(messages, ensure_ascii=False, default=str)
-    except (TypeError, ValueError, RecursionError):
-        try:
-            return repr(messages)
-        except Exception:
-            return ""
+    except Exception:
+        logger.debug(
+            "tokenless: visible_context json.dumps failed; serializing per message",
+            exc_info=True,
+        )
+    if isinstance(messages, (list, tuple)):
+        parts = []
+        for message in messages:
+            try:
+                parts.append(json.dumps(message, ensure_ascii=False, default=str))
+            except Exception:
+                try:
+                    parts.append(repr(message))
+                except Exception:
+                    parts.append("")
+        return "\n".join(parts)
+    try:
+        return repr(messages)
+    except Exception:
+        return ""
 
 
 def _missing_sdk_surface(sdk: Any) -> list[str]:

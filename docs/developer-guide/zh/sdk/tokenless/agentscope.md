@@ -168,10 +168,16 @@ Block、Metadata 和最终结果状态均保持不变；后续 Block 失败时�
 对象时，Tokenless 采用 fail-open 策略：跳过 PreTool 参数改写，将复制后的调用原样转发给宿主
 `Toolkit`，不保留逐调用状态，并对后续到达的 `ToolResponse` 仅执行无损 PostTool 处理
 （`OutputOptimization.NONE`、`command=None`、`capabilities.recovery.kind="none"`）。
-解码期间因嵌套过深而抛出 `RecursionError` 的 JSON 与畸形 JSON 按同样方式处理。当模型调用消息列表
-无法序列化（嵌套过深或存在循环引用）时，适配器会传入空的或尽力而为的 `visible_context` 字符串，而不是让模型调用失败。
+解码期间因嵌套过深而抛出 `RecursionError` 的 JSON 与畸形 JSON 按同样方式处理。
 即使宿主修复了参数，大结果也可能完整传给模型，不再用 Stash 标记替代。
 非映射入参的校验、修复或抛错语义均由宿主框架自身契约决定。
+
+### 无法序列化的模型消息
+
+当模型调用的消息列表无法序列化（嵌套过深或存在循环引用）时，适配器仍会发起模型调用，而不是让调用失败。
+它会逐条序列化消息并拼接结果，因此正常消息的文本和 Marker 会保留；仍无法序列化的消息依次回退为
+`repr()` 和空字符串，并在 debug 日志中记录。由于 `visible_context` 是恢复 Marker 的授权来源，
+只出现在被丢弃消息中的 Marker 在下一次可序列化的模型调用之前会被 `tokenless_retrieve` 拒绝。
 
 ## 验证集成
 
