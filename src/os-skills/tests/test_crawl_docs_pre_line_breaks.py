@@ -48,6 +48,19 @@ class PreLineBreakInputTests(unittest.TestCase):
                 self.assertEqual(pre.get_text(), expected)
                 self.assertEqual(pre.find_all("br"), [])
 
+    def test_only_adjacent_inline_code_fragments_merge(self) -> None:
+        body = self._converter_input(
+            "<p><code>--</code><code><span>flag</span></code><code>=3</code></p>"
+            "<p><code>one</code> <code>two</code></p>"
+            "<pre><code>first</code><code>second</code></pre>"
+        )
+        for block, expected in zip(
+            [*body.find_all("p"), *body.find_all("pre")],
+            [["--flag=3"], ["one", "two"], ["first", "second"]],
+        ):
+            self.assertEqual([code.get_text() for code in block.find_all("code")], expected)
+        self.assertEqual(body.find("span").get_text(), "flag")
+
     def test_breaks_outside_pre_are_left_to_markdownify(self) -> None:
         body = self._converter_input(
             "<p>note<br>line</p><p><code>x<br>y</code></p>"
