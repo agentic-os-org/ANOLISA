@@ -253,6 +253,7 @@ def build_evaluation_config(
     timeout: int,
     run_id: str | None,
     cache_level: str,
+    namespace: str | None = "swebench",
 ) -> EvaluationConfig:
     """Build validated evaluation options from CLI values."""
     actual_run_id = (
@@ -267,6 +268,7 @@ def build_evaluation_config(
                 "timeout": timeout,
                 "run_id": actual_run_id,
                 "cache_level": cache_level,
+                "namespace": namespace,
             }
         )
     except ValidationError as exc:
@@ -294,6 +296,7 @@ def evaluate_patches_command(
         timeout=timeout,
         run_id=run_id,
         cache_level=cache_level,
+        namespace=namespace,
     )
     expanded_predictions = predictions.expanduser()
     if not expanded_predictions.exists():
@@ -305,7 +308,7 @@ def evaluate_patches_command(
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
     logger.info(
-        "EVALUATE_START predictions=%s subset=%s split=%s output_root=%s output=%s workers=%s run_id=%s",
+        "EVALUATE_START predictions=%s subset=%s split=%s output_root=%s output=%s workers=%s run_id=%s namespace=%s",
         resolved_predictions,
         config.subset,
         config.split,
@@ -313,6 +316,7 @@ def evaluate_patches_command(
         evaluate_output,
         config.workers,
         config.run_id,
+        config.namespace,
     )
     run_patch_evaluation(
         resolved_predictions,
@@ -323,7 +327,7 @@ def evaluate_patches_command(
         timeout=config.timeout,
         run_id=config.run_id,
         cache_level=config.cache_level,
-        namespace=None if namespace.lower() == "none" else namespace,
+        namespace=config.namespace,
     )
 
 

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -29,6 +31,71 @@ def _validate_nonblank_text(value: str) -> str:
     if not value.strip() or "\x00" in value:
         raise ValueError("must be a non-empty string without NUL bytes")
     return value
+
+
+_REGISTRY_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+_REPOSITORY_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$")
+
+
+def _is_valid_ascii_port(port: str) -> bool:
+    if not port or not (port.isascii() and port.isdigit()):
+        return False
+    stripped = port.lstrip("0")
+    return 1 <= len(stripped) <= 5 and 1 <= int(stripped) <= 65535
+
+
+def _is_valid_registry_host(host: str) -> bool:
+    if not host:
+        return False
+    labels = host.split(".")
+    if not all(_REGISTRY_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    if len(labels) > 1 and all(label.isdigit() for label in labels):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+    return True
+
+
+def _is_valid_registry(segment: str) -> bool:
+    if not segment:
+        return False
+    if segment.startswith("["):
+        host, sep, rest = segment[1:].partition("]")
+        if not sep or not host or "%" in host:
+            return False
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        if not rest:
+            return True
+        return rest.startswith(":") and _is_valid_ascii_port(rest[1:])
+    if "[" in segment or "]" in segment:
+        return False
+    if ":" in segment:
+        if segment.count(":") != 1:
+            return False
+        host, port = segment.split(":", 1)
+        return _is_valid_registry_host(host) and _is_valid_ascii_port(port)
+    return _is_valid_registry_host(segment)
+
+
+def _is_valid_repository_segment(segment: str) -> bool:
+    return bool(_REPOSITORY_SEGMENT_RE.fullmatch(segment))
+
+
+def _split_namespace_parts(value: str) -> tuple[str | None, list[str]]:
+    segments = value.split("/")
+    first = segments[0]
+    if (
+        first.lower() == "localhost"
+        or any(ch in first for ch in ".:[]")
+        or any(ch.isupper() for ch in first)
+    ):
+        return first, segments[1:]
+    return None, segments
 
 
 class SWEInstance(BaseModel):
@@ -223,6 +290,10 @@ class EvaluationConfig(BaseModel):
     timeout: int = Field(default=1800, gt=0, description="Evaluation timeout in seconds per instance")
     run_id: str = Field(default="eval", description="Single-component evaluation run identifier")
     cache_level: Literal["none", "base", "env", "instance"] = Field(default="env", description="Docker image cache level")
+    namespace: str | None = Field(
+        default="swebench",
+        description="Docker image namespace for evaluation instances; 'none' or None builds locally",
+    )
 
     @field_validator("subset", "split")
     @classmethod
@@ -248,6 +319,32 @@ class EvaluationConfig(BaseModel):
         candidate = Path(value) if not invalid else None
         if invalid or candidate is None or candidate.is_absolute() or candidate.name != value or len(candidate.parts) != 1:
             raise ValueError("must be a single path component without separators or surrounding whitespace")
+        return value
+
+    @field_validator("namespace")
+    @classmethod
+    def validate_namespace(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        error_msg = (
+            "must be 'none' or a valid Docker image namespace "
+            "(optional registry host[:port] and lowercase repository path segments)"
+        )
+        if (
+            not value
+            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+            or "\\" in value
+            or "://" in value
+            or any(ch in "?#@" for ch in value)
+        ):
+            raise ValueError(error_msg)
+        if value.lower() == "none":
+            return None
+        registry, repository_segments = _split_namespace_parts(value)
+        if registry is not None and not _is_valid_registry(registry):
+            raise ValueError(error_msg)
+        if not all(_is_valid_repository_segment(segment) for segment in repository_segments):
+            raise ValueError(error_msg)
         return value
 
 

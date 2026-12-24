@@ -31,7 +31,8 @@ from swe_runner.agents import (
 )
 from swe_runner.cli import app
 from swe_runner.cli_commands import CommandUsageError, build_evaluation_config, build_run_settings
-from swe_runner.common.models import AgentConfig, OutputConfig, Settings
+from swe_runner.common.logging_config import setup_logging
+from swe_runner.common.models import AgentConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation
 from swe_runner.run.session import RunSession
 
@@ -242,6 +243,7 @@ def test_build_evaluation_config_maps_valid_values_and_generates_run_id() -> Non
         timeout=600,
         run_id="manual-run_1",
         cache_level="base",
+        namespace="ghcr.io/my-org",
     )
     assert explicit.subset == "verified"
     assert explicit.split == "dev"
@@ -249,6 +251,7 @@ def test_build_evaluation_config_maps_valid_values_and_generates_run_id() -> Non
     assert explicit.timeout == 600
     assert explicit.run_id == "manual-run_1"
     assert explicit.cache_level == "base"
+    assert explicit.namespace == "ghcr.io/my-org"
 
     generated = build_evaluation_config(
         subset="lite",
@@ -259,6 +262,19 @@ def test_build_evaluation_config_maps_valid_values_and_generates_run_id() -> Non
         cache_level="env",
     )
     assert generated.run_id.startswith("eval-")
+    assert generated.namespace == "swebench"
+
+    for local_namespace in ("none", "NONE", None):
+        local_cfg = build_evaluation_config(
+            subset="lite",
+            split="test",
+            workers=4,
+            timeout=1800,
+            run_id="local-run",
+            cache_level="env",
+            namespace=local_namespace,
+        )
+        assert local_cfg.namespace is None
 
 
 @pytest.mark.parametrize(
@@ -278,6 +294,40 @@ def test_build_evaluation_config_maps_valid_values_and_generates_run_id() -> Non
         (["--run-id", r"a\b"], "--run-id", "single path component"),
         (["--subset", "   "], "--subset", "non-empty"),
         (["--split", "   "], "--split", "non-empty"),
+        (["--namespace", ""], "--namespace", "Docker image namespace"),
+        (["--namespace", "   "], "--namespace", "Docker image namespace"),
+        (["--namespace", " swebench "], "--namespace", "Docker image namespace"),
+        (["--namespace", " none "], "--namespace", "Docker image namespace"),
+        (["--namespace", "my repo"], "--namespace", "Docker image namespace"),
+        (["--namespace", "/swebench"], "--namespace", "Docker image namespace"),
+        (["--namespace", "swebench/"], "--namespace", "Docker image namespace"),
+        (["--namespace", "org//sub"], "--namespace", "Docker image namespace"),
+        (["--namespace", "../escape"], "--namespace", "Docker image namespace"),
+        (["--namespace", r"org\sub"], "--namespace", "Docker image namespace"),
+        (["--namespace", "https://registry.example.com"], "--namespace", "Docker image namespace"),
+        (["--namespace", "swebench?tag=1"], "--namespace", "Docker image namespace"),
+        (["--namespace", "swebench:latest"], "--namespace", "Docker image namespace"),
+        (["--namespace", "ghcr.io/org:v1"], "--namespace", "Docker image namespace"),
+        (["--namespace", "localhost:70000/swebench"], "--namespace", "Docker image namespace"),
+        (["--namespace", "registry:0000/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "registry:65536/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "registry:065536/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "registry:+5000/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "registry:-1/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "registry:/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "registry:abc/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "[not-ipv6]:5000/swebench"], "--namespace", "Docker image namespace"),
+        (["--namespace", "org/UpperCase"], "--namespace", "Docker image namespace"),
+        (["--namespace", "Registry/Team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "Registry_bad"], "--namespace", "Docker image namespace"),
+        (["--namespace", "-Registry"], "--namespace", "Docker image namespace"),
+        (["--namespace", "Registry_bad/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "-Registry/team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "registry:05000/Team"], "--namespace", "Docker image namespace"),
+        (["--namespace", "ghcr.io/org/UpperCase"], "--namespace", "Docker image namespace"),
+        (["--namespace", "[::1]:5000/UpperCase"], "--namespace", "Docker image namespace"),
+        (["--namespace", "-bad.example.com/swebench"], "--namespace", "Docker image namespace"),
+        (["--namespace", "org/bad_"], "--namespace", "Docker image namespace"),
     ],
 )
 def test_evaluate_cli_reports_usage_error_for_invalid_options(
@@ -319,6 +369,40 @@ def test_evaluate_cli_reports_usage_error_for_invalid_options(
         ({"run_id": "   "}, "run_id"),
         ({"subset": "  "}, "subset"),
         ({"split": "  "}, "split"),
+        ({"namespace": ""}, "namespace"),
+        ({"namespace": "   "}, "namespace"),
+        ({"namespace": " swebench "}, "namespace"),
+        ({"namespace": " none "}, "namespace"),
+        ({"namespace": "my repo"}, "namespace"),
+        ({"namespace": "swebench\x00"}, "namespace"),
+        ({"namespace": "/swebench"}, "namespace"),
+        ({"namespace": "org/../sub"}, "namespace"),
+        ({"namespace": "https://registry.example.com"}, "namespace"),
+        ({"namespace": "swebench:latest"}, "namespace"),
+        ({"namespace": "ghcr.io/my-org:v1"}, "namespace"),
+        ({"namespace": "localhost:0/swebench"}, "namespace"),
+        ({"namespace": "registry:0000/team"}, "namespace"),
+        ({"namespace": "registry:65536/team"}, "namespace"),
+        ({"namespace": "registry:065536/team"}, "namespace"),
+        ({"namespace": "registry:+5000/team"}, "namespace"),
+        ({"namespace": "registry:-1/team"}, "namespace"),
+        ({"namespace": "registry:/team"}, "namespace"),
+        ({"namespace": "registry:abc/team"}, "namespace"),
+        ({"namespace": "[::1]extra/swebench"}, "namespace"),
+        ({"namespace": "org/UpperCase"}, "namespace"),
+        ({"namespace": "Registry/Team"}, "namespace"),
+        ({"namespace": "Registry/team/UpperCase"}, "namespace"),
+        ({"namespace": "Registry_bad"}, "namespace"),
+        ({"namespace": "-Registry"}, "namespace"),
+        ({"namespace": "Registry_bad/team"}, "namespace"),
+        ({"namespace": "registry:05000/Team"}, "namespace"),
+        ({"namespace": "LOCALHOST/Team"}, "namespace"),
+        ({"namespace": "LocalHost/Team"}, "namespace"),
+        ({"namespace": "ghcr.io/org/UpperCase"}, "namespace"),
+        ({"namespace": "[::1]:5000/UpperCase"}, "namespace"),
+        ({"namespace": "bad_host.example.com/swebench"}, "namespace"),
+        ({"namespace": "999.999.999.999/swebench"}, "namespace"),
+        ({"namespace": "org/a..b"}, "namespace"),
     ],
 )
 def test_run_evaluation_rejects_invalid_options_before_side_effects(
@@ -334,6 +418,231 @@ def test_run_evaluation_rejects_invalid_options_before_side_effects(
 
     mock_backend.assert_not_called()
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "raw_namespace",
+    [
+        "",
+        "   ",
+        " none ",
+        "https://registry.example.com",
+        "../escape",
+        "org/UpperCase",
+        "Registry/Team",
+        "Registry_bad",
+        "-Registry",
+        "registry:0000/team",
+        "registry:65536/team",
+        "LOCALHOST/Team",
+        "ghcr.io/org/UpperCase",
+        "-bad.example.com/swebench",
+    ],
+)
+def test_evaluate_cli_rejects_invalid_namespace_without_creating_or_truncating_logs(
+    tmp_path: Path,
+    raw_namespace: str,
+) -> None:
+    preds = tmp_path / "preds.json"
+    preds.write_text('{"i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff"}}', encoding="utf-8")
+    fresh_output = tmp_path / "fresh"
+    existing_output = tmp_path / "existing"
+    eval_dir = existing_output / "evaluate"
+    eval_dir.mkdir(parents=True)
+    eval_log = eval_dir / "swe-runner.evaluate.log"
+    eval_log.write_text("previous evaluate log\n", encoding="utf-8")
+    prior_snapshot = eval_dir / "predictions.normalized.json"
+    prior_snapshot.write_text('{"prior": true}\n', encoding="utf-8")
+
+    for target in (fresh_output, existing_output):
+        with (
+            patch("swe_runner.cli_commands.setup_logging", wraps=setup_logging) as mock_logging,
+            patch("swe_runner.evaluation.service._save_normalized_predictions") as mock_snapshot,
+            patch("swebench.run_evaluation") as mock_backend,
+        ):
+            result = CliRunner().invoke(
+                app,
+                ["evaluate", "--predictions", str(preds), "--output", str(target), "--namespace", raw_namespace],
+            )
+
+        mock_logging.assert_not_called()
+        mock_snapshot.assert_not_called()
+        mock_backend.assert_not_called()
+        assert result.exit_code == 1
+        assert "Invalid --namespace:" in result.output
+
+    assert not fresh_output.exists()
+    assert eval_log.read_text(encoding="utf-8") == "previous evaluate log\n"
+    assert prior_snapshot.read_text(encoding="utf-8") == '{"prior": true}\n'
+    assert not (eval_dir / "prediction-inputs").exists()
+
+
+@pytest.mark.parametrize(
+    ("raw_namespace", "expected_namespace"),
+    [
+        ("none", None),
+        ("NONE", None),
+        ("swebench", "swebench"),
+        ("my-org/sub_team-1.2", "my-org/sub_team-1.2"),
+        ("ghcr.io/my-org", "ghcr.io/my-org"),
+        ("Registry", "Registry"),
+        ("LocalHost", "LocalHost"),
+        ("LOCALHOST", "LOCALHOST"),
+        ("My-Registry.io", "My-Registry.io"),
+        ("registry:05000", "registry:05000"),
+        ("[::1]:05000", "[::1]:05000"),
+        ("LOCALHOST/team", "LOCALHOST/team"),
+        ("LocalHost/team", "LocalHost/team"),
+        ("LOCALHOST:5000/team", "LOCALHOST:5000/team"),
+        ("Registry/team", "Registry/team"),
+        ("My-Registry/team/sub", "My-Registry/team/sub"),
+        ("MyRegistry.io/team", "MyRegistry.io/team"),
+        ("registry:05000/team", "registry:05000/team"),
+        ("Registry:05000/team", "Registry:05000/team"),
+        ("Registry.Example.COM:5000/swebench", "Registry.Example.COM:5000/swebench"),
+        ("127.0.0.1:5000/swebench", "127.0.0.1:5000/swebench"),
+        ("[::1]:5000/swebench", "[::1]:5000/swebench"),
+        ("[::1]:05000/team", "[::1]:05000/team"),
+    ],
+)
+def test_evaluate_cli_and_run_evaluation_forward_valid_and_local_namespaces(
+    tmp_path: Path,
+    raw_namespace: str,
+    expected_namespace: str | None,
+) -> None:
+    preds = tmp_path / "preds.json"
+    preds.write_text('{"i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff"}}', encoding="utf-8")
+    cli_output = tmp_path / "cli_out"
+    with patch("swe_runner.cli_commands.run_patch_evaluation") as mock_eval:
+        result = CliRunner().invoke(
+            app,
+            ["evaluate", "--predictions", str(preds), "--output", str(cli_output), "--namespace", raw_namespace],
+        )
+    assert result.exit_code == 0, result.output
+    assert mock_eval.call_args.kwargs["namespace"] == expected_namespace
+
+    direct_output = tmp_path / "direct_out"
+    with patch("swebench.run_evaluation") as mock_backend:
+        run_evaluation(preds, direct_output, run_id="ns-test", namespace=raw_namespace)
+    assert mock_backend.call_args.kwargs["namespace"] == expected_namespace
+
+
+def test_evaluation_config_and_run_evaluation_preserve_existing_snapshots_on_invalid_namespace(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    for invalid in (
+        123,
+        True,
+        "org/UpperCase",
+        "Registry/Team",
+        "Registry/team/UpperCase",
+        "Registry_bad",
+        "-Registry",
+        "Registry-",
+        "Registry_bad/team",
+        "-Registry/team",
+        "Registry-/team",
+        "registry:05000/Team",
+        "ghcr.io/UpperCase",
+        "localhost/UpperCase",
+        "LOCALHOST/Team",
+        "LocalHost/Team",
+        "[::1]:5000/UpperCase",
+        "org/-bad",
+        "org/bad-",
+        "org/a___b",
+        "bad-.example.com/org",
+        "bad_host.example.com/org",
+        "999.999.999.999/org",
+        "swebench:tag",
+        "ghcr.io/org:tag",
+        "[::1]:99999/org",
+        "[::1]:0000/org",
+        "[::1]:065536/org",
+        "localhost:0",
+        "registry:0/team",
+        "registry:0000/team",
+        "registry:65536/team",
+        "registry:065536/team",
+        "registry:+5000/team",
+        "registry:-1/team",
+        "registry:/team",
+        "registry:abc/team",
+        "a//b",
+        " none ",
+    ):
+        with pytest.raises(ValidationError):
+            EvaluationConfig.model_validate({"namespace": invalid})
+
+    assert EvaluationConfig(namespace="localhost").namespace == "localhost"
+    assert EvaluationConfig(namespace="LocalHost").namespace == "LocalHost"
+    assert EvaluationConfig(namespace="LOCALHOST").namespace == "LOCALHOST"
+    assert EvaluationConfig(namespace="Registry").namespace == "Registry"
+    assert EvaluationConfig(namespace="My-Registry.io").namespace == "My-Registry.io"
+    assert EvaluationConfig(namespace="registry:05000").namespace == "registry:05000"
+    assert EvaluationConfig(namespace="[::1]:05000").namespace == "[::1]:05000"
+    assert EvaluationConfig(namespace="LOCALHOST/team").namespace == "LOCALHOST/team"
+    assert EvaluationConfig(namespace="LocalHost/team").namespace == "LocalHost/team"
+    assert EvaluationConfig(namespace="localhost:5000").namespace == "localhost:5000"
+    assert EvaluationConfig(namespace="LOCALHOST:5000/team").namespace == "LOCALHOST:5000/team"
+    assert EvaluationConfig(namespace="Registry/team").namespace == "Registry/team"
+    assert EvaluationConfig(namespace="MyRegistry.io/team").namespace == "MyRegistry.io/team"
+    assert EvaluationConfig(namespace="registry:05000/team").namespace == "registry:05000/team"
+    assert EvaluationConfig(namespace="registry:005000/team").namespace == "registry:005000/team"
+    assert EvaluationConfig(namespace="Registry:05000/team").namespace == "Registry:05000/team"
+    assert EvaluationConfig(namespace="[::1]:05000/team").namespace == "[::1]:05000/team"
+    assert EvaluationConfig(namespace="[::1]/swebench").namespace == "[::1]/swebench"
+    assert EvaluationConfig(namespace="ghcr.io/my-org/sub__1").namespace == "ghcr.io/my-org/sub__1"
+    assert EvaluationConfig(namespace="None").namespace is None
+    assert EvaluationConfig(namespace=None).namespace is None
+
+    preds = tmp_path / "preds.json"
+    preds.write_text('{"i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff"}}', encoding="utf-8")
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    prior_snapshot = output / "predictions.normalized.json"
+    prior_snapshot.write_text('{"prior": true}\n', encoding="utf-8")
+
+    for bad_namespace in ("org/UpperCase", "LOCALHOST/Team", "ghcr.io/org/UpperCase", "swebench:latest"):
+        with (
+            patch("swe_runner.evaluation.service._install_swebench_rootless_copy_patch") as mock_patch,
+            patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context") as mock_docker,
+            patch("swebench.run_evaluation") as mock_backend,
+            pytest.raises(ValueError, match="Invalid evaluation namespace"),
+        ):
+            run_evaluation(preds, output, run_id="preserve-run", namespace=bad_namespace)
+
+        mock_patch.assert_not_called()
+        mock_docker.assert_not_called()
+        mock_backend.assert_not_called()
+        assert prior_snapshot.read_text(encoding="utf-8") == '{"prior": true}\n'
+        assert not (output / "prediction-inputs").exists()
+
+
+def test_run_evaluation_forwards_normalized_namespace_to_explicit_harness_signature(tmp_path: Path) -> None:
+    preds = tmp_path / "preds.json"
+    preds.write_text('{"i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff"}}', encoding="utf-8")
+    received: list[str | None] = []
+
+    def fake_v4_harness(
+        dataset_name: str,
+        split: str,
+        instance_ids: list[str],
+        predictions_path: str,
+        max_workers: int,
+        run_id: str,
+        timeout: int,
+        namespace: str | None = "swebench",
+        report_dir: str = ".",
+    ) -> None:
+        del dataset_name, split, instance_ids, predictions_path, max_workers, run_id, timeout, report_dir
+        received.append(namespace)
+
+    with patch("swebench.run_evaluation", new=fake_v4_harness):
+        run_evaluation(preds, tmp_path / "eval_none", run_id="v4-none", namespace="NONE")
+        run_evaluation(preds, tmp_path / "eval_reg", run_id="v4-reg", namespace="ghcr.io/my-org")
+
+    assert received == [None, "ghcr.io/my-org"]
 
 
 @pytest.mark.parametrize("agent_name", ["nonexistent", "", " cosh "])
