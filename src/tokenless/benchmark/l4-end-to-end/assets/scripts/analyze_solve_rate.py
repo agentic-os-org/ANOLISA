@@ -86,20 +86,27 @@ def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def submitted_task_ids(run_dir):
+def _normalized_predictions(run_dir):
+    """Return ``(submitted_ids, usable_patch_ids)``, or ``(None, None)`` if absent.
+
+    ``submitted_ids`` keeps every well-formed prediction ID so the completeness
+    gate still marks blank-patch entries lacking a harness verdict as unscored.
+    ``usable_patch_ids`` keeps only IDs whose effective ``model_patch`` is a
+    non-blank string (last record wins for list documents, matching swe-runner).
+    """
     preds_path = os.path.join(run_dir, "preds.json")
     if not os.path.isfile(preds_path):
-        return None
+        return None, None
     try:
         with open(preds_path, encoding="utf-8-sig") as predictions:
             preds = json.load(predictions, object_pairs_hook=_unique_json_fields)
-    except (OSError, ValueError, RecursionError):
-        raise SystemExit(f"invalid predictions document: {preds_path}") from None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SystemExit(f"invalid predictions document: {preds_path}: {exc}") from None
 
     keyed: dict[str, object] = {}
     if isinstance(preds, list):
-        # Match swe-runner evaluation normalization: when a list contains
-        # repeated instance_id records, the last record wins.
+        # Match swe-runner list normalization: when a list contains repeated
+        # instance_id records, the last record wins.
         for item in preds:
             if not isinstance(item, dict):
                 continue
@@ -112,14 +119,16 @@ def submitted_task_ids(run_dir):
                 continue
             if isinstance(value, dict) and "instance_id" in value:
                 raw_id = value["instance_id"]
-                if (
-                    raw_id is not None
-                    and (not isinstance(raw_id, str) or raw_id != key)
-                ):
-                    raise SystemExit(f"invalid predictions document: {preds_path}")
+                if raw_id is not None and (not isinstance(raw_id, str) or raw_id != key):
+                    raise SystemExit(
+                        f"invalid predictions document: {preds_path}: "
+                        f"mismatched instance_id for key {key!r}"
+                    )
             keyed[key] = value
     else:
-        raise SystemExit(f"invalid predictions document: {preds_path}")
+        raise SystemExit(
+            f"invalid predictions document: {preds_path}: expected JSON object or list"
+        )
 
     usable = set()
     for iid, pred in keyed.items():
@@ -129,10 +138,21 @@ def submitted_task_ids(run_dir):
         if patch is None:
             continue
         if not isinstance(patch, str):
-            raise SystemExit(f"invalid predictions document: {preds_path}")
+            raise SystemExit(
+                f"invalid predictions document: {preds_path}: "
+                f"expected string or null model_patch for {iid!r}"
+            )
         if patch.strip():
             usable.add(iid)
-    return usable
+    return set(keyed), usable
+
+
+def submitted_task_ids(run_dir):
+    return _normalized_predictions(run_dir)[0]
+
+
+def usable_patch_ids(run_dir):
+    return _normalized_predictions(run_dir)[1]
 
 
 def unscored_cells(evals, runs, seen_runs):
@@ -169,7 +189,7 @@ def unscored_cells(evals, runs, seen_runs):
         preds_path = os.path.join(run_dir, "preds.json")
         submitted = 0
         if os.path.isfile(preds_path):
-            with open(preds_path, encoding="utf-8") as predictions:
+            with open(preds_path, encoding="utf-8-sig") as predictions:
                 try:
                     preds = json.load(predictions)
                 except (json.JSONDecodeError, UnicodeDecodeError):
@@ -293,12 +313,20 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "evaluation report marks the same ID as both resolved and error: "
                 f"{sorted(resolved & error)} in {path}"
             )
-        submitted_ids = submitted_task_ids(run_dir)
-        if submitted_ids is not None and not resolved <= submitted_ids:
-            raise SystemExit(
-                "evaluation resolved IDs lack usable submitted patches: "
-                f"{sorted(resolved - submitted_ids)} in {path}"
-            )
+        if verified:
+            submitted_ids, usable_ids = _normalized_predictions(run_dir)
+            if usable_ids is not None and not resolved <= usable_ids:
+                raise SystemExit(
+                    "evaluation resolved IDs lack usable submitted patches: "
+                    f"{sorted(resolved - usable_ids)} in {path}"
+                )
+        elif selected is not None:
+            try:
+                submitted_ids, usable_ids = _normalized_predictions(run_dir)
+            except SystemExit:
+                submitted_ids, usable_ids = None, None
+        else:
+            submitted_ids, usable_ids = None, None
         if selected is not None:
             if submitted_ids is not None:
                 # Only submitted predictions can lack a harness verdict; unsubmitted

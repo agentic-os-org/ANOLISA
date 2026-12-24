@@ -338,7 +338,7 @@ def test_z_end_time_completes_metadata_only_shard(tmp_path: Path, ended_at: str)
         ),
         pytest.param(
             b'{"solved":{"instance_id":"solved","model_patch":123}}',
-            "invalid predictions document",
+            "expected string or null model_patch",
             id="non-string-patch",
         ),
         pytest.param(
@@ -353,18 +353,33 @@ def test_z_end_time_completes_metadata_only_shard(tmp_path: Path, ended_at: str)
         ),
         pytest.param(
             b"null",
-            "invalid predictions document",
+            "expected JSON object or list",
             id="wrong-root-shape",
         ),
         pytest.param(
             b'{"solved":{"model_patch":"diff"},"solved":{"model_patch":""}}',
-            "invalid predictions document",
+            "duplicate JSON key",
             id="duplicate-dict-keys",
         ),
         pytest.param(
             b'{"other":{"instance_id":"solved","model_patch":"diff"}}',
-            "invalid predictions document",
+            "mismatched instance_id",
             id="mismatched-dict-instance-id",
+        ),
+        pytest.param(
+            b'{"solved":"diff --git a/a b/a"}',
+            "lack usable submitted patches",
+            id="bare-string-value",
+        ),
+        pytest.param(
+            b'[{"instance_id":"   ","model_patch":"diff"}]',
+            "lack usable submitted patches",
+            id="blank-instance-id",
+        ),
+        pytest.param(
+            b'{"  ":{"instance_id":"  ","model_patch":"diff"}}',
+            "lack usable submitted patches",
+            id="blank-dict-key",
         ),
     ],
 )
@@ -433,6 +448,7 @@ def test_solve_rate_accepts_last_valid_duplicate_list_patch_and_zero_resolved(
         [
             {"instance_id": "solved", "model_patch": ""},
             {"instance_id": "solved", "model_patch": "diff --git a/a b/a"},
+            "junk",
         ],
     )
     eval_a = tmp_path / "host1/eval/repeat-1-arm-a"
@@ -467,3 +483,70 @@ def test_solve_rate_accepts_last_valid_duplicate_list_patch_and_zero_resolved(
     assert cells["repeat1-armb"]["resolved"] == 0
     assert cells["repeat1-armb"]["unresolved_ids"] == ["unsolved"]
     assert cells["repeat1-armb"]["solve_rate_pct"] == 0.0
+
+
+def test_solve_rate_keeps_unverdicted_blank_patch_entry_unscored(
+    tmp_path: Path,
+) -> None:
+    """A submitted blank-patch entry without a verdict must keep the cell incomplete."""
+    arm = tmp_path / "host1/out/repeat-1/arm-a"
+    write_json(
+        arm / "selection.json",
+        {"instance_ids": ["A", "B"], "attempt_complete": True, "attempt_exit": 0},
+    )
+    preds = arm / "run/preds.json"
+    write_json(
+        preds,
+        {
+            "A": {"instance_id": "A", "model_patch": "diff --git a/f b/f"},
+            "B": {"instance_id": "B", "model_patch": ""},
+        },
+    )
+    evaluation = tmp_path / "host1/eval/repeat-1-arm-a"
+    write_json(
+        evaluation / "evaluate/model.run-1.json",
+        {"submitted_instances": 2, "completed_instances": 1, "resolved_ids": ["A"]},
+    )
+    (evaluation / ".eval-complete").write_text(
+        f"{hashlib.sha256(preds.read_bytes()).hexdigest()} run-1\n", encoding="utf-8"
+    )
+
+    cells = solve_rate_cells(tmp_path, str(tmp_path), str(tmp_path))
+    cell = cells["repeat1-arma"]
+    assert cell["evaluation_complete"] is False
+    assert cell["solve_rate_pct"] is None
+    assert cell["hosts_scored"] == 0
+    assert cell["unscored_ids"] == ["B"]
+    assert cell["unresolved_ids"] == []
+    report = json.loads((tmp_path / "reports/solve_rate.json").read_text(encoding="utf-8"))
+    assert report["cells"][0]["evaluation_status"] == "incomplete"
+
+
+def test_bom_predictions_work_for_both_scored_and_pending_cells(
+    tmp_path: Path,
+) -> None:
+    bom_preds = b'\xef\xbb\xbf{"solved":{"instance_id":"solved","model_patch":"diff"}}'
+    arm_a = tmp_path / "host1/out/repeat-1/arm-a"
+    write_json(arm_a / "selection.json", {"instance_ids": ["solved"], "attempt_complete": True})
+    preds_a = arm_a / "run/preds.json"
+    preds_a.parent.mkdir(parents=True, exist_ok=True)
+    preds_a.write_bytes(bom_preds)
+    eval_a = tmp_path / "host1/eval/repeat-1-arm-a"
+    write_json(
+        eval_a / "evaluate/model.run-1.json",
+        {"submitted_instances": 1, "completed_instances": 1, "resolved_ids": ["solved"]},
+    )
+    (eval_a / ".eval-complete").write_text(
+        f"{hashlib.sha256(bom_preds).hexdigest()} run-1\n", encoding="utf-8"
+    )
+
+    arm_b = tmp_path / "host1/out/repeat-1/arm-b"
+    write_json(arm_b / "selection.json", {"instance_ids": ["solved"], "attempt_complete": True})
+    preds_b = arm_b / "run/preds.json"
+    preds_b.parent.mkdir(parents=True, exist_ok=True)
+    preds_b.write_bytes(bom_preds)
+
+    cells = solve_rate_cells(tmp_path, str(tmp_path), str(tmp_path))
+    assert cells["repeat1-arma"]["solve_rate_pct"] == 100.0
+    assert cells["repeat1-armb"]["unscored_ids"] == ["solved"]
+    assert cells["repeat1-armb"]["solve_rate_pct"] is None
