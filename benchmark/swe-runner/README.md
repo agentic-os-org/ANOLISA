@@ -631,6 +631,10 @@ Malformed timestamps in session entries emit a warning and use another supported
 timestamp field when available. Messages and token usage are retained even when
 an entry has no usable timestamp; explicit analysis time bounds remain validated.
 
+When collecting a time window or a run selected by metadata, reports contain only
+that collection's traces, including an empty report when no traces match.
+Without collection options, analysis includes all traces under `--trace-root`.
+
 Analyze existing traces:
 
 ```bash
