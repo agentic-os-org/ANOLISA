@@ -488,6 +488,14 @@ def _no_output_timeout(stdout: str, stderr: str) -> bool:
     ) is not None
 
 
+def _has_tool_name(call: Any) -> bool:
+    """An ID or partial arguments alone cannot identify a tool call."""
+    if not isinstance(call, dict):
+        return False
+    name = call.get("name") or _dict_or_empty(call.get("function")).get("name")
+    return isinstance(name, str) and bool(name.strip())
+
+
 def _has_payload_content(item: Any) -> bool:
     """A blank text placeholder must not shadow a reply on the other stream."""
     if not isinstance(item, dict):
@@ -505,11 +513,8 @@ def _has_payload_content(item: Any) -> bool:
         if isinstance(text, str) and text.strip():
             return True
         # A named tool call can be a valid turn even without an exec command.
-        if block.get("type") in ("toolCall", "function"):
-            function = _dict_or_empty(block.get("function"))
-            name = block.get("name") or function.get("name")
-            if isinstance(name, str) and name.strip():
-                return True
+        if block.get("type") in ("toolCall", "function") and _has_tool_name(block):
+            return True
     return False
 
 
@@ -529,7 +534,7 @@ def _has_reply_fields(reply: dict[str, Any] | None) -> bool:
             return True
     for key in ("toolCalls", "tool_calls"):
         calls = meta.get(key)
-        if isinstance(calls, list) and any(isinstance(call, dict) and call for call in calls):
+        if isinstance(calls, list) and any(_has_tool_name(call) for call in calls):
             return True
     return False
 

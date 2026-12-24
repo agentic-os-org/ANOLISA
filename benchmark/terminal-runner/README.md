@@ -201,7 +201,9 @@ A successful CLI exit without a JSON reply on either stream stops the trial with
 
 Blank payload text and empty content lists alone do not count as a reply.
 For example, a whitespace-only payload on stdout cannot hide an abort on
-stderr. A payload with a tool call still counts even when its text is blank.
+stderr. A tool call in a payload, `meta.toolCalls` or `meta.tool_calls`
+counts without text if it has a nonblank `name` or `function.name`.
+A call ID or arguments alone do not count as a reply.
 
 A zero CLI exit code does not guarantee a successful turn. The external agent
 fails the trial if the reply sets `meta.aborted` to `true`, reports `error` or
