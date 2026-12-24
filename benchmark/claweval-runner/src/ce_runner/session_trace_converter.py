@@ -389,9 +389,40 @@ def derive_response_status(
     return 500 if is_error else 200
 
 
+def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
+    """Reconstruct inline fields without executing the command or reading files."""
+    payload: dict[str, Any] = {}
+    named: dict[str, str] = {}
+    tokens = iter(parameters)
+    for part in tokens:
+        if part == "--":
+            break
+        flag, equals, value = part.partition("=")
+        if flag in ("--args", "--params", "--json"):
+            try:
+                obj = json.loads(value if equals else next(tokens, ""))
+            except (ValueError, RecursionError):
+                return {}
+            if not isinstance(obj, dict):
+                return {}
+            payload.update(obj)
+            continue
+        if part.startswith("--"):
+            continue
+        # The first delimiter owns the rest, including a URL's query string.
+        pair = re.fullmatch(r"([^:=]+)(:=|:|=)(.*)", part, re.DOTALL)
+        if pair:
+            key, delimiter, value = pair.groups()
+            if delimiter == ":" and not value:
+                value = next(tokens, "")
+            named[key] = value
+    # mcporter processes named pairs after JSON flags in either order.
+    return {**payload, **named}
+
+
 def _parse_mcporter_call(
     command: str, task_tools: set[str]
-) -> tuple[str, dict[str, str], bool] | None:
+) -> tuple[str, dict[str, Any], bool] | None:
     """Recognize supported mcporter calls and retain shell argument boundaries."""
     if not isinstance(command, str):
         return None
@@ -434,7 +465,7 @@ def _parse_mcporter_call(
     if tool_name not in task_tools:
         return None
 
-    input_params = dict(part.split(":", 1) for part in parameters if ":" in part)
+    input_params = _mcporter_arguments(parameters)
     # A compound command reports the shell's exit code, which may belong
     # to a different process. Redirection alone still runs a single command.
     # shlex groups adjacent operators such as "&&(" into one token.
@@ -493,9 +524,9 @@ def _matches_request(args: dict, request: Any, mcporter: bool) -> bool:
         if key not in request:
             return False
         observed = request[key]
-        # Shell arguments arrive as text, even for quantities and JSON lists.
+        # Inline pairs arrive as text, JSON payloads can already be typed.
         # Preserve string IDs (including leading zeros) and the dispatch itself.
-        if mcporter and not isinstance(observed, str):
+        if mcporter and isinstance(value, str) and not isinstance(observed, str):
             try:
                 value = json.loads(value)
             except ValueError:

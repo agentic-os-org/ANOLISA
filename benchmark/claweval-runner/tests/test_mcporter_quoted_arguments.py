@@ -47,6 +47,23 @@ from ce_runner.session_trace_converter import convert_session_to_trace
             {"url": "https://example.test/a?x=1&y=2", "note": "one;two"},
         ),
         ("mcporter call lookup query:first && echo leaked:later", {"query": "first"}),
+        ("mcporter call lookup job_id=JOB-002 --output json", {"job_id": "JOB-002"}),
+        ("mcporter call lookup job_id: JOB-002", {"job_id": "JOB-002"}),
+        (
+            'mcporter call lookup url="https://example.test/a?x=1" note:="a=b:c"',
+            {"url": "https://example.test/a?x=1", "note": "a=b:c"},
+        ),
+        (
+            """mcporter call lookup --args '{"id":"001","tags":["a:b"],"n":2}'""",
+            {"id": "001", "tags": ["a:b"], "n": 2},
+        ),
+        (
+            """mcporter call lookup topic=now --params='{"topic":"old","ok":true}'""",
+            {"topic": "now", "ok": True},
+        ),
+        ("""mcporter call lookup --args '[{"query":"wrong"}]'""", {}),
+        ("""mcporter call lookup --args '{"query":'""", {}),
+        ("mcporter call lookup -- query=positional", {}),
         (
             "/usr/bin/mcporter call --config /tmp/config.json lookup query:plain limit:2",
             {"query": "plain", "limit": "2"},
@@ -54,7 +71,7 @@ from ce_runner.session_trace_converter import convert_session_to_trace
     ],
 )
 def test_virtual_request_keeps_shell_parameters(
-    tmp_path: Path, command: str, parameters: dict[str, str]
+    tmp_path: Path, command: str, parameters: dict[str, object]
 ) -> None:
     dispatches = _dispatches(tmp_path, command)
     virtual = [event for event in dispatches if event["tool_name"] == "lookup"]

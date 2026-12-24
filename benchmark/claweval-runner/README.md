@@ -745,6 +745,12 @@ are preserved. For example, with an offset of 50, a tool configured on
 for both native MCP and virtual mcporter calls. With saved audit data,
 `audit_snapshot.audit_url` uses the same offset without another request.
 
+When converting recorded `mcporter call` commands, ClawEval now keeps
+`key=value`, `key: value` and inline JSON objects supplied with `--args`
+or `--params` in the virtual tool request. Named pairs override JSON fields.
+Reconvert the original session before regrading if a trace lost request
+fields such as `job_id`. Conversion does not run commands or read argument files.
+
 For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
 exit code changes an otherwise successful virtual tool dispatch to status 500.
 The original exec record is unchanged. For compound commands the shell status
