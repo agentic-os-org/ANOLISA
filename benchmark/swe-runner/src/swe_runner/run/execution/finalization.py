@@ -33,6 +33,7 @@ def finalize_instance_result(
     agent_result: AgentResult,
 ) -> InstanceResult:
     """Extract the final patch, build the prediction/result, and clean up prepared resources."""
+    completed = False
     try:
         patch = patches.extract_patch(
             prepared.work_dir,
@@ -59,12 +60,14 @@ def finalize_instance_result(
             if success
             else None
         )
-        return InstanceResult(
+        result = InstanceResult(
             instance=prepared.instance,
             prediction=prediction,
             agent_result=agent_result,
             success=success,
         )
+        completed = True
+        return result
     except Exception as exc:
         logger.exception("INSTANCE_POST_FAILED instance=%s agent=%s", prepared.instance.instance_id, agent_name)
         error_msg = (
@@ -86,7 +89,15 @@ def finalize_instance_result(
             success=False,
         )
     finally:
-        if sys.exception() is None:
-            prepared.cleanup()
+        if completed and sys.exception() is None:
+            _cleanup_after_result(prepared)
         else:
             prepared.cleanup_after_abort()
+
+
+def _cleanup_after_result(prepared: PreparedAgentRun) -> None:
+    """Run normal cleanup without letting a cleanup error replace the result."""
+    try:
+        prepared.cleanup()
+    except Exception:
+        logger.exception("INSTANCE_CLEANUP_FAILED instance=%s", prepared.instance.instance_id)
