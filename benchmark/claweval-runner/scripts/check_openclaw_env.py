@@ -820,7 +820,17 @@ def fix_env(config_path: str | Path | None = None) -> bool:
     return True
 
 
-def main():
+def _nonblank_config_arg(value: str) -> str:
+    import argparse
+
+    if not value.strip():
+        raise argparse.ArgumentTypeError("--config must not be empty")
+    if "\x00" in value:
+        raise argparse.ArgumentTypeError("--config must not contain NUL bytes")
+    return value
+
+
+def main(argv: list[str] | None = None):
     import argparse
 
     _configure_output_streams()
@@ -831,15 +841,11 @@ def main():
     parser.add_argument("--fix", action="store_true",
                         help="Perform cleanup of ce-runner artifacts")
     parser.add_argument(
-        "--config", "-c", default=None,
+        "--config", "-c", default=None, type=_nonblank_config_arg,
         help="Path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
     )
-    args = parser.parse_args()
-    effective_config = (
-        args.config
-        if isinstance(args.config, str) and args.config.strip()
-        else None
-    )
+    args = parser.parse_args(argv)
+    effective_config = args.config
     resolved_config = resolve_openclaw_config_path(effective_config)
 
     if args.fix:
@@ -849,8 +855,14 @@ def main():
     print(f"Config: {resolved_config}")
     print()
 
-    config_issues = check_config(effective_config) if effective_config else check_config()
-    fs_issues = check_filesystem(effective_config) if effective_config else check_filesystem()
+    config_issues = (
+        check_config(effective_config) if effective_config is not None else check_config()
+    )
+    fs_issues = (
+        check_filesystem(effective_config)
+        if effective_config is not None
+        else check_filesystem()
+    )
     proc_issues = check_processes()
     docker_issues = check_docker_containers()
     all_issues = config_issues + fs_issues + proc_issues + docker_issues
@@ -886,7 +898,7 @@ def main():
     if args.fix:
         print(f"\n❌ Found {len(all_issues)} issue(s). Running cleanup...")
         print()
-        success = fix_env(effective_config) if effective_config else fix_env()
+        success = fix_env(effective_config) if effective_config is not None else fix_env()
         if success:
             print("\n✅ Environment is now clean")
             sys.exit(0)
@@ -899,7 +911,7 @@ def main():
         quoted_dir = shlex.quote(str(openclaw_dir))
         print(f"❌ Found {len(all_issues)} issue(s)")
         print("\nCleanup with:")
-        if effective_config:
+        if effective_config is not None:
             print(f"  python scripts/check_openclaw_env.py --config {quoted_cfg} --fix")
         else:
             print("  python scripts/check_openclaw_env.py --fix")
