@@ -1157,7 +1157,10 @@ mod tests {
         );
         latest_scan["timestamp"] = json!("2026-01-02T05:00:00+00:00");
 
-        let text = format_summary(&[latest_scan, reinforce.clone(), older_scan], "last 24 hours");
+        let text = format_summary(
+            &[latest_scan, reinforce.clone(), older_scan],
+            "last 24 hours",
+        );
 
         assert!(
             text.contains("Compliance: 10/10 rules passed (100.0%)"),
