@@ -99,6 +99,25 @@ class DroppedModelRefsTestCase(unittest.TestCase):
         backup = self.config_path.with_name(self.config_path.name + ".bak")
         self.assertEqual(backup.read_bytes(), before)
 
+    def test_rerun_warns_about_fallback_without_catalog_entry(self):
+        self.apply("--extra-model", "lab-x")
+        data = self.read_config()
+        defaults = data["agents"]["defaults"]
+        del defaults["models"]["bailian/lab-x"]
+        fallbacks = ["bailian/lab-x", "bailian/external", "other/lab-x"]
+        defaults["model"]["fallbacks"] = fallbacks
+        self.config_path.write_text(json.dumps(data), encoding="utf-8")
+
+        output = self.apply()
+
+        self.assertIn("[WARN]", output)
+        self.assertEqual(output.count("bailian/lab-x"), 1)
+        self.assertNotIn("bailian/external", output)
+        self.assertNotIn("other/lab-x", output)
+        merged = self.read_config()
+        self.assertNotIn("lab-x", self.provider_model_ids(merged))
+        self.assertEqual(merged["agents"]["defaults"]["model"]["fallbacks"], fallbacks)
+
     def test_helper_returns_sorted_dropped_refs(self):
         existing = {
             "models": {
