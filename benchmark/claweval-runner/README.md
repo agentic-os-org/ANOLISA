@@ -233,7 +233,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--filter` | — | Case-insensitive substring match on task directory name; parent paths are ignored |
 | `--grade-parallel` | min(parallel,2) | Parallel workers for LLM judge grading |
 | `--chunk-size` | 4 | Tasks per chunk (controls peak memory; auto-raised to --parallel) |
-| `--trace-prefix` | `openclaw` | Prefix for trace directory name |
+| `--trace-prefix` | `openclaw` | Single-segment prefix for trace directory name under `claw-eval/traces/` (trimmed; no blanks, path separators, drive prefixes, control characters, or leading dots) |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
 | `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
@@ -248,7 +248,10 @@ exits before setup instead of running or previewing a smaller batch.
 
 Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
 must be positive integers. `--grade-parallel` accepts zero for automatic worker
-selection or a positive worker count. Invalid limits fail before evaluation setup.
+selection or a positive worker count. `--trace-prefix` must be a non-blank
+single directory name prefix without path separators, drive prefixes, control
+characters, or a leading dot so trace outputs stay under `claw-eval/traces/`.
+Invalid limits or trace prefixes fail before evaluation setup.
 Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
 the same `--timeout` values and use the same default.
 

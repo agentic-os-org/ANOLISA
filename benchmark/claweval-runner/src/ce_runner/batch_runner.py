@@ -39,7 +39,8 @@ import yaml
 from ._common import (OPENCLAW_CONFIG, _REPO_DIR, _resolve_openclaw_config_path,
                        attach_log_file, clean_config_value, detach_log_file,
                        is_sandbox_task, load_config, load_task_yaml, log,
-                       make_trace_dir, require_valid_config, task_agent_id)
+                       make_trace_dir, require_valid_config, task_agent_id,
+                       validate_trace_prefix)
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
     atomic_write_json,
@@ -259,6 +260,12 @@ def _run_batch(
     The config extraction callables and discover_tasks are passed in
     from run_task to avoid circular imports.
     """
+    try:
+        trace_prefix = validate_trace_prefix(getattr(args, "trace_prefix", "openclaw"))
+    except ValueError as error:
+        log(f"[ERROR] {error}")
+        sys.exit(1)
+
     tasks_dir = args.tasks_dir or os.path.join(_REPO_DIR, "claw-eval", "tasks")
     tag = args.tag
     range_str = getattr(args, "range", None)
@@ -422,7 +429,7 @@ def _run_batch(
     total_runs = len(task_yamls_unique) * trials
     trace_dir = resume_dir
     if not trace_dir:
-        trace_dir = make_trace_dir(getattr(args, "trace_prefix", "openclaw"))
+        trace_dir = make_trace_dir(trace_prefix)
         _reserve_trace_dir(trace_dir, lifetime)
 
     # Mirror every log() call to <trace_dir>/batch.log for postmortem debug.
