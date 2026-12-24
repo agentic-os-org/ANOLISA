@@ -303,6 +303,7 @@ impl SysomProvider {
             "version": 2,
             "max_tokens": config.max_tokens,
         });
+        super::strip_reasoning(&mut inner);
 
         if let Some(temp) = config.temperature {
             inner["temperature"] = serde_json::json!(temp);

@@ -161,7 +161,10 @@ fn persisted_and_loaded_sessions_are_redacted() {
         ProviderSessionId::new(),
         store.workspace_scope().to_string(),
         "mock-model".to_string(),
-        vec![raw],
+        vec![
+            raw,
+            Message::assistant("done").with_reasoning(&format!("the key is api_key={secret}")),
+        ],
     );
 
     store.persist(&mut session).unwrap();
@@ -175,6 +178,16 @@ fn persisted_and_loaded_sessions_are_redacted() {
 
     let loaded = store.load(&session.session_id).unwrap();
     assert!(!loaded.messages[0].content.as_text().contains(secret));
+
+    let stored = envelope_json(&store, &session.session_id);
+    for reasoning in [
+        stored["messages"][1]["reasoning_content"].as_str(),
+        loaded.messages[1].reasoning_content.as_deref(),
+    ] {
+        let reasoning = reasoning.expect("reasoning is persisted");
+        assert!(reasoning.contains("<redacted>"), "{reasoning}");
+        assert!(!reasoning.contains(secret), "{reasoning}");
+    }
 }
 
 #[test]
