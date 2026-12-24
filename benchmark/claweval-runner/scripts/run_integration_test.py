@@ -282,11 +282,13 @@ def _check_batch_artifacts(
     """Check both required files even if one is missing or malformed."""
     ok = True
     results = run_dir / "batch_results.json"
+    task_count = None
     try:
         data = json.loads(results.read_text(encoding="utf-8"))
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
+        task_count = len(data)
         requested = set(task_ids)
         by_id = {}
         for row in data:
@@ -329,6 +331,11 @@ def _check_batch_artifacts(
         key = f"pass_hat_{trials}"
         if not isinstance(data, dict) or key not in data:
             raise ValueError(f"expected a summary object containing {key}")
+        passed = data[key]
+        if type(passed) is not int or passed < 0:
+            raise ValueError(f"{key} must be a nonnegative task count")
+        if task_count is not None and passed > task_count:
+            raise ValueError(f"{key} exceeds the {task_count} recorded tasks")
         print(f"   ✅ {summary.name}: {key}")
     except (OSError, ValueError) as error:
         print(f"   ❌ {summary}: {error}")
