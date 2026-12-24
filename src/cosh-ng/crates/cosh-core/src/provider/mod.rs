@@ -25,6 +25,10 @@ pub struct Message {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallInfo>>,
+    /// Reasoning of an assistant turn. DeepSeek rejects a history that drops
+    /// it once tools are declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +91,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -97,6 +102,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -111,7 +117,13 @@ impl Message {
             } else {
                 Some(tool_calls)
             },
+            reasoning_content: None,
         }
+    }
+
+    pub fn with_reasoning(mut self, reasoning: &str) -> Self {
+        self.reasoning_content = (!reasoning.is_empty()).then(|| reasoning.to_string());
+        self
     }
 
     pub fn system(content: &str) -> Self {
@@ -121,6 +133,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -131,6 +144,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.to_string()),
             name: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 }
@@ -369,6 +383,11 @@ pub trait ContentGenerator: Send + Sync {
     ) -> Result<GenerateStream, String>;
 
     fn cancel(&self);
+
+    /// Whether the history sent back must include assistant reasoning.
+    fn replays_reasoning(&self) -> bool {
+        false
+    }
 
     /// Context window guaranteed by this provider for the selected model.
     fn model_context_window(&self, _model: &str) -> Option<u64> {

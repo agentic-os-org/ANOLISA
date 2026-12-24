@@ -253,6 +253,7 @@ fn loading_legacy_sessions_redacts_before_replay() {
         content: crate::provider::MessageContent::Text(format!("replay {secret}")),
         tool_call_id: None,
         name: None,
+        reasoning_content: None,
         tool_calls: None,
     };
     fs::write(

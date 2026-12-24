@@ -424,6 +424,10 @@ fn redact_message(message: &mut Message) {
         }
     }
 
+    if let Some(reasoning) = &mut message.reasoning_content {
+        *reasoning = redact_text(reasoning);
+    }
+
     if let Some(tool_calls) = &mut message.tool_calls {
         for tool_call in tool_calls {
             tool_call.function.arguments = redact_json_or_text(&tool_call.function.arguments);
