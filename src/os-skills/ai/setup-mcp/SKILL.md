@@ -104,7 +104,7 @@ SSE → `{"mcpServers": {"<名称>": {"url": "..."}}}`
 
 不要加 `type`、`transport`、`disabled`、`alwaysAllow`、`scope` 这些字段——cosh 不认，加了只会出问题。
 
-运行下面的合并和检查命令时，按 UTF-8 解码子进程的 stdout 和 stderr。配置报告、写入提示和错误信息都使用 UTF-8。
+运行下面的合并和检查命令时，按 UTF-8 解码子进程的 stdout 和 stderr。配置报告、写入提示和错误信息都使用 UTF-8。脚本兼容 Python 3.6 及以上版本，在 Python 3.6 上同样以 UTF-8 输出报告和错误信息。
 
 ### 3. 写入配置文件
 

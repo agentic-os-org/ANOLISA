@@ -8,6 +8,7 @@ Usage:
 """
 
 import errno
+import io
 import ipaddress
 import json
 import math
@@ -645,6 +646,15 @@ def _valid_remote_address(value: str) -> bool:
     )
 
 
+def _is_ascii(text: str) -> bool:
+    # str.isascii() was added in Python 3.7; skill scripts support 3.6.
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _has_invalid_ipv4_host(value: str) -> bool:
     """Tell whether Node's URL parser would reject the host as a bad IPv4 address.
 
@@ -666,7 +676,7 @@ def _has_invalid_ipv4_host(value: str) -> bool:
     # The URL parser decodes host bytes before interpreting IPv4 labels.
     # _valid_remote_host has already checked the percent escapes.
     host = unquote(host).lower()
-    if not host.isascii():
+    if not _is_ascii(host):
         return False
 
     labels = host.split(".")
@@ -985,9 +995,27 @@ def main():
     sys.exit(1)
 
 
+def _utf8_stream(stream):
+    """Return a UTF-8 view of *stream* on Python 3.6, which lacks reconfigure()."""
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors=stream.errors)
+        return stream
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        return stream
+    return io.TextIOWrapper(
+        buffer,
+        encoding="utf-8",
+        errors=getattr(stream, "errors", None) or "strict",
+        line_buffering=getattr(stream, "line_buffering", False),
+    )
+
+
 if __name__ == "__main__":
     # Callers decode both pipes as UTF-8. Preserve each stream's error policy.
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is not None:
+            setattr(sys, name, _utf8_stream(stream))
     main()
