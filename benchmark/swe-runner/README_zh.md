@@ -242,11 +242,14 @@ swe-runner run \
 
 `--use-skill` 和 `--per-case-prompt` 互斥。两者都通过用户指定目录匹配资源。
 
-Run settings 会展开 `output.output_dir`、`agent.skills_dir` 和
-`agent.prompts_dir` 中的 `~/` 等用户主目录前缀。`run` 命令的 `--output`、
-`--skills-dir` 和 `--prompts-dir` 也接受加引号的主目录路径，profile、日志、
-结果和 guidance 会使用相同的展开路径。相对路径仍以工作目录为基准，
-名称内部的 tilde 字符保持字面含义。
+Run settings 会展开 `output.output_dir`、`agent.skills_dir`、`agent.prompts_dir`
+和 `agent.base_config` 中的 `~/` 等用户主目录前缀。各命令的路径参数（`run` 的
+`--output`、`--skills-dir`、`--prompts-dir`、`--base-config`、`--instances-file`，
+`evaluate` 的 `--predictions`、`--output`，`analyze-traces` 的 `--output`、
+`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata`，以及 `token-report`
+的 `--profiles-dir`、`--output`）均接受加引号的主目录路径，profile、日志、结果与
+报告会使用相同的展开路径。相对路径仍以工作目录为基准，名称内部的 tilde 字符保持
+字面含义。
 
 #### Skill
 

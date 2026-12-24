@@ -288,7 +288,7 @@ def analyze_traces(
 def _write_token_report(output: Path, report: dict[str, Any]) -> None:
     """Publish a complete report without replacing any input transcript."""
     # Follow an existing report symlink just as the original writer did.
-    destination = output.resolve()
+    destination = output.expanduser().resolve()
     previous_mode = None
     if destination.exists():
         if not destination.is_file():
@@ -333,15 +333,17 @@ def token_report(
     a report. Output must be a regular file distinct from every input store.
     Failed writes leave the previous report intact.
     """
+    expanded_profiles_dir = profiles_dir.expanduser()
+    expanded_output = output.expanduser()
     try:
-        report = build_usage_report(arm=arm, profiles_root=profiles_dir)
-        _write_token_report(output, report)
+        report = build_usage_report(arm=arm, profiles_root=expanded_profiles_dir)
+        _write_token_report(expanded_output, report)
     except (SqliteUsageError, OSError) as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
 
     totals = report["totals"]
-    console.print(f"[green]Token report:[/green] {output}")
+    console.print(f"[green]Token report:[/green] {expanded_output}")
     console.print(
         f"instances={totals['instances']} requests={totals['requests']} prompt_tokens={totals['prompt_tokens']}"
     )
