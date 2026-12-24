@@ -746,11 +746,20 @@ def _find_session_file(
 def _get_last_assistant_has_tool_calls(session_file: str) -> bool | None:
     """Return None for no reply and raise FailedTurn for a failed reply."""
 
+    def has_tool_calls(msg: dict) -> bool:
+        content = msg.get("content")
+        return isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") == "toolCall"
+            for block in content
+        )
+
     def turn(msg: dict) -> dict | None:
+        # An empty row cannot answer a prompt or clear a pending tool call.
         if (
             msg["role"] == "user"
             or session_order.failed_stop_reason(msg)
-            or isinstance(msg.get("content"), (str, list))
+            or has_tool_calls(msg)
+            or (session_order.message_text(msg) or "").strip()
         ):
             return msg
         return None
@@ -762,10 +771,7 @@ def _get_last_assistant_has_tool_calls(session_file: str) -> bool | None:
     reason = session_order.failed_stop_reason(latest)
     if reason:
         raise session_order.FailedTurn(reason)
-    content = latest["content"]
-    return isinstance(content, list) and any(
-        isinstance(block, dict) and block.get("type") == "toolCall" for block in content
-    )
+    return has_tool_calls(latest)
 
 
 def _build_conversation_for_user_agent(session_file: str) -> list:
@@ -777,7 +783,7 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
             if instant is None:
                 timed = False
             text = session_order.message_text(msg)
-            if text:
+            if text and (msg["role"] == "user" or text.strip()):
                 messages.append((instant, {"role": msg["role"], "text": text}))
     except session_order.InvalidBranch:
         return []
