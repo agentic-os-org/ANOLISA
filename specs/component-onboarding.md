@@ -88,7 +88,7 @@ The scaffold PR must demonstrate that the component passes all applicable qualit
 
 **Additional quality invariants:**
 
-- **Version coherence**: version in `Cargo.toml` (or `package.json`), component contract (`.anolisa/component.toml` if present), and CHANGELOG latest **released** entry MUST be identical. This check applies at **release/version-bump PRs**, not at scaffold time (scaffold PRs only have `[Unreleased]`).
+- **Version coherence**: version in `Cargo.toml` (or `package.json`), component contract (`.anolisa/component.toml` if present), and CHANGELOG latest **released** entry MUST be identical. This check applies at **release/version-bump PRs**, not at scaffold time (scaffold PRs only have `[Unreleased]`). `scripts/check-component-versions.py` enforces the `Cargo.toml`/`package.json` ↔ component contract pairs and `@VERSION@` templates in CI, including ktuner's `component.toml` and `ktuner.spec.in`.
 - **Example config parsability**: every file under `examples/` MUST be parsable by the language's standard parser (e.g. `tomllib` for TOML). Add a unit test that round-trips or deserializes each example config.
 - **Doc–code name alignment**: state names, enum variants, API field names, and CLI subcommand names referenced in README / AGENTS.md MUST exactly match the source code identifiers. Review diffs against `grep` on the enum/struct definitions.
 - **Quick Start and availability**: for a released user-facing component, the

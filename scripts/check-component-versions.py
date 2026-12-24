@@ -17,6 +17,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_RE = re.compile(r'^\s*(?:"version"|version)\s*[:=]\s*"([^"]+)"\s*,?\s*$', re.MULTILINE)
+SPEC_VERSION_RE = re.compile(r"^Version:\s*(\S+)\s*$", re.MULTILINE)
 TOML_CONTRACTS = (
     (
         "src/agent-memory/Cargo.toml",
@@ -46,6 +47,7 @@ TOML_CONTRACTS = (
     ("src/cosh-ng/Cargo.toml", "src/cosh-ng/packaging/anolisa/raw/component.toml"),
     ("src/cosh-ng/Cargo.toml", "src/cosh-ng/packaging/anolisa/raw/component.macos.toml"),
     ("src/cosh-ng/Cargo.toml", "distribution/anolisa/manifests/components/cosh-ng/component.toml"),
+    ("src/ktuner/Cargo.toml", "src/ktuner/component.toml"),
     ("src/skillfs/Cargo.toml", "src/skillfs/packaging/anolisa/rpm/component.toml"),
     ("src/skillfs/Cargo.toml", "src/skillfs/packaging/anolisa/raw/component.toml"),
     ("src/skillfs/Cargo.toml", "distribution/anolisa/manifests/components/skillfs/component.toml"),
@@ -95,6 +97,9 @@ VERSION_TEMPLATES = (
         "src/tokenless/adapters/tokenless/qwencode/qwen-extension.json.in",
     ),
     ("src/tokenless/Cargo.toml", "src/tokenless/adapters/tokenless/qwenpaw/plugin.json.in"),
+)
+SPEC_TEMPLATES = (
+    ("src/ktuner/Cargo.toml", "src/ktuner/ktuner.spec.in"),
 )
 AGENT_MEMORY_JSON = (
     "src/agent-memory/adapters/agent-memory/manifest.json",
@@ -161,6 +166,19 @@ def check_template(errors: list[str], source: str, template: str) -> None:
         errors.append(f"{template}: does not render component.version={expected}")
 
 
+def check_spec_template(errors: list[str], source: str, template: str) -> None:
+    expected = read_version(source)
+    content = read_text(template)
+    if content.count("@VERSION@") != 1:
+        errors.append(f"{template}: expected exactly one @VERSION@ placeholder")
+        return
+    rendered = content.replace("@VERSION@", expected)
+    versions = SPEC_VERSION_RE.findall(rendered)
+    if versions != [expected]:
+        found = ", ".join(versions) if versions else "no Version: line"
+        errors.append(f"{template}: does not render spec Version={expected} (found {found})")
+
+
 def check_agent_memory_lock(errors: list[str], expected: str) -> None:
     path = "src/agent-memory/adapters/agent-memory/openclaw/package-lock.json"
     lock = json.loads(read_text(path))
@@ -203,6 +221,8 @@ def main() -> int:
             check_equal(errors, source, target)
         for source, template in VERSION_TEMPLATES:
             check_template(errors, source, template)
+        for source, template in SPEC_TEMPLATES:
+            check_spec_template(errors, source, template)
 
         agent_memory_version = read_toml_version("src/agent-memory/Cargo.toml")
         for path in AGENT_MEMORY_JSON:
