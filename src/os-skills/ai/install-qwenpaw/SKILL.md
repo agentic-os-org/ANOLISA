@@ -25,6 +25,7 @@ lifecycle: usage
 
 ```bash
 bash scripts/setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]
+bash scripts/setup.sh --help
 ```
 
 示例：
@@ -34,7 +35,7 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret
 bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinking-2507
 ```
 
-脚本会自动完成：检查 uv → 安装 QwenPaw → 创建目录 → 写入配置（替换占位符）→ 验证文件 → 后台启动服务。
+脚本会自动完成：检查 uv → 安装 QwenPaw → 创建目录 → 写入配置（替换占位符）→ 验证文件 → 后台启动服务。传入 `-h` / `--help` 会直接打印用法并正常退出（不执行任何安装或配置写入）；参数校验会在修改环境前去除首尾 ASCII 空白并拒绝裸 `sk-`、纯空白以及包含内部空白或控制字符的凭证或模型名称。
 
 脚本先生成三份 JSON 配置的临时文件，全部写入成功后再逐个替换目标文件。如果模板有误或临时文件写入失败，原有配置会保留。如果替换过程中断，请在重试前核对下方列出的三份配置是否一致。
 
