@@ -151,3 +151,58 @@ def test_main_returns_1_on_failure(script_mod):
             "--model-id", "m1",
         ])
     assert rc == 1
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--base-url", "https://staging.example/v1"],
+        ["--model-id", "qwen-max"],
+        ["--base-url", "https://staging.example/v1", "--model-id", "qwen-max"],
+        ["--base-url", "   "],
+    ],
+)
+def test_main_partial_direct_flags_do_not_fallback_to_config(
+    script_mod, tmp_path, capsys, monkeypatch, argv
+):
+    default_cfg = tmp_path / "config.yaml"
+    default_cfg.write_text(
+        "model:\n  api_key: sk-default\n  base_url: https://default/v1\n  model_id: m0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(script_mod, "DEFAULT_CONFIG", default_cfg)
+    with patch.object(script_mod, "test_one") as mock_test:
+        rc = script_mod.main(argv)
+    assert rc == 2
+    assert "--api-key" in capsys.readouterr().err
+    mock_test.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_cfg,expected",
+    [("", "must not be empty"), ("   ", "must not be empty"), ("bad\x00cfg.yaml", "NUL")],
+)
+def test_main_rejects_blank_or_nul_config_without_probing(
+    script_mod, capsys, bad_cfg, expected
+):
+    with patch.object(script_mod, "test_one") as mock_test:
+        rc = script_mod.main(["--config", bad_cfg])
+    assert rc == 2
+    assert expected in capsys.readouterr().err
+    mock_test.assert_not_called()
+
+
+def test_main_config_expands_tilde_and_preserves_spaces(script_mod, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    cfg = tmp_path / "my configs" / "probe config.yaml"
+    cfg.parent.mkdir()
+    cfg.write_text(
+        "model:\n  api_key: sk-home\n  base_url: https://home/v1\n  model_id: m-home\n",
+        encoding="utf-8",
+    )
+    fake_result = {"ok": True, "error": "", "latency_ms": 2, "reply": "pong"}
+    with patch.object(script_mod, "test_one", return_value=fake_result) as mock_test:
+        rc = script_mod.main(["--config", "~/my configs/probe config.yaml"])
+    assert rc == 0
+    assert mock_test.call_args.args[0]["model_id"] == "m-home"

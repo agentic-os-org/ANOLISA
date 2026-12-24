@@ -23,13 +23,14 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import check_judge_multimodal as cjm  # noqa: E402
 from check_judge_multimodal import TINY_RED_PNG_B64, check_multimodal  # noqa: E402
 
 
@@ -122,3 +123,51 @@ class TestProbeImage:
         width, height = struct.unpack('>II', data[16:24])
         assert width == 1
         assert height == 1
+
+
+class TestCliFlagValidation:
+    """Reject blank/NUL CLI overrides instead of silently falling back."""
+
+    @pytest.mark.parametrize("flag", ["--model", "--base-url", "--api-key"])
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_blank_override_does_not_fallback_to_config_or_env(
+        self, tmp_path, monkeypatch, capsys, flag, blank
+    ):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(
+            "judge:\n  model_id: qwen-vl\n  base_url: https://cfg/v1\n  api_key: sk-cfg\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("JUDGE_MODEL_ID", "env-vl")
+        monkeypatch.setenv("JUDGE_BASE_URL", "https://env/v1")
+        monkeypatch.setenv("JUDGE_API_KEY", "sk-env")
+        for argv in (["--config", str(cfg), flag, blank], [flag, blank]):
+            with patch.object(cjm, "check_multimodal") as mock_probe:
+                with pytest.raises(SystemExit) as exc:
+                    cjm.main(argv)
+            assert exc.value.code == 1
+            assert f"{flag} must not be empty" in capsys.readouterr().out
+            mock_probe.assert_not_called()
+
+    def test_nul_config_exits_cleanly_without_traceback(self, capsys):
+        with patch.object(cjm, "check_multimodal") as mock_probe:
+            with pytest.raises(SystemExit) as exc:
+                cjm.main(["--config", "bad\x00cfg.yaml"])
+        assert exc.value.code == 1
+        assert "NUL" in capsys.readouterr().out
+        mock_probe.assert_not_called()
+
+    def test_config_expands_tilde_and_preserves_spaces(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        cfg = tmp_path / "judge configs" / "vl config.yaml"
+        cfg.parent.mkdir()
+        cfg.write_text(
+            "judge:\n  model_id: qwen-vl-home\n  base_url: https://home/v1\n  api_key: sk-home\n",
+            encoding="utf-8",
+        )
+        with patch.object(cjm, "check_multimodal", return_value=True) as mock_probe:
+            with pytest.raises(SystemExit) as exc:
+                cjm.main(["--config", "~/judge configs/vl config.yaml"])
+        assert exc.value.code == 0
+        assert mock_probe.call_args.args == ("qwen-vl-home", "https://home/v1", "sk-home")
