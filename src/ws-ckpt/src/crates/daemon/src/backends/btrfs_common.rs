@@ -1816,19 +1816,36 @@ pub async fn diff_between_snapshots(snap_from: &Path, snap_to: &Path) -> Result<
 }
 
 #[derive(Clone, Default)]
-struct DiffCancellation(Arc<AtomicBool>);
+struct DiffCancellation {
+    cancelled: Arc<AtomicBool>,
+    waiter: Arc<std::sync::Mutex<Option<std::thread::Thread>>>,
+}
 
 impl DiffCancellation {
     fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self::default()
+    }
+
+    /// Remember the thread that coordinates the diff pipeline so that
+    /// cancellation can wake it from `thread::park` without polling.
+    fn register_waiter(&self) {
+        *self.waiter.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current());
+    }
+
+    fn clear_waiter(&self) {
+        *self.waiter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+        let waiter = self.waiter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(thread) = waiter.as_ref() {
+            thread.unpark();
+        }
     }
 
     fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.cancelled.load(Ordering::SeqCst)
     }
 
     fn guard(&self) -> DiffCancellationGuard {
@@ -2408,59 +2425,44 @@ fn run_btrfs_diff_pipeline(
         Receiver,
     }
     let (wait_tx, wait_rx) = std::sync::mpsc::channel::<WaitEvent>();
+    cancel.register_waiter();
+    let coordinator = thread::current();
 
-    // Observe both children without polling `try_wait` in a sleep loop:
-    // each waiter blocks in waitid(WNOWAIT) and reports exit over a channel.
-    // The main thread reaps the exited child with `Child::wait`, observes
-    // cancellation within one receive timeout, and kills children by `Child`
-    // handle while they are still unreaped, so a PID cannot be reused under
-    // us. Instrumented coverage runs slow down every syscall, and a tight
-    // polling loop would add thousands of stops to a pipe-bound diff.
-    let wait_result = std::thread::scope(
-        |scope| -> Result<(
-            std::io::Result<std::process::ExitStatus>,
-            std::io::Result<std::process::ExitStatus>,
-        )> {
+    // Wait for both children without polling: each waiter blocks in
+    // waitid(WNOWAIT) and wakes the coordinator when its child exits, and
+    // cancellation wakes it as well. The coordinator then reaps each exited
+    // child with `Child::wait`, and on cancellation it kills and reaps both
+    // children through their `Child` handles while they are still unreaped,
+    // so a PID cannot be reused underneath it.
+    let wait_result: Result<(std::process::ExitStatus, std::process::ExitStatus)> =
+        thread::scope(|scope| {
             let sender_tx = wait_tx.clone();
-            let sender_waiter = scope.spawn(move || {
+            let sender_coordinator = coordinator.clone();
+            scope.spawn(move || {
                 wait_for_child_exit(sender_pid);
                 let _ = sender_tx.send(WaitEvent::Sender);
+                sender_coordinator.unpark();
             });
-            let receiver_waiter = scope.spawn(move || {
+            let receiver_coordinator = coordinator.clone();
+            scope.spawn(move || {
                 wait_for_child_exit(receiver_pid);
                 let _ = wait_tx.send(WaitEvent::Receiver);
+                receiver_coordinator.unpark();
             });
 
             let mut sender_status: Option<std::io::Result<std::process::ExitStatus>> = None;
             let mut receiver_status: Option<std::io::Result<std::process::ExitStatus>> = None;
-            let mut sender_reaped = false;
-            let mut receiver_reaped = false;
-            let mut cancelled = false;
-            while sender_status.is_none() || receiver_status.is_none() {
-                if cancel.is_cancelled() {
-                    cancelled = true;
-                    if !sender_reaped {
-                        terminate_and_reap(&mut sender);
-                        sender_reaped = true;
-                    }
-                    if !receiver_reaped {
-                        terminate_and_reap(&mut receiver);
-                        receiver_reaped = true;
-                    }
-                    break;
-                }
-                match wait_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(WaitEvent::Sender) => {
-                        if !sender_reaped {
+            loop {
+                while let Ok(event) = wait_rx.try_recv() {
+                    match event {
+                        WaitEvent::Sender if sender_status.is_none() => {
                             sender_status = Some(sender.wait());
-                            sender_reaped = true;
                         }
-                    }
-                    Ok(WaitEvent::Receiver) => {
-                        if !receiver_reaped {
+                        WaitEvent::Receiver if receiver_status.is_none() => {
                             let status = receiver.wait();
-                            receiver_reaped = true;
-                            if matches!(&status, Ok(exit) if !exit.success()) && !sender_reaped {
+                            if matches!(&status, Ok(exit) if !exit.success())
+                                && sender_status.is_none()
+                            {
                                 // A failing receiver will no longer consume the
                                 // stream. Do not wait for a sender that may still
                                 // be running or blocked on that stream.
@@ -2468,32 +2470,37 @@ fn run_btrfs_diff_pipeline(
                             }
                             receiver_status = Some(status);
                         }
+                        _ => {}
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-            }
-            let sender_joined = sender_waiter.join();
-            let receiver_joined = receiver_waiter.join();
-            if sender_joined.is_err() || receiver_joined.is_err() {
-                if !sender_reaped {
+                if sender_status.is_some() && receiver_status.is_some() {
+                    break;
+                }
+                if cancel.is_cancelled() {
                     terminate_and_reap(&mut sender);
-                }
-                if !receiver_reaped {
                     terminate_and_reap(&mut receiver);
+                    bail!("snapshot diff cancelled");
                 }
-                bail!("btrfs diff waiter panicked");
+                thread::park();
             }
-            if cancelled {
-                bail!("snapshot diff cancelled");
-            }
-            let sender_status =
-                sender_status.context("btrfs send waiter exited without a status")?;
-            let receiver_status =
-                receiver_status.context("btrfs receive waiter exited without a status")?;
+            let receiver_status = match receiver_status.expect("receiver status was collected") {
+                Ok(status) => status,
+                Err(err) => {
+                    terminate_and_reap(&mut sender);
+                    terminate_and_reap(&mut receiver);
+                    return Err(err).context("failed to wait for btrfs receive --dump");
+                }
+            };
+            let sender_status = match sender_status.expect("sender status was collected") {
+                Ok(status) => status,
+                Err(err) => {
+                    terminate_and_reap(&mut receiver);
+                    return Err(err).context("failed to wait for btrfs send");
+                }
+            };
             Ok((receiver_status, sender_status))
-        },
-    );
+        });
+    cancel.clear_waiter();
     let (receiver_status, sender_status) = match wait_result {
         Ok(statuses) => statuses,
         Err(err) => {
@@ -2503,8 +2510,6 @@ fn run_btrfs_diff_pipeline(
             return Err(err);
         }
     };
-    let receiver_status = receiver_status.context("failed to wait for btrfs receive --dump")?;
-    let sender_status = sender_status.context("failed to wait for btrfs send")?;
     let receiver_stdout = receiver_stdout_reader
         .join()
         .map_err(|_| anyhow::anyhow!("btrfs receive stdout reader panicked"))?
@@ -3408,8 +3413,7 @@ mod tests {
         let pid = sender.id();
         let dir = tempfile::tempdir().expect("create temporary directory");
         let receiver = Command::new(dir.path().join("missing-receiver"));
-        let cancel = DiffCancellation::new();
-        let error = run_btrfs_diff_pipeline(sender, receiver, &cancel)
+        let error = run_btrfs_diff_pipeline(sender, receiver, &DiffCancellation::new())
             .expect_err("receiver spawn must fail");
         assert!(error.to_string().contains("failed to run btrfs receive"));
         assert!(
