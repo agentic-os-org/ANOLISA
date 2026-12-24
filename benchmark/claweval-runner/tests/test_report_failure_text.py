@@ -272,6 +272,33 @@ class ReportFailureTextTests(unittest.TestCase):
                     module.extract_failure_info(report), first[:80] + "; second"
                 )
 
+    def test_invalid_fallback_reason_keeps_other_trials_in_the_summary(self) -> None:
+        neighbor_trace = "T002_other_trial-one.jsonl"
+        data = deepcopy(DATA)
+        data.append({
+            "task_id": "T002",
+            "trials": [{"trace": neighbor_trace, "passed": False}],
+        })
+        builders = (
+            ("summarize", self.summarize.build_table),
+            ("analyze", self.analyze.build_summary_table),
+        )
+        for name, builder in builders:
+            for invalid in (True, 17, 0.5, "legacy reason", {"message": "legacy reason"}):
+                with self.subTest(summary=name, failure_reason=invalid):
+                    rows = builder(data, {
+                        TRACE: {"status": "fail", "failure_reason": invalid},
+                        neighbor_trace: {
+                            "status": "fail",
+                            "failure_reason": [{"message": "keep this reason"}],
+                        },
+                    })
+                    column = rows[0].index("Failure Reason")
+                    self.assertEqual(
+                        [row[column] for row in rows[1:]],
+                        ["unknown", "keep this reason"],
+                    )
+
     def test_summary_cli_csv_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
