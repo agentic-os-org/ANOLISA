@@ -1494,6 +1494,9 @@ class OpenClawExternalAgent(BaseAgent):
             # standalone command.
             target_file: str | None = None
             cmd_text: str | None = None
+            # A comment may contain an example operator or follow a
+            # redirect. Strip it only on the command line, never in the body.
+            line = _strip_trailing_shell_comment(line)
             heredoc = _find_unquoted_heredoc(line)
             if heredoc:
                 marker, before, after, strip_tabs = heredoc
@@ -1558,8 +1561,6 @@ class OpenClawExternalAgent(BaseAgent):
                 steps.append("\n".join(block))
                 continue
 
-            # Regular command line – strip only shell comments outside quotes.
-            line = _strip_trailing_shell_comment(line)
             if line:
                 steps.append(line)
             i += 1

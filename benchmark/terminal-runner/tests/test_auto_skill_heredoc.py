@@ -166,3 +166,17 @@ class TestHeredocForms:
         )
         assert "etc/yum.repos.d/alinux2.repo" in skill.replace("\\", "/")
         assert "`dnf makecache`" in skill
+
+
+def test_commented_heredoc_does_not_swallow_later_steps(tmp_path):
+    skill = _skill("echo ready # formerly cat <<EOF\nprintf next\n", tmp_path)
+    assert "heredoc input" not in skill
+    assert "`echo ready`" in skill
+    assert "`printf next`" in skill
+
+
+def test_heredoc_redirect_with_comment_keeps_target_and_body(tmp_path):
+    skill = _skill("cat <<EOF > /app/file # write file\n# body\nEOF\nprintf done\n", tmp_path)
+    assert "Write /app/file with heredoc:" in skill
+    assert "# body" in skill
+    assert "`printf done`" in skill
