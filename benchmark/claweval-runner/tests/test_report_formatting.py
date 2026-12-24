@@ -291,6 +291,40 @@ def test_invalid_batch_pass_flags_preserve_previous_summary(
         {"task_id": "first", "avg_passed": True, "trials": [{"passed": True}]},
         task,
     ]
+    _expect_rejected_archive(entrypoint, trace, tmp_path, monkeypatch, batch, field)
+
+
+@pytest.mark.parametrize(
+    ("batch", "field"),
+    [
+        ({}, "array"),
+        ("", "array"),
+        (None, "array"),
+        ([None], "task"),
+        ([{"task_id": "T001", "trials": {}}], "trials"),
+        ([{"task_id": "T001", "trials": [False]}], "trials"),
+    ],
+)
+def test_invalid_batch_containers_preserve_previous_summary(
+    entrypoint: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: object,
+    field: str,
+) -> None:
+    trace = tmp_path / "batch"
+    trace.mkdir()
+    _expect_rejected_archive(entrypoint, trace, tmp_path, monkeypatch, batch, field)
+
+
+def _expect_rejected_archive(
+    entrypoint: ModuleType,
+    trace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: object,
+    field: str,
+) -> None:
     source = trace / "batch_results.json"
     source.write_text(json.dumps(batch), encoding="utf-8")
     output = tmp_path / "results"

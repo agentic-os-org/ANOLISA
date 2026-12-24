@@ -148,13 +148,27 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
         if error is not None and not isinstance(error, str):
             raise ValueError(f"{field}.error must be a string or null")
 
+    # Empty objects and strings also iterate zero times. Do not publish
+    # an empty report unless the archive actually contains an array.
+    def check_container(value: Any, expected: type, field: str) -> None:
+        if isinstance(value, expected):
+            return
+        # Both CLIs report malformed JSON values through ValueError.
+        kind = "array" if expected is list else "object"
+        raise ValueError(f"{field} must be an {kind}")
+
+    check_container(data, list, "batch root")
     for index, task in enumerate(data):
+        check_container(task, dict, f"task[{index}]")
         check_error(task, f"task[{index}]")
         # Archives may omit unknown outcomes or record them as JSON null.
         overall = task.get("avg_passed")
         if overall is not None and not isinstance(overall, bool):
             raise ValueError(f"task[{index}].avg_passed must be a boolean or null")
-        for trial_index, trial in enumerate(task.get("trials", [])):
+        trials = task.get("trials", [])
+        check_container(trials, list, f"task[{index}].trials")
+        for trial_index, trial in enumerate(trials):
+            check_container(trial, dict, f"task[{index}].trials[{trial_index}]")
             check_error(trial, f"task[{index}].trials[{trial_index}]")
             passed = trial.get("passed")
             if passed is not None and not isinstance(passed, bool):
