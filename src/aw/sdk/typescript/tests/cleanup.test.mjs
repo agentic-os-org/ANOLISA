@@ -1,10 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import { chmod, mkdtemp, rename, rm } from "node:fs/promises";
-import { once } from "node:events";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { chmod, rename } from "node:fs/promises";
+import { rpcServer } from "./rpc-fixture.mjs";
 import { AwError, Instance, Task } from "../src/client.mjs";
 import { rpc } from "../src/transport.mjs";
 import { bindings, contract, makeClient, payload, setup } from "./cleanup-fixture.mjs";
@@ -76,34 +74,14 @@ test("a failed root release keeps the registration handle for retry", async () =
 });
 
 async function withSocket(handler, fn) {
-  const dir = await mkdtemp(join(tmpdir(), "aw-cleanup-"));
-  const endpoint = join(dir, "aw.sock");
-  const sockets = new Set();
-  const server = net.createServer((socket) => {
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-    socket.on("error", () => {});
-    let data = Buffer.alloc(0);
-    socket.on("data", async (chunk) => {
-      data = Buffer.concat([data, chunk]);
-      if (data.length < 4 || data.length < data.readUInt32BE(0) + 4) return;
-      const reply = await handler(JSON.parse(data.subarray(4)), socket);
-      if (!reply) return;
-      const body = Buffer.from(JSON.stringify({ api_version: "aw-service/v1alpha7", ...reply }));
-      const size = Buffer.alloc(4);
-      size.writeUInt32BE(body.length);
-      socket.end(Buffer.concat([size, body]));
-    });
+  const server = await rpcServer(async (request, socket, send) => {
+    const reply = await handler(request, socket);
+    if (reply) send(reply);
   });
-  server.listen(endpoint);
-  await once(server, "listening");
-  await chmod(endpoint, 0o600);
   try {
-    return await fn(endpoint);
+    return await fn(server.endpoint);
   } finally {
-    for (const socket of sockets) socket.destroy();
-    await new Promise((resolve) => server.close(resolve));
-    await rm(dir, { recursive: true, force: true });
+    await server.close();
   }
 }
 

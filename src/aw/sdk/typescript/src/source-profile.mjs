@@ -19,6 +19,23 @@ const SUPPORTED_EVENTS = Object.freeze({
   "tool.after": ["observe"],
 });
 
+// A presenter adds implicit approval routes only to an SDK without a declared ask.
+export function instanceCapabilities(options) {
+  const capabilities = structuredClone(options.capabilities);
+  const { onApprovalRequested } = options;
+  if (onApprovalRequested !== undefined && typeof onApprovalRequested !== "function")
+    throw new AwError("approval_presenter_required");
+  const infer = onApprovalRequested && capabilities.adapter === "sdk" &&
+    !Object.values(capabilities.events).some(effects => effects.includes("ask"));
+  if (infer) capabilities.events["permission.request"] ??= ["observe", "block"];
+  for (const [event, effects] of Object.entries(capabilities?.events ?? {})) {
+    if (infer && ["tool.before", "permission.request"].includes(event) && !effects.includes("ask"))
+      effects.push("ask");
+    if (effects.includes("ask") && !onApprovalRequested) throw new AwError("approval_presenter_required");
+  }
+  return capabilities;
+}
+
 export function sourceCapabilities(
   events = DEFAULT_SOURCE_EVENTS,
   { onApprovalRequested, replaceInput = false, replaceResult = false, withholdResult = false } = {},

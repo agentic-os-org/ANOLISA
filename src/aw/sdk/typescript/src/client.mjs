@@ -2,15 +2,16 @@
 import { setTimeout as approvalDelay } from "node:timers/promises";
 import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./approval.mjs";
 export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
-import { readFile, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { confirmToolOwners } from "./source-profile.mjs";
+import { confirmToolOwners, instanceCapabilities } from "./source-profile.mjs";
 import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, parseSdkDirective, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
-import { AwError, rpc, SDK, sameIdentity } from "./transport.mjs";
+import { AwError, callbackResult, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
 export { Admission, degradesAttachment } from "./admission.mjs";
 import {
   Controller,
+  processOwner,
   releaseRegistration,
   releaseTask,
   retryPendingReleases,
@@ -32,17 +33,7 @@ export class Instance {
       throw new AwError("ready_confirmation_required");
     if (options.reloadable !== undefined && typeof options.reloadable !== "boolean")
       throw new AwError("invalid_reloadable");
-    const capabilities = structuredClone(options.capabilities);
-    if (options.onApprovalRequested !== undefined && typeof options.onApprovalRequested !== "function")
-      throw new AwError("approval_presenter_required");
-    const infer = options.onApprovalRequested && capabilities.adapter === "sdk" &&
-      !Object.values(capabilities.events).some(effects => effects.includes("ask"));
-    if (infer) capabilities.events["permission.request"] ??= ["observe", "block"];
-    for (const [event, effects] of Object.entries(capabilities?.events ?? {})) {
-      if (infer &&
-          ["tool.before", "permission.request"].includes(event) && !effects.includes("ask")) effects.push("ask");
-      if (effects.includes("ask") && !options.onApprovalRequested) throw new AwError("approval_presenter_required");
-    }
+    const capabilities = instanceCapabilities(options);
     this.options = Object.freeze({
       timeoutMs: 1000,
       reconnectMs: 1000,
@@ -106,12 +97,7 @@ export class Instance {
       this.retired = undefined;
       this.cwd = await realpath(o.cwd ?? process.cwd());
       this.environment = { ...(o.environment ?? process.env) };
-      const stat = await readFile("/proc/self/stat", "utf8");
-      const ticks = stat
-        .slice(stat.lastIndexOf(")") + 1)
-        .trim()
-        .split(/\s+/)[19];
-      const owner = { pid: process.pid, start_ticks: ticks };
+      const owner = await processOwner();
       const recovered =
         this.pending && sameIdentity(this.pending.identity, identity);
       if (!recovered)
@@ -287,11 +273,9 @@ export class Instance {
     clearTimeout(this.releaseTimer);
     this.releaseTimer = undefined;
     await Promise.all([this.pump, this.reconciling]);
-    return (
-      this.controller?.stop().catch((error) => {
-        this.lastError = error;
-      }) ?? Promise.resolve()
-    );
+    return this.controller?.stop().catch((error) => {
+      this.lastError = error;
+    });
   }
   lost(connection, error = new AwError("ECONNRESET", { transport: true })) {
     if (this.connection === connection) {
@@ -354,6 +338,17 @@ export class Instance {
   releaseRegistration(connection, attempt) {
     return releaseRegistration(this, connection, attempt);
   }
+}
+
+function callbackOperation(binding, hook, payload, close) {
+  return {
+    method: "sdk_callback",
+    instance_id: binding.instance_id,
+    event: hook.event,
+    step_id: hook.step,
+    native_input: payload,
+    close,
+  };
 }
 
 function rejectedToolSource(error) {
@@ -488,14 +483,7 @@ export class Task {
       await rpc(
         this.instance.options.endpoint,
         this.connection.identity,
-        {
-          method: "sdk_callback",
-          instance_id: this.binding.instance_id,
-          event: hook.event,
-          step_id: hook.step,
-          native_input: payload,
-          close: true,
-        },
+        callbackOperation(this.binding, hook, payload, true),
         this.instance.options.timeoutMs,
       );
     } catch (error) {
@@ -512,14 +500,7 @@ export class Task {
     if (this.closedOrPending) throw new AwError("task_closed");
     if (this.fallback) return { ...neutral(), directive: undefined };
     let result = await this.call(
-      {
-        method: "sdk_callback",
-        instance_id: this.binding.instance_id,
-        event: hook.event,
-        step_id: hook.step,
-        native_input: payload,
-        close: false,
-      },
+      callbackOperation(this.binding, hook, payload, false),
       signal,
       Math.max(this.instance.options.timeoutMs, (hook.budget_ms ?? 0) + 1000),
     );
@@ -539,27 +520,8 @@ export class Task {
       if (result?.decision === "block") return { ...neutral(), code: 2, reasonCode: result.reason_code };
       throw new AwError("approval_closed");
     }
-    if (!result) {
-      if (this.fallback) return { ...neutral(), directive: undefined };
-      throw new AwError("invalid_callback_response");
-    }
-    const bytes = (value) =>
-      Array.isArray(value) &&
-      value.length <= 1024 * 1024 &&
-      value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
-    if (
-      ![0, 2].includes(result.code) ||
-      !bytes(result.stdout) ||
-      !bytes(result.stderr)
-    )
-      throw new AwError("invalid_callback_response");
-    return {
-      code: result.code,
-      stdout: Buffer.from(result.stdout),
-      stderr: Buffer.from(result.stderr),
-      directive: result.directive,
-      replacementJson: result.replacement_json,
-    };
+    if (!result && this.fallback) return { ...neutral(), directive: undefined };
+    return callbackResult(result);
   }
   async invokeStep(hook, payload, signal) {
     const { code, stdout, stderr, reasonCode, approvalDecision } = await this.invokeStepRaw(

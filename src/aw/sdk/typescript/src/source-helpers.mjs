@@ -11,16 +11,9 @@ export function matchesTool(selectors, name, nativeName, adapter = "sdk") {
   return selectors === undefined || matchesSelector(selectors, nativeName ?? name, adapter, name);
 }
 
-function isPlainRecord(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 export function parseSdkDirective(event, directive) {
   if (directive === undefined || directive === null) return ["none", undefined];
-  if (!isPlainRecord(directive)) throw new AwError("invalid_callback_response");
+  if (!isPlainObject(directive)) throw new AwError("invalid_callback_response");
   const keys = Object.keys(directive);
   const kind = directive.type;
   if (
@@ -29,7 +22,7 @@ export function parseSdkDirective(event, directive) {
     keys.length === 2 &&
     Object.hasOwn(directive, "input")
   ) {
-    if (!isPlainRecord(directive.input))
+    if (!isPlainObject(directive.input))
       throw new AwError("invalid_callback_response");
     return ["replace_input", directive.input];
   }
@@ -340,7 +333,7 @@ export function nativeAwaitable(value) {
 }
 
 export async function* readStream(
-  open, sessionSignal, callerSignal, active, onComplete, runNative = (action) => action(),
+  open, sessionSignal, callerSignal, active, onComplete, runNative = (action) => action(), steps = false,
 ) {
   const signal = callerSignal
     ? AbortSignal.any([callerSignal, sessionSignal])
@@ -400,7 +393,7 @@ export async function* readStream(
         if (onComplete) await onComplete(close);
         return;
       }
-      yield step.value;
+      yield steps ? step : step.value;
     }
   } finally {
     listener[Symbol.dispose]();
@@ -426,6 +419,36 @@ export function toolExecuted(error) {
     failure.toolExecuted = true;
     return failure;
   }
+}
+
+export function patchMethod(target, name, wrapped, factory) {
+  if (!(name in target)) throw new AwError("source_attribute_missing");
+  const hadOwn = Object.hasOwn(target, name);
+  const descriptor = hadOwn
+    ? Object.getOwnPropertyDescriptor(target, name)
+    : findPrototypeDescriptor(target, name);
+  if (
+    !descriptor || descriptor.get || descriptor.set ||
+    (hadOwn ? !descriptor.writable || !descriptor.configurable : !Object.isExtensible(target))
+  )
+    throw new AwError("source_not_patchable");
+  const original = descriptor.value;
+  if (typeof original !== "function")
+    throw new AwError("source_callable_required");
+  if (original[wrapped]) throw new AwError("source_already_instrumented");
+  const wrapper = factory(original);
+  try {
+    Object.defineProperty(target, name, {
+      value: wrapper,
+      writable: true,
+      configurable: true,
+      enumerable: hadOwn ? Boolean(descriptor.enumerable) : false,
+    });
+  } catch (error) {
+    throw new AwError("source_not_patchable", { cause: error });
+  }
+  if (target[name] !== wrapper) throw new AwError("source_not_patchable");
+  return { target, name, hadOwn, descriptor, wrapper };
 }
 
 export function restoreEntries(entries) {

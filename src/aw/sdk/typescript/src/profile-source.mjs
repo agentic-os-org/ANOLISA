@@ -7,6 +7,7 @@ import {
   receiveMessageOnPort,
   Worker,
 } from "node:worker_threads";
+import { checkAttachTimeout } from "./admission.mjs";
 import { loadDescriptor } from "./deployment.mjs";
 import { lazyAsyncIterator, runProfileCall, runProfileFallback } from "./profile-call.mjs";
 import {
@@ -64,12 +65,6 @@ function wireCapabilities(hooks, targets, onApprovalRequested) {
       (effect) => effect !== "replace_input",
     );
   return base;
-}
-
-function timeoutValue(value, minimum = 1) {
-  if (!Number.isInteger(value) || value < minimum || value > 60000)
-    throw new AwError("invalid_attach_timeout");
-  return value;
 }
 
 function deadline(promise, timeoutMs, ref = true) {
@@ -368,7 +363,7 @@ export class ProfileSource {
       environment,
       sessionId,
     } = options;
-    timeoutValue(timeoutMs, 100);
+    checkAttachTimeout(timeoutMs);
     const location = descriptorFile
       ? await loadDescriptor({
           descriptorFile,
@@ -578,7 +573,7 @@ export class ProfileSource {
   }
 
   async teardown(timeoutMs = 5000, { ref = true } = {}) {
-    timeoutValue(timeoutMs);
+    checkAttachTimeout(timeoutMs, 1);
     if (!this.#closing) {
       this.#phase = "draining";
       this.#startup.abort(unavailable());

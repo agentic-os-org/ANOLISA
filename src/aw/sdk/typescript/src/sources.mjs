@@ -1,10 +1,10 @@
 /** Framework-free language-level Hook Source runtime over aw-hook-source/v1. */
 import { createHash, randomUUID } from "node:crypto";
-import { Admission } from "./admission.mjs";
+import { Admission, checkAttachTimeout } from "./admission.mjs";
 import { Instance } from "./client.mjs";
 import {
   defaultExtractText,
-  findPrototypeDescriptor,
+  patchMethod,
   isAsyncGeneratorFunction,
   readStream,
   snapshotInputArg,
@@ -52,14 +52,13 @@ export class SourceSession {
     const declared = Object.keys(source.instance.options.capabilities.events);
     const selected = events === undefined ? declared : [...new Set(events)];
     if (
-      !Array.isArray(selected) ||
       !selected.length ||
       selected.some((event) => !declared.includes(event))
     )
       throw new AwError("admission_event_unavailable");
     this.events = Object.freeze(selected);
     this.admission = new Admission(source.instance, {
-      events: [...this.events],
+      events: this.events,
       timeoutMs,
       cwd,
       environment,
@@ -98,8 +97,9 @@ export class SourceSession {
     return !this.fallback && Boolean(this._tools?.strict(name));
   }
 
-  _requireOpen() {
+  _requireOpen(signal) {
     if (this.closed) throw new AwError("source_session_closed");
+    signal?.throwIfAborted();
   }
 
   async _runAdmittedCall(fn) {
@@ -120,8 +120,7 @@ export class SourceSession {
   }
 
   async prepare(signal) {
-    this._requireOpen();
-    signal?.throwIfAborted();
+    this._requireOpen(signal);
     await this.admission.prepare(this._combineSignal(signal));
     if (!this.fallback && this.task) {
       if (!this.task._activeScope()) throw this.task.connectionError ?? new AwError("task_closed");
@@ -129,8 +128,7 @@ export class SourceSession {
       if (this._tools?.hooks !== hooks || this._tools.count !== hooks.length)
         this._tools = toolRoutes(this._source.instance.options.capabilities, this.task.routes, this.events);
     }
-    this._requireOpen();
-    signal?.throwIfAborted();
+    this._requireOpen(signal);
   }
 
   async _lifecycle(event, fields, { sessionId = this.sessionId, sessionEpoch, signal }) {
@@ -147,8 +145,7 @@ export class SourceSession {
         combined,
       );
       if (decision.decision === "block") return decision;
-      this._requireOpen();
-      signal?.throwIfAborted();
+      this._requireOpen(signal);
       return decision;
     });
   }
@@ -198,8 +195,7 @@ export class SourceSession {
 
   async submit(text, { turnId, sessionId = this.sessionId, signal } = {}) {
     validateIdentity(sessionId);
-    this._requireOpen();
-    signal?.throwIfAborted();
+    this._requireOpen(signal);
     if (!this.events.includes("input.submit"))
       throw new AwError("semantic_event_unavailable");
     if (typeof text !== "string")
@@ -218,8 +214,7 @@ export class SourceSession {
           sessionId,
           turnId: resolvedTurn,
         });
-      this._requireOpen();
-      signal?.throwIfAborted();
+      this._requireOpen(signal);
       return decision;
     });
   }
@@ -234,8 +229,7 @@ export class SourceSession {
 
   async _toolGate(event, name, input, { callId, sessionId = this.sessionId, signal, toolSource, rawInputJson, verifyNative, stringBinding = false } = {}) {
     validateIdentity(sessionId);
-    this._requireOpen();
-    signal?.throwIfAborted();
+    this._requireOpen(signal);
     const toolName = validateIdentity(name);
     const resolvedCall = validateIdentity(callId ?? randomUUID());
     const combined = this._combineSignal(signal);
@@ -280,8 +274,7 @@ export class SourceSession {
             callId: resolvedCall,
             toolName,
           });
-        this._requireOpen();
-        signal?.throwIfAborted();
+        this._requireOpen(signal);
         let effective = snapshot;
         let outDecision = decision;
         if (Object.hasOwn(decision, "updated_input")) {
@@ -291,8 +284,7 @@ export class SourceSession {
         return { callId: resolvedCall, input: effective, decision: outDecision };
       });
     }
-    this._requireOpen();
-    signal?.throwIfAborted();
+    this._requireOpen(signal);
     if (event === "permission.request") throw new AwError("approval_unavailable");
     return {
       callId: resolvedCall,
@@ -341,18 +333,9 @@ export class SourceSession {
         },
         signal,
       );
-      if (decision.decision === "withhold")
-        throw new SourceResultWithheld("tool.after", {
-          sessionId,
-          callId: resolvedCall,
-          toolName,
-        });
-      if (decision.decision === "block")
-        throw new SourceDenied("tool.after", {
-          sessionId,
-          callId: resolvedCall,
-          toolName,
-        });
+      const details = { sessionId, callId: resolvedCall, toolName };
+      if (decision.decision === "withhold") throw new SourceResultWithheld("tool.after", details);
+      if (decision.decision === "block") throw new SourceDenied("tool.after", details);
       return decision;
     } catch (error) {
       throw toolExecuted(error);
@@ -382,8 +365,7 @@ export class SourceSession {
       const text = textOf(...callArgs);
       const turnId = extractTurnId?.(...callArgs);
       await session.submit(text, { turnId, signal });
-      session._requireOpen();
-      signal?.throwIfAborted();
+      session._requireOpen(signal);
       if (textOf(...callArgs) !== text)
         throw new AwError("source_input_mutated");
       const invoke = () => fn.apply(receiver, callArgs);
@@ -478,42 +460,14 @@ export class SourceSession {
   }
 
   _patchOne(target, name, factory, opts) {
-    if (!(name in target)) throw new AwError("source_attribute_missing");
-    const hadOwn = Object.hasOwn(target, name);
-    const descriptor = hadOwn
-      ? Object.getOwnPropertyDescriptor(target, name)
-      : findPrototypeDescriptor(target, name);
-    if (!descriptor || descriptor.get || descriptor.set)
-      throw new AwError("source_not_patchable");
-    if (hadOwn && (!descriptor.writable || !descriptor.configurable))
-      throw new AwError("source_not_patchable");
-    if (!hadOwn && !Object.isExtensible(target))
-      throw new AwError("source_not_patchable");
-    const original = descriptor.value;
-    if (typeof original !== "function")
-      throw new AwError("source_callable_required");
-    if (original[WRAPPED]) throw new AwError("source_already_instrumented");
-    const wrapper = factory.call(this, original, opts);
-    try {
-      Object.defineProperty(target, name, {
-        value: wrapper,
-        writable: true,
-        configurable: true,
-        enumerable: hadOwn ? Boolean(descriptor.enumerable) : false,
-      });
-    } catch (error) {
-      throw new AwError("source_not_patchable", { cause: error });
-    }
-    if (target[name] !== wrapper) throw new AwError("source_not_patchable");
-    return { target, name, hadOwn, descriptor, wrapper };
+    return patchMethod(target, name, WRAPPED, (fn) => factory.call(this, fn, opts));
   }
 
   async close(options = {}) {
     if (options === null || typeof options !== "object")
       throw new AwError("invalid_attach_timeout");
     const { timeoutMs = this.admission.options.timeoutMs } = options;
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60000)
-      throw new AwError("invalid_attach_timeout");
+    checkAttachTimeout(timeoutMs);
     this.closed = true;
     this._shutdown.abort(new AwError("source_session_closed"));
     this._closing ??= this._drain();
@@ -660,36 +614,28 @@ export class LanguageSource {
     if (options === null || typeof options !== "object")
       throw new AwError("invalid_attach_timeout");
     const { closeInstance = this._ownsInstance, timeoutMs } = options;
-    if (
-      timeoutMs !== undefined &&
-      (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60000)
-    )
-      throw new AwError("invalid_attach_timeout");
+    if (timeoutMs !== undefined) checkAttachTimeout(timeoutMs);
     this._closed = true;
-    const errors = [];
     const results = await Promise.allSettled(
       [...this._sessions].map((active) =>
         active.close(timeoutMs === undefined ? undefined : { timeoutMs }),
       ),
     );
-    for (const result of results)
-      if (result.status === "rejected") errors.push(result.reason);
+    let errors = results.filter(result => result.status === "rejected").map(result => result.reason);
     const isPending = (error) =>
       error instanceof AwError && error.code === "source_close_pending";
     if (this._sessions.size) {
       const pending = errors.find(isPending);
       if (pending) throw pending;
     } else {
-      const remaining = errors.filter((error) => !isPending(error));
+      errors = errors.filter((error) => !isPending(error));
       if (closeInstance) {
         try {
           await this.instance.close();
         } catch (error) {
-          remaining.push(error);
+          errors.push(error);
         }
       }
-      errors.length = 0;
-      errors.push(...remaining);
     }
     if (errors.length) throw errors[0];
     if (this._drainErrors) throw this._drainErrors[0];

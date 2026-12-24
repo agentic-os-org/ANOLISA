@@ -19,18 +19,23 @@ import {
   target,
 } from "./profile-fixture.mjs";
 
+async function workerFixture(t) {
+  const { root, entry } = appFixture(t, {
+    "main.cjs": "exports.f = () => 1;",
+  });
+  const service = await policyFixture(t, root, []);
+  const source = await ProfileSource.probe(profile([target("f")]), {
+    resolveFrom: entry,
+  });
+  await source.install().verify();
+  return { source, service, entry };
+}
+
 test(
   "teardown terminates an unresponsive worker and closes its reply port",
   { timeout: 5000 },
   async (t) => {
-    const { root, entry } = appFixture(t, {
-      "main.cjs": "exports.f = () => 1;",
-    });
-    const service = await policyFixture(t, root, []);
-    const source = await ProfileSource.probe(profile([target("f")]), {
-      resolveFrom: entry,
-    });
-    await source.install().verify();
+    const { source, service } = await workerFixture(t);
     await source.activate({ endpoint: service.endpoint, target: "fixture" });
     // Shorten only the internal deadline so a missing reply fails quickly.
     const schedule = globalThis.setTimeout;
@@ -61,14 +66,7 @@ test(
   "a longer teardown wait can confirm the same slow worker close",
   { timeout: 5000 },
   async (t) => {
-    const { root, entry } = appFixture(t, {
-      "main.cjs": "exports.f = () => 1;",
-    });
-    const service = await policyFixture(t, root, []);
-    const source = await ProfileSource.probe(profile([target("f")]), {
-      resolveFrom: entry,
-    });
-    await source.install().verify();
+    const { source, service } = await workerFixture(t);
     await source.activate({ endpoint: service.endpoint, target: "fixture" });
     const post = Worker.prototype.postMessage;
     const close = t.mock.method(
@@ -93,14 +91,7 @@ test(
   "a sync timeout after admission releases the session before teardown",
   { timeout: 10000 },
   async (t) => {
-    const { root, entry } = appFixture(t, {
-      "main.cjs": "exports.f = () => 1;",
-    });
-    const service = await policyFixture(t, root, []);
-    const source = await ProfileSource.probe(profile([target("f")]), {
-      resolveFrom: entry,
-    });
-    await source.install().verify();
+    const { source, service, entry } = await workerFixture(t);
     try {
       await source.activate({
         endpoint: service.endpoint,

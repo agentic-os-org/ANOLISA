@@ -1,12 +1,14 @@
-import { spawn } from "node:child_process";
+import { configuration, serviceFixture } from "./service-fixture.mjs";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  rmSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { LanguageSource } from "../src/sources.mjs";
 
 export const BINARY = process.env.AW_TEST_BINARY;
 
@@ -62,122 +64,88 @@ elif r['method'] == 'invoke':
 print(json.dumps(out))
 `;
 
+export async function startPolicy(root, name, events, providers, { sdk, explicitHooks } = {}) {
+  const state = path.join(root, "s");
+  mkdirSync(state, { mode: 0o700 });
+  const config = configuration(name, events, { state, providers, budget: 4000, adapter: "sdk", sdk });
+  if (explicitHooks) config.spec.execution.explicit_hooks = true;
+  const file = path.join(root, "aw.json");
+  const content = JSON.stringify(config);
+  writeFileSync(file, content, { mode: 0o600 });
+  const service = serviceFixture(file, state);
+  await service.start();
+  return { ...service, config: JSON.parse(content) };
+}
+
 export async function startAwService(root, {
   approvals = false, logicalRewrite = false, observeOnly = false, explicitHooks = false, sdk,
 } = {}) {
-  const state = path.join(root, "s");
-  mkdirSync(state, { mode: 0o700 });
   const provider = path.join(root, "provider.py");
   const logPath = path.join(root, "provider.jsonl");
   writeFileSync(provider, PROVIDER_SCRIPT);
-  const config = {
-    apiVersion: "aw/v1alpha1",
-    kind: "AWConfiguration",
-    metadata: { name: "layer1-mutation-js" },
-    spec: {
-      daemon: { startup: "external", endpoint: "auto", state_dir: state },
-      execution: { guarantee: "native_hook", default_event_budget_ms: 4000 },
-      audit: { enabled: true, payload: "metadata_only" },
-      agents: { app: { adapter: "sdk", argv: ["/bin/true"], sdk } },
-      providers: {
-        p: {
-          protocol: "aw-provider/v1alpha2",
-          transport: {
-            type: "stdio",
-            location: "agent",
-            argv: ["python3", provider, logPath],
-          },
-          timeout_ms: 2000,
-          max_output_bytes: 65536,
-          config: {},
-        },
-      },
-      events: {
-        "input.submit": {
-          enabled: true,
-          required: true,
-          steps: [
-            {
-              id: "g",
-              provider: "p",
-              operation: "guard",
-              effects: ["observe", "block"],
-              on_error: "block",
-            },
-          ],
-        },
-        "tool.before": {
-          enabled: true,
-          required: true,
-          steps: [
-            {
-              id: "rw",
-              provider: "p",
-              operation: "rewrite",
-              effects: ["replace_input"],
-              on_error: "block",
-            },
-            {
-              id: "g",
-              provider: "p",
-              operation: "guard",
-              effects: ["observe", "block"],
-              on_error: "block",
-            },
-          ],
-        },
-        "tool.after": {
-          enabled: true,
-          required: true,
-          steps: [
-            {
-              id: "flt",
-              provider: "p",
-              operation: "filter",
-              effects: ["observe", "replace_result"],
-              on_error: "withhold_result",
-            },
-          ],
-        },
-      },
+  const providers = {
+    p: {
+      protocol: "aw-provider/v1alpha2",
+      transport: { type: "stdio", location: "agent", argv: ["python3", provider, logPath] },
+      timeout_ms: 2000,
+      max_output_bytes: 65536,
+      config: {},
     },
+  };
+  const step = (id, operation, effects, on_error = "block") => ({
+    id, provider: "p", operation, effects, on_error,
+  });
+  const required = (...steps) => ({ enabled: true, required: true, steps });
+  const guard = step("g", "guard", ["observe", "block"]);
+  const rewrite = step("rw", "rewrite", ["replace_input"]);
+  let events = {
+    "input.submit": required(guard),
+    "tool.before": required(rewrite, guard),
+    "tool.after": required(step("flt", "filter", ["observe", "replace_result"], "withhold_result")),
   };
   if (approvals) {
-    const before = config.spec.events["tool.before"];
-    before.budget_ms = 800;
-    before.approval_timeout_ms = 5000;
-    before.steps = [{ id:"ask", provider:"p",operation:"approval",effects:["ask"],on_error:"block" },before.steps[0]];
-    if (logicalRewrite) before.steps.reverse();
-    config.spec.events = { "tool.before":before,"permission.request":{enabled:true,match:{tools:["native:sdk:Shell"]},approval_timeout_ms:500,steps:[]} };
+    const ask = step("ask", "approval", ["ask"]);
+    const before = logicalRewrite ? required(rewrite, ask) : required(ask, rewrite);
+    events = {
+      "tool.before": { ...before, budget_ms: 800, approval_timeout_ms: 5000 },
+      "permission.request": {
+        enabled: true, match: { tools: ["native:sdk:Shell"] }, approval_timeout_ms: 500, steps: [],
+      },
+    };
   }
   if (observeOnly) {
-    config.spec.events = { "tool.before": { enabled: true, steps: [
-      { id: "observe", provider: "p", operation: "guard", effects: ["observe"], on_error: "report" },
-    ] } };
+    events = {
+      "tool.before": { enabled: true, steps: [step("observe", "guard", ["observe"], "report")] },
+    };
   }
-  if (explicitHooks) config.spec.execution.explicit_hooks = true;
-  const cfgPath = path.join(root, "aw.json");
-  writeFileSync(cfgPath, JSON.stringify(config), { mode: 0o600 });
-  const endpoint = path.join(state, "aw.sock");
-  const child = spawn(
-    BINARY,
-    ["service", "serve", "--config", cfgPath, "--state-dir", state],
-    { stdio: "ignore" },
-  );
-  const deadline = Date.now() + 10000;
-  while (!existsSync(endpoint)) {
-    if (child.exitCode !== null || Date.now() > deadline)
-      throw new Error("aw service failed to start");
-    await delay(10);
-  }
-  return {
+  const service = await startPolicy(root, "layer1-mutation-js", events, providers, { sdk, explicitHooks });
+  return { ...service, logPath };
+}
+
+export async function mutationFixture(t, options) {
+  const root = mkdtempSync("/tmp/aw-mutation-");
+  let service;
+  t.after(async () => {
+    try {
+      await service?.stop();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  service = await startAwService(root, options);
+  return { root, service, config: service.config };
+}
+
+export function mutationSource(endpoint, options) {
+  return LanguageSource.create({
     endpoint,
-    logPath,
-    async stop() {
-      child.kill("SIGTERM");
-      await new Promise((resolve) => child.once("exit", resolve));
-    },
-  };
+    target: "app",
+    availability: "required",
+    replaceInput: true,
+    replaceResult: true,
+    withholdResult: true,
+    ...options,
+  });
 }
 
 export function readProviderLog(logPath) {

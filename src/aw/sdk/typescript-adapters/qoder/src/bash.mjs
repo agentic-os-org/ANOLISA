@@ -95,8 +95,7 @@ export async function createQoderBashBridge({ configFile, descriptorFile, target
           const route = task.routes.events["tool.before"];
           const wait = (route?.budget_ms ?? 0) + (route?.approval_timeout_ms ?? 0) *
             Math.max(1, task.routes.hooks.filter(h => h.event === "tool.before").length);
-          let release;
-          const ready = new Promise(resolve => { release = resolve; });
+          const { promise: ready, resolve: release } = Promise.withResolvers();
           controller.signal.addEventListener("abort", release, { once: true });
           async function* input() {
             await ready;

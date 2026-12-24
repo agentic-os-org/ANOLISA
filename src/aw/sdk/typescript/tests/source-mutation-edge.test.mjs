@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 
 import { LanguageSource, SourceDenied } from "../src/sources.mjs";
 import {
   BINARY,
   readProviderLog,
   startAwService,
+  mutationSource,
+  startPolicy,
 } from "./source-mutation-fixture.mjs";
 
 const NATIVE_HOOK_SCRIPT = `import json, sys
@@ -52,49 +52,10 @@ elif r["method"] == "invoke":
 print(json.dumps(out))
 `;
 
-async function startCustomService(root, { afterSteps, providers }) {
-  const state = path.join(root, "s");
-  mkdirSync(state, { mode: 0o700 });
-  const config = {
-    apiVersion: "aw/v1alpha1",
-    kind: "AWConfiguration",
-    metadata: { name: "layer1-edge-js" },
-    spec: {
-      daemon: { startup: "external", endpoint: "auto", state_dir: state },
-      execution: { guarantee: "native_hook", default_event_budget_ms: 4000 },
-      audit: { enabled: true, payload: "metadata_only" },
-      agents: { app: { adapter: "sdk", argv: ["/bin/true"] } },
-      providers,
-      events: {
-        "tool.after": {
-          enabled: true,
-          required: true,
-          steps: afterSteps,
-        },
-      },
-    },
-  };
-  const cfgPath = path.join(root, "aw.yaml");
-  writeFileSync(cfgPath, JSON.stringify(config));
-  const endpoint = path.join(state, "aw.sock");
-  const child = spawn(
-    BINARY,
-    ["service", "serve", "--config", cfgPath, "--state-dir", state],
-    { stdio: "ignore" },
-  );
-  const deadline = Date.now() + 10000;
-  while (!existsSync(endpoint)) {
-    if (child.exitCode !== null || Date.now() > deadline)
-      throw new Error("aw service failed to start");
-    await delay(10);
-  }
-  return {
-    endpoint,
-    async stop() {
-      child.kill("SIGTERM");
-      await new Promise((resolve) => child.once("exit", resolve));
-    },
-  };
+function startCustomService(root, { afterSteps, providers }) {
+  return startPolicy(root, "layer1-edge-js", {
+    "tool.after": { enabled: true, required: true, steps: afterSteps },
+  }, providers);
 }
 
 async function slowDiscoverySource(t, options = {}) {
@@ -172,14 +133,7 @@ test(
     const root = mkdtempSync(path.join("/tmp", "awje1-"));
     const service = await startAwService(root);
     try {
-      const source = LanguageSource.create({
-        endpoint: service.endpoint,
-        target: "app",
-        availability: "required",
-        replaceInput: true,
-        replaceResult: true,
-        withholdResult: true,
-      });
+      const source = mutationSource(service.endpoint);
       await source.connect();
       try {
         await source.withSession({ sessionId: "js-edge-1" }, async (session) => {

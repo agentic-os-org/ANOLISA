@@ -72,7 +72,7 @@ test(
       exports.async = async ({ payload }) => payload.command;
       exports.syncChunks = function* ({ payload }) { yield payload.command; yield "last"; return "done"; };
       exports.asyncChunks = async function* ({ payload }) { yield payload.command; yield "last"; };
-      exports.many = function* () { yield "a"; yield "b"; yield "c"; };
+      exports.many = () => { let i = 0; return { next: () => ++i < 3 ? { done: false, value: "a" } : { done: false, get value() { throw new Error("overflow getter"); } } }; };
       exports.big = async function* () { yield "x".repeat(60); };
     `,
     });
@@ -183,9 +183,7 @@ test("an unrouted tool.after passes native chunks through without collection or 
       exports.sync = chunks;
       exports.async = async function* (item) { yield* chunks(item); };`,
   });
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
+  const service = await policyFixture(t, root);
   const hooks = {
     "session.start": hook(),
     "tool.after": toolHooks["tool.after"],
@@ -317,9 +315,7 @@ test("drain uses the activation epoch, waits for admitted calls, and gates cache
   const { root, entry } = appFixture(t, {
     "main.cjs": "exports.run = async ({ value, gate }) => (await gate, value);",
   });
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
+  const service = await policyFixture(t, root);
   const source = await installProfile(
     t,
     profile([target("run", { call: "async" })]),
@@ -361,9 +357,7 @@ test("stream return, throw and AbortSignal cancel native iteration and discharge
       };
     `,
   });
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
+  const service = await policyFixture(t, root);
   const source = await installProfile(
     t,
     profile([
@@ -416,6 +410,22 @@ test("native fallback allows cached calls through draining and reports no SDK st
   assert.equal(f("native"), "native");
 });
 
+async function appWithService(t, call) {
+  const prefix = call === "async" ? "async " : "";
+  const { root, entry } = appFixture(t, {
+    "main.cjs": `exports.ask = ${prefix}({ prompt }) => prompt;
+      exports.run = ${prefix}({ payload }) => payload.command;`,
+  });
+  const service = await startAwService(root);
+  t.after(() => service.stop());
+  const document = profile([
+    target("ask", { call, hooks: inputHook, fields: { prompt: field("arg.0.prompt") } }),
+    target("run", { call, hooks: toolHooks, fields: tools() }),
+  ]);
+  const source = await installProfile(t, document, { resolveFrom: entry });
+  return { root, entry, service, source };
+}
+
 test(
   "real AW admits a synchronous JavaScript seam and releases its SDK Scope",
   {
@@ -423,23 +433,7 @@ test(
     timeout: 15000,
   },
   async (t) => {
-    const { root, entry } = appFixture(t, {
-      "main.cjs": `exports.ask = ({ prompt }) => prompt;
-      exports.run = ({ payload }) => payload.command;`,
-    });
-    const service = await startAwService(root);
-    t.after(() => service.stop());
-    const source = await installProfile(
-      t,
-      profile([
-        target("ask", {
-          hooks: inputHook,
-          fields: { prompt: field("arg.0.prompt") },
-        }),
-        target("run", { hooks: toolHooks, fields: tools() }),
-      ]),
-      { resolveFrom: entry },
-    );
+    const { entry, service, source } = await appWithService(t, "sync");
     const sdk = createRequire(entry)("profile-fixture");
     await source.activate({ endpoint: service.endpoint, target: "app" });
     assert.equal(sdk.ask({ prompt: "hello" }), "hello");
@@ -477,24 +471,7 @@ test(
   },
   async (t) => {
     const execute = promisify(execFile);
-    const { root, entry } = appFixture(t, {
-      "main.cjs": `exports.ask = async ({ prompt }) => prompt;
-      exports.run = async ({ payload }) => payload.command;`,
-    });
-    const service = await startAwService(root);
-    t.after(() => service.stop());
-    const source = await installProfile(
-      t,
-      profile([
-        target("ask", {
-          call: "async",
-          hooks: inputHook,
-          fields: { prompt: field("arg.0.prompt") },
-        }),
-        target("run", { call: "async", hooks: toolHooks, fields: tools() }),
-      ]),
-      { resolveFrom: entry },
-    );
+    const { root, entry, service, source } = await appWithService(t, "async");
     const configFile = join(root, "app-config.json");
     const config = "{}";
     writeFileSync(configFile, config, { mode: 0o600 });
@@ -611,9 +588,7 @@ for (const action of ["return", "abort"])
     try { yield "first"; } finally { throw new Error("native cleanup failed"); }
   };`,
     });
-    const service = await policyFixture(t, root, [
-      { event: "session.start", step: "record", budget_ms: 1000 },
-    ]);
+    const service = await policyFixture(t, root);
     const source = await ProfileSource.probe(
       profile([target("read", { call: "async_iter" })]),
       { resolveFrom: entry },

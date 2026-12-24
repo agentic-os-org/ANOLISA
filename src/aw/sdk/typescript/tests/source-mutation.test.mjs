@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
@@ -11,7 +11,7 @@ import {
   currentExecutionContext,
   sourceCapabilities,
 } from "../src/sources.mjs";
-import { BINARY, readProviderLog, startAwService } from "./source-mutation-fixture.mjs";
+import { BINARY, mutationFixture, mutationSource, readProviderLog, startAwService } from "./source-mutation-fixture.mjs";
 
 test("opt-in sourceCapabilities and lifecycle compatibility", () => {
   const base = sourceCapabilities(["tool.before", "tool.after"]);
@@ -94,14 +94,7 @@ test(
     const root = mkdtempSync(path.join("/tmp", "awj1-"));
     const service = await startAwService(root);
     try {
-      const source = LanguageSource.create({
-        endpoint: service.endpoint,
-        target: "app",
-        availability: "required",
-        replaceInput: true,
-        replaceResult: true,
-        withholdResult: true,
-      });
+      const source = mutationSource(service.endpoint);
       try {
         await source.connect();
         await source.withSession({ sessionId: "js-layer1" }, async (session) => {
@@ -209,19 +202,10 @@ test(
   "cold sessions preserve each tool input and call ID during admission",
   { skip: !BINARY, timeout: 25000 },
   async (t) => {
-    const root = mkdtempSync(path.join("/tmp", "aw-entry-"));
-    const service = await startAwService(root);
-    t.after(async () => {
-      await service.stop();
-      rmSync(root, { recursive: true, force: true });
-    });
-    const config = JSON.parse(readFileSync(path.join(root, "aw.json"), "utf8"));
+    const { service, config } = await mutationFixture(t);
     config.spec.events["tool.before"].match = { tools: ["native:sdk:run"] };
     config.spec.events["tool.after"].match = { tools: ["native:sdk:after"] };
-    const source = LanguageSource.create({
-      endpoint: service.endpoint, config: JSON.stringify(config), target: "app",
-      replaceInput: true, replaceResult: true, withholdResult: true,
-    });
+    const source = mutationSource(service.endpoint, { config: JSON.stringify(config) });
     try {
       await source.connect();
       for (const mode of ["generated", "extracted", "direct", "after"]) {
@@ -287,19 +271,10 @@ test(
   "unselected tools preserve entry arguments and call IDs",
   { skip: !BINARY, timeout: 25000 },
   async (t) => {
-    const root = mkdtempSync(path.join("/tmp", "aw-skip-"));
-    const service = await startAwService(root);
-    t.after(async () => {
-      await service.stop();
-      rmSync(root, { recursive: true, force: true });
-    });
-    const config = JSON.parse(readFileSync(path.join(root, "aw.json"), "utf8"));
+    const { service, config } = await mutationFixture(t);
     for (const phase of ["tool.before", "tool.after"])
       config.spec.events[phase].match = { tools: ["native:sdk:run"] };
-    const source = LanguageSource.create({
-      endpoint: service.endpoint, config: JSON.stringify(config), target: "app",
-      replaceInput: true, replaceResult: true, withholdResult: true,
-    });
+    const source = mutationSource(service.endpoint, { config: JSON.stringify(config) });
     try {
       await source.connect();
       for (const state of ["cold", "warm"]) {
@@ -346,23 +321,12 @@ test(
   "one callback owns each tool phase across native and wrapped calls",
   { skip: !BINARY, timeout: 25000 },
   async (t) => {
-    const root = mkdtempSync(path.join("/tmp", "aw-owners-"));
-    const service = await startAwService(root);
-    t.after(async () => {
-      await service.stop();
-      rmSync(root, { recursive: true, force: true });
-    });
-    const config = JSON.parse(readFileSync(path.join(root, "aw.json"), "utf8"));
+    const { service, config } = await mutationFixture(t);
     for (const event of ["tool.before", "tool.after"])
       config.spec.events[event].match = { tools: ["native:sdk:echo"] };
     for (const rewrite of [false, true]) {
-      const source = LanguageSource.create({
-        endpoint: service.endpoint,
+      const source = mutationSource(service.endpoint, {
         config: JSON.stringify(config),
-        target: "app",
-        replaceInput: true,
-        replaceResult: true,
-        withholdResult: true,
         nativeToolHooks: {
           "tool.before": {
             mode: "control",
@@ -426,7 +390,7 @@ test(
       await service.stop();
       rmSync(root, { recursive: true, force: true });
     });
-    const config = JSON.parse(readFileSync(path.join(root, "aw.json"), "utf8"));
+    const { config } = service;
     const filter = { provider: "p", operation: "filter" };
     config.spec.events["tool.after"] = {
       enabled: true,
@@ -459,13 +423,7 @@ test(
   "each session selects tool owners after optional Provider discovery",
   { skip: !BINARY, timeout: 25000 },
   async (t) => {
-    const root = mkdtempSync(path.join("/tmp", "aw-discovery-"));
-    const service = await startAwService(root, { observeOnly: true, explicitHooks: true });
-    t.after(async () => {
-      await service.stop();
-      rmSync(root, { recursive: true, force: true });
-    });
-    const config = JSON.parse(readFileSync(path.join(root, "aw.json"), "utf8"));
+    const { root, service, config } = await mutationFixture(t, { observeOnly: true, explicitHooks: true });
     const { providers, events } = config.spec;
     const script = providers.p.transport.argv[1];
     const optional = path.join(root, "optional.py");
