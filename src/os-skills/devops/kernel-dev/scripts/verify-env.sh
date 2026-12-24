@@ -430,6 +430,7 @@ else
         trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 143' TERM
         trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 130' INT
         trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 129' HUP
+        export TMPDIR="$TEST_DIR"
         CDPATH= cd -- "$TEST_DIR" || exit 1
         cat > test_module.c << 'EOF' || exit 1
 #include <linux/init.h>
