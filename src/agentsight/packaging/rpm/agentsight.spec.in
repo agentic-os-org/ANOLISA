@@ -117,6 +117,11 @@ fi
 %{_datadir}/agentsight/adapters/dsh/
 
 %changelog
+* Thu Dec 24 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.19.1-1
+- Backport fixes for SSE framing, trajectory evidence, token accounting and static SSL reads
+- Correct latency grouping, dashboard URL filters and resource report validation
+- Handle blank kernel releases and checkout paths containing spaces
+
 * Fri Dec 18 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.19.0-1
 - Keep trace and Dashboard available on Linux 7.0 by skipping the optional enforcer in the packaged launcher
 - Preserve images and Claude usage in batch ATIF exports and detect numeric SSE errors
