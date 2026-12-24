@@ -62,8 +62,9 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 
 `ce-runner` 注册或移除任务工具时遵循同一规则：配置含有这类数字时不会启动任务；
 清理时会记录错误，并保持 `openclaw.json`、`openclaw.json.last-good` 和
-`openclaw.json.bak` 不变。`ce-runner` 在每个任务前也会运行此脚本；如果脚本因其他
-原因失败，日志会给出警告，任务会在未应用 ClawEval 默认设置的情况下继续。
+`openclaw.json.bak` 不变。`ce-runner` 在每个任务前也会针对当前生效的
+`openclaw.json` 路径运行此脚本；如果脚本因其他原因失败，日志会给出警告，任务会
+在未应用 ClawEval 默认设置的情况下继续。
 
 如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本

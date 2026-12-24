@@ -64,9 +64,9 @@ number and run the script again.
 `ce-runner` follows the same rule when it registers or removes task tools. It
 does not start a task with such a config, and cleanup logs an error and keeps
 `openclaw.json`, `openclaw.json.last-good` and `openclaw.json.bak` as they are.
-It also runs the script before each task; if the script fails for another
-reason, the log shows a warning and the task continues without the ClawEval
-defaults.
+It also runs the script against the active OpenClaw config path before each
+task; if the script fails for another reason, the log shows a warning and the
+task continues without the ClawEval defaults.
 
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,
