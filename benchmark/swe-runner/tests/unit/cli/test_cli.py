@@ -530,7 +530,7 @@ def test_analyze_traces_empty_collection_ignores_existing_trace_root(tmp_path):
     assert result.exit_code == 0, result.output
     summary_csv = output / "analyze-traces" / "trace_summary.csv"
     assert summary_csv.read_text(encoding="utf-8").splitlines() == [
-        "用例ID,执行次数,平均执行步骤数,最小执行步骤数,最大执行步骤数,平均输入Token数,平均输出Token数,平均总Token数,截尾平均输入Token数,截尾平均输出Token数,截尾平均总Token数,最小总Token数,最大总Token数"
+        "用例ID,执行次数,平均执行步骤数,最小执行步骤数,最大执行步骤数,平均输入Token数,平均输出Token数,平均总Token数,截尾平均输入Token数,截尾平均输出Token数,截尾平均总Token数,最小总Token数,最大总Token数,成本记录次数,记录成本合计,平均记录成本"
     ]
     assert list((output / "analyze-traces" / "trace_details").glob("*.csv")) == []
 
