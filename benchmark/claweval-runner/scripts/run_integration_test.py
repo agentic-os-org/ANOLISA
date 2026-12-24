@@ -233,8 +233,7 @@ def _cleanup_old_traces(keep_latest: int = 1):
     print(f"🧹 清理 {len(to_remove)} 个旧trace目录...")
     for d in to_remove:
         print(f"   删除: {d.name}")
-        import shutil
-        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(d)
 
     print(f"✅ 保留最新 {keep_latest} 个目录")
 
@@ -524,7 +523,11 @@ def main():
 
     # Cleanup old traces
     if args.cleanup:
-        _cleanup_old_traces(keep_latest=args.keep_traces)
+        try:
+            _cleanup_old_traces(keep_latest=args.keep_traces)
+        except OSError as error:
+            print(f"❌ 无法清理旧 trace：{error}", file=sys.stderr)
+            sys.exit(1)
 
     # =====================================================================
     # Phase 1: Batch task execution
