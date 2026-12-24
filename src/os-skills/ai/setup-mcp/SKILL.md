@@ -64,6 +64,8 @@ stdio 服务器的 `env` 变量名不能为空，且不能含有 `=` 或空字�
 
 其他可选字段（三种传输通用）：`timeout` 是正数毫秒（最大 `2147483647`，省略或 `null` 用默认超时）；`trust` 是布尔值（`true`/`false`）；`includeTools` 和 `excludeTools` 是字符串数组；这三项省略或 `null` 时按未设置处理。stdio 还可以用 `cwd` 指定服务器的启动目录：值必须是非空字符串，可写相对路径或 `$VAR`、`${VAR}` 占位（Copilot Shell 读取配置时展开），脚本不检查目录是否存在；省略或 `null` 表示在 Copilot Shell 的当前目录启动，空字符串会让服务器启动失败。
 
+顶层 `mcp` 对象可以设置 `allowed`（允许的服务器名数组）、`excluded`（排除的服务器名数组）和 `serverCommand`（自定义启动命令字符串）。`allowed` 和 `excluded` 必须是字符串数组，`serverCommand` 必须是字符串且不能只含空白或 NUL；省略、`null` 或空字符串表示未设置。
+
 ## 怎么做
 
 ### 1. 弄清用户要什么
@@ -128,6 +130,7 @@ python3 __SKILL_DIR__/scripts/validate_mcp.py '<json>' --merge <config_path>
 - `ERROR: [<名称>] headers entry N has an invalid name` / `... has an invalid value` —— 远程服务器 `headers` 里的第 N 项（从 1 数起）无法作为 HTTP 请求头发送，Copilot Shell 连接时会失败。`--merge` 拒绝整批写入、原配置和备份保持不变，`--check` 返回 1。报错不显示键名和值，以免泄露密钥。键名有问题时，去掉冒号、空格和非 ASCII 字符；如果把 `Authorization: Bearer ...` 整行写进了键名，就拆成键和值。值有问题时，删掉中间的换行和控制字符，并把中文、弯引号等 Latin-1 以外的字符换掉（例如把 `Bearer 你的令牌` 改成 `Bearer $MY_API_TOKEN`）。脚本不读取变量的实际内容，变量里的换行要另行确认。
 - `ERROR: [<名称>] cwd must be a string (got ...)` / `ERROR: [<名称>] cwd must not contain NUL` / `ERROR: [<名称>] cwd must not be empty` —— stdio 服务器的 `cwd` 是数组、对象、数字或布尔值，字符串里含 NUL 字节（`\x00`），或是空字符串 `""`。Copilot Shell 把 `cwd` 直接交给 Node 的 `spawn`，空字符串会以 `ENOENT` 启动失败，所以 `--merge` 拒绝整批写入、原配置和备份保持不变，`--check` 返回 1。把 `cwd` 改成非空目录路径字符串，或者删掉这个字段（或设为 `null`），然后重试。
 - `ERROR: [<名称>] timeout must be ...` / `ERROR: [<名称>] trust must be a boolean (got ...)` / `ERROR: [<名称>] includeTools must be an array of strings (got ...)` / `ERROR: [<名称>] includeTools entry N must be a string (got ...)`（`excludeTools` 同理）—— 可选字段的类型或取值 Copilot Shell 无法使用：`timeout` 不是正数毫秒、超过 `2147483647`（Node 的 `setTimeout` 会把它压成 1 毫秒立即超时），`trust` 不是布尔值（真值字符串如 `"false"` 会被当成已信任而跳过确认），`includeTools`/`excludeTools` 不是字符串数组（字符串会被 `includes` 当成子串匹配，对象会让 `some` 抛错，服务器最终暴露 0 个或错误的工具）。`--merge` 拒绝整批写入、原配置和备份保持不变，`--check` 返回 1。按报错把字段改成对应类型，或删掉该字段（`null` 等同于未设置），然后重试。
+- `ERROR: mcp must be a JSON object (got ...)` / `ERROR: mcp.allowed must be an array of strings (got ...)` / `ERROR: mcp.allowed entry N must be a string (got ...)`（`mcp.excluded` 同理）/ `ERROR: mcp.serverCommand must be a string (got ...)` / `ERROR: mcp.serverCommand must not be blank` / `ERROR: mcp.serverCommand must not contain NUL` —— 顶层 `mcp` 设置的类型或取值 Copilot Shell 无法使用：`mcp.allowed`/`mcp.excluded` 不是数组时，Copilot Shell 启动时调用 `.filter` 会抛 `TypeError`；`mcp.serverCommand` 不是字符串时会被当成命令名启动失败，只含空白时解析不出命令，含 NUL 时 `spawn` 会抛错。`--merge` 拒绝整批写入、原配置和备份保持不变（`mcp` 不是对象时不再静默忽略），`--check` 返回 1。把 `allowed`/`excluded` 改成字符串数组，`serverCommand` 改成命令字符串（空字符串或 `null` 等同于未设置），或删掉该字段，然后重试。
 - `unpaired Unicode surrogate` —— JSON 解码后有孤立的 Unicode 代理码（如 `"\ud800"`），无法写成 UTF-8。检查或合并会停止，原配置和备份保持不变。若问题出在新输入，请从原始文本重新生成 JSON 后重试。若报错指向已有配置，请先让用户确认如何修复，勿直接覆盖。
 - `duplicate JSON key` —— 同一个 JSON 对象里有重复的键，检查或合并会停止，原文件和备份都保持不变。先确认要保留哪些设置，合并重复的配置块或给不同的服务器取不同的名字，再重试。用新配置更新已有的同名服务器仍然可以正常执行。
 - `JSON number would lose precision` —— 数字写回时会被舍入或变成零，检查或合并会停止，原文件和备份保持不变。先让用户确认所需精度，不要自行截断数字。整数可以直接用不带小数点和指数的形式表示。

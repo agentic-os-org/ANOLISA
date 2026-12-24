@@ -266,7 +266,10 @@ def merge(json_str, config_path):
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
     # Reject the entire update before touching the settings or their backup.
-    if not _check_servers(servers, warn_unsupported=False, check_args=True):
+    ok = _check_servers(servers, warn_unsupported=False, check_args=True)
+    if "mcp" in new and not _check_mcp_settings(new["mcp"]):
+        ok = False
+    if not ok:
         sys.exit(1)
 
     # Follow an existing dotfile link, but replace a dangling link itself.
@@ -387,6 +390,15 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
                 )
             existing["mcp"] = {}
         existing["mcp"].update(new["mcp"])
+
+    # The merged mcp object is what the next reader sees, so validate it even
+    # when the update did not carry an mcp key of its own.
+    if "mcp" in existing and not _check_mcp_settings(existing["mcp"]):
+        print(
+            f"ERROR: mcp in {config_path} is invalid; refusing to overwrite it",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # Pre-serialize before staging or replacing so a RecursionError on a
     # parsable-but-deep structure fails cleanly with no .tmp or .bak left behind.
@@ -512,11 +524,16 @@ def check(config_path):
     if not isinstance(servers, dict):
         print(f"ERROR: mcpServers in {config_path} is not a JSON object", file=sys.stderr)
         sys.exit(1)
+    ok = True
+    if "mcp" in data and not _check_mcp_settings(data["mcp"]):
+        ok = False
     if not servers:
-        print(f"No mcpServers in {config_path}")
-        return
+        if ok:
+            print(f"No mcpServers in {config_path}")
+        sys.exit(0 if ok else 1)
 
-    ok = _check_servers(servers, warn_unsupported=True, check_args=True)
+    if not _check_servers(servers, warn_unsupported=True, check_args=True):
+        ok = False
     if ok:
         print(f"OK: {len(servers)} server(s) in {config_path}")
     sys.exit(0 if ok else 1)
@@ -717,6 +734,29 @@ def _check_tool_list(name: str, field: str, value) -> bool:
     return ok
 
 
+def _check_mcp_list(field: str, value) -> bool:
+    """Check mcp.allowed / mcp.excluded as Copilot Shell reads them."""
+    if value is None:
+        return True
+    if not isinstance(value, list):
+        print(
+            f"ERROR: mcp.{field} must be an array of strings "
+            f"(got {type(value).__name__})",
+            file=sys.stderr,
+        )
+        return False
+    ok = True
+    for index, entry in enumerate(value, 1):
+        if not isinstance(entry, str):
+            print(
+                f"ERROR: mcp.{field} entry {index} must be a string "
+                f"(got {type(entry).__name__})",
+                file=sys.stderr,
+            )
+            ok = False
+    return ok
+
+
 def _check_optional_fields(name: str, cfg: dict) -> bool:
     """Check the optional fields Copilot Shell reads for every transport."""
     ok = True
@@ -734,6 +774,45 @@ def _check_optional_fields(name: str, cfg: dict) -> bool:
         value = cfg.get(field)
         if value is not None and not _check_tool_list(name, field, value):
             ok = False
+    return ok
+
+
+def _check_mcp_server_command(value) -> bool:
+    """Check mcp.serverCommand as shell-quote and spawn read it."""
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        print(
+            f"ERROR: mcp.serverCommand must be a string "
+            f"(got {type(value).__name__})",
+            file=sys.stderr,
+        )
+        return False
+    if value and not value.strip():
+        print("ERROR: mcp.serverCommand must not be blank", file=sys.stderr)
+        return False
+    if "\x00" in value:
+        print("ERROR: mcp.serverCommand must not contain NUL", file=sys.stderr)
+        return False
+    return True
+
+
+def _check_mcp_settings(mcp) -> bool:
+    """Check the top-level mcp settings object merged next to mcpServers."""
+    if mcp is None:
+        return True
+    if not isinstance(mcp, dict):
+        print(
+            f"ERROR: mcp must be a JSON object (got {type(mcp).__name__})",
+            file=sys.stderr,
+        )
+        return False
+    ok = True
+    for field in ("allowed", "excluded"):
+        if field in mcp and not _check_mcp_list(field, mcp[field]):
+            ok = False
+    if "serverCommand" in mcp and not _check_mcp_server_command(mcp["serverCommand"]):
+        ok = False
     return ok
 
 
