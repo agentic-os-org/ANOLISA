@@ -512,6 +512,43 @@ class TestCheckDocsFreshnessAndSymlinkPages(unittest.TestCase):
         self.assertIn("静态文档路径不能是符号链接", out.getvalue())
         crawl_mock.assert_called_once_with(cache_dir)
 
+    def test_main_rejects_unusable_offline_page_after_failed_refresh(self) -> None:
+        static_dir = self.root / "static"
+        static_dir.mkdir()
+        cache_root = self.root / "cache"
+        cases = {
+            "empty": b"",
+            "whitespace": b" \t\n",
+            "bom only": b"\xef\xbb\xbf",
+            "invalid tail": b"# Guide\n" + b"a" * 70000 + b"\xff",
+        }
+        for name, content in cases.items():
+            with self.subTest(name=name):
+                (static_dir / "guide.md").write_bytes(content)
+                out = io.StringIO()
+                with (
+                    mock.patch.object(check_docs, "STATIC_DIR", static_dir),
+                    mock.patch.object(check_docs, "USER_CACHE_DIR", cache_root),
+                    mock.patch.object(check_docs, "CACHE_DIR", cache_root / "reference"),
+                    mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl,
+                    redirect_stdout(out),
+                ):
+                    rc = check_docs.main([])
+                crawl.assert_called_once()
+                self.assertEqual(rc, 1, out.getvalue())
+                self.assertNotIn("[兜底]", out.getvalue())
+
+    def test_offline_fallback_accepts_one_readable_page_without_timestamp(self) -> None:
+        (self.root / "broken.md").write_bytes(b"\xff")
+        (self.root / "empty.md").touch()
+        (self.root / "guide.md").write_text("# 离线帮助\n", encoding="utf-8-sig")
+        self.assertTrue(check_docs._has_usable_static_fallback(self.root))
+
+    def test_offline_fallback_skips_unreadable_page(self) -> None:
+        (self.root / "guide.md").write_text("# Guide\n", encoding="utf-8")
+        with mock.patch.object(Path, "open", side_effect=PermissionError):
+            self.assertFalse(check_docs._has_usable_static_fallback(self.root))
+
     def test_main_rejects_static_fallback_with_only_symlinked_or_dir_md_entries(self) -> None:
         static_dir = self.root / "static-unsafe"
         static_dir.mkdir()
