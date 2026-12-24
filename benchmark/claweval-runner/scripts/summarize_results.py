@@ -140,7 +140,7 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
     for rp in rd.glob("*.json"):
         try:
             with open(rp, encoding="utf-8-sig") as f:
-                report = json.load(f)
+                report = json.load(f, object_pairs_hook=unique_batch_fields)
             if not isinstance(report, dict):
                 continue
             if "trace_file" not in report:
@@ -152,10 +152,10 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
             index_trial_report(reports, conflicts, trace_file, report)
             if sources is not None:
                 sources.append(rp)
-        except (OSError, UnicodeDecodeError) as error:
-            print(f"Skipping {rp}: {error}", file=sys.stderr)
-            continue
         except (json.JSONDecodeError, KeyError):
+            continue
+        except (OSError, ValueError) as error:
+            print(f"Skipping {rp}: {error}", file=sys.stderr)
             continue
     return reports
 

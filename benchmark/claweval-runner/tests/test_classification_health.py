@@ -374,6 +374,23 @@ def test_analysis_retries_incomplete_classification(tmp_path, monkeypatch, inval
     assert saved["failure_classification"] == valid
 
 
+def test_analysis_rebuilds_ambiguous_cached_report(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    grade = {"type": "grading_result", "passed": True, "scores": {}}
+    (tmp_path / "T001_a.jsonl").write_text(json.dumps(grade), encoding="utf-8")
+    reports = tmp_path / "reports"
+    analyze.generate_reports(tmp_path, tmp_path, reports, "", "", "offline")
+    path = reports / "T001_a.json"
+    valid = path.read_text(encoding="utf-8")
+    # The last status and the evidence hash still match the current run.
+    path.write_text('{"status":"fail",' + valid[1:], encoding="utf-8")
+
+    analyze.generate_reports(tmp_path, tmp_path, reports, "", "", "offline")
+    assert path.read_text(encoding="utf-8") == valid
+
+
 def test_analysis_counts_cached_verdicts_without_reclassifying(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

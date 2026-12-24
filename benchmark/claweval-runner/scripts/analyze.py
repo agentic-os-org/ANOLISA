@@ -188,7 +188,10 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         out_path = Path(report_dir) / trace_path.with_suffix(".json").name
         if not error and out_path.is_file():
             try:
-                cached = json.loads(out_path.read_text(encoding="utf-8-sig"))
+                cached = json.loads(
+                    out_path.read_text(encoding="utf-8-sig"),
+                    object_pairs_hook=unique_batch_fields,
+                )
             except (ValueError, UnicodeError):
                 cached = None
             if isinstance(cached, dict) and cached.get("trace_file") == trace_filename:
@@ -257,7 +260,7 @@ def load_reports(report_dir: str) -> dict:
     for rp in rd.glob("*.json"):
         try:
             with open(rp, encoding="utf-8-sig") as f:
-                report = json.load(f)
+                report = json.load(f, object_pairs_hook=unique_batch_fields)
             if not isinstance(report, dict):
                 continue
             if "trace_file" not in report:
@@ -267,10 +270,10 @@ def load_reports(report_dir: str) -> dict:
                 print(f"Skipping {rp}: invalid trace_file", file=sys.stderr)
                 continue
             index_trial_report(reports, conflicts, trace_file, report)
-        except (OSError, UnicodeDecodeError) as error:
-            print(f"Skipping {rp}: {error}", file=sys.stderr)
-            continue
         except (json.JSONDecodeError, KeyError):
+            continue
+        except (OSError, ValueError) as error:
+            print(f"Skipping {rp}: {error}", file=sys.stderr)
             continue
     return reports
 

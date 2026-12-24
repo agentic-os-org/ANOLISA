@@ -137,7 +137,7 @@ def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Check keys before JSON decoding discards earlier trial verdicts."""
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("duplicate field in batch JSON object")
+        raise ValueError("duplicate field in report JSON object")
     return result
 
 
