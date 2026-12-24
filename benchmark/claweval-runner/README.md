@@ -278,6 +278,13 @@ Invalid limits or trace prefixes fail before evaluation setup.
 Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
 the same `--timeout` values and use the same default.
 
+Runtime environment overrides `CE_RUNNER_HTTP_INACTIVITY_S` (default `120`,
+finite positive seconds up to `1000000`), `CE_RUNNER_HTTP_MAX_RETRIES` (default
+`5`, integer `>= 0`), and `CE_RUNNER_SWEEP_INTERVAL` (default `60`, finite
+positive seconds up to `1000000`) use their defaults when unset or blank;
+non-numeric, non-positive, non-finite, or out-of-range values log a warning and
+fall back to the default.
+
 ## Output
 
 If a single task finishes the agent run but grader setup, snapshot capture

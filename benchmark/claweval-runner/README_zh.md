@@ -243,6 +243,11 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 `ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
 `--timeout` 取值范围和默认值相同。
 
+运行时环境变量 `CE_RUNNER_HTTP_INACTIVITY_S`（默认 `120`，有限正数秒，上限
+`1000000`）、`CE_RUNNER_HTTP_MAX_RETRIES`（默认 `5`，非负整数）和
+`CE_RUNNER_SWEEP_INTERVAL`（默认 `60`，有限正数秒，上限 `1000000`）在未设置或为空白时
+静默使用默认值；非数字、非正数、非有限值或超出范围的值会记录警告并回退到默认值。
+
 ## 输出
 
 单任务执行完智能体后，如果评分文件上传失败、快照写入失败，或在准备评分、

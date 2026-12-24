@@ -67,6 +67,54 @@ _SCRIPTS_DIR = str(_REPO_DIR / "scripts")
 # (api_timeout = timeout + 60). Override via the --timeout CLI flag.
 DEFAULT_AGENT_TIMEOUT_S = 600
 
+# Upper bound guaranteed to fit in socket timeouts (32-bit ms on Windows) and
+# threading.Event.wait() across platforms without raising OverflowError.
+MAX_ENV_TIMEOUT_S = min(1_000_000.0, float(threading.TIMEOUT_MAX))
+
+
+def parse_positive_float_env(
+    name: str,
+    default: float,
+    *,
+    max_value: float | None = MAX_ENV_TIMEOUT_S,
+) -> float:
+    """Parse a finite positive float from env var *name*, falling back to *default*."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        log(f"[WARNING] Invalid {name}={raw!r}; falling back to default {default}")
+        return default
+    if not math.isfinite(value) or value <= 0 or (max_value is not None and value > max_value):
+        bound = f" and <= {max_value:g}" if max_value is not None else ""
+        log(
+            f"[WARNING] Invalid {name}={raw!r} "
+            f"(must be a finite number > 0{bound}); falling back to default {default}"
+        )
+        return default
+    return value
+
+
+def parse_nonnegative_int_env(name: str, default: int) -> int:
+    """Parse an integer >= 0 from env var *name*, falling back to *default*."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        log(f"[WARNING] Invalid {name}={raw!r}; falling back to default {default}")
+        return default
+    if value < 0:
+        log(
+            f"[WARNING] Invalid {name}={raw!r} (must be an integer >= 0); "
+            f"falling back to default {default}"
+        )
+        return default
+    return value
+
 
 def _default_openclaw_config() -> str:
     """Resolve openclaw config path: env var > ~/.openclaw/openclaw.json."""

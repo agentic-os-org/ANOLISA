@@ -39,7 +39,8 @@ import yaml
 from ._common import (OPENCLAW_CONFIG, _REPO_DIR, _resolve_openclaw_config_path,
                        attach_log_file, clean_config_value, detach_log_file,
                        is_sandbox_task, load_config, load_task_yaml, log,
-                       make_trace_dir, require_valid_config, resolve_cli_path,
+                       make_trace_dir, parse_positive_float_env,
+                       require_valid_config, resolve_cli_path,
                        resolve_config_file_path, resolve_task_paths_within_root,
                        task_agent_id, validate_task_dir_name,
                        validate_task_id, validate_trace_prefix)
@@ -961,10 +962,7 @@ def _run_batch(
     # Periodically reap claweval- tagged openclaw processes that have been
     # reparented to init (PPID==1). orphans_only avoids killing the in-flight
     # chunk's own processes.
-    try:
-        sweep_interval = float(os.environ.get("CE_RUNNER_SWEEP_INTERVAL", "60"))
-    except ValueError:
-        sweep_interval = 60.0
+    sweep_interval = parse_positive_float_env("CE_RUNNER_SWEEP_INTERVAL", 60.0)
     _sweep_stop = threading.Event()
 
     def _orphan_sweep_loop():
