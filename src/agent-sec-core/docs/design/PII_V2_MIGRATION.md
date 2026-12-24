@@ -62,7 +62,7 @@ Builtin word and decimal classes are frozen to Python 3.11 / Unicode 14; exhaust
 scalar classification and case-folding fixtures protect the V1 boundary semantics.
 Elapsed time, additive V2 metadata and the explicitly upgraded engine identity are excluded from comparisons.
 
-Detection semantics are versioned as `summary.scanner_version=2.2.3`, included in `ruleset_id`
+Detection semantics are versioned as `summary.scanner_version=2.2.4`, included in `ruleset_id`
 and successful/failed reports and audit results. Built-in engine identity is `regex_v2`; custom
 identity is `fancy_regex`. This version is independent of the package version.
 Scanner 2.2.3 treats `Cookie`, `Set-Cookie` and `set_cookie` fields as secret fields.
@@ -72,6 +72,10 @@ normalizes Chinese ID decimal dates/check digits and fullwidth X, and rejects al
 placeholders. The 234 V1 cases continue to check retained behavior; `tests/detection_quality.rs`
 adds positives/negatives for all 11 types and the new boundaries without regenerating V1 outputs.
 Existing large-input, Unicode, overlapping-redaction, backtracking and finding-limit tests remain.
+
+Starting with 2.2.4, Rust V2 recognizes secret field names enclosed in matching single
+or double quotes, such as `"password"` in JSON. The same field names and value length
+limits apply. For these fields, redaction preserves the key and any quotes around the value.
 
 Version 2.0.1 and the retained Python detector validate complete card expressions against
 supported grouping and network prefix/length pairs before Luhn. The supported seven-network
@@ -248,7 +252,7 @@ and bounded shutdown; PII adds no second propagation or output pipeline.
 | Identity | UID/GID/PID from UDS peer; trace and `agent_name` never confer authority |
 | Trace | Top-level CLI `--trace-context`, V1 aliases/trim/256-character limits; shared Context/top-level carrier; opaque labels are not OTel IDs |
 | Rules | Versioned change from V1 per-user/next-scan reload to central/startup load |
-| Detection version | `scanner_version=2.2.3`. Builtin quality changes and native custom syntax have separate cases. |
+| Detection version | `scanner_version=2.2.4`. Builtin quality changes and native custom syntax have separate cases. |
 | Regex | Native fancy-regex; actual invalid syntax, YAML alias/multiple-document rejection, execution budgets/engine limits |
 | Runtime | Rust detector/client/daemon; retained V1 is an independent rollback oracle |
 
