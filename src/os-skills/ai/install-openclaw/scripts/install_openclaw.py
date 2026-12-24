@@ -1583,14 +1583,16 @@ def dependency_precheck(args):
     issues = []
     actions = []
 
-    node_ok = command_exists("node") and node_major() >= 22
+    has_node = command_exists("node")
+    major = node_major() if has_node else 0
+    node_ok = major >= 22
     npm_ok = command_exists("npm")
     openclaw_ok = command_exists("openclaw") and not args.force_install_openclaw
     can_sudo = _is_root() or command_exists("sudo")
 
     node_status = (
-        f"{command_output(['node', '--version'])} major={node_major()}"
-        if command_exists("node")
+        f"{command_output(['node', '--version'])} major={major}"
+        if has_node
         else "missing"
     )
     npm_status = command_output(["npm", "--version"]) if command_exists("npm") else "missing"

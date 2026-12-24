@@ -78,6 +78,31 @@ class OpenClawNodeProbeTests(unittest.TestCase):
                 self.assertIn("major=0", result.stdout)
                 self.assertNotIn("Dependency precheck passed.", result.stdout)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stubs are required")
+    def test_precheck_reports_the_major_it_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp)
+            _write_exec(
+                bindir / "node",
+                'if [ "$1" = "--version" ]; then echo v22; exit 0; fi\n'
+                'if [ -f "$PROBE_LOG" ]; then echo 18; else echo 22; fi\n'
+                'echo probe >> "$PROBE_LOG"',
+            )
+            for tool in ("openclaw", "npm"):
+                _write_exec(bindir / tool, "echo fixture")
+            log = bindir / "calls"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--precheck-only", "--no-install-node",
+                 "--skip-gateway"],
+                env={**os.environ, "PATH": tmp, "PROBE_LOG": str(log)},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("major=22", result.stdout)
+            self.assertEqual(log.read_text().splitlines(), ["probe"])
+
     def test_ensure_node_and_npm_rejects_failed_probe(self) -> None:
         args = argparse.Namespace(no_install_node=True, dry_run=False)
         completed = subprocess.CompletedProcess(["node"], 1, "22\n", "")
