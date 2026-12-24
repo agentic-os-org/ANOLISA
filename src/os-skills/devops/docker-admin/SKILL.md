@@ -195,10 +195,16 @@ Before any prune, take a read-only inventory and show the affected objects to
 the user for confirmation. Bound the blast radius with `--filter until=...`
 only where the subcommand supports it: container / image / network prune
 accept `until=<timestamp>`, builder prune accepts `until=24h`; volume prune
-supports only `all` / `label` filters, and `system prune`'s time window does
-not apply to volumes. Do not invent filters that will be silently ignored.
-Execute one category at a time (containers, then images, then builder cache)
-and re-check `docker system df` in between.
+supports only `all` / `label` filters. `docker system prune` rejects
+`--filter until=...` combined with `--volumes` before pruning anything:
+`ERROR: The "until" filter is not supported with "--volumes"`
+(exit 1). Run the time-bounded prune without `--volumes` (for example
+`docker system prune --filter until=24h`), then prune anonymous volumes in a
+separate `docker volume prune` step after confirming the inventory. Do not
+invent filters that will be silently ignored. Execute one category at a time
+(containers, then images, then builder cache) and re-check `docker system df`
+in between. `scripts/docker_prune_plan.py --until 24h --volumes` prints the
+ordered inventory and prune commands without executing them.
 
 Before deleting, walk through `references/cleanup-safety-checklist.md`.
 

@@ -20,12 +20,18 @@ return to read-only diagnostics.
 - [ ] Scope bounded with `--filter until=...` only where the subcommand
       supports it (container / image / network prune; builder prune uses
       `until=24h`) - volume prune has no time filter
+- [ ] No `docker system prune --filter until=... --volumes` combination:
+      Docker CLI rejects `until` with `--volumes` and prunes nothing; run
+      the time-bounded prune without `--volumes`, then prune anonymous
+      volumes in a separate `docker volume prune` step
 
 ## Volume protection (named volumes)
 
-- [ ] No `docker volume prune [-a]` and no `docker system prune --volumes`
-      will run (on API < v1.42 - Engine 19.03 / 20.10 - both also remove
-      named volumes; treat them as extreme there)
+- [ ] No `docker volume prune -a` and no `docker system prune --volumes`
+      without explicit confirmation (on API < v1.42 - Engine 19.03 / 20.10 -
+      plain `docker volume prune` also removes named volumes; treat it as
+      extreme there). Plain `docker volume prune` on API >= v1.42 removes
+      only unused anonymous volumes and still needs the inventory above
 - [ ] No `docker compose down --volumes` (unless the user confirmed each
       volume by name)
 - [ ] Any single-volume removal uses the exact name: `docker volume rm <name>`,
