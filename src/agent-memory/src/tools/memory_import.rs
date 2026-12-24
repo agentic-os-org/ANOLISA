@@ -302,6 +302,8 @@ pub fn memory_import(
     );
     if let Some(path) = backup_path {
         summary.push_str(&format!("\nBackup: {}", path.display()));
+    } else if strategy == ImportStrategy::Overwrite && archive_is_empty {
+        summary.push_str("\noverwrite skipped: archive contains no entries");
     }
 
     if !report.errors.is_empty() {
