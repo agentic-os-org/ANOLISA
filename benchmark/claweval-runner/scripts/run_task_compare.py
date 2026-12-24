@@ -178,13 +178,15 @@ def _trace_snapshot(
 
 
 def _changed_traces(
-    task_ids: list[str], before: _TraceSnapshot, dir_pattern: str | None = None
+    task_ids: list[str], before: _TraceSnapshot | None, dir_pattern: str | None = None
 ) -> dict[str, Path | None]:
     """Select the latest changed trace per task, even with newer archived files."""
     after = _trace_snapshot(task_ids, dir_pattern)
     latest: dict[str, Path | None] = dict.fromkeys(task_ids)
     for path, stamp in after.items():
-        if before.get(path) == stamp:
+        # A successful process can leave an empty placeholder or truncate an
+        # old trace. Only require content when comparing against a run snapshot.
+        if before is not None and (before.get(path) == stamp or stamp[1] == 0):
             continue
         task_id = path.stem.rpartition("_")[0]
         prior = latest[task_id]
@@ -196,7 +198,7 @@ def _changed_traces(
 def _find_latest_trace(
     task_id: str, dir_pattern: str | None, before: _TraceSnapshot | None = None
 ) -> Path | None:
-    return _changed_traces([task_id], before or {}, dir_pattern)[task_id]
+    return _changed_traces([task_id], before, dir_pattern)[task_id]
 
 
 def _discover_task_dirs(task_ids: list[str]) -> list[Path]:
