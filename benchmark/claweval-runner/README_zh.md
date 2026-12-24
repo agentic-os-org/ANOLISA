@@ -112,7 +112,7 @@ Runner 当前使用 MCP SDK 1.x 的 FastMCP 接口。迁移服务端接口前，
 任务定义及非空 config YAML 的根节点必须是映射。列表或标量会被拒绝，并
 报告对应文件名。空的可选配置仍可使用环境变量设置；空任务定义则无效。
 
-> **除非已 export model/judge 环境变量，否则必须传 `--config`。** `run`/`batch` **不会**自动加载 `claw-eval/config.yaml`；请传 `--config claw-eval/config.yaml`（由 `scripts/configure_model.py` 写入），或 export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` 与 `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`。
+> **除非已 export model/judge 环境变量，否则必须传 `--config`。** `run`/`batch` **不会**自动加载 `claw-eval/config.yaml`；请传 `--config claw-eval/config.yaml`（由 `scripts/configure_model.py` 写入），或 export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` 与 `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`。`model`、`judge`、`user_agent_model` 字段及其环境变量回退值会自动去除首尾空白；纯空白值视为未设置，以便正常回退到有效默认值，并在必填凭据缺失时于任务启动前快速失败。
 
 ```bash
 # 单个任务

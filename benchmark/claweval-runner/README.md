@@ -124,7 +124,7 @@ Task definitions and nonempty config YAML must contain a mapping at the root.
 Lists and scalars are rejected with the offending filename. An empty optional
 config still allows environment-based settings; an empty task definition is invalid.
 
-> **`--config` is required unless the model/judge env vars are exported.** `run`/`batch` do **not** auto-load `claw-eval/config.yaml`; pass `--config claw-eval/config.yaml` (written by `scripts/configure_model.py`), or export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` and `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`.
+> **`--config` is required unless the model/judge env vars are exported.** `run`/`batch` do **not** auto-load `claw-eval/config.yaml`; pass `--config claw-eval/config.yaml` (written by `scripts/configure_model.py`), or export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` and `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`. Surrounding whitespace is trimmed from `model`, `judge`, and `user_agent_model` values and their environment fallbacks; whitespace-only values are treated as unset so valid fallbacks apply and missing credentials fail fast before task setup.
 
 ```bash
 # Single task

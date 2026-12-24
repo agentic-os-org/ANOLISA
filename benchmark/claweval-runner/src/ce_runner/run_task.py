@@ -50,8 +50,8 @@ _CLAW_EVAL_SRC = Path(__file__).resolve().parent.parent.parent / "claw-eval" / "
 if _CLAW_EVAL_SRC.is_dir():
     sys.path.insert(0, str(_CLAW_EVAL_SRC))
 
-from ._common import (DEFAULT_AGENT_TIMEOUT_S, load_config,
-                       load_task_yaml, log, make_trace_dir,
+from ._common import (DEFAULT_AGENT_TIMEOUT_S, first_nonblank_config,
+                       load_config, load_task_yaml, log, make_trace_dir,
                        require_valid_config)
 
 from . import __version__ as VERSION  # single source of truth
@@ -70,9 +70,9 @@ def get_judge_config(config: dict) -> dict:
     cfg = config if isinstance(config, dict) else {}
     raw_judge = cfg.get("judge")
     judge = raw_judge if isinstance(raw_judge, dict) else {}
-    api_key = judge.get("api_key") or os.environ.get("JUDGE_API_KEY", "")
-    base_url = judge.get("base_url") or os.environ.get("JUDGE_BASE_URL", "")
-    model = judge.get("model_id") or os.environ.get("JUDGE_MODEL_ID", "")
+    api_key = first_nonblank_config(judge.get("api_key"), os.environ.get("JUDGE_API_KEY"))
+    base_url = first_nonblank_config(judge.get("base_url"), os.environ.get("JUDGE_BASE_URL"))
+    model = first_nonblank_config(judge.get("model_id"), os.environ.get("JUDGE_MODEL_ID"))
     return {"api_key": api_key, "base_url": base_url, "model": model}
 
 
@@ -86,9 +86,9 @@ def get_model_config(config: dict) -> dict:
     cfg = config if isinstance(config, dict) else {}
     raw_model = cfg.get("model")
     model = raw_model if isinstance(raw_model, dict) else {}
-    api_key = model.get("api_key") or os.environ.get("MODEL_API_KEY", "")
-    base_url = model.get("base_url") or os.environ.get("MODEL_BASE_URL", "")
-    model_id = model.get("model_id") or os.environ.get("MODEL_ID", "")
+    api_key = first_nonblank_config(model.get("api_key"), os.environ.get("MODEL_API_KEY"))
+    base_url = first_nonblank_config(model.get("base_url"), os.environ.get("MODEL_BASE_URL"))
+    model_id = first_nonblank_config(model.get("model_id"), os.environ.get("MODEL_ID"))
     return {"api_key": api_key, "base_url": base_url, "model_id": model_id}
 
 
@@ -102,9 +102,15 @@ def get_user_agent_config(config: dict) -> dict:
     ua = raw_ua if isinstance(raw_ua, dict) else {}
     raw_judge = cfg.get("judge")
     judge = raw_judge if isinstance(raw_judge, dict) else {}
-    api_key = ua.get("api_key") or judge.get("api_key") or os.environ.get("JUDGE_API_KEY", "")
-    base_url = ua.get("base_url") or judge.get("base_url") or os.environ.get("JUDGE_BASE_URL", "")
-    model_id = ua.get("model_id") or judge.get("model_id") or os.environ.get("JUDGE_MODEL_ID", "")
+    api_key = first_nonblank_config(
+        ua.get("api_key"), judge.get("api_key"), os.environ.get("JUDGE_API_KEY")
+    )
+    base_url = first_nonblank_config(
+        ua.get("base_url"), judge.get("base_url"), os.environ.get("JUDGE_BASE_URL")
+    )
+    model_id = first_nonblank_config(
+        ua.get("model_id"), judge.get("model_id"), os.environ.get("JUDGE_MODEL_ID")
+    )
     return {"api_key": api_key, "base_url": base_url, "model_id": model_id}
 
 

@@ -272,6 +272,28 @@ def load_config(config_path: str | None) -> dict:
     return _load_yaml_mapping(config_path, allow_empty=True)
 
 
+def clean_config_value(value: object) -> str:
+    """Return a trimmed scalar config value, or ``""`` when unset or blank."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return ""
+        return str(value).strip()
+    return ""
+
+
+def first_nonblank_config(*values: object) -> str:
+    """Return the first non-blank trimmed config value, or ``""``."""
+    for value in values:
+        cleaned = clean_config_value(value)
+        if cleaned:
+            return cleaned
+    return ""
+
+
 def require_valid_config(config_path: str | None,
                          judge_config: dict,
                          model_config: dict) -> None:
@@ -288,7 +310,8 @@ def require_valid_config(config_path: str | None,
         errors.append(f"Config file not found: {config_path}")
 
     if not config_path and not (
-        os.environ.get("JUDGE_API_KEY") and os.environ.get("MODEL_API_KEY")
+        clean_config_value(os.environ.get("JUDGE_API_KEY"))
+        and clean_config_value(os.environ.get("MODEL_API_KEY"))
     ):
         errors.append(
             "No --config given and JUDGE_API_KEY/MODEL_API_KEY env vars are not both set"
@@ -298,7 +321,7 @@ def require_valid_config(config_path: str | None,
         "api_key": judge_config.get("api_key"),
         "base_url": judge_config.get("base_url"),
         "model": judge_config.get("model"),
-    }.items() if not v]
+    }.items() if not clean_config_value(v)]
     if judge_missing:
         errors.append(
             f"Judge config missing: {', '.join(judge_missing)} "
@@ -310,7 +333,7 @@ def require_valid_config(config_path: str | None,
         "api_key": model_config.get("api_key"),
         "base_url": model_config.get("base_url"),
         "model_id": model_config.get("model_id"),
-    }.items() if not v]
+    }.items() if not clean_config_value(v)]
     if model_missing:
         errors.append(
             f"Model config missing: {', '.join(model_missing)} "

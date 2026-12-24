@@ -37,9 +37,9 @@ from typing import Any
 import yaml
 
 from ._common import (OPENCLAW_CONFIG, _REPO_DIR, _resolve_openclaw_config_path,
-                       attach_log_file, detach_log_file, is_sandbox_task,
-                       load_config, load_task_yaml, log, make_trace_dir,
-                       require_valid_config, task_agent_id)
+                       attach_log_file, clean_config_value, detach_log_file,
+                       is_sandbox_task, load_config, load_task_yaml, log,
+                       make_trace_dir, require_valid_config, task_agent_id)
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
     atomic_write_json,
@@ -75,6 +75,18 @@ def _resolve_batch_openclaw_config() -> str:
         if override:
             return os.path.expanduser(override)
     return _resolve_openclaw_config_path()
+
+
+def _normalize_endpoint_config(
+    raw: dict[str, Any] | None,
+    fields: tuple[str, ...],
+) -> dict[str, Any]:
+    """Return a shallow copy of *raw* with credential/model fields trimmed."""
+    normalized = dict(raw) if isinstance(raw, dict) else {}
+    for field in fields:
+        if field in normalized:
+            normalized[field] = clean_config_value(normalized.get(field))
+    return normalized
 
 
 @dataclass
@@ -330,11 +342,17 @@ def _run_batch(
 
     # Load config only after task selection so dry runs need no credentials.
     cfg = load_config(config_path) if config_path else {}
-    judge_config = get_judge_config(cfg).copy()
     # Match the grader's normalization before validation and checkpointing.
-    judge_config["model"] = str(judge_config.get("model") or "").strip()
-    model_config = get_model_config(cfg)
-    ua_config = get_user_agent_config(cfg)
+    judge_config = _normalize_endpoint_config(
+        get_judge_config(cfg), ("api_key", "base_url", "model")
+    )
+    judge_config.setdefault("model", "")
+    model_config = _normalize_endpoint_config(
+        get_model_config(cfg), ("api_key", "base_url", "model_id")
+    )
+    ua_config = _normalize_endpoint_config(
+        get_user_agent_config(cfg), ("api_key", "base_url", "model_id")
+    )
     require_valid_config(config_path, judge_config, model_config)
     skip_cleanup_dirs = cfg.get("runner", {}).get("skip_cleanup_agent_dirs", False)
 

@@ -244,3 +244,177 @@ class TestIsSandboxTask:
         task_yaml.write_text("task_id: T001\nprompt: Test\n")
         
         assert is_sandbox_task(str(task_yaml)) is False
+
+
+class TestBlankAndPaddedConfigValues:
+    """Whitespace-only fields must fall back and never bypass validation."""
+
+    def test_blank_yaml_falls_back_to_trimmed_env_vars(self):
+        from ce_runner.run_task import (
+            get_judge_config,
+            get_model_config,
+            get_user_agent_config,
+        )
+
+        config = {
+            "judge": {"api_key": "   ", "base_url": "\t", "model_id": " \n "},
+            "model": {"api_key": "  ", "base_url": "\n", "model_id": "\t "},
+            "user_agent_model": {"api_key": " ", "base_url": "  ", "model_id": ""},
+        }
+        env = {
+            "JUDGE_API_KEY": " sk-env-judge\n",
+            "JUDGE_BASE_URL": "  https://judge.example/v1  ",
+            "JUDGE_MODEL_ID": "\tjudge-v1 ",
+            "MODEL_API_KEY": " sk-env-model ",
+            "MODEL_BASE_URL": " https://model.example/v1\n",
+            "MODEL_ID": " model-v1 ",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            assert get_judge_config(config) == {
+                "api_key": "sk-env-judge",
+                "base_url": "https://judge.example/v1",
+                "model": "judge-v1",
+            }
+            assert get_model_config(config) == {
+                "api_key": "sk-env-model",
+                "base_url": "https://model.example/v1",
+                "model_id": "model-v1",
+            }
+            assert get_user_agent_config(config) == {
+                "api_key": "sk-env-judge",
+                "base_url": "https://judge.example/v1",
+                "model_id": "judge-v1",
+            }
+
+    def test_blank_user_agent_fields_fall_back_to_trimmed_judge(self):
+        from ce_runner.run_task import get_user_agent_config
+
+        config = {
+            "user_agent_model": {
+                "api_key": "   ",
+                "base_url": "  https://ua.example/v1  ",
+                "model_id": "\t",
+            },
+            "judge": {
+                "api_key": " sk-judge ",
+                "base_url": "https://judge.example/v1",
+                "model_id": " judge-m ",
+            },
+        }
+        assert get_user_agent_config(config) == {
+            "api_key": "sk-judge",
+            "base_url": "https://ua.example/v1",
+            "model_id": "judge-m",
+        }
+
+    def test_non_scalar_or_bool_yaml_values_do_not_shadow_env(self):
+        from ce_runner.run_task import get_judge_config, get_model_config
+
+        config = {
+            "judge": {"api_key": True, "base_url": ["bad"], "model_id": float("nan")},
+            "model": {"api_key": False, "base_url": {"bad": 1}, "model_id": True},
+        }
+        env = {
+            "JUDGE_API_KEY": "sk-j",
+            "JUDGE_BASE_URL": "https://j/v1",
+            "JUDGE_MODEL_ID": "m-j",
+            "MODEL_API_KEY": "sk-m",
+            "MODEL_BASE_URL": "https://m/v1",
+            "MODEL_ID": "m-m",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            assert get_judge_config(config) == {
+                "api_key": "sk-j",
+                "base_url": "https://j/v1",
+                "model": "m-j",
+            }
+            assert get_model_config(config) == {
+                "api_key": "sk-m",
+                "base_url": "https://m/v1",
+                "model_id": "m-m",
+            }
+
+    @pytest.mark.parametrize("bad_value", ["   ", "\t\n", True, ["x"], float("nan")])
+    def test_require_valid_config_rejects_blank_or_invalid_fields(self, bad_value):
+        from ce_runner._common import require_valid_config
+
+        valid_env = {"JUDGE_API_KEY": "sk-j", "MODEL_API_KEY": "sk-m"}
+        with patch.dict(os.environ, valid_env, clear=False):
+            with pytest.raises(SystemExit) as exc:
+                require_valid_config(
+                    None,
+                    {"api_key": bad_value, "base_url": "https://j/v1", "model": "j"},
+                    {"api_key": "sk-m", "base_url": "https://m/v1", "model_id": "m"},
+                )
+            assert exc.value.code == 1
+
+            with pytest.raises(SystemExit) as exc:
+                require_valid_config(
+                    None,
+                    {"api_key": "sk-j", "base_url": "https://j/v1", "model": "j"},
+                    {"api_key": "sk-m", "base_url": bad_value, "model_id": "m"},
+                )
+            assert exc.value.code == 1
+
+    def test_require_valid_config_rejects_blank_env_keys_without_config_file(self):
+        from ce_runner._common import require_valid_config
+
+        judge = {"api_key": "sk-j", "base_url": "https://j/v1", "model": "j"}
+        model = {"api_key": "sk-m", "base_url": "https://m/v1", "model_id": "m"}
+        with patch.dict(
+            os.environ, {"JUDGE_API_KEY": "   ", "MODEL_API_KEY": "sk-m"}, clear=False
+        ):
+            with pytest.raises(SystemExit) as exc:
+                require_valid_config(None, judge, model)
+            assert exc.value.code == 1
+
+    def test_batch_runner_rejects_blank_credentials_before_gateway_check(
+        self, tmp_path, monkeypatch
+    ):
+        from ce_runner import batch_runner, run_task
+        from tests.test_batch_resume import _make_batch_args, _make_task_dir
+
+        tasks_dir = tmp_path / "tasks"
+        _make_task_dir(tasks_dir, "T001_demo", "T001")
+        cfg_file = tmp_path / "config.yaml"
+        cfg_file.write_text(
+            "judge:\n  api_key: '   '\n  base_url: https://j/v1\n  model_id: j\n"
+            "model:\n  api_key: sk-m\n  base_url: https://m/v1\n  model_id: m\n",
+            encoding="utf-8",
+        )
+
+        gateway_called = []
+        monkeypatch.setattr(
+            batch_runner, "check_gateway", lambda *a, **kw: gateway_called.append(True) or 18789
+        )
+        for key in (
+            "JUDGE_API_KEY", "JUDGE_BASE_URL", "JUDGE_MODEL_ID",
+            "MODEL_API_KEY", "MODEL_BASE_URL", "MODEL_ID",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+        args = _make_batch_args(tasks_dir)
+        args.config = str(cfg_file)
+        with pytest.raises(SystemExit) as exc:
+            batch_runner.run_batch(
+                args,
+                get_judge_config=run_task.get_judge_config,
+                get_model_config=run_task.get_model_config,
+                get_user_agent_config=run_task.get_user_agent_config,
+                discover_tasks=run_task.discover_tasks,
+            )
+        assert exc.value.code == 1
+        assert gateway_called == []
+
+    def test_batch_runner_normalizes_endpoint_configs(self):
+        from ce_runner.batch_runner import _normalize_endpoint_config
+
+        raw = {"api_key": " sk-k\n", "base_url": "  https://api/v1 ", "model": " m ", "extra": 1}
+        result = _normalize_endpoint_config(raw, ("api_key", "base_url", "model"))
+        assert result == {
+            "api_key": "sk-k",
+            "base_url": "https://api/v1",
+            "model": "m",
+            "extra": 1,
+        }
+        assert raw["api_key"] == " sk-k\n"
