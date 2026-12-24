@@ -421,6 +421,29 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertIn("gcc --version failed", proc.stderr)
         self.assertNotIn("Setup Complete", output)
 
+    def test_whitespace_only_gcc_version_line_fails_setup(self) -> None:
+        """Whitespace-only first lines must not be reported as a compiler version."""
+        cases = {
+            "spaces": "#!/bin/sh\nprintf '   \\n'\n",
+            "tabs": "#!/bin/sh\nprintf '\\t\\n'\n",
+            "blank-first-line": (
+                "#!/bin/sh\n"
+                "printf '\\n%s\\n' 'gcc (GCC) 12.3.1 20230508'\n"
+            ),
+        }
+        for label, gcc_stub in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                proc = run_setup(
+                    Path(tmp),
+                    with_gcc=True,
+                    bash=self.bash,
+                    gcc_stub=gcc_stub,
+                )
+                output = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 1, output)
+                self.assertIn("gcc --version failed", proc.stderr)
+                self.assertNotIn("Setup Complete", output)
+
     def test_dnf_only_host_completes_setup(self) -> None:
         """A host providing dnf without yum must complete setup using dnf."""
         with tempfile.TemporaryDirectory() as tmp:

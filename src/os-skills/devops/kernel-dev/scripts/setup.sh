@@ -139,13 +139,16 @@ else
 fi
 
 if command -v gcc &>/dev/null; then
-    if ! GCC_OUTPUT=$(LC_ALL=C gcc --version 2>&1) || [ -z "${GCC_OUTPUT%%$'\n'*}" ]; then
+    GCC_VERSION=""
+    if GCC_OUTPUT=$(LC_ALL=C gcc --version 2>&1); then
+        GCC_VERSION="${GCC_OUTPUT%%$'\n'*}"
+    fi
+    if [ -z "${GCC_VERSION//[[:space:]]/}" ]; then
         echo -e "  ${RED}✗${NC} gcc --version failed" >&2
         echo "  The compiler binary is present but could not be executed." >&2
         echo "  Reinstall gcc ($PKG_MGR reinstall -y gcc) and re-run this script." >&2
         exit 1
     fi
-    GCC_VERSION="${GCC_OUTPUT%%$'\n'*}"
     echo -e "  ${GREEN}✓${NC} Compiler: $GCC_VERSION"
 else
     echo -e "  ${RED}✗${NC} gcc not found"
