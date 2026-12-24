@@ -115,6 +115,26 @@ class ReportFailureTextTests(unittest.TestCase):
         self.assertEqual(result["tasks"][0]["trials"][0]["failure_reason"], REASON)
         self.assertEqual(result["failure_distribution"], {"tool_error": 1})
 
+    def test_csv_and_json_ignore_a_report_for_another_task(self) -> None:
+        for task_id in ("T001", "T002"):
+            attached = task_id == DATA[0]["task_id"]
+            reports = {TRACE: {**failure_report(), "task_id": task_id}}
+            for builder in (self.summarize.build_table, self.analyze.build_summary_table):
+                with self.subTest(task_id=task_id, builder=builder.__name__):
+                    rows = builder(DATA, reports)
+                    expected = f"tool_error | {REASON}" if attached else "N/A"
+                    self.assertEqual(rows[1][rows[0].index("Failure Reason")], expected)
+
+            with self.subTest(task_id=task_id, builder="structured"):
+                result = self.analyze.build_structured_data(DATA, reports, "example")
+                trial = result["tasks"][0]["trials"][0]
+                if attached:
+                    self.assertEqual(trial["failure_reason"], REASON)
+                    self.assertEqual(result["failure_distribution"], {"tool_error": 1})
+                else:
+                    self.assertNotIn("failure_reason", trial)
+                    self.assertEqual(result["failure_distribution"], {})
+
     def test_mixed_results_preserve_only_the_failed_trial_error(self) -> None:
         data = [
             {
