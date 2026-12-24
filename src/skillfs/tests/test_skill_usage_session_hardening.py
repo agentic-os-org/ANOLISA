@@ -61,6 +61,25 @@ def _read_event(arguments: dict, timestamp=TS) -> str:
     )
 
 
+def _tool_call_event(
+    arguments,
+    *,
+    name: str | None = None,
+    timestamp=TS,
+    message_timestamp=None,
+) -> str:
+    call = {"type": "toolCall", "arguments": arguments}
+    if name is not None:
+        call["name"] = name
+    message = {"content": [call]}
+    if message_timestamp is not None:
+        message["timestamp"] = message_timestamp
+    event = {"message": message}
+    if timestamp is not None:
+        event["timestamp"] = timestamp
+    return json.dumps(event, ensure_ascii=False)
+
+
 class SessionLogHardeningTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -191,6 +210,129 @@ class SessionLogHardeningTests(unittest.TestCase):
         }
         config.write_text(json.dumps(mixed), encoding="utf-8")
         self.assertEqual(MOD.load_config_workspaces(config), {"agent-ok": "/ws/ok"})
+
+    def test_wrapped_tool_call_arguments_are_counted(self) -> None:
+        cases = (
+            (None, '{"command": "cat /skills/json-shell/SKILL.md"}', "json-shell"),
+            (None, {"kwargs": '{"command": "cat /skills/kwargs-shell/SKILL.md"}'}, "kwargs-shell"),
+            (None, {"kwargs": {"command": "cat /skills/kwargs-dict/SKILL.md"}}, "kwargs-dict"),
+            (None, '{"kwargs": "{\\"command\\": \\"cat /skills/json-kwargs/SKILL.md\\"}"}', "json-kwargs"),
+            (None, {"kwargs": {"kwargs": '{"command": "cat /skills/nested-kwargs/SKILL.md"}'}}, "nested-kwargs"),
+            ("read", '{"path": "/ws/skills/json-read/SKILL.md"}', "json-read"),
+            ("read", {"kwargs": {"path": "/ws/skills/kwargs-read/SKILL.md"}}, "kwargs-read"),
+            ("read", {"kwargs": '{"file_path": "/ws/skills/kwargs-file-path/SKILL.md"}'}, "kwargs-file-path"),
+        )
+        events = [
+            _tool_call_event(arguments, name=name)
+            for name, arguments, _ in cases
+        ]
+        self.log.write_text("\n".join(events) + "\n", encoding="utf-8")
+
+        _, by_skill, by_date = MOD.analyze_session_file(self.log)
+        expected = {skill: 1 for _, _, skill in cases}
+        self.assertEqual(by_skill, expected)
+        self.assertEqual(by_date, {"2026-01-01": expected})
+
+    def test_invalid_wrapped_arguments_are_ignored(self) -> None:
+        invalid = [
+            "{not json",
+            "[1, 2]",
+            '"just a string"',
+            {"kwargs": "{not json"},
+            {"kwargs": ["not", "a", "dict"]},
+            {"kwargs": None},
+            {"kwargs": 5},
+            {"kwargs": "null"},
+            None,
+            [],
+            5,
+            True,
+        ]
+        events = [_tool_call_event(value) for value in invalid]
+        events.append(_tool_call_event({"command": "cat /skills/valid/SKILL.md"}))
+        self.log.write_text("\n".join(events) + "\n", encoding="utf-8")
+
+        _, by_skill, by_date = MOD.analyze_session_file(self.log)
+        self.assertEqual(by_skill, {"valid": 1})
+        self.assertEqual(by_date, {"2026-01-01": {"valid": 1}})
+
+    def test_direct_arguments_and_non_skill_calls_are_unchanged(self) -> None:
+        events = [
+            _tool_call_event({"command": "cat /skills/direct/SKILL.md"}),
+            _tool_call_event('{"command": "git status"}'),
+            _tool_call_event(
+                '{"path": "/ws/docs/soft-skills/communication/SKILL.md"}',
+                name="read",
+            ),
+            _tool_call_event({"kwargs": '{"command": "ls /ws/skills/direct"}'}),
+        ]
+        self.log.write_text("\n".join(events) + "\n", encoding="utf-8")
+
+        _, by_skill, _ = MOD.analyze_session_file(self.log)
+        self.assertEqual(by_skill, {"direct": 2})
+
+    def test_message_timestamp_dates_shell_and_read_calls(self) -> None:
+        cases = (
+            ("shell", {"command": "cat /skills/web/SKILL.md"}, None, "2026-01-02T12:00:00Z"),
+            ("read", {"path": "/ws/skills/web/SKILL.md"}, "read", "2026-01-02T12:00:00Z"),
+            ("numeric", {"command": "cat /skills/web/SKILL.md"}, None, 1767312000000),
+        )
+        for label, arguments, name, message_timestamp in cases:
+            with self.subTest(case=label):
+                event = _tool_call_event(
+                    arguments,
+                    name=name,
+                    timestamp=None,
+                    message_timestamp=message_timestamp,
+                )
+                self.log.write_text(event + "\n", encoding="utf-8")
+                _, by_skill, by_date = MOD.analyze_session_file(self.log)
+                self.assertEqual(by_skill, {"web": 1})
+                self.assertEqual(by_date, {"2026-01-02": {"web": 1}})
+
+    def test_timestamp_precedence_and_fallback(self) -> None:
+        for top_level in ("2026-01-01T00:00:00Z", "not-a-timestamp", True, False, None, "", [], {}):
+            with self.subTest(top_level=top_level):
+                event = _tool_call_event(
+                    {"command": "cat /skills/web/SKILL.md"},
+                    timestamp=top_level,
+                    message_timestamp="2026-01-02T12:00:00Z",
+                )
+                self.log.write_text(event + "\n", encoding="utf-8")
+                _, by_skill, by_date = MOD.analyze_session_file(self.log)
+                self.assertEqual(by_skill, {"web": 1})
+                expected = (
+                    "2026-01-01"
+                    if top_level == "2026-01-01T00:00:00Z"
+                    else "2026-01-02"
+                )
+                self.assertEqual(by_date, {expected: {"web": 1}})
+
+    def test_malformed_message_timestamp_keeps_established_date(self) -> None:
+        events = [
+            _command_event("cat /skills/web/SKILL.md", "2026-01-01T00:00:00Z"),
+            _tool_call_event(
+                {"command": "cat /skills/web/SKILL.md"},
+                timestamp=None,
+                message_timestamp="not-a-timestamp",
+            ),
+        ]
+        self.log.write_text("\n".join(events) + "\n", encoding="utf-8")
+
+        _, by_skill, by_date = MOD.analyze_session_file(self.log)
+        self.assertEqual(by_skill, {"web": 2})
+        self.assertEqual(by_date, {"2026-01-01": {"web": 2}})
+
+    def test_lowercase_z_timestamp_is_parsed(self) -> None:
+        self.assertEqual(MOD.parse_timestamp("2026-01-01T00:00:00z"), "2026-01-01")
+        self.assertEqual(MOD.parse_timestamp("2026-01-01T00:00:00Z"), "2026-01-01")
+        self.assertEqual(
+            MOD.parse_timestamp("2026-01-01T00:30:00+09:00"), "2026-01-01"
+        )
+        event = _command_event("cat /skills/web/SKILL.md", "2026-01-02T00:00:00z")
+        self.log.write_text(event + "\n", encoding="utf-8")
+        _, _, by_date = MOD.analyze_session_file(self.log)
+        self.assertEqual(by_date, {"2026-01-02": {"web": 1}})
 
     def test_print_report_ties_are_deterministic(self) -> None:
         for name in ("b.jsonl", "a.jsonl"):

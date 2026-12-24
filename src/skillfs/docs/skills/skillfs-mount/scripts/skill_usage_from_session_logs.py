@@ -286,13 +286,36 @@ def extract_skill_from_command_direct(command: str,
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 
+def _tool_call_arguments(item: dict) -> dict | None:
+    """Return a tool call's arguments as a mapping.
+
+    OpenClaw records ``arguments`` as a direct object, a JSON string, or an
+    object with a ``kwargs`` wrapper holding either form.  Normalize those
+    shapes so shell and native-read calls are not dropped.
+    """
+    args = item.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except (ValueError, RecursionError):
+            return None
+    while isinstance(args, dict) and "kwargs" in args:
+        args = args["kwargs"]
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (ValueError, RecursionError):
+                return None
+    return args if isinstance(args, dict) else None
+
+
 def _skill_from_tool_call(
     item: dict,
     skill_paths: dict | None,
     sorted_skill_paths: list[tuple[str, str]] | None = None,
 ) -> str | None:
-    args = item.get("arguments")
-    if not isinstance(args, dict):
+    args = _tool_call_arguments(item)
+    if args is None:
         return None
 
     if item.get("name") == "read":
@@ -325,13 +348,29 @@ def parse_timestamp(ts) -> str:
         return "unknown"
     try:
         if isinstance(ts, str):
-            dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+            if ts.endswith(("Z", "z")):
+                ts = ts[:-1] + "+00:00"
+            dt = datetime.fromisoformat(ts)
             return dt.strftime('%Y-%m-%d')
         elif isinstance(ts, (int, float)):
             dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
             return dt.strftime('%Y-%m-%d')
     except Exception:
         pass
+    return "unknown"
+
+
+def _event_timestamp(data: dict, message: dict | None) -> str:
+    """Return the event date from the top-level or message timestamp."""
+    candidates = [data.get("timestamp")]
+    if message is not None:
+        candidates.append(message.get("timestamp"))
+    for ts in candidates:
+        if isinstance(ts, bool) or not (ts or ts == 0):
+            continue
+        parsed = parse_timestamp(ts)
+        if parsed != "unknown":
+            return parsed
     return "unknown"
 
 
@@ -378,15 +417,13 @@ def analyze_session_file(
                 if not isinstance(data, dict):
                     continue
 
-                ts = data.get("timestamp", "")
-                # Unix timestamp zero is a date, even though it is falsy; ignore booleans.
-                if not isinstance(ts, bool) and (ts or ts == 0):
-                    parsed_date = parse_timestamp(ts)
-                    if parsed_date != "unknown":
-                        session_date = parsed_date
-
                 message = data.get("message", {})
                 if not isinstance(message, dict):
+                    message = None
+                parsed_date = _event_timestamp(data, message)
+                if parsed_date != "unknown":
+                    session_date = parsed_date
+                if message is None:
                     continue
                 content = message.get("content", [])
 

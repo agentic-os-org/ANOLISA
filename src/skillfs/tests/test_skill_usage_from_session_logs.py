@@ -285,6 +285,87 @@ class TestNativeSkillReads(SessionLogsTestCase):
         self.assertEqual(report["by_agent"], {"agent-1": {"web": 2}})
 
 
+class TestOpenClawRecordShapes(SessionLogsTestCase):
+    @staticmethod
+    def event(*calls, timestamp=TS, message_timestamp=None):
+        content = []
+        for name, args in calls:
+            call = {"type": "toolCall", "arguments": args}
+            if name is not None:
+                call["name"] = name
+            content.append(call)
+        message = {"role": "assistant", "content": content}
+        if message_timestamp is not None:
+            message["timestamp"] = message_timestamp
+        event = {"message": message}
+        if timestamp is not None:
+            event["timestamp"] = timestamp
+        return json.dumps(event, ensure_ascii=False)
+
+    def test_cli_counts_wrapped_tool_call_arguments(self):
+        self.write_log([
+            self.event(
+                (None, {"command": "cat /skills/direct/SKILL.md"}),
+                (None, '{"command": "cat /skills/json-shell/SKILL.md"}'),
+                (None, {"kwargs": '{"command": "cat /skills/kwargs-shell/SKILL.md"}'}),
+                (None, {"kwargs": {"command": "cat /skills/kwargs-dict/SKILL.md"}}),
+                (
+                    None,
+                    '{"kwargs": "{\\"command\\": \\"cat /skills/json-kwargs/SKILL.md\\"}"}',
+                ),
+                ("read", '{"path": "/ws/skills/json-read/SKILL.md"}'),
+                ("read", {"kwargs": {"path": "/ws/skills/kwargs-read/SKILL.md"}}),
+            ),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertIn("Total skill calls: 7", proc.stdout)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        expected = {
+            name: 1
+            for name in (
+                "direct",
+                "json-shell",
+                "kwargs-shell",
+                "kwargs-dict",
+                "json-kwargs",
+                "json-read",
+                "kwargs-read",
+            )
+        }
+        self.assertEqual(report["by_agent"], {"agent-1": expected})
+        self.assertEqual(report["by_date"], {"2026-01-01": expected})
+        session, = report["by_session"]
+        self.assertEqual(session["skills"], expected)
+        self.assertEqual(session["calls"], 7)
+
+    def test_cli_dates_events_with_message_timestamp(self):
+        self.write_log([
+            json.dumps(
+                {
+                    "type": "session",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "cwd": "/ws",
+                }
+            ),
+            self.event(
+                (None, {"command": "cat /skills/web/SKILL.md"}),
+                timestamp=None,
+                message_timestamp="2026-01-02T12:00:00Z",
+            ),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "date", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("2026-01-02", proc.stdout)
+        self.assertNotIn("2026-01-01", proc.stdout)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_date"], {"2026-01-02": {"web": 1}})
+        session, = report["by_session"]
+        self.assertEqual(session["dates"], {"2026-01-02": {"web": 1}})
+
 class TestWorkspaceFallback(SessionLogsTestCase):
     def test_config_is_agent_specific_and_cwd_wins(self) -> None:
         ws = self.logs_dir / "configured"
