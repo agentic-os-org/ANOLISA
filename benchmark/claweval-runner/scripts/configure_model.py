@@ -28,12 +28,13 @@ Usage:
 """
 
 import argparse
-from contextlib import suppress
+import math
 import os
 import stat
 import sys
 import tempfile
 from collections.abc import Iterable
+from contextlib import suppress
 from pathlib import Path
 
 try:
@@ -101,6 +102,34 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return node
 
 
+class _ConfigFloat(float):
+    """Keep numeric key comparisons while carrying the original YAML digits."""
+
+    literal: str
+
+
+class _ConfigDumper(yaml.SafeDumper):
+    """Limit the custom float representation to model config updates."""
+
+
+def _load_float(loader: _UniqueKeyLoader, node: yaml.ScalarNode) -> float:
+    value = loader.construct_yaml_float(node)
+    if math.isnan(value):
+        # PyYAML reuses one NaN object so repeated NaN keys compare by identity.
+        return value
+    number = _ConfigFloat(value)
+    number.literal = node.value
+    return number
+
+
+def _dump_float(dumper: _ConfigDumper, number: _ConfigFloat) -> yaml.ScalarNode:
+    return dumper.represent_scalar("tag:yaml.org,2002:float", number.literal)
+
+
+_UniqueKeyLoader.add_constructor("tag:yaml.org,2002:float", _load_float)
+_ConfigDumper.add_representer(_ConfigFloat, _dump_float)
+
+
 def _configure_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -164,7 +193,14 @@ def save_yaml(path: Path | str, data: dict) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+            yaml.dump(
+                data,
+                f,
+                Dumper=_ConfigDumper,
+                default_flow_style=False,
+                allow_unicode=True,
+                sort_keys=False,
+            )
             f.flush()
             os.fsync(f.fileno())
         with suppress(OSError):

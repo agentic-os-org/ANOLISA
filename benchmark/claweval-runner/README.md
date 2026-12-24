@@ -115,6 +115,10 @@ If a config repeats a key within one mapping, the script exits with an error tha
 gives the line and leaves all config files unchanged. Overriding a key inherited
 through `<<` is still allowed.
 
+Updating model settings preserves the digits of existing YAML floats. For
+example, rotating a key leaves `temperature: 0.1234567890123456789` intact.
+The runtime still uses its usual numeric precision when reading the file.
+
 ## Usage
 
 All commands below assume `uv run` (project venv is auto-resolved).
