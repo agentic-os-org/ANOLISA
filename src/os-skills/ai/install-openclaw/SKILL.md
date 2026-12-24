@@ -127,7 +127,7 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - With `--dry-run`, still resolves config and runs the model pre-flight check, but skips local install/config/gateway changes. Combine with `--skip-preflight` only for an offline local-flow preview.
 - With `--precheck-only`, checks only local dependencies and prints the API key source; it does not require or validate an API key.
 - Installs OpenClaw with npm unless `--skip-install-openclaw` is passed.
-- With `--skip-install-openclaw`, an existing OpenClaw CLI is required for Gateway startup or `--install-dingtalk-plugin`. If it is missing, dependency precheck stops before model pre-flight or configuration changes. Configuration-only runs (`--skip-gateway` without `--install-dingtalk-plugin`) and `--dry-run` previews do not require the CLI.
+- With `--skip-install-openclaw`, Gateway startup and `--install-dingtalk-plugin` require a working CLI. The installer stops before model pre-flight or configuration changes unless `openclaw --version` exits successfully and prints nonblank output to stdout. Configuration-only runs (`--skip-gateway` without `--install-dingtalk-plugin`) and `--dry-run` previews do not require the CLI.
 - Uses npm registry `https://registry.npmmirror.com` by default; override with `--npm-registry`.
 - Writes only OpenClaw schema-supported config fields.
 - Rejects a non-regular config path (FIFO, directory, device) with an explicit error instead of blocking on read.

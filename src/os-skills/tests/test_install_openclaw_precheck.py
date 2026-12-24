@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -151,6 +152,60 @@ class OpenClawPrecheckTests(unittest.TestCase):
                     for action in actions.values():
                         action.assert_not_called()
                     self.assertEqual(self.snapshot(directory), before)
+
+    def test_broken_cli_stops_skipped_install_before_setup(self) -> None:
+        config = self.home / "openclaw.json"
+        config.write_bytes(b'{"sentinel": true}\n')
+        config.with_name("openclaw.json.bak").write_bytes(b"previous backup")
+        before = self.snapshot(self.home)
+        cmd = ["openclaw", "--version"]
+        failures = (
+            subprocess.CompletedProcess(cmd, 1, "2026.12", ""),
+            subprocess.CompletedProcess(cmd, 1, "", "startup failed"),
+            subprocess.CompletedProcess(cmd, 0, "", "warning"),
+            subprocess.CompletedProcess(cmd, 0, "  \n", ""),
+            subprocess.TimeoutExpired(cmd, 8),
+        )
+        for options in (
+            (),
+            ("--precheck-only",),
+            ("--skip-gateway", "--install-dingtalk-plugin"),
+        ):
+            for failure in failures:
+                with self.subTest(options=options, failure=failure):
+                    argv = [
+                        str(SCRIPT),
+                        "--config",
+                        str(config),
+                        "--skip-install-openclaw",
+                        *options,
+                    ]
+                    output = io.StringIO()
+                    with (
+                        patch.object(sys, "argv", argv),
+                        patch.object(
+                            self.installer,
+                            "find_command",
+                            side_effect=lambda name, **_: (
+                                name if name in {"openclaw", "ps"} else ""
+                            ),
+                        ),
+                        patch.object(subprocess, "run", side_effect=[failure]) as run,
+                        patch.object(
+                            self.installer,
+                            "build_config",
+                            side_effect=AssertionError("precheck reached config setup"),
+                        ),
+                        redirect_stdout(output),
+                        self.assertRaisesRegex(
+                            SystemExit, "Dependency precheck failed"
+                        ),
+                    ):
+                        self.installer.main()
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0], cmd)
+                    self.assertIn("openclaw --version", output.getvalue())
+                    self.assertEqual(self.snapshot(self.home), before)
 
     def test_available_cli_supports_skipped_install_actions(self) -> None:
         scenarios = (

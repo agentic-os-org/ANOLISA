@@ -252,7 +252,7 @@ def find_dropped_provider_model_refs(existing, config, merged):
     A ref is reported only when its provider is configured in this run, the
     model was listed under that provider in the existing config, it is no
     longer listed in the merged config, and the ref is still present in
-    the model catalog or default fallback list. Ignore malformed values.
+    the default catalog or a model selection. Ignore malformed values.
     """
 
     def providers(value):
@@ -278,17 +278,31 @@ def find_dropped_provider_model_refs(existing, config, merged):
         return result
 
     agent_models = set()
+
+    def add_selection(selection: object) -> None:
+        if isinstance(selection, str):
+            agent_models.add(selection)
+        elif isinstance(selection, dict):
+            primary = selection.get("primary")
+            if isinstance(primary, str):
+                agent_models.add(primary)
+            fallbacks = selection.get("fallbacks")
+            if isinstance(fallbacks, list):
+                agent_models.update(ref for ref in fallbacks if isinstance(ref, str))
+
     if isinstance(merged, dict):
         agents = merged.get("agents")
         defaults = agents.get("defaults") if isinstance(agents, dict) else None
         models = defaults.get("models") if isinstance(defaults, dict) else None
         if isinstance(models, dict):
             agent_models.update(models)
-        selection = defaults.get("model") if isinstance(defaults, dict) else None
-        if isinstance(selection, dict):
-            fallbacks = selection.get("fallbacks")
-            if isinstance(fallbacks, list):
-                agent_models.update(ref for ref in fallbacks if isinstance(ref, str))
+        if isinstance(defaults, dict):
+            add_selection(defaults.get("model"))
+        entries = agents.get("entries") if isinstance(agents, dict) else None
+        if isinstance(entries, dict):
+            for agent in entries.values():
+                if isinstance(agent, dict):
+                    add_selection(agent.get("model"))
 
     existing_providers = providers(existing)
     merged_providers = providers(merged)
@@ -1601,7 +1615,9 @@ def dependency_precheck(args):
     major = node_major() if has_node else 0
     node_ok = major >= 22
     npm_ok = command_exists("npm")
-    openclaw_ok = command_exists("openclaw") and not args.force_install_openclaw
+    has_openclaw = command_exists("openclaw")
+    # Config-only runs returned above. A real skipped install now needs the CLI.
+    require_cli = args.skip_install_openclaw and not args.dry_run
     can_sudo = _is_root() or command_exists("sudo")
 
     node_status = (
@@ -1611,27 +1627,31 @@ def dependency_precheck(args):
     )
     npm_status = command_output(["npm", "--version"]) if command_exists("npm") else "missing"
     openclaw_status = (
-        command_output(["openclaw", "--version"]) if command_exists("openclaw") else "missing"
+        command_output(["openclaw", "--version"], require_success=require_cli)
+        if has_openclaw
+        else "missing"
     )
     package_manager = system_package_manager()
 
     print(f"  node={node_status}")
     print(f"  npm={npm_status}")
-    print(f"  openclaw={openclaw_status}")
+    print(f"  openclaw={openclaw_status or 'unknown'}")
     print(f"  package_manager={package_manager or 'missing'}")
     print(f"  sudo={'available' if can_sudo else 'missing'}")
     print(f"  npm_registry={_redact_url_userinfo(args.npm_registry or 'default')}")
 
     if args.skip_install_openclaw:
         print("  install_openclaw=skipped")
-        if (
-            not args.dry_run
-            and (not args.skip_gateway or args.install_dingtalk_plugin)
-            and not command_exists("openclaw")
-        ):
+        if require_cli and not has_openclaw:
             issues.append(
                 "OpenClaw is required for Gateway or DingTalk plugin setup, "
                 "but --skip-install-openclaw was passed and no CLI was found."
+            )
+        elif require_cli and not openclaw_status:
+            issues.append(
+                "Cannot reuse OpenClaw with --skip-install-openclaw. "
+                "Run 'openclaw --version' and verify it exits successfully "
+                "and prints a version to stdout."
             )
     else:
         npm_available_after_actions = npm_ok
@@ -1653,7 +1673,7 @@ def dependency_precheck(args):
             actions.append(f"Install {needed} with {package_manager}.")
             npm_available_after_actions = True
 
-        if openclaw_ok:
+        if has_openclaw and not args.force_install_openclaw:
             print("  openclaw_cli=ok")
         elif not npm_available_after_actions:
             issues.append("OpenClaw is missing and npm is not available to install it.")
@@ -1803,7 +1823,8 @@ def tail_file(path, max_bytes=4000):
                 fh.seek(-max_bytes, os.SEEK_END)
             except OSError:
                 fh.seek(0)
-            return fh.read().decode("utf-8", errors="replace")
+            # A running gateway may append another burst after the seek.
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
     except FileNotFoundError:
         # The gateway may rotate its fallback log while we report diagnostics.
         return ""

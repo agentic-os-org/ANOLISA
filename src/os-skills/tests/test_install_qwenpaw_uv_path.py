@@ -13,9 +13,11 @@ UV = r'''#!/bin/bash
 case "$*" in
     --version) echo "uv fixture version" ;;
     "pip install qwenpaw "*)
-        mkdir -p "$HOME/.qwenpaw/bin"
-        printf '#!/bin/bash\necho qwenpaw fixture version\n' > "$HOME/.qwenpaw/bin/qwenpaw"
-        chmod +x "$HOME/.qwenpaw/bin/qwenpaw"
+        if [[ "$MODE" != missing-launcher ]]; then
+            mkdir -p "$HOME/.qwenpaw/bin"
+            printf '#!/bin/bash\necho qwenpaw fixture version\n' > "$HOME/.qwenpaw/bin/qwenpaw"
+            chmod +x "$HOME/.qwenpaw/bin/qwenpaw"
+        fi
         echo "uv args: $*" >> "$TRACE"
         echo "uv installed qwenpaw" >> "$TRACE"
         ;;
@@ -26,7 +28,7 @@ esac
 
 @unittest.skipUnless(os.name == "posix" and Path("/bin/bash").is_file(), "bash required")
 class QwenPawUvPathTests(unittest.TestCase):
-    def run_steps(self, mode, virtual_env=None):
+    def run_steps(self, mode, virtual_env=None, launcher=None):
         lines = INSTALLER.read_text(encoding="utf-8").splitlines()
         first = next(i for i, line in enumerate(lines) if line.startswith('echo "[1/6]'))
         last = next(i for i, line in enumerate(lines) if line.startswith('echo "[3/6]'))
@@ -66,9 +68,13 @@ class QwenPawUvPathTests(unittest.TestCase):
                 path = bindir / name
                 path.write_text("#!/bin/bash\n" + stub + "\n", encoding="utf-8")
                 path.chmod(0o755)
-            if mode == "existing":
+            if mode in ("existing", "missing-launcher"):
                 shutil.copyfile(fake_uv, bindir / "uv")
                 (bindir / "uv").chmod(0o755)
+            if launcher is not None:
+                path = bindir / "qwenpaw"
+                path.write_text("#!/bin/bash\n" + launcher + "\n", encoding="utf-8")
+                path.chmod(0o755)
             user_bin = home / ".local/bin"
             if mode == "user":
                 user_bin.mkdir(parents=True)
@@ -122,6 +128,24 @@ class QwenPawUvPathTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr + trace)
         self.assertIn("uv installed qwenpaw", trace)
         self.assertNotIn("--system", trace)
+
+    def test_broken_qwenpaw_launcher_is_replaced_with_working_install(self):
+        result, trace = self.run_steps("existing", launcher="exit 127")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + trace)
+        self.assertIn("uv installed qwenpaw", trace)
+        self.assertIn("qwenpaw fixture version", result.stdout)
+
+    def test_working_qwenpaw_launcher_skips_install(self):
+        result, trace = self.run_steps("existing", launcher="echo qwenpaw existing version")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + trace)
+        self.assertNotIn("uv installed qwenpaw", trace)
+        self.assertIn("qwenpaw existing version", result.stdout)
+
+    def test_successful_install_exit_without_launcher_stops_before_configuration(self):
+        result, trace = self.run_steps("missing-launcher")
+        self.assertIn("uv installed qwenpaw", trace)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("qwenpaw --version", result.stderr)
 
 
 if __name__ == "__main__":
