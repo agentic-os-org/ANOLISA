@@ -27,7 +27,7 @@ from pydantic import ValidationError
 
 from swe_runner.agents import agent_supports_run_option
 from swe_runner.common.logging_config import setup_logging
-from swe_runner.common.models import AgentConfig, DatasetConfig, OutputConfig, Settings
+from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
@@ -231,6 +231,34 @@ def build_run_settings(
         raise CommandUsageError(_format_settings_validation_error(exc)) from exc
 
 
+def build_evaluation_config(
+    *,
+    subset: str,
+    split: str,
+    workers: int,
+    timeout: int,
+    run_id: str | None,
+    cache_level: str,
+) -> EvaluationConfig:
+    """Build validated evaluation options from CLI values."""
+    actual_run_id = (
+        run_id if run_id is not None else f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
+    )
+    try:
+        return EvaluationConfig.model_validate(
+            {
+                "subset": subset,
+                "split": split,
+                "workers": workers,
+                "timeout": timeout,
+                "run_id": actual_run_id,
+                "cache_level": cache_level,
+            }
+        )
+    except ValidationError as exc:
+        raise CommandUsageError(_format_settings_validation_error(exc)) from exc
+
+
 def evaluate_patches_command(
     *,
     predictions: Path,
@@ -245,12 +273,19 @@ def evaluate_patches_command(
     verbose: bool,
 ) -> None:
     """Evaluate generated patches with the SWE-bench evaluator."""
+    config = build_evaluation_config(
+        subset=subset,
+        split=split,
+        workers=workers,
+        timeout=timeout,
+        run_id=run_id,
+        cache_level=cache_level,
+    )
     expanded_predictions = predictions.expanduser()
     if not expanded_predictions.exists():
         raise CommandUsageError(f"Predictions file not found: {expanded_predictions}")
 
     resolved_predictions = expanded_predictions.resolve()
-    actual_run_id = run_id or f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
     expanded_output = output.expanduser()
     evaluate_output = command_output_dir(expanded_output, EVALUATE_OUTPUT_SUBDIR)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
@@ -258,22 +293,22 @@ def evaluate_patches_command(
     logger.info(
         "EVALUATE_START predictions=%s subset=%s split=%s output_root=%s output=%s workers=%s run_id=%s",
         resolved_predictions,
-        subset,
-        split,
+        config.subset,
+        config.split,
         expanded_output,
         evaluate_output,
-        workers,
-        actual_run_id,
+        config.workers,
+        config.run_id,
     )
     run_patch_evaluation(
         resolved_predictions,
         evaluate_output,
-        subset=subset,
-        split=split,
-        workers=workers,
-        timeout=timeout,
-        run_id=actual_run_id,
-        cache_level=cache_level,
+        subset=config.subset,
+        split=config.split,
+        workers=config.workers,
+        timeout=config.timeout,
+        run_id=config.run_id,
+        cache_level=config.cache_level,
         namespace=None if namespace.lower() == "none" else namespace,
     )
 

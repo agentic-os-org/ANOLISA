@@ -465,6 +465,11 @@ swe-runner evaluate \
 `evaluate` 会跳过空白或为 `null` 的 `model_patch`。
 如果没有可评估的补丁，命令会在调用 SWE-bench 前报告输入错误。
 
+`evaluate` 也会在创建评估日志和预测快照之前校验参数：`--workers`（`>= 1`）、
+`--timeout`（`> 0`）、`--cache-level`（`none`/`base`/`env`/`instance`）、
+非空 `--subset`/`--split`，以及单层路径形式的 `--run-id`（不含路径分隔符、
+`..` 或首尾空白）。
+
 如果要本地构建 evaluation 镜像，使用：
 
 ```bash
@@ -479,9 +484,9 @@ swe-runner evaluate --namespace none
 | `--subset, -s` | `lite` | 内置别名、自定义数据集 ID 或数据集路径 |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，评估结果写入其 `evaluate/` 子目录 |
-| `--workers, -w` | `4` | SWE-bench evaluation 并发数 |
-| `--timeout` | `1800` | 单实例评估超时，单位秒 |
-| `--run-id` | 自动生成 | SWE-bench evaluation run id |
+| `--workers, -w` | `4` | SWE-bench evaluation 并发数（正整数，`>= 1`） |
+| `--timeout` | `1800` | 单实例评估超时，单位秒（正整数，`> 0`） |
+| `--run-id` | 自动生成 | 单层路径形式的 SWE-bench evaluation run id |
 | `--cache-level` | `env` | Docker 缓存级别：`none` / `base` / `env` / `instance` |
 | `--namespace` | `swebench` | evaluation 镜像命名空间；`none` 表示本地构建 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |

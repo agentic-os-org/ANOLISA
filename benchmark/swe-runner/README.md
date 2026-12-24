@@ -499,6 +499,12 @@ Blank and null `model_patch` values are skipped.
 If no usable patch remains, `evaluate` reports an input error before calling
 the SWE-bench harness.
 
+`evaluate` also validates `--workers` (`>= 1`), `--timeout` (`> 0`),
+`--cache-level` (`none`, `base`, `env`, `instance`), non-empty `--subset` and
+`--split`, and single-component `--run-id` values (no path separators, `..`,
+or surrounding whitespace) before creating evaluation logs or prediction
+snapshots.
+
 To build evaluation images locally:
 
 ```bash
@@ -513,9 +519,9 @@ swe-runner evaluate --namespace none
 | `--subset, -s` | `lite` | Built-in alias, custom dataset ID, or dataset path |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; evaluation artifacts go under `evaluate/` |
-| `--workers, -w` | `4` | SWE-bench evaluation workers |
-| `--timeout` | `1800` | Evaluation timeout per instance, in seconds |
-| `--run-id` | auto-generated | SWE-bench evaluation run ID |
+| `--workers, -w` | `4` | Positive number of SWE-bench evaluation workers (`>= 1`) |
+| `--timeout` | `1800` | Positive evaluation timeout per instance, in seconds (`> 0`) |
+| `--run-id` | auto-generated | Single-component SWE-bench evaluation run ID |
 | `--cache-level` | `env` | Docker cache level: `none`, `base`, `env`, `instance` |
 | `--namespace` | `swebench` | Evaluation image namespace; `none` builds locally |
 | `--verbose, -v` | `false` | Write DEBUG logs |
