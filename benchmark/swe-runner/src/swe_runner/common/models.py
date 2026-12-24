@@ -141,7 +141,7 @@ class AgentConfig(BaseModel):
             raise ValueError("tokenless and headroom are mutually exclusive")
         return self
 
-    @field_validator("skills_dir", "prompts_dir")
+    @field_validator("skills_dir", "prompts_dir", "base_config")
     @classmethod
     def expand_guidance_home(cls, value: Path | None) -> Path | None:
         return value.expanduser() if value is not None else None

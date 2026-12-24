@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run settings give every consumer the same configured home paths."""
+"""CLI and settings expand quoted home paths consistently across commands."""
 
+import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -41,7 +45,7 @@ def private_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return home
 
 
-@pytest.mark.parametrize("field", ["skills_dir", "prompts_dir"])
+@pytest.mark.parametrize("field", ["skills_dir", "prompts_dir", "base_config"])
 def test_agent_settings_expand_home_before_resource_resolution(private_home: Path, field: str) -> None:
     config = AgentConfig(name="openclaw", **{field: "~/guidance"})
     assert getattr(config, field) == private_home / "guidance"
@@ -95,8 +99,156 @@ def test_actual_run_cli_expands_paths_before_logging_and_session(private_home: P
 @pytest.mark.parametrize("path", ["relative/path", "literal~name", "/tmp/absolute"])
 def test_other_paths_and_optional_defaults_are_preserved(path: str) -> None:
     assert OutputConfig(output_dir=path).output_dir == Path(path)
-    config = AgentConfig(name="cosh", skills_dir=path, prompts_dir=path)
+    config = AgentConfig(name="cosh", skills_dir=path, prompts_dir=path, base_config=path)
     assert config.skills_dir == Path(path)
     assert config.prompts_dir == Path(path)
+    assert config.base_config == Path(path)
     assert AgentConfig(name="cosh").skills_dir is None
     assert AgentConfig(name="cosh").prompts_dir is None
+    assert AgentConfig(name="cosh").base_config is None
+
+
+def test_run_cli_expands_instances_file_and_base_config_home_paths(private_home: Path, tmp_path: Path) -> None:
+    (private_home / "ids.txt").write_text("case-1\ncase-2\n", encoding="utf-8")
+    report = RunReport(succeeded=0, failed=0, total=0, instance_ids=[])
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.run.session.RunSession.execute", autospec=True, return_value=report) as execute,
+    ):
+        result = CliRunner().invoke(
+            app,
+            [
+                "run",
+                "--agent",
+                "openclaw",
+                "--output",
+                "~/outputs",
+                "--instances-file",
+                "~/ids.txt",
+                "--base-config",
+                "~/openclaw.json",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert logging.call_args.args[0] == private_home / "outputs/run"
+    settings = execute.call_args.args[0]._settings
+    assert settings.dataset.instance_ids == ["case-1", "case-2"]
+    assert settings.agent.base_config == private_home / "openclaw.json"
+    assert not (tmp_path / "~").exists()
+
+
+def test_evaluate_cli_expands_predictions_and_output_home_paths(private_home: Path, tmp_path: Path) -> None:
+    preds = private_home / "preds.json"
+    preds.write_text(
+        json.dumps({"case-1": {"instance_id": "case-1", "model_name_or_path": "cosh", "model_patch": "diff"}}),
+        encoding="utf-8",
+    )
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.run_patch_evaluation") as run_eval,
+    ):
+        result = CliRunner().invoke(
+            app,
+            ["evaluate", "--predictions", "~/preds.json", "--output", "~/eval-out", "--run-id", "home-test"],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert logging.call_args.args[0] == private_home / "eval-out/evaluate"
+    assert run_eval.call_args.args[0] == preds.resolve()
+    assert run_eval.call_args.args[1] == private_home / "eval-out/evaluate"
+    assert not (tmp_path / "~").exists()
+
+
+def test_analyze_traces_cli_expands_home_paths_in_dry_run_and_collect(private_home: Path, tmp_path: Path) -> None:
+    metadata_dir = private_home / "run-out"
+    metadata_dir.mkdir()
+    metadata_path = metadata_dir / "run_metadata.json"
+    metadata_path.write_text(
+        json.dumps({"started_at_ns": 100, "ended_at_ns": 200, "session_ids": {"case-1": "sess-1"}}),
+        encoding="utf-8",
+    )
+    (private_home / "profiles").mkdir()
+
+    dry_result = CliRunner().invoke(
+        app,
+        [
+            "analyze-traces",
+            "--run-metadata",
+            "~/run-out/run_metadata.json",
+            "--openclaw-profiles-dir",
+            "~/profiles",
+            "--trace-root",
+            "~/traces",
+            "--output",
+            "~/analysis-out",
+            "--dry-run",
+        ],
+    )
+    assert dry_result.exit_code == 0, dry_result.output
+    preview = json.loads(dry_result.output)
+    assert preview["trace_root"] == str(private_home / "traces")
+    assert preview["planned_report_paths"]["summary_csv"] == str(
+        private_home / "analysis-out/analyze-traces/trace_summary.csv"
+    )
+    assert preview["collection_plan"]["profiles_root"] == str(private_home / "profiles")
+
+    fake_plan = SimpleNamespace(collect=lambda trace_root: [trace_root / "case-1/trace1.json"])
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.TraceCollectionPlan.resolve", return_value=fake_plan) as resolve_plan,
+        patch(
+            "swe_runner.cli_commands.write_trace_analysis_csvs",
+            return_value=(
+                private_home / "analysis-out/analyze-traces/trace_details",
+                private_home / "analysis-out/analyze-traces/trace_summary.csv",
+            ),
+        ) as export_csvs,
+    ):
+        run_result = CliRunner().invoke(
+            app,
+            [
+                "analyze-traces",
+                "--run-metadata",
+                "~/run-out/run_metadata.json",
+                "--openclaw-profiles-dir",
+                "~/profiles",
+                "--trace-root",
+                "~/traces",
+                "--output",
+                "~/analysis-out",
+            ],
+        )
+
+    assert run_result.exit_code == 0, run_result.output
+    assert logging.call_args.args[0] == private_home / "analysis-out/analyze-traces"
+    assert resolve_plan.call_args.kwargs["run_metadata_path"] == metadata_path
+    assert resolve_plan.call_args.kwargs["openclaw_profiles_dir"] == private_home / "profiles"
+    assert export_csvs.call_args.kwargs["trace_root"] == private_home / "traces"
+    assert export_csvs.call_args.kwargs["output_dir"] == private_home / "analysis-out/analyze-traces"
+    assert not (tmp_path / "~").exists()
+
+
+def test_token_report_cli_expands_profiles_dir_and_output_home_paths(private_home: Path, tmp_path: Path) -> None:
+    store = private_home / "profiles/case-a/agents/case-a/agent/openclaw-agent.sqlite"
+    store.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("CREATE TABLE transcript_events(session_id TEXT, seq INTEGER, event_json TEXT)")
+        db.execute("CREATE TABLE trajectory_runtime_events(event_json TEXT)")
+        message = {"role": "assistant", "usage": {"input": 30, "output": 4, "cacheRead": 10}}
+        db.execute("INSERT INTO transcript_events VALUES (?, ?, ?)", ("sess-1", 1, json.dumps({"message": message})))
+        agg = {"type": "model.completed", "data": {"usage": {"input": 30, "output": 4, "cacheRead": 10}}}
+        db.execute("INSERT INTO trajectory_runtime_events VALUES (?)", (json.dumps(agg),))
+
+    result = CliRunner().invoke(
+        app,
+        ["token-report", "--profiles-dir", "~/profiles", "--arm", "baseline", "--output", "~/reports/token.json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    report_path = private_home / "reports/token.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["profiles_root"] == str(private_home / "profiles")
+    assert report["totals"]["prompt_tokens"] == 40
+    assert not (tmp_path / "~").exists()

@@ -77,19 +77,20 @@ class TraceAnalysisCommandResult:
 
 def command_output_dir(output_root: Path, command_name: str) -> Path:
     """Return the per-command output directory under an output root."""
-    return output_root / command_name
+    return output_root.expanduser() / command_name
 
 
 def _read_instance_list(path: Path) -> list[str]:
+    expanded_path = path.expanduser()
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        text = expanded_path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
-        raise CommandUsageError(f"Cannot read --instances-file {path}: {exc}") from exc
+        raise CommandUsageError(f"Cannot read --instances-file {expanded_path}: {exc}") from exc
     instance_ids = list(
         dict.fromkeys(value for line in text.splitlines() if (value := line.strip()) and not value.startswith("#"))
     )
     if not instance_ids:
-        raise CommandUsageError(f"--instances-file {path} contains no instance IDs")
+        raise CommandUsageError(f"--instances-file {expanded_path} contains no instance IDs")
     return instance_ids
 
 
@@ -244,12 +245,14 @@ def evaluate_patches_command(
     verbose: bool,
 ) -> None:
     """Evaluate generated patches with the SWE-bench evaluator."""
-    if not predictions.exists():
-        raise CommandUsageError(f"Predictions file not found: {predictions}")
+    expanded_predictions = predictions.expanduser()
+    if not expanded_predictions.exists():
+        raise CommandUsageError(f"Predictions file not found: {expanded_predictions}")
 
-    resolved_predictions = predictions.resolve()
+    resolved_predictions = expanded_predictions.resolve()
     actual_run_id = run_id or f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
-    evaluate_output = command_output_dir(output, EVALUATE_OUTPUT_SUBDIR)
+    expanded_output = output.expanduser()
+    evaluate_output = command_output_dir(expanded_output, EVALUATE_OUTPUT_SUBDIR)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
     logger.info(
@@ -257,7 +260,7 @@ def evaluate_patches_command(
         resolved_predictions,
         subset,
         split,
-        output,
+        expanded_output,
         evaluate_output,
         workers,
         actual_run_id,
@@ -289,19 +292,23 @@ def analyze_traces_command(
     """Collect available traces and export analysis CSV files."""
     # Collection publishes numbered traces that a retry would count again.
     validate_trim_ratio(trim_ratio)
-    analyze_output = command_output_dir(output, ANALYZE_TRACES_OUTPUT_SUBDIR)
-    effective_trace_root = trace_root or analyze_output / "traces"
+    expanded_output = output.expanduser()
+    expanded_trace_root = trace_root.expanduser() if trace_root is not None else None
+    expanded_profiles_dir = openclaw_profiles_dir.expanduser() if openclaw_profiles_dir is not None else None
+    expanded_run_metadata = run_metadata.expanduser() if run_metadata is not None else None
+    analyze_output = command_output_dir(expanded_output, ANALYZE_TRACES_OUTPUT_SUBDIR)
+    effective_trace_root = expanded_trace_root or analyze_output / "traces"
     if not dry_run:
         setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
 
     plan = TraceCollectionPlan.resolve(
         start=start,
         end=end,
-        run_metadata_path=run_metadata,
-        openclaw_profiles_dir=openclaw_profiles_dir,
+        run_metadata_path=expanded_run_metadata,
+        openclaw_profiles_dir=expanded_profiles_dir,
     )
     if dry_run:
-        return build_trace_analysis_preview(trace_root=trace_root, output=output, plan=plan)
+        return build_trace_analysis_preview(trace_root=expanded_trace_root, output=expanded_output, plan=plan)
 
     trace_files = plan.collect(effective_trace_root)
     detail_dir, summary_csv = write_trace_analysis_csvs(
@@ -330,7 +337,7 @@ def build_trace_analysis_preview(
     report paths without collecting traces, setting up logging, or writing files.
     """
     analyze_output = command_output_dir(output, ANALYZE_TRACES_OUTPUT_SUBDIR)
-    effective_trace_root = trace_root or analyze_output / "traces"
+    effective_trace_root = trace_root.expanduser() if trace_root is not None else analyze_output / "traces"
     return {
         "trace_root": str(effective_trace_root),
         "planned_report_paths": {

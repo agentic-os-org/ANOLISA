@@ -254,10 +254,14 @@ swe-runner run \
 their resources from user-specified directories.
 
 Run settings expand home prefixes such as `~/` in `output.output_dir`,
-`agent.skills_dir`, and `agent.prompts_dir`. The `run` command also accepts
-quoted home paths for `--output`, `--skills-dir`, and `--prompts-dir`; profiles,
-logs, results, and guidance use the same expanded paths. Relative paths retain
-their working-directory meaning, and tilde characters inside names stay literal.
+`agent.skills_dir`, `agent.prompts_dir`, and `agent.base_config`. All CLI path
+options (`run` `--output`, `--skills-dir`, `--prompts-dir`, `--base-config`,
+`--instances-file`; `evaluate` `--predictions`, `--output`; `analyze-traces`
+`--output`, `--trace-root`, `--openclaw-profiles-dir`, `--run-metadata`; and
+`token-report` `--profiles-dir`, `--output`) accept quoted home paths so
+profiles, logs, results, and reports use the same expanded paths. Relative paths
+retain their working-directory meaning, and tilde characters inside names stay
+literal.
 
 #### Skill
 
