@@ -89,6 +89,52 @@ def test_pending_dispatch_uses_call_position_before_later_final_answer(
     assert events[-1]["final_text"] == "Final answer"
 
 
+@pytest.mark.parametrize("mcporter", [False, True])
+@pytest.mark.parametrize("case", ["ordered", "reversed", "missing", "early"])
+def test_dispatches_follow_tool_use_order_on_timestamp_ties(
+    tmp_path: Path, mcporter: bool, case: str
+) -> None:
+    def call(key: str) -> dict[str, Any]:
+        args = (
+            {"command": f"mcporter call lookup query:{key}"}
+            if mcporter
+            else {"query": key}
+        )
+        return {
+            "type": "toolCall",
+            "name": "exec" if mcporter else "lookup",
+            "id": key,
+            "arguments": args,
+        }
+
+    request = _message("assistant", [call("a"), call("b")], 0)
+    failed = _message("toolResult", [{"type": "text", "text": "failed"}], 1)
+    failed["message"].update(toolCallId="a", isError=True)
+    found = _message("toolResult", [{"type": "text", "text": "found"}], 2)
+    found["message"]["toolCallId"] = "b"
+    rows = {
+        "ordered": [request, failed, found],
+        "reversed": [request, found, failed],
+        "missing": [request, found],
+        "early": [found, request, failed],
+    }[case]
+
+    events, meta = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert meta["tool_dispatches"] == len(calls)
+    assert [e["tool_use_id"] for e in calls] == (
+        ["a", "mcporter_a", "b", "mcporter_b"] if mcporter else ["a", "b"]
+    )
+    assert [
+        (e["request_body"]["query"], e["response_status"], e["response_body"])
+        for e in calls
+        if e["tool_name"] == "lookup"
+    ] == [
+        ("a", 500, "" if case == "missing" else "failed"),
+        ("b", 200, "found"),
+    ]
+
+
 def test_completed_call_is_not_emitted_again_at_session_end(tmp_path: Path) -> None:
     call = {"type": "toolCall", "id": "completed", "name": "lookup", "arguments": {}}
     result = _message("toolResult", [{"type": "text", "text": "found"}], 1)

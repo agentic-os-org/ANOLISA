@@ -710,7 +710,8 @@ def convert_session_to_trace(
     wall_start = None
     wall_end = None
 
-    body_events = []      # messages + tool_dispatches — will be sorted by timestamp
+    body_events = []
+    calls_by_message: dict[int, list[tuple[str, dict]]] = defaultdict(list)
 
     task_tools = {name for tool in task.get("tools", []) if isinstance(name := tool.get("name"), str)}
     endpoint_urls = {}
@@ -877,16 +878,16 @@ def convert_session_to_trace(
                         "input": tool_input,
                     })
 
-                    # Track for tool_dispatch — timestamp from assistant message
-                    tool_call_map[tool_id].add(
-                        {
-                            "name": tool_name,
-                            "input": tool_input,
-                            "timestamp": timestamp,
-                            "response_status": 500,  # Unanswered calls count as failures.
-                        },
-                        source_timestamp,
-                    )
+                    # Each reply fills its call in place. The assistant
+                    # message will occupy the next position in body_events.
+                    call = {
+                        "name": tool_name,
+                        "input": tool_input,
+                        "timestamp": timestamp,
+                        "response_status": 500,  # Unanswered call.
+                    }
+                    tool_call_map[tool_id].add(call, source_timestamp)
+                    calls_by_message[len(body_events)].append((tool_id, call))
 
                 elif btype == "thinking":
                     pass  # We'll add it to the message level
@@ -987,13 +988,15 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            if tc_info is not None:
-                _append_tool_dispatch(tool_call_id, tc_info)
-
-    for tool_call_id, pending in tool_call_map.items():
-        for calls in pending.by_name.values():
-            for tc_info in calls:
-                _append_tool_dispatch(tool_call_id, tc_info)
+    # Match the native loop's tool-use order before the stable time sort.
+    # Otherwise a late success can look like recovery from a later failure.
+    if calls_by_message:
+        messages, body_events = body_events, []
+        for index, message in enumerate(messages):
+            body_events.append(message)
+            for tool_id, call in calls_by_message.get(index, ()):
+                _append_tool_dispatch(tool_id, call)
+        del messages, calls_by_message
 
     # The model still owes a final reply after receiving a tool result.
     if last_stop_reason in ("aborted", "error", "toolUse"):

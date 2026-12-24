@@ -469,6 +469,11 @@ can still match them when the call ID is unique and the timestamps show
 the call happened first. A call without a matching result still counts
 as a failed dispatch.
 
+Calls with the same timestamp keep their request order, including
+unanswered calls. Reconvert the original session before regrading if
+replies arrived out of order. A late result could otherwise make an
+earlier success count as recovery from a later failure.
+
 If several calls are still waiting for a result under the same ID, the
 converter keeps each attempt. A reply must name exactly one of those tools
 to count toward its dispatch. Ambiguous replies remain in the conversation
