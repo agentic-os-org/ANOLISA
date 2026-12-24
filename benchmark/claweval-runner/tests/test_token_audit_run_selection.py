@@ -354,3 +354,34 @@ def test_csv_directory_dot_does_not_replace_a_regular_file(tmp_path: Path) -> No
     missing = tmp_path / "new" / "report.csv"
     assert invoke(tmp_path, "--csv", str(missing) + "/.").returncode == 2
     assert not missing.parent.exists()
+
+
+@pytest.mark.parametrize("file_name", ["sessions/trial.session.jsonl", "trial.jsonl", "events.jsonl"])
+def test_read_error_preserves_other_token_audit_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, file_name: str
+) -> None:
+    write_pair(tmp_path, "healthy")
+    write_pair(tmp_path, "damaged")
+    unreadable = tmp_path / "damaged" / file_name
+    if file_name == "events.jsonl":
+        unreadable.write_text('{"type":"log"}\n', encoding="utf-8")
+
+    original_open = Path.open
+
+    def open_without_unreadable(path, *args, **kwargs):
+        if path == unreadable:
+            raise PermissionError("fixture denies this read")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_without_unreadable)
+    output = tmp_path / "audit.csv"
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(tmp_path),
+                                    "--detail", "--csv", str(output)])
+    runpy.run_path(str(SCRIPT), run_name="__main__")
+
+    result = capsys.readouterr()
+    expected = "ok" if file_name == "events.jsonl" else "insufficient_evidence"
+    assert f"damaged,trial,{expected}," in output.read_text(encoding="utf-8")
+    assert "healthy,trial,ok," in output.read_text(encoding="utf-8")
+    assert str(unreadable) in result.err
+    assert "fixture denies this read" in result.err
