@@ -22,6 +22,10 @@ function extractSnapshotNotFoundId(diagnostic: string): string | null {
   return match ? match[1] : null;
 }
 
+function isSnapshotNotFoundMessage(diagnostic: string): boolean {
+  return /snapshot not found\b/i.test(diagnostic) || /:\s*not found\s*$/i.test(diagnostic);
+}
+
 /**
  * Map CLI stderr to LLM-friendly error messages.
  * These messages are designed to be understood by AI agents.
@@ -39,13 +43,27 @@ export function mapErrorToLLMMessage(stderr: string, context?: { id?: string }):
   }
   // Typed or structured NotFound errors take priority over generic substring
   // heuristics: snapshot IDs and workspace paths may contain words like
-  // "active write", "already exists", "snapshot", or " timeout ".
-  const snapshotNotFoundId = extractSnapshotNotFoundId(diagnostic);
-  if (lowered.includes('[snapshotnotfound]') || snapshotNotFoundId !== null) {
-    const snapshotId = snapshotNotFoundId || context?.id || 'unknown';
-    return `Snapshot '${snapshotId}' not found. Use ws-ckpt-list to view available snapshots.`;
+  // "active write", "already exists", "snapshot", or " timeout ". A typed
+  // WorkspaceNotFound wins over untyped snapshot patterns because the path
+  // itself may contain "snapshot not found: ...".
+  if (lowered.includes('[workspacenotfound]')) {
+    return 'Workspace not found. Use ws-ckpt-init to initialize first.';
   }
-  if (lowered.includes('[workspacenotfound]') || /workspace not found:/i.test(diagnostic)) {
+  const snapshotNotFoundId = extractSnapshotNotFoundId(diagnostic);
+  if (lowered.includes('[snapshotnotfound]')) {
+    if (snapshotNotFoundId !== null || isSnapshotNotFoundMessage(diagnostic)) {
+      const snapshotId = snapshotNotFoundId || context?.id || 'unknown';
+      return `Snapshot '${snapshotId}' not found. Use ws-ckpt-list to view available snapshots.`;
+    }
+    // Other typed SnapshotNotFound variants (ambiguous prefix, missing
+    // subvolume, multiple workspaces, broken lineage) keep their actionable
+    // diagnostic instead of collapsing to a generic not-found message.
+    return diagnostic;
+  }
+  if (snapshotNotFoundId !== null) {
+    return `Snapshot '${snapshotNotFoundId}' not found. Use ws-ckpt-list to view available snapshots.`;
+  }
+  if (/workspace not found:/i.test(diagnostic)) {
     return 'Workspace not found. Use ws-ckpt-init to initialize first.';
   }
   if (lowered.includes('already exists')) {
