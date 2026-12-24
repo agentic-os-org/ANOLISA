@@ -1028,17 +1028,22 @@ class OpenClawExternalAgent(BaseAgent):
                     stderr_text[:self._DEBUG_OUTPUT_CHARS],
                 )
 
-            # API hang guard: retry once with the same session even when the
-            # wrapper exited 0 after spawning a hung background child.
-            if _no_output_timeout(stdout_text, stderr_text) and not _turn_failed(parsed):
+            # The guard watches stdout, but a wrapper can deliver the agent's
+            # reply on stderr before the pipes close. Replaying that prompt
+            # could submit an already completed turn a second time.
+            timed_out = _no_output_timeout(stdout_text, stderr_text)
+            if timed_out and not (_turn_failed(parsed) or _has_reply_fields(parsed)):
                 self.logger.warning(
                     "%s: iteration %d | API hang detected, retrying",
                     _LOG_PREFIX, iteration,
                 )
                 returncode, stdout_text, stderr_text = await self._run_openclaw(cmd, trial_env)
                 parsed = self._parse_openclaw_response(stdout_text, stderr_text)
-                if returncode == 0 and _no_output_timeout(stdout_text, stderr_text):
-                    returncode = -1
+                timed_out = _no_output_timeout(stdout_text, stderr_text)
+            # Even if the wrapper exited zero, the guard interrupted output
+            # collection. Keep the reply for diagnostics only.
+            if timed_out and returncode == 0:
+                returncode = -1
 
             # A clean exit without a JSON reply is a protocol failure.
             # Re-prompting here can repeat indefinitely with the default
