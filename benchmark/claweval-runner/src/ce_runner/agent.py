@@ -118,6 +118,43 @@ def _completion_error(response: httpx.Response) -> str:
             return "http_stream_error"
     return "http_stream_incomplete"
 
+
+def _gateway_credentials() -> tuple[int, str]:
+    from .infra import _config_object, _gateway_settings
+
+    try:
+        with open(_resolve_agent_openclaw_config(), encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"cannot read OpenClaw config ({type(exc).__name__})") from exc
+
+    gateway = _gateway_settings(config)
+    if "port" not in gateway:
+        raise ValueError("missing gateway.port")
+    auth = _config_object(gateway.get("auth"), "gateway.auth")
+    token = auth.get("token")
+    if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+        raise ValueError("gateway.auth.token must be a nonempty visible ASCII token")
+    return gateway["port"], token
+
+
+def _gateway_client(timeout: httpx.Timeout) -> httpx.Client:
+    import inspect
+
+    # Some injected transports expose only a timeout keyword. Check the
+    # factory signature without catching errors from client construction.
+    try:
+        factory = inspect.signature(httpx.Client)
+    except (TypeError, ValueError):
+        factory = None
+    if factory is not None:
+        try:
+            factory.bind(timeout=timeout, trust_env=False)
+        except TypeError:
+            return httpx.Client(timeout=timeout)
+    return httpx.Client(timeout=timeout, trust_env=False)
+
+
 def _run_first_turn_via_api(text: str,
                              image_attachments: list,
                              text_attachments: list,
@@ -140,11 +177,13 @@ def _run_first_turn_via_api(text: str,
 
     Returns the session file path or empty string on failure.
     """
-    with open(_resolve_agent_openclaw_config(), encoding="utf-8") as f:
-        oc_config = json.load(f)
-
-    gateway_port = oc_config["gateway"]["port"]
-    auth_token = oc_config["gateway"]["auth"]["token"]
+    try:
+        gateway_port, auth_token = _gateway_credentials()
+    except ValueError as exc:
+        reason = f"http_config_error: {exc}"
+        _set_agent_error(reason)
+        log(f"  [ERROR] {reason}")
+        return ""
 
     # Build multimodal content array
     content: list[dict] = [{"type": "text", "text": text}]
@@ -262,8 +301,9 @@ def _run_first_turn_via_api(text: str,
         )
         t_attempt = time.monotonic()
         try:
-            with httpx.Client(timeout=http_timeout) as client:
-                with client.stream(
+            with (
+                _gateway_client(http_timeout) as client,
+                client.stream(
                     "POST",
                     f"http://127.0.0.1:{gateway_port}/v1/chat/completions",
                     json=body,
@@ -271,13 +311,14 @@ def _run_first_turn_via_api(text: str,
                         "Authorization": f"Bearer {auth_token}",
                         "Content-Type": "application/json",
                     },
-                ) as resp:
-                    resp.raise_for_status()
-                    failure = _completion_error(resp)
-                    if failure:
-                        _set_agent_error(failure)
-                        log(f"  [ERROR] Multimodal gateway failed: {failure}")
-                        return ""
+                ) as resp,
+            ):
+                resp.raise_for_status()
+                failure = _completion_error(resp)
+                if failure:
+                    _set_agent_error(failure)
+                    log(f"  [ERROR] Multimodal gateway failed: {failure}")
+                    return ""
             last_exc = None
             succeeded = True
             break
@@ -338,26 +379,39 @@ def _run_first_turn_via_api(text: str,
     return session_file
 
 
-def _max_updated_at_for_prefix(sessions_dir: str, key_prefix: str) -> int:
-    """Return the maximum ``updatedAt`` across entries whose key matches *key_prefix*."""
-    index_path = Path(sessions_dir) / "sessions.json"
-    try:
-        with open(index_path) as f:
-            index = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return 0
+def _session_updates(
+    directory: Path, key_prefix: str
+) -> Iterator[tuple[int | float, dict]]:
+    """Read the same usable timestamps before and after each gateway attempt."""
+    import math
 
-    max_ts = 0
+    try:
+        with open(directory / "sessions.json", encoding="utf-8") as f:
+            index = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return
+
+    if not isinstance(index, dict):
+        return
     for key, entry in index.items():
-        if key.startswith(key_prefix):
-            ts = entry.get("updatedAt", 0)
-            if ts and ts > max_ts:
-                max_ts = ts
-    return max_ts
+        if not key.startswith(key_prefix) or not isinstance(entry, dict):
+            continue
+        ts = entry.get("updatedAt")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            continue
+        if isinstance(ts, float) and not math.isfinite(ts):
+            continue
+        if ts > 0:
+            yield ts, entry
+
+
+def _max_updated_at_for_prefix(sessions_dir: str, key_prefix: str) -> int | float:
+    updates = _session_updates(Path(sessions_dir), key_prefix)
+    return max((ts for ts, _ in updates), default=0)
 
 
 def _find_new_session_by_timestamp(
-    before: SessionSnapshot, key_prefix: str, after_ts: int
+    before: SessionSnapshot, key_prefix: str, after_ts: float
 ) -> str:
     """Find a session file via sessions.json by looking for new entries
     whose ``updatedAt`` is strictly greater than *after_ts*.
@@ -365,25 +419,16 @@ def _find_new_session_by_timestamp(
     Retries briefly because sessions.json may not be flushed to disk
     immediately after the API response is sent.
     """
-    index_path = before.directory / "sessions.json"
-
     for _ in range(10):
-        try:
-            with open(index_path) as f:
-                index = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            time.sleep(0.1)
-            continue
-
-        best_ts = 0
+        best_ts = after_ts
         best_sid = ""
-        for key, entry in index.items():
-            if not key.startswith(key_prefix):
+        for ts, entry in _session_updates(before.directory, key_prefix):
+            sid = entry.get("sessionId")
+            if not isinstance(sid, str) or not sid.strip() or not sid.isprintable():
                 continue
-            ts = entry.get("updatedAt", 0)
-            if ts and ts > after_ts and ts > best_ts:
+            if ts > best_ts:
                 best_ts = ts
-                best_sid = entry.get("sessionId", "")
+                best_sid = sid
 
         session = before.by_id(best_sid)
         if session:
@@ -395,6 +440,7 @@ def _find_new_session_by_timestamp(
 
 
 # ── CLI agent ────────────────────────────────────────────────────────────────
+
 
 def _read_err_tail(err_log: str, n: int = 200) -> str:
     """Best-effort tail of *err_log* (last *n* chars), single line, stripped.

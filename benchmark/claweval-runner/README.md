@@ -664,6 +664,13 @@ resets bypass HTTP proxies set in the environment. Set `gateway.port` in
 `openclaw.json` to an integer from 1 to 65535. The runner skips the health
 probe if it cannot read a valid port and rejects invalid ports before restart.
 
+For image prompts, the first API turn also connects directly to `127.0.0.1`,
+bypassing environment proxies. The runner reads `openclaw.json` as UTF-8
+and checks the port and `gateway.auth.token` (visible ASCII without spaces)
+before sending. It reads `sessions.json` as UTF-8 and skips invalid timestamps.
+If the index is unreadable, it looks for a transcript created or updated
+during the request.
+
 Parallel workers use the same port offset for health checks, resets, tool calls,
 and audit requests to `localhost`, `127.0.0.1`, or `[::1]`. The offset changes only
 the explicit port on a loopback host. Remote hosts, paths, queries, and fragments
