@@ -38,9 +38,12 @@ def index_trial_report(
     reports[trace_file] = report
 
 
-def compatible_report(trial: dict, report: dict | None) -> dict | None:
-    """A trace name can survive a regrade. Prefer the current batch verdict."""
+def compatible_report(task_id: str, trial: dict, report: dict | None) -> dict | None:
+    """Keep trial diagnoses consistent with the current task and verdict."""
     if not report or trial.get("error"):
+        return None
+    # Older reports may omit task_id. Do not attach an explicit mismatch.
+    if report.get("task_id", task_id) != task_id:
         return None
     passed = trial.get("passed")
     status = report.get("status")
@@ -273,7 +276,7 @@ def build_table(
             trace_basename = os.path.basename(trace_field) if trace_field else ""
             trial_hash = extract_trial_hash(trace_field)
             # Look up report by basename (e.g. M001_clock_xxxx.jsonl)
-            report = compatible_report(trial, reports.get(trace_basename)) if reports else None
+            report = compatible_report(task_id, trial, reports.get(trace_basename)) if reports else None
 
             row = [
                 task_id if i == 1 else "",  # only show task_id on first sub-row

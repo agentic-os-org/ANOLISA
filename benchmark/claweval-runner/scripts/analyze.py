@@ -471,7 +471,7 @@ def build_structured_data(
             trace_field = trial.get("trace", "")
             trace_basename = os.path.basename(trace_field)
             trial_hash = extract_trial_hash(trace_field)
-            report = compatible_report(trial, reports.get(trace_basename)) if reports else None
+            report = compatible_report(task["task_id"], trial, reports.get(trace_basename)) if reports else None
 
             trial_entry = {
                 "trial_id": trial_hash,
