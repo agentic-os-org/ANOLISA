@@ -3,15 +3,12 @@
 #[allow(dead_code)]
 #[path = "../regression/native.rs"]
 mod native;
-#[allow(dead_code)]
-#[path = "../launcher/support.rs"]
-mod support;
 
+use super::support::{Fixture, Service, TIMEOUT};
 use aw_config::{requirements, Deployment, ExpandedPolicy, ShortPolicy};
 use aw_service::{Binding, Capabilities, Operation};
 use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt, process::Output, time::Instant};
-use support::{Fixture, Service, TIMEOUT};
 
 const TARGETS: [&str; 3] = ["qoder", "qoder-sdk", "qwenpaw"];
 const EVENTS: [&str; 3] = ["input.submit", "tool.before", "tool.after"];

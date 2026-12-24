@@ -54,9 +54,15 @@
     "aw-cli/test/deepseek",
     "aw-cli/test/codex",
     "aw-cli/test/sdk_protocol",
-    "aw-cli/test/deployment_descriptor"
+    "aw-cli/test/deployment_descriptor",
+    "aw-cli/test/launch_service",
+    "aw-cli/test/short_policy"
   ],
   "cases": {
+    "profile-launch-short-policy-binding": {
+      "target": "aw-cli/test/launch_service",
+      "test": "profile_launcher::profile_launch_uses_explicit_short_policy_binding"
+    },
     "pi-worker-approvals": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::pi::tests::approval_binds_the_opt_in_profile_and_original_bash_call"

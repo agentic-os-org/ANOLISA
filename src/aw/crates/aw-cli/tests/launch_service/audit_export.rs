@@ -4,6 +4,12 @@ use aw_core::{journal::FileJournal, ports::Journal};
 use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
+fn bounded_aw() -> Command {
+    let mut command = Command::new("timeout");
+    command.args(["10", super::AW]);
+    command
+}
+
 #[test]
 fn export_command_reads_and_reports_failures_without_starting_service() {
     let directory = tempfile::tempdir().unwrap();
@@ -17,9 +23,7 @@ fn export_command_reads_and_reports_failures_without_starting_service() {
     fs::set_permissions(source, fs::Permissions::from_mode(0o600)).unwrap();
     let request = directory.path().join("request.json");
     let run = || {
-        Command::new("timeout")
-            .arg("10")
-            .arg(env!("CARGO_BIN_EXE_aw"))
+        bounded_aw()
             .arg("audit-export")
             .arg("--state-dir")
             .arg(&state)
@@ -53,12 +57,7 @@ fn export_command_reads_and_reports_failures_without_starting_service() {
 #[test]
 fn export_discovery_and_help_share_the_public_command() {
     for args in [["audit-export", "--help"], ["commands", "--json"]] {
-        let output = Command::new("timeout")
-            .arg("10")
-            .arg(env!("CARGO_BIN_EXE_aw"))
-            .args(args)
-            .output()
-            .unwrap();
+        let output = bounded_aw().args(args).output().unwrap();
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("audit-export"));

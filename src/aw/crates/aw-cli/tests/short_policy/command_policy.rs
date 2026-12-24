@@ -2,13 +2,10 @@
 #![cfg(target_os = "linux")]
 
 #[allow(dead_code)]
-#[path = "launcher/support.rs"]
-mod support;
-
-#[allow(dead_code)]
-#[path = "../../aw-exec/tests/support/fixture.rs"]
+#[path = "../../../aw-exec/tests/support/fixture.rs"]
 mod execution_fixture;
 
+use super::support::Fixture;
 use aw_exec::{CommandSpec, Limits};
 use aw_provider::{Protocol, VERSION};
 use serde_json::{json, Value};
@@ -19,7 +16,6 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use support::Fixture;
 
 #[test]
 fn host_cancellation_and_outer_deadlines_stop_nested_policy_descendants() {

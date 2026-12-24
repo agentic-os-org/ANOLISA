@@ -3,10 +3,7 @@
 #[path = "instance_exec_cli/reaper.rs"]
 mod reaper;
 
-#[allow(dead_code)]
-#[path = "launcher/support.rs"]
-mod support;
-
+use super::support;
 use reaper::{check_service_reaping, subreaper};
 use serde_json::{json, Value};
 use std::{

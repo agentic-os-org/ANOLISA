@@ -1,5 +1,6 @@
 //! SDK registration must use the same bytes that the descriptor identifies.
 
+use super::{aw, descriptor_command, private_dir, write_private};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
@@ -29,7 +30,7 @@ fn run(command: &mut Command) -> Vec<u8> {
 
 #[test]
 fn help_and_discovery_describe_both_snapshot_formats() {
-    let inventory = run(Command::new(env!("CARGO_BIN_EXE_aw")).args(["commands", "--json"]));
+    let inventory = run(aw().args(["commands", "--json"]));
     let inventory: Value = serde_json::from_slice(&inventory).unwrap();
     let descriptor = inventory["commands"]
         .as_array()
@@ -54,7 +55,7 @@ fn help_and_discovery_describe_both_snapshot_formats() {
     );
     assert!(!description.contains("expanded JSON snapshot"));
 
-    let help = run(Command::new(env!("CARGO_BIN_EXE_aw")).args(["config", "descriptor", "--help"]));
+    let help = run(aw().args(["config", "descriptor", "--help"]));
     let help = String::from_utf8(help).unwrap();
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!help.contains("expanded JSON snapshot"));
@@ -65,19 +66,12 @@ fn help_and_discovery_describe_both_snapshot_formats() {
 }
 
 fn snapshot(source: &[u8], binding: Option<Value>) -> Vec<u8> {
-    let root = tempfile::tempdir().unwrap();
-    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = private_dir();
     let config = root.path().join("aw.yaml");
-    fs::write(&config, source).unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    write_private(&config, source);
     let path = root.path().join("effective.json");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_aw"));
-    command
-        .args(["config", "descriptor", "--config"])
-        .arg(config)
-        .args(["--agent", "claude", "--profile", "claude-resident-hooks"])
-        .arg("--write-config")
-        .arg(&path);
+    let mut command = descriptor_command(&config, "claude", "claude-resident-hooks");
+    command.arg("--write-config").arg(&path);
     if let Some(binding) = binding {
         let file = root.path().join("explicit-binding.json");
         fs::write(&file, serde_json::to_vec(&binding).unwrap()).unwrap();
