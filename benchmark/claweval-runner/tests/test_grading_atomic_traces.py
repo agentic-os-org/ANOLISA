@@ -14,6 +14,7 @@
 
 """Grade persistence uses real files with a deterministic offline grader."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -568,3 +569,69 @@ def test_cli_loads_current_grader_source(
         assert trace.read_bytes() != original
     assert sys.pycache_prefix == prefix
     assert cache.read_bytes() == cached
+
+
+@pytest.mark.parametrize("change", ["edit", "remove", "appear", "during_load", "post_remove", "swap", "unchanged"])
+def test_batch_grader_revision(
+    grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    task = trace.parent / "alias" / "task.yaml"
+    task.parent.mkdir()
+    source = task.with_name("grader.py")
+    original = b"from claw_eval.graders.base import AbstractGrader\nclass Local(AbstractGrader): pass\n"
+    source.write_bytes(original)
+    expected = "missing" if change == "appear" else hashlib.sha256(original).hexdigest()
+    before = trace.read_bytes()
+    loads = []
+
+    class AbstractGrader:
+        def __init__(self) -> None:
+            loads.append(self.__class__.__module__)
+            self.grade = grader_module.get_grader().grade
+            if change == "during_load":
+                source.write_bytes(b"new")
+
+    base = ModuleType("claw_eval.graders.base")
+    base.AbstractGrader = AbstractGrader
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    if change == "post_remove":
+        open_path = Path.open
+
+        def remove_before_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path == source and loads:
+                source.unlink()
+            return open_path(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", remove_before_open)
+    if change == "swap":
+        loader = importlib.machinery.SourceFileLoader
+        read = loader.get_data
+
+        def swap(self: Any, path: str) -> bytes:
+            if Path(path) != source:
+                return read(self, path)
+            try:
+                source.write_bytes(b"raise AssertionError('unverified source executed')")
+                return read(self, path)
+            finally:
+                source.write_bytes(original)
+
+        monkeypatch.setattr(loader, "get_data", swap)
+    monkeypatch.setattr(sys, "argv", [
+        "grader", "--trace", str(trace), "--task-yaml", str(task),
+        "--expected-grader-sha256", expected,
+    ])
+    if change == "edit":
+        source.write_bytes(b"new")
+    if change == "remove":
+        source.unlink()
+    if change == "unchanged":
+        grader_module.main()
+        assert loads == ["task_grader_T001"]
+        assert trace.read_bytes() != before
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            grader_module.main()
+        assert stopped.value.code == getattr(os, "EX_TEMPFAIL", 75)
+        assert loads == (["task_grader_T001"] if change in ("during_load", "post_remove") else [])
+        assert trace.read_bytes() == before
