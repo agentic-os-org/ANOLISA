@@ -10,7 +10,9 @@ use std::time::Instant;
 
 use crate::engine::run_regex_rules_for_inputs;
 use crate::errors::CodeScanError;
-use crate::extractor::{extract_all_inline_code, extract_python_shell_commands};
+use crate::extractor::{
+    decode_python_escapes, extract_all_inline_code, extract_python_shell_commands,
+};
 use crate::findings::{Finding, Verdict, build_summary, compute_verdict, merge_findings};
 use crate::rules::{Language, load_rules};
 use crate::run_regex_rules;
@@ -234,6 +236,21 @@ fn scan_with_regex(
                 &mut findings,
                 run_regex_rules_for_inputs(&commands, &shell_rules, Language::Bash)?,
             );
+            // Python resolves escapes before the shell runs the command. The
+            // decoded spelling only adds rules the source spelling missed.
+            let decoded: Vec<String> = commands
+                .iter()
+                .filter_map(|command| decode_python_escapes(command))
+                .collect();
+            if !decoded.is_empty() {
+                let decoded: Vec<&str> = decoded.iter().map(String::as_str).collect();
+                let missed: Vec<Finding> =
+                    run_regex_rules_for_inputs(&decoded, &shell_rules, Language::Bash)?
+                        .into_iter()
+                        .filter(|found| findings.iter().all(|f| f.rule_id != found.rule_id))
+                        .collect();
+                merge_findings(&mut findings, missed);
+            }
         }
     }
     Ok(findings)
@@ -746,6 +763,31 @@ mod tests {
             ),
             (
                 "import os\nos.system('''rm -rf /''')",
+                "import os\nos.system(\"rm -rf /\")",
+                "shell-recursive-delete",
+            ),
+            (
+                "import os\nos.system(\"cat /etc/sha\\x64ow\")",
+                "import os\nos.system(\"cat /etc/shadow\")",
+                "shell-read-sensitive-file",
+            ),
+            (
+                "import os\nos.system(\"cat /etc/sha\\144ow\")",
+                "import os\nos.system(\"cat /etc/shadow\")",
+                "shell-read-sensitive-file",
+            ),
+            (
+                "import os\nos.system(\"cat /etc/sha\\u0064ow\")",
+                "import os\nos.system(\"cat /etc/shadow\")",
+                "shell-read-sensitive-file",
+            ),
+            (
+                "import os\nos.system('''cat /etc/sha\\x64ow''')",
+                "import os\nos.system(\"cat /etc/shadow\")",
+                "shell-read-sensitive-file",
+            ),
+            (
+                "import os\nos.system(\"rm\\x20-rf /\")",
                 "import os\nos.system(\"rm -rf /\")",
                 "shell-recursive-delete",
             ),

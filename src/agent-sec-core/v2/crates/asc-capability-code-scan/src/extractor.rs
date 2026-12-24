@@ -420,6 +420,80 @@ pub(crate) fn extract_python_shell_commands(code: &str) -> Vec<&str> {
     commands
 }
 
+/// Resolves the escapes Python applies to an unprefixed string literal, so a
+/// command spelled `"cat /etc/sha\x64ow"` is scanned as the `cat /etc/shadow`
+/// the shell receives. Returns `None` when decoding changes nothing. Invalid or
+/// unknown escapes (and `\N{...}`) keep their backslash, as Python does.
+pub(crate) fn decode_python_escapes(literal: &str) -> Option<String> {
+    if !literal.contains('\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(literal.len());
+    let mut chars = literal.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let Some(&next) = chars.peek().filter(|_| ch == '\\') else {
+            out.push(ch);
+            continue;
+        };
+        let decoded = match next {
+            '\\' | '\'' | '"' => Some(next),
+            'a' => Some('\x07'),
+            'b' => Some('\x08'),
+            'f' => Some('\x0c'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'v' => Some('\x0b'),
+            '\n' | '\r' => {
+                chars.next();
+                if next == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                continue;
+            }
+            '0'..='7' => {
+                let mut value = 0;
+                for _ in 0..3 {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else {
+                        break;
+                    };
+                    value = value * 8 + digit;
+                    chars.next();
+                }
+                out.push(char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER));
+                continue;
+            }
+            'x' | 'u' | 'U' => {
+                let width = match next {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let digits: String = chars.clone().skip(1).take(width).collect();
+                let hex = (digits.len() == width && digits.chars().all(|c| c.is_ascii_hexdigit()))
+                    .then(|| u32::from_str_radix(&digits, 16).ok())
+                    .flatten()
+                    .and_then(char::from_u32);
+                if let Some(c) = hex {
+                    chars.nth(width);
+                    out.push(c);
+                    continue;
+                }
+                None
+            }
+            _ => None,
+        };
+        match decoded {
+            Some(c) => {
+                chars.next();
+                out.push(c);
+            }
+            None => out.push('\\'),
+        }
+    }
+    (out != literal).then_some(out)
+}
+
 /// Interpreters whose inline code is Bash.
 const SHELL_INTERPRETERS: &[&str] = &["bash", "sh", "zsh"];
 
@@ -746,6 +820,15 @@ mod tests {
         ] {
             assert!(extract_python_shell_commands(code).is_empty(), "{code}");
         }
+    }
+
+    #[test]
+    fn python_escape_decoding_keeps_invalid_escapes() {
+        assert_eq!(
+            decode_python_escapes(r"a\x2fb\101\u0043\N{DASH}\q\x4"),
+            Some(r"a/bAC\N{DASH}\q\x4".to_owned())
+        );
+        assert_eq!(decode_python_escapes(r"cat \d"), None);
     }
 
     #[test]
