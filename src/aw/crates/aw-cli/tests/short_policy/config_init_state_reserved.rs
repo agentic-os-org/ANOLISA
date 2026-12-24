@@ -31,8 +31,8 @@ fn fixture() -> tempfile::TempDir {
     root
 }
 
-fn aw(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_aw"));
+fn isolated_aw(root: &Path) -> Command {
+    let mut command = super::aw();
     command
         .current_dir(root)
         .env_clear()
@@ -44,7 +44,7 @@ fn aw(root: &Path) -> Command {
 }
 
 fn init(root: &Path, config: &Path, short: bool) -> Command {
-    let mut command = aw(root);
+    let mut command = isolated_aw(root);
     command
         .args(["config", "init", "--prefix"])
         .arg(root.join("prefix"))
@@ -236,7 +236,7 @@ struct ServiceGuard<'a> {
 impl<'a> ServiceGuard<'a> {
     fn launch(root: &'a Path, config: &Path) -> Self {
         // Stop by socket even if a regression makes the configuration unreadable.
-        let mut stop = aw(root);
+        let mut stop = isolated_aw(root);
         stop.args(["service", "stop", "--socket"])
             .arg(root.join("state/aw.sock"));
         let guard = Self {
@@ -244,13 +244,10 @@ impl<'a> ServiceGuard<'a> {
             stop: Some(stop),
         };
         run_bounded(
-            aw(root).args(["run", "--config"]).arg(config).args([
-                "--agent",
-                "qoder",
-                "--",
-                "--scenario",
-                "no-hooks",
-            ]),
+            isolated_aw(root)
+                .args(["run", "--config"])
+                .arg(config)
+                .args(["--agent", "qoder", "--", "--scenario", "no-hooks"]),
             TIMEOUT,
         )
         .unwrap();
@@ -337,7 +334,7 @@ fn on_demand_service_preserves_settings_in_state() {
         if let Some(bytes) = original_binding {
             assert_eq!(fs::read(binding).unwrap(), bytes);
         }
-        let validate = aw(root.path())
+        let validate = isolated_aw(root.path())
             .args(["config", "validate", "--config"])
             .arg(&config)
             .output()

@@ -1,6 +1,4 @@
-#[allow(dead_code)]
-mod common;
-
+use super::{aw, common, FULL};
 use aw_config::{Deployment, ShortPolicy};
 use aw_service::{Binding, LifecyclePhase, Operation};
 use common::{Fixture, Running, TIMEOUT};
@@ -10,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
 
-const FULL: &[u8] = include_bytes!("../../../tests/fixtures/aw.v1alpha2.yaml");
 const EMPTY: &[u8] = b"apiVersion: aw/v1alpha2\nproviders: {}\n";
 
 fn call(service: &Running, operation: Operation) -> Value {
@@ -50,8 +47,8 @@ fn write_files(fixture: &Fixture, adapter: &str) -> (PathBuf, PathBuf) {
         "apiVersion":"aw-deployment/v1alpha1",
         "configuration":configuration,
         "capabilities":{
-            "sec-core":serde_json::from_str::<Value>(include_str!("../../../../../providers/agent-sec-core/capabilities.json")).unwrap(),
-            "tokenless":serde_json::from_str::<Value>(include_str!("../../../../../providers/tokenless/capabilities.json")).unwrap()
+            "sec-core":serde_json::from_str::<Value>(include_str!("../../../../../../providers/agent-sec-core/capabilities.json")).unwrap(),
+            "tokenless":serde_json::from_str::<Value>(include_str!("../../../../../../providers/tokenless/capabilities.json")).unwrap()
         }
     });
     fs::write(&binding, serde_json::to_vec(&deployment).unwrap()).unwrap();
@@ -124,22 +121,21 @@ fn revision(service: &Running, binding: &Binding) -> String {
 }
 
 fn update(service: &Running, policy: &Path, binding: &Path, expected: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_aw"))
-        .args([
-            "update",
-            "--socket",
-            service.socket.to_str().unwrap(),
-            "--agent",
-            "target",
-            "--policy",
-            policy.to_str().unwrap(),
-            "--binding",
-            binding.to_str().unwrap(),
-            "--expected-revision",
-            expected,
-        ])
-        .output()
-        .unwrap()
+    aw().args([
+        "update",
+        "--socket",
+        service.socket.to_str().unwrap(),
+        "--agent",
+        "target",
+        "--policy",
+        policy.to_str().unwrap(),
+        "--binding",
+        binding.to_str().unwrap(),
+        "--expected-revision",
+        expected,
+    ])
+    .output()
+    .unwrap()
 }
 
 #[test]

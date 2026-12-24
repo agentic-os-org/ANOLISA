@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -315,7 +315,7 @@ fn hook(
     let input = json!({"hook_event_name":name,"cwd":dir.path(),"session_id":"session",
         "tool_name":"Bash","tool_input":{},"tool_use_id":"call","request_set_id":"turn",
         "prompt":"test","extra":{"tool_call_id":"call","api_request_id":"request","result":"original"}});
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aw"))
+    let mut child = super::aw()
         .args([
             "hook",
             "--adapter",

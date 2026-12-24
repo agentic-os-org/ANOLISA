@@ -1,5 +1,4 @@
 //! Real HTTP fixtures exercise optional read-only queries without AgentSight or eBPF.
-#![cfg(target_os = "linux")]
 
 use aw_service::agentsight::{Client, Error, Limits, Outcome, MAX_STEPS};
 use serde_json::{json, Value};

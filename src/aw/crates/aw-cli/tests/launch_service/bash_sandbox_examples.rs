@@ -1,17 +1,16 @@
 //! Bash sandbox examples compile only for capable entrypoints.
 
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::fs;
 
 fn invoke(root: &std::path::Path, document: &Value, profile: &str) -> std::process::Output {
     let config = root.join("aw.json");
-    fs::write(&config, serde_json::to_vec(document).unwrap()).unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    super::write_config(&config, document);
     let target = document["spec"]["agents"]
         .as_object()
         .and_then(|agents| agents.keys().next())
         .expect("configured agent target");
-    Command::new(env!("CARGO_BIN_EXE_aw"))
+    super::aw()
         .args(["config", "descriptor", "--config"])
         .arg(config)
         .args(["--agent", target, "--profile", profile])
@@ -21,8 +20,7 @@ fn invoke(root: &std::path::Path, document: &Value, profile: &str) -> std::proce
 
 #[test]
 fn bash_sandbox_examples_compile_only_for_capable_entrypoints() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = super::private_dir();
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../providers/agent-sec-core/examples");
     let validator = aw_config::Validator::new().unwrap();

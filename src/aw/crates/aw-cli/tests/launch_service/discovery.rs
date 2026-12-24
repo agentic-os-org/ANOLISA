@@ -1,10 +1,9 @@
 //! Public command discovery is generated without reading configuration or runtime state.
-#![cfg(target_os = "linux")]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn invoke(arguments: &[&str], directory: &std::path::Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_aw"))
+    super::aw()
         .args(arguments)
         .current_dir(directory)
         .env("XDG_RUNTIME_DIR", directory.join("absent-runtime"))
@@ -196,7 +195,7 @@ fn discovery_rejects_unsupported_options_and_shells_before_work() {
 #[test]
 fn closed_stdout_fails_without_a_generator_panic() {
     for arguments in [vec!["completion", "bash"], vec!["commands", "--json"]] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_aw"))
+        let mut child = super::aw()
             .args(arguments)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

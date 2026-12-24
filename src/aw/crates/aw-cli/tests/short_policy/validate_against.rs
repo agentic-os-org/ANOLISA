@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{pipe, Write};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -34,9 +34,8 @@ fn report(command: &mut Command, exit: i32) -> Value {
 }
 
 fn initialize() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = super::private_dir();
     let root = dir.path();
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     for name in ["base.yaml", "cand.yaml"] {
         run(
             config(root, "init")
@@ -70,16 +69,6 @@ fn edit_binding(path: &Path, edit: impl FnOnce(&mut Value)) {
     let mut binding: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     edit(&mut binding);
     fs::write(path, binding.to_string()).unwrap();
-}
-
-fn add_hook(root: &Path) {
-    let path = root.join("cand.yaml");
-    let policy = fs::read_to_string(&path).unwrap();
-    let hook = r#"hooks:
-  tool.after:
-    - {id: audit, command: [/bin/false], effect: observe, tools: ["*"], mode: best_effort}
-"#;
-    fs::write(path, format!("{policy}\n{hook}")).unwrap();
 }
 
 fn change_argv(root: &Path) {
@@ -160,7 +149,7 @@ fn custom_candidate_binding_allows_a_policy_only_edit() {
     let dir = initialize();
     let root = dir.path();
     fs::rename(root.join("cand.deployment.json"), root.join("custom.json")).unwrap();
-    add_hook(root);
+    super::add_observer(&root.join("cand.yaml"));
     let output = run(&mut compare(root, "custom.json", "base.yaml"), 0);
     assert_eq!(
         output.stdout,
@@ -359,7 +348,7 @@ fn expanded_snapshot_accepts_a_hook_and_rejects_an_argv_change() {
         0,
     );
     fs::remove_file(root.join("base.deployment.json")).unwrap();
-    add_hook(root);
+    super::add_observer(&root.join("cand.yaml"));
     assert_revisions(root, "cand.deployment.json", snapshot);
 
     fs::copy(root.join("base.yaml"), root.join("cand.yaml")).unwrap();

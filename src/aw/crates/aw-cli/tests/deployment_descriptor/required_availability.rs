@@ -1,40 +1,23 @@
 //! Event availability is independent of an optional step's effect.
 
+use super::{base_configuration, descriptor_command, private_dir, write_private};
 use aw_core::descriptor::{compile, Availability, DescriptorError};
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::path::Path;
 
 const OPENCLAW: &str = "openclaw-exec-approvals";
 
 fn document(root: &Path) -> Value {
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut doc = aw_config::Validator::new()
-        .unwrap()
-        .parse(include_bytes!("../../aw-config/examples/aw.minimal.yaml"))
-        .unwrap()
-        .as_value()
-        .clone();
-    doc["spec"]["daemon"]["state_dir"] = json!(root.join("state"));
+    let mut doc = base_configuration(root);
     doc["spec"]["agents"] = json!({
         "openclaw":{"adapter":"openclaw","argv":["/absent/agent"]},
         "pi":{"adapter":"pi","argv":["/absent/agent"]}
     });
-    doc["spec"]["events"] = json!({});
     doc
 }
 
-fn write(path: &Path, bytes: &[u8]) {
-    fs::write(path, bytes).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-}
-
 fn descriptor(path: &Path, target: &str, profile: &str) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_aw"))
-        .args(["config", "descriptor", "--config"])
-        .arg(path)
-        .args(["--agent", target, "--profile", profile])
-        .output()
-        .unwrap();
+    let output = descriptor_command(path, target, profile).output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -45,7 +28,7 @@ fn descriptor(path: &Path, target: &str, profile: &str) -> Value {
 
 #[test]
 fn descriptor_preserves_required_availability_with_a_best_effort_step() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_dir();
     let path = root.path().join("aw.json");
     let mut doc = document(root.path());
     doc["spec"]["providers"]["audit"] = json!({
@@ -59,7 +42,7 @@ fn descriptor_preserves_required_availability_with_a_best_effort_step() {
     doc["spec"]["events"]["tool.before"] = json!({
         "enabled":true,"required":false,"steps":[audit]
     });
-    write(&path, &serde_json::to_vec(&doc).unwrap());
+    write_private(&path, serde_json::to_vec(&doc).unwrap());
     assert_eq!(
         descriptor(&path, "openclaw", OPENCLAW)["availability"],
         "native_fallback"
@@ -67,7 +50,7 @@ fn descriptor_preserves_required_availability_with_a_best_effort_step() {
 
     let check_required = |doc: &Value| {
         let bytes = serde_json::to_vec(doc).unwrap();
-        write(&path, &bytes);
+        write_private(&path, &bytes);
         assert_eq!(
             descriptor(&path, "openclaw", OPENCLAW)["availability"],
             "required"
@@ -104,16 +87,16 @@ fn descriptor_preserves_required_availability_with_a_best_effort_step() {
 
 #[test]
 fn mixed_short_policy_selects_availability_per_target() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_dir();
     let binding = json!({
         "apiVersion":"aw-deployment/v1alpha1","configuration":document(root.path()),"capabilities":{}
     });
-    write(
+    write_private(
         &root.path().join("aw.deployment.json"),
-        &serde_json::to_vec(&binding).unwrap(),
+        serde_json::to_vec(&binding).unwrap(),
     );
     let path = root.path().join("aw.yaml");
-    write(
+    write_private(
         &path,
         br#"apiVersion: aw/v1alpha2
 providers: {}
@@ -132,7 +115,7 @@ hooks:
 
 #[test]
 fn codex_gateway_requires_final_input_for_an_applicable_enforce_step() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_dir();
     let mut doc = document(root.path());
     doc["spec"]["agents"]["codex"] = json!({
         "adapter":"codex","argv":["/bin/codex","app-server","-c","model_provider=\"gateway\""]

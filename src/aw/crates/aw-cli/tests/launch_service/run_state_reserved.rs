@@ -1,5 +1,4 @@
 //! Launch must preserve configuration and deployment files in service-owned locations.
-#![cfg(target_os = "linux")]
 
 use aw_service::{launch_service::config_revision, Client, Operation};
 use std::{
@@ -17,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const AW: &str = env!("CARGO_BIN_EXE_aw");
+use super::AW;
 
 struct Fixture {
     root: tempfile::TempDir,

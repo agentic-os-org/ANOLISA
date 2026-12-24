@@ -1,8 +1,8 @@
 //! Pinned instrumentation profiles exercise the same CLI and SDK startup as consumers.
 
-#[allow(dead_code)]
-#[path = "launcher/support.rs"]
-mod support;
+use super::{aw, private_dir, support, write_config, AW};
+
+const MINIMAL: &[u8] = include_bytes!("../../../aw-config/examples/aw.minimal.yaml");
 
 #[test]
 fn builtin_profile_launch_and_cooperative_control() {
@@ -33,7 +33,7 @@ fn exercise_profile_launch(script: &str, custom: bool) {
                 .join("tests/fixtures/launcher")
                 .join(script),
         )
-        .arg(env!("CARGO_BIN_EXE_aw"));
+        .arg(AW);
     if custom {
         command.arg("custom");
     }
@@ -53,11 +53,7 @@ fn builtin_projection_drives_descriptor_and_shadow_preflight() {
 
     let temp = tempfile::tempdir().unwrap();
     let validator = aw_config::Validator::new().unwrap();
-    let mut value = validator
-        .parse(include_bytes!("../../aw-config/examples/aw.minimal.yaml"))
-        .unwrap()
-        .as_value()
-        .clone();
+    let mut value = validator.parse(MINIMAL).unwrap().as_value().clone();
     value["spec"]["daemon"]["state_dir"] = json!(temp.path());
     value["spec"]["events"] = json!({"tool.before":{"enabled":true,"required":true,"steps":[]}});
     value["spec"]["agents"] = json!({"app":{
@@ -97,21 +93,18 @@ fn builtin_projection_drives_descriptor_and_shadow_preflight() {
 #[test]
 fn generic_application_descriptor_retains_the_public_sdk_identity() {
     use serde_json::json;
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
-    let root = tempfile::tempdir().unwrap();
-    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = private_dir();
     let config_path = root.path().join("aw.json");
     let mut value = aw_config::Validator::new()
         .unwrap()
-        .parse(include_bytes!("../../aw-config/examples/aw.minimal.yaml"))
+        .parse(MINIMAL)
         .unwrap()
         .as_value()
         .clone();
     value["spec"]["agents"] = json!({"app": {"adapter": "sdk", "argv": ["python3"]}});
-    fs::write(&config_path, serde_json::to_vec(&value).unwrap()).unwrap();
-    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+    write_config(&config_path, &value);
+    let output = aw()
         .env("XDG_RUNTIME_DIR", root.path())
         .args(["config", "descriptor", "--config"])
         .arg(config_path)
@@ -135,14 +128,13 @@ fn generic_application_descriptor_retains_the_public_sdk_identity() {
 fn mcp_descriptors_bind_the_client_runtime_and_both_tool_hooks() {
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    use std::{fs, os::unix::fs::PermissionsExt};
 
-    let root = tempfile::tempdir().unwrap();
-    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = private_dir();
     let path = root.path().join("aw.json");
     let mut config = aw_config::Validator::new()
         .unwrap()
-        .parse(include_bytes!("../../aw-config/examples/aw.minimal.yaml"))
+        .parse(MINIMAL)
         .unwrap()
         .as_value()
         .clone();
@@ -153,9 +145,8 @@ fn mcp_descriptors_bind_the_client_runtime_and_both_tool_hooks() {
         config["spec"]["agents"] = json!({"app": {
             "adapter":"sdk", "argv":[command], "sdk":{"profiles":[id]}
         }});
-        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+        write_config(&path, &config);
+        let output = aw()
             .env("XDG_RUNTIME_DIR", root.path())
             .args(["instance", "setup", "--config"])
             .arg(&path)
