@@ -353,6 +353,79 @@ def _sanitize_link_title(title: str) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", " ", title)
 
 
+# Tags whose markdownify converters emit block-level newlines around content.
+_BLOCK_TAGS = frozenset((
+    "article", "blockquote", "caption", "dd", "div", "dl", "dt",
+    "figcaption", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li",
+    "ol", "p", "pre", "section", "table", "ul",
+))
+
+
+def _is_text_node(node: Any) -> bool:
+    """Return True for real text, excluding comments and doctypes."""
+    return isinstance(node, str) and type(node).__name__ in ("str", "NavigableString")
+
+
+def _has_source(tag: Any) -> bool:
+    """Return True when a media tag points at a non-empty source."""
+    value = tag.get("src")
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_empty_inline(node: Any) -> bool:
+    """Return True when a node renders no visible content."""
+    if _is_text_node(node):
+        return not node.strip()
+    name = getattr(node, "name", None)
+    if name is None:
+        return True
+    if name == "br":
+        return True
+    if name == "img":
+        return not _has_source(node)
+    if name == "video":
+        return not _has_source(node) and not any(
+            _has_source(source) for source in node.find_all("source")
+        )
+    if node.get_text(strip=True):
+        return False
+    for image in node.find_all("img"):
+        if _has_source(image):
+            return False
+    for video in node.find_all("video"):
+        if _has_source(video) or any(
+            _has_source(source) for source in video.find_all("source")
+        ):
+            return False
+    return True
+
+
+def _next_content_sibling(tag: Any) -> Any:
+    """Return the first sibling after tag that renders visible content."""
+    parent = getattr(tag, "parent", None)
+    if parent is None:
+        return None
+    siblings = list(parent.children)
+    for index, child in enumerate(siblings):
+        if child is not tag:
+            continue
+        for sibling in siblings[index + 1:]:
+            if _is_empty_inline(sibling):
+                continue
+            return sibling
+        return None
+    return None
+
+
+def _is_inline_content(node: Any) -> bool:
+    """Return True when node is inline text or an inline element."""
+    if node is None:
+        return False
+    if _is_text_node(node):
+        return True
+    return getattr(node, "name", None) not in _BLOCK_TAGS
+
+
 def _convert_guide(html: str) -> str:
     """Preserve table markup and choose code fences before HTML boundaries are lost."""
     _load_crawl_dependencies()
@@ -366,9 +439,11 @@ def _convert_guide(html: str) -> str:
     table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
     has_scripts = "<sup" in html or "<sub" in html
+    has_lists = "<ul" in html or "<ol" in html
     if (
         "<pre" not in html and "<code" not in html
         and not has_labels and not table_markup and not has_scripts
+        and not has_lists
     ):
         return markdownify.markdownify(html, **options)
 
@@ -459,6 +534,19 @@ def _convert_guide(html: str) -> str:
                 # A pipe in the newly retained URL or title must not split the row.
                 return image.replace("|", r"\|")
             return super().convert_img(el, text, *args, **kwargs)
+
+        def convert_list(self, el: Any, text: str, parent_tags: Any) -> str:
+            # A nested list ends with a bare newline, so inline siblings after
+            # it would otherwise continue the last nested item.
+            result = super().convert_list(el, text, parent_tags)
+            if "li" in parent_tags and _is_inline_content(
+                _next_content_sibling(el)
+            ):
+                return result + "\n\n"
+            return result
+
+        convert_ul = convert_list
+        convert_ol = convert_list
 
         def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             return super().convert_td(el, _escape_cell_pipes(text), *args, **kwargs)

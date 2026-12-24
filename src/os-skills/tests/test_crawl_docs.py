@@ -413,6 +413,175 @@ class CrawlDocsDestinationTests(unittest.TestCase):
         self.assertEqual(body.find("img").get("alt"), "First diagram")
 
 
+class CrawlDocsListSiblingHelperTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crawl_docs = _load_crawl_docs()
+
+    def test_next_content_sibling_returns_text_and_tags(self) -> None:
+        body = _simple_soup("<li>a<ul><li>b</li></ul>tail</li>")
+        nested = body.find("ul")
+        self.assertEqual(self.crawl_docs._next_content_sibling(nested), "tail")
+        self.assertTrue(
+            self.crawl_docs._is_inline_content(
+                self.crawl_docs._next_content_sibling(nested)
+            )
+        )
+
+        body = _simple_soup("<li>a<ul><li>b</li></ul>  \n<p>tail</p></li>")
+        nested = body.find("ul")
+        sibling = self.crawl_docs._next_content_sibling(nested)
+        self.assertEqual(getattr(sibling, "name", None), "p")
+        self.assertFalse(self.crawl_docs._is_inline_content(sibling))
+
+    def test_next_content_sibling_ignores_blank_text_and_end(self) -> None:
+        body = _simple_soup("<li>a<ul><li>b</li></ul>  \n</li>")
+        self.assertIsNone(
+            self.crawl_docs._next_content_sibling(body.find("ul"))
+        )
+        orphan = _SimpleTag("ul", {})
+        self.assertIsNone(self.crawl_docs._next_content_sibling(orphan))
+
+    def test_is_inline_content_classifies_nodes(self) -> None:
+        for name in ("a", "code", "strong", "span", "img", "br", "em", "kbd"):
+            with self.subTest(inline=name):
+                self.assertTrue(
+                    self.crawl_docs._is_inline_content(_SimpleTag(name, {}))
+                )
+        for name in (
+            "p", "div", "ul", "ol", "pre", "table", "blockquote",
+            "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li",
+            "dl", "dt", "dd", "figcaption", "article", "section", "caption",
+        ):
+            with self.subTest(block=name):
+                self.assertFalse(
+                    self.crawl_docs._is_inline_content(_SimpleTag(name, {}))
+                )
+        self.assertTrue(self.crawl_docs._is_inline_content("tail"))
+        self.assertFalse(self.crawl_docs._is_inline_content(None))
+
+    def test_is_text_node_excludes_comment_subclasses(self) -> None:
+        class Comment(str):
+            pass
+
+        self.assertTrue(self.crawl_docs._is_text_node("tail"))
+        self.assertFalse(self.crawl_docs._is_text_node(Comment(" note ")))
+        self.assertFalse(self.crawl_docs._is_text_node(_SimpleTag("p", {})))
+
+    def test_is_empty_inline_classifies_nodes(self) -> None:
+        crawler = self.crawl_docs
+        self.assertTrue(crawler._is_empty_inline("  \n"))
+        self.assertFalse(crawler._is_empty_inline("tail"))
+        self.assertTrue(crawler._is_empty_inline(_SimpleTag("span", {})))
+        self.assertTrue(crawler._is_empty_inline(_SimpleTag("br", {})))
+        self.assertTrue(crawler._is_empty_inline(_SimpleTag("img", {})))
+        self.assertFalse(
+            crawler._is_empty_inline(_SimpleTag("img", {"src": "/x.png"}))
+        )
+        self.assertTrue(crawler._is_empty_inline(_SimpleTag("video", {})))
+        self.assertFalse(
+            crawler._is_empty_inline(_SimpleTag("video", {"src": "/v.mp4"}))
+        )
+        span = _SimpleTag("span", {})
+        span.children.append("tail")
+        self.assertFalse(crawler._is_empty_inline(span))
+        span = _SimpleTag("span", {})
+        span.children.append(_SimpleTag("img", {"src": "/x.png"}))
+        self.assertFalse(crawler._is_empty_inline(span))
+        span = _SimpleTag("span", {})
+        span.children.append(_SimpleTag("img", {}))
+        self.assertTrue(crawler._is_empty_inline(span))
+        video = _SimpleTag("video", {})
+        video.children.append(_SimpleTag("source", {"src": "/v.mp4"}))
+        self.assertFalse(crawler._is_empty_inline(video))
+
+        class Comment(str):
+            pass
+
+        self.assertTrue(crawler._is_empty_inline(Comment(" note ")))
+
+    def test_next_content_sibling_skips_empty_inline_nodes(self) -> None:
+        body = _simple_soup("<li>a<ul><li>b</li></ul><span></span>tail</li>")
+        self.assertEqual(
+            self.crawl_docs._next_content_sibling(body.find("ul")), "tail"
+        )
+        for markup in (
+            "<li>a<ul><li>b</li></ul><span></span><ul><li>c</li></ul></li>",
+            "<li>a<ul><li>b</li></ul><br><ul><li>c</li></ul></li>",
+            '<li>a<ul><li>b</li></ul><a id="x"></a><ul><li>c</li></ul></li>',
+        ):
+            with self.subTest(markup=markup):
+                body = _simple_soup(markup)
+                sibling = self.crawl_docs._next_content_sibling(body.find("ul"))
+                self.assertEqual(getattr(sibling, "name", None), "ul")
+
+    def test_convert_list_separates_inline_siblings_with_stub_converter(self) -> None:
+        crawler = self.crawl_docs
+
+        class StubConverter:
+            def __init__(self, **options):
+                self.options = options
+
+            def convert(self, html):
+                root = _simple_soup(html)
+                nested = next(
+                    (
+                        el
+                        for el in root.find_all("ul") + root.find_all("ol")
+                        if getattr(el.parent, "name", None) == "li"
+                    ),
+                    None,
+                )
+                if nested is None:
+                    raise AssertionError("nested list not found")
+                return self.convert_ul(nested, "- b\n", {"li"})
+
+            def convert_list(self, el, text, parent_tags):
+                return "\n" + text.rstrip()
+
+        fake = types.SimpleNamespace(
+            MarkdownConverter=StubConverter,
+            markdownify=lambda html, **kwargs: "fast",
+        )
+        cases = (
+            ("<ul><li>a<ul><li>b</li></ul>tail</li></ul>", "\n- b\n\n"),
+            (
+                "<ul><li>a<ul><li>b</li></ul><span></span>"
+                "<ul><li>c</li></ul></li></ul>",
+                "\n- b",
+            ),
+            ("<ul><li>a<ul><li>b</li></ul><p>tail</p></li></ul>", "\n- b"),
+            ("<ul><li>a<ul><li>b</li></ul></li></ul>", "\n- b"),
+        )
+        with mock.patch.object(crawler, "markdownify", fake):
+            for html, expected in cases:
+                with self.subTest(html=html):
+                    self.assertEqual(crawler._convert_guide(html), expected)
+
+    def test_convert_guide_routes_list_pages_through_converter(self) -> None:
+        crawler = self.crawl_docs
+        calls = []
+
+        class StubConverter:
+            def __init__(self, **options):
+                self.options = options
+
+            def convert(self, html):
+                calls.append(("converter", html))
+                return "converted"
+
+        fake = types.SimpleNamespace(
+            MarkdownConverter=StubConverter,
+            markdownify=lambda html, **kwargs: calls.append(("fast", html)) or "fast",
+        )
+        with mock.patch.object(crawler, "markdownify", fake):
+            self.assertEqual(
+                crawler._convert_guide("<ul><li>a</li></ul>"), "converted"
+            )
+            self.assertEqual(crawler._convert_guide("<p>plain</p>"), "fast")
+        self.assertEqual([kind for kind, _ in calls], ["converter", "fast"])
+
+
 class CrawlDocsHttpErrorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
