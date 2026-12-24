@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import sys
 import tempfile
 import subprocess
@@ -77,6 +78,29 @@ def _abspath_path(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
 
 
+_JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or a Windows NTFS directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None:
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return False
+        return False
+    if os.name == "nt":
+        try:
+            return getattr(os.lstat(path), "st_reparse_tag", 0) == _JUNCTION_REPARSE_TAG
+        except OSError:
+            return False
+    return False
+
+
 ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT")
 
 
@@ -111,7 +135,7 @@ def _configure_stdio_utf8() -> None:
 
 def get_crawl_time(filepath: Path) -> datetime | None:
     """从文件中提取爬取时间，并转换成 UTC。"""
-    if filepath.is_symlink() or not filepath.is_file():
+    if _is_link_or_junction(filepath) or not filepath.is_file():
         return None
     try:
         header_lines: list[str] = []
@@ -183,6 +207,8 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
     try:
         if directory.is_symlink():
             return None, "目录不能是符号链接"
+        if _is_link_or_junction(directory):
+            return None, "目录不能是联接点"
         if not directory.exists():
             return None, "目录不存在"
         if not directory.is_dir():
@@ -195,6 +221,8 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
             return None, f"无法访问目录（{list_err}）"
         if any(entry.is_symlink() for entry in entries):
             return None, "存在符号链接文档"
+        if any(_is_link_or_junction(entry) for entry in entries):
+            return None, "存在联接点文档"
 
         md_files = [entry for entry in entries if entry.is_file()]
     except OSError as e:
@@ -268,10 +296,10 @@ def _cache_path_candidates(cache_dir: Path, base_dir: Path) -> list[Path]:
 
 
 def _inspect_cache_symlink_path(cache_dir: Path, base_dir: Path) -> Tuple[bool, Optional[OSError]]:
-    """Return (True, exc_or_None) if cache_dir or any managed parent is a symlink or unreadable."""
+    """Return (True, exc_or_None) if cache_dir or any managed parent is a link or unreadable."""
     for path in _cache_path_candidates(cache_dir, base_dir):
         try:
-            if path.is_symlink():
+            if _is_link_or_junction(path):
                 return True, None
         except OSError as exc:
             return True, exc
@@ -279,14 +307,14 @@ def _inspect_cache_symlink_path(cache_dir: Path, base_dir: Path) -> Tuple[bool, 
 
 
 def _has_symlink_cache_path(cache_dir: Path, base_dir: Path) -> bool:
-    """Return True if cache_dir or any managed parent is a symlink or inaccessible."""
+    """Return True if cache_dir or any managed parent is a link or inaccessible."""
     return _inspect_cache_symlink_path(cache_dir, base_dir)[0]
 
 
 def _has_non_dir_cache_path(cache_dir: Path, base_dir: Path) -> bool:
     """Return True if cache_dir or any managed ancestor exists as a non-directory."""
     return any(
-        not path.is_symlink() and path.exists() and not path.is_dir()
+        not _is_link_or_junction(path) and path.exists() and not path.is_dir()
         for path in _cache_path_candidates(cache_dir, base_dir)
     )
 
@@ -307,11 +335,11 @@ def check_venv() -> bool:
     venv_python = get_venv_python()
     try:
         if (
-            VENV_DIR.parent.is_symlink()
+            _is_link_or_junction(VENV_DIR.parent)
             or not VENV_DIR.parent.is_dir()
-            or VENV_DIR.is_symlink()
+            or _is_link_or_junction(VENV_DIR)
             or not VENV_DIR.is_dir()
-            or venv_bin.is_symlink()
+            or _is_link_or_junction(venv_bin)
             or not venv_bin.is_dir()
             or not venv_python.exists()
             or not venv_python.is_file()
@@ -365,7 +393,12 @@ def ensure_venv() -> Path | None:
     
     setup_script = SCRIPT_DIR / "setup_env.py"
     
-    if setup_script.is_symlink() or not setup_script.is_file():
+    try:
+        setup_script_unsafe = _is_link_or_junction(setup_script) or not setup_script.is_file()
+    except OSError as exc:
+        print(f"[错误] 无法访问 setup_env.py: {setup_script} ({exc})")
+        return None
+    if setup_script_unsafe:
         print(f"[错误] setup_env.py 不可用或为符号链接: {setup_script}")
         return None
     
@@ -402,7 +435,7 @@ def _load_setup_env_module():
 
     setup_script = SCRIPT_DIR / "setup_env.py"
     try:
-        is_regular = not setup_script.is_symlink() and setup_script.is_file()
+        is_regular = not _is_link_or_junction(setup_script) and setup_script.is_file()
     except OSError as exc:
         raise RuntimeError(f"无法访问 setup_env.py: {setup_script} ({exc})") from exc
     if not is_regular:
@@ -440,7 +473,12 @@ def run_crawl(output_dir: Path) -> bool:
     
     crawl_script = SCRIPT_DIR / "crawl_docs.py"
     
-    if crawl_script.is_symlink() or not crawl_script.is_file():
+    try:
+        crawl_script_unsafe = _is_link_or_junction(crawl_script) or not crawl_script.is_file()
+    except OSError as exc:
+        print(f"[错误] 无法访问 crawl_docs.py: {crawl_script} ({exc})")
+        return False
+    if crawl_script_unsafe:
         print(f"[错误] crawl_docs.py 不可用或为符号链接: {crawl_script}")
         return False
     
@@ -544,12 +582,12 @@ def _has_readable_page_text(page: Path) -> bool:
 
 
 def _has_usable_static_fallback(directory: Path) -> bool:
-    """Require one readable page and reject symlinked directories or pages."""
+    """Require one readable page and reject linked directories or pages."""
     try:
-        if directory.is_symlink() or not directory.is_dir():
+        if _is_link_or_junction(directory) or not directory.is_dir():
             return False
         entries = list(directory.glob("*.md"))
-        if any(entry.is_symlink() for entry in entries):
+        if any(_is_link_or_junction(entry) for entry in entries):
             return False
         return any(_has_readable_page_text(entry) for entry in entries)
     except OSError:
@@ -564,10 +602,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # 1. 优先检查静态文档
     static_stat_err: Optional[OSError] = None
-    static_is_symlink, static_is_dir, static_exists = False, False, False
+    static_is_symlink, static_is_junction, static_is_dir, static_exists = False, False, False, False
     try:
         static_is_symlink = STATIC_DIR.is_symlink()
         if not static_is_symlink:
+            static_is_junction = _is_link_or_junction(STATIC_DIR)
+        if not static_is_symlink and not static_is_junction:
             static_is_dir = STATIC_DIR.is_dir()
             if not static_is_dir:
                 static_exists = STATIC_DIR.exists()
@@ -577,6 +617,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[警告] 无法访问静态文档目录: {STATIC_DIR} ({static_stat_err})")
     elif static_is_symlink:
         print(f"[警告] 静态文档路径不能是符号链接: {STATIC_DIR}")
+    elif static_is_junction:
+        print(f"[警告] 静态文档路径不能是联接点: {STATIC_DIR}")
     elif static_is_dir:
         fresh, msg = check_freshness(STATIC_DIR)
         

@@ -38,6 +38,7 @@ python3 <skill-dir>/scripts/check_docs.py
 - **并发更新串行化**: 多个进程同时初始化 `.venv` 或刷新同一缓存目录时会按目录锁串行执行并复用已完成的结果；等待超时时 `check_docs.py` 自动回退至静态文档，不破坏既有缓存
 - **锁描述符避让 stdio**: stdin/stdout/stderr 被关闭时 `os.open()` 可能把目录锁落在 fd 0/1/2；`check_docs.py` 在传给 `crawl_docs.py` 前用 `F_DUPFD` 把锁挪到 ≥3，避免子进程把目录当作 stdin 崩溃，或锁 fd 被 `capture_output` 管道覆盖后阻塞至超时
 - **路径锚定与锁辅助回退**: 调用 `setup_env.py` 或 `crawl_docs.py` 前会以不解析符号链接的绝对路径锚定相对 `HOME` 与输出目录，避免跨工作目录时目录锁继承失效或写入偏移；锁辅助模块缺失或不可读时自动回退至静态文档
+- **符号链接与联接点拒绝**: `check_docs.py` 在检查静态文档、缓存目录、虚拟环境及脚本路径时同时拒绝符号链接与 Windows NTFS 目录联接点（junction），与 `setup_env.py` 保持一致；命中时按既有优先级回退到静态文档或报错退出，不读取或写入链接目标
 - **HOME 空值锚定**: `check_docs.py` 与 `setup_env.py` 统一用 `_resolve_user_home()` 解析缓存根（`crawl_docs.py` 的默认输出目录仍由 `Path.home()` 决定，本改动未触及）：`HOME` 为空或未设时回退到当前用户的 passwd 家目录，相对 `HOME` 锚定为绝对路径并把解析结果传给子进程，避免空值被当作“当前工作目录”导致父进程与 `cwd=SCRIPT_DIR` 的子进程落在不同缓存/虚拟环境树
 - **输出目录参数校验**: 直接运行 `crawl_docs.py --output-dir <dir>` 时若传入空字符串、纯空白或包含 NUL (`\x00`) 字符，脚本会直接向 stderr 输出错误并返回退出码 `1`，不会静默回退默认缓存目录或在当前目录创建异常路径
 - **嵌套围栏保护**: Markdown 后处理识别块引用（`> `）与列表项（`- `/`1. `）内的围栏代码块，代码块内部不清理链接文字，闭合围栏后继续处理正文
