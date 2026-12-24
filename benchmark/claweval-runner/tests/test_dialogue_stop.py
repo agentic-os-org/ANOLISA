@@ -52,6 +52,9 @@ def message(role: str, text: str | list, second: int, reason: str | None = None)
         ("followup", "aborted", 2),
         ("followup", "error", 1),
         ("recovered", "error", 2),
+        ("initial", "length", 2),
+        ("followup", "length", 1),
+        ("recovered", "length", 2),
     ],
 )
 def test_failed_turn_stays_retryable_in_batch(

@@ -172,13 +172,17 @@ def dialogue_messages(path: str) -> Iterator[tuple[tuple[datetime, Decimal] | No
             yield _event_time(_session_timestamp(event)), event["message"]
 
 
+# A length stop can leave visible text even though the reply is incomplete.
+FAILED_STOP_REASONS = ("aborted", "error", "length")
+
+
 class FailedTurn(ValueError):
     """The current assistant turn ended before a reply was completed."""
 
 
 def failed_stop_reason(msg: dict) -> str | None:
     reason = msg.get("stopReason")
-    if msg.get("role") == "assistant" and reason in ("aborted", "error"):
+    if msg.get("role") == "assistant" and reason in FAILED_STOP_REASONS:
         return reason
     return None
 

@@ -719,13 +719,14 @@ def _completed_cli_result(result_path: str) -> dict[str, Any] | None:
 
     meta = reply.get("meta", {})
     reason = meta.get("stopReason")
-    if meta.get("aborted") is True or reason == "aborted":
-        _set_agent_error("cli_turn_aborted")
-        return None
     error = meta.get("error")
     kind = error.get("kind") if isinstance(error, dict) else None
-    if reason == "error" or (isinstance(kind, str) and kind.strip()):
-        _set_agent_error("cli_turn_error")
+    if meta.get("aborted") is True or reason == "aborted":
+        reason = "aborted"
+    elif isinstance(kind, str) and kind.strip():
+        reason = "error"
+    if reason in session_order.FAILED_STOP_REASONS:
+        _set_agent_error(f"cli_turn_{reason}")
         return None
     return reply
 
