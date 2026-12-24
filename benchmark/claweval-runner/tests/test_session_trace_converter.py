@@ -1062,3 +1062,132 @@ def test_undated_turns_use_one_order_for_reply_and_stop_reason(
             "Partial",
             "Recovered",
         ]
+
+
+def test_null_assistant_content_preserves_usage_and_later_answer(tmp_path: Path) -> None:
+    from ce_runner.session_trace_converter import _pairing_order, convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    events = [
+        {
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        },
+        {
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:02Z",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "usage": {"input": 120, "output": 30},
+            },
+        },
+        {
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:03Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "final answer"}],
+                "usage": {"input": 40, "output": 10},
+                "stopReason": "stop",
+            },
+        },
+    ]
+    # Direct callers may pass raw events with content: None before normalization.
+    assert len(list(_pairing_order(events))) == 3
+
+    session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    meta = convert_session_to_trace(
+        str(session), {"task_id": "T001", "tools": [], "services": []},
+        str(trace), preloaded_audit_data={},
+    )
+
+    assert meta["turns"] == 2
+    assert meta["input_tokens"] == 160
+    assert meta["output_tokens"] == 40
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assistant_rows = [
+        row for row in rows
+        if row.get("type") == "message" and row["message"]["role"] == "assistant"
+    ]
+    assert len(assistant_rows) == 2
+    assert assistant_rows[0]["message"]["content"] == []
+    assert assistant_rows[0]["usage"] == {"input_tokens": 120, "output_tokens": 30}
+    assert rows[-1]["type"] == "trace_end"
+    assert rows[-1]["final_text"] == "final answer"
+    assert rows[-1]["total_turns"] == 2
+    assert rows[-1]["total_tokens"] == 200
+
+
+@pytest.mark.parametrize("reason", ["aborted", "error"])
+def test_null_content_final_turn_reports_stop_reason_error(
+    tmp_path: Path, reason: str
+) -> None:
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text("existing-trace\n", encoding="utf-8")
+    events = [
+        {
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {"role": "user", "content": "run"},
+        },
+        {
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:02Z",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "usage": {"input": 50, "output": 0},
+                "stopReason": reason,
+            },
+        },
+    ]
+    session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=f"stopReason={reason}"):
+        convert_session_to_trace(
+            str(session), {"task_id": "T001", "tools": [], "services": []},
+            str(trace), preloaded_audit_data={},
+        )
+    assert trace.read_text(encoding="utf-8") == "existing-trace\n"
+
+
+@pytest.mark.parametrize("payload", [None, "bad", [], 123])
+@pytest.mark.parametrize("second", [3, None], ids=["dated", "undated"])
+def test_invalid_message_payload_is_rejected_and_preserves_saved_trace(
+    tmp_path: Path, payload: object, second: int | None
+) -> None:
+    from ce_runner.session_trace_converter import _pairing_order, convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    question = _turn("user", "Summarize", 1)
+    answer = _turn("assistant", "Earlier answer", 2, stopReason="stop")
+    session.write_text("\n".join(map(json.dumps, [question, answer])), encoding="utf-8")
+    convert_session_to_trace(
+        str(session), {"task_id": "T001", "tools": [], "services": []},
+        str(trace), preloaded_audit_data={},
+    )
+    saved = trace.read_bytes()
+
+    broken: dict[str, object] = {"type": "message", "message": payload}
+    if second is not None:
+        broken["timestamp"] = f"2026-01-01T00:00:{second:02d}Z"
+
+    with pytest.raises(ValueError, match="message payload"):
+        list(_pairing_order([question, answer, broken]))
+
+    session.write_text(
+        "\n".join(map(json.dumps, [question, answer, broken])), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="message payload"):
+        convert_session_to_trace(
+            str(session), {"task_id": "T001", "tools": [], "services": []},
+            str(trace), preloaded_audit_data={},
+        )
+    assert trace.read_bytes() == saved
