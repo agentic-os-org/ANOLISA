@@ -89,6 +89,7 @@ def session_totals(path: Path) -> dict:
     measured = 0
     in_sum = out_sum = total_sum = cache_r = cache_w = 0
     last_total = None
+    total_mismatch = False
     readable = True
 
     def records() -> Iterator[dict]:
@@ -131,6 +132,13 @@ def session_totals(path: Path) -> dict:
             for count in (input_tokens, output_tokens, total_tokens, cache_read, cache_write)
         ):
             measured += 1
+            # Cached tokens can follow provider-specific conventions. For
+            # uncached turns check each explicit total before errors cancel.
+            if (
+                "totalTokens" in u and not cache_read and not cache_write
+                and total_tokens != input_tokens + output_tokens
+            ):
+                total_mismatch = True
         in_sum += input_tokens or 0
         out_sum += output_tokens or 0
         total_sum += total_tokens or 0
@@ -146,6 +154,7 @@ def session_totals(path: Path) -> dict:
         "cache_read": cache_r,
         "cache_write": cache_w,
         "last_total": last_total,
+        "total_mismatch": total_mismatch,
     }
 
 
@@ -340,6 +349,7 @@ def main():
         "output_mismatch": 0,
         "assistants_mismatch": 0,
         "trace_end_mismatch": 0,
+        "session_total_mismatch": 0,
         "cache_nonzero": 0,
     }
 
@@ -380,6 +390,9 @@ def main():
             if srow["output"] != trow["output"]:
                 issues.append("output")
                 summary["output_mismatch"] += 1
+            if srow["total_mismatch"]:
+                issues.append("session_total")
+                summary["session_total_mismatch"] += 1
             end_counts = (
                 (trow["end_input"], trow["input"]),
                 (trow["end_output"], trow["output"]),
