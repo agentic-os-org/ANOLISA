@@ -62,16 +62,12 @@ def prepare_claude_wheel(
     claude_wheel_directory = directory / "wheel-claude"
     installed = directory / "installed"
     with (output / "wheel.log").open("w") as log:
-        subprocess.run(
-            ["uv", "build", "--wheel", "--python", sys.executable,
-             "--out-dir", str(wheel_directory), str(package)],
-            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
-        )
-        subprocess.run(
-            ["uv", "build", "--wheel", "--python", sys.executable,
-             "--out-dir", str(claude_wheel_directory), str(claude_package)],
-            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
-        )
+        for source, destination in ((package, wheel_directory), (claude_package, claude_wheel_directory)):
+            subprocess.run(
+                ["uv", "build", "--wheel", "--python", sys.executable,
+                 "--out-dir", str(destination), str(source)],
+                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
+            )
         (wheel,) = wheel_directory.glob("*.whl")
         (claude_wheel,) = claude_wheel_directory.glob("*.whl")
         subprocess.run(

@@ -58,20 +58,9 @@ fn native_gateway_updates_between_confirmed_runs() {
                 .starts_with("native-")),
         "normal Gateway exit must release its prepared assets"
     );
-    let starts = fs::read_dir(fixture.root.join("state/journal"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "jsonl")
-        })
-        .flat_map(|path| {
-            fs::read_to_string(path)
-                .unwrap()
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+    let starts = fixture
+        .journals()
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
         .map(|line| serde_json::from_str::<Value>(&line).unwrap())
         .filter(|record| {
             record["record"]["plan"]["executionEvent"]["data"]["name"] == "instance.started"

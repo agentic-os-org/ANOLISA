@@ -44,13 +44,22 @@ fn setup(fixture: &Fixture) -> Value {
     document
 }
 
+fn provider_document(fixture: &Fixture) -> Value {
+    let mut document = setup(fixture);
+    fixture.provider(&mut document);
+    document["spec"]["providers"]["policy"]["transport"]["argv"] = json!([
+        "/usr/bin/python3",
+        action(),
+        fixture.root,
+        "provider",
+        "policy"
+    ]);
+    document
+}
+
 fn launch(fixture: &Fixture) -> Command {
-    let mut command = fixture.command();
-    command
-        .args(["run", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qwenpaw"])
-        .env("QWENPAW_WORKING_DIR", fixture.root.join("home"));
+    let mut command = fixture.agent_command("run", "qwenpaw");
+    command.env("QWENPAW_WORKING_DIR", fixture.root.join("home"));
     command
 }
 
@@ -185,15 +194,7 @@ fn native_commands_keep_onion_order_literal_argv_and_profile() {
 #[test]
 fn provider_block_is_adopted_and_observed_after_without_a_tool() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    fixture.provider(&mut document);
-    document["spec"]["providers"]["policy"]["transport"]["argv"] = json!([
-        "/usr/bin/python3",
-        action(),
-        fixture.root,
-        "provider",
-        "policy"
-    ]);
+    let document = provider_document(&fixture);
     let service = Service::start(&fixture, &document);
     let mut command = launch(&fixture);
     command.env("FAKE_QWENPAW_DENY", "1");
@@ -489,15 +490,7 @@ fn independent_calls_keep_native_concurrency_and_separate_event_identity() {
 #[test]
 fn native_callback_environment_preserves_profile_changes_without_rebinding_provider() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    fixture.provider(&mut document);
-    document["spec"]["providers"]["policy"]["transport"]["argv"] = json!([
-        "/usr/bin/python3",
-        action(),
-        fixture.root,
-        "provider",
-        "policy"
-    ]);
+    let mut document = provider_document(&fixture);
     native(&fixture, &mut document, "tool.before", "environment");
     let service = Service::start(&fixture, &document);
     let mut command = launch(&fixture);

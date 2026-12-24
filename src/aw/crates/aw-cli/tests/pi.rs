@@ -17,10 +17,7 @@ mod submission;
 mod tool_scope;
 
 fn setup(fixture: &Fixture) -> Value {
-    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join("node"))
-        .find(|p| p.is_file())
-        .expect("Pi fixtures require Node.js >=22.19");
+    let node = Fixture::node();
     let application = fixture.root.join("app.mjs");
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi/synthetic.mjs"),
@@ -38,12 +35,7 @@ fn setup(fixture: &Fixture) -> Value {
     document
 }
 fn launch(fixture: &Fixture) -> Command {
-    let mut command = fixture.command();
-    command
-        .args(["run", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "pi"]);
-    command
+    fixture.agent_command("run", "pi")
 }
 fn policy(fixture: &Fixture, document: &mut Value, behavior: &str) {
     for (event, label) in [("tool.before", "before"), ("tool.after", "after")] {
@@ -51,6 +43,12 @@ fn policy(fixture: &Fixture, document: &mut Value, behavior: &str) {
         document["spec"]["events"][event] = json!({"enabled":true,"required":true,"steps":[{"id":label,"provider":label,"effects":if label=="before" {vec!["observe","block"]}else{vec!["observe"]},"on_error":if label=="before" {"block"}else{"report"}}]});
     }
 }
+fn start_policy(fixture: &Fixture, behavior: &str) -> Service {
+    let mut document = setup(fixture);
+    policy(fixture, &mut document, behavior);
+    Service::start(fixture, &document)
+}
+
 fn events(fixture: &Fixture) -> Vec<Value> {
     fs::read_to_string(fixture.root.join("policy-events.jsonl"))
         .unwrap()
@@ -160,9 +158,7 @@ export function createSession({{ sdk }}) {{
 #[test]
 fn foreground_factory_installs_both_hooks_and_releases_binding() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    policy(&fixture, &mut document, "normal");
-    let service = Service::start(&fixture, &document);
+    let service = start_policy(&fixture, "normal");
     assert_eq!(fixture.successful(launch(&fixture))["denied"], false);
     let events = events(&fixture);
     assert_eq!(events.len(), 2);
@@ -217,9 +213,7 @@ fn legacy_pi_observation_remains_supported() {
 fn policy_denial_and_native_mutation_skip_execution_and_after() {
     for variable in ["PI_DENY", "PI_MUTATE"] {
         let fixture = Fixture::new();
-        let mut document = setup(&fixture);
-        policy(&fixture, &mut document, "normal");
-        let service = Service::start(&fixture, &document);
+        let service = start_policy(&fixture, "normal");
         let mut command = launch(&fixture);
         command.env(variable, "1");
         assert_eq!(fixture.successful(command)["denied"], true);
@@ -233,9 +227,7 @@ fn policy_denial_and_native_mutation_skip_execution_and_after() {
 #[test]
 fn native_denial_keeps_precedence_and_never_invokes_aw() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    policy(&fixture, &mut document, "normal");
-    let service = Service::start(&fixture, &document);
+    let service = start_policy(&fixture, "normal");
     let mut command = launch(&fixture);
     command.env("PI_NATIVE_DENY", "1");
     assert_eq!(fixture.successful(command)["denied"], true);
@@ -246,9 +238,7 @@ fn native_denial_keeps_precedence_and_never_invokes_aw() {
 #[test]
 fn after_observes_native_replacement_and_error_flag() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    policy(&fixture, &mut document, "normal");
-    let service = Service::start(&fixture, &document);
+    let service = start_policy(&fixture, "normal");
     let mut command = launch(&fixture);
     command.env("PI_REPLACE", "1");
     fixture.successful(command);
@@ -263,9 +253,7 @@ fn after_observes_native_replacement_and_error_flag() {
 #[test]
 fn unavailable_before_policy_adopts_failure_block() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    policy(&fixture, &mut document, "error");
-    let service = Service::start(&fixture, &document);
+    let service = start_policy(&fixture, "error");
     assert_eq!(fixture.successful(launch(&fixture))["denied"], true);
     assert!(!fixture.root.join("side-effect").exists());
     service.released(&fixture);

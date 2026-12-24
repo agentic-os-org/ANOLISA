@@ -63,8 +63,7 @@ fn native_print_startup_updates_and_releases_without_aw_run() {
     let fixture = Fixture::new();
     prepare(&fixture);
     let original = fs::read(fixture.root.join("home/.qoder/settings.json")).unwrap();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     document["spec"]["events"] = json!({});
     for event in ["session.start", "session.end"] {
         document["spec"]["events"][event] = json!({"enabled":true,"required":true,
@@ -102,12 +101,7 @@ fn native_print_startup_updates_and_releases_without_aw_run() {
     assert_eq!(blocked_tool[1]["code"], 2);
     let update = |document: &Value| {
         fixture.save(document);
-        let mut command = fixture.command();
-        command
-            .args(["update", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "qoder"]);
-        success(fixture.run(command));
+        success(fixture.run(fixture.agent_command("update", "qoder")));
     };
     document["spec"]["events"]["tool.before"]["steps"] = json!([]);
     document["spec"]["events"]["input.submit"] = json!({"enabled":true,"required":true,
@@ -238,8 +232,7 @@ fn failed_end_observation_releases_binding_before_the_next_session() {
 
 fn held_session_end(fixture: &Fixture) -> (Service, Process, Value, i32) {
     prepare(fixture);
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     document["spec"]["execution"]["default_event_budget_ms"] = json!(15000);
     document["spec"]["providers"]["policy"]["timeout_ms"] = json!(12000);
     document["spec"]["events"] = json!({"session.end":{"enabled":true,
@@ -294,14 +287,7 @@ fn killed_callback_allows_idle_update_after_its_provider_drains() {
     assert_eq!(action(&fixture, 1, "join-close")["code"], -libc::SIGKILL);
     document["spec"]["execution"]["default_event_budget_ms"] = json!(14000);
     fixture.save(&document);
-    let update = || {
-        let mut command = fixture.command();
-        command
-            .args(["update", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "qoder"]);
-        fixture.run(command)
-    };
+    let update = || fixture.run(fixture.agent_command("update", "qoder"));
     let busy = update();
     assert!(!busy.status.success());
     assert!(String::from_utf8_lossy(&busy.stderr).contains("busy"));
@@ -538,8 +524,7 @@ fn single_use_approval_requires_a_supported_native_source() {
         ),
     ] {
         let fixture = Fixture::new();
-        let mut document = fixture.document();
-        fixture.provider(&mut document);
+        let mut document = fixture.with_provider();
         document["spec"]["events"] = if event == "permission.request" {
             json!({event: {"enabled": true, "steps": []}})
         } else {

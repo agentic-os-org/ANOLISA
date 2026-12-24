@@ -18,14 +18,11 @@ fn slow_shadow_leaves_enforcing_tool_outcome_unchanged() {
             }),
         );
         document["spec"]["providers"]["policy"]["timeout_ms"] = json!(5000);
-        f.save(&document);
-        let service = Service::start(&f, &document);
-        install(&f);
-        let mut launch = command(&f, "run");
+        let service = start_installed(&f, &document);
+        let mut launch = run_mode(&f, "allow");
         if mode == "shadow" {
             launch.env("FAKE_CODEX_EXPECT_SHADOW", "1");
         }
-        launch.args(["--", "--", "allow"]);
         let output = f.run(launch);
         assert!(
             output.status.success(),
@@ -54,9 +51,7 @@ fn off_and_shadow_replacement_preserve_native_post_tool_hooks() {
         step["mode"] = json!(mode);
         step["effects"] = json!(["replace_result"]);
         step["on_error"] = json!("withhold_result");
-        f.save(&document);
-        let service = Service::start(&f, &document);
-        install(&f);
+        let service = start_installed(&f, &document);
         let hooks = f.root.join("home/hooks.json");
         let mut inventory: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
         let native_hook = json!({"matcher":"Bash","hooks":[{"type":"command","command":"printf native-post","timeout":3}]});
@@ -69,9 +64,8 @@ fn off_and_shadow_replacement_preserve_native_post_tool_hooks() {
         }
         post.insert(0, native_hook);
         fs::write(&hooks, inventory.to_string()).unwrap();
-        let mut launch = command(&f, "run");
+        let mut launch = run_mode(&f, "replace");
         launch.env("FAKE_CODEX_FEATURES", r#"{"hooks":true,"code_mode":true}"#);
-        launch.args(["--", "--", "replace"]);
         let output = f.run(launch);
         assert!(
             output.status.success(),

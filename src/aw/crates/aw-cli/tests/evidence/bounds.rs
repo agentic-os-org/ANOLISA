@@ -196,10 +196,7 @@ fn source_children_and_process_metadata_do_not_expand_session_scope() {
     history["subagent_trajectories"] = json!([child]);
     history["extra"] = json!({"pid":42,"process_name":"qoder", "host_id":"other-host", "boot_id":"other-boot", "start_ticks":100});
     let source = Source::new(&fixture, history);
-    let mut document = fixture.document();
-    source.configure(&mut document);
-    let service = Running::start(&fixture, &document);
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = source.start_bound(&fixture);
     let handle = hook(
         &service.client,
         &binding,

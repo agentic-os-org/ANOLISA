@@ -21,8 +21,7 @@ fn qoder_versions_share_the_hook_contract_and_keep_actual_version_evidence() {
         format!("1.1.66+{}", "a".repeat(121)),
     ] {
         let fixture = Fixture::new();
-        let mut document = fixture.document();
-        fixture.provider(&mut document);
+        let document = fixture.with_provider();
         let service = Service::start(&fixture, &document);
         for scenario in ["allow", "block"] {
             let mut command = fixture.launch(&["--run-id", scenario, "--scenario", scenario], None);
@@ -57,8 +56,7 @@ fn qoder_versions_share_the_hook_contract_and_keep_actual_version_evidence() {
 #[test]
 fn invalid_qoder_versions_are_rejected_before_binding() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let document = fixture.with_provider();
     let service = Service::start(&fixture, &document);
     for (version, diagnostic) in [
         ("unknown", "expected a bare SemVer"),
@@ -94,8 +92,7 @@ fn invalid_qoder_versions_are_rejected_before_binding() {
 #[test]
 fn oversized_qoder_versions_are_rejected_before_binding_or_provider_discovery() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let document = fixture.with_provider();
     let service = Service::start(&fixture, &document);
     for version in ["v".repeat(129), "\u{00e9}".repeat(65)] {
         let mut command = fixture.launch(&[], None);
@@ -120,8 +117,7 @@ fn qoder_submission_checks_native_identity_and_failure_actions() {
         ("missing-identity", "block", true),
     ] {
         let fixture = Fixture::new();
-        let mut document = fixture.document();
-        fixture.provider(&mut document);
+        let mut document = fixture.with_provider();
         document["spec"]["events"] = json!({"input.submit":{"enabled":true,"steps":[
             {"id":"scan","provider":"policy","operation":"check","effects":["observe","block"],"on_error":action},
             {"id":"record","provider":"policy","operation":"check","effects":["observe"],"on_error":"report"}

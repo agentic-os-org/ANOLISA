@@ -1,8 +1,6 @@
 """Exercise late PID attachment against a pinned app-server and a local model."""
-import argparse
 from contextlib import ExitStack
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +9,7 @@ import time
 
 from codex_gateway import check_after_skipped, check_mixed_output
 from codex_model import Model
-from test_codex_app_server import Rpc, initialize, start_child, stop_child, trust_hooks, turn
+import test_codex_app_server as app_server
 from test_codex_native import direct_catalog, document
 
 
@@ -21,8 +19,7 @@ def exercise(aw, codex, output, action):
         cwd, home = root / "work", root / "codex"
         cwd.mkdir()
         home.mkdir(mode=0o700)
-        env = {"HOME": tmp, "CODEX_HOME": str(home), "PATH": os.environ["PATH"],
-               "TERM": "dumb", "LOCAL_CODEX_GATEWAY_KEY": "fixture-key"}
+        env = app_server.gateway_environment(root, home)
         (output / "events.jsonl").write_text("")
         model = Model(output, "replace-gateway")
         cleanup.callback(model.close)
@@ -48,14 +45,8 @@ def exercise(aw, codex, output, action):
             after = events["tool.after"]
             after["required"] = False
             after["steps"][0]["on_error"] = "report"
-        config.write_text(json.dumps(policy))
-        config.chmod(0o600)
-        def cli(*args):
-            return subprocess.check_output([aw, *args], cwd=cwd, env=env, text=True, timeout=15)
-
-        descriptor.write_text(cli("config", "descriptor", "--config", config, "--agent", "codex",
-                                  "--profile", "codex-gateway-hooks"))
-        descriptor.chmod(0o600)
+        cli = app_server.gateway_cli(aw, cwd, env)
+        app_server.write_descriptor(cli, config, policy, descriptor, "codex-gateway-hooks")
         settings = home / "config.toml"
         direct_catalog(home)
         settings.write_text('model="gpt-5.4"\napproval_policy="never"\nsandbox_mode="danger-full-access"\n'
@@ -66,21 +57,21 @@ def exercise(aw, codex, output, action):
                 stream.write(f'[mcp_servers.fixture]\ncommand={json.dumps(sys.executable)}\n'
                              f'args={json.dumps([str(Path(__file__).with_name("codex_mcp.py")), mode])}\n')
         cli("connect", "--config", config, "--agent", "codex")
-        pins = trust_hooks(codex, cwd, env, home, output, expected=5)
+        pins = app_server.trust_hooks(codex, cwd, env, home, output, expected=5)
         argv = ["node", Path(__file__).with_name("codex_worker.mjs"), aw, codex, config,
                 descriptor, str(model.server.server_port)]
-        worker = start_child(argv, cwd, env, output / "worker.log")
-        cleanup.callback(stop_child, worker)
-        rpc = Rpc(worker)
-        initialize(rpc)
+        worker = app_server.start_child(argv, cwd, env, output / "worker.log")
+        cleanup.callback(app_server.stop_child, worker)
+        rpc = app_server.Rpc(worker)
+        app_server.initialize(rpc)
         assert not (root / "state/aw.sock").exists()
         if action == "detached":
             model.mode = "offline"
-            detached = turn(rpc, 4, "Try the fixture tool")
+            detached = app_server.turn(rpc, 4, "Try the fixture tool")
             assert "Blocked by AW policy" in str(model.outputs), model.outputs
             assert not (cwd / "AW_MUST_NOT_EXIST").exists()
         else:
-            turn(rpc, 4, "Input must be checked")
+            app_server.turn(rpc, 4, "Input must be checked")
             assert not model.requests
         service = None
         socket = root / "state/aw.sock"
@@ -121,20 +112,20 @@ def exercise(aw, codex, output, action):
             variants.append((catalog, original_catalog.replace('"tool_mode": "direct"', '"tool_mode": "code_mode"')))
             for index, (file, changed) in enumerate(variants):
                 file.write_text(changed)
-                other = start_child(argv, cwd, env, output / f"inventory-{index}.log")
+                other = app_server.start_child(argv, cwd, env, output / f"inventory-{index}.log")
                 try:
-                    bad = Rpc(other)
-                    initialize(bad)
+                    bad = app_server.Rpc(other)
+                    app_server.initialize(bad)
                     attempt = subprocess.run([aw, "connect", "--config", config, "--sdk-pid", str(other.pid)],
                                              cwd=cwd, env=env, capture_output=True, timeout=10, check=False)
                     assert attempt.returncode == 1 and json.loads(attempt.stdout)["result"]["error"]
                     bad.send({"id": 5, "method": "thread/start", "params": {}})
                     if "error" not in bad.receive(lambda r: r.get("id") == 5):
                         # A verified veto may still admit a conversation, never unchecked input.
-                        turn(bad, 6, "Input must be checked")
+                        app_server.turn(bad, 6, "Input must be checked")
                         assert not model.requests
                 finally:
-                    stop_child(other)
+                    app_server.stop_child(other)
                     hook_file.write_text(original_hooks)
                     settings.write_text(original_config)
                     catalog.write_text(original_catalog)
@@ -161,7 +152,7 @@ def exercise(aw, codex, output, action):
 
             model.reply = disconnect
             model.mode, model.calls = "lost-service", 0
-            interrupted = turn(rpc, 10, "Use both tools")
+            interrupted = app_server.turn(rpc, 10, "Use both tools")
             assert (cwd / "AW_EXECUTED").read_text().splitlines() == ["once"]
             assert model.outputs[0] == "AW result withheld", model.outputs[0]
             assert "sample-pii" not in str(model.outputs)
@@ -187,13 +178,13 @@ def exercise(aw, codex, output, action):
         ], 10):
             rpc.send({"id": i, "method": method, "params": params})
             assert rpc.receive(lambda r: r.get("id") == i)["error"]["code"] == -32602
-        turn(rpc, 30, "Check the sample output")
+        app_server.turn(rpc, 30, "Check the sample output")
         if observe_only:
             assert "sample-pii" in str(model.outputs), model.outputs
         else:
             assert "[pii]" in str(model.outputs) and "sample-pii" not in str(model.outputs), model.outputs
         model.mode, model.calls = ("recover-after-failure" if action == "report" else "gateway-provider-failure"), 0
-        turn(rpc, 40, "Check the sample output")
+        app_server.turn(rpc, 40, "Check the sample output")
         if action == "report":
             assert model.outputs[0] == "AW result withheld", model.outputs
             assert "[pii]" in model.outputs[1] and "sample-pii" not in model.outputs[1]
@@ -202,40 +193,40 @@ def exercise(aw, codex, output, action):
             assert model.outputs == ["AW result withheld"], model.outputs
         if action == "withhold_result":
             model.mode, model.calls = "replace-media", 0
-            thread = turn(rpc, 45, "Read the fixture image")
+            thread = app_server.turn(rpc, 45, "Read the fixture image")
             [output_parts] = model.outputs
             check_mixed_output(rpc, thread, output_parts, "sample-credential")
             check_after_skipped(output, thread)
         if action == "report":
             model.mode, model.calls = "replace-mcp", 0
-            thread = turn(rpc, 45, "Read the fixture record")
+            thread = app_server.turn(rpc, 45, "Read the fixture record")
             completed = rpc.receive(lambda r: r.get("method") == "item/completed"
                                     and r["params"]["threadId"] == thread and r["params"]["item"]["type"] == "mcpToolCall")
             record_id = completed["params"]["item"]["result"]["structuredContent"]["id"]
             assert type(record_id) is int and record_id == 9223372036854775807, record_id
             assert str(record_id) in str(model.outputs)
             model.mode, model.calls = "replace-mcp-large", 0
-            thread = turn(rpc, 47, "Read the large fixture record")
+            thread = app_server.turn(rpc, 47, "Read the large fixture record")
             assert "AW_MCP_ORIGINAL" in str(model.outputs)
             check_after_skipped(output, thread)
         model.mode, model.calls = "native-rewrite-deny", 0
-        turn(rpc, 50, "Run the fixture tool")
+        app_server.turn(rpc, 50, "Run the fixture tool")
         assert "Blocked by AW policy" in str(model.outputs) and not (cwd / "AW_MUST_NOT_EXIST").exists()
         model.mode, model.calls = "worker-shell-environment", 0
         rpc.call(55, "turn/start", {"threadId": initial, "input": [{"type": "text", "text": "Check the shell environment"}]})
         rpc.receive(lambda frame: frame.get("method") == "turn/completed" and frame["params"]["threadId"] == initial)
         assert "ISOLATED" in str(model.outputs), model.outputs
         before = len(model.requests)
-        turn(rpc, 60, "BLOCK_ME")
+        app_server.turn(rpc, 60, "BLOCK_ME")
         assert len(model.requests) == before
         recorded = [json.loads(line)["event"]["name"] for line in (output / "events.jsonl").read_text().splitlines()]
         assert set(events).issubset(recorded), recorded
         cli("disconnect", "--config", config, "--sdk-instance", attach["application_id"])
-        turn(rpc, 70, "Input must be checked")
+        app_server.turn(rpc, 70, "Input must be checked")
         assert len(model.requests) == before
         cli("connect", "--config", config, "--sdk-pid", str(worker.pid))
         stop_service()
-        turn(rpc, 80, "Input must be checked")
+        app_server.turn(rpc, 80, "Input must be checked")
         assert len(model.requests) == before
         children = {int(pid) for file in Path(f"/proc/{worker.pid}/task").glob("*/children")
                     for pid in file.read_text().split()}
@@ -257,8 +248,5 @@ def run_worker(aw, codex, output):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("aw", "codex", "output"):
-        parser.add_argument("--" + arg, type=Path, required=True)
-    args = parser.parse_args()
+    args = app_server.worker_args(__doc__)
     run_worker(args.aw.resolve(), args.codex.resolve(), args.output.resolve())

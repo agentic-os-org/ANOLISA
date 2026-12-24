@@ -6,8 +6,7 @@ use serde_json::json;
 fn check_occupancy(event: &str) {
     let fixture = Fixture::new();
     prepare(&fixture);
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     let spec = &mut document["spec"];
     spec["providers"]["overflow"] = json!({
         "protocol":"aw-hook/v1alpha1",
@@ -30,14 +29,7 @@ fn check_occupancy(event: &str) {
     assert_eq!(service.status()["instances"][0]["requests"], 1, "{begin}");
     document["spec"]["execution"]["default_event_budget_ms"] = json!(6000);
     fixture.save(&document);
-    let update = || {
-        let mut command = fixture.command();
-        command
-            .args(["update", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "qoder"]);
-        fixture.run(command)
-    };
+    let update = || fixture.run(fixture.agent_command("update", "qoder"));
     let busy = update();
     assert!(!busy.status.success() && String::from_utf8_lossy(&busy.stderr).contains("busy"));
     assert_eq!(action(&fixture, 1, "end")[0]["code"], 0);

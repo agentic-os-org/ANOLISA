@@ -31,10 +31,7 @@ fn final_preload_checks_builds_and_child_environment() {
 }
 
 fn setup(f: &Fixture, mode: &str) -> Value {
-    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join("node"))
-        .find(|p| p.is_file())
-        .expect("Node.js is required");
+    let node = Fixture::node();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deepseek-harness");
     let executable = f.root.join("dsh");
     fs::write(&executable, format!("#!{}\nimport os,sys\nif sys.argv[1:] == ['--version']: print('0.2.1-rc.5'); sys.exit(0)\nos.execv({:?}, [{:?}, {:?}, *sys.argv[1:]])\n",
@@ -57,12 +54,8 @@ fn setup(f: &Fixture, mode: &str) -> Value {
 }
 
 fn launch(f: &Fixture, mode: &str) -> Command {
-    let mut command = f.command();
-    command
-        .args(["run", "--config"])
-        .arg(f.root.join("aw.json"))
-        .args(["--agent", "dsh"])
-        .env("DSH_TEST_MODE", mode);
+    let mut command = f.agent_command("run", "dsh");
+    command.env("DSH_TEST_MODE", mode);
     command
 }
 
