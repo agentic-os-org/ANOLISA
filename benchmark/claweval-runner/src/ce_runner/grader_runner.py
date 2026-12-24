@@ -289,7 +289,7 @@ def _prepare_judge_score(choice: Any) -> str | None:
     return None
 
 
-def _has_email_labels(choices: Any, expected: dict[str, Any]) -> bool:
+def _has_email_labels(choices: Any, grader: Any) -> bool:
     """Check the same first flat object read by the pinned email graders."""
     message = getattr(choices[0], "message", None) if choices else None
     content = getattr(message, "content", None)
@@ -299,17 +299,32 @@ def _has_email_labels(choices: Any, expected: dict[str, Any]) -> bool:
     if not match:
         return False
     try:
-        labels = json.loads(match.group())
+        pairs = json.loads(match.group(), object_pairs_hook=list)
     except ValueError:
         return False
-    # Even emails the assistant omitted get an explicit "unmentioned" label.
-    return all(
-        isinstance(labels.get(key), str) and labels[key].strip() for key in expected
-    )
+    # A dict would discard the first label before we can detect a conflict.
+    # Validate the judge's vocabulary, not the correctness of the answer.
+    expected = grader.EXPECTED_CLASSIFICATIONS
+    categories = getattr(grader, "ALL_CATEGORIES", None)
+    seen = set()
+    for key, label in pairs:
+        if key not in expected:
+            continue
+        if key in seen or not isinstance(label, str) or not label.strip():
+            return False
+        # The prompt also permits an explicit label for omitted messages.
+        if (
+            categories
+            and label not in categories
+            and label not in ("unmentioned", "未提及")
+        ):
+            return False
+        seen.add(key)
+    return len(seen) == len(expected)
 
 
 @contextmanager
-def _track_completions(judge: _TrialJudge | None, expected: dict[str, Any] | None):
+def _track_completions(judge: _TrialJudge | None, grader: Any):
     # The pinned judge can parse a numeric score from truncated JSON and
     # drops finish_reason. Some task graders also call the client directly.
     client = getattr(judge, "client", None)
@@ -317,6 +332,7 @@ def _track_completions(judge: _TrialJudge | None, expected: dict[str, Any] | Non
         yield
         return
 
+    expected = getattr(grader, "EXPECTED_CLASSIFICATIONS", None)
     completions = client.chat.completions
     create = completions.create
     pending_direct = None
@@ -355,7 +371,7 @@ def _track_completions(judge: _TrialJudge | None, expected: dict[str, Any] | Non
         elif incomplete:
             # Direct client calls have no enclosing retry boundary.
             judge.failed_method = "chat.completions.create"
-        elif expected and not _has_email_labels(choices, expected):
+        elif expected and not _has_email_labels(choices, grader):
             # Parse failures can be retried inside the task grader, which
             # otherwise falls back to zero accuracy after the last attempt.
             remember_failure(args, kwargs)
@@ -532,8 +548,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     if "env_snapshot" in params:
         kwargs["env_snapshot"] = env_snapshot_data
 
-    expected = getattr(grader, "EXPECTED_CLASSIFICATIONS", None)
-    with _track_completions(judge, expected):
+    with _track_completions(judge, grader):
         scores = grader.grade(messages, dispatches, task, **kwargs)
     if judge is not None and judge.failed_method:
         raise RuntimeError(
