@@ -444,3 +444,34 @@ def test_analysis_uses_task_dimensions_for_evidence_and_prompt(tmp_path, monkeyp
     assert {"low_dimension_scores": low} in report["failure_reason"]
     section = prompts[0].split("## Low Dimension Scores")[1].splitlines()[1]
     assert json.loads(section) == low
+
+
+def test_archived_failure_requires_compatible_trial_verdict(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+    import summarize_results
+
+    trials = [
+        {"trace": "notes_a.jsonl", "passed": True},
+        {"trace": "notes_b.jsonl", "passed": False, "error": "timeout"},
+        {"trace": "notes_c.jsonl", "passed": False},
+        {"trace": "notes_d.jsonl"},
+        {"trace": "notes_e.jsonl", "passed": False},
+    ]
+    data = [{"task_id": "notes", "trials": trials}]
+    saved = {
+        "status": "fail",
+        "failure_classification": {"category": "tool_error", "key_reason_zh": "late"},
+    }
+    reports = {trial["trace"]: saved for trial in trials}
+    reports["notes_e.jsonl"] = {"status": "succ"}
+    doc = analyze.build_structured_data(data, reports, "archive")
+    assert doc["failure_distribution"] == {"tool_error": 2}
+    passed, errored, failed, legacy, stale = doc["tasks"][0]["trials"]
+    assert "failure_category" not in passed and "failure_category" not in stale
+    assert "failure_category" not in errored and errored["error"] == "timeout"
+    assert failed["failure_category"] == legacy["failure_category"] == "tool_error"
+    rows = summarize_results.build_table(data, reports)
+    assert [row[-1] for row in rows[1:]] == [
+        "N/A", "timeout", "tool_error | late", "tool_error | late", "N/A",
+    ]
