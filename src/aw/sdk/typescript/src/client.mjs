@@ -61,16 +61,30 @@ export class Instance {
     this.releases = new Set();
     this.closed = false;
   }
-  async connect() {
+  #attempt;
+  #keepAlive() {
+    // A foreground waiter owns this RPC and the rest of the shared attempt.
+    if (this.#attempt) {
+      this.#attempt.background = false;
+      this.#attempt.ref?.();
+    }
+  }
+  connect() {
+    this.#keepAlive();
+    return this.#connect(false);
+  }
+  async #connect(background) {
     if (this.closed) throw new AwError("instance_closed");
     if (this.state === "ready") return true;
     if (this.connecting) return this.connecting;
-    this.connecting = this.prepare().finally(() => {
+    this.#attempt = { background };
+    this.connecting = this.prepare(this.#attempt).finally(() => {
+      this.#attempt = undefined;
       this.connecting = undefined;
     });
     return this.connecting;
   }
-  async prepare() {
+  async prepare(attempt) {
     const o = this.options;
     try {
       const discovery = await rpc(
@@ -78,12 +92,14 @@ export class Instance {
         null,
         { method: "status" },
         o.timeoutMs,
+        undefined,
+        attempt,
       );
       if (discovery.result.sdk_protocol !== SDK)
         throw new AwError("sdk_protocol_version");
       const identity = discovery.identity;
       if (this.retired && sameIdentity(this.retired.identity, identity)) {
-        await this.releaseRegistration(this.retired);
+        await this.releaseRegistration(this.retired, attempt);
         for (const task of [...this.releases])
           if (task.connection === this.retired) await task.close();
       }
@@ -117,11 +133,14 @@ export class Instance {
             environment: this.environment,
             ...(o.config === undefined ? {} : { config: o.config }),
           };
-      const call = async (operation) =>
-        (await rpc(o.endpoint, identity, operation, o.timeoutMs)).result;
+      const call = async (operation, timeoutMs = o.timeoutMs) =>
+        (await rpc(o.endpoint, identity, operation, timeoutMs, undefined, attempt)).result;
       let result;
       try {
-        result = await call({ method: "registration", command });
+        result = await call(
+          { method: "registration", command },
+          recovered ? o.timeoutMs : o.prepareTimeoutMs,
+        );
       } catch (error) {
         if (recovered && error.code === "registration_unknown") {
           this.pending = undefined;
@@ -247,7 +266,7 @@ export class Instance {
     this.startPresenter();
     if (this.timer) return;
     const attempt = () => {
-      this.connect().catch((error) => {
+      this.#connect(true).catch((error) => {
         this.lastError = error;
         if (!error.unavailable) this.stop();
       });
@@ -326,13 +345,14 @@ export class Instance {
     catch { process.stderr.write("AW attached instance release failed\n"); }
   }
   close() {
+    this.#keepAlive();
     this.closed = true;
     // Concurrent callers share one shutdown; a failed one can be retried.
     this.closing ??= shutdownInstance(this).finally(() => { this.closing = undefined; });
     return this.closing;
   }
-  releaseRegistration(connection) {
-    return releaseRegistration(this, connection);
+  releaseRegistration(connection, attempt) {
+    return releaseRegistration(this, connection, attempt);
   }
 }
 
@@ -402,7 +422,7 @@ export class Task {
       pid: process.pid,
       cwd: this.cwd,
       environment: this.environment,
-    });
+    }, this.signal, this.instance.options.prepareTimeoutMs);
     if (!binding) return;
     this.binding = binding;
     // Native factories may need the snapshot before they can install callbacks.

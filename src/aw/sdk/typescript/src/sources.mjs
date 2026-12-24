@@ -618,7 +618,7 @@ export class LanguageSource {
       ...(cwd !== undefined ? { cwd } : {}),
       ...(environment !== undefined ? { environment } : {}),
       ...(config !== undefined ? { config } : {}),
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : { prepareTimeoutMs: 5000 }),
       ...(reconnectMs !== undefined ? { reconnectMs } : {}),
       install: (routes) => confirmSourceRoutes(capabilities, routes),
     });

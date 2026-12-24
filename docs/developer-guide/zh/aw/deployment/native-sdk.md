@@ -762,7 +762,7 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | 方法 | 作用 |
 | --- | --- |
 | `await instance.connect()` | 执行一次有界连接尝试。仅在 `native_fallback` 下传输不可用或登记未完成时返回 `false`。 |
-| `instance.start()` | 启动单一后台重连循环。通过 `state` 与 `lastError` 查看状态。 |
+| `instance.start()` | 启动单一后台重连循环。应用工作结束后，即使后台仍在尝试连接，Node.js 也可自然退出。如需等待结果，调用 `await instance.connect()`。通过 `state` 与 `lastError` 查看状态。 |
 | `await instance.stop()` | 停止重连，暂停后台重试，等待当前释放操作结束。其余待释放任务留在队列中。调用 `instance.start()` 或 `instance.listen()` 恢复后台重试。 |
 | `await instance.retryRelease()` | 手动重试释放队列中的任务，每次最多处理 4 项，首次失败时结束本轮重试。后台重试暂停期间仍可调用。 |
 | `await instance.close()` | 停止后台工作，尝试释放所有剩余 Scope 和实例登记。原生 daemon 和共享 Service 继续运行。 |
@@ -774,8 +774,10 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | `required` | 拒绝操作 | 保留错误或拒绝 |
 | `native_fallback` | 有界检测后返回中性 AW 回调 | 保留错误或拒绝 |
 
-- **超时边界**：生命周期 RPC 默认超时 1000 ms；回调 RPC 至少覆盖准入事件预算加 1000 ms 传输余量，
-  Service 在有序步骤间共享同一事件截止时间。
+- **超时边界**。生命周期 RPC 默认超时为 1000 ms。`LanguageSource.create()` 为注册（`register_sdk`）和
+  打开任务 Scope（`open_scope`）分别提供 5000 ms 的默认超时。Service 在这两个阶段都会发现 Provider。
+  显式指定的 `timeoutMs` 适用于所有生命周期 RPC。
+  回调 RPC 至少覆盖准入事件预算加 1000 ms 传输余量。Service 在有序步骤间共享同一事件截止时间。
 - **失联与恢复**：首次传输故障使当前连接退役。`native_fallback` 下活动任务固定为回退，后续回调立即返回；
   `required` 下活动任务保持失败，恢复前拒绝新受保护任务。两种模式的后台重连均重试传输不可用，
   但遇到明确协议或配置错误即停止。恢复时重新登记并确认 Ready，仅作用于新任务。AW 从不重放回调、工具或结果未知的

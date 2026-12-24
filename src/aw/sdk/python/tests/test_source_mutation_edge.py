@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import AsyncMock
 
 from aw_sdk.sources import LanguageSource, SourceDenied
 from aw_sdk.transport import AwError
@@ -33,12 +34,14 @@ if cmd == "native_forge_withhold":
 sys.exit(0)
 """
 
-REPORT_PROVIDER_SCRIPT = r"""import json, sys
+REPORT_PROVIDER_SCRIPT = r"""import json, sys, time
 from pathlib import Path
 LOG = Path(sys.argv[1])
 r = json.load(sys.stdin)
 out = {"api_version": r["api_version"], "request_id": r["request_id"], "status": "ok"}
 if r["method"] == "describe":
+    if "--slow-describe" in sys.argv:
+        time.sleep(1.2)
     out["operations"] = [
         {"name": "filter", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]
@@ -84,7 +87,7 @@ def start_custom_service(
             },
         },
     }
-    cfg_path = root / "aw.json"
+    cfg_path = root / "aw.yaml"
     cfg_path.write_text(json.dumps(config), encoding="utf-8")
     endpoint = state / "aw.sock"
     log = (root / "service.log").open("wb")
@@ -112,6 +115,66 @@ def make_depth_32_list() -> list[object]:
 
 @unittest.skipUnless("AW_TEST_BINARY" in os.environ, "requires AW_TEST_BINARY")
 class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
+    def slow_discovery_source(self, **options: int) -> LanguageSource:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        self.provider_log = root / "log"
+        provider = root / "provider.py"
+        provider.write_text(REPORT_PROVIDER_SCRIPT, encoding="utf-8")
+        proc, endpoint = start_custom_service(
+            root,
+            providers={
+                "p": {
+                    "protocol": "aw-provider/v1alpha2",
+                    "transport": {
+                        "type": "stdio",
+                        "location": "agent",
+                        "argv": [
+                            sys.executable,
+                            str(provider),
+                            str(self.provider_log),
+                            "--slow-describe",
+                        ],
+                    },
+                    "timeout_ms": 2500,
+                    "max_output_bytes": 4096,
+                    "config": {},
+                }
+            },
+            after_steps=[
+                {
+                    "id": "filter",
+                    "provider": "p",
+                    "operation": "filter",
+                    "effects": ["observe"],
+                    "on_error": "report",
+                }
+            ],
+        )
+        self.addCleanup(stop_service, proc)
+        source = LanguageSource.create(endpoint=str(endpoint), target="app", **options)
+        self.addAsyncCleanup(source.close)
+        return source
+
+    async def test_registration_and_scope_wait_for_provider_discovery(self) -> None:
+        source = self.slow_discovery_source()
+        self.assertTrue(await source.connect())
+        self.assertEqual(source.instance.timeout_ms, 1000)
+        echo = AsyncMock(return_value="ok")
+        async with source.session() as session:
+            wrapped = session.wrap_tool(echo, name="echo")
+            self.assertEqual(await wrapped({"command": "test"}), "ok")
+        echo.assert_awaited_once_with({"command": "test"})
+        self.assertEqual(
+            read_provider_log(self.provider_log), [{"event": "tool.after", "result": "ok"}]
+        )
+
+    async def test_registration_honors_explicit_timeout(self) -> None:
+        source = self.slow_discovery_source(timeout_ms=250)
+        with self.assertRaises(AwError) as error:
+            await source.connect()
+        self.assertEqual(error.exception.code, "ETIMEDOUT")
+        self.assertEqual(source.instance.timeout_ms, 250)
+
     async def test_deep_stream_extractor_mutation_and_empty_stream_budget(self) -> None:
         with tempfile.TemporaryDirectory(prefix="awpe1-", dir="/tmp") as tmp:
             proc, endpoint, log_path = start_aw_service(Path(tmp))

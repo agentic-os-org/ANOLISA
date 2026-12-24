@@ -294,7 +294,10 @@ finally:
 - **可用性与超时**：模式与策略约束同 [TypeScript SDK](native-sdk.md#可用性与任务归属)。
   只有目标没有[必需事件](../configuration.md#配置字段)时，才能选择 `native_fallback`。
   传输不可用时，首次有界检测后，当前任务保持回退状态。恢复仅作用于新任务。`required` 传输失联退休当前连接并使已有任务失败，后台重连供新任务使用。
-  生命周期 RPC 默认 1000 ms；回调 RPC 至少覆盖事件预算加 1000 ms 传输余量。AW 不重放结果未知的回调或工具。
+  生命周期 RPC 默认超时为 1000 ms。`LanguageSource.create()` 为注册（`register_sdk`）和
+  打开任务 Scope（`open_scope`）分别提供 5000 ms 的默认超时。Service 在这两个阶段都会发现 Provider。
+  显式指定的 `timeout_ms` 适用于所有生命周期 RPC。
+  回调 RPC 至少覆盖事件预算加 1000 ms 传输余量。AW 不重放结果未知的回调或工具。
 - **错误、取消与清理**：`asyncio.CancelledError` 保留取消语义。配置、协议、Provider 错误与明确拒绝不会降级为传输回退。
   before 拒绝阻止工具进入；post 处理错误沿原生任务传播（公开中间件不含 resident Coordinator 流式结果扣留或托管
   MCP／凭据接点，AW 之后改写参数的中间件不在最终输入保障内）。Service 可达时，失败或取消的回调会先排空事件再传播异常；

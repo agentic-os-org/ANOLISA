@@ -415,7 +415,7 @@ export async function shutdownInstance(instance) {
   throwCleanup([stopped, ...children, released]);
 }
 
-export async function releaseRegistration(instance, connection) {
+export async function releaseRegistration(instance, connection, attempt) {
   const { result } = await rpc(
     instance.options.endpoint,
     connection.identity,
@@ -424,6 +424,8 @@ export async function releaseRegistration(instance, connection) {
       command: { action: "release", handle: connection.handle },
     },
     instance.options.timeoutMs,
+    undefined,
+    attempt,
   );
   if (result?.state !== "released" || !isDeepStrictEqual(result.handle, connection.handle))
     throw new AwError("release_not_confirmed");

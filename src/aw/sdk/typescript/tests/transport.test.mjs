@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
+import { spawn } from "node:child_process";
 import { mkdtemp, chmod, rm, readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { Instance, presentApprovals } from "../src/client.mjs";
@@ -59,6 +60,46 @@ async function server(handler, options = {}) {
       await rm(directory, { recursive: true });
     },
   };
+}
+
+for (const mode of ["background", "immediate connect", "connect", "close"]) {
+  test(`a stalled registration respects process lifetime during ${mode}`, { timeout: 8000 }, async (t) => {
+    let child;
+    const actions = [];
+    const peer = await server((op, reply) => {
+      if (op.method === "status") return reply({ sdk_protocol: contract.sdk_protocol });
+      actions.push(op.command.action);
+      // Release the child's last native handle with registration still in flight.
+      child.stdin?.end("registered");
+    });
+    t.after(() => peer.close());
+    const code = `
+      import { once } from "node:events";
+      import { LanguageSource } from "${new URL("../src/sources.mjs", import.meta.url)}";
+      const [endpoint, mode] = process.argv.slice(1);
+      const source = LanguageSource.create({
+        endpoint, target: "app", availability: "native_fallback", reconnectMs: 10000,
+        ...(mode === "background" ? {} : { timeoutMs: 1000 }),
+      });
+      source.start();
+      if (mode !== "immediate connect") {
+        process.stdin.resume();
+        await once(process.stdin, "end");
+      }
+      if (mode === "close") await source.close();
+      else if (mode !== "background") await source.connect();
+      process.exitCode = 7;
+      process.on("exit", () => {
+        const expected = mode === "background" ? undefined : "ETIMEDOUT";
+        if (source.instance.lastError?.code !== expected) process.exitCode = 8;
+      });
+    `;
+    child = spawn(process.execPath, ["--input-type=module", "-e", code, peer.endpoint, mode], {
+      timeout: 4000, stdio: [mode === "immediate connect" ? "ignore" : "pipe", "ignore", "inherit"],
+    });
+    assert.deepEqual(await once(child, "close"), [7, null]);
+    assert.deepEqual(actions, ["register_sdk"]);
+  });
 }
 
 test("sequential requests wait for the service to release the connection", async () => {

@@ -44,7 +44,7 @@ from aw_sdk._source_profile import (
     tool_sources,
 )
 from aw_sdk.admission import Admission
-from aw_sdk.client import Instance, Task
+from aw_sdk.client import _UNSET, Instance, Task
 from aw_sdk.transport import AwError
 
 DEFAULT_MAX_STREAM_ITEMS = 1024
@@ -587,7 +587,7 @@ class LanguageSource:
         cwd: str | None = None,
         environment: dict[str, str] | None = None,
         config: str | None = None,
-        timeout_ms: int = 1000,
+        timeout_ms: int = _UNSET,
         reconnect_ms: int = 1000,
     ) -> "LanguageSource":
         """Create an owned sdk/application Instance with canonical route confirmation."""
@@ -609,8 +609,10 @@ class LanguageSource:
             cwd=cwd,
             environment=environment,
             config=config,
-            timeout_ms=timeout_ms,
             reconnect_ms=reconnect_ms,
+            **(
+                {"_prepare_timeout_ms": 5000} if timeout_ms is _UNSET else {"timeout_ms": timeout_ms}
+            ),
         )
         if native_tool_hooks is not None:
             if reloadable or availability != "required":

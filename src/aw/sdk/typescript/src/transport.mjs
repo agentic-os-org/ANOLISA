@@ -40,7 +40,7 @@ export function sameIdentity(a, b) {
     a.config_revision === b.config_revision
   );
 }
-export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
+export async function rpc(endpoint, identity, operation, timeoutMs, signal, attempt) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
     throw new AwError("invalid_timeout");
   if (!isAbsolute(endpoint)) throw new AwError("endpoint_must_be_absolute");
@@ -81,6 +81,7 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (attempt) attempt.ref = undefined;
       signal?.removeEventListener("abort", abort);
       socket.destroy();
       if (error) reject(error);
@@ -98,6 +99,14 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       () => close(new AwError("ETIMEDOUT", { transport: true, requestSent })),
       Math.max(0, left),
     );
+    if (attempt?.background) {
+      socket.unref();
+      timer.unref();
+      attempt.ref = () => {
+        socket.ref();
+        timer.ref();
+      };
+    }
     signal?.addEventListener("abort", abort, { once: true });
     socket.on("connect", () => {
       if (signal?.aborted) return abort();

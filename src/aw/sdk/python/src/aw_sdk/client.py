@@ -26,7 +26,7 @@ from aw_sdk.approval import poll_approval, presenter_capabilities
 from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
 from aw_sdk.scope_watch import ScopeWatch
 
-_UNSET = object()
+_UNSET: Any = object()
 
 
 class Instance:
@@ -49,6 +49,7 @@ class Instance:
         config: str | None = None,
         timeout_ms: int = 1000,
         reconnect_ms: int = 1000,
+        _prepare_timeout_ms: int | None = None,
     ) -> None:
         if availability not in {"required", "native_fallback"}:
             raise AwError("availability_required")
@@ -71,6 +72,8 @@ class Instance:
         self.cwd = str(Path(cwd or os.getcwd()).resolve(strict=True))
         self.environment = dict(os.environ if environment is None else environment)
         self.config, self.timeout_ms, self.reconnect_ms = config, timeout_ms, reconnect_ms
+        # Registration and each new Scope can both run Provider discovery.
+        self._prepare_timeout_ms = _prepare_timeout_ms
         self.state = "detached"
         self.wait_for_attach = True
         self._last_error: Exception | None = None
@@ -211,8 +214,11 @@ class Instance:
         return snapshot["routes"]
 
     async def _registration(self, identity: dict, command: dict) -> dict:
+        timeout_ms = self.timeout_ms
+        if command["action"] == "register_sdk" and self._prepare_timeout_ms is not None:
+            timeout_ms = self._prepare_timeout_ms
         response = await rpc(
-            self.endpoint, identity, {"method": "registration", "command": command}, self.timeout_ms
+            self.endpoint, identity, {"method": "registration", "command": command}, timeout_ms
         )
         return response["result"]
 
@@ -452,7 +458,8 @@ class Task:
                 "pid": os.getpid(),
                 "cwd": self.cwd,
                 "environment": self.environment,
-            }
+            },
+            timeout_ms=self.instance._prepare_timeout_ms,
         )
         if self.binding is None:
             return

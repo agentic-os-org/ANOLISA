@@ -29,10 +29,12 @@ if cmd == "native_forge_withhold":
 sys.exit(0)
 `;
 
-const REPORT_PROVIDER_SCRIPT = `import json, sys
+const REPORT_PROVIDER_SCRIPT = `import json, sys, time
 r = json.load(sys.stdin)
 out = {"api_version": r["api_version"], "request_id": r["request_id"], "status": "ok"}
 if r["method"] == "describe":
+    if "--slow-describe" in sys.argv:
+        time.sleep(1.2)
     out["operations"] = [
         {"name": "filter", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]
@@ -72,7 +74,7 @@ async function startCustomService(root, { afterSteps, providers }) {
       },
     },
   };
-  const cfgPath = path.join(root, "aw.json");
+  const cfgPath = path.join(root, "aw.yaml");
   writeFileSync(cfgPath, JSON.stringify(config));
   const endpoint = path.join(state, "aw.sock");
   const child = spawn(
@@ -94,6 +96,68 @@ async function startCustomService(root, { afterSteps, providers }) {
     },
   };
 }
+
+async function slowDiscoverySource(t, options = {}) {
+  const root = mkdtempSync("/tmp/aw-discovery-");
+  const provider = path.join(root, "provider.py");
+  let service, source;
+  t.after(async () => {
+    try {
+      await source?.close();
+    } finally {
+      await service?.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  writeFileSync(provider, REPORT_PROVIDER_SCRIPT);
+  service = await startCustomService(root, {
+    providers: {
+      p: {
+        protocol: "aw-provider/v1alpha2",
+        transport: {
+          type: "stdio",
+          location: "agent",
+          argv: ["python3", provider, "--slow-describe"],
+        },
+        timeout_ms: 2500,
+        max_output_bytes: 4096,
+        config: {},
+      },
+    },
+    afterSteps: [
+      {
+        id: "filter",
+        provider: "p",
+        operation: "filter",
+        effects: ["observe"],
+        on_error: "report",
+      },
+    ],
+  });
+  source = LanguageSource.create({ endpoint: service.endpoint, target: "app", ...options });
+  return source;
+}
+
+test("Registration and the first tool wait for Provider discovery", { skip: !BINARY, timeout: 15000 }, async (t) => {
+  const source = await slowDiscoverySource(t);
+  assert.equal(await source.connect(), true);
+  assert.equal(source.instance.options.timeoutMs, 1000);
+  let calls = 0;
+  await source.withSession({}, async (session) => {
+    const echo = session.wrapTool(async ({ text }) => {
+      calls++;
+      return text;
+    }, { name: "echo" });
+    assert.equal(await echo({ text: "ok" }), "ok");
+  });
+  assert.equal(calls, 1);
+});
+
+test("Registration honors an explicit timeout", { skip: !BINARY, timeout: 15000 }, async (t) => {
+  const source = await slowDiscoverySource(t, { timeoutMs: 250 });
+  await assert.rejects(source.connect(), { code: "ETIMEDOUT" });
+  assert.equal(source.instance.options.timeoutMs, 250);
+});
 
 function makeDepth32Array() {
   let node = "leaf";

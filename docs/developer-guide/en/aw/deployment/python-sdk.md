@@ -374,9 +374,12 @@ finally:
   unavailable, active tasks stay in fallback after one bounded check.
   Recovery applies to new tasks. `required` transport loss
   retires the connection and fails existing tasks while background reconnection
-  prepares new tasks. Lifecycle RPCs default to 1000 ms; callback RPCs allow at
-  least the event budget plus 1000 ms transport time. AW never replays uncertain
-  callbacks or tools.
+  prepares new tasks. Lifecycle RPCs default to 1000 ms. `LanguageSource.create()`
+  allows 5000 ms each for registration (`register_sdk`) and opening a task
+  Scope (`open_scope`). The Service discovers Providers during both operations.
+  An explicit `timeout_ms` applies to all lifecycle RPCs.
+  Callback RPCs allow at least the event budget plus 1000 ms for transport.
+  AW never replays callbacks or tools if their outcome is unknown.
 - **Errors, cancellation, and cleanup**: `asyncio.CancelledError` stays
   cancellation. Configuration, protocol, and Provider errors plus explicit
   denials never become transport fallback. Before-denial prevents tool entry;
