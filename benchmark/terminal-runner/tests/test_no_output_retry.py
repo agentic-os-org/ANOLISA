@@ -784,3 +784,29 @@ def test_error_payload_keeps_successful_sibling(runner: Any) -> None:
     result, calls = _run_loop(runner, [(0, json.dumps(mixed), ""), _reply("TASK_COMPLETE")])
     assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
     assert calls[1][calls[1].index("--session-id") + 1] == "kept"
+
+
+def test_visible_content_blocks_drive_the_trial(runner: Any) -> None:
+    def reply(text: str) -> tuple[int, str, str]:
+        content = [
+            {"type": "thinking", "text": "```bash\nprintf hidden\n```"},
+            {"type": "text", "text": text},
+        ]
+        return 0, json.dumps({"payloads": [{"content": content}]}), ""
+
+    result, calls = _run_loop(runner, [
+        reply("```bash\nprintf visible\n```"),
+        reply("TASK_COMPLETE"),
+        _reply("unexpected"),
+    ])
+    assert len(calls) == 2
+    assert result["returncode"] == 0
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf visible"]
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+    assert context.metadata["final_message"] == "TASK_COMPLETE"
+
+
+def test_content_does_not_repeat_flat_text(runner: Any) -> None:
+    item = {"text": "ok", "content": [{"type": "text", "text": "ok"}]}
+    assert runner.OpenClawExternalAgent._extract_final_text({"payloads": [item]}) == "ok"

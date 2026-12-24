@@ -2234,6 +2234,17 @@ class OpenClawExternalAgent(BaseAgent):
                     text = item.get("text")
                     if isinstance(text, str) and text.strip():
                         texts.append(text.strip())
+                        continue
+                    # Some replies carry only structured content. Read
+                    # visible text once, excluding reasoning and tool data.
+                    content = item.get("content")
+                    if isinstance(content, list):
+                        for block in content:
+                            if not isinstance(block, dict) or block.get("type") != "text":
+                                continue
+                            value = block.get("text")
+                            if isinstance(value, str) and value.strip():
+                                texts.append(value.strip())
             if texts:
                 return "\n".join(texts)
         return None
