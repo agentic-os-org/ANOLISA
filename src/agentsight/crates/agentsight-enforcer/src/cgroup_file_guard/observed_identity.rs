@@ -65,22 +65,23 @@ impl SiblingObserver {
     }
 }
 
+/// Extracts the exact 64-byte cgroup leaf required by the sibling observer.
+pub(crate) fn containerd_leaf(container_id: &str) -> Option<&str> {
+    container_id.strip_prefix("containerd://").filter(|id| {
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+    })
+}
+
 pub(super) fn observe(
     observer: &SiblingObserver,
     identity: &KubernetesCgroupIdentity,
 ) -> Result<Observation, GuardError> {
-    let leaf = identity
-        .container_id
-        .strip_prefix("containerd://")
-        .filter(|id| {
-            id.len() == 64
-                && id
-                    .bytes()
-                    .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
-        })
-        .ok_or(GuardError::ObservationUnavailable(
-            "unsupported containerd identity",
-        ))?;
+    let leaf = containerd_leaf(&identity.container_id).ok_or(
+        GuardError::ObservationUnavailable("unsupported containerd identity"),
+    )?;
     let mut query = local_query()?;
     let pod = format!("pod{}", identity.pod_uid);
     query[24..63].copy_from_slice(pod.as_bytes());
