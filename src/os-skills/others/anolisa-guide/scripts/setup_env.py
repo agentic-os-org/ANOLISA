@@ -223,7 +223,7 @@ def _restore_or_cleanup_failed_venv(
             if _is_link_or_junction(venv_dir) or venv_dir.exists():
                 _remove_venv_entry(venv_dir)
         except OSError:
-            return
+            pass
     if backup_dir is not None:
         try:
             if not _is_link_or_junction(backup_dir) and backup_dir.exists():
