@@ -92,6 +92,34 @@ def test_no_transcript_even_when_gateway_reports_success(first_turn, reported):
     assert agent.last_agent_error() == "session_file_missing"
 
 
+@pytest.mark.parametrize("first_turn", ["cli"], indirect=True)
+@pytest.mark.parametrize(
+    ("reported", "files", "expected"),
+    [
+        ("current", {"custom": "current", "other": "other"}, "custom"),
+        ("current", {"other": "other"}, None),
+        ("current", {"current": "other"}, None),
+        ("current", {"copy": "current", "custom": "current"}, None),
+        ("", {"custom": "requested", "other": "other"}, "custom"),
+        ("", {"custom": "one", "other": "two"}, None),
+        ("", {"generated": "generated"}, "generated"),
+    ],
+)
+def test_cli_selects_by_session_header(first_turn, reported, files, expected):
+    sessions, run = first_turn
+
+    def write():
+        for stamp, (name, session_id) in enumerate(files.items(), start=1):
+            path = sessions / f"{name}.jsonl"
+            header = {"type": "session", "id": session_id, "version": 3}
+            path.write_text(json.dumps(header) + "\n", encoding="utf-8-sig")
+            os.utime(path, (stamp, stamp))
+
+    result = run(write, reported)
+    assert result == (str(sessions / f"{expected}.jsonl") if expected else "")
+    assert agent.last_agent_error() == ("" if expected else "session_file_missing")
+
+
 def test_gateway_generated_name_beats_future_dated_history(first_turn):
     sessions, run = first_turn
     old = sessions / "previous.jsonl"

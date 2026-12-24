@@ -14,6 +14,7 @@
 
 """Identify transcripts written during a single OpenClaw request."""
 
+import json
 import stat
 from pathlib import Path
 
@@ -51,6 +52,23 @@ def _fingerprint(path: Path) -> tuple[int, ...] | None:
     )
 
 
+def read_session_id(path: Path) -> str:
+    """Read only the OpenClaw header. Older transcripts start with messages."""
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            for line in stream:
+                if line.lstrip().startswith("{"):
+                    header = json.loads(line)
+                    if header.get("type") == "session":
+                        value = header.get("id")
+                        if isinstance(value, str):
+                            return value
+                    break
+    except (OSError, ValueError, RecursionError):
+        pass
+    return ""
+
+
 class SessionSnapshot:
     """Compare transcripts against the agent directory before a request."""
 
@@ -82,6 +100,24 @@ class SessionSnapshot:
         ):
             return ""
         return str(path) if self._changed_mtime(path) is not None else ""
+
+    def cli_fallback(
+        self, expected: str, *, allow_generated: bool, first_turn: bool
+    ) -> str:
+        # OpenClaw can store the transcript under a custom sessionFile.
+        # A newer sibling is not evidence for this request.
+        matches = []
+        fallback = []
+        for path in _transcripts(self.directory) or []:
+            if self._changed_mtime(path) is None:
+                continue
+            recorded = read_session_id(path)
+            if recorded and recorded == expected:
+                matches.append(path)
+            elif first_turn and (allow_generated or not recorded):
+                fallback.append(path)
+        candidates = matches or fallback
+        return str(candidates[0]) if len(candidates) == 1 else ""
 
     def latest(self) -> str:
         """Fall back to a changed transcript when the gateway assigns a new ID."""

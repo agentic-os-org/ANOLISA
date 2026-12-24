@@ -40,7 +40,7 @@ from ._common import (MAX_ENV_TIMEOUT_S, OPENCLAW_CONFIG, SESSIONS_DIR,
                        _agent_sessions_dir, _resolve_openclaw_config_path,
                        load_task_yaml, log, parse_nonnegative_int_env,
                        parse_positive_float_env)
-from .session_files import SessionSnapshot
+from .session_files import SessionSnapshot, read_session_id
 from . import session_order
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
@@ -670,7 +670,7 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     # Extract actual session ID and find the session file
     actual_session_id = _extract_session_id_from_result(result_json)
     session_file = _find_session_file(
-        actual_session_id or session_id, before, first_turn=True
+        session_id, before, reported_id=actual_session_id, first_turn=True
     )
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
@@ -737,10 +737,21 @@ def _extract_session_id_from_result(result_json: dict[str, Any]) -> str:
 
 
 def _find_session_file(
-    session_id: str, before: SessionSnapshot, *, first_turn: bool = False
+    session_id: str,
+    before: SessionSnapshot,
+    *,
+    reported_id: str = "",
+    first_turn: bool = False,
 ) -> str:
-    """Require fresh evidence on every turn, with fallback only on the first."""
-    return before.by_id(session_id) or (before.latest() if first_turn else "")
+    """Match the CLI session even when a concurrent run writes a newer file."""
+    expected = reported_id or session_id
+    direct = before.by_id(expected)
+    if direct:
+        recorded = read_session_id(Path(direct))
+        return direct if not recorded or recorded == expected else ""
+    return before.cli_fallback(
+        expected, allow_generated=not reported_id, first_turn=first_turn
+    )
 
 
 def _get_last_assistant_has_tool_calls(session_file: str) -> bool | None:
@@ -947,7 +958,7 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
         return ""
 
     actual_id = _extract_session_id_from_result(result_json)
-    session_file = _find_session_file(actual_id or target_id, before)
+    session_file = _find_session_file(target_id, before, reported_id=actual_id)
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
@@ -1087,8 +1098,14 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
 
         # Continue agent session with UserAgent's reply
         ua_message = f"[user_agent]\n{ua_reply}"
-        session_file = _run_agent_continue(session_id, ua_message, timeout, agent_id=agent_id,
-                                           transcript_id=Path(session_file).stem)
+        path = Path(session_file)
+        session_file = _run_agent_continue(
+            session_id,
+            ua_message,
+            timeout,
+            agent_id=agent_id,
+            transcript_id=read_session_id(path) or path.stem,
+        )
         if not session_file:
             log(f"  [user-agent] Failed to continue session at round {round_num}")
             break

@@ -42,7 +42,9 @@ def append_message(path, role, text):
         )
 
 
-@pytest.mark.parametrize("first_turn", ["cli-requested", "cli-returned", "http-image"])
+@pytest.mark.parametrize(
+    "first_turn", ["cli-requested", "cli-returned", "cli-custom", "http-image"]
+)
 def test_dialogue_followups_and_final_trace_use_the_first_turn_session(
     tmp_path, monkeypatch, first_turn
 ):
@@ -74,8 +76,13 @@ def test_dialogue_followups_and_final_trace_use_the_first_turn_session(
 
     monkeypatch.setattr(agent, "open", local_open, raising=False)
 
+    filename = "custom" if first_turn == "cli-custom" else gateway_id
+    transcript = sessions / f"{filename}.jsonl"
+
     def first_session():
-        transcript = sessions / f"{gateway_id}.jsonl"
+        if first_turn == "cli-custom":
+            header = {"type": "session", "version": 3, "id": gateway_id}
+            transcript.write_text(json.dumps(header) + "\n", encoding="utf-8")
         append_message(transcript, "user", "Read the chart")
         append_message(transcript, "assistant", "Which column?")
 
@@ -106,7 +113,7 @@ def test_dialogue_followups_and_final_trace_use_the_first_turn_session(
         msg = cmd[cmd.index("--message") + 1]
         if msg.startswith("[user_agent]"):
             continued.append(sid)
-            transcript = sessions / f"{sid}.jsonl"
+            assert sid == gateway_id
             append_message(transcript, "user", msg)
             append_message(transcript, "assistant", "Friday")
         else:
@@ -137,7 +144,7 @@ def test_dialogue_followups_and_final_trace_use_the_first_turn_session(
         "Friday",
     ]
     assert continued == [gateway_id]
-    assert Path(result) == sessions / f"{gateway_id}.jsonl"
+    assert Path(result) == transcript
     assert (tmp_path / f"openclaw_agent_result_{trial_id}_cont.json").exists()
 
 

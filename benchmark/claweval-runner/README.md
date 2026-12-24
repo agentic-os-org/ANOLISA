@@ -192,6 +192,12 @@ the request. If neither the CLI nor the image gateway writes one, the trial
 reports `session_file_missing` and skips grading. An unchanged transcript from
 an earlier trial cannot supply the answer.
 
+For CLI turns, a transcript header with a different session ID rules out
+that file. A custom filename is supported when one changed transcript
+has the expected ID. If the CLI returns no ID or the transcript has no
+header, the first turn can still use a single unambiguous fallback.
+On `session_file_missing`, check the session ID and retry the trial.
+
 Follow-up turns use the OpenClaw session returned by the preceding turn. This
 also applies when an image prompt opens an HTTP session with a gateway-generated
 ID. Each follow-up must create or update the transcript for the returned
