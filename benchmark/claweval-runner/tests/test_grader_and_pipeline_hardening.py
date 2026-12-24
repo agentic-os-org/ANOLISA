@@ -1273,6 +1273,50 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
     assert captured_cmd[captured_cmd.index("--judge-api-key") + 1] == expected_key
 
 
+@pytest.mark.parametrize("required", [True, False])
+def test_gmail_sent_messages_reach_grader_without_changing_audit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    required: bool,
+) -> None:
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    sent = [{"to": "ops@company.com", "subject": "JOB-007"}]
+    gmail = {"sent_messages": sent, "drafts": [{"subject": "draft"}]}
+    audits = {"gmail": gmail, "other": {"sent_messages": sent}}
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    grader_env.task.expected_actions = [
+        SimpleNamespace(service="gmail", action_key="sent", required=required)
+    ]
+
+    def regrade():
+        module.grade_trace(str(sample_trace), "task.yaml")
+        return grader_env.grade_calls[-1]["audit_data"]
+
+    graded = regrade()
+    assert graded["gmail"] == {**gmail, "sent": sent}
+    assert "sent" not in gmail
+    assert "sent" not in graded["other"]
+
+    # An explicit empty list is evidence, even on a mixed-version trace.
+    gmail["sent"] = []
+    assert regrade()["gmail"]["sent"] == []
+
+
+def test_gmail_sent_messages_do_not_add_undeclared_actions(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    audits = {"gmail": {"sent_messages": [{"subject": "JOB-007"}]}}
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    module.grade_trace(str(sample_trace), "task.yaml")
+    assert "sent" not in grader_env.grade_calls[-1]["audit_data"]["gmail"]
+
+
 def test_missing_required_audit_stops_regrade_before_judge(
     grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -65,6 +65,7 @@ except ImportError:
 
 
 if __package__:
+    from .audit_actions import audit_for_action
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .session_order import (
@@ -75,6 +76,7 @@ if __package__:
         normalize_timestamp,
     )
 else:  # Also support running session_trace_converter.py directly.
+    from audit_actions import audit_for_action
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from mcp_names import mock_mcp_name, sandbox_mcp_name
     from session_order import (
@@ -492,6 +494,7 @@ def _check_branch_audit(
         if not isinstance(action, dict) or not action.get("required", True):
             continue
         service = action.get("service")
+        audits = audit_for_action(audits, service, action.get("action_key"))
         audit = audits.get(service)
         if not isinstance(audit, dict) or not audit.get(action.get("action_key")):
             continue

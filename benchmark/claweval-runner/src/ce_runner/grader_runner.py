@@ -58,6 +58,11 @@ from claw_eval.models.scoring import compute_task_score, is_pass
 from claw_eval.models.task import TaskDefinition
 from claw_eval.trace.reader import load_trace
 
+if __name__ == "__main__" and not __package__:
+    from audit_actions import audit_for_action
+else:
+    from ce_runner.audit_actions import audit_for_action
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -481,6 +486,9 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     for action in getattr(task, "expected_actions", ()):
         if action.required and not isinstance(audit_data.get(action.service), dict):
             raise ValueError(f"Missing required audit object for {action.service}")
+        audit_data = audit_for_action(
+            audit_data, action.service, getattr(action, "action_key", None)
+        )
 
     # The sandbox returns -1 for a command timeout under HTTP 200.
     # Other negative return codes indicate termination by a signal.
