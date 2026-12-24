@@ -1019,7 +1019,7 @@ def convert_session_to_trace(
     mode = out_path.stat().st_mode & 0o777 if out_path.exists() else None
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent)
+        prefix=".ce-trace-", suffix=".tmp", dir=str(out_path.parent)
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
