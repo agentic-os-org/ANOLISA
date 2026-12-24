@@ -995,8 +995,11 @@ The whole-cgroup baseline has its own plan. Removing a Policy rebuilds only the 
 Removing the last source withdraws its installation. If the same path has incompatible
 kinds or exclusions, or the group exceeds 64 targets, resolve the conflict before retrying.
 To prepare a session-specific Binding, add `principal has sessionId && principal.sessionId == "A"` to the same `when` clause.
-Use a case-sensitive ID of at most 256 UTF-8 bytes. The production client reports
-`AGENTSIGHT_SESSION_UNSUPPORTED` for these plans. They provide no runtime isolation.
+Use the Runtime's exact case-sensitive ID of at most 256 UTF-8 bytes.
+Session deployment requires an observed Kubernetes memory-v1 cgroup and a compatible
+ActPlane Session enforcer. Removing the last Session rule clears its restrictions
+and preserves container rules. A Session that has never received a policy cannot
+access managed directories under this candidate protocol.
 After creating the Policy, check for `READY` on the Binding for the current container and revision.
 See [deployment requirements and limits](../../../../src/agent-sec-core/v2/README.md#cgroup-file-policies).
 

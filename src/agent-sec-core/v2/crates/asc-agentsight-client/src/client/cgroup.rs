@@ -1,5 +1,6 @@
 //! Only registrations confirmed against the selected cgroup may enter the enforcer's generation space.
 
+mod session;
 mod wire;
 
 use std::path::PathBuf;
@@ -254,8 +255,11 @@ impl CgroupClient {
         Ok(mode)
     }
 
-    fn register(&self, instance: &CgroupIdentity) -> Result<(Target, CgroupRegistration), Failure> {
-        let registration = self.fence(instance)?;
+    fn register(
+        &self,
+        instance: &CgroupIdentity,
+        registration: CgroupRegistration,
+    ) -> Result<Target, Failure> {
         let operation = match registration {
             CgroupRegistration::Directory => Operation::RegisterCgroupTarget {
                 kernel_boot_id: &instance.boot_id,
@@ -298,7 +302,7 @@ impl CgroupClient {
             ) if target.root_level == root_level => {}
             _ => return Err(reject("AGENTSIGHT_CGROUP_TARGET_MISMATCH")),
         }
-        Ok((target, registration))
+        Ok(target)
     }
 
     fn get(&self, key: &Cleanup) -> Result<Status, Failure> {
@@ -320,7 +324,15 @@ impl CgroupClient {
             observations: Vec::new(),
             error: None,
         };
-        let result = self.install(previous, prepared, &mut report);
+        let result = if prepared.format == session::FORMAT {
+            if previous.is_empty() {
+                self.install_session(prepared)
+            } else {
+                Err(reject("AGENTSIGHT_INVALID_PREVIOUS_TARGETS"))
+            }
+        } else {
+            self.install(previous, prepared, &mut report)
+        };
         report.observations.push(Observation {
             target: prepared.target.clone(),
             presence: match result {
@@ -375,7 +387,8 @@ impl CgroupClient {
                 return Err(reject("AGENTSIGHT_INVALID_PREVIOUS_TARGETS"));
             }
         }
-        let (target, registration) = self.register(&key.instance)?;
+        let registration = self.fence(&key.instance)?;
+        let target = self.register(&key.instance, registration)?;
         let Reply::Bindings(records) = wire::call(&self.socket, &Operation::ListBindings)? else {
             return Err(mismatch());
         };
@@ -672,9 +685,7 @@ impl TargetDeploymentClient for CgroupClient {
                 {
                     return Err(reject("AGENTSIGHT_INVALID_SESSION_PLAN"));
                 }
-                // The cgroup protocol cannot enforce a session qualifier. Stop before
-                // resolving the instance, registering a target or contacting the enforcer.
-                return Err(reject("AGENTSIGHT_SESSION_UNSUPPORTED"));
+                return self.prepare_session(instance, session_id, &plan.policy);
             }
             AgentSightScopePlan::ProcessTree { .. } => {
                 return Err(reject("AGENTSIGHT_INVALID_SCOPE"));
@@ -722,6 +733,27 @@ impl TargetDeploymentClient for CgroupClient {
     }
 
     fn delete(&self, targets: &[TargetRef]) -> DeploymentReport {
+        if targets.iter().any(session::is_session) {
+            // Each Session group owns one stable authorization across all revisions.
+            let result = match targets {
+                [target] => self.clear_session(target),
+                _ => Err(reject("AGENTSIGHT_INVALID_TARGET_REFERENCE")),
+            };
+            return DeploymentReport {
+                observations: targets
+                    .iter()
+                    .map(|target| Observation {
+                        target: target.clone(),
+                        presence: if result.is_ok() {
+                            Presence::Absent
+                        } else {
+                            Presence::Unknown
+                        },
+                    })
+                    .collect(),
+                error: result.err(),
+            };
+        }
         match self.keys(targets) {
             Ok(keys) => self.withdraw_all(targets, &keys, None),
             Err(error) => DeploymentReport {

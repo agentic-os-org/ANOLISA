@@ -1,6 +1,8 @@
 //! Exercise the private enforcer transport with scripted, bounded responses.
 
 mod common;
+#[path = "cgroup/session.rs"]
+mod session;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -64,7 +66,7 @@ fn container_plan(revision: u32) -> TargetBindingPlan {
 }
 
 #[test]
-fn session_plans_never_reach_the_cgroup_or_process_endpoint() {
+fn unsupported_session_plans_never_fall_back_to_cgroup_or_process() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("enforcer.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -73,7 +75,7 @@ fn session_plans_never_reach_the_cgroup_or_process_endpoint() {
     let identity = Identity::default();
     let wire = Wire::new([]);
     let pid = AgentSightClient::with_dependencies(wire.clone(), identity.clone());
-    let mut plan = container_plan(7);
+    let mut plan = file_plan(7, &deletion(), Some("unified_v2"));
     let mut doc: Value = serde_json::from_slice(&plan.content).unwrap();
     doc["scope"]["kind"] = json!("session");
     doc["schemaVersion"] = json!(4);

@@ -117,7 +117,8 @@ P2 单独绑定 A。四个 Binding 按完整实例身份和可选会话 ID 合�
 见[聚合与回收测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/session_dispatch.rs)。
 应用需在会话结束时移除对应语句或策略。同一键重新出现时，须等待旧 Binding 清理完成，再创建新 Binding。
 见[分组和重启测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/session_groups.rs)。
-ActPlane 会话接口尚未接入，生产客户端拒绝会话计划，不能据此认定运行时隔离生效。
+会话组移除最后一份来源时，用更高版本下发空黑名单，保留远端授权 ID。重新创建 Binding 时先查询版本。
+SecCore 不监听会话起止事件，也不为从未配置策略的会话主动下发空黑名单。
 
 主机重启恢复时，当前 boot ID 与保存实例不同即证明旧实例已退出；首次扫描前经 PAP
 持久化其 Binding 删除意图，不受 PID metadata 读取失败影响。相同 boot 的实例继续遵循
