@@ -83,7 +83,7 @@ def resolve_report_configuration(
                     f"Report configuration {config_file}: judge.{judge_key} must be a "
                     f"string or null, got {type(value).__name__}"
                 )
-            result[result_key] = value or ""
+            result[result_key] = value.strip() if isinstance(value, str) else ""
         for key, fallback in (("trace_dir", "traces"), ("tasks_dir", "tasks")):
             value = defaults.get(key)
             if value is not None and not isinstance(value, str):
@@ -105,13 +105,13 @@ def resolve_report_configuration(
     }
     if include_output_dir:
         overrides["output_dir"] = output_dir
-    result.update(
-        {
-            key: value
-            for key, value in overrides.items()
-            if value and (not isinstance(value, str) or value.strip())
-        }
-    )
+    normalized_overrides = {}
+    for key, value in overrides.items():
+        if isinstance(value, str):
+            value = value.strip()
+        if value:
+            normalized_overrides[key] = value
+    result.update(normalized_overrides)
 
     for key, directory in (
         ("trace_dir", "traces"),

@@ -140,6 +140,32 @@ def test_unknown_offline_selection_stops_before_output(
     assert not destination.exists()
 
 
+def test_blank_yaml_judge_settings_fail_before_writing_reports(
+    reporter: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tasks, traces = _inputs(tmp_path)
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "judge:\n  api_key: '   '\n  model_id: '  '\n",
+        encoding="utf-8",
+    )
+    destination = tmp_path / "reports"
+    monkeypatch.setattr(reporter, "llm_classify_failure", lambda *args: pytest.fail("classifier called"))
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--config", str(config),
+        "--tasks-dir", str(tasks), "--trace-dir", str(traces),
+        "--output-dir", str(destination),
+    ])
+    with pytest.raises(SystemExit) as error:
+        reporter.main()
+    assert error.value.code == 1
+    assert "judge api_key is not configured" in capsys.readouterr().err
+    assert not destination.exists()
+
+
 def test_offline_flag_preserves_shared_config(
     reporter: ModuleType, tmp_path: Path
 ) -> None:

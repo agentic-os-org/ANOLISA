@@ -163,6 +163,31 @@ def test_empty_cli_overrides_do_not_erase_yaml_settings(reporter, tmp_path):
     assert result["tasks_dir"] == str(tmp_path / "tasks")
 
 
+def test_judge_whitespace_is_normalized_in_yaml_and_overrides(reporter, tmp_path):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "judge:\n  api_key: '   '\n  base_url: '  https://fixture.invalid/v1  '\n  model_id: '   '\n",
+        encoding="utf-8",
+    )
+    result = module.load_config(str(path), overrides())
+    assert result["judge_api_key"] == ""
+    assert result["judge_base_url"] == "https://fixture.invalid/v1"
+    assert result["judge_model_id"] == ""
+
+    result = module.load_config(
+        str(path),
+        overrides(
+            judge_api_key="  padded-key  ",
+            judge_base_url="  https://override.invalid/v1  ",
+            judge_model="  padded-model  ",
+        ),
+    )
+    assert result["judge_api_key"] == "padded-key"
+    assert result["judge_base_url"] == "https://override.invalid/v1"
+    assert result["judge_model_id"] == "padded-model"
+
+
 def test_absolute_yaml_paths_remain_absolute(reporter, tmp_path):
     _, module = reporter
     path = tmp_path / "config.yaml"
