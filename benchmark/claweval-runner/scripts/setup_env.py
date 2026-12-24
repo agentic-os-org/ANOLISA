@@ -1128,6 +1128,114 @@ def verify_installation(config_path: str | Path | None = None):
         log("\n✅ Setup complete!")
 
 
+_CLAWEVAL_MCP_PREFIXES = ("claw-eval-", "ce-mock-", "ce-sb-")
+
+
+def _is_claweval_mcp_server(key: object) -> bool:
+    """Return True when *key* names a ce-runner MCP server (case-insensitive)."""
+    return isinstance(key, str) and key.lower().startswith(_CLAWEVAL_MCP_PREFIXES)
+
+
+def _list_dir_entries(directory: Path) -> tuple[list[Path], str | None]:
+    """Return sorted child paths or an error string when listing fails."""
+    try:
+        return sorted(directory.iterdir()), None
+    except OSError as exc:
+        return [], f"cannot inspect directory {directory}: {exc}"
+
+
+def _residual_artifact_errors(
+    resolved_config: Path, config_suffix: str
+) -> list[str]:
+    """Return residual ce-runner artifacts in config and OpenClaw state dir."""
+    errors: list[str] = []
+    openclaw_dir = resolved_config.parent
+    fix_hint = f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
+
+    if resolved_config.exists():
+        try:
+            with open(resolved_config, encoding="utf-8") as f:
+                oc_config = json.load(f)
+        except (json.JSONDecodeError, OSError, UnicodeError):
+            oc_config = None
+        if isinstance(oc_config, dict):
+            agents_section = oc_config.get("agents")
+            agents_list = (
+                agents_section.get("list", [])
+                if isinstance(agents_section, dict)
+                else []
+            )
+            if not isinstance(agents_list, list):
+                agents_list = []
+            leftover_agents = [
+                a["id"]
+                for a in agents_list
+                if isinstance(a, dict)
+                and isinstance(a.get("id"), str)
+                and a["id"].lower().startswith("claweval-")
+            ]
+            if leftover_agents:
+                errors.append(
+                    f"Residual claweval agents: {leftover_agents}. {fix_hint}"
+                )
+            mcp_section = oc_config.get("mcp")
+            servers = (
+                mcp_section.get("servers", {})
+                if isinstance(mcp_section, dict)
+                else {}
+            )
+            if not isinstance(servers, dict):
+                servers = {}
+            leftover_servers = [k for k in servers if _is_claweval_mcp_server(k)]
+            if leftover_servers:
+                errors.append(
+                    f"Residual MCP servers: {leftover_servers}. {fix_hint}"
+                )
+
+    if openclaw_dir.is_dir():
+        entries, err = _list_dir_entries(openclaw_dir)
+        if err is not None:
+            errors.append(err)
+        leftover_dirs = [
+            d for d in entries if d.name.lower().startswith("workspace-claweval-")
+        ]
+        if leftover_dirs:
+            errors.append(
+                f"Residual workspace dirs: {len(leftover_dirs)} found. {fix_hint}"
+            )
+
+    agents_dir = openclaw_dir / "agents"
+    if agents_dir.is_dir():
+        entries, err = _list_dir_entries(agents_dir)
+        if err is not None:
+            errors.append(err)
+        leftover_agent_dirs = [
+            d for d in entries if d.name.lower().startswith("claweval-")
+        ]
+        if leftover_agent_dirs:
+            errors.append(
+                f"Residual agent dirs: {len(leftover_agent_dirs)} found. {fix_hint}"
+            )
+
+    mcporter_dir = openclaw_dir / "mcporter"
+    if mcporter_dir.is_dir():
+        entries, err = _list_dir_entries(mcporter_dir)
+        if err is not None:
+            errors.append(err)
+        leftover_mcporter = [
+            f
+            for f in entries
+            if f.name.lower().startswith("claw-eval-")
+            and f.name.lower().endswith(".json")
+        ]
+        if leftover_mcporter:
+            errors.append(
+                f"Residual mcporter configs: {len(leftover_mcporter)} found. {fix_hint}"
+            )
+
+    return errors
+
+
 def run_check_mode(config_path: str | Path | None = None):
     """Read-only environment validation: pass = ce-runner batch will work.
 
@@ -1138,7 +1246,6 @@ def run_check_mode(config_path: str | Path | None = None):
     import socket
 
     resolved_config = resolve_openclaw_config_path(config_path)
-    openclaw_dir = resolved_config.parent
     config_suffix = (
         f" --config {shlex.quote(str(resolved_config))}"
         if config_path is not None
@@ -1451,67 +1558,9 @@ def run_check_mode(config_path: str | Path | None = None):
 
     # ── 12. No residual ce-runner artifacts ───────────────────────────────
     log("Checking for residual artifacts...")
-    if resolved_config.exists():
-        try:
-            with open(resolved_config, encoding="utf-8") as f:
-                oc_config = json.load(f)
-            if isinstance(oc_config, dict):
-                agents_section = oc_config.get("agents")
-                agents_list = (
-                    agents_section.get("list", [])
-                    if isinstance(agents_section, dict)
-                    else []
-                )
-                if not isinstance(agents_list, list):
-                    agents_list = []
-                leftover_agents = [
-                    a["id"]
-                    for a in agents_list
-                    if isinstance(a, dict)
-                    and isinstance(a.get("id"), str)
-                    and a["id"].lower().startswith("claweval-")
-                ]
-                if leftover_agents:
-                    errors.append(
-                        f"Residual claweval agents: {leftover_agents}. "
-                        f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
-                    )
-                mcp_section = oc_config.get("mcp")
-                servers = (
-                    mcp_section.get("servers", {})
-                    if isinstance(mcp_section, dict)
-                    else {}
-                )
-                if not isinstance(servers, dict):
-                    servers = {}
-                leftover_servers = [
-                    k
-                    for k in servers
-                    if isinstance(k, str)
-                    and k.lower().startswith(("claw-eval-", "ce-mock-", "ce-sb-"))
-                ]
-                if leftover_servers:
-                    errors.append(
-                        f"Residual MCP servers: {leftover_servers}. "
-                        f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
-                    )
-        except (json.JSONDecodeError, OSError, UnicodeError):
-            pass
-    leftover_dirs = (
-        [
-            d
-            for d in sorted(openclaw_dir.iterdir())
-            if d.name.lower().startswith("workspace-claweval-")
-        ]
-        if openclaw_dir.is_dir()
-        else []
-    )
-    if leftover_dirs:
-        errors.append(
-            f"Residual workspace dirs: {len(leftover_dirs)} found. "
-            f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
-        )
-    if not any("Residual" in e for e in errors):
+    residual_errors = _residual_artifact_errors(resolved_config, config_suffix)
+    errors.extend(residual_errors)
+    if not residual_errors:
         log("  ✅ No residual artifacts")
     print()
 

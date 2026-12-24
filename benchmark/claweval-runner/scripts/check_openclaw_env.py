@@ -103,6 +103,14 @@ def _is_claweval_agent(agent: object) -> bool:
     return isinstance(agent_id, str) and agent_id.lower().startswith("claweval-")
 
 
+_CLAWEVAL_MCP_PREFIXES = ("claw-eval-", "ce-mock-", "ce-sb-")
+
+
+def _is_claweval_mcp_server(key: object) -> bool:
+    """Return True when *key* names a ce-runner MCP server (case-insensitive)."""
+    return isinstance(key, str) and key.lower().startswith(_CLAWEVAL_MCP_PREFIXES)
+
+
 def _write_fd_utf8(fd: int, data: str) -> None:
     """Write UTF-8 text + trailing newline to *fd*, fsync, and always close *fd*."""
     try:
@@ -335,7 +343,7 @@ def check_config(config_path: str | Path | None = None) -> list[str]:
     mcp_section = _expect_section(config, "mcp", dict, "mcp", issues)
     servers = _expect_section(mcp_section, "servers", dict, "mcp.servers", issues)
     for key in servers:
-        if isinstance(key, str) and key.startswith(("claw-eval-", "ce-mock-", "ce-sb-")):
+        if _is_claweval_mcp_server(key):
             issues.append(f"mcp.server '{key}' still present")
 
     # Check tools config
@@ -525,7 +533,7 @@ def _fix_mcp_servers(config: dict) -> list[str]:
     if not isinstance(servers, dict):
         return removed
     for key in list(servers):
-        if isinstance(key, str) and key.startswith(("claw-eval-", "ce-mock-", "ce-sb-")):
+        if _is_claweval_mcp_server(key):
             del servers[key]
             removed.append(key)
     return removed
