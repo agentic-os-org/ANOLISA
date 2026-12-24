@@ -73,6 +73,13 @@ impl Drop for DirectoryLock {
     }
 }
 
+fn validate_file_name(path: &Path, name: &str) -> Result<(), CredentialStoreError> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(unsafe_path(path, "file name must be one path component"));
+    }
+    Ok(())
+}
+
 impl PinnedDirectory {
     /// Opens an existing directory, or returns `Ok(None)` when it is absent.
     pub(crate) fn open_existing(
@@ -185,6 +192,7 @@ impl PinnedDirectory {
         limit: u64,
     ) -> Result<Option<Vec<u8>>, CredentialStoreError> {
         let path = self.path.join(name);
+        validate_file_name(&path, name)?;
         let file = match openat(
             &self.file,
             name,
@@ -218,6 +226,9 @@ impl PinnedDirectory {
             replaced: false,
             error,
         };
+        if let Err(error) = validate_file_name(&self.path.join(name), name) {
+            return Err(not_replaced(error));
+        }
         let temporary = temporary_name().map_err(not_replaced)?;
         let temporary_path = self.path.join(&temporary);
         let result = (|| {
@@ -394,9 +405,7 @@ pub fn write_owner_file(
             "writer must run as the destination owner and group",
         ));
     }
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-        return Err(unsafe_path(&path, "file name must be one path component"));
-    }
+    validate_file_name(&path, name)?;
     normalized_absolute(directory)?;
     let parent = create_owner_directories(directory, uid, gid)?;
     let mut file = File::from(
