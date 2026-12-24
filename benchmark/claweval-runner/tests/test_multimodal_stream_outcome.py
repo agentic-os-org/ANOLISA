@@ -106,12 +106,35 @@ def test_truncated_stream_cannot_complete_a_trial(image_turn, body):
     assert error == "http_stream_incomplete"
 
 
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_done_cannot_complete_a_truncated_reply(image_turn, reason):
+    run, _ = image_turn
+    final = json.dumps({"choices": [{"delta": {}, "finish_reason": reason}]})
+    body = (
+        'data: {"choices":[{"delta":{"content":"Partial"},"finish_reason":null}]}\n\n'
+        f"data: {final}\n\n"
+        'data: {"choices":[],"usage":{"completion_tokens":1}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    assert run(body) == ("", "http_stream_incomplete")
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_truncated_json_reply_cannot_supply_a_session(image_turn, reason):
+    run, _ = image_turn
+    choice = {"message": {"content": "Partial"}, "finish_reason": reason}
+    body = json.dumps({"choices": [choice]})
+    assert run(body, media_type="application/json") == ("", "http_stream_incomplete")
+
+
 def test_success_keeps_model_text_that_mentions_errors(image_turn):
     run, transcript = image_turn
     body = (
         b": heartbeat\n\n"
-        b'data: {"choices":[{"delta":{"content":"error: [DONE]"}}]}\n\n'
-        b'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+        b'data: {"choices":[{"delta":{"content":"error: length [DONE]"},"finish_reason":null}]}\n\n'
+        b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'
+        b'data: {"choices":[],"usage":{"completion_tokens":1}}\n\n'
+        b"data: [DONE]\n\n"
     )
     assert run(body) == (transcript, "")
 

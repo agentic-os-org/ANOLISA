@@ -150,8 +150,10 @@ ce-runner 支持三种任务前缀,对应不同执行模式:
 | M | 多模态 | 首轮 HTTP API(图片/视频附件)+ sandbox 容器 |
 | C | 用户 Agent | 多轮 agent ↔ UserAgent 对话循环 |
 
-图片任务首轮会先检查网关的流式响应。即使 HTTP 状态为 200，顶层错误事件或在
-`[DONE]` 之前中断的响应也会使本次试验失败，运行器会跳过评分。
+图片任务首轮会先检查网关响应。即使 HTTP 状态为 200，顶层错误或在
+`[DONE]` 之前中断的流式响应也会使本次试验失败。若流式或 JSON 响应中的
+`finish_reason` 为 `length` 或 `content_filter`，即使随后收到 `[DONE]`，
+运行器也会报告 `http_stream_incomplete`。以上情况均会跳过评分。
 
 如果操作系统在进程启动前因参数过长拒绝执行（`E2BIG`），运行器会用私有临时文件
 传递完整文本。首轮与追问均保留原来的 Agent、会话、超时和 `--thinking high`。

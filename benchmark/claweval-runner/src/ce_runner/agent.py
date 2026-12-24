@@ -83,6 +83,22 @@ def _clear_agent_error() -> None:
 
 # ── HTTP API (multimodal) ────────────────────────────────────────────────────
 
+def _completion_payload_error(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    if payload.get("error") is not None:
+        return "http_stream_error"
+    # A truncated reply can still be followed by a usage chunk and [DONE].
+    choices = payload.get("choices")
+    if isinstance(choices, list) and any(
+        isinstance(choice, dict)
+        and choice.get("finish_reason") in ("length", "content_filter")
+        for choice in choices
+    ):
+        return "http_stream_incomplete"
+    return ""
+
+
 def _completion_error(response: httpx.Response) -> str:
     """Check the gateway's terminal evidence before looking up its transcript."""
     body = response.read()
@@ -92,8 +108,8 @@ def _completion_error(response: httpx.Response) -> str:
             payload = json.loads(body)
         except ValueError:
             return "http_stream_incomplete"
-        if isinstance(payload, dict) and payload.get("error") is not None:
-            return "http_stream_error"
+        if error := _completion_payload_error(payload):
+            return error
         if not isinstance(payload, dict) or not payload.get("choices"):
             return "http_stream_incomplete"
         return ""
@@ -116,8 +132,8 @@ def _completion_error(response: httpx.Response) -> str:
             payload = json.loads(value)
         except ValueError:
             return "http_stream_incomplete"
-        if isinstance(payload, dict) and payload.get("error") is not None:
-            return "http_stream_error"
+        if error := _completion_payload_error(payload):
+            return error
     return "http_stream_incomplete"
 
 

@@ -164,9 +164,11 @@ ce-runner supports three task prefixes with different execution modes:
 | M | Multimodal | HTTP API first turn (image/video attachments) + sandbox container |
 | C | User Agent | Multi-round agent ↔ UserAgent dialogue loop |
 
-For an image prompt, the runner checks the gateway stream before accepting
-the session. A top-level error event fails the trial even under HTTP 200.
-A stream that ends before `[DONE]` also fails. The grader skips both cases.
+For an image prompt, the runner checks the gateway response before accepting
+the session. A top-level error or a stream ending before `[DONE]` fails the
+trial even under HTTP 200. If a streamed or JSON reply reports `finish_reason`
+of `length` or `content_filter`, the runner reports `http_stream_incomplete`
+even if `[DONE]` follows. The grader skips these failed trials.
 
 If the OS rejects the CLI argument list before launch (`E2BIG`), the
 runner passes the full text through a private temporary file. It keeps
