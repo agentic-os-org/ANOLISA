@@ -252,7 +252,7 @@ def find_dropped_provider_model_refs(existing, config, merged):
     A ref is reported only when its provider is configured in this run, the
     model was listed under that provider in the existing config, it is no
     longer listed in the merged config, and the ref is still present in
-    ``agents.defaults.models``. Malformed nested values are ignored.
+    the model catalog or default fallback list. Ignore malformed values.
     """
 
     def providers(value):
@@ -277,13 +277,18 @@ def find_dropped_provider_model_refs(existing, config, merged):
                 result.add(model_id)
         return result
 
-    agent_models = {}
+    agent_models = set()
     if isinstance(merged, dict):
         agents = merged.get("agents")
         defaults = agents.get("defaults") if isinstance(agents, dict) else None
         models = defaults.get("models") if isinstance(defaults, dict) else None
         if isinstance(models, dict):
-            agent_models = models
+            agent_models.update(models)
+        selection = defaults.get("model") if isinstance(defaults, dict) else None
+        if isinstance(selection, dict):
+            fallbacks = selection.get("fallbacks")
+            if isinstance(fallbacks, list):
+                agent_models.update(ref for ref in fallbacks if isinstance(ref, str))
 
     existing_providers = providers(existing)
     merged_providers = providers(merged)
@@ -1296,7 +1301,7 @@ def apply_config(config, config_path, *, dry_run=False):
         print(
             "  [WARN] Provider model definitions not listed in this run: "
             + ", ".join(dropped_refs)
-            + ". Their agents.defaults.models entries were left unchanged; "
+            + ". Their agent references were left unchanged; "
             "re-run with --extra-model <model-id> to list them again if "
             "still desired."
         )
