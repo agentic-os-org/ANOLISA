@@ -736,13 +736,16 @@ install_node() {
     fi
 
     if [ -n "$installed_ver" ]; then
-        mkdir -p "$HOME/.local/bin"
-        local tool
-        for tool in node npm npx; do
-            if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
-                log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
-            fi
-        done
+        if mkdir -p "$HOME/.local/bin" 2>/dev/null; then
+            local tool
+            for tool in node npm npx; do
+                if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
+                    log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
+                fi
+            done
+        else
+            log_warn "Could not create $HOME/.local/bin. Using the managed Node.js bin directory for setup."
+        fi
 
         export PATH="$node_dir/bin:$PATH"
         log_success "Node.js $installed_ver installed to ~/.hermes/node/"
@@ -1449,11 +1452,23 @@ setup_path() {
     fi
 
     # Create a user-facing shim for the hermes command.
-    mkdir -p "$command_link_dir"
+    if ! mkdir -p "$command_link_dir" 2>/dev/null; then
+        log_warn "Could not create $command_link_dir; hermes was not linked."
+        log_info "Fix the path and re-run this script to create the hermes command."
+        return 0
+    fi
+    if [ -d "$command_link_dir/hermes" ] && [ ! -L "$command_link_dir/hermes" ]; then
+        log_warn "Cannot link hermes: $command_link_dir/hermes is a directory."
+        log_info "Move it aside and re-run this script to create the hermes command."
+        return 0
+    fi
     if [ "$HERMES_BIN" -ef "$command_link_dir/hermes" ]; then
         log_info "hermes is already available at $command_link_display_dir/hermes"
     else
-        ln -sfn "$HERMES_BIN" "$command_link_dir/hermes"
+        ln -sfn "$HERMES_BIN" "$command_link_dir/hermes" 2>/dev/null || {
+            log_warn "Could not link $command_link_display_dir/hermes; add it manually after fixing permissions."
+            return 0
+        }
         log_success "Symlinked hermes → $command_link_display_dir/hermes"
     fi
 

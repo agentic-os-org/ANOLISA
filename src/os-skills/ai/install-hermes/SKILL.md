@@ -320,6 +320,7 @@ hermes gateway status  # 6. 检查网关
   ```bash
   bash install.sh --full
   ```
+- `setup_path()` 创建 `~/.local/bin` 或 `hermes` 软链前检查占用与权限：`~/.local/bin` 不是目录（普通文件、悬空软链）或不可写、`~/.local/bin/hermes` 是真实目录时只告警并跳过链接，不再因 `set -e` 中断后续配置、向导与网关步骤，也不会在目录内创建嵌套软链并误报成功；`install_node()` 无法创建 `~/.local/bin` 时同样告警并继续使用托管 Node.js 目录
 
 ### 坑 2：Python venv 重复安装（已内置优化）
 
