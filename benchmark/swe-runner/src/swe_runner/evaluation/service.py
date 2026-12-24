@@ -30,11 +30,13 @@ from io import BytesIO, StringIO
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
 from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name
+from swe_runner.common.models import EvaluationConfig
 from swe_runner.evaluation.models import EvalReport
 
 logger = logging.getLogger(__name__)
@@ -393,8 +395,25 @@ def run_evaluation(
     cache_level: str = "env",
     namespace: str | None = "swebench",
 ) -> None:
-    # Validate before importing the harness or probing Docker. The same
-    # normalized predictions must be passed to the harness after validation.
+    # Validate options and predictions before importing the harness or probing
+    # Docker. The same normalized predictions must be passed after validation.
+    try:
+        EvaluationConfig.model_validate(
+            {
+                "subset": subset,
+                "split": split,
+                "workers": workers,
+                "timeout": timeout,
+                "run_id": run_id,
+                "cache_level": cache_level,
+            }
+        )
+    except ValidationError as exc:
+        first = exc.errors(include_url=False)[0]
+        field = str(first["loc"][-1]) if first.get("loc") else ""
+        msg = str(first.get("msg", exc))
+        raise ValueError(f"Invalid evaluation {field}: {msg}" if field else msg) from exc
+
     try:
         predictions = _load_normalized_predictions(preds_path)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:

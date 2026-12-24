@@ -21,7 +21,8 @@ import pytest
 from typer.testing import CliRunner
 
 from swe_runner.cli import app
-from swe_runner.cli_commands import CommandUsageError, build_run_settings
+from swe_runner.cli_commands import CommandUsageError, build_evaluation_config, build_run_settings
+from swe_runner.evaluation import run_evaluation
 
 
 def test_build_run_settings_maps_cli_values_to_settings(tmp_path: Path) -> None:
@@ -220,3 +221,105 @@ def test_build_run_settings_converts_model_validation_errors(tmp_path: Path) -> 
             per_case_prompt=False,
             temperature=float("nan"),
         )
+
+
+def test_build_evaluation_config_maps_valid_values_and_generates_run_id() -> None:
+    explicit = build_evaluation_config(
+        subset="verified",
+        split="dev",
+        workers=2,
+        timeout=600,
+        run_id="manual-run_1",
+        cache_level="base",
+    )
+    assert explicit.subset == "verified"
+    assert explicit.split == "dev"
+    assert explicit.workers == 2
+    assert explicit.timeout == 600
+    assert explicit.run_id == "manual-run_1"
+    assert explicit.cache_level == "base"
+
+    generated = build_evaluation_config(
+        subset="lite",
+        split="test",
+        workers=4,
+        timeout=1800,
+        run_id=None,
+        cache_level="env",
+    )
+    assert generated.run_id.startswith("eval-")
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_flag", "expected_detail"),
+    [
+        (["--workers", "0"], "--workers", "greater than or equal to 1"),
+        (["--workers", "-2"], "--workers", "greater than or equal to 1"),
+        (["--timeout", "0"], "--timeout", "greater than 0"),
+        (["--timeout", "-10"], "--timeout", "greater than 0"),
+        (["--cache-level", "bogus"], "--cache-level", "'none', 'base', 'env' or 'instance'"),
+        (["--run-id", ""], "--run-id", "single path component"),
+        (["--run-id", "   "], "--run-id", "single path component"),
+        (["--run-id", " manual "], "--run-id", "single path component"),
+        (["--run-id", ".."], "--run-id", "single path component"),
+        (["--run-id", "../escape"], "--run-id", "single path component"),
+        (["--run-id", "a/b"], "--run-id", "single path component"),
+        (["--run-id", r"a\b"], "--run-id", "single path component"),
+        (["--subset", "   "], "--subset", "non-empty"),
+        (["--split", "   "], "--split", "non-empty"),
+    ],
+)
+def test_evaluate_cli_reports_usage_error_for_invalid_options(
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_flag: str,
+    expected_detail: str,
+) -> None:
+    preds = tmp_path / "preds.json"
+    preds.write_text('{"i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff"}}', encoding="utf-8")
+    output = tmp_path / "out"
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as mock_logging,
+        patch("swe_runner.cli_commands.run_patch_evaluation") as mock_eval,
+    ):
+        result = CliRunner().invoke(
+            app,
+            ["evaluate", "--predictions", str(preds), "--output", str(output), *extra_args],
+        )
+
+    mock_logging.assert_not_called()
+    mock_eval.assert_not_called()
+    assert not output.exists()
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    normalized_output = " ".join(result.output.split())
+    assert "Error:" in normalized_output
+    assert expected_flag in normalized_output
+    assert expected_detail in normalized_output
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_field"),
+    [
+        ({"workers": 0}, "workers"),
+        ({"timeout": 0}, "timeout"),
+        ({"cache_level": "invalid"}, "cache_level"),
+        ({"run_id": "../escape"}, "run_id"),
+        ({"run_id": "   "}, "run_id"),
+        ({"subset": "  "}, "subset"),
+        ({"split": "  "}, "split"),
+    ],
+)
+def test_run_evaluation_rejects_invalid_options_before_side_effects(
+    tmp_path: Path,
+    kwargs: dict[str, object],
+    expected_field: str,
+) -> None:
+    preds = tmp_path / "preds.json"
+    preds.write_text('{"i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "diff"}}', encoding="utf-8")
+    output = tmp_path / "evaluate"
+    with patch("swebench.run_evaluation") as mock_backend, pytest.raises(ValueError, match=expected_field):
+        run_evaluation(preds, output, **kwargs)  # type: ignore[arg-type]
+
+    mock_backend.assert_not_called()
+    assert not output.exists()
