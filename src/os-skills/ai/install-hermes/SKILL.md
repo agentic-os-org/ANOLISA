@@ -48,6 +48,7 @@ hermes doctor      # 验证
 > - **安装完成后会自动安装 tokenless 插件**（token 用量追踪和响应压缩），无需额外操作
 > - Linux 发行版检测以逐行只读方式安全解析 `/etc/os-release` 中的 `ID=`（不通过 dot-source 执行文件）；当文件缺失、不可读或缺少有效 `ID=` 时自动回退为 `unknown`
 > - 初始化 `~/.hermes/.env`、`config.yaml` 与 `SOUL.md` 时均校验目标为普通文件：悬空软链或指向目录的软链会以 `0600` 原子替换而不写入链接目标；若目标为实际目录或 FIFO 等非普通文件则报错中止并保留原路径不变
+> - 安装脚本会把 `~/.local/bin` 写入实际使用的 shell 配置：Bash 缺少 `~/.bashrc` 时会自动创建（交互式终端可直接找到 `hermes`），并同步更新登录配置（`~/.bash_profile`/`~/.bash_login`/`~/.profile`）；Zsh 缺少 `~/.zshrc` 时同样会创建；目标路径不是普通文件（目录、FIFO 等）时跳过并告警。安装结束提示的 `source ...` 命令指向实际更新的配置文件；若 `~/.local/bin` 已在 `PATH` 中则直接提示可用
 > - Linux 包管理器按发行版家族识别：Ubuntu/Debian 衍生版（Linux Mint、Pop!_OS、Kali、Raspbian 等）使用 apt，Fedora/RHEL 衍生版（Rocky Linux、AlmaLinux、CentOS 等）使用 dnf，Arch 衍生版（Manjaro、EndeavourOS 等）使用 pacman；ripgrep/ffmpeg 自动安装、构建工具检查、Playwright 依赖指引与手动安装提示均按对应家族输出
 
 **安装参数说明**：
@@ -316,7 +317,7 @@ hermes gateway status  # 6. 检查网关
 - 网关后台启动（无 systemd 场景）改为先校验进程存活（含僵尸进程判定）：`nohup hermes gateway` 启动后若进程已退出（例如入口脚本缺失或不可执行），只告警并提示 `hermes gateway`，不再打印 `Gateway started`
 - Debian/Ubuntu 的构建工具（build-essential、python3-dev、libffi-dev）安装：以 root 运行（常见于无 `sudo` 的容器/CI）时直接调用 `apt-get`，失败仅告警；既非 root 又无 `sudo` 时输出手动安装提示；依赖安装失败的提示不再固定要求 `sudo apt install`
 - 默认最小安装（不含重型 extras），需要完整功能时加 `--full`：
-- `setup_path()` 追加 PATH 前检查 shell 配置可写性（`[ -e ] && [ ! -w ]`），不存在时再检查父目录可写性，写入仍失败（磁盘满等）只告警：只读配置、不可写目录下的缺失配置和失败写入都会跳过并继续处理其它可写配置，不再因 `set -e` 中断后续配置、向导与网关步骤；全部未能更新时打印 `Add manually:` 提示
+- `setup_path()` 追加 PATH 前检查 shell 配置可写性（`[ -e ] && [ ! -w ]`），不存在时再检查父目录可写性，写入仍失败（磁盘满等）只告警：只读配置、不可写目录下的缺失配置和失败写入都会跳过并继续处理其它可写配置，不再因 `set -e` 中断后续配置、向导与网关步骤；全部未能更新时打印 `Add manually:` 提示；安装结束的 reload 提示会列出实际更新的配置文件
   ```bash
   bash install.sh --full
   ```
