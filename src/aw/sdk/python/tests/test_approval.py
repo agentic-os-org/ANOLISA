@@ -16,7 +16,8 @@ from aw_sdk import (
 )
 from aw_sdk.transport import AwError, rpc
 from aw_sdk.sources import source_capabilities
-from test_source_mutation import start_aw_service, stop_service, read_provider_log
+from service_fixture import start_aw_service, stop_service
+from source_fixture import read_provider_log
 
 
 class AcpTests(unittest.TestCase):
@@ -122,9 +123,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
     async def test_approval(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = Path(tmp)
-            process, endpoint, log = await asyncio.to_thread(
-                start_aw_service, root, approvals=True
-            )
+            process, endpoint, log = await start_aw_service(root, approvals=True)
             seen, shown, aborted = [], asyncio.Event(), asyncio.Event()
 
             async def present(request, cancel):

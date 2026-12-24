@@ -22,14 +22,18 @@ from aw_sdk._execution_context import (
     current_execution_context,
     tool_execution,
 )
-from aw_sdk._profile_carrier import dispose_after_failure, is_deferred
+from aw_sdk._profile_carrier import (
+    _reject_deferred,
+    _reject_foreign_future,
+    dispose_after_failure,
+    is_deferred,
+)
 from aw_sdk._profile_eval import INPUT_ISOLATION_EVENTS, CallFields
 from aw_sdk._profile_patch import Seam
 from aw_sdk._profile_stream import _RequestAsyncStream, _RequestStream
 from aw_sdk._source_helpers import matches_tool, tool_executed, validate_identity
 from aw_sdk._source_mutation import (
     _serialize_input_projection,
-    apply_tool_result,
     isolate_strict_value,
     json_encoded_bytes,
 )
@@ -46,88 +50,6 @@ if TYPE_CHECKING:
     from aw_sdk.profile_source import ProfileSource, _Request
 
 SessionIdentity = ContextVar[str | None] | Callable[[], str | None]
-
-
-def _reject_foreign_future(
-    value: Any, source: ProfileSource, request: _Request, admission: ExitStack
-) -> None:
-    if not asyncio.isfuture(value) or value.get_loop() is source._loop:
-        return
-    try:
-        caller_loop = asyncio.get_running_loop()
-    except RuntimeError:  # A synchronous target may run outside an event loop.
-        caller_loop = None
-    owner_loop = value.get_loop()
-
-    with tool_executed():
-        if value.done():
-            if not value.cancelled():
-                value.result()
-        elif caller_loop is not owner_loop or value is not asyncio.current_task():
-            # A stopped loop may resume later. Transfer admission to the Task
-            # before queueing cancellation, without making the caller wait.
-            pending = admission.pop_all()
-
-            def settled(future: asyncio.Future) -> None:
-                with pending, source._lock:
-                    request.cleanup_tasks.discard(future)
-                    if not future.cancelled():
-                        error = future.exception()
-                        if request.cleanup_error is None:
-                            request.cleanup_error = error
-
-            def cancel() -> None:
-                if value.done():
-                    settled(value)
-                else:
-                    with source._lock:
-                        request.cleanup_tasks.add(value)
-                    value.add_done_callback(settled)
-                    value.cancel()
-
-            if caller_loop is owner_loop:
-                cancel()
-            else:
-                try:
-                    owner_loop.call_soon_threadsafe(cancel)
-                except RuntimeError as error:
-                    pending.close()
-                    raise AwError("source_cleanup_unconfirmed") from error
-        raise AwError("source_target_call_shape_mismatch")
-
-
-async def _dispose_deferred(value: Any) -> None:
-    if asyncio.isfuture(value):
-        value.cancel()
-        try:
-            await value
-        except asyncio.CancelledError:
-            if not value.cancelled():
-                raise
-        return
-    aclose = getattr(value, "aclose", None)
-    if callable(aclose):
-        await aclose()
-    elif callable(close := getattr(value, "close", None)):
-        close()
-
-
-async def _reject_deferred(value: Any) -> None:
-    # Preserve caller cancellation while the request still owns native cleanup.
-    if value is not asyncio.current_task():
-        cleanup = asyncio.create_task(_dispose_deferred(value))
-        cancelled = None
-        while not cleanup.done():
-            try:
-                await asyncio.wait((cleanup,))
-            except asyncio.CancelledError as error:
-                cancelled = error
-        try:
-            cleanup.result()
-        finally:
-            if cancelled is not None:
-                raise cancelled
-    raise AwError("source_target_call_shape_mismatch")
 
 
 def _fallback_step(target: dict[str, Any]) -> Callable[[], AbstractContextManager[None]]:
@@ -368,14 +290,7 @@ class Invocation:
         if self.strict_after and decision.get("coverage") != "checked":
             raise AwError("source_unavailable")
         if "replaced_result" in decision:
-            return apply_tool_result(
-                result,
-                decision["replaced_result"],
-                apply_result=lambda value, replacement: self.fields.write_result(
-                    binding, value, replacement
-                ),
-                custom_extract=True,
-            )
+            return self.fields.write_result(binding, result, deepcopy(decision["replaced_result"]))
         return result
 
 

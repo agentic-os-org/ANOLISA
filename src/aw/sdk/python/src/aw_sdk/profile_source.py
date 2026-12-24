@@ -28,6 +28,8 @@ from aw_sdk._profile_patch import (
     ProfileFinder,
     Seam,
     function_code_sha256,
+    loaded_module,
+    probe_targets,
 )
 from aw_sdk._profile_stream import _Request
 from aw_sdk._source_helpers import validate_identity
@@ -35,13 +37,14 @@ from aw_sdk._source_profile import (
     PROFILE_EVENTS,
     check_profile_binding,
     check_source_capabilities,
+    confirm_profile_routes,
     profile_capabilities,
 )
+from aw_sdk.admission import _check_attach_timeout
 from aw_sdk.client import Instance
 from aw_sdk.sources import (
     LanguageSource,
     SourceSession,
-    confirm_source_routes,
 )
 from aw_sdk.transport import AwError
 
@@ -99,21 +102,7 @@ class ProfileSource:
         self._session_id = None if session_id is None else validate_identity(session_id)
         self._session_id_context = session_id_context
         self._run_tool = _profile_carrier.bind(thread_carrier, session_epoch)
-        self._targets: dict[str, list[dict[str, Any]]] = {}
-        for target in targets:
-            fields = target["fields"]
-            if "permission.request" in target["hooks"] and "input" not in fields:
-                raise AwError("source_probe_field_unsupported")
-            if ("input" in fields and fields["input"]["codec"] == "text") or (
-                "turn.stop" in target["hooks"] and "output" in fields
-            ):
-                raise AwError("source_probe_field_unsupported")
-            self._targets.setdefault(target["module"], []).append(target)
-            module = sys.modules.get(target["module"])
-            if target["module"] in sys.modules:
-                if not isinstance(module, ModuleType):
-                    raise AwError("source_probe_target_unavailable")
-                Seam.resolve(module, target)
+        self._targets = probe_targets(targets)
         self._capabilities = profile_capabilities(self._hooks, on_approval_requested)
         if _binding is not None:
             check_profile_binding(_binding, self._capabilities)
@@ -260,16 +249,10 @@ class ProfileSource:
             try:
                 loaded = []
                 for name in self._targets:
-                    module = sys.modules.get(name)
-                    if name not in sys.modules:
+                    module = loaded_module(name)
+                    if module is None or self._finder.loading(module):
                         continue
-                    if not isinstance(module, ModuleType):
-                        raise AwError("source_probe_target_unavailable")
-                    if self._finder.loading(module):
-                        continue
-                    if getattr(
-                        getattr(module, "__spec__", None), "_initializing", False
-                    ):
+                    if getattr(getattr(module, "__spec__", None), "_initializing", False):
                         raise AwError("source_probe_target_import_in_progress")
                     loaded.append((name, module))
                 self._patch(loaded)
@@ -351,19 +334,7 @@ class ProfileSource:
             except Exception:
                 self._fail()
                 raise
-        # The reserved observation step has no configured provider failure action.
-        return confirm_source_routes(self._capabilities, routes) and all(
-            (
-                route.get("step") == "$aw.permission"
-                and "ask" in self._capabilities["events"].get("permission.request", ())
-            )
-            or (
-                route.get("step") == "$aw.observe" and route.get("on_error") == "report"
-            )
-            or route.get("on_error", "report")
-            in self._hooks[route["event"]]["failure_actions"]
-            for route in routes["hooks"]
-        )
+        return confirm_profile_routes(self._capabilities, self._hooks, routes)
 
     async def activate(
         self,
@@ -387,19 +358,16 @@ class ProfileSource:
                 self._fail()
                 raise AwError("source_profile_state_invalid")
             if self._state != "verified":
-                raise AwError(
-                    "source_unavailable"
-                    if self._poisoned
-                    else "source_profile_state_invalid"
-                )
+                code = "source_unavailable" if self._poisoned else "source_profile_state_invalid"
+                raise AwError(code)
             self._state = "activating"
             self._loop = loop
         try:
             with self._lock:
                 self._check_patches()
-            if type(timeout_ms) is not int or not 100 <= timeout_ms <= 60000:
-                raise AwError("invalid_attach_timeout")
-            if source is None:
+            _check_attach_timeout(timeout_ms)
+            owns_source = source is None
+            if owns_source:
                 if endpoint is None or target is None:
                     raise AwError("source_endpoint_and_target_required")
                 source = LanguageSource(
@@ -416,7 +384,6 @@ class ProfileSource:
                     ),
                     owns_instance=True,
                 )
-                owns_source = True
             else:
                 if cooperative or any(
                     option is not None for option in (endpoint, target, config)
@@ -425,7 +392,6 @@ class ProfileSource:
                 if source.instance.availability != self.availability:
                     raise AwError("source_availability_mismatch")
                 check_source_capabilities(self._capabilities, source.instance.capabilities)
-                owns_source = False
 
             self._source, self._owns_source = source, owns_source
             self._timeout_ms = timeout_ms
@@ -642,8 +608,7 @@ class ProfileSource:
 
     async def teardown(self, timeout_ms: int = 5000) -> None:
         """Gate new calls, drain admitted requests, then restore targets and close AW."""
-        if type(timeout_ms) is not int or not 1 <= timeout_ms <= 60000:
-            raise AwError("invalid_attach_timeout")
+        _check_attach_timeout(timeout_ms, minimum=1)
         deadline = monotonic() + timeout_ms / 1000
         loop = asyncio.get_running_loop()
         with self._lock:

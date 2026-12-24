@@ -10,8 +10,9 @@ from unittest.mock import AsyncMock, Mock, patch
 from aw_sdk import AwError
 from aw_sdk._profile_process import _AsyncScopeStream, _SyncScopeStream
 from aw_sdk.profile_source import ProfileSource
-from test_profile_eval import capability, document
-from test_profile_source import CONTINUE, ProfileFixture, tool_target
+from profile_fixture import (
+    CONTINUE, MODULE, ProfileFixture, document, observed_stream, target, tool_target,
+)
 
 
 class ProfileBoundaryTests(ProfileFixture):
@@ -62,8 +63,7 @@ class ProfileBoundaryTests(ProfileFixture):
             yield "ok"
 
         self.module.stream = stream
-        spec = tool_target("stream", call="async_iter")
-        spec["hooks"]["tool.after"] = capability()
+        spec = observed_stream()
         profile = await self.activate(
             [spec], AsyncMock(return_value=CONTINUE), availability="native_fallback"
         )
@@ -93,8 +93,7 @@ class ProfileBoundaryTests(ProfileFixture):
                 identity.reset(token)
 
         self.module.stream, self.module.cleanup = stream, cleanup
-        spec = tool_target("stream", call="sync_iter")
-        spec["hooks"]["tool.after"] = capability()
+        spec = observed_stream(call="sync_iter")
         profile = await self.activate(
             [spec, tool_target("cleanup", call="sync")],
             AsyncMock(return_value=CONTINUE),
@@ -166,11 +165,9 @@ class ProfileBoundaryTests(ProfileFixture):
         self.module.cleanup, self.module.sync_cleanup = cleanup, sync_cleanup
         self.module.stream, self.module.astream = sync_stream, async_stream
         streams = [
-            tool_target("stream", call="sync_iter"),
-            tool_target("astream", call="async_iter"),
+            observed_stream("stream", call="sync_iter"),
+            observed_stream("astream", call="async_iter"),
         ]
-        for spec in streams:
-            spec["hooks"]["tool.after"] = capability()
         profile = await self.activate(
             [
                 *streams,
@@ -209,9 +206,7 @@ class ProfileBoundaryTests(ProfileFixture):
                 identity.reset(token)
 
         self.module.stream = stream
-        spec = tool_target("stream", call="sync_iter")
-        spec["hooks"] = {"session.start": capability()}
-        spec["fields"] = {}
+        spec = target(MODULE, "stream", call="sync_iter")
         profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
         holder = ContextVar("holder")
         async with profile.request() as session:
@@ -238,8 +233,7 @@ class ProfileBoundaryTests(ProfileFixture):
                 raise ValueError("cleanup failed")
 
         self.module.stream = stream
-        spec = tool_target("stream", call="sync_iter")
-        spec.update(hooks={"session.start": capability()}, fields={})
+        spec = target(MODULE, "stream", call="sync_iter")
         profile = ProfileSource.probe(document(spec))
         profile.install()
         profile.verify()
@@ -295,8 +289,7 @@ class ProfileBoundaryTests(ProfileFixture):
                 self.module.cleanup({})
 
         self.module.stream, self.module.cleanup = stream, cleanup
-        spec = tool_target("stream", call="sync_iter")
-        spec.update(hooks={"session.start": capability()}, fields={})
+        spec = target(MODULE, "stream", call="sync_iter")
         profile = await self.activate(
             [spec, tool_target("cleanup", call="sync")],
             AsyncMock(return_value=CONTINUE),
@@ -335,8 +328,7 @@ class ProfileBoundaryTests(ProfileFixture):
                 self.module.cleanup({"index": index})
 
         self.module.stream, self.module.cleanup = stream, cleanup
-        spec = tool_target("stream", call="sync_iter")
-        spec.update(hooks={"session.start": capability()}, fields={})
+        spec = target(MODULE, "stream", call="sync_iter")
         profile = await self.activate(
             [spec, tool_target("cleanup", call="sync")],
             AsyncMock(return_value=CONTINUE),

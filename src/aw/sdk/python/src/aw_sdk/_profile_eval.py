@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import operator
 import re
 import sys
 from collections.abc import Callable
@@ -14,29 +13,22 @@ from inspect import Parameter, Signature, getattr_static
 from types import MemberDescriptorType
 from typing import Any
 
+# The CLI profile probe imports INSTALLED_VERSION from this module.
 from aw_sdk._source_helpers import is_plain_json, snapshot_input_arg
-from aw_sdk.deployment import object_fields
+from aw_sdk.deployment import (
+    COMPARATOR,
+    COMPARISONS,
+    INSTALLED_VERSION,
+    bind_release,
+    object_fields,
+    valid_range,
+    version_matches,
+)
 from aw_sdk.transport import AwError
 
 VERSION = "aw-instrumentation-profile/v1alpha1"
 MAX_PROFILE_BYTES = 1024 * 1024
 IDENT = r"(?!__)[A-Za-z_][A-Za-z0-9_]*"
-COMPARATOR = re.compile(r"(>=|<=|>|<|==)([0-9]+(?:\.[0-9]+){0,3})")
-# PEP 440 spellings are accepted, with comparisons defined over release segments.
-INSTALLED_VERSION = re.compile(
-    r"v?(?:(0*[0-9]+)!)?([0-9]+(?:\.[0-9]+)*)"
-    r"(?:[-_.]?(?:alpha|a|beta|b|preview|pre|rc|c)[-_.]?[0-9]*)?"
-    r"(?:-[0-9]+|[-_.]?(?:post|rev|r)[-_.]?[0-9]*)?"
-    r"(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?",
-    re.ASCII | re.IGNORECASE,
-)
-COMPARISONS = {
-    ">=": operator.ge,
-    "<=": operator.le,
-    ">": operator.gt,
-    "<": operator.lt,
-    "==": operator.eq,
-}
 EFFECTS = {
     "session.start": (),
     "session.end": (),
@@ -148,7 +140,7 @@ def _validate_hook(event: str, cap: Any) -> None:
         )
 
 
-def _validate_field(name: str, binding: Any) -> None:
+def _validate_field(name: str, binding: Any) -> str | None:
     if type(binding) is dict and "const" in binding:
         _object(binding, {"const"})
         value = binding["const"]
@@ -161,27 +153,29 @@ def _validate_field(name: str, binding: Any) -> None:
             and not re.search(r"[\r\n\0\u2028\u2029]", value),
             "invalid const field",
         )
-    else:
-        _object(binding, {"from", "codec"}, ("optional",))
+        return None
+
+    _object(binding, {"from", "codec"}, ("optional",))
+    require(
+        binding["codec"] in ("text", "json", "json_string"), "invalid field codec"
+    )
+    root, parts = parse_path(binding["from"])
+    require(type(binding.get("optional", False)) is bool, "invalid optional flag")
+    if binding.get("optional"):
         require(
-            binding["codec"] in ("text", "json", "json_string"), "invalid field codec"
-        )
-        root, parts = parse_path(binding["from"])
-        require(type(binding.get("optional", False)) is bool, "invalid optional flag")
-        if binding.get("optional"):
-            require(
-                (
-                    name == "input"
-                    and binding["codec"] == "json"
-                    and root.startswith("kwarg.")
-                    and not parts
-                )
-                or (
-                    name == "result" and binding["codec"] == "text" and root == "result"
-                ),
-                "optional binding requires a JSON keyword parameter or result text",
+            (
+                name == "input"
+                and binding["codec"] == "json"
+                and root.startswith("kwarg.")
+                and not parts
             )
-        require(root != "result" or name in ("result", "output"), "invalid result root")
+            or (
+                name == "result" and binding["codec"] == "text" and root == "result"
+            ),
+            "optional binding requires a JSON keyword parameter or result text",
+        )
+    require(root != "result" or name in ("result", "output"), "invalid result root")
+    return root
 
 
 def _validate_target(target: Any, custom: bool) -> None:
@@ -215,8 +209,7 @@ def _validate_target(target: Any, custom: bool) -> None:
             f"missing {event} fields",
         )
     require(fields.keys() <= allowed, "field disallowed for declared Hooks")
-    for name, binding in fields.items():
-        _validate_field(name, binding)
+    roots = {name: _validate_field(name, binding) for name, binding in fields.items()}
 
     before, after = hooks.get("tool.before"), hooks.get("tool.after")
     replaces_result = after is not None and "replace_result" in after["effects"]
@@ -227,7 +220,7 @@ def _validate_target(target: Any, custom: bool) -> None:
         )
     if replaces_result:
         require(
-            parse_path(fields["result"]["from"])[0] == "result",
+            roots["result"] == "result",
             "invalid replace_result root",
         )
     if "stream" in target:
@@ -250,7 +243,7 @@ def _validate_target(target: Any, custom: bool) -> None:
             or (
                 security
                 and security["mode"] == "control"
-                and parse_path(fields["output"]["from"])[0] == "result"
+                and roots["output"] == "result"
             )
         )
         require(
@@ -366,14 +359,7 @@ def parse_profile(document: bytes | str | dict[str, Any]) -> dict[str, Any]:
         _matches(package["name"], r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", 128),
         "invalid Python package name",
     )
-    versions = package["versions"]
-    require(
-        isinstance(versions, str)
-        and 0 < len(versions) <= 128
-        and len(versions.split(",")) <= 8
-        and all(COMPARATOR.fullmatch(part) for part in versions.split(",")),
-        "invalid version range",
-    )
+    require(valid_range(package["versions"]), "invalid version range")
     targets = value["targets"]
     require(type(targets) is list and 1 <= len(targets) <= 32, "invalid target count")
     for target in targets:
@@ -419,47 +405,6 @@ def compile_hooks(targets: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             if action in hook["failure_actions"]
         ]
     return merged
-
-
-def _release(version: str) -> tuple[int, ...]:
-    segments = [int(part) for part in version.split(".")]
-    while segments and segments[-1] == 0:
-        segments.pop()
-    return tuple(segments)
-
-
-def version_matches(installed: str, versions: str) -> bool:
-    """Compare PEP 440 release segments numerically, padding with implicit zeros."""
-    if not isinstance(installed, str):
-        return False
-    match = INSTALLED_VERSION.fullmatch(installed.strip())
-    if not match:
-        return False
-    try:
-        if match[1] and int(match[1]):
-            return False
-        actual = _release(match[2])
-        for comparator in versions.split(","):
-            expected = COMPARATOR.fullmatch(comparator)
-            if expected is None or not COMPARISONS[expected[1]](
-                actual, _release(expected[2])
-            ):
-                return False
-    except ValueError:
-        return False
-    return True
-
-
-def bind_release(document: dict, installed: str) -> None:
-    """Resolve the private parsed targets before probing loaded or deferred seams."""
-    if not version_matches(installed, document["package"]["versions"]):
-        raise AwError("source_probe_package_mismatch")
-    for target in document["targets"]:
-        pins = target.get("code_sha256")
-        if isinstance(pins, dict):
-            if installed not in pins:
-                raise AwError("source_probe_package_mismatch")
-            target["code_sha256"] = pins[installed]
 
 
 def _read(value: Any, segment: str) -> Any:

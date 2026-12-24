@@ -17,8 +17,7 @@ from aw_sdk.session_carrier import SessionCarrier
 from aw_sdk.session_writer import SessionWriter
 from aw_sdk.sources import LanguageSource, SourceDenied, current_execution_context
 from aw_sdk.tid_carrier import TidCarrier
-from test_profile_eval import document, field
-from test_profile_source import ProfileFixture, tool_target
+from profile_fixture import ProfileFixture, document, field, tool_target
 from tid_carrier_fixture import CarrierCase
 
 

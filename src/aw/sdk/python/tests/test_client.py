@@ -4,116 +4,21 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import subprocess
-import tempfile
 import unittest
 from unittest.mock import patch
 
-from aw_sdk import AwError, Instance, Task
+from aw_sdk import AwError, Task
 from aw_sdk.transport import rpc
+from service_fixture import ServiceCase, contract_fixture
 
 BINARY = os.environ["AW_TEST_BINARY"]
-FIXTURE = json.loads(Path(os.environ["AW_CONTRACT_FIXTURE"]).read_text())
+NATIVE_BEFORE = contract_fixture()["native_before"]
 
 
-class Lifecycle(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="aw-python-sdk-")
-        self.root = Path(self.temporary.name)
-        state = self.root / "state"
-        state.mkdir(mode=0o700)
-        self.endpoint = str(state / "aw.sock")
-        self.config = self.root / "config.json"
-        self.config.write_text(
-            json.dumps(
-                {
-                    "apiVersion": "aw/v1alpha1",
-                    "kind": "AWConfiguration",
-                    "metadata": {"name": "sdk"},
-                    "spec": {
-                        "daemon": {
-                            "startup": "on_demand",
-                            "endpoint": "auto",
-                            "state_dir": str(state),
-                        },
-                        "execution": {"guarantee": "native_hook", "default_event_budget_ms": 1000},
-                        "audit": {"enabled": True, "payload": "metadata_only"},
-                        "agents": {"app": {"adapter": "qoder-sdk", "argv": ["/bin/true"]}},
-                        "providers": {},
-                        "events": {
-                            name: {"enabled": True, "required": False, "steps": []}
-                            for name in ["tool.before", "tool.after"]
-                        },
-                    },
-                }
-            )
-        )
-        self.service = None
-        self.instances = []
-
-    def instance(self, **options: object) -> Instance:
-        settings = dict(
-            endpoint=self.endpoint,
-            target="app",
-            availability="native_fallback",
-            install=lambda _: True,
-            timeout_ms=1500,
-            capabilities={
-                "adapter": "qoder-sdk",
-                "version": "public-hooks/v1",
-                "entrypoint": "sdk-worker",
-                "events": {"tool.before": ["observe"], "tool.after": ["observe"]},
-            },
-        )
-        settings.update(options)
-        instance = Instance(**settings)
-        self.instances.append(instance)
-        return instance
-
-    async def start(self) -> None:
-        self.service = subprocess.Popen(
-            [
-                BINARY,
-                "service",
-                "serve",
-                "--config",
-                str(self.config),
-                "--state-dir",
-                str(self.root / "state"),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        async with asyncio.timeout(10):
-            while True:
-                try:
-                    await rpc(self.endpoint, None, {"method": "status"}, 1500)
-                    return
-                except AwError as error:
-                    if not error.unavailable:
-                        raise
-                await asyncio.sleep(0.01)
-
-    def stop(self) -> None:
-        if self.service and self.service.poll() is None:
-            self.service.terminate()
-            try:
-                self.service.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.service.kill()
-                self.service.wait(timeout=5)
-
-    async def asyncTearDown(self) -> None:
-        try:
-            for instance in self.instances:
-                await instance.close()
-        finally:
-            self.stop()
-            self.temporary.cleanup()
-
+class Lifecycle(ServiceCase):
     async def test_concurrent_task_and_instance_close(self) -> None:
         await self.start()
-        instance = self.instance(availability="required")
+        instance = self.new_instance(availability="required")
         await instance.connect()
         task = await instance.task()
         async with asyncio.timeout(5):
@@ -148,7 +53,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_control_poll_failure_recovers_without_new_attachment(self) -> None:
         await self.start()
-        instance = self.instance(availability="required", reconnect_ms=100)
+        instance = self.new_instance(availability="required", reconnect_ms=100)
         instance.listen(automatic=True)
         await self.until(lambda: instance.state == "ready")
         original = instance.controller.call
@@ -168,7 +73,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_attachment_release_loss_preserves_native_completion_and_recovers(self) -> None:
         await self.start()
-        instance = self.instance(availability="required", reconnect_ms=100)
+        instance = self.new_instance(availability="required", reconnect_ms=100)
         await instance.connect()
         task = await instance.task()
         release = asyncio.Event()
@@ -199,7 +104,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_attachment_waiter_keeps_cancellation_and_release(self) -> None:
         await self.start()
-        instance = self.instance(availability="required")
+        instance = self.new_instance(availability="required")
         await instance.connect()
         task = await instance.task()
         entered, resume = asyncio.Event(), asyncio.Event()
@@ -225,7 +130,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancellation_during_event_cleanup_survives_a_failed_drain(self) -> None:
         await self.start()
-        instance = self.instance(availability="required")
+        instance = self.new_instance(availability="required")
         await instance.connect()
         task = await instance.task()
         entered, resume = asyncio.Event(), asyncio.Event()
@@ -252,7 +157,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_after_release_reply_loss(self) -> None:
         await self.start()
-        instance = self.instance(availability="required")
+        instance = self.new_instance(availability="required")
         await instance.connect()
         task = await instance.task()
         await self.lose_release_reply(task)
@@ -283,7 +188,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_retire_uncertain_release_after_registration_recovers(self) -> None:
         await self.start()
-        instance = self.instance(availability="required")
+        instance = self.new_instance(availability="required")
         await instance.connect()
         task = await instance.task()
         original = task.connection["identity"]
@@ -317,7 +222,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_scope_requires_a_previous_sent_release(self) -> None:
         await self.start()
-        instance = self.instance(availability="required")
+        instance = self.new_instance(availability="required")
         await instance.connect()
         for pre_send_timeout in (False, True):
             with self.subTest(pre_send_timeout=pre_send_timeout):
@@ -334,20 +239,20 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
                 await task.close()
 
     async def test_absence_loss_recovery_and_independent_instances(self) -> None:
-        instance = self.instance()
+        instance = self.new_instance()
         self.assertFalse(await instance.connect())
         absent = await instance.task()
         self.assertTrue(absent.fallback)
         await self.start()
         self.assertTrue(await instance.connect())
         task = await instance.task()
-        other = self.instance()
+        other = self.new_instance()
         self.assertTrue(await other.connect())
         second = await other.task()
         await second.close()
         await other.close()
         hook = task.routes["hooks"][0]
-        payload = dict(FIXTURE["native_before"], cwd=os.getcwd())
+        payload = dict(NATIVE_BEFORE, cwd=os.getcwd())
         self.assertEqual(await task.invoke_native(hook, payload), (0, b"", b""))
         self.stop()
         self.assertEqual(await task.invoke_native(hook, payload), (0, b"", b""))
@@ -364,14 +269,14 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         await fresh.close()
 
     async def test_required_background_recovery_keeps_old_tasks_failed(self) -> None:
-        instance = self.instance(availability="required", reconnect_ms=100)
+        instance = self.new_instance(availability="required", reconnect_ms=100)
         instance.start()
         await self.until(lambda: instance.last_error is not None)
         await self.start()
         await self.until(lambda: instance.state == "ready")
         active, sibling = await instance.task(), await instance.task()
         original = instance.connection["identity"]["generation"]
-        payload = dict(FIXTURE["native_before"], cwd=os.getcwd())
+        payload = dict(NATIVE_BEFORE, cwd=os.getcwd())
         self.stop()
         with self.assertRaises(AwError) as caught:
             await active.invoke_native(active.routes["hooks"][0], payload)
@@ -400,7 +305,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_required_recovery_on_same_service_drains_old_registration(self) -> None:
         await self.start()
-        instance = self.instance(availability="required")
+        instance = self.new_instance(availability="required")
         await instance.connect()
         task = await instance.task()
         original = instance.connection
@@ -409,7 +314,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaisesRegex(AwError, "ENOENT"):
                 await task.invoke_native(
-                    task.routes["hooks"][0], dict(FIXTURE["native_before"], cwd=os.getcwd())
+                    task.routes["hooks"][0], dict(NATIVE_BEFORE, cwd=os.getcwd())
                 )
         finally:
             moved.rename(socket)
@@ -420,7 +325,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         fresh = await instance.task()
         self.assertEqual(
             await fresh.invoke_native(
-                fresh.routes["hooks"][0], dict(FIXTURE["native_before"], cwd=os.getcwd())
+                fresh.routes["hooks"][0], dict(NATIVE_BEFORE, cwd=os.getcwd())
             ),
             (0, b"", b""),
         )
@@ -428,7 +333,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallback_close_and_detach_join_before_root_release(self) -> None:
         await self.start()
-        instance = self.instance()
+        instance = self.new_instance()
         await instance.connect()
         task = await instance.task()
         instance.lost(task.connection, AwError("ECONNRESET", unavailable=True))
@@ -456,7 +361,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallback_detach_releases_retained_tasks(self) -> None:
         await self.start()
-        instance = self.instance()
+        instance = self.new_instance()
         await instance.connect()
         task = await instance.task()
         socket, moved = Path(self.endpoint), Path(self.endpoint + ".held")
@@ -464,7 +369,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         try:
             self.assertEqual(
                 await task.invoke_native(
-                    task.routes["hooks"][0], dict(FIXTURE["native_before"], cwd=os.getcwd())
+                    task.routes["hooks"][0], dict(NATIVE_BEFORE, cwd=os.getcwd())
                 ),
                 (0, b"", b""),
             )
@@ -499,7 +404,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_task_context_is_private_and_copied(self) -> None:
         await self.start()
-        instance = self.instance(environment={"ROOT_ONLY": "root"})
+        instance = self.new_instance(environment={"ROOT_ONLY": "root"})
         self.assertTrue(await instance.connect())
         workspace = self.root / "workspace"
         workspace.mkdir()
@@ -520,7 +425,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         await task.close()
 
     async def test_config_pid_attach_refreshes_restarted_service(self) -> None:
-        instance = self.instance(reconnect_ms=100)
+        instance = self.new_instance(reconnect_ms=100)
         instance.listen()
         for _ in range(2):
             await self.start()
@@ -531,7 +436,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_config_pid_attach_rejects_edited_configuration(self) -> None:
         await self.start()
-        instance = self.instance(reconnect_ms=100)
+        instance = self.new_instance(reconnect_ms=100)
         instance.listen()
         await self.cli("connect", "--sdk-pid", str(os.getpid()), configuration=True)
         identity = instance.connection["identity"]
@@ -561,7 +466,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_pid_selection_rejects_multiple_instances(self) -> None:
         await self.start()
-        first, second = self.instance(reconnect_ms=100), self.instance(reconnect_ms=100)
+        first, second = self.new_instance(reconnect_ms=100), self.new_instance(reconnect_ms=100)
         first.listen()
         second.listen()
         await self.until(lambda: first.application_id and second.application_id)
@@ -572,13 +477,8 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result"]["state"], "completed")
         self.assertEqual(first.state, "ready")
 
-    async def until(self, check) -> None:
-        async with asyncio.timeout(8):
-            while not check():
-                await asyncio.sleep(0.01)
-
     async def test_cooperative_selection_busy_and_restart(self) -> None:
-        first, second = self.instance(reconnect_ms=100), self.instance(reconnect_ms=100)
+        first, second = self.new_instance(reconnect_ms=100), self.new_instance(reconnect_ms=100)
         first.listen()
         second.listen()
         absent = await first.task()
@@ -632,7 +532,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             return True
 
         await self.start()
-        instance = self.instance(install=install, reconnect_ms=100)
+        instance = self.new_instance(install=install, reconnect_ms=100)
         instance.listen()
         await self.until(lambda: instance.application_id)
         request = asyncio.create_task(
@@ -671,7 +571,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_error_is_not_fallback(self) -> None:
         await self.start()
-        instance = self.instance(target="missing")
+        instance = self.new_instance(target="missing")
         with self.assertRaises(AwError) as raised:
             await instance.connect()
         self.assertFalse(raised.exception.unavailable)
@@ -680,7 +580,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_ready_confirmation_and_mode(self) -> None:
         await self.start()
-        instance = self.instance(install=lambda _: False)
+        instance = self.new_instance(install=lambda _: False)
         with self.assertRaisesRegex(AwError, "ready_not_confirmed"):
             await instance.connect()
         with self.assertRaises(AttributeError):

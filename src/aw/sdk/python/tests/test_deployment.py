@@ -17,6 +17,7 @@ from unittest.mock import patch
 from aw_sdk import AwError
 from aw_sdk.configuration import load_configuration
 from aw_sdk.deployment import LIMIT, check_filesystems, load_descriptor, read_file
+from deployment_fixture import descriptor_bytes
 
 FIXTURE = json.loads(
     (Path(__file__).resolve().parents[2] / "tests/fixtures/deployment.json").read_text()
@@ -282,23 +283,8 @@ class Deployment(unittest.TestCase):
             document["spec"]["events"]["input.submit"]["enabled"] = enabled
             document["spec"]["events"]["input.submit"]["required"] = enabled
             self.config.write_text(json.dumps(document))
-            result = subprocess.run(
-                [
-                    BINARY,
-                    "config",
-                    "descriptor",
-                    "--config",
-                    str(self.config),
-                    "--agent",
-                    "app",
-                    "--profile",
-                    "qwenpaw-installed-native-hooks",
-                ],
-                check=True,
-                capture_output=True,
-                timeout=10,
-            )
-            self.descriptor.write_bytes(result.stdout)
+            raw = descriptor_bytes(self.config, "qwenpaw-installed-native-hooks")
+            self.descriptor.write_bytes(raw)
             with patch(
                 "aw_sdk.configuration.subprocess.Popen",
                 side_effect=AssertionError("cold-start subprocess"),
@@ -313,7 +299,7 @@ class Deployment(unittest.TestCase):
                 )
             self.assertEqual(wiring["input_enabled"], enabled)
             self.assertEqual(wiring["availability"], "required")
-            value = json.loads(result.stdout)
+            value = json.loads(raw)
             value["availability"] = "native_fallback"
             self.descriptor.write_text(json.dumps(value))
             with self.assertRaisesRegex(AwError, "sdk_descriptor_profile_mismatch"):
@@ -332,12 +318,7 @@ class Deployment(unittest.TestCase):
             ("qoder", "qoder-public-hooks", self.profile, False, "native_fallback"),
             ("app", "qwenpaw-installed-native-hooks", QWENPAW_PROFILE, True, "required"),
         ):
-            result = subprocess.run(
-                [BINARY, "config", "descriptor", "--config", str(self.config),
-                 "--agent", selected, "--profile", profile_name],
-                check=True, capture_output=True, timeout=10,
-            )
-            self.descriptor.write_bytes(result.stdout)
+            self.descriptor.write_bytes(descriptor_bytes(self.config, profile_name, selected))
             for target in (None, selected):
                 parsed = load_configuration(
                     str(self.config), profile, target, BINARY,

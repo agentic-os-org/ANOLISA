@@ -4,6 +4,7 @@ import asyncio
 import subprocess
 import sys
 import unittest
+from collections.abc import Callable
 from contextvars import ContextVar
 from threading import Event, Thread, current_thread
 from unittest.mock import patch
@@ -11,6 +12,18 @@ from unittest.mock import patch
 from aw_sdk import AwError, Instance
 from aw_sdk.approval import _present_sync, present_approvals
 from aw_sdk.transport import SDK
+
+
+def presenter_instance(present: Callable, *, reconnect_ms: int = 1000) -> Instance:
+    return Instance(
+        endpoint="/unused",
+        target="app",
+        capabilities={"adapter": "sdk", "events": {}},
+        availability="required",
+        install=lambda _: True,
+        on_approval_requested=present,
+        reconnect_ms=reconnect_ms,
+    )
 
 
 async def blocked_presenter() -> None:
@@ -28,14 +41,7 @@ async def blocked_presenter() -> None:
         loop.call_soon_threadsafe(started.set)
         Event().wait()
 
-    instance = Instance(
-        endpoint="/unused",
-        target="app",
-        capabilities={"adapter": "sdk", "events": {}},
-        availability="required",
-        install=lambda _: True,
-        on_approval_requested=present,
-    )
+    instance = presenter_instance(present)
     instance.connection = {
         "identity": {},
         "handle": {"binding": {"instance_id": "app"}},
@@ -155,15 +161,7 @@ class SyncApprovalTests(unittest.IsolatedAsyncioTestCase):
             gates[int(key)].wait(5)
             return "allow_once"
 
-        instance = Instance(
-            endpoint="/unused",
-            target="app",
-            capabilities={"adapter": "sdk", "events": {}},
-            availability="required",
-            install=lambda _: True,
-            on_approval_requested=present,
-            reconnect_ms=100,
-        )
+        instance = presenter_instance(present, reconnect_ms=100)
         workers = []
 
         def worker(**kwargs: object) -> Thread:

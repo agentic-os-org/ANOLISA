@@ -5,30 +5,16 @@ import os
 import unittest
 from unittest.mock import AsyncMock
 
-import test_client
+from service_fixture import ServiceCase, contract_fixture
 from aw_sdk import AwError
 from aw_sdk.task_scope import TaskScope
 from aw_sdk.transport import rpc
 
 
-class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        self.fixture = test_client.Lifecycle()
-        await self.fixture.asyncSetUp()
-        self.endpoint = self.fixture.endpoint
-
-    async def asyncTearDown(self) -> None:
-        await self.fixture.asyncTearDown()
-
-    async def start(self) -> None:
-        await self.fixture.start()
-
-    def instance(self, **options: object):
-        return self.fixture.instance(**options)
-
+class TaskScopeTests(ServiceCase):
     async def test_concurrent_submissions_enable_once(self) -> None:
         await self.start()
-        client = self.instance(availability="required")
+        client = self.new_instance(availability="required")
         await client.connect()
         scope = TaskScope(client, 2000, lambda _: True)
         await scope.open(os.getcwd(), {})
@@ -39,14 +25,14 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
         await scope.close()
 
     async def test_submission_retries_only_confirmed_failures(self) -> None:
-        scope = TaskScope(self.instance(), 1000, lambda _: True)
+        scope = TaskScope(self.new_instance(), 1000, lambda _: True)
         scope.handle = {}
         scope.call = AsyncMock(side_effect=[AwError("busy"), {}])
         with self.assertRaisesRegex(AwError, "busy"):
             await scope.next_submission()
         self.assertEqual(await scope.next_submission(), "1")
 
-        uncertain = TaskScope(self.instance(), 1000, lambda _: True)
+        uncertain = TaskScope(self.new_instance(), 1000, lambda _: True)
         uncertain.handle = {}
         uncertain.call = AsyncMock(side_effect=AwError("ETIMEDOUT", request_sent=True))
         with self.assertRaisesRegex(AwError, "ETIMEDOUT"):
@@ -56,7 +42,7 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
         uncertain.call.assert_awaited_once()
 
     async def test_cancelled_waiter_does_not_replay_enable(self) -> None:
-        scope = TaskScope(self.instance(), 1000, lambda _: True)
+        scope = TaskScope(self.new_instance(), 1000, lambda _: True)
         scope.handle = {}
         started, resume = asyncio.Event(), asyncio.Event()
 
@@ -78,7 +64,7 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_allows_registered_calls_to_finish_before_release(self) -> None:
         await self.start()
-        client = self.instance(availability="required")
+        client = self.new_instance(availability="required")
         await client.connect()
         scope = TaskScope(client, 2000, lambda _: True)
         await scope.open(os.getcwd(), {})
@@ -105,7 +91,7 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
 
     async def check_cancelled_finish(self, *, confirmed: bool) -> None:
         await self.start()
-        client = self.instance(availability="required")
+        client = self.new_instance(availability="required")
         await client.connect()
         scope = TaskScope(client, 2000, lambda _: True)
         await scope.open(os.getcwd(), {})
@@ -146,7 +132,7 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.tasks)
 
     async def test_unconfirmed_finish_keeps_the_invocation(self) -> None:
-        scope = TaskScope(self.instance(), 1000, lambda _: True)
+        scope = TaskScope(self.new_instance(), 1000, lambda _: True)
         scope.handle = {}
         scope._invocations.add((1, "first"))
         scope.call = AsyncMock(
@@ -161,7 +147,7 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_drain_timeout_still_releases_the_task(self) -> None:
         await self.start()
-        client = self.instance(availability="required")
+        client = self.new_instance(availability="required")
         await client.connect()
         scope = TaskScope(client, 2000, lambda _: True)
         await scope.open(os.getcwd(), {})
@@ -175,13 +161,13 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
     async def test_task_carries_the_producer_contract_through_native_drain(self) -> None:
         await self.start()
         installed = []
-        client = self.instance(availability="required")
+        client = self.new_instance(availability="required")
         await client.connect()
         scope = TaskScope(client, 2000, lambda routes: installed.append(routes) or True)
         await scope.open(os.getcwd(), {}, acknowledge=False)
         self.assertEqual(len(installed), 1)
         hook = next(route for route in installed[0]["hooks"] if route["event"] == "tool.before")
-        native = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+        native = {**contract_fixture()["native_before"], "cwd": os.getcwd()}
         # Routes install before the Task acknowledges; invocation admission waits for the bridge.
         self.assertEqual(scope.invocation_limit, 0)
         self.assertIsNone(scope.watch)
@@ -212,7 +198,7 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_route_install_releases_the_unacknowledged_scope(self) -> None:
         await self.start()
-        client = self.instance(availability="required")
+        client = self.new_instance(availability="required")
         await client.connect()
         scope = TaskScope(client, 2000, lambda _: False)
         with self.assertRaisesRegex(AwError, "ready_not_confirmed"):
@@ -221,11 +207,11 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalidated_scope_fences_execution_and_allows_drain(self) -> None:
         await self.start()
-        client = self.instance(availability="required")
+        client = self.new_instance(availability="required")
         await client.connect()
         scope = TaskScope(client, 2000, lambda _: True)
         await scope.open(os.getcwd(), {})
-        native = test_client.FIXTURE["native_before"]
+        native = contract_fixture()["native_before"]
         await scope.register(1, native["tool_use_id"], native["tool_name"], native["tool_input"])
         scope.invalidate(RuntimeError("bridge lease expired"))
         with self.assertRaisesRegex(RuntimeError, "AW scope bridge validity failed"):

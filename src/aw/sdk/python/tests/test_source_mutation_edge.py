@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import AsyncMock
 
 from aw_sdk.sources import LanguageSource, SourceDenied
 from aw_sdk.transport import AwError
 
-from test_source_mutation import read_provider_log, start_aw_service, stop_service
+from service_fixture import (
+    configuration, mutation_service, start_service, stdio_provider, stop_service,
+)
+from source_fixture import read_provider_log
 
 NATIVE_HOOK_SCRIPT = r"""import json, sys
 req = json.load(sys.stdin)
@@ -62,48 +62,12 @@ print(json.dumps(out))
 """
 
 
-def start_custom_service(
+async def start_custom_service(
     root: Path, *, after_steps: list[dict[str, object]], providers: dict[str, object]
 ) -> tuple[subprocess.Popen[bytes], Path]:
-    binary = os.environ["AW_TEST_BINARY"]
-    state = root / "s"
-    state.mkdir(mode=0o700)
-    config = {
-        "apiVersion": "aw/v1alpha1",
-        "kind": "AWConfiguration",
-        "metadata": {"name": "layer1-edge-py"},
-        "spec": {
-            "daemon": {"startup": "external", "endpoint": "auto", "state_dir": str(state)},
-            "execution": {"guarantee": "native_hook", "default_event_budget_ms": 4000},
-            "audit": {"enabled": True, "payload": "metadata_only"},
-            "agents": {"app": {"adapter": "sdk", "argv": ["/bin/true"]}},
-            "providers": providers,
-            "events": {
-                "tool.after": {
-                    "enabled": True,
-                    "required": True,
-                    "steps": after_steps,
-                }
-            },
-        },
-    }
-    cfg_path = root / "aw.yaml"
-    cfg_path.write_text(json.dumps(config), encoding="utf-8")
-    endpoint = state / "aw.sock"
-    log = (root / "service.log").open("wb")
-    proc = subprocess.Popen(
-        [binary, "service", "serve", "--config", str(cfg_path), "--state-dir", str(state)],
-        stdout=log,
-        stderr=log,
-    )
-    deadline = time.monotonic() + 10
-    while not endpoint.exists():
-        if proc.poll() is not None or time.monotonic() > deadline:
-            log.close()
-            raise RuntimeError((root / "service.log").read_text("utf-8"))
-        time.sleep(0.01)
-    log.close()
-    return proc, endpoint
+    events = {"tool.after": {"enabled": True, "required": True, "steps": after_steps}}
+    config = configuration(root / "s", "layer1-edge-py", providers, events)
+    return await start_service(root / "aw.yaml", config)
 
 
 def make_depth_32_list() -> list[object]:
@@ -115,30 +79,18 @@ def make_depth_32_list() -> list[object]:
 
 @unittest.skipUnless("AW_TEST_BINARY" in os.environ, "requires AW_TEST_BINARY")
 class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
-    def slow_discovery_source(self, **options: int) -> LanguageSource:
+    async def slow_discovery_source(self, **options: int) -> LanguageSource:
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
         self.provider_log = root / "log"
         provider = root / "provider.py"
         provider.write_text(REPORT_PROVIDER_SCRIPT, encoding="utf-8")
-        proc, endpoint = start_custom_service(
+        proc, endpoint = await start_custom_service(
             root,
             providers={
-                "p": {
-                    "protocol": "aw-provider/v1alpha2",
-                    "transport": {
-                        "type": "stdio",
-                        "location": "agent",
-                        "argv": [
-                            sys.executable,
-                            str(provider),
-                            str(self.provider_log),
-                            "--slow-describe",
-                        ],
-                    },
-                    "timeout_ms": 2500,
-                    "max_output_bytes": 4096,
-                    "config": {},
-                }
+                "p": stdio_provider(
+                    provider, self.provider_log, '--slow-describe',
+                    timeout_ms=2500, max_output_bytes=4096,
+                )
             },
             after_steps=[
                 {
@@ -156,7 +108,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
         return source
 
     async def test_registration_and_scope_wait_for_provider_discovery(self) -> None:
-        source = self.slow_discovery_source()
+        source = await self.slow_discovery_source()
         self.assertTrue(await source.connect())
         self.assertEqual(source.instance.timeout_ms, 1000)
         echo = AsyncMock(return_value="ok")
@@ -169,7 +121,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_registration_honors_explicit_timeout(self) -> None:
-        source = self.slow_discovery_source(timeout_ms=250)
+        source = await self.slow_discovery_source(timeout_ms=250)
         with self.assertRaises(AwError) as error:
             await source.connect()
         self.assertEqual(error.exception.code, "ETIMEDOUT")
@@ -177,8 +129,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_deep_stream_extractor_mutation_and_empty_stream_budget(self) -> None:
         with tempfile.TemporaryDirectory(prefix="awpe1-", dir="/tmp") as tmp:
-            proc, endpoint, log_path = start_aw_service(Path(tmp))
-            try:
+            async with mutation_service(Path(tmp)) as (endpoint, log_path):
                 async with LanguageSource.create(
                     endpoint=str(endpoint),
                     target="app",
@@ -275,8 +226,6 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
                             e for e in read_provider_log(log_path) if e["event"] == "tool.after"
                         ]
                         self.assertEqual(len(after_logs), len(before_after))
-            finally:
-                stop_service(proc)
 
     async def test_native_hook_stdout_block_and_report_fault_recovery(self) -> None:
         with tempfile.TemporaryDirectory(prefix="awpe2-", dir="/tmp") as tmp:
@@ -287,28 +236,8 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
             prov_script.write_text(REPORT_PROVIDER_SCRIPT, encoding="utf-8")
             prov_log = root / "prov.jsonl"
             providers = {
-                "nh": {
-                    "protocol": "native-hook/v1alpha1",
-                    "transport": {
-                        "type": "stdio",
-                        "location": "agent",
-                        "argv": [sys.executable, str(native_script)],
-                    },
-                    "timeout_ms": 2000,
-                    "max_output_bytes": 4096,
-                    "config": {},
-                },
-                "p": {
-                    "protocol": "aw-provider/v1alpha2",
-                    "transport": {
-                        "type": "stdio",
-                        "location": "agent",
-                        "argv": [sys.executable, str(prov_script), str(prov_log)],
-                    },
-                    "timeout_ms": 2000,
-                    "max_output_bytes": 65536,
-                    "config": {},
-                },
+                "nh": stdio_provider(native_script, protocol="native-hook/v1alpha1", max_output_bytes=4096),
+                "p": stdio_provider(prov_script, prov_log),
             }
             after_steps = [
                 {"id": "native", "provider": "nh", "native": {}, "on_error": "report"},
@@ -321,7 +250,9 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
                     "on_error": "report",
                 },
             ]
-            proc, endpoint = start_custom_service(root, after_steps=after_steps, providers=providers)
+            proc, endpoint = await start_custom_service(
+                root, after_steps=after_steps, providers=providers
+            )
             try:
                 async with LanguageSource.create(
                     endpoint=str(endpoint),
@@ -396,20 +327,10 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             hook = root / "native_hook.py"
             hook.write_text(NATIVE_HOOK_SCRIPT, encoding="utf-8")
-            proc, endpoint = start_custom_service(
+            proc, endpoint = await start_custom_service(
                 root,
                 providers={
-                    "nh": {
-                        "protocol": "native-hook/v1alpha1",
-                        "transport": {
-                            "type": "stdio",
-                            "location": "agent",
-                            "argv": [sys.executable, str(hook)],
-                        },
-                        "timeout_ms": 2000,
-                        "max_output_bytes": 4096,
-                        "config": {},
-                    }
+                    "nh": stdio_provider(hook, protocol="native-hook/v1alpha1", max_output_bytes=4096)
                 },
                 after_steps=[
                     {"id": "native", "provider": "nh", "native": {}, "on_error": "report"}
@@ -462,17 +383,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
                 encoding="utf-8",
             )
             providers = {
-                "obs": {
-                    "protocol": "aw-provider/v1alpha2",
-                    "transport": {
-                        "type": "stdio",
-                        "location": "agent",
-                        "argv": [sys.executable, str(obs_script)],
-                    },
-                    "timeout_ms": 2000,
-                    "max_output_bytes": 65536,
-                    "config": {},
-                },
+                "obs": stdio_provider(obs_script),
             }
             after_steps = [
                 {
@@ -483,7 +394,9 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
                     "on_error": "report",
                 },
             ]
-            proc, endpoint = start_custom_service(root, after_steps=after_steps, providers=providers)
+            proc, endpoint = await start_custom_service(
+                root, after_steps=after_steps, providers=providers
+            )
             try:
                 async with LanguageSource.create(
                     endpoint=str(endpoint),

@@ -10,38 +10,12 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-
-class Response:
-    def __init__(self, **values: object) -> None:
-        self.values = values
-        self.__dict__.update(values)
-
-    def model_dump(self, **_: object) -> dict:
-        return deepcopy(self.values)
-
-    @classmethod
-    def model_validate(cls, values: dict) -> "Response":
-        return cls(**values)
+from native_fixture import Response, native_modules
 
 
 class Middleware(unittest.IsolatedAsyncioTestCase):
-    def native_modules(self):
-        modules = {}
-        for name, values in {
-            "agentscope": {},
-            "agentscope.middleware": {"MiddlewareBase": object},
-            "agentscope.tool": {"ToolResponse": Response, "ToolChunk": type("Chunk", (), {})},
-            "agentscope.message": {
-                "TextBlock": dict,
-                "ToolResultState": SimpleNamespace(DENIED="denied"),
-            },
-        }.items():
-            modules[name] = ModuleType(name)
-            modules[name].__dict__.update(values)
-        return patch.dict(sys.modules, modules)
-
     async def test_first_reply_observes_each_session_before_work_across_agents(self):
-        with self.native_modules():
+        with native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
             started = []
             hook = {"event": "session.start", "step": "start"}
@@ -66,7 +40,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result, ["text"])
 
     async def test_empty_session_start_route_admits_only_the_first_tool_free_reply(self):
-        with self.native_modules(), patch.dict(sys.modules, {
+        with native_modules(), patch.dict(sys.modules, {
             "agentscope._utils._common": SimpleNamespace(_json_loads_with_repair=json.loads),
             "aw_sdk_qwenpaw._native.aw_scope": SimpleNamespace(Scope=Mock()),
         }):
@@ -102,7 +76,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
         class Chunk(SimpleNamespace):
             model_validate = classmethod(lambda cls, values: cls(**values))
 
-        with self.native_modules(), patch.dict(sys.modules, {
+        with native_modules(), patch.dict(sys.modules, {
             "agentscope._utils._common": SimpleNamespace(_json_loads_with_repair=lambda text, _: json.loads(text)),
             "aw_sdk_qwenpaw._native.aw_scope": SimpleNamespace(Scope=Mock()),
         }):
@@ -166,7 +140,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
                             owner.scope.register.assert_not_awaited()
 
     async def test_public_attachment_preserves_text_when_tools_cannot_be_checked(self):
-        with self.native_modules():
+        with native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
             instance = SimpleNamespace(
                 capabilities={"events": {"tool.after": ["replace_result"]}},
@@ -193,7 +167,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(middleware.busy)
 
     async def test_public_middleware_rejects_unprotected_stream_installation(self):
-        with self.native_modules():
+        with native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
             plugin = native.QwenPawPlugin(Mock())
             with self.assertRaisesRegex(native.AwError, "result_protection_requires_resident"):
@@ -203,7 +177,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
                 }]})
 
     async def test_only_matching_phases_serialize_and_failed_checks_stay_local(self):
-        with self.native_modules():
+        with native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
             hooks = [
                 {"event": "tool.before", "step": "check", "step_tools": ["guarded"], "on_error": "block"},
@@ -243,7 +217,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
             task.invoke_native.assert_not_awaited()
 
     async def test_interrupted_hook_chain_drains_the_open_event(self):
-        with self.native_modules():
+        with native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
             hooks = [{"event": "tool.after", "step": step} for step in ("outer", "inner")]
             task = Mock(fallback=False, routes={"hooks": hooks}, abort_event=AsyncMock())
@@ -266,7 +240,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
             task.abort_event.assert_not_awaited()
 
     async def test_native_failure_and_cancellation_propagate(self):
-        with self.native_modules():
+        with native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
             task = Mock(fallback=False, routes={"hooks": [{"event": "tool.after", "step": "$aw.observe"}]})
             acting = native.Acting(task)
@@ -282,7 +256,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(raised.exception, error)
 
     async def test_before_order_and_after_unwind_preserve_replacement_chain(self) -> None:
-        with self.native_modules():
+        with native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")
             calls = []
             hooks = [
@@ -343,7 +317,7 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
             result.__dict__.update(values)
             return result
 
-        with self.native_modules():
+        with native_modules():
             sys.modules["agentscope.message"].ToolCallBlock = type("ToolCallBlock", (), {})
             sys.modules["agentscope.message"].ToolResultState = SimpleNamespace(
                 DENIED="denied", ERROR="error", INTERRUPTED="interrupted"
@@ -371,11 +345,6 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
                 ),
                 "qwenpaw.tool_calls": module(
                     "qwenpaw.tool_calls", ToolCoordinatorMiddleware=type("Coordinator", (), {})
-                ),
-                "aw_sdk._agentscope_reply": module(
-                    "aw_sdk._agentscope_reply", model_calls=Mock(), owned_reply_stream=Mock(),
-                    park_calls=Mock(), require_open_reply=AsyncMock(), resume_calls=Mock(),
-                    tool_arguments=Mock(),
                 ),
                 "aw_sdk_qwenpaw._driver_approval": module(
                     "aw_sdk_qwenpaw._driver_approval", actor=Mock(), current=ContextVar("current")

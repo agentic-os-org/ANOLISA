@@ -86,19 +86,36 @@ def isolate_strict_value(
         raise AwError("source_stream_withhold_requires_buffering")
     if is_plain_json(value):
         return deepcopy(value)
-    if snapshot_result is not None:
-        copied = snapshot_result(value)
-        if is_lazy_result(copied):
-            close_lazy_result(copied)
-            raise AwError("source_stream_withhold_requires_buffering")
-        if copied is value:
-            raise AwError("source_result_isolation_required")
-        if is_plain_json(copied):
-            return deepcopy(copied)
-        if require_plain_json or not custom_extract:
-            raise AwError("source_result_isolation_required")
-        return copied
-    raise AwError("source_result_isolation_required")
+    if snapshot_result is None:
+        raise AwError("source_result_isolation_required")
+    copied = snapshot_result(value)
+    if is_lazy_result(copied):
+        close_lazy_result(copied)
+        raise AwError("source_stream_withhold_requires_buffering")
+    if copied is value:
+        raise AwError("source_result_isolation_required")
+    if is_plain_json(copied):
+        return deepcopy(copied)
+    if require_plain_json or not custom_extract:
+        raise AwError("source_result_isolation_required")
+    return copied
+
+
+def _append_snapshot(
+    items: list[Any], item: Any, size: int, max_items: int, max_bytes: int,
+    snapshot_result: Callable[[Any], Any] | None, custom_extract: bool,
+) -> int:
+    """Count the JSON array separators as well as each isolated item."""
+    if len(items) >= max_items:
+        raise AwError("source_stream_result_too_large")
+    isolated = isolate_strict_value(
+        item, snapshot_result=snapshot_result, require_plain_json=True, custom_extract=custom_extract
+    )
+    size += json_encoded_bytes(isolated) + int(bool(items))
+    if size > max_bytes:
+        raise AwError("source_stream_result_too_large")
+    items.append(isolated)
+    return size
 
 
 def buffer_sync_iterator(
@@ -114,18 +131,10 @@ def buffer_sync_iterator(
     buffered_bytes = 2
     try:
         for item in iterator:
-            if len(checked) >= max_stream_items:
-                raise AwError("source_stream_result_too_large")
-            isolated = isolate_strict_value(
-                item,
-                snapshot_result=snapshot_result,
-                require_plain_json=True,
-                custom_extract=custom_extract,
+            buffered_bytes = _append_snapshot(
+                checked, item, buffered_bytes, max_stream_items, max_stream_bytes,
+                snapshot_result, custom_extract,
             )
-            buffered_bytes += json_encoded_bytes(isolated) + (1 if checked else 0)
-            if buffered_bytes > max_stream_bytes:
-                raise AwError("source_stream_result_too_large")
-            checked.append(isolated)
         if buffered_bytes > max_stream_bytes:
             raise AwError("source_stream_result_too_large")
     finally:
@@ -217,6 +226,16 @@ def apply_stream_result(
     raise AwError("source_result_replace_unsupported")
 
 
+def _stream_delivery(
+    items: list[Any], decision: dict | None, apply_result: Callable | None, custom_extract: bool,
+) -> list[Any]:
+    if decision is None or "replaced_result" not in decision:
+        return [deepcopy(item) for item in items]
+    return apply_stream_result(
+        items, decision["replaced_result"], apply_result=apply_result, custom_extract=custom_extract,
+    )
+
+
 def _replay_buffered_sync(
     deliver: list[Any], session: Any
 ) -> IteratorABC[Any]:
@@ -260,15 +279,7 @@ async def _deliver_buffered_sync(
         isolate_for_extract=True,
         is_stream=True,
     )
-    if "replaced_result" in decision:
-        deliver = apply_stream_result(
-            checked_items,
-            decision["replaced_result"],
-            apply_result=apply_result,
-            custom_extract=custom_extract,
-        )
-    else:
-        deliver = [deepcopy(item) for item in checked_items]
+    deliver = _stream_delivery(checked_items, decision, apply_result, custom_extract)
     if session is not None:
         session._require_open()
     return _replay_buffered_sync(deliver, session)
@@ -358,92 +369,57 @@ async def run_tool_stream(
     observe_after = session._observe_after(tool_name)
     buffered_after = strict_after or (buffer_stream and observe_after)
     custom_extract = extract_result is not None
-    items: list[Any] | None = [] if observe_after else None
     stream = ActiveStream(fn(*call_args, **call_kwargs), native_step)
     session._active_streams.add(stream)
 
-    async def finish(buffered: list[Any], *, strict: bool) -> dict[str, Any] | None:
+    items: list[Any] = []
+
+    async def finish() -> dict[str, Any] | None:
         await stream.close()
         if session._observe_after(tool_name):
             return await observe_result(
-                buffered,
-                snapshot,
-                call_id,
-                max_bytes=max_stream_bytes if strict else None,
-                isolate_for_extract=strict,
+                items, snapshot, call_id,
+                max_bytes=max_stream_bytes if buffered_after else None,
+                isolate_for_extract=buffered_after,
                 is_stream=True,
             )
         return None
 
     with tool_executed():
         try:
-            if buffered_after:
-                checked_items: list[Any] = []
-                buffered_bytes = 2
-                decision: dict[str, Any] | None = None
-                while True:
-                    session._require_open()
-                    try:
-                        item = await stream.read()
-                    except StopAsyncIteration:
-                        session._require_open()
-                        if buffered_bytes > max_stream_bytes:
-                            raise AwError("source_stream_result_too_large")
-                        decision = await session._run_admitted_call(
-                            lambda: finish(checked_items, strict=True)
-                        )
-                        break
-                    session._require_open()
-                    if len(checked_items) >= max_stream_items:
-                        raise AwError("source_stream_result_too_large")
-                    isolated = isolate_strict_value(
-                        item,
-                        snapshot_result=snapshot_result,
-                        require_plain_json=True,
-                        custom_extract=custom_extract,
-                    )
-                    buffered_bytes += json_encoded_bytes(isolated) + (1 if checked_items else 0)
-                    if buffered_bytes > max_stream_bytes:
-                        raise AwError("source_stream_result_too_large")
-                    checked_items.append(isolated)
-                if decision is not None and "replaced_result" in decision:
-                    deliver = apply_stream_result(
-                        checked_items,
-                        decision["replaced_result"],
-                        apply_result=apply_result,
-                        custom_extract=custom_extract,
-                    )
-                else:
-                    deliver = [deepcopy(out) for out in checked_items]
-                for out in deliver:
-                    session._require_open()
-                    yield out
-                return
+            buffered_bytes = 2
             while True:
                 session._require_open()
                 try:
                     item = await stream.read()
                 except StopAsyncIteration:
                     session._require_open()
-                    if items is not None:
-                        await session._run_admitted_call(lambda: finish(items, strict=False))
                     break
                 session._require_open()
-                if items is not None and session._observe_after(tool_name):
+                if buffered_after:
+                    buffered_bytes = _append_snapshot(
+                        items, item, buffered_bytes, max_stream_items, max_stream_bytes,
+                        snapshot_result, custom_extract,
+                    )
+                    continue
+                if observe_after and session._observe_after(tool_name):
                     if len(items) >= max_stream_items:
                         raise AwError("source_stream_result_too_large")
                     items.append(
-                        normalize_json(item)
-                        if extract_result is None
-                        else snapshot_stream_chunk(item)
+                        snapshot_stream_chunk(item) if custom_extract else normalize_json(item)
                     )
                 yield item
+            if not (buffered_after or observe_after):
+                return
+            if buffered_after and buffered_bytes > max_stream_bytes:
+                raise AwError("source_stream_result_too_large")
+            decision = await session._run_admitted_call(finish)
+            if buffered_after:
+                for out in _stream_delivery(items, decision, apply_result, custom_extract):
+                    session._require_open()
+                    yield out
         finally:
-            try:
-                await stream.close()
-            finally:
-                if stream.closing is not None and stream.closing.done():
-                    session._active_streams.discard(stream)
+            await stream.release(session._active_streams)
 
 
 def build_tool_wrapper(
@@ -557,6 +533,15 @@ def build_tool_wrapper(
                 tool_name, snapshot, projected, call_id=call_id, normalized=True, session_id=session_id
             )
 
+    stream_options = dict(
+        observe_result=observe_result,
+        extract_result=extract_result,
+        apply_result=apply_result,
+        snapshot_result=snapshot_result,
+        max_stream_items=max_stream_items,
+        max_stream_bytes=max_stream_bytes,
+    )
+
     if inspect.isasyncgenfunction(fn):
 
         @functools.wraps(fn)
@@ -572,13 +557,8 @@ def build_tool_wrapper(
                 snapshot=snapshot,
                 call_id=resolved_call,
                 native_step=native_step,
-                observe_result=observe_result,
-                extract_result=extract_result,
-                apply_result=apply_result,
-                snapshot_result=snapshot_result,
-                max_stream_items=max_stream_items,
-                max_stream_bytes=max_stream_bytes,
                 buffer_stream=buffer_stream,
+                **stream_options,
             )
             try:
                 async for item in inner:
@@ -607,13 +587,8 @@ def build_tool_wrapper(
                     snapshot=snapshot,
                     call_id=resolved_call,
                     native_step=native_step,
-                    observe_result=observe_result,
-                    extract_result=extract_result,
-                    apply_result=apply_result,
-                    snapshot_result=snapshot_result,
                     buffer_stream=buffer_stream,
-                    max_stream_items=max_stream_items,
-                    max_stream_bytes=max_stream_bytes,
+                    **stream_options,
                 )
             if session._observe_after(tool_name):
                 if (
@@ -631,12 +606,7 @@ def build_tool_wrapper(
                             snapshot=snapshot,
                             call_id=resolved_call,
                             native_step=native_step,
-                            observe_result=observe_result,
-                            extract_result=extract_result,
-                            apply_result=apply_result,
-                            snapshot_result=snapshot_result,
-                            max_stream_items=max_stream_items,
-                            max_stream_bytes=max_stream_bytes,
+                            **stream_options,
                         )
                 decision = await observe_result(result, snapshot, resolved_call)
                 if "replaced_result" in decision:
