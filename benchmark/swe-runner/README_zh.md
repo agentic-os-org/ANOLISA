@@ -482,8 +482,9 @@ swe-runner evaluate \
 
 `evaluate` 也会在创建评估日志和预测快照之前校验参数：`--workers`（`>= 1`）、
 `--timeout`（`> 0`）、`--cache-level`（`none`/`base`/`env`/`instance`）、
-非空 `--subset`/`--split`，以及单层路径形式的 `--run-id`（不含路径分隔符、
-`..` 或首尾空白）。
+非空 `--subset`/`--split`、单层路径形式的 `--run-id`（不含路径分隔符、
+`..` 或首尾空白），以及 `--namespace`（`none` 表示本地构建，或包含可选
+registry `host[:port]` 与全小写 repository 路径段的合法 Docker 镜像命名空间）。
 
 如果要本地构建 evaluation 镜像，使用：
 
@@ -503,7 +504,7 @@ swe-runner evaluate --namespace none
 | `--timeout` | `1800` | 单实例评估超时，单位秒（正整数，`> 0`） |
 | `--run-id` | 自动生成 | 单层路径形式的 SWE-bench evaluation run id |
 | `--cache-level` | `env` | Docker 缓存级别：`none` / `base` / `env` / `instance` |
-| `--namespace` | `swebench` | evaluation 镜像命名空间；`none` 表示本地构建 |
+| `--namespace` | `swebench` | 合法 Docker 镜像命名空间（可选 registry `host[:port]` 与全小写 repository 路径段）；`none` 表示本地构建 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |
 
 ## `swe-runner analyze-traces`

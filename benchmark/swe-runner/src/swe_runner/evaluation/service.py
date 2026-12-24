@@ -398,7 +398,7 @@ def run_evaluation(
     # Validate options and predictions before importing the harness or probing
     # Docker. The same normalized predictions must be passed after validation.
     try:
-        EvaluationConfig.model_validate(
+        config = EvaluationConfig.model_validate(
             {
                 "subset": subset,
                 "split": split,
@@ -406,6 +406,7 @@ def run_evaluation(
                 "timeout": timeout,
                 "run_id": run_id,
                 "cache_level": cache_level,
+                "namespace": namespace,
             }
         )
     except ValidationError as exc:
@@ -461,7 +462,7 @@ def run_evaluation(
         "force_rebuild": False,
         "clean": False,
         "open_file_limit": 4096,
-        "namespace": namespace,
+        "namespace": config.namespace,
         "rewrite_reports": False,
         "modal": False,
         "report_dir": str(output_dir),

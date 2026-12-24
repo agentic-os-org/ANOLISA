@@ -520,9 +520,11 @@ the SWE-bench harness.
 
 `evaluate` also validates `--workers` (`>= 1`), `--timeout` (`> 0`),
 `--cache-level` (`none`, `base`, `env`, `instance`), non-empty `--subset` and
-`--split`, and single-component `--run-id` values (no path separators, `..`,
-or surrounding whitespace) before creating evaluation logs or prediction
-snapshots.
+`--split`, single-component `--run-id` values (no path separators, `..`,
+or surrounding whitespace), and `--namespace` (`none` for local builds, or a
+valid Docker image namespace with an optional registry `host[:port]` and
+lowercase repository path segments) before creating evaluation logs or
+prediction snapshots.
 
 To build evaluation images locally:
 
@@ -542,7 +544,7 @@ swe-runner evaluate --namespace none
 | `--timeout` | `1800` | Positive evaluation timeout per instance, in seconds (`> 0`) |
 | `--run-id` | auto-generated | Single-component SWE-bench evaluation run ID |
 | `--cache-level` | `env` | Docker cache level: `none`, `base`, `env`, `instance` |
-| `--namespace` | `swebench` | Evaluation image namespace; `none` builds locally |
+| `--namespace` | `swebench` | Valid Docker image namespace (optional registry `host[:port]` and lowercase repository path segments); `none` builds locally |
 | `--verbose, -v` | `false` | Write DEBUG logs |
 
 ## `swe-runner analyze-traces`
