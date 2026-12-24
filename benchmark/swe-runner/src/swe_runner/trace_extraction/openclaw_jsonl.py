@@ -248,7 +248,8 @@ def _tool_response_from_entry(entry: dict[str, Any], parts: list[dict[str, Any]]
 
 def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
     usage = entry.get("usage")
-    if not isinstance(usage, dict):
+    # An empty envelope has no measurements. Explicit zero counters still win.
+    if not isinstance(usage, dict) or not usage:
         message = _entry_message(entry)
         if isinstance(message.get("usage"), dict):
             usage = message["usage"]
