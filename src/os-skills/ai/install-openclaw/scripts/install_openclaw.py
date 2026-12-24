@@ -657,6 +657,13 @@ def harden_output_streams():
             continue
 
 
+def _has_whitespace_or_control(value):
+    return any(
+        character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F
+        for character in value
+    )
+
+
 def validate_provider_api(value, flag="--provider-api"):
     """Reject empty, whitespace-only, or control-character provider API values.
 
@@ -671,10 +678,10 @@ def validate_provider_api(value, flag="--provider-api"):
             f"Invalid value for {flag}: provider API must not be empty or whitespace-only. "
             f"Pass 'anthropic-messages' (default) or 'openai-completions'."
         )
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+    if _has_whitespace_or_control(normalized):
         raise SystemExit(
             f"Invalid value for {flag}: provider API {normalized!r} must not contain "
-            "control characters."
+            "whitespace or control characters."
         )
     return normalized
 
@@ -747,9 +754,9 @@ def validate_dingtalk_policy(value, flag):
             f"Invalid value for {flag}: must not be empty or whitespace-only. "
             "Pass a plain value such as 'open' (dm/group policy) or 'markdown' (message type)."
         )
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+    if _has_whitespace_or_control(normalized):
         raise SystemExit(
-            f"Invalid value for {flag}: {normalized!r} must not contain control characters."
+            f"Invalid value for {flag}: {normalized!r} must not contain whitespace or control characters."
         )
     return normalized
 
@@ -762,8 +769,8 @@ def clean_dingtalk_credential(value, flag):
     normalized = value.strip()
     if not normalized:
         raise SystemExit(f"Invalid value for {flag}: must not be empty or whitespace-only.")
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
-        raise SystemExit(f"Invalid value for {flag}: must not contain control characters.")
+    if _has_whitespace_or_control(normalized):
+        raise SystemExit(f"Invalid value for {flag}: must not contain whitespace or control characters.")
     return normalized
 
 

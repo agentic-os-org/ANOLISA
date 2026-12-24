@@ -112,6 +112,35 @@ class ProviderApiValidationTests(unittest.TestCase):
                     "an invalid provider API must be rejected before the config is written",
                 )
 
+    def test_internal_whitespace_is_rejected_before_writing(self) -> None:
+        for value in (
+            "anthropic messages",
+            "openai completions",
+            "anthropic\tmessages",
+            "anthropic\nmessages",
+            "anthropic\u00a0messages",
+        ):
+            with self.subTest(value=value):
+                self.config.unlink(missing_ok=True)
+                result = self._install(value)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("--provider-api", result.stderr)
+                self.assertIn("whitespace or control characters", result.stderr)
+                self.assertNotIn("Traceback", result.stderr, result.stderr)
+                self.assertFalse(
+                    self.config.exists(),
+                    "an invalid provider API must be rejected before the config is written",
+                )
+
+    def test_internal_whitespace_leaves_existing_config_and_backup_untouched(self) -> None:
+        original = '{"gateway": {"mode": "local"}}\n'
+        self.config.write_text(original, encoding="utf-8")
+        result = self._install("anthropic messages")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--provider-api", result.stderr)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+        self.assertFalse(self.config.with_name("openclaw.json.bak").exists())
+
     def test_unsupported_api_preflight_message_uses_the_normalized_value(self) -> None:
         """The pre-flight branch reads metadata['api'], so it must see the trimmed value."""
         result = subprocess.run(

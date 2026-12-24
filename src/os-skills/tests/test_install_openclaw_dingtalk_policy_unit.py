@@ -38,7 +38,18 @@ class ValidateDingTalkPolicyTests(unittest.TestCase):
                 )
 
     def test_empty_whitespace_and_control_values_are_rejected(self) -> None:
-        for value in ("", "   ", "\t", "mark\x00down", "a\x1fb", "x\x7f"):
+        for value in (
+            "",
+            "   ",
+            "\t",
+            "mark\x00down",
+            "a\x1fb",
+            "x\x7f",
+            "open allowlist",
+            "mark down",
+            "open\tallowlist",
+            "open\u00a0allowlist",
+        ):
             with self.subTest(value=value):
                 self._rejects(value, "--dingtalk-dm-policy")
 

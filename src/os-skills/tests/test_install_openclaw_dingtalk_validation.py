@@ -67,6 +67,37 @@ class DingTalkPolicyValidationTests(unittest.TestCase):
                     "an invalid DingTalk value must be rejected before the config is written",
                 )
 
+    def test_internal_whitespace_is_rejected_before_writing(self) -> None:
+        cases = (
+            ("--dingtalk-dm-policy", "open allowlist", "--dingtalk-dm-policy"),
+            ("--dingtalk-group-policy", "open\tallowlist", "--dingtalk-group-policy"),
+            ("--dingtalk-message-type", "mark down", "--dingtalk-message-type"),
+            ("--dingtalk-client-id", "ding client", "--dingtalk-client-id"),
+            ("--dingtalk-client-secret", "ding secret", "--dingtalk-client-secret"),
+            ("--dingtalk-robot-code", "ding robot", "--dingtalk-robot-code"),
+        )
+        for flag, value, expected_flag in cases:
+            with self.subTest(flag=flag, value=value):
+                self.config.unlink(missing_ok=True)
+                result = self._install(flag, value)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected_flag, result.stderr)
+                self.assertIn("whitespace or control characters", result.stderr)
+                self.assertNotIn("Traceback", result.stderr, result.stderr)
+                self.assertFalse(
+                    self.config.exists(),
+                    "an invalid DingTalk value must be rejected before the config is written",
+                )
+
+    def test_internal_whitespace_leaves_existing_config_and_backup_untouched(self) -> None:
+        original = '{"gateway": {"mode": "local"}}\n'
+        self.config.write_text(original, encoding="utf-8")
+        result = self._install("--dingtalk-dm-policy", "open allowlist")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--dingtalk-dm-policy", result.stderr)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+        self.assertFalse(self.config.with_name("openclaw.json.bak").exists())
+
     def test_defaults_and_plain_values_are_written(self) -> None:
         result = self._install()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
