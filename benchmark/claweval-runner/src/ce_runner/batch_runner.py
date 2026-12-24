@@ -532,7 +532,7 @@ def _run_batch(
     # ── Chunked execution ────────────────────────────────────────────────
     batch_results = list(retained_entries)
     finished_count = len(batch_results)
-    wall_start = time.time()
+    wall_start = time.monotonic()
     results_lock = __import__("threading").Lock()
 
     def _save_checkpoint(*, final_results=None):
@@ -687,7 +687,7 @@ def _run_batch(
             else:
                 log(f"  [{fc}/{total_runs}] {task_id} trial {trial}: {score_str}  {status} | time=wall {wt:.1f}s")
 
-            elapsed = time.time() - wall_start
+            elapsed = time.monotonic() - wall_start
             pct = fc / total_runs * 100
             eta = (elapsed / fc) * (total_runs - fc) if fc else 0
             log(f"  [Progress] {fc}/{total_runs} done ({pct:.0f}%) | elapsed {elapsed:.0f}s | ETA ~{int(eta//60)}m{int(eta%60)}s")
@@ -719,7 +719,7 @@ def _run_batch(
         agent_id = slot["agent_id"]
         port_offset = slot["port_offset"]
 
-        task_wall_start = time.time()
+        task_wall_start = time.monotonic()
         saved_session = None
 
         try:
@@ -782,7 +782,7 @@ def _run_batch(
                     return {
                         "task_id": task_id, "trial": trial,
                         "error": f"agent failed: {reason}",
-                        "wall_time_s": round(time.time() - task_wall_start, 2),
+                        "wall_time_s": round(time.monotonic() - task_wall_start, 2),
                     }
 
                 # The next trial clears the worker directory even if grader
@@ -828,7 +828,7 @@ def _run_batch(
                     "session_id": session_id,
                     "env_snapshot_path": env_snapshot_path,
                     "audit_data_path": audit_data_path,
-                    "wall_time_s": round(time.time() - task_wall_start, 2),
+                    "wall_time_s": round(time.monotonic() - task_wall_start, 2),
                 }
             finally:
                 stop_sandbox_container(handle)
@@ -841,7 +841,7 @@ def _run_batch(
                 "task_id": task_id,
                 "trial": trial,
                 "error": trial_error_message(e),
-                "wall_time_s": round(time.time() - task_wall_start, 2),
+                "wall_time_s": round(time.monotonic() - task_wall_start, 2),
             }
             if saved_session:
                 failure.update(session_id=session_id, session_file=saved_session)
