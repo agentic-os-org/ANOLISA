@@ -212,6 +212,32 @@ CACHED_VALID_MD = (
 
 class CrawlDocsDestinationTests(unittest.TestCase):
 
+    def test_link_keeps_literal_entity_in_query(self):
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        page = (
+            '<div class="markdown-body">'
+            '<a href="/api?x=1&amp;copy;y=2&amp;v=3">doc</a></div>'
+        )
+        self.assertEqual(
+            crawler.extract_markdown(page, "/guide")["content"],
+            "[doc](https://help.aliyun.com/api?x=1&amp;copy;y=2&v=3)",
+        )
+
+    def test_image_keeps_literal_numeric_reference_in_path(self):
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        page = (
+            '<div class="markdown-body">'
+            '<img alt="map" src="/v(2)/map&amp;#65;.svg"></div>'
+        )
+        self.assertEqual(
+            crawler.extract_markdown(page, "/guide")["content"],
+            "![map](<https://help.aliyun.com/v(2)/map&amp;#65;.svg>)",
+        )
+
     def test_literal_brackets_in_link_text_and_image_alt(self) -> None:
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):
