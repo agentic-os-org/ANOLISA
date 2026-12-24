@@ -57,14 +57,16 @@ class TestExtractOriginalCommandRoundtrip:
         command = "bash -c 'true'"
         assert _roundtrip(command) == command
 
-    def test_sudo_restore_command_uses_cosh_rc(self):
+    def test_sudo_restore_command_uses_cosh_rc(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
         # COSH_RC path: the full restore command (with sudo) round-trips.
         assert (
             _roundtrip("rm -rf build", restore_command="sudo rm -rf build")
             == "sudo rm -rf build"
         )
 
-    def test_sudo_restore_command_with_quotes(self):
+    def test_sudo_restore_command_with_quotes(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
         restore = "sudo rm -rf '/tmp/my dir'"
         assert _roundtrip("rm -rf '/tmp/my dir'", restore_command=restore) == restore
 
