@@ -118,6 +118,38 @@ class DroppedModelRefsTestCase(unittest.TestCase):
         self.assertNotIn("lab-x", self.provider_model_ids(merged))
         self.assertEqual(merged["agents"]["defaults"]["model"]["fallbacks"], fallbacks)
 
+    def test_rerun_warns_about_agent_overrides_without_default_references(self):
+        for selection in (
+            "bailian/lab-x",
+            {"primary": "bailian/lab-x"},
+            {"primary": "bailian/glm-5", "fallbacks": ["bailian/lab-x"]},
+        ):
+            with self.subTest(selection=selection):
+                self.apply("--extra-model", "lab-x")
+                data = self.read_config()
+                data["agents"]["defaults"]["models"].pop("bailian/lab-x")
+                entries = {
+                    "research": {"model": selection},
+                    "review": {
+                        "model": {
+                            "fallbacks": ["bailian/external", "other/lab-x", None],
+                        }
+                    },
+                    "invalid": None,
+                }
+                data["agents"]["entries"] = entries
+                self.config_path.write_text(json.dumps(data), encoding="utf-8")
+
+                output = self.apply()
+
+                self.assertIn("[WARN]", output)
+                self.assertEqual(output.count("bailian/lab-x"), 1)
+                self.assertNotIn("bailian/external", output)
+                self.assertNotIn("other/lab-x", output)
+                merged = self.read_config()
+                self.assertNotIn("lab-x", self.provider_model_ids(merged))
+                self.assertEqual(merged["agents"]["entries"], entries)
+
     def test_helper_returns_sorted_dropped_refs(self):
         existing = {
             "models": {
