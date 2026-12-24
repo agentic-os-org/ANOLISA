@@ -354,7 +354,7 @@ def write_report_atomically(report: dict, out_path: Path | str) -> None:
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        prefix=".ce-report-", suffix=".tmp", dir=str(target.parent)
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

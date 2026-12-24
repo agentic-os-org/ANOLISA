@@ -83,7 +83,7 @@ def test_converter_cli_reads_utf8_under_c_locale_and_writes_atomically(
     with pytest.raises(OSError, match="replace fail"):
         stc.convert_session_to_trace(str(session), {"task_id": "T1", "services": [], "tools": []}, str(out), preloaded_audit_data={})
     assert out.read_text(encoding="utf-8") == original
-    assert list(out.parent.glob(".trace.jsonl.*.tmp")) == []
+    assert list(out.parent.iterdir()) == [out]
 
 
 def test_task_compare_ignores_stale_traces_and_exits_nonzero_on_failure(
@@ -112,9 +112,41 @@ def test_task_compare_ignores_stale_traces_and_exits_nonzero_on_failure(
     assert "Compare traces:" in capsys.readouterr().out
 
 
+def test_converter_publishes_long_trace_name(tmp_path: Path) -> None:
+    session = tmp_path / "session.jsonl"
+    _write_minimal_session(session)
+    trace = tmp_path / ("T001_" + "测" * 80 + ".jsonl")
+    trace.touch()
+    stc.convert_session_to_trace(
+        str(session), {"task_id": "T001", "services": [], "tools": []},
+        str(trace), preloaded_audit_data={},
+    )
+    assert json.loads(trace.read_text(encoding="utf-8").splitlines()[0])["type"] == "trace_start"
+
+
+def test_offline_reports_publish_long_trace_name(tmp_path: Path) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    trace = traces / ("T001_" + "测" * 80 + ".jsonl")
+    trace.write_text(
+        '{"type":"grading_result","passed":true,"task_score":1}\n', encoding="utf-8"
+    )
+    reports = tmp_path / "reports"
+    result = subprocess.run(
+        [sys.executable, str(REPORTER_SCRIPT), "--no-llm",
+         "--trace-dir", str(traces), "--output-dir", str(reports)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+    target = reports / trace.with_suffix(".json").name
+    assert json.loads(target.read_text(encoding="utf-8"))["status"] == "succ"
+    assert list(reports.iterdir()) == [target]
+
+
 def test_trial_report_atomic_write_preserves_original_on_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.syspath_prepend(str(REPORTER_SCRIPT.parent))
     mod = _load("ce_rep_flagship", REPORTER_SCRIPT)
     target = tmp_path / "T001_t1.json"
     original = '{"status":"succ"}\n'
@@ -123,4 +155,4 @@ def test_trial_report_atomic_write_preserves_original_on_error(
     with pytest.raises(OSError, match="disk full"):
         mod.write_report_atomically({"status": "fail"}, target)
     assert target.read_text(encoding="utf-8") == original
-    assert list(tmp_path.glob(".T001_t1.json.*.tmp")) == []
+    assert list(tmp_path.iterdir()) == [target]
