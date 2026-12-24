@@ -291,10 +291,13 @@ def _write_token_report(output: Path, report: dict[str, Any]) -> None:
     destination = output.expanduser().resolve()
     previous_mode = None
     if destination.exists():
+        from swe_runner.trace_extraction.openclaw_sqlite import AGENT_STORE_GLOB
+
         if not destination.is_file():
             raise OSError(f"report output is not a regular file: {output}")
-        for instance in report["instances"].values():
-            if destination.samefile(instance["store_path"]):
+        # Superseded stores are absent from the totals but still belong to the run.
+        for store in Path(report["profiles_root"]).glob(f"*/{AGENT_STORE_GLOB}"):
+            if store.is_file() and destination.samefile(store):
                 raise SqliteUsageError(f"report output refers to an input SQLite store: {output}")
         if not os.access(destination, os.W_OK):
             raise PermissionError(f"report output is not writable: {output}")
@@ -343,6 +346,7 @@ def token_report(
         raise typer.Exit(code=1) from None
 
     totals = report["totals"]
+    assert isinstance(totals, dict)
     console.print(f"[green]Token report:[/green] {expanded_output}")
     console.print(
         f"instances={totals['instances']} requests={totals['requests']} prompt_tokens={totals['prompt_tokens']}"

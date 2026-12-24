@@ -40,7 +40,7 @@ from swe_runner.agents.openclaw.identifiers import (
     build_openclaw_session_id,
     safe_session_component,
 )
-from swe_runner.agents.openclaw.profile import OpenClawCaseProfileManager
+from swe_runner.agents.openclaw.profile import OpenClawCaseProfileManager, validate_profile_instance_id
 from swe_runner.agents.openclaw.prompts import build_openclaw_agents_text, build_openclaw_prompt
 from swe_runner.agents.openclaw.sandbox import (
     OpenClawSandboxManager,
@@ -183,6 +183,7 @@ class OpenClawAdapter(AgentAdapter):
         return self._agent_id
 
     def prepare(self, instance: SWEInstance, settings: Settings) -> PreparedAgentRun:
+        validate_profile_instance_id(instance.instance_id)
         image_name = get_docker_image_name(instance)
         workspace_root = default_workspace_root(instance.instance_id)
         openclaw_workspace_root = workspace_root / "openclaw-workspace"

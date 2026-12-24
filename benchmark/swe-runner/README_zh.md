@@ -401,10 +401,18 @@ OpenClaw profile、session 和 sandbox agent。
 - 将 SWE-bench repo 准备到临时工作区。
 - 将 repo 挂载到 OpenClaw sandbox 的 `/testbed`。
 - 将 OpenClaw workspace 放在单独的 `/workspace`。
-- 为每个实例生成独立 profile，写入 `<output>/run/openclaw-profiles/<instance_id>/`。
+- 为每个实例生成独立 profile，写入 `<output>/run/openclaw-profiles/<profile_dir>/`。
 - 复制基础 OpenClaw 配置后，只修改该实例 profile 的配置。
 - 通过 `openclaw --profile <profile> agent --local --json ...` 执行。
 - 运行结束后清理 profile symlink、临时 workspace 和对应 sandbox 容器。
+
+多个实例 ID 映射到同一目录名时，runner 会为各实例分配独立的 profile。
+如果路径已被文件、符号链接或归属不符或不明的目录占用，runner 会给目录名加上后缀。
+只有原始实例 ID 完全匹配时，`--redo` 才会替换原有 profile。
+可在 `run_metadata.json` 的 `openclaw_profile_dirs` 中查看实际路径。
+适配器在准备工作区前检查 ID 是否至少含一个字母或数字。ID 不能含控制字符，
+也不能含以正斜杠或反斜杠分隔的独立 `.` 或 `..` 路径段。
+`org/repo__1` 和 `.v1-test` 等 ID 仍然有效。
 
 在基线和单插件实验中，如果基础配置包含本次未指定的 `tokenless` 或 `headroom`，
 运行器会在实例配置中禁用该插件，从 `plugins.allow` 中移除其 ID，并从
@@ -610,6 +618,11 @@ swe-runner analyze-traces \
 
 ## `swe-runner token-report`
 
+报告按原始实例 ID 统计，每个实例只计入当前 profile 的 SQLite 库。
+`--redo` 后，若带归属标记的 profile 与旧目录归一化后同名，报告会跳过
+未标记的旧目录，除非 `run_metadata.json` 明确将其归给另一实例。
+其他旧 profile 仍按目录名统计。两个带标记的原始 ID 即使归一化后同名，也会分别统计。
+
 运行事件表包含 `session_id` 列时，命令只用计量会话自身的汇总核对逐轮用量。
 如果只有其他会话提供汇总，该实例会列入 `instances_without_aggregate`。
 同一会话内的用量不一致时，命令仍生成报告并以非零状态退出。
@@ -762,7 +775,7 @@ which openclaw
 - `which openclaw`
 - `OPENCLAW_CONFIG_PATH`
 - `~/.openclaw/openclaw.json`
-- `output/run/openclaw-profiles/<instance_id>/openclaw.json`
+- `output/run/openclaw-profiles/<profile_dir>/openclaw.json`
 - `output/run/openclaw-errors/<instance_id>.log`
 
 OpenClaw adapter 不会改写基础配置文件；它只复制基础配置并修改每个实例自己的
