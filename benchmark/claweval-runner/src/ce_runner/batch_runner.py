@@ -106,6 +106,12 @@ class _GradeTimer:
             self.wall_time_s += time.monotonic() - self.submitted
 
 
+def _task_digest(task: dict) -> str:
+    """Fingerprint the parsed definition, independent of comments and layout."""
+    definition = yaml.safe_dump(task, sort_keys=True, encoding="utf-8")
+    return hashlib.sha256(definition).hexdigest()
+
+
 def _collect_task_inputs(
     task_dirs: list[str],
     *,
@@ -144,11 +150,8 @@ def _collect_task_inputs(
         seen_ids[task_id] = task_yaml
         task_yamls.append(task_yaml)
         directory_map[task_yaml] = directory
-        # Use the mapping we actually selected, independent of its path,
-        # comments and YAML layout. Do not store prompts in the checkpoint.
-        definition = yaml.safe_dump(task, sort_keys=True, encoding="utf-8")
         metadata[task_id] = {
-            "task_yaml_sha256": hashlib.sha256(definition).hexdigest(),
+            "task_yaml_sha256": _task_digest(task),
             "task_name": task.get("task_name", "") or "",
             "difficulty": task.get("difficulty", "") or "",
         }
@@ -447,6 +450,27 @@ def _run_batch(
 
     ordered_task_ids = list(task_meta.keys())
     yaml_to_task_id = dict(zip(task_yamls_unique, ordered_task_ids))
+
+    def checked_task(path: str) -> dict:
+        expected = yaml_to_task_id[path]
+        task = load_task_yaml(path)
+        if (
+            not isinstance(task, dict)
+            or task.get("task_id") != expected
+            or _task_digest(task) != task_meta[expected]["task_yaml_sha256"]
+        ):
+            raise ValueError(
+                f"Task definition changed for {expected} after selection. "
+                f"Restore {path} before resuming or start a new batch."
+            )
+        return task
+
+    def verify_queued_task(path: str) -> None:
+        try:
+            checked_task(path)
+        except (OSError, ValueError, yaml.YAMLError) as error:
+            log(f"[ERROR] Cannot continue batch: {error}")
+            sys.exit(1)
 
     if resume_dir:
         _reserve_trace_dir(resume_dir, lifetime)
@@ -777,8 +801,7 @@ def _run_batch(
 
     def _execute_one(task_yaml, task_dir, trial, task_slots):
         """Execute a single task run (agent phase). Runs in thread pool."""
-        task = load_task_yaml(task_yaml)
-        task_id = task["task_id"]
+        task_id = yaml_to_task_id[task_yaml]
 
         # Skip tasks whose declared sandbox_files are missing on disk: running
         # them would only burn time and produce a misleading low score.
@@ -797,6 +820,7 @@ def _run_batch(
         saved_session = None
 
         try:
+            task = checked_task(task_yaml)
             # Services are already running and may hold a previous trial's actions.
             reset_services_with_offset(task_yaml, port_offset, require_success=True)
 
@@ -867,7 +891,7 @@ def _run_batch(
                 inject_sandbox_files(runner, handle, task_def, task_dir, grader=True)
 
                 # Collect env_snapshot from sandbox container + host local grader files
-                task_data = load_task_yaml(task_yaml)
+                task_data = checked_task(task_yaml)
                 env_snapshot = collect_env_snapshot(slot["sandbox_url"], task_data)
                 attach_local_grader_files(env_snapshot, task_def, task_dir)
 
@@ -957,6 +981,11 @@ def _run_batch(
         chunk_end = min(chunk_start + chunk_size, len(pending_task_yamls))
         chunk_tasks = pending_task_yamls[chunk_start:chunk_end]
 
+        # Queued files may have changed while a previous chunk ran. Do not
+        # configure workers or publish grades for a different definition.
+        for path in chunk_tasks:
+            verify_queued_task(path)
+
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Setting up tasks {chunk_start + 1}-{chunk_end}...")
 
         # ── Phase 1: Setup this chunk ─────────────────────────────────────
@@ -1004,9 +1033,8 @@ def _run_batch(
 
         for tyaml in chunk_tasks:
             task_dir = task_yaml_map[tyaml]
-            task = load_task_yaml(tyaml)
-            task_id = task["task_id"]
-            trial_numbers = pending_trials_by_task.get(task_id, list(range(1, trials + 1)))
+            task_id = yaml_to_task_id[tyaml]
+            trial_numbers = pending_trials_by_task[task_id]
             mode_tag = " [with-files]" if is_sandbox_task(tyaml) else " [empty]"
             log(f"  >> Submitting {task_id}{mode_tag} ({len(trial_numbers)} trial{'s' if len(trial_numbers) > 1 else ''})")
 
@@ -1029,9 +1057,12 @@ def _run_batch(
                     for t in failed_trials
                 ]
 
+            # The grader also consumes the manifest by path. Check it again
+            # after the agent returns, before recording any of its trials.
+            verify_queued_task(task_yaml)
             for exec_result in trial_results:
                 trial = exec_result.get("trial", 0)
-                task_id = exec_result.get("task_id", submitted_task_id)
+                task_id = submitted_task_id
                 exec_wt = exec_result.get("wall_time_s", 0)
                 log(f"  << exec done {task_id} trial {trial} wall={exec_wt:.1f}s")
 

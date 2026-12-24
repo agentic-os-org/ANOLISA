@@ -1374,6 +1374,69 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     assert sweep_threads() == original_sweeps
 
 
+@pytest.mark.parametrize("change", ["id", "prompt", "comment", "before_grade"])
+def test_queued_task_cannot_replace_a_completed_grade(tmp_path, monkeypatch, change):
+    from ce_runner import sandbox_helpers
+
+    root = tmp_path / "tasks"
+    _make_task_dir(root, "A001", "A001")
+    manifest = _make_task_dir(root, "B002", "B002") / "task.yaml"
+    original = manifest.read_text(encoding="utf-8")
+    out = tmp_path / "traces"
+    out.mkdir()
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(out))
+    calls, chunks = [], []
+    _patch_batch_env(
+        monkeypatch, executed_calls=calls, setup_chunks=chunks, gateway_calls=[],
+        score_by_call={("A001", 1): {"task_score": 0.25, "passed": False}},
+    )
+
+    def edit_between_chunks(*args, **kwargs):
+        if len(chunks) == 1:
+            manifest.write_text({
+                "id": original.replace("task_id: B002", "task_id: A001"),
+                "prompt": original + "prompt: changed\n",
+                "comment": "# note\n" + original,
+            }[change], encoding="utf-8")
+
+    def edit_before_grade(_handle):
+        if len(calls) == 2:
+            manifest.write_text(original + "prompt: changed\n", encoding="utf-8")
+
+    if change == "before_grade":
+        monkeypatch.setattr(sandbox_helpers, "stop_sandbox_container", edit_before_grade)
+    else:
+        monkeypatch.setattr(batch_runner, "cleanup_parallel_workers", edit_between_chunks)
+
+    def run(resume=None):
+        batch_runner.run_batch(
+            _make_batch_args(root, resume_from=resume),
+            get_judge_config=lambda _: {"api_key": "k", "base_url": "u", "model": "m"},
+            get_model_config=lambda _: {"api_key": "k", "base_url": "u", "model_id": "m"},
+            get_user_agent_config=lambda _: {},
+            discover_tasks=run_task.discover_tasks,
+        )
+
+    if change == "comment":
+        run()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            run()
+        assert exc.value.code == 1
+        if change == "before_grade":
+            assert calls == [("A001", 1), ("B002", 1)]
+        else:
+            assert chunks == [["A001"]]
+            assert calls == [("A001", 1)]
+        manifest.write_text(original, encoding="utf-8")
+        run(str(out))
+    assert calls == [("A001", 1)] + [("B002", 1)] * (2 if change == "before_grade" else 1)
+    checkpoint = json.loads((out / batch_resume.CHECKPOINT_FILENAME).read_text(encoding="utf-8"))
+    assert [(row["task_id"], row["trial"]["task_score"]) for row in checkpoint["entries"]] == [
+        ("A001", 0.25), ("B002", 0.9),
+    ]
+
+
 def test_load_resume_state_rejects_invalid_trials_argument(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Invalid --trials"):
         batch_resume.load_resume_state(tmp_path, ["T001"], trials=0)

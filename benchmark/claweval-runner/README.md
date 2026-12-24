@@ -341,6 +341,11 @@ a passing grade from the old source. Existing caches are left intact.
 Regrade affected traces from the intended source in a new run. Direct
 Python calls to `grade_trace` use the caller's cache settings.
 
+Before setting up each chunk, the runner checks its queued tasks against
+the parsed definitions selected at batch start. If a task ID or prompt
+changed, restore the original `task.yaml` and resume from the checkpoint
+to keep completed grades. Comments and YAML formatting may change.
+
 Before reusing a trial, the runner compares the parsed `task.yaml` and the
 selected `grader.py` with their SHA-256 digests in `batch_checkpoint.json`.
 Moving the task or editing YAML comments is fine. A change to any byte of
