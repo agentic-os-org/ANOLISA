@@ -21,6 +21,8 @@ pub fn mem_revert(svc: &MemoryService, path: &str) -> Result<String> {
         }
     };
 
+    // Also cover parent creation and restoring a missing file from HEAD.
+    let _restore_guard = super::guard_file_write(svc, TOOL, path)?;
     // Sandbox the path against the mount, then pass the validated
     // mount-relative form to git. Previously the raw user path was
     // passed through, so the resolver check was decorative — a value

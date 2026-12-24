@@ -462,6 +462,7 @@ mod tests {
     fn revert_restores_previous_content() {
         use std::os::fd::AsFd;
         let tmp = tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(crate::ns::META_DIR_NAME)).unwrap();
         std::fs::write(tmp.path().join("a.md"), "v1").unwrap();
         init(tmp.path()).unwrap();
         std::fs::write(tmp.path().join("a.md"), "v2").unwrap();

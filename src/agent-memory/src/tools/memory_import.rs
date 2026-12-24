@@ -211,6 +211,25 @@ pub fn memory_import(
 
     let clear_planned =
         strategy == ImportStrategy::Overwrite && !archive_is_malformed && !archive_is_empty;
+    // Hold one shared lock across backup, wipe and every imported entry.
+    // Otherwise restore could interrupt an overwrite after the wipe.
+    let _restore_guard = if dry_run || archive_is_empty {
+        None
+    } else {
+        let lock = crate::safe_fs::guard_file_write(
+            svc.mount.root_fd.as_fd(),
+            Path::new(svc.mount.meta_dir_name()),
+        );
+        Some(lock.map_err(|e| {
+            if clear_planned {
+                MemoryError::Other(format!(
+                    "cannot lock store for overwrite backup; existing memories were not cleared: {e}"
+                ))
+            } else {
+                e
+            }
+        })?)
+    };
     let backup_path = if clear_planned && !dry_run {
         let path = (|| -> Result<PathBuf> {
             let backup = crate::tools::memory_export::memory_export(

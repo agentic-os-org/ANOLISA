@@ -27,7 +27,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
+use nix::fcntl::{Flock, FlockArg, OFlag, OpenHow, ResolveFlag, open, openat2};
 use nix::sys::stat::Mode;
 
 use crate::error::{MemoryError, Result};
@@ -73,6 +73,38 @@ pub(crate) fn open_in_root(
         .resolve(safe_resolve());
     let owned = openat2_owned(root, rel, how)?;
     Ok(File::from(owned))
+}
+
+/// Use a fresh open file description per operation so same-process callers
+/// also contend. Never unlink this file while a mount is in use.
+pub(crate) fn open_restore_lock(root: BorrowedFd<'_>, meta_dir: &Path) -> Result<File> {
+    let rel = meta_dir.join(".restore.lock");
+    let file = open_in_root(
+        root,
+        &rel,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NONBLOCK,
+        Mode::from_bits_truncate(0o600),
+    )?;
+    if !file.metadata()?.is_file() {
+        return Err(MemoryError::InvalidArgument(format!(
+            "snapshot restore lock is not a regular file: {}",
+            rel.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// File writers may overlap each other, but not a restore or reclaim.
+/// Contention returns a retryable error without waiting for the holder.
+pub(crate) fn guard_file_write(root: BorrowedFd<'_>, meta_dir: &Path) -> Result<Flock<File>> {
+    let file = open_restore_lock(root, meta_dir)?;
+    Flock::lock(file, FlockArg::LockSharedNonblock).map_err(|(_, error)| {
+        if error == nix::errno::Errno::EWOULDBLOCK {
+            MemoryError::Other("snapshot restore or reclaim in progress; retry the write".into())
+        } else {
+            MemoryError::Other(format!("lock memory write: {error}"))
+        }
+    })
 }
 
 fn translate_open_error(rel: &Path, e: nix::errno::Errno) -> MemoryError {

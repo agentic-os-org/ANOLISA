@@ -21,8 +21,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use nix::errno::Errno;
-use nix::fcntl::{Flock, FlockArg, OFlag};
-use nix::sys::stat::Mode;
+use nix::fcntl::{Flock, FlockArg};
 use walkdir::WalkDir;
 
 use super::{SNAPSHOTS_DIR, SnapshotInfo, snapshots_dir};
@@ -31,24 +30,11 @@ use crate::ns::MountPoint;
 
 const BACKEND_TAG: &str = "tar.gz";
 
-/// Exclude other restores and reclaim sweeps on this mount, across processes.
-/// Returns `None` when busy. Each caller opens its own file description so
-/// threads in the same process also contend. Never unlink the lock file:
-/// replacing its inode would let callers hold different locks on one mount.
+/// Exclude restores, reclaim sweeps and foreground file writes across processes.
+/// Returns `None` when busy.
 pub(crate) fn restore_lock(mount: &MountPoint) -> Result<Option<Flock<File>>> {
-    let rel = Path::new(mount.meta_dir_name()).join(".restore.lock");
-    let file = crate::safe_fs::open_in_root(
-        mount.root_fd.as_fd(),
-        &rel,
-        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NONBLOCK,
-        Mode::from_bits_truncate(0o600),
-    )?;
-    if !file.metadata()?.is_file() {
-        return Err(MemoryError::InvalidArgument(format!(
-            "snapshot restore lock is not a regular file: {}",
-            mount.root.join(&rel).display()
-        )));
-    }
+    let file =
+        crate::safe_fs::open_restore_lock(mount.root_fd.as_fd(), Path::new(mount.meta_dir_name()))?;
     match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
         Ok(lock) => Ok(Some(lock)),
         Err((_, Errno::EWOULDBLOCK)) => Ok(None),
@@ -419,7 +405,7 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
     // caller must not touch another restore's staging or user-visible files.
     let _restore_guard = restore_lock(mount)?.ok_or_else(|| {
         MemoryError::Other(format!(
-            "another snapshot restore or reclaim is in progress for {}; retry after it finishes",
+            "another snapshot restore or reclaim is in progress or a file write is active for {}; retry after it finishes",
             mount.root.display()
         ))
     })?;

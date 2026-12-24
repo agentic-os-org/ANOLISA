@@ -57,3 +57,24 @@ pub mod memory_index;
 pub mod memory_summary_tool;
 pub mod session_context;
 pub mod user_profile;
+
+/// Cover path lookup, parent creation and read-modify-write as one operation.
+fn guard_file_write(
+    svc: &crate::service::MemoryService,
+    tool: &'static str,
+    path: &str,
+) -> crate::error::Result<nix::fcntl::Flock<std::fs::File>> {
+    use std::os::fd::AsFd;
+
+    crate::safe_fs::guard_file_write(
+        svc.mount.root_fd.as_fd(),
+        std::path::Path::new(svc.mount.meta_dir_name()),
+    )
+    .inspect_err(|error| {
+        svc.audit_log(
+            crate::audit::AuditEntry::new(tool)
+                .path(path.to_string())
+                .error(error.to_string()),
+        );
+    })
+}

@@ -33,6 +33,8 @@ use super::open_in_root;
 /// callers should create them with the normal exclusive-create operation.
 ///
 /// # Errors
+/// Outside the mount metadata directory, a busy restore or reclaim returns
+/// a retryable error before staging, regardless of where the file is staged.
 /// Returns an error without replacing the destination if preparation, writing,
 /// metadata copying or publication fails. A directory-sync error after the
 /// rename explicitly reports that publication already occurred.
@@ -42,6 +44,17 @@ pub fn write_atomic(
     rel: &Path,
     content: &[u8],
 ) -> Result<u64> {
+    // Restore leaves metadata in place, including consent and the sidecars
+    // that reclaim repairs under its exclusive lock. Never exempt a path
+    // that could walk back out of the metadata directory.
+    let meta = Path::new(crate::ns::META_DIR_NAME);
+    let metadata_only = rel.starts_with(meta)
+        && !rel
+            .components()
+            .any(|c| c == std::path::Component::ParentDir);
+    let _guard = (!metadata_only)
+        .then(|| super::guard_file_write(root, meta))
+        .transpose()?;
     let name = rel.file_name().ok_or_else(|| {
         MemoryError::InvalidArgument(format!("not a file path: {}", rel.display()))
     })?;
