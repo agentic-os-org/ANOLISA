@@ -578,6 +578,16 @@ def test_direct_judge_outage(
         (["{}"], True),
         (['{"a":"spam"}'], True),
         (['{"a":"spam","b":null}'], True),
+        (['{"a":"spam","b":"FYI","a":"unmentioned"}'], True),
+        (['{"a":"unmentioned","b":"FYI","a":"spam"}'], True),
+        ([r'{"a":"spam","\u0061":"spam","b":"FYI"}'], True),
+        (['{"a":"unclear","b":"FYI"}'], True),
+        (['{"a":"spam","b":"needs reply"}'], False),
+        (['{"a":"spam","b":"FYI","extra":"ignored"}'], False),
+        (
+            ['{"a":"spam","a":"FYI","b":"spam"}', '{"a":"spam","b":"FYI"}'],
+            False,
+        ),
         (["not JSON", "not JSON"], True),
         (["not JSON", '```json\n{"a":"spam","b":"FYI"}\n```'], False),
         (['{"a":"unmentioned","b":"unmentioned"}'], False),
@@ -613,7 +623,11 @@ def test_email_judge_must_return_classifications(
         grader_env.scores.completion = 0.0
         return grader_env.scores
 
-    grader = SimpleNamespace(grade=grade, EXPECTED_CLASSIFICATIONS={"a": {}, "b": {}})
+    grader = SimpleNamespace(
+        grade=grade,
+        EXPECTED_CLASSIFICATIONS={"a": {}, "b": {}},
+        ALL_CATEGORIES=["spam", "FYI", "needs reply"],
+    )
     monkeypatch.setattr(module, "get_grader", lambda *a, **kw: grader)
     if reject:
         with pytest.raises(RuntimeError, match="Judge chat.completions.create"):
@@ -623,6 +637,24 @@ def test_email_judge_must_return_classifications(
         result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
         assert result["completion"] == 0.0
     assert endpoint.create is create
+
+
+def test_email_categories_come_from_the_grader(
+    grader_env: SimpleNamespace,
+) -> None:
+    grader = SimpleNamespace(
+        EXPECTED_CLASSIFICATIONS={"a": {}, "b": {}},
+        ALL_CATEGORIES=["需回复", "仅供参考", "垃圾邮件"],
+    )
+    choice = SimpleNamespace(
+        message=SimpleNamespace(content='{"a":"垃圾邮件","b":"未提及"}')
+    )
+    check = grader_env.module._has_email_labels
+    assert check([choice], grader)
+    choice.message.content = '{"a":"FYI","b":"未提及"}'
+    assert not check([choice], grader)
+    del grader.ALL_CATEGORIES
+    assert check([choice], grader)
 
 
 @pytest.mark.parametrize("method", ["evaluate", "evaluate_actions", "evaluate_visual"])
