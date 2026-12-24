@@ -676,3 +676,16 @@ def test_rounded_scientific_delta_omits_insignificant_zeros(tmp_path: Path):
     result, _, _ = invoke(tmp_path, [task("t", True, 1e308)], [task("t", True, 5e-324)])
     assert result.returncode == 0, result.stderr
     assert next(csv.DictReader(io.StringIO(result.stdout)))["score_delta"] == "-1e+308"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+def test_csv_publish_does_not_replace_a_pipe(tmp_path: Path) -> None:
+    pipe = tmp_path / "stream.csv"
+    os.mkfifo(pipe)
+    original = pipe.stat()
+    result, _, _ = invoke(tmp_path, [], [], "-o", str(pipe))
+    assert result.returncode == 1
+    assert "not a regular file" in result.stderr
+    assert pipe.is_fifo()
+    assert os.path.samestat(original, pipe.stat())
+    assert not list(tmp_path.glob(".batch-comparison-*"))
