@@ -128,3 +128,25 @@ def test_trial_agent_selection_rejects_invalid_id_before_setup(runner: Any, tmp_
     with pytest.raises(ValueError, match="OPENCLAW_AGENT_ID"):
         asyncio.run(agent._run_agent_loop("task", object()))
     assert not (tmp_path / ".openclaw-invalid").exists()
+
+
+@pytest.mark.parametrize("bad_id", [[], {"value": "old"}, None, "  "])
+def test_trial_provider_skips_invalid_model_ids(runner: Any, tmp_path: Path, bad_id: Any) -> None:
+    host = tmp_path / ".openclaw" / "openclaw.json"
+    host.parent.mkdir()
+    keep = {"id": "working", "name": "Working"}
+    provider = {"apiKey": "fixture", "models": [keep, {"id": bad_id}, None]}
+    original = json.dumps({"models": {"providers": {"custom": provider}}})
+    host.write_text(original, encoding="utf-8")
+    agent = runner.OpenClawExternalAgent(
+        model_name="custom/trial", extra_env={"CUSTOM_BASE_URL": "https://example.invalid"}
+    )
+    agent._profile_name = "trial"
+    agent._run_openclaw = AsyncMock(return_value=(1, "", "fixture stopped after setup"))
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    profile = Path(result["openclaw_profile_dir"]) / "openclaw.json"
+    providers = json.loads(profile.read_text(encoding="utf-8"))["models"]["providers"]
+    assert providers["custom"]["models"] == [
+        keep, {"id": "trial", "name": "trial", "api": "openai-completions"},
+    ]
+    assert host.read_text(encoding="utf-8") == original

@@ -912,13 +912,13 @@ class OpenClawExternalAgent(BaseAgent):
             # ``openai``) tolerate it and benefit from the explicit
             # ``api`` field for OpenAI-compatible endpoints.
             raw_existing_models = prov.get("models")
-            existing_models = (
-                list(raw_existing_models) if isinstance(raw_existing_models, list) else []
-            )
-            existing_ids = {
-                m.get("id") for m in existing_models
-                if isinstance(m, dict)
-            }
+            existing_models = []
+            if isinstance(raw_existing_models, list):
+                for entry in raw_existing_models:
+                    key = _dict_or_empty(entry).get("id")
+                    if isinstance(key, str) and key.strip():
+                        existing_models.append(entry)
+            existing_ids = {entry["id"] for entry in existing_models}
             if model_id not in existing_ids:
                 existing_models.append({
                     "id": model_id,
