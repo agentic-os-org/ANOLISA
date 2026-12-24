@@ -67,6 +67,11 @@ error does not name the key; many editors highlight duplicate JSON keys.
 `ce-runner` follows the same rules when it registers or removes task tools. It
 does not start a task with such a config, and cleanup logs an error and keeps
 `openclaw.json`, `openclaw.json.last-good` and `openclaw.json.bak` as they are.
+During cleanup, `ce-runner` preserves user `tools.*` settings while restoring
+`tools.profile` to `"coding"`, validates `claweval-*` agent directory IDs before
+removing directories, preserves existing directory links during bulk cleanup,
+and retains the agent directory and any directory links needed to reach an
+unarchived session transcript.
 It also runs the script against the active OpenClaw config path before each
 task; if the script fails for another reason, the log shows a warning and the
 task continues without the ClawEval defaults. When `OPENCLAW_CONFIG` is set,

@@ -20,7 +20,6 @@ from dataclasses import dataclass
 import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import time
@@ -34,7 +33,16 @@ from ._common import (OPENCLAW_CONFIG, RESET_PATHS, _PYTHON,
 from .parallel import (reset_services_with_offset,
                        start_mock_services_with_offset)
 from .skill_generator import cleanup_task_skill
-from .tool_injector import ToolInjector
+from .tool_injector import (
+    ToolInjector,
+    _contains_retained_path,
+    _ensure_dict,
+    _is_claweval_agent_entry,
+    _is_path_link,
+    _is_safe_claweval_agent_id,
+    _remove_owned_dir_or_link,
+    _resolve_retained_path,
+)
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
@@ -783,36 +791,49 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
     if context is not None:
         # Targeted cleanup for a single task
         injector = ToolInjector(cleanup_path)
-        injector.cleanup(context, skip_dirs=skip_dirs)
+        injector.cleanup(
+            context,
+            skip_dirs=skip_dirs,
+            preserve_session_file=preserve_session_file,
+        )
         return
 
-    # Fallback: clean all claweval- agents (batch mode)
+    # Fallback: clean all claweval- agents (single-task and batch cleanup)
     try:
         config = load_config_for_update(cleanup_path)
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"Expected JSON object in OpenClaw config {cleanup_path}, "
+                f"got {type(config).__name__}"
+            )
 
-        agents_list = config.get("agents", {}).get("list", [])
+        agents_section = _ensure_dict(config, "agents")
+        raw_agents_list = agents_section.get("list")
+        agents_list = raw_agents_list if isinstance(raw_agents_list, list) else []
         removed_ids = [
-            a["id"] for a in agents_list
-            if isinstance(a, dict) and isinstance(a.get("id"), str)
-            and a["id"].lower().startswith("claweval-")
+            a["id"] for a in agents_list if _is_claweval_agent_entry(a)
         ]
 
         # Batch-remove agents from config
-        removed_lower = {aid.lower() for aid in removed_ids}
-        config.setdefault("agents", {})["list"] = [
-            a for a in agents_list
-            if not (isinstance(a, dict) and isinstance(a.get("id"), str)
-                    and a["id"].lower() in removed_lower)
+        agents_section["list"] = [
+            a for a in agents_list if not _is_claweval_agent_entry(a)
         ]
 
         # Remove all ce-runner MCP server entries (ce-mock-*, ce-sb-*, claw-eval-*)
-        servers = config.get("mcp", {}).get("servers", {})
-        stale_keys = [k for k in servers
-                      if k.startswith(("claw-eval-", "ce-mock-", "ce-sb-"))]
-        for k in stale_keys:
-            del servers[k]
+        mcp_section = config.get("mcp")
+        servers = mcp_section.get("servers") if isinstance(mcp_section, dict) else None
+        if isinstance(servers, dict):
+            stale_keys = [
+                k for k in servers
+                if isinstance(k, str)
+                and k.startswith(("claw-eval-", "ce-mock-", "ce-sb-"))
+            ]
+            for k in stale_keys:
+                del servers[k]
 
-        config["tools"] = {"profile": "coding"}
+        # Restore tools profile without discarding other user tools settings
+        tools_section = _ensure_dict(config, "tools")
+        tools_section["profile"] = "coding"
         atomic_write_config(cleanup_path, config)
 
         for aid in removed_ids:
@@ -829,19 +850,55 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
 
         if not skip_dirs:
             # A failed archive may leave the only raw transcript under an agent.
-            retained = Path(preserve_session_file).resolve() if preserve_session_file else None
-            agents_root = Path(cleanup_path).parent / "agents"
-            workspace_root = Path(cleanup_path).parent
-            for aid in removed_ids:
-                agent_dir = agents_root / aid.lower()
-                workspace_dir = workspace_root / f"workspace-{aid.lower()}"
-                for d in (agent_dir, workspace_dir):
-                    if retained is not None and retained.is_relative_to(d.resolve()):
-                        continue
-                    if d.is_dir():
-                        shutil.rmtree(d, ignore_errors=True)
+            state_dir = Path(cleanup_path).parent
+            if not _is_path_link(state_dir):
+                try:
+                    retained = _resolve_retained_path(preserve_session_file)
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    log(
+                        "[cleanup] skipping directory cleanup: "
+                        f"failed to resolve preserve_session_file "
+                        f"{preserve_session_file!r}: {exc}"
+                    )
+                else:
+                    agents_root = state_dir / "agents"
+                    for aid in removed_ids:
+                        if not _is_safe_claweval_agent_id(aid):
+                            log(f"[cleanup] skipping unsafe agent directory id: {aid!r}")
+                            continue
+                        agent_slug = aid.lower()
+                        for target, allowed_parent in (
+                            (agents_root / agent_slug, agents_root),
+                            (state_dir / f"workspace-{agent_slug}", state_dir),
+                        ):
+                            try:
+                                if _contains_retained_path(target, retained):
+                                    continue
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                log(
+                                    f"[cleanup] skipping directory cleanup for {target}: "
+                                    f"failed to verify retained path: {exc}"
+                                )
+                                continue
+                            try:
+                                if _is_path_link(allowed_parent, strict_errors=True):
+                                    continue
+                                if _is_path_link(target, strict_errors=True):
+                                    log(
+                                        f"[cleanup] skipping unowned directory link: {target}"
+                                    )
+                                    continue
+                                _remove_owned_dir_or_link(
+                                    target,
+                                    allowed_parent,
+                                    unlink_links=False,
+                                )
+                            except OSError as exc:
+                                log(f"[cleanup] rmtree {target} failed: {exc}")
+    except FileNotFoundError:
+        return
     except ValueError as exc:
         # Cleanup stays best effort, but a refused config must not go unnoticed.
         log(f"[cleanup] config cleanup failed: {exc}")
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"[cleanup] config cleanup failed: {exc}")

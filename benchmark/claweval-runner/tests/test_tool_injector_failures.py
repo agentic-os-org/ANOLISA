@@ -144,16 +144,26 @@ def test_build_agent_tools_deduplicates_allow_and_deny_entries() -> None:
     [
         ("claweval-t001", True),
         ("ClawEval-T001_email", True),
+        ("claweval-t..1", True),
+        ("ClawEval-T..1", True),
         ("", False),
         ("   ", False),
         ("claweval-", False),
+        ("claweval-.", False),
+        ("claweval-..", False),
         ("user-main", False),
+        (".", False),
+        ("..", False),
         ("../agents", False),
         ("claweval-../escape", False),
+        ("claweval-..\\escape", False),
         ("claweval-a/b", False),
         ("claweval-a\\b", False),
         ("claweval-bad\x00id", False),
+        ("claweval-bad\nid", False),
+        ("claweval-c:drive", False),
         (" claweval-t001 ", False),
+        ("claweval- t001", False),
         (None, False),
         (123, False),
     ],
@@ -697,3 +707,658 @@ def test_cleanup_parallel_skip_dirs_retains_directories_but_sweeps_mcporter(tmp_
     assert saved["agents"]["list"] == []
     assert saved["mcp"]["servers"] == {}
     assert saved["tools"]["profile"] == "coding"
+
+
+def _create_dir_link(link: Path, target: Path) -> None:
+    """Create a directory symlink, falling back to an NTFS junction on Windows."""
+    if os.name == "nt":
+        try:
+            link.symlink_to(target, target_is_directory=True)
+            return
+        except OSError:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+            return
+    link.symlink_to(target, target_is_directory=True)
+
+
+def test_infra_cleanup_config_blocks_traversal_and_preserves_unowned_dir_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ce_runner import infra
+    from ce_runner.tool_injector import _is_path_link
+
+    state_dir = tmp_path / "state"
+    agents_dir = state_dir / "agents"
+    user_agent = agents_dir / "main"
+    user_agent.mkdir(parents=True)
+    (user_agent / "keep.txt").write_text("important", encoding="utf-8")
+    valid_agent = agents_dir / "claweval-t010"
+    valid_agent.mkdir()
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("keep", encoding="utf-8")
+
+    symlink_agent = agents_dir / "claweval-link"
+    _create_dir_link(symlink_agent, outside)
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {
+                "list": [
+                    {"id": "claweval-../main"},
+                    {"id": "claweval-"},
+                    {"id": "claweval-t010"},
+                    {"id": "claweval-link"},
+                    {"id": "main"},
+                ]
+            },
+            "mcp": {"servers": {"ce-mock-t010": {"command": "python"}}},
+            "tools": {"profile": "minimal", "custom": 1},
+        }),
+        encoding="utf-8",
+    )
+
+    logs: list[str] = []
+    monkeypatch.setattr(infra, "log", logs.append)
+    infra.cleanup_config(context=None, config_path=str(cfg), skip_dirs=False)
+
+    assert (user_agent / "keep.txt").read_text(encoding="utf-8") == "important"
+    assert not valid_agent.exists()
+    assert any("skipping unsafe agent directory id" in line for line in logs)
+    assert _is_path_link(symlink_agent)
+    assert (outside / "secret.txt").read_text(encoding="utf-8") == "keep"
+    assert any("skipping unowned directory link" in line for line in logs)
+    saved = json.loads(cfg.read_text(encoding="utf-8"))
+    assert saved["agents"]["list"] == [{"id": "main"}]
+    assert saved["tools"] == {"profile": "coding", "custom": 1}
+
+
+def test_targeted_cleanup_preserves_unarchived_session_directory(tmp_path: Path) -> None:
+    from ce_runner import infra
+
+    state_dir = tmp_path / "state"
+    session_file = state_dir / "agents" / "claweval-t011" / "sessions" / "raw.jsonl"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text('{"type":"session"}\n', encoding="utf-8")
+    workspace_dir = state_dir / "workspace-claweval-t011"
+    workspace_dir.mkdir()
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {"list": [{"id": "claweval-t011"}, {"id": "main"}]},
+            "mcp": {"servers": {"ce-mock-t011": {"command": "python"}}},
+        }),
+        encoding="utf-8",
+    )
+    ctx = ToolInjectionContext(
+        task_id="T011", agent_id="claweval-t011", mcp_name="ce-mock-t011", config_path=str(cfg)
+    )
+    infra.cleanup_config(
+        context=ctx, config_path=str(cfg), skip_dirs=False, preserve_session_file=str(session_file)
+    )
+
+    assert session_file.is_file()
+    assert not workspace_dir.exists()
+    saved = json.loads(cfg.read_text(encoding="utf-8"))
+    assert saved["agents"]["list"] == [{"id": "main"}]
+    assert saved["mcp"]["servers"] == {}
+
+
+@pytest.mark.parametrize("targeted", [False, True])
+def test_cleanup_skips_dir_removal_and_logs_when_preserve_path_resolve_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targeted: bool
+) -> None:
+    from ce_runner import infra, tool_injector
+
+    state_dir = tmp_path / "state"
+    session_file = state_dir / "agents" / "claweval-t012" / "sessions" / "raw.jsonl"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text('{"type":"session"}\n', encoding="utf-8")
+    workspace_dir = state_dir / "workspace-claweval-t012"
+    workspace_dir.mkdir()
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {"list": [{"id": "claweval-t012"}, {"id": "main"}]},
+            "mcp": {"servers": {"ce-mock-t012": {"command": "python"}}},
+        }),
+        encoding="utf-8",
+    )
+
+    real_resolve = Path.resolve
+
+    def fail_session_resolve(self: Path, strict: bool = False) -> Path:
+        if self == session_file:
+            raise OSError("stale file handle")
+        return real_resolve(self, strict=strict)
+
+    logs: list[str] = []
+    monkeypatch.setattr(Path, "resolve", fail_session_resolve)
+    monkeypatch.setattr(infra, "log", logs.append)
+    monkeypatch.setattr(tool_injector, "log", logs.append)
+
+    ctx = (
+        ToolInjectionContext(
+            task_id="T012",
+            agent_id="claweval-t012",
+            mcp_name="ce-mock-t012",
+            config_path=str(cfg),
+        )
+        if targeted
+        else None
+    )
+    infra.cleanup_config(
+        context=ctx,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(session_file),
+    )
+
+    assert session_file.is_file()
+    assert workspace_dir.is_dir()
+    assert any(
+        "skipping directory cleanup" in line and "stale file handle" in line
+        for line in logs
+    )
+    saved = json.loads(cfg.read_text(encoding="utf-8"))
+    assert saved["agents"]["list"] == [{"id": "main"}]
+    assert saved["mcp"]["servers"] == {}
+
+
+@pytest.mark.parametrize("targeted", [False, True])
+def test_cleanup_skips_unverified_target_dir_and_logs_when_target_resolve_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targeted: bool
+) -> None:
+    from ce_runner import infra, tool_injector
+
+    state_dir = tmp_path / "state"
+    agent_dir = state_dir / "agents" / "claweval-t013"
+    session_file = agent_dir / "sessions" / "raw.jsonl"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text('{"type":"session"}\n', encoding="utf-8")
+    workspace_dir = state_dir / "workspace-claweval-t013"
+    workspace_dir.mkdir()
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {"list": [{"id": "claweval-t013"}, {"id": "main"}]},
+            "mcp": {"servers": {"ce-mock-t013": {"command": "python"}}},
+        }),
+        encoding="utf-8",
+    )
+
+    real_resolve = Path.resolve
+
+    def fail_agent_dir_resolve(self: Path, strict: bool = False) -> Path:
+        if self == agent_dir:
+            raise OSError("permission denied")
+        return real_resolve(self, strict=strict)
+
+    logs: list[str] = []
+    monkeypatch.setattr(Path, "resolve", fail_agent_dir_resolve)
+    monkeypatch.setattr(infra, "log", logs.append)
+    monkeypatch.setattr(tool_injector, "log", logs.append)
+
+    ctx = (
+        ToolInjectionContext(
+            task_id="T013",
+            agent_id="claweval-t013",
+            mcp_name="ce-mock-t013",
+            config_path=str(cfg),
+        )
+        if targeted
+        else None
+    )
+    infra.cleanup_config(
+        context=ctx,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(session_file),
+    )
+
+    assert session_file.is_file()
+    assert not workspace_dir.exists()
+    assert any(
+        "skipping directory cleanup" in line and "permission denied" in line
+        for line in logs
+    )
+    saved = json.loads(cfg.read_text(encoding="utf-8"))
+    assert saved["agents"]["list"] == [{"id": "main"}]
+    assert saved["mcp"]["servers"] == {}
+
+
+@pytest.mark.parametrize("targeted", [False, True])
+def test_cleanup_preserves_linked_agent_dir_needed_by_preserve_session_file(
+    tmp_path: Path, targeted: bool
+) -> None:
+    from ce_runner import infra
+    from ce_runner.tool_injector import _is_path_link
+
+    state_dir = tmp_path / "state"
+    agents_root = state_dir / "agents"
+    agents_root.mkdir(parents=True)
+
+    outside_agent = tmp_path / "outside_agent"
+    outside_session = outside_agent / "sessions" / "raw.jsonl"
+    outside_session.parent.mkdir(parents=True)
+    outside_session.write_text('{"type":"session","ok":true}\n', encoding="utf-8")
+
+    agent_link = agents_root / "claweval-t014"
+    _create_dir_link(agent_link, outside_agent)
+    unused_link = agents_root / "claweval-unused"
+    _create_dir_link(unused_link, outside_agent)
+    workspace_dir = state_dir / "workspace-claweval-t014"
+    workspace_dir.mkdir()
+
+    original_session_path = agent_link / "sessions" / "raw.jsonl"
+    assert original_session_path.read_text(encoding="utf-8") == '{"type":"session","ok":true}\n'
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {
+                "list": [
+                    {"id": "claweval-t014"},
+                    {"id": "claweval-unused"},
+                    {"id": "main"},
+                ]
+            },
+            "mcp": {"servers": {"ce-mock-t014": {"command": "python"}}},
+        }),
+        encoding="utf-8",
+    )
+    ctx = (
+        ToolInjectionContext(
+            task_id="T014",
+            agent_id="claweval-t014",
+            mcp_name="ce-mock-t014",
+            config_path=str(cfg),
+        )
+        if targeted
+        else None
+    )
+    infra.cleanup_config(
+        context=ctx,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(original_session_path),
+    )
+
+    assert _is_path_link(agent_link)
+    assert original_session_path.is_file()
+    assert original_session_path.read_text(encoding="utf-8") == '{"type":"session","ok":true}\n'
+    assert outside_session.read_text(encoding="utf-8") == '{"type":"session","ok":true}\n'
+    assert not workspace_dir.exists()
+    if not targeted:
+        assert _is_path_link(unused_link)
+        assert (unused_link / "sessions" / "raw.jsonl").is_file()
+
+
+@pytest.mark.parametrize("targeted", [False, True])
+def test_cleanup_preserves_chained_and_nested_links_needed_for_original_path(
+    tmp_path: Path, targeted: bool
+) -> None:
+    from ce_runner import infra
+    from ce_runner.tool_injector import _is_path_link
+
+    state_dir = tmp_path / "state"
+    agents_root = state_dir / "agents"
+    agents_root.mkdir(parents=True)
+
+    # Chain: external_alias -> agents/claweval-t015 -> outside_target
+    outside_target = tmp_path / "outside_chained"
+    outside_file = outside_target / "sessions" / "raw.jsonl"
+    outside_file.parent.mkdir(parents=True)
+    outside_file.write_text('{"chain":1}\n', encoding="utf-8")
+
+    linked_agent = agents_root / "claweval-t015"
+    _create_dir_link(linked_agent, outside_target)
+    external_alias = tmp_path / "external_alias"
+    _create_dir_link(external_alias, linked_agent)
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {"list": [{"id": "claweval-t015"}, {"id": "main"}]},
+            "mcp": {"servers": {"ce-mock-t015": {"command": "python"}}},
+        }),
+        encoding="utf-8",
+    )
+    ctx = (
+        ToolInjectionContext(
+            task_id="T015",
+            agent_id="claweval-t015",
+            mcp_name="ce-mock-t015",
+            config_path=str(cfg),
+        )
+        if targeted
+        else None
+    )
+    chained_session = external_alias / "sessions" / "raw.jsonl"
+    infra.cleanup_config(
+        context=ctx,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(chained_session),
+    )
+
+    assert _is_path_link(linked_agent)
+    assert chained_session.read_text(encoding="utf-8") == '{"chain":1}\n'
+    assert outside_file.read_text(encoding="utf-8") == '{"chain":1}\n'
+
+    # Nested link inside a real agent dir: agents/claweval-t016/sessions -> outside_sessions
+    outside_sessions = tmp_path / "outside_sessions"
+    outside_sessions.mkdir()
+    nested_target = outside_sessions / "raw.jsonl"
+    nested_target.write_text('{"nested":2}\n', encoding="utf-8")
+
+    real_agent = agents_root / "claweval-t016"
+    real_agent.mkdir()
+    _create_dir_link(real_agent / "sessions", outside_sessions)
+
+    cfg.write_text(
+        json.dumps({
+            "agents": {"list": [{"id": "claweval-t016"}, {"id": "main"}]},
+            "mcp": {"servers": {"ce-mock-t016": {"command": "python"}}},
+        }),
+        encoding="utf-8",
+    )
+    ctx2 = (
+        ToolInjectionContext(
+            task_id="T016",
+            agent_id="claweval-t016",
+            mcp_name="ce-mock-t016",
+            config_path=str(cfg),
+        )
+        if targeted
+        else None
+    )
+    nested_session = real_agent / "sessions" / "raw.jsonl"
+    infra.cleanup_config(
+        context=ctx2,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(nested_session),
+    )
+
+    assert real_agent.is_dir()
+    assert nested_session.read_text(encoding="utf-8") == '{"nested":2}\n'
+    assert nested_target.read_text(encoding="utf-8") == '{"nested":2}\n'
+
+
+def test_batch_cleanup_preserves_both_link_and_target_agent_dir_when_linked(
+    tmp_path: Path,
+) -> None:
+    from ce_runner import infra
+    from ce_runner.tool_injector import _is_path_link
+
+    state_dir = tmp_path / "state"
+    agents_root = state_dir / "agents"
+    real_agent = agents_root / "claweval-t017-real"
+    real_session = real_agent / "sessions" / "raw.jsonl"
+    real_session.parent.mkdir(parents=True)
+    real_session.write_text('{"both":true}\n', encoding="utf-8")
+
+    link_agent = agents_root / "claweval-t017-link"
+    _create_dir_link(link_agent, real_agent)
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {
+                "list": [
+                    {"id": "claweval-t017-link"},
+                    {"id": "claweval-t017-real"},
+                    {"id": "main"},
+                ]
+            },
+            "mcp": {"servers": {}},
+        }),
+        encoding="utf-8",
+    )
+
+    via_link = link_agent / "sessions" / "raw.jsonl"
+    infra.cleanup_config(
+        context=None,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(via_link),
+    )
+
+    assert _is_path_link(link_agent)
+    assert real_agent.is_dir()
+    assert via_link.read_text(encoding="utf-8") == '{"both":true}\n'
+    assert real_session.read_text(encoding="utf-8") == '{"both":true}\n'
+
+
+def test_bulk_cleanup_preserves_unowned_agent_and_workspace_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ce_runner import infra
+    from ce_runner.tool_injector import _is_path_link, _remove_owned_dir_or_link
+
+    state_dir = tmp_path / "state"
+    agents_root = state_dir / "agents"
+    agents_root.mkdir(parents=True)
+
+    outside_agent = tmp_path / "outside_direct"
+    outside_session = outside_agent / "sessions" / "raw.jsonl"
+    outside_session.parent.mkdir(parents=True)
+    outside_session.write_text('{"direct":true}\n', encoding="utf-8")
+
+    agent_link = agents_root / "claweval-t018"
+    _create_dir_link(agent_link, outside_agent)
+    workspace_link = state_dir / "workspace-claweval-t018"
+    _create_dir_link(workspace_link, outside_agent)
+    real_agent = agents_root / "claweval-t018-real"
+    real_agent.mkdir()
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {
+                "list": [
+                    {"id": "claweval-t018"},
+                    {"id": "claweval-t018-real"},
+                    {"id": "main"},
+                ]
+            },
+            "mcp": {"servers": {}},
+        }),
+        encoding="utf-8",
+    )
+
+    logs: list[str] = []
+    monkeypatch.setattr(infra, "log", logs.append)
+    infra.cleanup_config(
+        context=None,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(outside_session),
+    )
+
+    assert _is_path_link(agent_link)
+    assert _is_path_link(workspace_link)
+    assert (agent_link / "sessions" / "raw.jsonl").read_text(encoding="utf-8") == '{"direct":true}\n'
+    assert outside_session.read_text(encoding="utf-8") == '{"direct":true}\n'
+    assert not real_agent.exists()
+    assert any("skipping unowned directory link" in line and "claweval-t018" in line for line in logs)
+
+    # Direct helper call with unlink_links=False also preserves unowned links.
+    helper_logs: list[str] = []
+    with patch("ce_runner.tool_injector.log", side_effect=helper_logs.append):
+        _remove_owned_dir_or_link(agent_link, agents_root, unlink_links=False)
+    assert _is_path_link(agent_link)
+    assert any("skipping unowned directory link" in line for line in helper_logs)
+
+
+@pytest.mark.parametrize("targeted", [False, True])
+def test_cleanup_fails_closed_when_link_readlink_or_loop_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targeted: bool
+) -> None:
+    from ce_runner import infra, tool_injector
+
+    state_dir = tmp_path / "state"
+    agent_dir = state_dir / "agents" / "claweval-t019"
+    session_file = agent_dir / "sessions" / "raw.jsonl"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text('{"loop":true}\n', encoding="utf-8")
+
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({
+            "agents": {"list": [{"id": "claweval-t019"}, {"id": "main"}]},
+            "mcp": {"servers": {"ce-mock-t019": {"command": "python"}}},
+        }),
+        encoding="utf-8",
+    )
+
+    real_is_symlink = Path.is_symlink
+
+    def fake_is_symlink(self: Path) -> bool:
+        if self == agent_dir:
+            return True
+        return real_is_symlink(self)
+
+    logs: list[str] = []
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+    monkeypatch.setattr(os, "readlink", lambda _p: str(agent_dir))
+    monkeypatch.setattr(infra, "log", logs.append)
+    monkeypatch.setattr(tool_injector, "log", logs.append)
+
+    ctx = (
+        ToolInjectionContext(
+            task_id="T019",
+            agent_id="claweval-t019",
+            mcp_name="ce-mock-t019",
+            config_path=str(cfg),
+        )
+        if targeted
+        else None
+    )
+    infra.cleanup_config(
+        context=ctx,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(session_file),
+    )
+
+    assert session_file.is_file()
+    assert any("skipping directory cleanup" in line and "Symlink loop" in line for line in logs)
+
+    # readlink OSError also fails closed without deleting directories.
+    logs.clear()
+    cfg.write_text(
+        json.dumps({
+            "agents": {"list": [{"id": "claweval-t019"}, {"id": "main"}]},
+            "mcp": {"servers": {"ce-mock-t019": {"command": "python"}}},
+        }),
+        encoding="utf-8",
+    )
+
+    def fail_readlink(_p: object) -> str:
+        raise OSError("link unreadable")
+
+    monkeypatch.setattr(os, "readlink", fail_readlink)
+    infra.cleanup_config(
+        context=ctx,
+        config_path=str(cfg),
+        skip_dirs=False,
+        preserve_session_file=str(session_file),
+    )
+
+    assert session_file.is_file()
+    assert any("skipping directory cleanup" in line and "link unreadable" in line for line in logs)
+
+
+def test_embedded_double_dot_task_id_registers_and_cleans_up_normal_dirs_while_guarding_unsafe_ids_and_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ce_runner import infra
+    from ce_runner.tool_injector import _is_path_link
+
+    state_dir = tmp_path / "state"
+    agents_root = state_dir / "agents"
+    agents_root.mkdir(parents=True)
+    cfg = state_dir / "openclaw.json"
+    cfg.write_text(
+        json.dumps({"agents": {"list": [{"id": "main"}]}, "mcp": {"servers": {}}}),
+        encoding="utf-8",
+    )
+
+    task_yaml = _write_task_yaml(tmp_path / "T..1" / "task.yaml", "T..1")
+    injector = ToolInjector(cfg)
+    with (
+        patch("ce_runner.tool_injector.init_config_defaults"),
+        patch("ce_runner.tool_injector.subprocess.run"),
+    ):
+        ctx = injector.configure(str(task_yaml))
+    assert ctx.agent_id == "claweval-t..1"
+
+    # Reject unsafe task_ids at registration using the same single-segment rules.
+    for bad_task_id in (".", "..", "../escape", "a/b", "a\\b", "bad\x00id"):
+        bad_yaml = _write_task_yaml(tmp_path / "bad" / "task.yaml", json.dumps(bad_task_id))
+        with pytest.raises(ValueError, match="Invalid task_id"):
+            injector.configure(str(bad_yaml))
+
+    # Create normal directories for valid task T..1 plus unsafe entries and an unowned link.
+    valid_agent_dir = agents_root / "claweval-t..1"
+    valid_agent_dir.mkdir()
+    (valid_agent_dir / "state.json").write_text("{}", encoding="utf-8")
+    valid_ws_dir = state_dir / "workspace-claweval-t..1"
+    valid_ws_dir.mkdir()
+    (valid_ws_dir / "note.txt").write_text("temp", encoding="utf-8")
+
+    unsafe_dotdot_dir = agents_root / "claweval-.."
+    unsafe_dotdot_dir.mkdir()
+    outside = tmp_path / "outside_keep"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("keep", encoding="utf-8")
+    unowned_link = agents_root / "claweval-t..link"
+    _create_dir_link(unowned_link, outside)
+
+    saved_before = json.loads(cfg.read_text(encoding="utf-8"))
+    saved_before["agents"]["list"].extend(
+        [
+            {"id": "claweval-.."},
+            {"id": "claweval-../escape"},
+            {"id": "claweval-t..link"},
+        ]
+    )
+    cfg.write_text(json.dumps(saved_before), encoding="utf-8")
+
+    logs: list[str] = []
+    monkeypatch.setattr(infra, "log", logs.append)
+    infra.cleanup_config(context=None, config_path=str(cfg), skip_dirs=False)
+
+    # Valid task T..1 is unregistered and its normal directories are removed.
+    saved_after = json.loads(cfg.read_text(encoding="utf-8"))
+    assert saved_after["agents"]["list"] == [{"id": "main"}]
+    assert not valid_agent_dir.exists()
+    assert not valid_ws_dir.exists()
+
+    # Unsafe IDs (claweval-.., claweval-../escape) are skipped and unowned links are preserved.
+    assert unsafe_dotdot_dir.is_dir()
+    assert any("skipping unsafe agent directory id: 'claweval-..'" in line for line in logs)
+    assert any("skipping unsafe agent directory id: 'claweval-../escape'" in line for line in logs)
+    assert _is_path_link(unowned_link)
+    assert (outside / "secret.txt").read_text(encoding="utf-8") == "keep"
+    assert any("skipping unowned directory link" in line and "claweval-t..link" in line for line in logs)
+
+    # Targeted cleanup also removes normal directories for valid task T..1.
+    valid_agent_dir.mkdir()
+    valid_ws_dir.mkdir()
+    cfg.write_text(
+        json.dumps({"agents": {"list": [{"id": "claweval-t..1"}, {"id": "main"}]}, "mcp": {"servers": {}}}),
+        encoding="utf-8",
+    )
+    infra.cleanup_config(context=ctx, config_path=str(cfg), skip_dirs=False)
+    assert json.loads(cfg.read_text(encoding="utf-8"))["agents"]["list"] == [{"id": "main"}]
+    assert not valid_agent_dir.exists()
+    assert not valid_ws_dir.exists()
