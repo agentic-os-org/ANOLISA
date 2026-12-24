@@ -706,7 +706,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
 | `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。 |
 | `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。 |
-| `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
+| `scripts/list_tasks.py` | 按前缀和难度分组列出任务，或用 `--format csv` 导出 UTF-8 CSV 元数据 |
 | `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
 | `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
 | `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
@@ -810,13 +810,17 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 
 ## 故障排查
 
-`list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。
+`list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names|csv`；默认分组显示保持不变。
 JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tasks-file` 使用的精确
 目录名，即使 YAML 中的 `task_id` 与目录名不同也能正确选择。空筛选结果输出 `[]` JSON
-或空的名称流。两种机器格式均输出 UTF-8，即使控制台的默认编码无法表示任务名称。
+或空的名称流。三种机器格式均输出 UTF-8，即使控制台的默认编码无法表示任务名称。
+
+CSV 按扫描顺序输出 `task_id`、`task_name`、`difficulty`、`prefix`、`category` 和 `tags`。
+含逗号或双引号的字段使用 CSV 引号规则，筛选结果为空时仍输出表头。
 
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
+python scripts/list_tasks.py --prefix T --difficulty hard --format csv > tasks.csv
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```

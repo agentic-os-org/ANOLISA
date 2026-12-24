@@ -838,7 +838,7 @@ and preserves its metadata/grouping/order.
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
 | `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. |
 | `scripts/run_task_compare.py` | Compare native and ce-runner traces. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. |
-| `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
+| `scripts/list_tasks.py` | List tasks grouped by prefix/difficulty, or export UTF-8 CSV metadata with `--format csv` |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |
 | `scripts/analyze.py` | Analyze batch trace artifacts. With no raw JSONL traces, rebuild summaries from `batch_results.json` and any saved per-trial reports without judge credentials. |
 | `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
@@ -962,15 +962,20 @@ last verdict.
 
 ## Troubleshooting
 
-`list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
+`list_tasks.py` supports a custom `--tasks-dir` and `--format json|names|csv`; its default
 grouped display stays unchanged. JSON includes task metadata and `directory_name`.
 Names mode emits exact directory names for `--tasks-file`, including when a YAML's
 `task_id` differs from its directory. Empty selections produce `[]` JSON or an empty
-names stream. Both machine formats write UTF-8, including when the console's default
+names stream. All three machine formats write UTF-8, including when the console's default
 encoding cannot represent task names.
+
+CSV preserves scan order and writes `task_id`, `task_name`, `difficulty`, `prefix`,
+`category` and `tags`. Fields containing commas or double quotes use standard CSV
+quoting. An empty selection still produces the header.
 
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
+python scripts/list_tasks.py --prefix T --difficulty hard --format csv > tasks.csv
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
