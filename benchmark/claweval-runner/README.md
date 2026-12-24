@@ -335,6 +335,12 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+The grading CLI and batch workers load task graders with a fresh Python
+bytecode cache. A same-size edit within one second can otherwise leave
+a passing grade from the old source. Existing caches are left intact.
+Regrade affected traces from the intended source in a new run. Direct
+Python calls to `grade_trace` use the caller's cache settings.
+
 Before reusing a trial, the runner compares the parsed `task.yaml` and the
 selected `grader.py` with their SHA-256 digests in `batch_checkpoint.json`.
 Moving the task or editing YAML comments is fine. A change to any byte of

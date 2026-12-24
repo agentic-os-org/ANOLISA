@@ -290,6 +290,11 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+评分命令和批处理工作进程使用独立的临时 Python 字节码缓存加载评分器。
+这样即使在同一秒内修改源码且文件大小不变，也不会沿用旧代码给出的通过结果。
+原缓存会保留。请使用目标版本的源码在新一轮运行中对受影响的轨迹重新评分。
+直接调用 Python 的 `grade_trace` 时仍沿用调用方的缓存设置。
+
 复用试验前，运行器会将解析后的 `task.yaml` 和实际选用的 `grader.py`
 与 `batch_checkpoint.json` 中各自的 SHA-256 摘要比对。可以移动任务或
 修改 YAML 注释。若评分器文件的任一字节发生变化，请恢复原文件或新建批次。

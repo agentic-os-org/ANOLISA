@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
 # Add claw-eval to path (repo root is two levels up from src/ce_runner/)
@@ -651,14 +651,22 @@ def main():
         with open(args.env_snapshot, encoding="utf-8-sig") as f:
             env_snapshot = json.load(f)
 
-    try:
-        result = grade_trace(
-            args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot,
-            require_trace_end=not args.allow_missing_trace_end,
-        )
-    except (_TraceChanged, _IncompleteTrace) as exc:
-        # Distinguish a rejected publication from a post-write failure.
-        parser.exit(getattr(os, "EX_TEMPFAIL", 75), f"[grader] {exc}\n")
+    # A same-size edit in the same second can leave a timestamp-based
+    # .pyc valid. Even -B allows cache reads. Isolate the grader process
+    # without deleting a task's cache or changing the registry lookup.
+    with TemporaryDirectory(prefix="ce-grader-") as cache:
+        previous = sys.pycache_prefix
+        sys.pycache_prefix = cache
+        try:
+            result = grade_trace(
+                args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot,
+                require_trace_end=not args.allow_missing_trace_end,
+            )
+        except (_TraceChanged, _IncompleteTrace) as exc:
+            # Distinguish a rejected publication from a post-write failure.
+            parser.exit(getattr(os, "EX_TEMPFAIL", 75), f"[grader] {exc}\n")
+        finally:
+            sys.pycache_prefix = previous
     print(json.dumps(result, indent=2))
 
 
