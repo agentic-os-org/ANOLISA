@@ -127,6 +127,20 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     def user(self, text="hello"):
         return Msg("user", [TextBlock(text)])
 
+    async def test_optional_worker_can_start_another_reply_after_service_loss(self):
+        self.config.update(native_fallback=True, hooks=[])
+        async def lost(scope):
+            scope.closed = False
+            scope.reservation = "retained"
+        with patch.object(bridge, "close_turn_scope", lost):
+            self.assertEqual(await self.agent.reply(self.user()), "model-result")
+        with patch.object(bridge, "open_turn_scope", side_effect=CallbackFailure("unavailable")):
+            self.assertEqual(await self.agent.reply(self.user()), "model-result")
+            self.agent._aw_execution_factory = object()
+            with self.assertRaises(CallbackFailure):
+                await self.agent.reply(self.user())
+        self.assertEqual(self.agent.model_calls, 2)
+
     async def test_start_is_shared_by_restored_agents_and_bound_to_the_worker(self):
         self.config["binding"] = "start-fixture"
         self.hooks[:] = [{"event": "session.start", "step": "start", "on_error": "report", "budget_ms": 200}]

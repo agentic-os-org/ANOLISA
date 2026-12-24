@@ -134,6 +134,13 @@ qoder -p 'Review this harmless prompt.'
    gets its own binding so multiple Qoder processes share the prepared profile).
    Missing or stale startup bindings block input and before-tool callbacks.
 
+   When all applicable events are optional and all steps use `best_effort`,
+   a version probe timeout or Service connection failure during preparation
+   leaves the verified session in native mode. Restart Qoder to try AW again.
+   After registration, a failed AW callback lets Qoder continue with its
+   native permission checks and results. To add required checks, start a
+   new instance. A live update returns `native_fallback_policy_conflict`.
+
 2. While an instance is idle, edit permitted policy fields and run:
 
 ```bash

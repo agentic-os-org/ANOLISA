@@ -154,23 +154,59 @@ fn invoke(args: &Arguments) -> Result<Exit> {
             native: Vec::new(),
         };
         let result = (|| -> Result<Exit> {
-            super::native::prepare_with(&prepare, Some(native.command), &mut |prepared| {
-                let value = prepared["binding"]
-                    .as_str()
-                    .ok_or("prepared binding missing")?;
-                binding = Some(value.to_owned());
-                let root = HookBinding::read(value)?;
+            let prepared = super::native::prepare_with(
+                &prepare,
+                Some((native.command, &configuration_bytes)),
+                &mut |prepared| {
+                    let value = prepared["binding"]
+                        .as_str()
+                        .ok_or("prepared binding missing")?;
+                    binding = Some(value.to_owned());
+                    let root = HookBinding::read(value)?;
+                    serde_json::to_writer(
+                        &mut claim,
+                        &json!({"process":process,"binding":value,"identity":root.binding.identity,"session_id":session,"launch":launch}),
+                    )?;
+                    claim.flush()?;
+                    claim.sync_all()?;
+                    Ok(())
+                },
+            );
+            native.identity.check()?;
+            if let Err(error) = prepared {
+                let unavailable = matches!(
+                    error.downcast_ref::<aw_adapter::Error>(),
+                    Some(aw_adapter::Error::Exec(aw_exec::Error::DeadlineExceeded))
+                ) || matches!(
+                    error.downcast_ref::<aw_service::Error>(),
+                    Some(aw_service::Error::Io(_))
+                );
+                if binding.is_some()
+                    || !unavailable
+                    || aw_core::descriptor::availability(
+                        &aw_config::requirements::project(&config, target)?,
+                        true,
+                    ) != aw_contracts::deployment::Availability::NativeFallback
+                {
+                    return Err(error);
+                }
+                // This session has no registered instance and cannot adopt updates.
                 serde_json::to_writer(
                     &mut claim,
-                    &json!({"process":process,"binding":value,"identity":root.binding.identity,"session_id":session,"launch":launch}),
+                    &json!({
+                        "process":process,"session_id":session,"launch":launch,"native_only":target,
+                    }),
                 )?;
-                claim.flush()?;
                 claim.sync_all()?;
-                Ok(())
-            })?;
-            native.identity.check()?;
+                eprintln!("AW optional Qoder preparation failed: {error}");
+                return Ok(Exit::Code(0));
+            }
             let root = HookBinding::read(binding.as_deref().ok_or("prepared binding missing")?)?;
-            super::bridge::invoke_bound(root, bytes)
+            let optional = root
+                .registration
+                .as_ref()
+                .is_some_and(|r| r.native_fallback);
+            callback_result(optional, super::bridge::invoke_bound(root, bytes))
         })();
         if result.is_err() {
             if let Some(binding) = binding {
@@ -208,10 +244,6 @@ fn invoke(args: &Arguments) -> Result<Exit> {
     } else if record["session_id"] != session {
         return Err("stale Qoder startup owner".into());
     }
-    let binding_path = record["binding"]
-        .as_str()
-        .ok_or("startup binding missing")?;
-    let binding = record_binding(&record)?;
     // Accepted policy and launch identity survive rejected edits to aw.yaml.
     let native = native_process(
         pid,
@@ -221,28 +253,43 @@ fn invoke(args: &Arguments) -> Result<Exit> {
             .as_str()
             .ok_or("pinned Qoder executable missing")?,
     )?;
-    if record["launch"] != launch_identity(&native)?
-        || binding.cwd != native.command.cwd
-        || binding.binding.target != target
-    {
+    if record["launch"] != launch_identity(&native)? {
         return Err("Qoder startup launch identity changed".into());
     }
     owner.check()?;
     native.identity.check()?;
-    match event {
+    if record["native_only"] == target && record.get("binding").is_none() {
+        if event == "SessionEnd" {
+            remove_exact(&locator, &locator_inode)?;
+        }
+        return Ok(Exit::Code(0));
+    }
+    let binding_path = record["binding"]
+        .as_str()
+        .ok_or("startup binding missing")?;
+    let binding = record_binding(&record)?;
+    if binding.cwd != native.command.cwd || binding.binding.target != target {
+        return Err("Qoder startup launch identity changed".into());
+    }
+    let optional = binding
+        .registration
+        .as_ref()
+        .is_some_and(|r| r.native_fallback);
+    let result = match event {
         "PreToolUse" | "PostToolUse" => {
             let event = if event == "PreToolUse" {
                 "tool.before"
             } else {
                 "tool.after"
             };
-            super::hook::emit(super::dispatch::invoke_bound(
+            super::dispatch::invoke_bound(
                 aw_adapter::select("qoder")?,
                 binding,
                 event,
                 bytes,
                 Instant::now() + Duration::from_secs(59),
-            )?)
+            )
+            .and_then(super::hook::emit)
         }
         "SessionEnd" => {
             let exit = match super::bridge::invoke_bound(binding, bytes) {
@@ -257,6 +304,19 @@ fn invoke(args: &Arguments) -> Result<Exit> {
             Ok(exit)
         }
         _ => super::bridge::invoke_bound(binding, bytes),
+    };
+    callback_result(optional, result)
+}
+
+fn callback_result(optional: bool, result: Result<Exit>) -> Result<Exit> {
+    // Never translate an unavailable optional callback into Qoder's native veto.
+    // Actual decisions are successful exits. Identity checks precede this boundary.
+    match result {
+        Err(error) if optional => {
+            eprintln!("AW optional Qoder callback failed: {error}");
+            Ok(Exit::Code(0))
+        }
+        result => result,
     }
 }
 
@@ -377,6 +437,10 @@ pub(super) fn recover(directory: &Path) -> Result<()> {
         if record["process"]["pid"] != pid || record["process"]["start_ticks"] != ticks {
             return Err("locator filename does not match its process identity".into());
         }
+        if record["native_only"].is_string() && record.get("binding").is_none() {
+            remove_exact(&path, &inode)?;
+            continue;
+        }
         let binding_path = Path::new(
             record["binding"]
                 .as_str()
@@ -446,5 +510,19 @@ mod tests {
             assert!(!path.exists());
             assert_eq!(fs::read_to_string(unknown).unwrap(), "keep");
         }
+    }
+    #[test]
+    fn only_optional_callback_errors_can_continue() {
+        let unavailable =
+            || aw_service::Error::Io(std::io::ErrorKind::ConnectionRefused.into()).into();
+        assert!(callback_result(false, Err(unavailable())).is_err());
+        assert!(matches!(
+            callback_result(true, Err(unavailable())),
+            Ok(Exit::Code(0))
+        ));
+        assert!(matches!(
+            callback_result(true, Ok(Exit::Code(2))),
+            Ok(Exit::Code(2))
+        ));
     }
 }

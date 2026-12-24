@@ -25,6 +25,8 @@ pub(super) struct Owner {
     pub(super) independent: bool,
     pub(super) native: bool,
     pub(super) sdk: Option<crate::Availability>,
+    /// An independent CLI bridge may continue without this generation.
+    pub(super) native_fallback: bool,
     /// A fixed SDK root retains declarations. Each child freezes its discovered owners.
     pub(super) tool_sources: Option<Arc<[aw_contracts::source::SourceCapability]>>,
     pub(super) tool_owners: Option<Arc<std::collections::BTreeMap<String, String>>>,
@@ -179,6 +181,7 @@ impl Runtime {
                 independent: false,
                 native: false,
                 sdk: None,
+                native_fallback: false,
                 tool_sources: None,
                 tool_owners: None,
                 callback_windows: Default::default(),
@@ -268,6 +271,7 @@ impl Runtime {
                     independent,
                     native: false,
                     sdk,
+                    native_fallback: false,
                     tool_sources: None,
                     tool_owners: None,
                     callback_windows: Default::default(),
@@ -518,6 +522,7 @@ impl Owner {
             independent: true,
             native,
             sdk,
+            native_fallback: false,
             tool_sources: None,
             tool_owners: None,
             callback_windows,
