@@ -24,8 +24,10 @@ from swe_runner.agents import (
     ADAPTER_REGISTRY,
     AGENT_DESCRIPTOR_REGISTRY,
     AgentAdapter,
+    AgentDescriptor,
     AgentEnvironmentError,
     register_agent,
+    register_agent_descriptor,
 )
 from swe_runner.cli import app
 from swe_runner.cli_commands import CommandUsageError, build_evaluation_config, build_run_settings
@@ -444,3 +446,226 @@ def test_build_run_settings_accepts_dynamically_registered_agent(tmp_path: Path)
     finally:
         ADAPTER_REGISTRY.pop("custom-test-agent", None)
         AGENT_DESCRIPTOR_REGISTRY.pop("custom-test-agent", None)
+
+
+def _build_run_settings_for_test(tmp_path: Path, *, agent: str, **overrides: object) -> Settings:
+    defaults: dict[str, object] = {
+        "agent": agent,
+        "subset": "lite",
+        "split": "test",
+        "output": tmp_path,
+        "timeout": 120,
+        "step_limit": 0,
+        "slice_range": None,
+        "filter_regex": None,
+        "instance_id": None,
+        "workers": 1,
+        "docker_pull_registry": None,
+        "use_skill": False,
+        "tokenless": False,
+        "per_case_prompt": False,
+        **overrides,
+    }
+    return build_run_settings(**defaults)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("extra_kwargs", "expected_flag"),
+    [
+        ({"base_config": Path("openclaw.json")}, "--base-config"),
+        ({"temperature": 0.0}, "--temperature"),
+        ({"temperature": 0.7}, "--temperature"),
+        ({"seed": 0}, "--seed"),
+        ({"seed": 42}, "--seed"),
+    ],
+)
+def test_build_run_settings_rejects_unsupported_openclaw_options_for_cosh(
+    tmp_path: Path,
+    extra_kwargs: dict[str, object],
+    expected_flag: str,
+) -> None:
+    with pytest.raises(CommandUsageError, match=f"{expected_flag} is not supported by agent 'cosh'"):
+        _build_run_settings_for_test(tmp_path, agent="cosh", **extra_kwargs)
+
+
+def test_build_run_settings_accepts_base_config_and_sampling_overrides_for_openclaw(tmp_path: Path) -> None:
+    base_config = tmp_path / "openclaw.json"
+    settings = _build_run_settings_for_test(tmp_path, agent="openclaw", base_config=base_config, temperature=0.0, seed=0)
+    assert (settings.agent.base_config, settings.agent.temperature, settings.agent.seed) == (base_config, 0.0, 0)
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_flag"),
+    [
+        (["--base-config", "openclaw.json"], "--base-config"),
+        (["--temperature", "0.7"], "--temperature"),
+        (["--seed", "42"], "--seed"),
+    ],
+)
+def test_run_cli_rejects_unsupported_agent_options_without_creating_or_truncating_logs(
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_flag: str,
+) -> None:
+    fresh_output = tmp_path / "fresh"
+    existing_output = tmp_path / "existing"
+    run_log = existing_output / "run" / "swe-runner.run.log"
+    run_log.parent.mkdir(parents=True)
+    run_log.write_text("previous log line\n", encoding="utf-8")
+
+    for target in (fresh_output, existing_output):
+        with (
+            patch("swe_runner.cli_commands.setup_logging") as mock_logging,
+            patch("swe_runner.cli_commands.RunSession") as mock_session,
+        ):
+            result = CliRunner().invoke(app, ["run", "--agent", "cosh", "--output", str(target), *extra_args])
+
+        mock_logging.assert_not_called()
+        mock_session.assert_not_called()
+        assert result.exit_code == 1
+        assert f"{expected_flag} is not supported by agent 'cosh'" in result.output
+
+    assert not fresh_output.exists()
+    assert run_log.read_text(encoding="utf-8") == "previous log line\n"
+
+
+@pytest.mark.parametrize(
+    ("agent_kwargs", "expected_flag"),
+    [
+        ({"tokenless": True}, "--tokenless"),
+        ({"headroom": True}, "--headroom"),
+        ({"base_config": Path("openclaw.json")}, "--base-config"),
+        ({"temperature": 0.5}, "--temperature"),
+        ({"seed": 7}, "--seed"),
+    ],
+)
+def test_run_session_rejects_unsupported_agent_options_before_construction_and_env_checks(
+    tmp_path: Path,
+    agent_kwargs: dict[str, object],
+    expected_flag: str,
+) -> None:
+    settings = Settings(
+        agent=AgentConfig(name="cosh", **agent_kwargs),  # type: ignore[arg-type]
+        output=OutputConfig(output_dir=tmp_path / "run"),
+    )
+    with (
+        patch(
+            "swe_runner.run.session.get_agent",
+            side_effect=RuntimeError("adapter constructor should not run"),
+        ) as mock_get_agent,
+        patch(
+            "swe_runner.run.session.check_agent_environment",
+            side_effect=AgentEnvironmentError("Docker daemon is not accessible"),
+        ) as mock_env_check,
+        pytest.raises(ValueError, match=f"{expected_flag} is not supported by agent 'cosh'"),
+    ):
+        RunSession(settings).execute()
+
+    mock_get_agent.assert_not_called()
+    mock_env_check.assert_not_called()
+
+
+def test_run_session_rejects_unsupported_option_before_adapter_constructor_and_env_check(tmp_path: Path) -> None:
+    constructor_calls = 0
+
+    class _FailingConstructorAdapter(AgentAdapter):
+        def __init__(self) -> None:
+            nonlocal constructor_calls
+            constructor_calls += 1
+            raise RuntimeError("adapter construction failed")
+
+        @property
+        def name(self) -> str:
+            return "failing-ctor-agent"
+
+        def prepare(self, instance, settings):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+        def run(self, prepared):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+    register_agent_descriptor(
+        AgentDescriptor(
+            name="failing-ctor-agent",
+            adapter_cls=_FailingConstructorAdapter,
+            supported_run_options=("temperature",),
+        )
+    )
+    try:
+        settings = Settings(
+            agent=AgentConfig(name="failing-ctor-agent", seed=7),
+            output=OutputConfig(output_dir=tmp_path / "run"),
+        )
+        with (
+            patch(
+                "swe_runner.run.session.check_agent_environment",
+                side_effect=AgentEnvironmentError("Docker daemon is not accessible"),
+            ) as mock_env_check,
+            pytest.raises(ValueError, match="--seed is not supported by agent 'failing-ctor-agent'"),
+        ):
+            RunSession(settings).execute()
+
+        assert constructor_calls == 0
+        mock_env_check.assert_not_called()
+    finally:
+        ADAPTER_REGISTRY.pop("failing-ctor-agent", None)
+        AGENT_DESCRIPTOR_REGISTRY.pop("failing-ctor-agent", None)
+
+
+@pytest.mark.parametrize(
+    "agent_kwargs",
+    [
+        {},
+        {"tokenless": True},
+        {"temperature": 0.5, "seed": 7},
+    ],
+)
+def test_run_session_preserves_unknown_agent_key_error_with_run_options(
+    tmp_path: Path,
+    agent_kwargs: dict[str, object],
+) -> None:
+    settings = Settings(
+        agent=AgentConfig(name="nonexistent", **agent_kwargs),  # type: ignore[arg-type]
+        output=OutputConfig(output_dir=tmp_path / "run"),
+    )
+    with (
+        patch("swe_runner.run.session.get_agent") as mock_get_agent,
+        patch(
+            "swe_runner.run.session.check_agent_environment",
+            side_effect=AgentEnvironmentError("Docker daemon is not accessible"),
+        ) as mock_env_check,
+        pytest.raises(KeyError, match="Unknown agent 'nonexistent'"),
+    ):
+        RunSession(settings).execute()
+
+    mock_get_agent.assert_not_called()
+    mock_env_check.assert_not_called()
+
+
+def test_build_run_settings_respects_custom_agent_supported_run_options(tmp_path: Path) -> None:
+    class _CustomSamplingAdapter(AgentAdapter):
+        @property
+        def name(self) -> str:
+            return "custom-sampling-agent"
+
+        def prepare(self, instance, settings):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+        def run(self, prepared):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+    register_agent_descriptor(
+        AgentDescriptor(
+            name="custom-sampling-agent",
+            adapter_cls=_CustomSamplingAdapter,
+            supported_run_options=("temperature", "seed"),
+        )
+    )
+    try:
+        settings = _build_run_settings_for_test(tmp_path, agent="custom-sampling-agent", temperature=0.3, seed=9)
+        assert (settings.agent.temperature, settings.agent.seed) == (0.3, 9)
+        with pytest.raises(CommandUsageError, match="--base-config is not supported by agent 'custom-sampling-agent'"):
+            _build_run_settings_for_test(tmp_path, agent="custom-sampling-agent", base_config=tmp_path / "base.json")
+    finally:
+        ADAPTER_REGISTRY.pop("custom-sampling-agent", None)
+        AGENT_DESCRIPTOR_REGISTRY.pop("custom-sampling-agent", None)

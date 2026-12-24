@@ -347,9 +347,17 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 | `--per-case-prompt` | `false` | 从 `--prompts-dir` 读取 per-instance prompt |
 | `--prompts-dir` | 无 | per-instance prompt 资源根目录 |
 | `--tokenless` | `false` | 启用 tokenless/rtk 注入，当前仅 `openclaw` 支持 |
+| `--headroom` | `false` | 启用 Headroom 上下文引擎，与 `--tokenless` 互斥，当前仅 `openclaw` 支持 |
+| `--base-config` | 无 | 复制到每个实例 profile 的基础配置文件，当前仅 `openclaw` 支持 |
+| `--temperature` | 无 | 采样温度覆盖值（`0.0` 到 `2.0`），当前仅 `openclaw` 支持 |
+| `--seed` | 无 | 采样随机种子覆盖值（需温度大于 `0` 才生效），当前仅 `openclaw` 支持 |
 | `--redo` | `false` | 重新运行已经有 result 文件的实例 |
 | `--retry-failed` | `false` | 重试已有的失败运行并运行新实例，保留已有的成功运行 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |
+
+agent 专属参数（`--tokenless`、`--headroom`、`--base-config`、`--temperature`、
+`--seed`）会在创建日志和执行环境检查前按所选 agent 的声明能力进行校验；传入
+不支持的参数会直接报错，避免被静默忽略。
 
 所选批次的 `instance_id` 必须唯一。由于工作区和输出路径按 ID 组织，重复
 ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和直接调用

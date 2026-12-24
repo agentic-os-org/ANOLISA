@@ -18,14 +18,28 @@ from __future__ import annotations
 
 from swe_runner.agents.openclaw.input_manifest import collect_openclaw_input_manifest
 from swe_runner.agents.openclaw.metadata import collect_openclaw_metadata
-from swe_runner.agents.registry import AgentDescriptor, register_agent_descriptor
+from swe_runner.agents.registry import (
+    BASE_CONFIG_RUN_OPTION,
+    HEADROOM_RUN_OPTION,
+    SEED_RUN_OPTION,
+    TEMPERATURE_RUN_OPTION,
+    TOKENLESS_RUN_OPTION,
+    AgentDescriptor,
+    register_agent_descriptor,
+)
 
 register_agent_descriptor(
     AgentDescriptor(
         name="openclaw",
         adapter_module="swe_runner.agents.openclaw.adapter",
         required_binaries=("openclaw",),
-        supported_run_options=("tokenless", "headroom"),
+        supported_run_options=(
+            TOKENLESS_RUN_OPTION,
+            HEADROOM_RUN_OPTION,
+            BASE_CONFIG_RUN_OPTION,
+            TEMPERATURE_RUN_OPTION,
+            SEED_RUN_OPTION,
+        ),
         metadata_collectors=(collect_openclaw_metadata,),
         input_manifest_collectors=(collect_openclaw_input_manifest,),
     )

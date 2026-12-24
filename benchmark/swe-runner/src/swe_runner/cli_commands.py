@@ -25,8 +25,12 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from swe_runner.agents import agent_supports_run_option
-from swe_runner.agents.registry import format_unknown_agent_error, is_known_agent
+from swe_runner.agents.registry import (
+    format_unknown_agent_error,
+    is_known_agent,
+    requested_agent_run_options,
+    validate_agent_run_options,
+)
 from swe_runner.common.logging_config import setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
@@ -40,8 +44,6 @@ logger = logging.getLogger(__name__)
 RUN_OUTPUT_SUBDIR = "run"
 EVALUATE_OUTPUT_SUBDIR = "evaluate"
 ANALYZE_TRACES_OUTPUT_SUBDIR = "analyze-traces"
-TOKENLESS_RUN_OPTION = "tokenless"
-HEADROOM_RUN_OPTION = "headroom"
 
 
 class CommandUsageError(ValueError):
@@ -183,10 +185,19 @@ def build_run_settings(
         raise CommandUsageError("--use-skill and --per-case-prompt are mutually exclusive")
     if tokenless and headroom:
         raise CommandUsageError("--tokenless and --headroom are mutually exclusive")
-    if tokenless and not agent_supports_run_option(agent, TOKENLESS_RUN_OPTION):
-        raise CommandUsageError(f"--tokenless is not supported by agent '{agent}'")
-    if headroom and not agent_supports_run_option(agent, HEADROOM_RUN_OPTION):
-        raise CommandUsageError(f"--headroom is not supported by agent '{agent}'")
+    try:
+        validate_agent_run_options(
+            agent,
+            requested_agent_run_options(
+                tokenless=tokenless,
+                headroom=headroom,
+                base_config=base_config,
+                temperature=temperature,
+                seed=seed,
+            ),
+        )
+    except ValueError as exc:
+        raise CommandUsageError(str(exc)) from exc
 
     if filter_regex:
         try:
