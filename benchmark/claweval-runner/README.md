@@ -405,8 +405,15 @@ the grader requires restoring the original file or starting a new batch.
 This also applies to successful trials retained by `--retry-failed`. Tasks
 with no retained trials can use a new grader.
 
-The check covers the task's grader file at batch selection time. Imported
-helpers and external fixtures are outside its scope. Older checkpoints
+The runner also checks the contents of files listed under
+`prompt.attachments` at selection and during execution. Restoring a
+missing attachment changes the input just as editing or removing one
+does. To reuse a trial, restore the original files or start a new batch.
+If all trials for a task are discarded by `--retry-failed`, the next
+attempt can use new files.
+
+The grader check covers the selected file at batch selection time.
+Imported helpers and other external fixtures are outside its scope. Older checkpoints
 still use the digests they have. Verify any unrecorded inputs before the
 first resume, since the next checkpoint records them as the baseline.
 

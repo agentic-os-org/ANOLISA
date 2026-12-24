@@ -254,6 +254,7 @@ def load_resume_state(
     saved_definitions = None
     saved_judge = None
     saved_graders = None
+    saved_attachments = None
     recorded_dir = None
     legacy_warnings = {}
     if checkpoint_path.is_file():
@@ -301,6 +302,13 @@ def load_resume_state(
             if not isinstance(saved_graders, dict):
                 raise ValueError(
                     f"{checkpoint_path}: expected task_grader_sha256 mapping"
+                )
+
+        if "task_attachment_sha256" in data:
+            saved_attachments = data["task_attachment_sha256"]
+            if not isinstance(saved_attachments, dict):
+                raise ValueError(
+                    f"{checkpoint_path}: expected task_attachment_sha256 mapping"
                 )
 
         entries_raw = data.get("entries")
@@ -409,6 +417,13 @@ def load_resume_state(
                 raise ValueError(
                     f"Task definition mismatch for {tid}. Restore the original "
                     "task.yaml or start a new trace directory."
+                )
+        if task_meta is not None and saved_attachments is not None:
+            current_files = task_meta[tid].get("task_attachment_sha256", [])
+            if saved_attachments.get(tid) != current_files:
+                raise ValueError(
+                    f"Prompt attachment mismatch for {tid}. Restore the original "
+                    "files or start a new trace directory."
                 )
         if task_meta is not None and saved_graders is not None:
             digest = task_meta[tid].get("task_grader_sha256")
@@ -574,6 +589,10 @@ def write_batch_checkpoint(
         }
         checkpoint_payload["task_grader_sha256"] = {
             tid: meta.get("task_grader_sha256") for tid, meta in task_meta.items()
+        }
+        checkpoint_payload["task_attachment_sha256"] = {
+            tid: meta.get("task_attachment_sha256", [])
+            for tid, meta in task_meta.items()
         }
     checkpoint_path = Path(trace_dir_str) / CHECKPOINT_FILENAME
     atomic_write_json(checkpoint_path, checkpoint_payload)
