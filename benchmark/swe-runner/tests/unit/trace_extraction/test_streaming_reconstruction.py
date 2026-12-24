@@ -120,6 +120,33 @@ def test_flat_content_preserves_other_message_sources(tmp_path: Path, empty_cont
     assert trace["steps"][1]["assistant_output"] == [{"type": "text", "content": "explicit parts"}]
 
 
+@pytest.mark.parametrize("empty", [[], [None, "ignored"]])
+@pytest.mark.parametrize("layout", ["nested-content", "nested-parts", "flat-parts", "envelope-parts"])
+def test_empty_blocks_do_not_hide_selected_session(tmp_path: Path, empty: list, layout: str) -> None:
+    path = tmp_path / "agents/general/sessions/case.jsonl"
+    path.parent.mkdir(parents=True)
+    prompt = "Issue ID: owner__repo-17"
+    user = {"role": "user", "content": prompt}
+    call = {"type": "toolCall", "name": "read", "arguments": {"path": "a"}}
+    assistant = {"role": "assistant", "content": [call], "usage": {"input": 31}}
+    if layout == "nested-content":
+        rows = [{"message": {"role": "user", "content": empty, "text": prompt}}, {"message": assistant}]
+    elif layout == "nested-parts":
+        rows = [{"message": {"parts": empty, **item}} for item in (user, assistant)]
+    elif layout == "flat-parts":
+        rows = [{"parts": empty, **item} for item in (user, assistant)]
+    else:
+        rows = [{"parts": empty, "message": {"parts": empty, **item}} for item in (user, assistant)]
+    write_events(path, rows)
+    selected = iter_openclaw_jsonl_traces(
+        profile_dirs=[tmp_path], instance_ids={"owner__repo-17"}, start_ns=0, end_ns=50
+    )
+    assert len(selected) == 1
+    assert selected[0]["initial_user_message"] == prompt
+    assert selected[0]["tool_call_counts"] == {"read": 1}
+    assert selected[0]["total_input_tokens"] == 31
+
+
 @pytest.mark.parametrize("position", ["first", "late", "absent"])
 @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
 def test_canonical_trace_matches_baseline_golden(tmp_path, position, ending):
