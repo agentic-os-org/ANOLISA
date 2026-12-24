@@ -656,6 +656,10 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 将该试验标记为错误，跳过缓存成绩和模型分类。请将不同试验的记录分开保存后重新
 生成报告。旧版事件可以省略 `trace_id`。
 
+同一个 trace JSON 事件内重复出现的字段（例如两个不同的 `passed` 值）也会被标记为
+试验错误，而不会让后出现的值覆盖前一个值。同一文件中若有多条 `trace_id` 一致的
+独立 `grading_result` 事件，仍采用最后一条判定。
+
 ## 故障排查
 
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。

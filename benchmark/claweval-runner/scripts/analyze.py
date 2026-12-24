@@ -70,6 +70,7 @@ try:
     import yaml
     from report_evidence import (
         ConflictingTraceId,
+        DuplicateTraceField,
         grading_error,
         index_report_tasks,
         load_grading_result,
@@ -169,7 +170,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         task_info = load_task_info(task_id, tasks_dir, selected=task_info_by_id)
         try:
             grading, trace_end = load_grading_result(trace_path)
-        except ConflictingTraceId as exc:
+        except (ConflictingTraceId, DuplicateTraceField) as exc:
             grading = trace_end = None
             error = str(exc)
         else:
