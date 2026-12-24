@@ -528,15 +528,30 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
 
 
+def _has_readable_page_text(page: Path) -> bool:
+    """Require nonblank UTF-8 text even when the page can be stale."""
+    try:
+        if not page.is_file():
+            return False
+        with page.open("r", encoding="utf-8-sig") as handle:
+            has_text = False
+            for chunk in iter(lambda: handle.read(65536), ""):
+                # A valid prefix can still be followed by malformed UTF-8.
+                has_text = has_text or not chunk.isspace()
+            return has_text
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def _has_usable_static_fallback(directory: Path) -> bool:
-    """检查静态文档目录是否可安全作为兜底（非符号链接、无符号链接 .md 且含常规 .md 文件）。"""
+    """Require one readable page and reject symlinked directories or pages."""
     try:
         if directory.is_symlink() or not directory.is_dir():
             return False
         entries = list(directory.glob("*.md"))
         if any(entry.is_symlink() for entry in entries):
             return False
-        return any(entry.is_file() for entry in entries)
+        return any(_has_readable_page_text(entry) for entry in entries)
     except OSError:
         return False
 
