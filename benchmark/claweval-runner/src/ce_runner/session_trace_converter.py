@@ -144,6 +144,14 @@ class _PendingCalls:
         return matches[0]
 
 
+def _message_payload(event: dict) -> dict:
+    """Return a message event's object payload, rejecting non-object values."""
+    message = event.get("message", {})
+    if not isinstance(message, dict):
+        raise ValueError("Expected message payload to be an object")
+    return message
+
+
 def _pairing_order(events: list[dict]) -> Iterator[dict]:
     """Delay a result row only when its unique call demonstrably ran first."""
     calls: dict[str, int | None] = {}
@@ -151,14 +159,17 @@ def _pairing_order(events: list[dict]) -> Iterator[dict]:
     for index, event in enumerate(events):
         if event.get("type") != "message":
             continue
-        message = event.get("message", {})
+        message = _message_payload(event)
         if message.get("role") == "toolResult":
             key = message.get("toolCallId")
             if key in replies:
                 calls[key] = None
             replies.add(key)
         elif message.get("role") == "assistant":
-            for block in message.get("content", []):
+            content = message.get("content")
+            if content is None or isinstance(content, str):
+                continue
+            for block in content:
                 if block.get("type") == "toolCall" and (key := block.get("id")):
                     # Preserve file order for ambiguous or reused IDs.
                     calls[key] = index if key not in calls else None
@@ -708,9 +719,14 @@ def convert_session_to_trace(
                     seen_header = True
                 # Normalize once for message conversion and final_text extraction.
                 message = event.get("message")
-                if isinstance(message, dict) and isinstance(message.get("content"), str):
-                    text = message["content"]
-                    message["content"] = [{"type": "text", "text": text}] if text else []
+                if isinstance(message, dict):
+                    raw_content = message.get("content")
+                    if isinstance(raw_content, str):
+                        message["content"] = (
+                            [{"type": "text", "text": raw_content}] if raw_content else []
+                        )
+                    elif raw_content is None:
+                        message["content"] = []
                 session_events.append(event)
 
     records = session_events
@@ -727,7 +743,7 @@ def convert_session_to_trace(
             # Decide before selecting any turn. Even a late timestamp gap
             # switches both the final answer and stop reason to file order.
             if event.get("type") == "message":
-                role = event.get("message", {}).get("role")
+                role = _message_payload(event).get("role")
                 if role in ("user", "assistant"):
                     undated_dialogue = True
             continue
@@ -849,9 +865,11 @@ def convert_session_to_trace(
         if etype != "message":
             continue
 
-        msg = event.get("message", {})
+        msg = _message_payload(event)
         role = msg.get("role")
         content = msg.get("content", [])
+        if content is None:
+            content = []
         source_timestamp = _session_timestamp(event)
         # A replay clock can be hours ahead of the next recorded reply.
         timestamp = normalize_timestamp(
