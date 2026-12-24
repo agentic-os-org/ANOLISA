@@ -416,6 +416,74 @@ def test_analysis_rebuilds_ambiguous_cached_report(tmp_path, monkeypatch):
     assert path.read_text(encoding="utf-8") == valid
 
 
+def test_analysis_matches_standalone_scores_for_archived_grades(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+    import generate_trial_reports
+
+    trace = tmp_path / "T001_a.jsonl"
+    trace.write_text(
+        '{"type":"grading_result","passed":true,"task_score":1e400,'
+        '"scores":{"quality":0.75,"absent":null,"flag":true,"huge":1e400}}\n',
+        encoding="utf-8",
+    )
+    _, single = generate_trial_reports.process_one_trace(
+        str(trace), {"tasks_dir": str(tmp_path)}
+    )
+    output = tmp_path / "reports"
+    for _ in range(2):
+        analyze.generate_reports(tmp_path, tmp_path, output, "", "", "offline")
+        report = json.loads((output / "T001_a.json").read_bytes())
+        assert report["task_score"] == single["task_score"] == 0
+        assert report["scores"] == single["scores"] == {"quality": 0.75}
+        assert report["status"] == "succ"
+        json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize("legacy_key_matches", [True, False])
+def test_normalized_archive_retains_only_matching_legacy_classification(
+    tmp_path, monkeypatch, legacy_key_matches
+):
+    import hashlib
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    grading = {"type": "grading_result", "passed": False,
+               "task_score": None, "scores": {"quality": 0.25, "absent": None}}
+    trace = tmp_path / "T001_a.jsonl"
+    trace.write_text(json.dumps(grading), encoding="utf-8")
+    classified = {"category": "tool_error", "key_reason_zh": "cached result"}
+    new_classification = {"category": "other", "key_reason_zh": "reclassified"}
+    evidence = [analyze.load_task_info("T001", str(tmp_path)), grading, None, "", "offline"]
+    digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+    output = tmp_path / "reports"
+    output.mkdir()
+    saved = output / "T001_a.json"
+    saved.write_text(json.dumps({
+        "trace_file": trace.name, "status": "fail",
+        "evidence_sha256": digest if legacy_key_matches else "different-evidence",
+        "task_score": None, "scores": grading["scores"],
+        "failure_classification": classified,
+    }), encoding="utf-8")
+    calls = []
+
+    def classify(*args):
+        calls.append(1)
+        return new_classification
+
+    monkeypatch.setattr(analyze, "llm_classify_failure", classify)
+    for _ in range(2):
+        analyze.generate_reports(tmp_path, tmp_path, output, "", "", "offline")
+    result = json.loads(saved.read_bytes())
+    assert result["scores"] == {"quality": 0.25}
+    assert result["task_score"] == 0
+    assert result["failure_classification"] == (
+        classified if legacy_key_matches else new_classification
+    )
+    assert calls == ([] if legacy_key_matches else [1])
+
+
 def test_analysis_counts_cached_verdicts_without_reclassifying(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

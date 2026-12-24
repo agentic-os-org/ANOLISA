@@ -76,6 +76,7 @@ from generate_trial_reports import (
 
 try:
     import yaml
+    from generate_trial_reports import _finite_number, _scores
     from report_evidence import (
         ConflictingTraceId,
         DuplicateTraceField,
@@ -183,10 +184,23 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         if not error and not grading["passed"] and task_info.get("primary_dimensions"):
             # Older reports listed every low score as a possible cause.
             evidence.append("primary-dimensions-v1")
+        # Match standalone reports. Rebuild legacy entries only where
+        # the score projection has changed, without retrying healthy trials.
+        scores = _scores(grading.get("scores")) if not error else {}
+        task_score = grading.get("task_score", 0) if not error else 0
+        legacy_key = None
+        if not error and (
+            not _finite_number(task_score) or scores != grading.get("scores", {})
+        ):
+            legacy_key = hashlib.sha256(
+                json.dumps(evidence, sort_keys=True).encode()
+            ).hexdigest()
+            evidence.append("finite-scores-v1")
         cache_key = hashlib.sha256(
             json.dumps(evidence, sort_keys=True).encode()
         ).hexdigest()
         out_path = Path(report_dir) / trace_path.with_suffix(".json").name
+        migrated_classification = None
         if not error and out_path.is_file():
             try:
                 cached = json.loads(
@@ -204,12 +218,18 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                 ):
                     record_outcome(i, cached["status"])
                     continue
+                if (
+                    legacy_key is not None
+                    and cached.get("evidence_sha256") == legacy_key
+                    and not grading["passed"]
+                    and cached.get("status") == "fail"
+                    and _valid_classification(classification)
+                ):
+                    migrated_classification = classification
 
         if error:
             grading = None
-        scores = grading.get("scores", {}) if grading else {}
         passed = grading.get("passed", False) if grading else False
-        task_score = grading.get("task_score", 0) if grading else 0
         trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
 
         report = {
@@ -219,7 +239,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             "task_name": task_info.get("task_name", ""),
             "trial_id": trial_id,
             "status": "succ" if passed else "fail",
-            "task_score": task_score,
+            "task_score": task_score if _finite_number(task_score) else 0,
             "scores": scores,
         }
 
@@ -236,11 +256,12 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             if trace_end:
                 report["total_turns"] = trace_end.get("total_turns")
                 report["wall_time_s"] = trace_end.get("wall_time_s")
-            classification = llm_classify_failure(
-                task_info, grading, trace_end,
-                judge_api_key, judge_base_url, judge_model_id,
-            )
-            report["failure_classification"] = classification
+            if migrated_classification is None:
+                migrated_classification = llm_classify_failure(
+                    task_info, grading, trace_end,
+                    judge_api_key, judge_base_url, judge_model_id,
+                )
+            report["failure_classification"] = migrated_classification
 
         write_report_atomically(report, out_path)
 
