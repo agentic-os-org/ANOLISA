@@ -1,13 +1,12 @@
 import {
   appendFileSync,
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { listenRpc } from "./rpc-fixture.mjs";
 import { once } from "node:events";
 import { join } from "node:path";
 import {
@@ -98,7 +97,9 @@ export async function installProfile(t, document, options) {
   return source;
 }
 
-export async function policyFixture(t, root, hooks) {
+export async function policyFixture(t, root, hooks = [
+  { event: "session.start", step: "record", budget_ms: 1000 },
+]) {
   const endpoint = join(root, "sock");
   const log = join(root, "facts.jsonl");
   writeFileSync(log, "");
@@ -207,33 +208,14 @@ if (!isMainThread) {
   }
 
   const identity = { generation: "profile-test", config_revision: "1" };
-  const server = createServer((socket) => {
-    let frame = Buffer.alloc(0);
-    socket.on("data", (chunk) => {
-      frame = Buffer.concat([frame, chunk]);
-      if (frame.length < 4 || frame.length < frame.readUInt32BE() + 4) return;
-      const operation = JSON.parse(frame.subarray(4)).operation;
-      if (operation.method === "approval_next") {
-        // Teardown can cancel this background poll while the reply is in flight.
-        socket.on("error", (error) => {
-          if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
-        });
-      }
-      const reply = Buffer.from(
-        JSON.stringify({
-          api_version: SERVICE,
-          identity,
-          error: null,
-          result: dispatch(operation),
-        }),
-      );
-      const length = Buffer.alloc(4);
-      length.writeUInt32BE(reply.length);
-      socket.end(Buffer.concat([length, reply]));
-    });
+  await listenRpc(endpoint, ({ operation }, socket, send) => {
+    if (operation.method === "approval_next") {
+      // Teardown can cancel this background poll while the reply is in flight.
+      socket.on("error", (error) => {
+        if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
+      });
+    }
+    send({ api_version: SERVICE, identity, error: null, result: dispatch(operation) });
   });
-  server.listen(endpoint, () => {
-    chmodSync(endpoint, 0o600);
-    parentPort.postMessage("ready");
-  });
+  parentPort.postMessage("ready");
 }

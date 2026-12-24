@@ -3,11 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { LanguageSource } from "../src/sources.mjs";
 import {
   BINARY,
   readProviderLog,
   startAwService,
+  mutationSource,
 } from "./source-mutation-fixture.mjs";
 
 test(
@@ -17,14 +17,7 @@ test(
     const root = mkdtempSync(path.join("/tmp", "awj2-"));
     const service = await startAwService(root);
     try {
-      const source = LanguageSource.create({
-        endpoint: service.endpoint,
-        target: "app",
-        availability: "required",
-        replaceInput: true,
-        replaceResult: true,
-        withholdResult: true,
-      });
+      const source = mutationSource(service.endpoint);
       await source.connect();
       try {
         await source.withSession({ sessionId: "js-hard" }, async (session) => {

@@ -1,65 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import net from "node:net";
 import { spawn } from "node:child_process";
-import { mkdtemp, chmod, rm, readFile } from "node:fs/promises";
+import { contract, rpcServer } from "./rpc-fixture.mjs";
 import { once } from "node:events";
 import { Instance, presentApprovals } from "../src/client.mjs";
 import { rpc } from "../src/transport.mjs";
 
-const contract = JSON.parse(
-  await readFile(
-    new URL("../../tests/fixtures/contract.json", import.meta.url),
-  ),
-);
 const identity = {
   generation: "test-generation",
   config_revision: "test-revision",
 };
-async function server(handler, options = {}) {
-  const directory = await mkdtemp("/tmp/aw-sdk-wire-");
-  const endpoint = `${directory}/aw.sock`;
-  const sockets = new Set();
-  const listener = net.createServer(options, (socket) => {
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-    socket.on("error", () => {});
-    let data = Buffer.alloc(0);
-    socket.on("data", (chunk) => {
-      data = Buffer.concat([data, chunk]);
-      if (data.length < 4 || data.length < data.readUInt32BE(0) + 4) return;
-      const request = JSON.parse(data.subarray(4));
-      const reply = (result, error = null, end = true) => {
-        const body = Buffer.from(
-          JSON.stringify({
-            api_version: contract.service_protocol,
-            identity,
-            result,
-            error,
-          }),
-        );
-        const size = Buffer.alloc(4);
-        size.writeUInt32BE(body.length);
-        if (socket.destroyed) return;
-        const frame = Buffer.concat([size, body]);
-        if (end) socket.end(frame);
-        else socket.write(frame);
-      };
-      handler(request.operation, reply, socket, request);
-    });
-  });
-  listener.listen(endpoint);
-  await once(listener, "listening");
-  await chmod(endpoint, 0o600);
-  return {
-    endpoint,
-    async close() {
-      for (const socket of sockets) socket.destroy();
-      listener.close();
-      await once(listener, "close");
-      await rm(directory, { recursive: true });
-    },
-  };
+function server(handler, options) {
+  return rpcServer((request, socket, send) => {
+    const reply = (result, error = null, end = true) => send({ identity, result, error }, end);
+    handler(request.operation, reply, socket, request);
+  }, options);
 }
 
 for (const mode of ["background", "immediate connect", "connect", "close"]) {
@@ -356,4 +311,25 @@ test("rpc rejects invalid UTF-8 and leading BOM replies without fallback", async
   } finally {
     await peer.close();
   }
+});
+
+test("rpcServer cleans up active listener and directory if socket setup fails", async () => {
+  const code = `
+    import assert from "node:assert/strict";
+    import fsPromises from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    let createdDir;
+    const origMkdtemp = fsPromises.mkdtemp;
+    fsPromises.mkdtemp = async (...args) => (createdDir = await origMkdtemp(...args));
+    fsPromises.chmod = async () => { throw new Error("injected_chmod_failure"); };
+    syncBuiltinESMExports();
+    const { rpcServer } = await import(${JSON.stringify(new URL("./rpc-fixture.mjs", import.meta.url).href)});
+    await assert.rejects(rpcServer(() => {}), /injected_chmod_failure/);
+    assert.equal(process._getActiveHandles().filter((h) => h?.constructor?.name === "Pipe").length, 0);
+    await assert.rejects(fsPromises.stat(createdDir), { code: "ENOENT" });
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", code], {
+    timeout: 4000, stdio: ["ignore", "ignore", "inherit"],
+  });
+  assert.deepEqual(await once(child, "close"), [0, null]);
 });

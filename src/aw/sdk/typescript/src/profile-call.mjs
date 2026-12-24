@@ -31,6 +31,8 @@ import {
   validateIdentity,
 } from "./source-helpers.mjs";
 import { AwError } from "./transport.mjs";
+import { iteratorOf, iteratorStep, profileIterator } from "./profile-callable.mjs";
+export { lazyAsyncIterator } from "./profile-callable.mjs";
 
 // A structured clone cannot carry a Task. Only this dispatch can issue a
 // single-use reference to the binding just confirmed by the worker.
@@ -256,7 +258,8 @@ function* after(context, result, stream) {
       beforeOptions(context),
     ];
     if (Object.hasOwn(decision, "replaced_result")) {
-      const options = {
+      const apply = stream ? applyStreamResult : applyToolResult;
+      delivered = apply(result, decision.replaced_result, {
         applyResult: (original, revision) =>
           replaceField(
             fields.result,
@@ -264,10 +267,7 @@ function* after(context, result, stream) {
             revision,
             "result",
           ),
-      };
-      delivered = stream
-        ? applyStreamResult(result, decision.replaced_result, options)
-        : applyToolResult(result, decision.replaced_result, options);
+      });
     }
   }
   if (hooks.has("turn.stop")) {
@@ -305,75 +305,20 @@ function findSignal(receiver, args, target, resolver) {
   }
 }
 
-function iteratorOf(value, async) {
-  const acquire = async
-    ? (value?.[Symbol.asyncIterator] ?? value?.[Symbol.iterator])
-    : value?.[Symbol.iterator];
-  const iterator = acquire ? acquire.call(value) : value;
-  if (typeof iterator?.next !== "function")
-    throw new AwError("source_callable_required");
-  return iterator;
-}
-
-function iteratorStep(iterator, method, args) {
-  if (typeof iterator[method] === "function")
-    return Reflect.apply(iterator[method], iterator, args);
-  if (method === "return") return { done: true, value: args[0] };
-  throw args[0];
-}
-
-function profileIterator(async, run) {
-  return {
-    [async ? Symbol.asyncIterator : Symbol.iterator]() {
-      return this;
-    },
-    next(...args) {
-      return run("next", args);
-    },
-    return(...args) {
-      return run("return", args);
-    },
-    throw(...args) {
-      return run("throw", args);
-    },
-  };
-}
-
-// Retain call-time context, but admit async iterators only when first read.
-export function lazyAsyncIterator(start) {
-  let iterator;
-  async function step(method, args) {
-    const open = start;
-    start = undefined;
-    if (open && method === "next") iterator = iteratorOf(await open(), true);
-    if (!iterator && method === "next") return { value: undefined, done: true };
-    return iteratorStep(iterator ?? {}, method, args);
-  }
-  let pending;
-  return profileIterator(true, (method, args) => {
-    // The first read must enter admission before a same-turn teardown.
-    const result = pending
-      ? pending.then(() => step(method, args))
-      : step(method, args);
-    pending = result.catch(() => {});
-    return result;
-  });
-}
-
-function invokeStep(steps, dispatch, step) {
+function invokeStep(steps, action) {
   let reply;
   try {
-    reply = dispatch(step.value);
+    reply = action();
   } catch (error) {
     return steps.throw(error);
   }
   return steps.next(reply);
 }
 
-async function awaitStep(steps, dispatch, step) {
+async function awaitStep(steps, action) {
   let reply;
   try {
-    reply = await dispatch(step.value);
+    reply = await action();
   } catch (error) {
     return steps.throw(error);
   }
@@ -412,8 +357,7 @@ export function runProfileFallback(target, invoke) {
 }
 
 function instrumentStream(context, dispatch, open, release, async) {
-  const { signal } = context;
-  const { stream } = context.target;
+  const { signal, target: { stream } } = context;
   const maxStreamItems = stream?.max_items ?? DEFAULT_MAX_STREAM_ITEMS;
   const maxStreamBytes = stream?.max_bytes ?? DEFAULT_MAX_STREAM_BYTES;
   let collector;
@@ -469,7 +413,7 @@ function instrumentStream(context, dispatch, open, release, async) {
           throw new AwError("source_cleanup_unconfirmed");
         while (!nativeDone) {
           signal?.throwIfAborted();
-          collector.collect(item.value);
+          collector.collectStep(item);
           if (!collector.buffered) return item;
           item = yield () => advance("next", []);
           nativeDone = item.done;
@@ -524,13 +468,13 @@ function instrumentStream(context, dispatch, open, release, async) {
     const steps = step(method, args);
     if (!async) {
       let item = steps.next();
-      while (!item.done) item = invokeStep(steps, (action) => action(), item);
+      while (!item.done) item = invokeStep(steps, item.value);
       return item.value;
     }
     const result = pending.then(async () => {
       let item = steps.next();
       while (!item.done)
-        item = await awaitStep(steps, (action) => action(), item);
+        item = await awaitStep(steps, item.value);
       return item.value;
     });
     pending = result.catch(() => {});
@@ -594,7 +538,7 @@ export function runProfileCall({
       ? validateIdentity(mappedSession)
       : sessionForCall(mappedSession, context, options, binding);
     context.turnId = validateIdentity(
-      readField(target.fields.turn_id, context) ?? randomUUID(),
+      readField(fields.turn_id, context) ?? randomUUID(),
     );
     context.hooks = new Set(
       binding.routes.hooks
@@ -606,8 +550,8 @@ export function runProfileCall({
         ((options.requireSessionField || context.name !== undefined) &&
           fieldValue(fields.session_id, context) !== mappedSession) ||
         (context.name !== undefined &&
-          (readField(target.fields.tool_name, context) !== context.name ||
-           readField(target.fields.call_id, context) !== context.mappedCallId))
+          (readField(fields.tool_name, context) !== context.name ||
+           readField(fields.call_id, context) !== context.mappedCallId))
       )
         throw new AwError("source_input_mutated");
     }
@@ -617,10 +561,7 @@ export function runProfileCall({
       if (dispatched && (operation[0] === "permissionRequest" || operation[0] === "beforeTool"))
         verifyIdentity();
       dispatched = true;
-      return binding.dispatch(operation, {
-        signal: context.signal,
-        sync,
-      });
+      return binding.dispatch(operation, { signal: context.signal, sync });
     };
     const syncDispatch = (operation) => dispatch(operation, true);
     const open = () => {

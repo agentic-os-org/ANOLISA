@@ -24,7 +24,7 @@ test("each selected phase requires exactly one declared owner", () => {
 });
 
 test("unselected tools preserve opaque arguments and skip buffering and callbacks", async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   source.instance.options.capabilities.failure_actions = { "tool.after": ["withhold_result"] };
   await source.withSession({}, async session => {
     await session.prepare();
@@ -71,7 +71,7 @@ test("unselected tools preserve opaque arguments and skip buffering and callback
 });
 
 test("implicit observers and shadow selectors still open their phase", async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   await source.withSession({}, async session => {
     await session.prepare();
     tasks[0].routes.hooks = [

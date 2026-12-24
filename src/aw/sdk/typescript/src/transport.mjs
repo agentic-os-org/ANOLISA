@@ -40,6 +40,27 @@ export function sameIdentity(a, b) {
     a.config_revision === b.config_revision
   );
 }
+
+export function callbackResult(result) {
+  const bytes = (value) =>
+    Array.isArray(value) &&
+    value.length <= 1024 * 1024 &&
+    value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
+  if (
+    !result || ![0, 2].includes(result.code) ||
+    !bytes(result.stdout) ||
+    !bytes(result.stderr)
+  )
+    throw new AwError("invalid_callback_response");
+  return {
+    code: result.code,
+    stdout: Buffer.from(result.stdout),
+    stderr: Buffer.from(result.stderr),
+    directive: result.directive,
+    replacementJson: result.replacement_json,
+  };
+}
+
 export async function rpc(endpoint, identity, operation, timeoutMs, signal, attempt) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
     throw new AwError("invalid_timeout");

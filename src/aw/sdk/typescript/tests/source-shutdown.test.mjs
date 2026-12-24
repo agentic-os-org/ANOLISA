@@ -188,7 +188,7 @@ test(
   "source.close closes all active sessions concurrently without escape",
   { timeout: 3000 },
   async () => {
-    const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+    const { source, tasks } = fakeSource();
     const s1 = source.session({ sessionId: "s1" });
     const s2 = source.session({ sessionId: "s2" });
     const e1 = Promise.withResolvers();
@@ -329,7 +329,7 @@ test(
   { timeout: 3000 },
   async () => {
     for (const failShort of [false, true]) {
-      const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+      const { source, tasks } = fakeSource();
       const shortSession = source.session({ sessionId: "short", timeoutMs: 100 });
       const longSession = source.session({ sessionId: "long", timeoutMs: 5000 });
       const shortRelease = Promise.withResolvers();

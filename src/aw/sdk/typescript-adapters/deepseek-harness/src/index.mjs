@@ -41,6 +41,7 @@ async function createBridge({
     events["permission.request"] = ["observe", "block", "ask"];
   }
   if (configured.inputEnabled) events["input.submit"] = ["observe", "block"];
+  const supported = Object.keys(events);
   const sessions = new Map();
   const started = new Set();
   let installed = false;
@@ -109,7 +110,7 @@ async function createBridge({
       }
       const callbacks = new Set();
       const admission = new Admission(instance, {
-        events: Object.keys(events), timeoutMs: attachTimeoutMs, cwd, toolPolicy: configured.toolPolicy,
+        events: supported, timeoutMs: attachTimeoutMs, cwd, toolPolicy: configured.toolPolicy,
       });
       sessions.set(sessionId, null);
       try {
@@ -117,10 +118,11 @@ async function createBridge({
         signal?.throwIfAborted();
         // A new turn cannot borrow a previous turn's selectors after a policy update.
         const { hooks, events: routes, explicit_hooks } = snapshot ?? admission.startupRoutes ?? { hooks: [], events: {} };
+        const replacementStep = routes["tool.after"]?.replacement_step;
         const binding = {
           unknown: !snapshot && !admission.startupRoutes,
           available: () => admission.attached,
-          explicit_hooks, hooks, signal, replacement_step: routes["tool.after"]?.replacement_step,
+          explicit_hooks, hooks, signal, replacement_step: replacementStep,
           ...(approvals && approvalBinding(hooks, routes)),
           async decide(snapshot, reason, requestSignal) {
             for (const hook of hooks.filter(h => h.event === "permission.request")) {
@@ -142,7 +144,7 @@ async function createBridge({
             if (hook.step === "$aw.permission" && approvalDecision !== "allow_once")
               return { block: true, cancelled: true };
             if (code !== 0) throw new AwError("deepseek_callback_failed");
-            return parseDirective(stdout, hook, payload, routes["tool.after"]?.replacement_step);
+            return parseDirective(stdout, hook, payload, replacementStep);
           },
         };
         sessions.set(sessionId, binding);

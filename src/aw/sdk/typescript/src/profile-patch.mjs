@@ -1,5 +1,5 @@
 /** Local descriptors, package resolution, and module loader bindings for ProfileSource. */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { Session as Inspector } from "node:inspector";
 import Module, { createRequire, register } from "node:module";
@@ -13,29 +13,15 @@ import {
   insidePackage,
   resolveProfileModules,
 } from "./profile-loader.mjs";
-import { bindGuard, guards, wrap, forwardExport } from "./profile-callable.mjs";
+import { guardProperty, guards, wrap, forwardExport, verifyFingerprint } from "./profile-callable.mjs";
 import { versionMatches } from "./profile-eval.mjs";
 import { AwError } from "./transport.mjs";
 
-const NATIVE_CODE = /\{\s*\[native code\]\s*\}$/;
+export { functionCodeSha256 } from "./profile-callable.mjs";
+
 const active = new Map();
 let originalLoad;
 let dispatchLoad;
-
-export function functionCodeSha256(fn) {
-  const source = Function.prototype.toString
-    .call(guards.get(fn)?.native ?? fn)
-    .replaceAll("\r\n", "\n")
-    .trim();
-  if (NATIVE_CODE.test(source))
-    throw new AwError("source_probe_fingerprint_mismatch");
-  return createHash("sha256").update(source).digest("hex");
-}
-
-function verifyFingerprint(target, fn) {
-  if (target.code_sha256 && functionCodeSha256(fn) !== target.code_sha256)
-    throw new AwError("source_probe_fingerprint_mismatch");
-}
 
 function applicationURL(from) {
   if (from instanceof URL) return from.href;
@@ -133,22 +119,18 @@ function ownValue(owner, property) {
   return descriptorValue(Object.getOwnPropertyDescriptor(owner, property));
 }
 
-function findSeam(exports, target, cjs) {
-  const path = target.qualname.split(".");
-  if (
-    cjs &&
-    path.length === 1 &&
-    path[0] === "default" &&
-    typeof exports.value === "function"
-  ) {
-    return { owner: exports, key: "value" };
-  }
-  const key = path.pop();
-  return { owner: path.reduce(ownValue, cjs ? exports.value : exports), key };
+function targetPath(target, commonJS) {
+  return target.qualname === "default" && typeof commonJS === "function"
+    ? []
+    : target.qualname.split(".");
 }
 
 function inspectSeam(exports, target, cjs) {
-  const { owner, key } = findSeam(exports, target, cjs);
+  const commonJS = cjs ? exports.value : undefined;
+  const path = targetPath(target, commonJS);
+  const root = cjs && path.length ? commonJS : exports;
+  const key = path.pop() ?? "value";
+  const owner = path.reduce(ownValue, root);
   const descriptor =
     owner != null ? Object.getOwnPropertyDescriptor(owner, key) : undefined;
   if (typeof descriptorValue(descriptor) !== "function")
@@ -213,30 +195,6 @@ export function bindProfileExports(id, names, namespace, setters) {
   if (owner) return owner.bindESM(names, namespace, setters);
   // Teardown can finish while the backing module is still evaluating.
   for (const [key, set] of Object.entries(setters)) set(namespace[key]);
-}
-
-function guardProperty(value, target, invoke, replacing) {
-  if (typeof value !== "function")
-    throw new AwError("source_verify_target_missing");
-  const guard = guards.get(value);
-  if (guard?.target === target) return value;
-  if (guard && !guard.binding)
-    throw new AwError("source_verify_duplicate_binding");
-  if (
-    !guard &&
-    replacing &&
-    NATIVE_CODE.test(Function.prototype.toString.call(value))
-  )
-    throw new AwError("source_verify_opaque_replacement");
-
-  // Bind the destination guard so admission sees the effective receiver and args.
-  const binding = guard?.binding;
-  const original = binding?.original ?? value;
-  verifyFingerprint(target, original);
-  const wrapped = wrap(original, target, invoke);
-  return binding
-    ? Reflect.apply(bindGuard, wrapped, binding.parameters)
-    : wrapped;
 }
 
 function restoreAll(actions) {
@@ -309,20 +267,22 @@ export class ProfilePatches {
   }
 
   async probe() {
-    const names = [...this.modules.values()]
-      .filter(({ targets }) => targets.some((target) => target.code_sha256))
-      .map(({ name }) => name);
+    const pinned = new Map();
+    for (const file of this.modules.values()) {
+      const targets = file.targets.filter(target => target.code_sha256);
+      if (targets.length) pinned.set(file, targets);
+    }
+    const names = [...pinned.keys()].map(file => file.name);
     if (!names.length) return;
     const loaded = parsedFiles();
     if ([...loaded].some((url) => insidePackage(url, this.root))) {
-      const resolve = () => resolveProfileModules(names, this.loaderOptions);
       let urls;
       if (Module.registerHooks) {
         const hook = Module.registerHooks({
           resolve: createProfileHooks(this.loaderOptions).resolve,
         });
         try {
-          urls = resolve();
+          urls = resolveProfileModules(names, this.loaderOptions);
         } finally {
           hook.deregister();
         }
@@ -331,22 +291,16 @@ export class ProfilePatches {
       }
       for (const [name, url] of urls) this.modules.get(name).importURL = url;
     }
-    for (const file of this.modules.values()) {
-      const fingerprinted = file.targets.filter(
-        ({ code_sha256 }) => code_sha256,
-      );
-      if (!fingerprinted.length) continue;
-      const cached = Module._cache[file.path];
-      if (cached?.loaded && !types.isModuleNamespaceObject(cached.exports)) {
+    for (const [file, fingerprinted] of pinned) {
+      function verify(exports, cjs) {
         for (const target of fingerprinted) {
-          const descriptor = inspectSeam(
-            { value: cached.exports },
-            target,
-            true,
-          ).descriptor;
+          const { descriptor } = inspectSeam(exports, target, cjs);
           verifyFingerprint(target, descriptorValue(descriptor));
         }
       }
+      const cached = Module._cache[file.path];
+      if (cached?.loaded && !types.isModuleNamespaceObject(cached.exports))
+        verify({ value: cached.exports }, true);
       const requireURL = file.path && pathToFileURL(file.path).href;
       const url = file.importURL ?? requireURL;
       if (
@@ -355,11 +309,7 @@ export class ProfilePatches {
           !cached ||
           types.isModuleNamespaceObject(cached.exports))
       ) {
-        const namespace = await import(url);
-        for (const target of fingerprinted) {
-          const { descriptor } = inspectSeam(namespace, target, false);
-          verifyFingerprint(target, descriptorValue(descriptor));
-        }
+        verify(await import(url), false);
       }
     }
   }
@@ -420,17 +370,12 @@ export class ProfilePatches {
           continue;
         }
         for (const target of file.targets) {
-          const path =
-            target.qualname === "default" &&
-            typeof cached.exports === "function"
-              ? []
-              : target.qualname.split(".");
           this.patch(
             cached,
             "exports",
             Object.getOwnPropertyDescriptor(cached, "exports"),
             target,
-            path,
+            targetPath(target, cached.exports),
           );
         }
       } catch (error) {

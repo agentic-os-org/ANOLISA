@@ -18,9 +18,7 @@ test("CJS owner reassignment guards new methods before publishing the owner", as
     "main.cjs": `exports.Agent = class { f() { return 1; } g() { return 2; } };
       exports.update = () => exports.Agent = class { f() { return 3; } g() { return 4; } };`,
   });
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
+  const service = await policyFixture(t, root);
   const source = await installProfile(
     t,
     profile(
@@ -215,9 +213,7 @@ test("frozen CJS classes keep private static receivers and ESM arrows keep their
     ]),
     { resolveFrom: entry },
   );
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
+  const service = await policyFixture(t, root);
   await source.activate({ endpoint: service.endpoint, target: "fixture" });
   const C = createRequire(entry)("profile-fixture");
   assert.equal(C.value(), 3);

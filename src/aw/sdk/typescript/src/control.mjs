@@ -5,6 +5,12 @@ import { isDeepStrictEqual } from "node:util";
 import { AwError, rpc, sameIdentity } from "./transport.mjs";
 
 const VERSION = "aw-sdk-control/v1";
+export async function processOwner() {
+  const stat = await readFile("/proc/self/stat", "utf8");
+  const ticks = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+  return { pid: process.pid, start_ticks: ticks };
+}
+
 export class Controller {
   constructor(instance, automatic) {
     this.instance = instance;
@@ -89,17 +95,8 @@ export class Controller {
       this.identity = discovery.identity;
     }
     if (!instance.controlKey) {
-      const stat = await readFile("/proc/self/stat", "utf8");
-      instance.controlKey = {
-        request_id: randomUUID(),
-        owner: {
-          pid: process.pid,
-          start_ticks: stat
-            .slice(stat.lastIndexOf(")") + 1)
-            .trim()
-            .split(/\s+/)[19],
-        },
-      };
+      const owner = await processOwner();
+      instance.controlKey = { request_id: randomUUID(), owner };
     }
     const connection = instance.connection;
     const poll = {
