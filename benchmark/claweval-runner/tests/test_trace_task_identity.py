@@ -123,7 +123,7 @@ def test_second_backend_cannot_reuse_first_trace(
     task = "T001_lookup"
     tasks = tmp_path / "tasks"
     (tasks / task).mkdir(parents=True)
-    (tasks / task / "task.yaml").touch()
+    (tasks / task / "task.yaml").write_text(f"task_id: {task}\n", encoding="utf-8")
     monkeypatch.setattr(run_task_compare, "TASKS_DIR", tasks)
     monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
     trace = tmp_path / "traces" / "run" / f"{task}_12345678.jsonl"
@@ -176,7 +176,10 @@ def test_single_mode_requires_a_fresh_trace_from_only_that_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
-    monkeypatch.setattr(run_task_compare, "find_task_dir", lambda _: tmp_path / "T001")
+    task_dir = tmp_path / "T001"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text("task_id: T001\n", encoding="utf-8")
+    monkeypatch.setattr(run_task_compare, "find_task_dir", lambda _: task_dir)
     monkeypatch.setattr(sys, "argv", ["compare", "T001", "--mode", mode])
     trace = tmp_path / "traces" / "run" / "T001_12345678.jsonl"
 
@@ -193,6 +196,36 @@ def test_single_mode_requires_a_fresh_trace_from_only_that_mode(
     with pytest.raises(SystemExit) as error:
         run_task_compare.main()
     assert error.value.code == 1
+
+
+def test_ce_runner_uses_declared_task_id_when_directory_is_renamed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
+    task_dir = tmp_path / "renamed_task"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text("task_id: T001_original\n", encoding="utf-8")
+    run_dir = tmp_path / "traces" / "run"
+    run_dir.mkdir(parents=True)
+    stale = run_dir / "T001_original_00000001.jsonl"
+    stale.write_text("stale\n", encoding="utf-8")
+    fresh = run_dir / "T001_original_00000002.jsonl"
+
+    def run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess:
+        assert cmd[2] == str(task_dir)
+        (run_dir / "renamed_task_00000002.jsonl").touch()
+        (run_dir / "T001_original_other_00000002.jsonl").touch()
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert run_task_compare.run_ce_runner(task_dir) is None
+
+    def write_fresh(cmd: list[str], cwd: str) -> subprocess.CompletedProcess:
+        fresh.write_text("fresh\n", encoding="utf-8")
+        return run(cmd, cwd)
+
+    monkeypatch.setattr(subprocess, "run", write_fresh)
+    assert run_task_compare.run_ce_runner(task_dir) == fresh
 
 
 @pytest.mark.parametrize("mode", ["native", "ce-runner"])
