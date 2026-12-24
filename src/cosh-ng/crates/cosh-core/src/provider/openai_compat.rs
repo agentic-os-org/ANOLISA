@@ -199,14 +199,8 @@ impl OpenAICompatProvider {
             "stream": true,
         });
 
-        // A history recorded with DeepSeek may be sent elsewhere after a
-        // provider switch, and other endpoints may reject the unknown field.
         if !self.profile.replays_reasoning() {
-            if let Some(history) = body["messages"].as_array_mut() {
-                for message in history.iter_mut().filter_map(Value::as_object_mut) {
-                    message.remove("reasoning_content");
-                }
-            }
+            super::strip_reasoning(&mut body);
         }
 
         if let Some(temp) = config.temperature {
@@ -2164,6 +2158,30 @@ mod tests {
                 cached_tokens: 0
             }
         ));
+    }
+
+    #[test]
+    fn recorded_reasoning_is_sent_only_to_deepseek() {
+        let messages = vec![Message::assistant("done").with_reasoning("because")];
+
+        for (name, expected) in [
+            ("deepseek", Some("because")),
+            ("openai", None),
+            ("dashscope", None),
+            ("generic", None),
+        ] {
+            let provider = OpenAICompatProvider::new(
+                "http://localhost/v1",
+                "sk-test",
+                super::super::profile::profile_from_name(name),
+                false,
+            );
+            let body = provider
+                .build_request_body(&messages, &[], &GenerateConfig::default())
+                .expect("build request body");
+            let sent = body["messages"][0]["reasoning_content"].as_str();
+            assert_eq!(sent, expected, "{name}");
+        }
     }
 
     // ── Cache control tests ──

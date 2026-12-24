@@ -221,6 +221,17 @@ impl Default for GenerateConfig {
 /// leaving either unbounded would let the real request outspend the reserve.
 const OUTPUT_CAP_FIELDS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
 
+/// Drop assistant reasoning from an outgoing history. Only DeepSeek takes it
+/// back; a history recorded there can be resumed on another endpoint, which may
+/// reject the unknown field.
+pub(crate) fn strip_reasoning(body: &mut Value) {
+    if let Some(history) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in history.iter_mut().filter_map(Value::as_object_mut) {
+            message.remove("reasoning_content");
+        }
+    }
+}
+
 /// Rejects `extra_params` keys that would replace fields the builder owns.
 ///
 /// `extra_params` exists so a deployment can pass model-specific extensions

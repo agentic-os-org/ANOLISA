@@ -280,6 +280,23 @@ fn test_provider() -> SysomProvider {
     }
 }
 
+#[test]
+fn build_request_omits_recorded_reasoning() {
+    // A DeepSeek history resumed on SysOM still carries the field in memory.
+    let messages = vec![
+        Message::user("hello"),
+        Message::assistant("done").with_reasoning("private chain of thought"),
+    ];
+
+    let body = test_provider()
+        .build_request_body(&messages, &[], &GenerateConfig::default())
+        .expect("build request body");
+    let inner = wire_inner(&body);
+
+    assert_eq!(inner["messages"][1]["content"], "done", "{inner}");
+    assert!(inner["messages"][1].get("reasoning_content").is_none(), "{inner}");
+}
+
 /// Parses the inner request the SysOM wrapper actually sends.
 fn wire_inner(body: &serde_json::Value) -> serde_json::Value {
     serde_json::from_str(
