@@ -6,9 +6,9 @@
 
 use agent_memory::config::AppConfig;
 use agent_memory::service::MemoryService;
-use agent_memory::tools::memory_export::{memory_export, ExportFilter};
-use agent_memory::tools::memory_import::{memory_import, ImportStrategy};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use agent_memory::tools::memory_export::{ExportFilter, memory_export};
+use agent_memory::tools::memory_import::{ImportStrategy, memory_import};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use tempfile::tempdir;
 
 fn setup() -> (tempfile::TempDir, MemoryService) {
@@ -457,6 +457,7 @@ fn overwrite_empty_archive_preserves_existing_memories() {
         let out = memory_import(&svc, &empty_archive, ImportStrategy::Overwrite, dry_run).unwrap();
         assert!(out.contains("0 imported"), "summary: {out}");
         assert!(out.contains("0 errors"), "summary: {out}");
+        assert!(out.contains("overwrite skipped"), "summary: {out}");
         assert!(!out.contains("Backup:"), "unexpected backup: {out}");
         assert_eq!(
             svc.read("notes/keep.md").unwrap(),
