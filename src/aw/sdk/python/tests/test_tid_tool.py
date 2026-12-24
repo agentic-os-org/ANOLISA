@@ -68,10 +68,15 @@ class ToolTests(CarrierCase):
         table = self.enterContext(tempfile.TemporaryFile())
         table.truncate(1024 * 64)
         fd = table.fileno()
-        instance = "00000000-0000-4000-8000-000000000010"
-        status = {"instance_id": instance, "carrier_abi": 3}
+        registration = "00000000-0000-4000-8000-000000000010"
+        status = {
+            "registration_id": registration,
+            "instance_key": "00000000-0000-4000-8000-000000000020",
+            "coverage_ready": False,
+            "carrier_abi": 3,
+        }
         handoff = [3, 1024, 64, status]
-        binding = {"instance_id": instance, "aw_instance_id": "root"}
+        binding = {"registration_id": registration, "aw_instance_id": "root"}
 
         if platform.machine() != "x86_64":
             with self.assertRaisesRegex(AwError, "architecture"):
@@ -87,11 +92,18 @@ class ToolTests(CarrierCase):
             old = [3, 1024, 64, {**status, "carrier_abi": 2}]
             SightSessionWriter(fd, old, **binding)
         for change in (
-            {"instance_id": "00000000-0000-4000-8000-000000000011"},
+            {"registration_id": status["instance_key"]},
             {"aw_instance_id": " "},
         ):
             with self.assertRaisesRegex(AwError, "binding_mismatch"):
                 SightSessionWriter(fd, handoff, **{**binding, **change})
+
+        for invalid in (
+            {"carrier_abi": 3, "instance_id": registration},
+            {**status, "registration_id": status["instance_key"], "instance_id": registration},
+        ):
+            with self.assertRaisesRegex(AwError, "binding_mismatch"):
+                SightSessionWriter(fd, [3, 1024, 64, invalid], **binding)
 
         with os.fdopen(os.dup(fd), "r+b") as source:
             write = SightSessionWriter(source.fileno(), handoff, **binding)

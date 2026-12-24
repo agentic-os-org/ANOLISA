@@ -681,18 +681,22 @@ SDK 在本地计算 SHA-256，AW 仅收到
    通过私有通道交付设有 close-on-exec 的 FD 和 `[3, 1024, 64, status]`。
    要求 `status.carrier_abi = 3`。工作进程只需能建立共享读写映射。
    即使数组大小相同，写入器也会拒绝 v2 交付。
-2. 从可信登记数据取得预期的 AgentSight 实例 UUID 和 AW 实例 ID。
+2. 从可信登记数据取得预期的 AgentSight 登记 UUID 和 AW 实例 ID。
+   写入器会核对 `status.registration_id` 与预期 UUID 是否一致。
+   请区分登记 UUID、`status.instance_key` 和 AW 实例 ID。
    Python 从 `aw_sdk.sight_session_writer` 导入 `SightSessionWriter`。
    Node.js 重新[编译原生扩展](../providers/sec-core.md)，
    从 `@anolisa/aw-sdk/tid-carrier` 导入 `createSightSessionWriter`。
 
    ```python
-   writer = SightSessionWriter(fd, handoff, instance_id=sight_id, aw_instance_id=aw_id)
+   writer = SightSessionWriter(
+       fd, handoff, registration_id=registration_id, aw_instance_id=aw_id
+   )
    ```
 
    ```js
    const writer = createSightSessionWriter(fd, handoff, {
-     instanceId: sightId, awInstanceId: awId,
+     registrationId, awInstanceId: awId,
    });
    ```
 

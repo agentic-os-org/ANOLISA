@@ -56,7 +56,7 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
         fd: int,
         handoff: list,
         *,
-        instance_id: str,
+        registration_id: str,
         aw_instance_id: str,
         test_file: bool = False,
     ) -> None:
@@ -72,13 +72,13 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
             raise AwError("tid_carrier_invalid_abi")
         status = handoff[3]
         try:
-            instance = UUID(instance_id)
+            registration = UUID(registration_id)
         except (ValueError, AttributeError, TypeError) as error:
             raise AwError("tid_carrier_binding_mismatch") from error
         if (
-            not instance.int
-            or str(instance) != instance_id
-            or status.get("instance_id") != instance_id
+            not registration.int
+            or str(registration) != registration_id
+            or status.get("registration_id") != registration_id
             or not isinstance(aw_instance_id, str)
             or not aw_instance_id.strip()
         ):

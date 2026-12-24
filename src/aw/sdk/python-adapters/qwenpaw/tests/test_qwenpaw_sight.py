@@ -27,8 +27,13 @@ class _MappedCase(unittest.IsolatedAsyncioTestCase):
         self.view = self.enterContext(
             mmap.mmap(table.fileno(), 0, access=mmap.ACCESS_READ)
         )
-        instance = "00000000-0000-4000-8000-000000000010"
-        status = {"instance_id": instance, "carrier_abi": 3}
+        registration = "00000000-0000-4000-8000-000000000010"
+        status = {
+            "registration_id": registration,
+            "instance_key": "00000000-0000-4000-8000-000000000020",
+            "coverage_ready": False,
+            "carrier_abi": 3,
+        }
         # Exercise only the private file fixture on non-x86 test hosts.
         with patch(
             "aw_sdk.sight_session_writer.platform.machine", return_value="x86_64"
@@ -36,7 +41,7 @@ class _MappedCase(unittest.IsolatedAsyncioTestCase):
             self.writer = SightSessionWriter(
                 table.fileno(),
                 [3, 1024, 64, status],
-                instance_id=instance,
+                registration_id=registration,
                 aw_instance_id=aw_id,
                 test_file=True,
             )
