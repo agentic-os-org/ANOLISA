@@ -231,6 +231,27 @@ def test_names_rejects_lossy_selectors_before_writing(
     assert json.loads(capsys.readouterr().out) == rows
 
 
+def test_first_selected_name_must_survive_batch_bom_decoding(tmp_path: Path) -> None:
+    for name, difficulty in [("T001", "easy"), ("\ufeffT001", "hard")]:
+        task = tmp_path / name
+        task.mkdir()
+        (task / "task.yaml").write_text(f"difficulty: {difficulty}\n", encoding="utf-8")
+
+    command = [sys.executable, str(SCRIPT), "--tasks-dir", str(tmp_path), "--format"]
+    selected = subprocess.run(
+        [*command, "names", "--difficulty", "hard"], capture_output=True
+    )
+    assert selected.returncode == 2, selected.stdout.decode("utf-8-sig")
+    assert selected.stdout == b""
+    assert b"--tasks-file" in selected.stderr
+
+    # Only the very start of a UTF-8-SIG stream consumes a BOM.
+    both = subprocess.check_output([*command, "names"])
+    assert both.decode("utf-8-sig").splitlines() == ["T001", "\ufeffT001"]
+    metadata = subprocess.check_output([*command, "json", "--difficulty", "hard"])
+    assert json.loads(metadata)[0]["directory_name"] == "\ufeffT001"
+
+
 def test_names_keeps_internal_spaces_and_tabs(monkeypatch, capsys) -> None:
     rows = [{"directory_name": "T001 part\t2"}]
     monkeypatch.setattr(MODULE, "scan_tasks", lambda **kwargs: rows)

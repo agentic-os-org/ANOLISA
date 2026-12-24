@@ -236,9 +236,11 @@ def main() -> None:
     if args.format == "names":
         # Batch reads one stripped name per line. Validate the entire selection
         # before emitting anything that could select a different set of tasks.
-        for task in tasks:
+        for index, task in enumerate(tasks):
             name = task["directory_name"]
-            if name != name.strip() or "\r" in name or "\n" in name:
+            # Batch opens --tasks-file with utf-8-sig, consuming a leading BOM.
+            if (name != name.strip() or "\r" in name or "\n" in name
+                    or (index == 0 and name.startswith("\ufeff"))):
                 parser.error(f"cannot represent directory {name!r} in --tasks-file")
         for task in tasks:
             print(task["directory_name"])
