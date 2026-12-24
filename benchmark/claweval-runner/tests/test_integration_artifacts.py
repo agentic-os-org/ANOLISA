@@ -76,6 +76,47 @@ def test_pytest_timeout_reports_failed_phase(monkeypatch, capsys) -> None:
     )
 
 
+def test_cleanup_failure_stops_before_starting_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    traces = tmp_path / "traces"
+    older = traces / "old"
+    newer = traces / "new"
+    older.mkdir(parents=True)
+    newer.mkdir()
+    os.utime(older, (100, 100))
+    os.utime(newer, (200, 200))
+    monkeypatch.setattr(integration, "TRACES_DIR", traces)
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001"])
+    monkeypatch.setattr(
+        integration, "run_ce_runner_batch",
+        lambda **kwargs: pytest.fail("backend started after cleanup failure"),
+    )
+
+    def denied_remove(path, *, ignore_errors=False):
+        assert path == older
+        if not ignore_errors:
+            raise PermissionError(f"fixture cannot remove {path}")
+
+    monkeypatch.setattr(integration.shutil, "rmtree", denied_remove)
+    monkeypatch.setattr(sys, "argv", [
+        "integration", "--cleanup", "--keep-traces", "1",
+        "--mode", "ce-runner", "--tasks-string", "T001", "--no-pytest",
+    ])
+
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+
+    result = capsys.readouterr()
+    assert error.value.code == 1
+    assert "无法清理旧 trace" in result.err
+    assert str(older) in result.err
+    assert "Phase 1: 批量执行任务" not in result.out
+
+
 def test_integration_rejects_skipping_every_phase(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
