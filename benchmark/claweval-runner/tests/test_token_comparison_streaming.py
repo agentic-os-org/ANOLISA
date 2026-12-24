@@ -82,7 +82,7 @@ def test_counter_golden_values_and_tolerant_lines(
     result = getattr(MODULE, reader)(path)
     expected = {"assistants": 2, "has_usage_evidence": True, "input": 6, "output": 4}
     if reader == "session_totals":
-        expected.update(total=10, cache_read=2, cache_write=4, last_total=5)
+        expected.update(total=10, cache_read=2, cache_write=4, last_total=5, total_mismatch=False)
     else:
         expected.update(end_input=6, end_output=4, end_total=10)
     assert result == expected
@@ -121,6 +121,41 @@ def test_unicode_separators_inside_content_keep_one_record(
         encoding="utf-8",
     )
     assert getattr(MODULE, reader)(path)["assistants"] == 1
+
+
+@pytest.mark.parametrize(
+    ("totals", "status"),
+    [
+        ([None, "5"], "ok"),
+        ([5, 5], "ok"),
+        ([5, 45], "session_total"),
+        ([4, 6], "session_total"),  # Opposite errors cancel in the sum.
+    ],
+)
+def test_uncached_session_totals_are_checked_per_turn(
+    tmp_path, monkeypatch, capsys, totals, status
+):
+    run = tmp_path / "run"
+    (run / "sessions").mkdir(parents=True)
+    turns = []
+    for total in totals:
+        usage = {"input": 3, "output": 2}
+        if total is not None:
+            usage["totalTokens"] = total
+        turns.append({"message": {"role": "assistant", "usage": usage}})
+    (run / "sessions/a.session.jsonl").write_text(
+        "\n".join(map(json.dumps, turns)), encoding="utf-8"
+    )
+    (run / "a.jsonl").write_text(
+        (json.dumps(_record("trace_totals")) + "\n") * len(turns), encoding="utf-8"
+    )
+    output = tmp_path / "audit.csv"
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(tmp_path), "--csv", str(output)])
+    MODULE.main()
+    summary = capsys.readouterr().out.splitlines()
+    assert f"  matched: {int(status == 'ok')}" in summary
+    with output.open(encoding="utf-8", newline="") as source:
+        assert [row["status"] for row in csv.DictReader(source)] == [status]
 
 
 @pytest.mark.parametrize(
