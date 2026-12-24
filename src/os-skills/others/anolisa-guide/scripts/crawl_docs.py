@@ -287,6 +287,9 @@ def extract_markdown(html, url, final_url=None):
             except ValueError:
                 # Keep malformed source targets rather than aborting the page.
                 continue
+            # HTML parsing already decoded the attribute. A literal &copy;
+            # in the URL must survive Markdown's own entity decoding.
+            resolved = re.sub(r"&(?=[A-Za-z0-9#]+;)", "&amp;", resolved)
             # In Markdown's <...> form, parentheses are literal even when unpaired.
             # Encode angle brackets so they cannot terminate the destination early.
             if "(" in resolved or ")" in resolved:
