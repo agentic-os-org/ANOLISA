@@ -76,6 +76,17 @@ class BashLoginPathTests(unittest.TestCase):
         self.install()
         self.login()
 
+    def test_fresh_home_interactive_shell_finds_hermes(self):
+        self.install()
+        for name in (".bashrc", ".profile"):
+            self.assertTrue((self.home / name).is_file(), name)
+        result = subprocess.run(
+            ["/bin/bash", "-ic", "command -v hermes"],
+            env=self.env, cwd=self.home, text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(self.home / ".local/bin/hermes"), result.stdout.splitlines())
+
     def test_fresh_install_leaves_higher_precedence_login_files_available(self):
         self.install()
         self.assertFalse((self.home / ".bash_profile").exists())
