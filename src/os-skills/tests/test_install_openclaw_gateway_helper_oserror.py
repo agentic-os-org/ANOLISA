@@ -91,6 +91,22 @@ class OpenClawGatewayHelperOSErrorTests(unittest.TestCase):
                      mock.patch.object(self.installer.subprocess, "run", side_effect=err):
                     self.assertEqual(self.installer.process_command(4242), "")
 
+    def test_tail_bounds_reads_if_the_log_grows_after_seek(self) -> None:
+        class GrowingLog(io.BytesIO):
+            def seek(self, offset, whence=0):
+                position = super().seek(offset, whence)
+                if whence == os.SEEK_END:
+                    super().seek(0, os.SEEK_END)
+                    self.write(b"x" * 8192)
+                    super().seek(position)
+                return position
+
+        path = Path(self.tmp.name) / "gateway.log"
+        with mock.patch.object(Path, "open", return_value=GrowingLog(b"12345678")):
+            self.assertEqual(self.installer.tail_file(path, max_bytes=4), "5678")
+        path.write_bytes(b"ok")
+        self.assertEqual(self.installer.tail_file(path, max_bytes=4), "ok")
+
     def test_tail_file_handles_directory_permission_eio_and_enametoolong(self) -> None:
         """tail_file() must return '' cleanly on directory, PermissionError, EIO, and ENAMETOOLONG."""
         dir_log = Path(self.tmp.name) / "log-dir"

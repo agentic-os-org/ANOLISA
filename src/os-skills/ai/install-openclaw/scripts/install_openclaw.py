@@ -1809,7 +1809,8 @@ def tail_file(path, max_bytes=4000):
                 fh.seek(-max_bytes, os.SEEK_END)
             except OSError:
                 fh.seek(0)
-            return fh.read().decode("utf-8", errors="replace")
+            # A running gateway may append another burst after the seek.
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
     except FileNotFoundError:
         # The gateway may rotate its fallback log while we report diagnostics.
         return ""
