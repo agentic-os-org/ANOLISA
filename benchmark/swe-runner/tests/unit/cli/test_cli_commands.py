@@ -20,9 +20,18 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
+from swe_runner.agents import (
+    ADAPTER_REGISTRY,
+    AGENT_DESCRIPTOR_REGISTRY,
+    AgentAdapter,
+    AgentEnvironmentError,
+    register_agent,
+)
 from swe_runner.cli import app
 from swe_runner.cli_commands import CommandUsageError, build_evaluation_config, build_run_settings
+from swe_runner.common.models import AgentConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation
+from swe_runner.run.session import RunSession
 
 
 def test_build_run_settings_maps_cli_values_to_settings(tmp_path: Path) -> None:
@@ -323,3 +332,115 @@ def test_run_evaluation_rejects_invalid_options_before_side_effects(
 
     mock_backend.assert_not_called()
     assert not output.exists()
+
+
+@pytest.mark.parametrize("agent_name", ["nonexistent", "", " cosh "])
+@pytest.mark.parametrize(
+    ("tokenless", "headroom"),
+    [(False, False), (True, False), (False, True)],
+)
+def test_build_run_settings_rejects_unknown_agent_before_option_checks(
+    tmp_path: Path,
+    agent_name: str,
+    tokenless: bool,
+    headroom: bool,
+) -> None:
+    with pytest.raises(CommandUsageError, match=f"Unknown agent '{agent_name}'.*Available agents:"):
+        build_run_settings(
+            agent=agent_name,
+            subset="lite",
+            split="test",
+            output=tmp_path,
+            timeout=120,
+            step_limit=0,
+            slice_range=None,
+            filter_regex=None,
+            instance_id=None,
+            workers=1,
+            docker_pull_registry=None,
+            use_skill=False,
+            tokenless=tokenless,
+            headroom=headroom,
+            per_case_prompt=False,
+        )
+
+
+def test_run_cli_rejects_unknown_agent_without_creating_or_truncating_logs(tmp_path: Path) -> None:
+    fresh_output = tmp_path / "fresh"
+    existing_output = tmp_path / "existing"
+    run_log = existing_output / "run" / "swe-runner.run.log"
+    run_log.parent.mkdir(parents=True)
+    run_log.write_text("previous log line\n", encoding="utf-8")
+
+    for target, extra_args in ((fresh_output, []), (existing_output, ["--tokenless"])):
+        with (
+            patch("swe_runner.cli_commands.setup_logging") as mock_logging,
+            patch("swe_runner.cli_commands.RunSession") as mock_session,
+        ):
+            result = CliRunner().invoke(
+                app,
+                ["run", "--agent", "nonexistent", "--output", str(target), *extra_args],
+            )
+
+        mock_logging.assert_not_called()
+        mock_session.assert_not_called()
+        assert result.exit_code == 1
+        assert "Unknown agent 'nonexistent'" in result.output
+        assert "Available agents:" in result.output
+        assert "not supported" not in result.output
+
+    assert not fresh_output.exists()
+    assert run_log.read_text(encoding="utf-8") == "previous log line\n"
+
+
+def test_run_session_rejects_unknown_agent_before_environment_checks(tmp_path: Path) -> None:
+    settings = Settings(
+        agent=AgentConfig(name="nonexistent"),
+        output=OutputConfig(output_dir=tmp_path / "run"),
+    )
+    with (
+        patch(
+            "swe_runner.run.session.check_agent_environment",
+            side_effect=AgentEnvironmentError("Docker daemon is not accessible"),
+        ) as mock_env_check,
+        pytest.raises(KeyError, match="Unknown agent 'nonexistent'"),
+    ):
+        RunSession(settings).execute()
+
+    mock_env_check.assert_not_called()
+
+
+def test_build_run_settings_accepts_dynamically_registered_agent(tmp_path: Path) -> None:
+    class _DummyAdapter(AgentAdapter):
+        @property
+        def name(self) -> str:
+            return "custom-test-agent"
+
+        def prepare(self, instance, settings):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+        def run(self, prepared):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+    register_agent("custom-test-agent", _DummyAdapter)
+    try:
+        settings = build_run_settings(
+            agent="custom-test-agent",
+            subset="lite",
+            split="test",
+            output=tmp_path,
+            timeout=60,
+            step_limit=0,
+            slice_range=None,
+            filter_regex=None,
+            instance_id=None,
+            workers=1,
+            docker_pull_registry=None,
+            use_skill=False,
+            tokenless=False,
+            per_case_prompt=False,
+        )
+        assert settings.agent.name == "custom-test-agent"
+    finally:
+        ADAPTER_REGISTRY.pop("custom-test-agent", None)
+        AGENT_DESCRIPTOR_REGISTRY.pop("custom-test-agent", None)

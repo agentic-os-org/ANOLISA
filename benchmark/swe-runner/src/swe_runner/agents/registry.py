@@ -118,6 +118,17 @@ def register_agent(name: str, adapter_cls: type[AgentAdapter]) -> None:
     )
 
 
+def is_known_agent(name: str) -> bool:
+    """Return whether *name* identifies a built-in or registered runnable agent."""
+    return name in ADAPTER_REGISTRY or name in _ADAPTER_MODULES
+
+
+def format_unknown_agent_error(name: str) -> str:
+    """Format a consistent error message for an unrecognized agent name."""
+    available = ", ".join(sorted({*_ADAPTER_MODULES.keys(), *ADAPTER_REGISTRY.keys()})) or "(none)"
+    return f"Unknown agent '{name}'. Available agents: {available}"
+
+
 def get_agent(name: str, **kwargs: Any) -> AgentAdapter:
     """Get an external agent adapter instance by CLI name."""
     if name not in ADAPTER_REGISTRY:
@@ -129,8 +140,7 @@ def get_agent(name: str, **kwargs: Any) -> AgentAdapter:
         _sync_adapter_registry_from_descriptor(name)
 
     if name not in ADAPTER_REGISTRY:
-        available = ", ".join(sorted({*_ADAPTER_MODULES.keys(), *ADAPTER_REGISTRY.keys()})) or "(none)"
-        raise KeyError(f"Unknown agent '{name}'. Available agents: {available}")
+        raise KeyError(format_unknown_agent_error(name))
     return ADAPTER_REGISTRY[name](**kwargs)
 
 

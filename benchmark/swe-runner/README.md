@@ -135,12 +135,13 @@ swe-runner
 
 `run` is the main workflow command. It:
 
-1. Checks Docker, disk space, and the selected agent executable.
-2. Loads the dataset and applies filters.
-3. Prepares one workspace per instance.
-4. Invokes the selected agent adapter.
-5. Extracts git diff from the workspace as `model_patch`.
-6. Writes per-instance results, `preds.json`, input manifests, and run metadata.
+1. Validates the selected `--agent` name and CLI options before creating logs or running environment checks.
+2. Checks Docker, disk space, and the selected agent executable.
+3. Loads the dataset and applies filters.
+4. Prepares one workspace per instance.
+5. Invokes the selected agent adapter.
+6. Extracts git diff from the workspace as `model_patch`.
+7. Writes per-instance results, `preds.json`, input manifests, and run metadata.
 
 ### Datasets
 
@@ -345,7 +346,7 @@ injected files are written; source permissions are preserved when copied.
 
 | Option | Default | Description |
 |---|---:|---|
-| `--agent, -a` | required | Agent name: `cosh` or `openclaw` |
+| `--agent, -a` | required | Registered agent name: `cosh` or `openclaw`; unknown names fail before log setup or environment checks |
 | `--subset, -s` | `lite` | Dataset alias or HuggingFace dataset path |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; run artifacts go under `run/` |

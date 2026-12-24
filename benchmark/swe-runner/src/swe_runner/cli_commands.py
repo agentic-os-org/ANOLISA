@@ -26,6 +26,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from swe_runner.agents import agent_supports_run_option
+from swe_runner.agents.registry import format_unknown_agent_error, is_known_agent
 from swe_runner.common.logging_config import setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
@@ -176,6 +177,8 @@ def build_run_settings(
     seed: int | None = None,
 ) -> Settings:
     """Build validated run settings from CLI values."""
+    if not is_known_agent(agent):
+        raise CommandUsageError(format_unknown_agent_error(agent))
     if use_skill and per_case_prompt:
         raise CommandUsageError("--use-skill and --per-case-prompt are mutually exclusive")
     if tokenless and headroom:
