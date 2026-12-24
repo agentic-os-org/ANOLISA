@@ -161,11 +161,24 @@ def _trace_instance_id(directory: str, trace: dict[str, Any], directory_path: Pa
     return directory
 
 
+def _unique_trace_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate JSON keys before json.loads drops an earlier value."""
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        fields[key] = value
+    return fields
+
+
 def _read_trace_object(trace_file: Path) -> dict[str, Any]:
     """Read a trace JSON object with input failures attributed to its path."""
     try:
-        trace_data = json.loads(trace_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        trace_data = json.loads(
+            trace_file.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_trace_fields,
+        )
+    except (OSError, ValueError, RecursionError) as exc:
         raise ExtractionError(f"Failed to read trace file {trace_file}: {exc}") from exc
     if not isinstance(trace_data, dict):
         raise ExtractionError(f"Trace file {trace_file} must contain a JSON object")

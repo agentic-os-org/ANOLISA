@@ -148,3 +148,62 @@ def test_cli_reports_nonobject_trace_as_normal_error(tmp_path: Path) -> None:
     assert str(path) in result.output.replace("\n", "")
     assert "JSON object" in result.output
     assert "AttributeError" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("content", "duplicate_key"),
+    [
+        (
+            '{"session_id":"fixture","total_input_tokens":14,"total_input_tokens":140,"total_output_tokens":2}',
+            "total_input_tokens",
+        ),
+        (
+            '{"session_id":"fixture","tool_call_counts":{"bash":1,"bash":5},"total_input_tokens":14}',
+            "bash",
+        ),
+        (
+            '{"session_id":"fixture","steps":[{"model":"a","model":"b"}],"total_input_tokens":14}',
+            "model",
+        ),
+    ],
+)
+def test_duplicate_json_keys_report_filename_and_key(tmp_path: Path, content: str, duplicate_key: str) -> None:
+    path = tmp_path / "plain-case" / "trace-original.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ExtractionError, match="duplicate JSON key") as error:
+        analyze_trace_files(tmp_path)
+
+    message = str(error.value)
+    assert str(path) in message
+    assert duplicate_key in message
+    assert isinstance(error.value.__cause__, ValueError)
+
+
+def test_cli_reports_duplicate_trace_key_without_overwriting_csvs(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from swe_runner.cli import app
+
+    trace_root = tmp_path / "traces"
+    path = trace_root / "plain-case" / "trace-original.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{"session_id":"fixture","total_input_tokens":14,"total_input_tokens":140,"total_output_tokens":2}',
+        encoding="utf-8",
+    )
+    output_root = tmp_path / "output"
+    summary_csv = output_root / "analyze-traces" / "trace_summary.csv"
+    summary_csv.parent.mkdir(parents=True)
+    summary_csv.write_text("existing-summary\n", encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["analyze-traces", "--trace-root", str(trace_root), "--output", str(output_root)])
+
+    compact_output = result.output.replace("\n", "")
+    collapsed_output = " ".join(result.output.split())
+    assert result.exit_code == 1
+    assert str(path) in compact_output
+    assert "total_input_tokens" in compact_output
+    assert "duplicate JSON key" in collapsed_output
+    assert summary_csv.read_text(encoding="utf-8") == "existing-summary\n"
