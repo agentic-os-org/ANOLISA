@@ -246,6 +246,30 @@ def test_invalid_saved_classification_is_local_to_one_trial(monkeypatch, invalid
     assert valid["failure_category"] == "other"
 
 
+@pytest.mark.parametrize("delimiter", [" ", "\r", "\n"])
+def test_analyzer_reuses_valid_fenced_judgments(tmp_path, monkeypatch, delimiter):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    (tmp_path / "T001_a.jsonl").write_text('{"type":"grading_result","passed":false}')
+    out = tmp_path / "reports"
+    calls = []
+    verdict = {"category": "tool_error", "key_reason_zh": "timeout"}
+
+    def create(**kwargs):
+        calls.append(kwargs["model"])
+        content = "```json" + delimiter + json.dumps(verdict) + "```"
+        message = types.SimpleNamespace(content=content)
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+    chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
+    monkeypatch.setattr(analyze, "OpenAI", lambda **kw: types.SimpleNamespace(chat=chat))
+    for _ in range(2):
+        analyze.generate_reports(tmp_path, tmp_path, out, "", "", "offline")
+    assert calls == ["offline"]
+    assert json.loads((out / "T001_a.json").read_text())["failure_classification"] == verdict
+
+
 def test_aggregate_distinguishes_judge_outage_from_genuine_other(tmp_path, monkeypatch):
     scripts = Path(__file__).parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))

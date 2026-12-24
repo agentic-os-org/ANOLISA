@@ -265,6 +265,16 @@ def build_failure_prompt(task_info: dict, grading: dict, trace_end: dict) -> str
 Do NOT include any other text or explanation. Only output the JSON."""
 
 
+def parse_classification(text: str) -> dict:
+    if not text:
+        raise ValueError("empty classification")
+    fence = re.fullmatch(r"```(?:[\w+-]+)?\s*(.*?)\s*```", text, re.DOTALL)
+    result = json.loads(fence.group(1) if fence else text)
+    if not _valid_classification(result):
+        raise ValueError("invalid failure classification")
+    return {"category": result["category"], "key_reason_zh": result["key_reason_zh"].strip()}
+
+
 def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
                          api_key: str, base_url: str, model_id: str) -> dict:
     """Use LLM to classify failure category + one-sentence key reason."""
@@ -278,13 +288,7 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
             max_tokens=256,
         )
         text = _text(resp.choices[0].message.content).strip() if resp.choices else ""
-        if not text:
-            raise ValueError("empty classification")
-        fence = re.fullmatch(r"```(?:[\w+-]+)?\s*(.*?)\s*```", text, re.DOTALL)
-        result = json.loads(fence.group(1) if fence else text)
-        if not _valid_classification(result):
-            raise ValueError("invalid failure classification")
-        return {"category": result["category"], "key_reason_zh": result["key_reason_zh"].strip()}
+        return parse_classification(text)
     except Exception as e:
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
 
