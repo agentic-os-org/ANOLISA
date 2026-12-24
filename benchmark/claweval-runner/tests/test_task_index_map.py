@@ -22,6 +22,8 @@ Covers:
 - Edge cases: empty dir, dirs without task.yaml, non-existent dir
 """
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -40,6 +42,35 @@ def _make_tasks(base: Path, names: list[str], with_yaml: bool = True) -> None:
         d.mkdir()
         if with_yaml:
             (d / "task.yaml").write_text(f"task_id: {name}\n")
+
+
+def test_index_cli_writes_utf8_even_on_ascii_stdout(tmp_path: Path) -> None:
+    _make_tasks(tmp_path, ["T001", "T002_翻译"])
+    result = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts/task_index_map.py"), "--tasks-dir", str(tmp_path)],
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "ascii"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.decode("utf-8").splitlines() == ["1\tT001", "2\tT002_翻译"]
+
+
+@pytest.mark.parametrize("separator", ["\t", "\r", "\n", "\udcff"])
+def test_index_cli_rejects_ambiguous_tsv_before_output(
+    separator: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import task_index_map
+
+    name = f"T002{separator}extra"
+    mapping = [(1, "T001"), (2, name)]
+    monkeypatch.setattr(task_index_map, "scan_task_index", lambda *a, **kw: mapping)
+    monkeypatch.setattr(sys, "argv", ["task_index_map.py"])
+    with pytest.raises(SystemExit) as error:
+        task_index_map.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert repr(name) in captured.err
 
 
 class TestScanTaskIndex:
