@@ -570,6 +570,11 @@ def _token_count(value: object) -> int | None:
     return value
 
 
+def _session_id(agent_meta: Any) -> str | None:
+    value = _dict_or_empty(agent_meta).get("sessionId")
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
 def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None:
     """Select one transcript before inspecting usage, even for empty trials."""
     expected = f"{session_id}.jsonl" if session_id else None
@@ -1052,8 +1057,8 @@ class OpenClawExternalAgent(BaseAgent):
             if not oc_session_id and isinstance(parsed, dict):
                 meta = parsed.get("meta")
                 agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
-                session_id = agent_meta.get("sessionId") if isinstance(agent_meta, dict) else None
-                if isinstance(session_id, str) and session_id:
+                session_id = _session_id(agent_meta)
+                if session_id:
                     oc_session_id = session_id
                     self.logger.info(
                         "%s: session established (%s...)",
@@ -2285,7 +2290,7 @@ class OpenClawExternalAgent(BaseAgent):
             metadata["openclaw"] = {
                 "provider": agent_meta.get("provider"),
                 "model": agent_meta.get("model"),
-                "session_id": agent_meta.get("sessionId"),
+                "session_id": _session_id(agent_meta),
                 "stop_reason": meta.get("stopReason"),
                 "workspace_dir": prompt_report.get("workspaceDir"),
             }
