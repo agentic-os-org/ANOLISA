@@ -465,8 +465,9 @@ continue while you inspect the old snapshot.
 
 Keep the same dataset and split when reusing `--run-id`. If SWE-bench saved
 `run.json`, the runner checks the resolved dataset and split before publishing
-predictions. Use a fresh ID for a different grading source or unreadable
-metadata. Older runs without `run.json` still use the per-instance checks.
+predictions. Use a fresh ID if the grading source changes or if `run.json`
+is unreadable or contains duplicate fields. Older runs without `run.json`
+still use the per-instance checks.
 
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.

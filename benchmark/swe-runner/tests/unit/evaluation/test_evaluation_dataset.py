@@ -23,6 +23,8 @@ from typer.testing import CliRunner
 from swe_runner.cli import app
 from swe_runner.common.dataset_registry import get_dataset_name
 
+_LITE = json.dumps(get_dataset_name("lite"))
+
 
 def _predictions(root: Path) -> Path:
     source = root / "preds.json"
@@ -34,14 +36,18 @@ def _predictions(root: Path) -> Path:
 @pytest.mark.parametrize(
     "metadata",
     [
-        {"dataset": "other/tasks", "split": "test"},
-        {"dataset": get_dataset_name("lite"), "split": "dev"},
-        {"dataset": get_dataset_name("lite"), "split": "test", "task_repo": "other/tasks"},
-        {"dataset": get_dataset_name("lite")},
-        None,
+        '{"dataset": "other/tasks", "split": "test"}',
+        f'{{"dataset": {_LITE}, "split": "dev"}}',
+        f'{{"dataset": {_LITE}, "split": "test", "task_repo": "other/tasks"}}',
+        f'{{"dataset": {_LITE}}}',
+        "null",
+        # A matching last value cannot identify the source of the saved pass.
+        f'{{"dataset": "other/tasks", "dataset": {_LITE}, "split": "test"}}',
+        f'{{"dataset": {_LITE}, "split": "dev", "split": "test"}}',
+        f'{{"dataset": {_LITE}, "split": "test", "task_repo": "other/tasks", "task_repo": null}}',
     ],
 )
-def test_reject_incompatible_run_before_reusing_identical_patch(tmp_path: Path, metadata: dict | None) -> None:
+def test_reject_incompatible_run_before_reusing_identical_patch(tmp_path: Path, metadata: str) -> None:
     source = _predictions(tmp_path)
     output = tmp_path / "evaluate"
     run = output / "logs/run_evaluation/manual"
@@ -49,7 +55,7 @@ def test_reject_incompatible_run_before_reusing_identical_patch(tmp_path: Path, 
     case.mkdir(parents=True)
     (case / "report.json").write_bytes(b'{"case-1": {"resolved": true}}')
     (case / "patch.diff").write_bytes(b"diff\n")
-    (run / "run.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (run / "run.json").write_text(metadata, encoding="utf-8")
     latest = output / "predictions.normalized.json"
     latest.write_bytes(b"{}")
     saved = {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
