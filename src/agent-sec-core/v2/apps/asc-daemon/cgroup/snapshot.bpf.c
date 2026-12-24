@@ -4,6 +4,13 @@
 #include <bpf/bpf_helpers.h>
 #include "snapshot.h"
 
+// Ubuntu 22.04 ships libbpf 0.5, which provides the CO-RE relocation kind
+// but predates the convenience macro added by newer libbpf headers.
+#ifndef bpf_core_field_offset
+#define bpf_core_field_offset(type, field) \
+    __builtin_preserve_field_info(((type *)0)->field, BPF_FIELD_BYTE_OFFSET)
+#endif
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 4);
