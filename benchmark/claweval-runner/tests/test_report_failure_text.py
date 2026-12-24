@@ -192,11 +192,16 @@ class ReportFailureTextTests(unittest.TestCase):
                 self.assertEqual(rows[1][-1], "worker timeout")
                 parsed = list(csv.reader(io.StringIO(self.summarize.render_csv(rows))))
                 self.assertEqual(parsed[1][-1], "worker timeout")
-                expected = self.analyze.build_structured_data(DATA, reports, "example")
+                # A stale judge report cannot explain a worker timeout.
+                # Compare against the same failed execution without a report.
+                expected = self.analyze.build_structured_data(data, {}, "example")
                 result = self.analyze.build_structured_data(data, reports, "example")
-                self.assertEqual(
-                    result["tasks"][0]["trials"][0].pop("error"), "worker timeout"
-                )
+                trial = result["tasks"][0]["trials"][0]
+                self.assertEqual(trial["error"], "worker timeout")
+                self.assertNotIn("failure_category", trial)
+                self.assertNotIn("failure_reason", trial)
+                self.assertNotIn("classification_error", trial)
+                self.assertEqual(result["failure_distribution"], {})
                 self.assertEqual(result, expected)
 
     def test_empty_and_missing_errors_do_not_add_diagnostics(self) -> None:
