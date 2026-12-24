@@ -307,18 +307,17 @@ def _normalize_usage(usage: dict[str, Any]) -> dict[str, int | float]:
 
 
 def _entry_model(entry: dict[str, Any]) -> str | None:
-    for key in ("model", "modelId", "runtimeModel"):
-        value = entry.get(key)
-        if isinstance(value, str) and value:
+    # Use the same definition of a usable name as the CSV grouping step.
+    for value in (
+        entry.get("model"),
+        entry.get("modelId"),
+        entry.get("runtimeModel"),
+        _entry_message(entry).get("model"),
+        _entry_usage(entry).get("model"),
+    ):
+        if isinstance(value, str) and value.strip():
             return value
-    message = entry.get("message")
-    if isinstance(message, dict):
-        value = message.get("model")
-        if isinstance(value, str) and value:
-            return value
-    usage = _entry_usage(entry)
-    value = usage.get("model")
-    return value if isinstance(value, str) and value else None
+    return None
 
 
 def _entry_provider(entry: dict[str, Any]) -> str | None:

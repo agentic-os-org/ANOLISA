@@ -78,6 +78,32 @@ def test_models_are_separated_within_a_case_and_combined_across_cases(tmp_path: 
     assert rows[1]["总Token数"] == "50"
 
 
+@pytest.mark.parametrize(
+    ("envelope", "nested", "expected"),
+    [
+        ({"model": "  "}, "model-b", "model-b"),
+        ({"modelId": "\t", "runtimeModel": "model-a"}, "model-b", "model-a"),
+        ({"model": "model-a"}, "model-b", "model-a"),
+        ({}, " ", "model-c"),
+    ],
+)
+def test_blank_session_model_does_not_move_usage_to_unknown_group(
+    tmp_path: Path, envelope: dict[str, str], nested: str, expected: str
+) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    session = tmp_path / "session.jsonl"
+    message = {"role": "assistant", "model": nested, "usage": {"input": 7, "model": "model-c"}}
+    session.write_text(json.dumps({**envelope, "message": message}), encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(session)
+    assert trace is not None
+    root = tmp_path / "traces"
+    _trace(root, "case", 1, **trace)
+    _trace(root, "other", 1, model=expected, total_input_tokens=3)
+    rows = _model_rows(root, tmp_path / "report")
+    assert [(row["模型"], row["总输入Token数"]) for row in rows] == [(expected, "10")]
+
+
 def test_combined_model_session_is_counted_once(tmp_path: Path) -> None:
     root = tmp_path / "traces"
     _trace(

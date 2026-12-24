@@ -568,6 +568,10 @@ The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.
 
+When reading OpenClaw JSONL, blank model labels do not override a later
+source. The reader checks `model`, `modelId`, `runtimeModel`, then the model
+on the message and the selected usage record.
+
 When neither `models` nor `model` provides a name, the exporter uses distinct
 nonblank model names from the `steps` array in first-seen order. If `steps`
 is missing or is not an array, the model cell stays empty and analysis
