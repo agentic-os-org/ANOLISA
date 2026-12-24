@@ -2,6 +2,7 @@
 """Exercise editable updates against a local Git remote without installing packages."""
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -105,7 +106,28 @@ install_deps
         else:
             self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
         self.assertTrue((self.checkout / "venv/bin/hermes").exists())
+        self.last_result = result
         return self.calls.read_text().splitlines()
+
+    def fail_marker_mkdir(self) -> None:
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        mkdir = shutil.which("mkdir")
+        self.assertIsNotNone(mkdir)
+        stub = fake_bin / "mkdir"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            '  case "$arg" in\n'
+            "    venv/.hermes-deps-pending|*/venv/.hermes-deps-pending)\n"
+            "      echo 'simulated marker mkdir failure' >&2; exit 1 ;;\n"
+            "  esac\n"
+            "done\n"
+            f'exec {shlex.quote(mkdir)} "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        self.env["PATH"] = str(fake_bin) + os.pathsep + self.env["PATH"]
 
     def test_refresh_only_after_package_metadata_changes(self) -> None:
         self.publish("README.md", "docs\n")
@@ -198,6 +220,37 @@ install_deps
 
                 self.assertFalse(executed.exists(), "untrusted interpreter was executed")
                 self.assertFalse((target / ".hermes-deps-pending").exists())
+
+    def test_marker_mkdir_failure_still_restores_autostash(self) -> None:
+        self.fail_marker_mkdir()
+        local = self.checkout / "local.txt"
+        local.write_text("user changes\n", encoding="utf-8")
+        self.publish("pyproject.toml", '[project]\ndependencies = ["example"]\n')
+
+        self.assertEqual(self.rerun(), ["."])
+
+        self.assertEqual(local.read_text(encoding="utf-8"), "user changes\n")
+        self.assertFalse((self.checkout / "venv/.hermes-deps-pending").exists())
+        output = self.last_result.stdout + self.last_result.stderr
+        self.assertIn("Could not create dependency refresh marker", output)
+        self.assertIn("simulated marker mkdir failure", output)
+
+    def test_marker_mkdir_failure_keeps_failed_update_stash_hint(self) -> None:
+        self.fail_marker_mkdir()
+        self.publish("pyproject.toml", '[project]\ndependencies = ["incoming"]\n')
+        self.git("-C", str(self.checkout), "fetch", "-q", "origin")
+        self.git("-C", str(self.checkout), "branch", "trial", "origin/main")
+        local = self.checkout / "local.txt"
+        local.write_text("user changes\n", encoding="utf-8")
+
+        self.rerun(branch="trial", interrupted=True)
+
+        output = self.last_result.stdout + self.last_result.stderr
+        self.assertIn("Could not create dependency refresh marker", output)
+        self.assertIn("Update failed; your local changes are preserved in git stash.", output)
+        self.assertIn("Restore manually with git stash apply --index ", output)
+        self.assertFalse(local.exists())
+        self.assertFalse((self.checkout / "venv/.hermes-deps-pending").exists())
 
     def test_termux_uses_its_constraints(self) -> None:
         self.publish("constraints-termux.txt", "example==1\n")

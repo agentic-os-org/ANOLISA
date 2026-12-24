@@ -16,7 +16,7 @@ class HermesFullRerunTest(unittest.TestCase):
         source = SCRIPT.read_text(encoding="utf-8")
         # Use the real option parser and only the steps that reuse the venv.
         script = source[: source.index("# Helper functions")]
-        script += "VENV_DEPS_OK=false\n"
+        script += "VENV_DEPS_OK=false\nVENV_REFRESH_REQUIRED=false\n"
         for name in (
             "can_reuse_venv",
             "can_rebuild_venv",

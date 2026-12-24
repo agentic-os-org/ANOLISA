@@ -984,6 +984,8 @@ show_manual_install_hint() {
 
 # Global flag: set to true when venv already has all deps satisfied
 VENV_DEPS_OK=false
+# Set when manifest changed but the optional retry marker could not be written.
+VENV_REFRESH_REQUIRED=false
 
 can_reuse_venv() {
     # Never execute an interpreter through a symlinked venv component.
@@ -1077,7 +1079,10 @@ clone_repo() {
                 # A retry marker must not be the first write into an unrelated directory.
                 if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}" &&
                     can_rebuild_venv; then
-                    mkdir -p venv/.hermes-deps-pending
+                    if ! mkdir -p venv/.hermes-deps-pending; then
+                        VENV_REFRESH_REQUIRED=true
+                        log_warn "Could not create dependency refresh marker at $INSTALL_DIR/venv/.hermes-deps-pending; refreshing dependencies in this run without a retry marker."
+                    fi
                 fi
             fi
             if [ "$update_status" -ne 0 ]; then
@@ -1216,7 +1221,7 @@ install_deps() {
     local pending="$INSTALL_DIR/venv/.hermes-deps-pending"
     # pip check sees installed metadata, not new requirements or missing extras.
     # Termux uses its own dependency set regardless of --full.
-    if [ "$VENV_DEPS_OK" = true ] && [ ! -d "$pending" ] &&
+    if [ "$VENV_DEPS_OK" = true ] && [ "$VENV_REFRESH_REQUIRED" = false ] && [ ! -d "$pending" ] &&
         { [ "$INSTALL_MINIMAL" = true ] || [ "$DISTRO" = "termux" ]; }; then
         log_success "Dependencies already satisfied, skipping installation"
         return 0
