@@ -295,6 +295,47 @@ class TestCleanupConfigPathResolution:
         assert not source.exists()
         assert not agent_dir.exists()
 
+    def test_batch_cleanup_preserves_user_tools_settings(self, tmp_path: Path) -> None:
+        from ce_runner import infra
+
+        iso_cfg = tmp_path / "openclaw.json"
+        iso_cfg.write_text(
+            json.dumps({
+                "agents": {"list": [{"id": "claweval-t005"}, {"id": "main"}]},
+                "mcp": {"servers": {"ce-mock-t005": {"command": "python"}, "user-mcp": {"command": "node"}}},
+                "tools": {"profile": "minimal", "web": {"enabled": True}, "deny": ["custom-deny"]},
+            }),
+            encoding="utf-8",
+        )
+        infra.cleanup_config(context=None, config_path=str(iso_cfg), skip_dirs=True)
+
+        saved = json.loads(iso_cfg.read_text(encoding="utf-8"))
+        assert saved["agents"]["list"] == [{"id": "main"}]
+        assert list(saved["mcp"]["servers"].keys()) == ["user-mcp"]
+        assert saved["tools"] == {"profile": "coding", "web": {"enabled": True}, "deny": ["custom-deny"]}
+
+    def test_batch_cleanup_tolerates_null_sections_and_logs_non_dict_root(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        from ce_runner import infra
+
+        logs: list[str] = []
+        monkeypatch.setattr(infra, "log", logs.append)
+
+        null_cfg = tmp_path / "null_sections.json"
+        null_cfg.write_text(json.dumps({"agents": {"list": None}, "mcp": None, "tools": None}), encoding="utf-8")
+        infra.cleanup_config(context=None, config_path=str(null_cfg), skip_dirs=True)
+        saved = json.loads(null_cfg.read_text(encoding="utf-8"))
+        assert saved["agents"]["list"] == []
+        assert saved["tools"] == {"profile": "coding"}
+        assert logs == []
+
+        non_dict_cfg = tmp_path / "list_root.json"
+        non_dict_cfg.write_text('["not-an-object"]\n', encoding="utf-8")
+        infra.cleanup_config(context=None, config_path=str(non_dict_cfg), skip_dirs=True)
+        assert non_dict_cfg.read_text(encoding="utf-8") == '["not-an-object"]\n'
+        assert len(logs) == 1 and "Expected JSON object" in logs[0]
+
 
 class TestCheckOpenclawEnvAtomicAndPaths:
     """Verify check_openclaw_env env/CLI paths, case-insensitive cleanup, and atomic writes."""

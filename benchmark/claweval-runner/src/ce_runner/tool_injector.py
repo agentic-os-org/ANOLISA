@@ -55,8 +55,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import traceback
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,7 +68,7 @@ from ._common import (OPENCLAW_CONFIG, _PYTHON, _agent_sessions_dir,
                        load_config_for_update,
                        load_task_yaml, log,
                        mock_mcp_name, sandbox_mcp_name, task_agent_id,
-                       validate_task_id)
+                       validate_task_dir_name, validate_task_id)
 from .skill_generator import cleanup_task_skill
 
 # Fixed sandbox tool names (from mcp_sandbox_tools.py)
@@ -167,25 +169,179 @@ def _matches_agent_id(entry: object, target_agent_id: str) -> bool:
     return isinstance(agent_id, str) and agent_id.lower() == target_agent_id.lower()
 
 
+def _extract_valid_task_id(task: dict[str, Any], task_yaml: str) -> str:
+    raw_task_id = task.get("task_id")
+    if not isinstance(raw_task_id, str) or not raw_task_id.strip():
+        raise ValueError(f"Task YAML missing non-empty task_id: {task_yaml}")
+    return validate_task_id(raw_task_id)
+
+
 def _is_safe_claweval_agent_id(agent_id: object) -> bool:
     if not isinstance(agent_id, str):
         return False
-    cleaned = agent_id.strip().lower()
-    if not cleaned.startswith("claweval-") or len(cleaned) <= len("claweval-"):
+    lowered = agent_id.lower()
+    if lowered != agent_id.strip().lower():
         return False
-    if "/" in cleaned or "\\" in cleaned or ".." in cleaned or "\x00" in cleaned:
+    prefix = "claweval-"
+    if not lowered.startswith(prefix):
         return False
-    return cleaned == agent_id.lower()
+    task_slug = lowered[len(prefix):]
+    if not task_slug or task_slug != task_slug.strip():
+        return False
+    try:
+        validate_task_dir_name(task_slug)
+        validate_task_dir_name(lowered)
+    except ValueError:
+        return False
+    return True
 
 
-def _remove_owned_dir_or_link(target: Path, allowed_parent: Path) -> None:
-    if allowed_parent.is_symlink():
+_MAX_SYMLINK_DEPTH = 40
+
+
+@dataclass(frozen=True)
+class _RetainedPath:
+    resolved: Path
+    traversed_links: frozenset[Path]
+    required_paths: frozenset[Path]
+
+
+def _is_junction(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        return bool(is_junction())
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    if mount_tag is None:
+        return False
+    try:
+        return getattr(path.lstat(), "st_reparse_tag", 0) == mount_tag
+    except (OSError, ValueError):
+        return False
+
+
+def _is_path_link(path: Path, *, strict_errors: bool = False) -> bool:
+    if path.is_symlink() or _is_junction(path):
+        return True
+    if strict_errors:
+        try:
+            path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+    return False
+
+
+def _strip_windows_extended_prefix(path_str: str) -> str:
+    if os.name == "nt" and path_str.startswith("\\\\?\\"):
+        stripped = path_str[4:]
+        if stripped.upper().startswith("UNC\\"):
+            return "\\\\" + stripped[4:]
+        return stripped
+    return path_str
+
+
+def _collect_retained_dependencies(raw_path: Path) -> tuple[frozenset[Path], frozenset[Path]]:
+    if raw_path.is_absolute():
+        current = Path(raw_path.anchor)
+        queue: deque[str] = deque(raw_path.parts[1:])
+    elif raw_path.root:
+        base = Path.cwd()
+        current = Path(base.drive + raw_path.root)
+        queue = deque(raw_path.parts[1:])
+    elif raw_path.drive:
+        base = Path(os.path.abspath(raw_path.drive))
+        current = Path(base.anchor)
+        queue = deque((*base.parts[1:], *raw_path.parts[1:]))
+    else:
+        base = Path.cwd()
+        current = Path(base.anchor)
+        queue = deque((*base.parts[1:], *raw_path.parts))
+
+    traversed_links: set[Path] = set()
+    traversed_dirs: set[Path] = set()
+    links_followed = 0
+
+    while queue:
+        part = queue.popleft()
+        if not part or part == ".":
+            continue
+        if part == "..":
+            traversed_dirs.add(current.resolve())
+            current = current.parent
+            continue
+
+        candidate = current / part
+        if _is_path_link(candidate, strict_errors=True):
+            links_followed += 1
+            if links_followed > _MAX_SYMLINK_DEPTH:
+                raise RuntimeError(f"Symlink loop while resolving {raw_path}")
+            traversed_links.add(current.resolve() / part)
+            link_target = Path(_strip_windows_extended_prefix(os.readlink(candidate)))
+            if link_target.anchor:
+                if link_target.drive or not current.drive:
+                    current = Path(link_target.anchor)
+                else:
+                    current = Path(current.drive + link_target.root)
+                target_parts = link_target.parts[1:]
+            else:
+                target_parts = link_target.parts
+            queue.extendleft(reversed(target_parts))
+            continue
+
+        current = candidate
+
+    return frozenset(traversed_links), frozenset(traversed_dirs)
+
+
+def _resolve_retained_path(preserve_session_file: str | Path | None) -> _RetainedPath | None:
+    if not preserve_session_file:
+        return None
+    raw_path = Path(preserve_session_file).expanduser()
+    resolved = raw_path.resolve()
+    traversed_links, traversed_dirs = _collect_retained_dependencies(raw_path)
+    required_paths = frozenset((resolved, *traversed_links, *traversed_dirs))
+    return _RetainedPath(
+        resolved=resolved,
+        traversed_links=traversed_links,
+        required_paths=required_paths,
+    )
+
+
+def _contains_retained_path(target: Path, retained: _RetainedPath | None) -> bool:
+    if retained is None:
+        return False
+    if _is_path_link(target, strict_errors=True):
+        target_entry = target.parent.resolve() / target.name
+        return target_entry in retained.traversed_links
+    target_resolved = target.resolve()
+    return any(path.is_relative_to(target_resolved) for path in retained.required_paths)
+
+
+def _remove_owned_dir_or_link(
+    target: Path,
+    allowed_parent: Path,
+    *,
+    unlink_links: bool = True,
+) -> None:
+    if _is_path_link(allowed_parent, strict_errors=True):
         return
-    if target == allowed_parent or target.parent != allowed_parent:
+    if target == allowed_parent or target.parent != allowed_parent or target.name in ("", ".", ".."):
         return
-    if target.is_symlink():
-        target.unlink(missing_ok=True)
-    elif target.is_dir():
+    if _is_path_link(target, strict_errors=True):
+        if not unlink_links:
+            log(f"[cleanup] skipping unowned directory link: {target}")
+            return
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+        elif _is_junction(target):
+            try:
+                target.rmdir()
+            except FileNotFoundError:
+                pass
+        return
+    if target.is_dir():
+        resolved_parent = allowed_parent.resolve()
+        if target.resolve().parent != resolved_parent:
+            return
         shutil.rmtree(target)
 
 
@@ -306,10 +462,7 @@ class ToolInjector:
         task = load_task_yaml(task_yaml)
         if not isinstance(task, dict):
             raise ValueError(f"Task YAML must be a mapping: {task_yaml}")
-        raw_task_id = task.get("task_id")
-        if not isinstance(raw_task_id, str) or not raw_task_id.strip():
-            raise ValueError(f"Task YAML missing non-empty task_id: {task_yaml}")
-        task_id = validate_task_id(raw_task_id)
+        task_id = _extract_valid_task_id(task, task_yaml)
         abs_task_yaml = os.path.abspath(task_yaml)
         agent_id = task_agent_id(task_id)
         mcp_name = mock_mcp_name(task_id)
@@ -401,7 +554,13 @@ class ToolInjector:
             config_path=self.config_path,
         )
 
-    def cleanup(self, context: ToolInjectionContext, skip_dirs: bool = False):
+    def cleanup(
+        self,
+        context: ToolInjectionContext,
+        skip_dirs: bool = False,
+        *,
+        preserve_session_file: str | None = None,
+    ):
         """Clean up injected configuration and generated files.
 
         Config mutations are done via direct JSON manipulation + atomic write,
@@ -411,6 +570,8 @@ class ToolInjector:
             context: The ToolInjectionContext returned by configure().
             skip_dirs: If True, skip removing agent directories from disk
                 (useful for debugging to keep session artifacts).
+            preserve_session_file: Optional path to an unarchived session
+                transcript whose containing directory must not be removed.
         """
         try:
             config = _load_openclaw_config(self.config_path)
@@ -447,17 +608,35 @@ class ToolInjector:
 
             if not skip_dirs:
                 state_dir = self._state_dir()
-                if not state_dir.is_symlink() and _is_safe_claweval_agent_id(context.agent_id):
-                    agent_slug = context.agent_id.lower()
-                    agents_root = state_dir / "agents"
+                if not _is_path_link(state_dir) and _is_safe_claweval_agent_id(context.agent_id):
                     try:
-                        _remove_owned_dir_or_link(agents_root / agent_slug, agents_root)
-                    except OSError as exc:
-                        log(f"[cleanup] rmtree {agents_root / agent_slug} failed: {exc}")
-                    try:
-                        _remove_owned_dir_or_link(state_dir / f"workspace-{agent_slug}", state_dir)
-                    except OSError as exc:
-                        log(f"[cleanup] rmtree {state_dir / f'workspace-{agent_slug}'} failed: {exc}")
+                        retained = _resolve_retained_path(preserve_session_file)
+                    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                        log(
+                            "[cleanup] skipping directory cleanup: "
+                            f"failed to resolve preserve_session_file "
+                            f"{preserve_session_file!r}: {exc}"
+                        )
+                    else:
+                        agent_slug = context.agent_id.lower()
+                        agents_root = state_dir / "agents"
+                        for target, allowed_parent in (
+                            (agents_root / agent_slug, agents_root),
+                            (state_dir / f"workspace-{agent_slug}", state_dir),
+                        ):
+                            try:
+                                if _contains_retained_path(target, retained):
+                                    continue
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                log(
+                                    f"[cleanup] skipping directory cleanup for {target}: "
+                                    f"failed to verify retained path: {exc}"
+                                )
+                                continue
+                            try:
+                                _remove_owned_dir_or_link(target, allowed_parent)
+                            except OSError as exc:
+                                log(f"[cleanup] rmtree {target} failed: {exc}")
 
         except Exception as exc:
             log(f"[cleanup] failed for {context.task_id}: {exc}")
@@ -500,10 +679,7 @@ class ToolInjector:
             task = load_task_yaml(task_yaml)
             if not isinstance(task, dict):
                 raise ValueError(f"Task YAML must be a mapping: {task_yaml}")
-            raw_task_id = task.get("task_id")
-            if not isinstance(raw_task_id, str) or not raw_task_id.strip():
-                raise ValueError(f"Task YAML missing non-empty task_id: {task_yaml}")
-            task_id = validate_task_id(raw_task_id)
+            task_id = _extract_valid_task_id(task, task_yaml)
             if task_id in seen_task_ids:
                 raise ValueError(f"Duplicate task_id in parallel setup: {task_id}")
             seen_task_ids.add(task_id)
