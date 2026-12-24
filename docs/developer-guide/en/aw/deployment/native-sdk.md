@@ -929,7 +929,7 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | Method | Effect |
 | --- | --- |
 | `await instance.connect()` | Runs one bounded connection attempt. Returns `false` only for `native_fallback` transport absence or unfinished registration. |
-| `instance.start()` | Starts one background reconnect loop. Inspect `state` and `lastError` for status. |
+| `instance.start()` | Starts one background reconnect loop. A background connection attempt lets Node.js exit when the application has no more work. Use `await instance.connect()` to wait for the result. Inspect `state` and `lastError` for status. |
 | `await instance.stop()` | Stops reconnection, pauses background retries and waits for the current release. Pending releases stay queued. Call `instance.start()` or `instance.listen()` to resume retries. |
 | `await instance.retryRelease()` | Retries up to four queued releases. The batch stops at the first failure. You can call this method while background retries are paused. |
 | `await instance.close()` | Stops background work and attempts to release all remaining Scopes and the registration. The native daemon and shared Service keep running. |
@@ -941,9 +941,12 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | `required` | Reject the operation | Preserve the failure or denial |
 | `native_fallback` | Return neutral AW callbacks after bounded detection | Preserve the failure or denial |
 
-- **Timeouts**: `timeoutMs` defaults to 1000 ms for lifecycle RPCs. Callback
-  RPCs allow at least the admitted event budget plus 1000 ms for transport; the
-  Service keeps the shared event deadline across ordered steps.
+- **Timeouts**. Lifecycle RPCs default to 1000 ms. `LanguageSource.create()`
+  allows 5000 ms each for registration (`register_sdk`) and opening a task
+  Scope (`open_scope`). The Service discovers Providers during both operations.
+  An explicit `timeoutMs` applies to all lifecycle RPCs.
+  Callback RPCs allow at least the admitted event budget plus 1000 ms for
+  transport. The Service shares the event deadline across ordered steps.
 - **Connection loss and recovery**: The first transport failure retires the
   connection. In `native_fallback`, active tasks stay in fallback and later
   callbacks return immediately. In `required`, active tasks stay failed and new
