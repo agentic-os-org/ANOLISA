@@ -462,7 +462,12 @@ If the last assistant turn in trace order has `stopReason` set to `aborted`,
 `error` or `toolUse`, conversion stops without replacing the trace. A tool
 result alone leaves the assistant turn unfinished. Restore the complete
 session or retry the trial with `--retry-failed`. A later completed reply
-counts even when the session rows arrive out of order.
+counts even when timestamped session rows arrive out of order.
+
+In file order, a missing, invalid or backwards timestamp in the trace
+takes the previous event's time, starting at the earliest recorded instant.
+This keeps the trace chronological even when replayed at a different time.
+Elapsed time still uses the original session timestamps.
 
 If a tool result appears before its call in the session file, the converter
 can still match them when the call ID is unique and the timestamps show
