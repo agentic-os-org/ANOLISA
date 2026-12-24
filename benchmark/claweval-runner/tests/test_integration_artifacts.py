@@ -53,6 +53,29 @@ def test_pytest_only_works_without_a_task_checkout(
     assert all("跳过" in line for line in skipped)
 
 
+def test_pytest_timeout_reports_failed_phase(monkeypatch, capsys) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    def time_out(command, *, cwd, timeout):
+        assert command[1:3] == ["-m", "pytest"]
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(subprocess, "run", time_out)
+    monkeypatch.setattr(sys, "argv", ["integration", "--pytest-only"])
+
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+
+    summary = capsys.readouterr()
+    assert error.value.code == 1
+    assert "pytest 超时" in summary.err
+    assert "集成测试总结" in summary.out
+    assert any(
+        "Phase 3 (" in line and "失败" in line for line in summary.out.splitlines()
+    )
+
+
 def test_integration_rejects_skipping_every_phase(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
