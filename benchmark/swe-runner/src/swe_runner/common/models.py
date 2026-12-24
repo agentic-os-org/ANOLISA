@@ -22,6 +22,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from swe_runner.common.dataset_registry import expand_dataset_subset_home
+
+
+def _validate_nonblank_text(value: str) -> str:
+    if not value.strip() or "\x00" in value:
+        raise ValueError("must be a non-empty string without NUL bytes")
+    return value
+
 
 class SWEInstance(BaseModel):
     """Represents a single SWE-bench task instance."""
@@ -159,6 +167,16 @@ class DatasetConfig(BaseModel):
     slice_range: str | None = Field(default=None, description="Slice string (e.g., '0:5')")
     instance_ids: list[str] | None = Field(default=None, description="Specific instance IDs to run")
 
+    @field_validator("subset", "split")
+    @classmethod
+    def validate_nonblank_text(cls, value: str) -> str:
+        return _validate_nonblank_text(value)
+
+    @field_validator("subset")
+    @classmethod
+    def expand_subset_home(cls, value: str) -> str:
+        return expand_dataset_subset_home(value)
+
     def get_slice(self) -> tuple[int, int] | None:
         """Parse slice_range string to (start, end) tuple.
 
@@ -209,9 +227,12 @@ class EvaluationConfig(BaseModel):
     @field_validator("subset", "split")
     @classmethod
     def validate_nonblank_text(cls, value: str) -> str:
-        if not value.strip() or "\x00" in value:
-            raise ValueError("must be a non-empty string without NUL bytes")
-        return value
+        return _validate_nonblank_text(value)
+
+    @field_validator("subset")
+    @classmethod
+    def expand_subset_home(cls, value: str) -> str:
+        return expand_dataset_subset_home(value)
 
     @field_validator("run_id")
     @classmethod

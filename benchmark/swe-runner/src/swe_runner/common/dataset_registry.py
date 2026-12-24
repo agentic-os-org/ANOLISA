@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 # The `SWE-bench/*` org is the current home of these datasets and the only variant
 # swebench >=5 can evaluate: its harness reads per-instance `image` and
 # `eval_script` columns that the legacy `princeton-nlp/*` copies do not carry, and
@@ -30,6 +33,18 @@ DATASET_MAPPING: dict[str, str] = {
     "full": "SWE-bench/SWE-bench",
     "multilingual": "SWE-bench/SWE-bench_Multilingual",
 }
+_LOCAL_DATASET_SUFFIXES = frozenset({".json", ".jsonl", ".parquet"})
+
+
+def _is_home_prefixed_path(value: str) -> bool:
+    return value == "~" or value.startswith(("~/", "~\\"))
+
+
+def expand_dataset_subset_home(subset: str) -> str:
+    """Expand a leading ``~`` home prefix in *subset* while keeping Hub IDs intact."""
+    if _is_home_prefixed_path(subset):
+        return str(Path(subset).expanduser())
+    return subset
 
 
 def get_dataset_name(subset: str) -> str:
@@ -49,3 +64,34 @@ def get_dataset_name(subset: str) -> str:
             f"Unknown subset: {subset}. Must be one of: {', '.join(DATASET_MAPPING)}"
         )
     return DATASET_MAPPING[subset]
+
+
+def resolve_dataset_source(subset: str, *, anchor_local: bool = False) -> str:
+    """Resolve a dataset alias, HuggingFace repo ID, or local dataset path.
+
+    Built-in aliases map to canonical ``SWE-bench/*`` dataset IDs, and leading
+    home prefixes (``~`` / ``~/...``) are expanded while literal tildes inside
+    names and HuggingFace repo IDs remain unchanged. When *anchor_local* is
+    True, local files, directories, absolute paths, and relative/home paths are
+    resolved to absolute paths before the caller changes working directory.
+    """
+    if not isinstance(subset, str) or not subset.strip() or "\x00" in subset:
+        raise ValueError("Dataset subset must be a non-empty string without NUL bytes")
+    if subset in DATASET_MAPPING:
+        return get_dataset_name(subset)
+
+    is_home_path = _is_home_prefixed_path(subset)
+    if not anchor_local:
+        return str(Path(subset).expanduser()) if is_home_path else subset
+
+    source = Path(subset).expanduser() if is_home_path else Path(subset)
+    # SWE-bench also treats these file suffixes as local when the file is
+    # missing. Do not let an unrelated file in output_dir fulfill the request.
+    is_local = (
+        is_home_path
+        or source.is_absolute()
+        or source.exists()
+        or source.suffix in _LOCAL_DATASET_SUFFIXES
+        or subset.startswith(("./", "../", f".{os.sep}", f"..{os.sep}"))
+    )
+    return str(source.resolve()) if is_local else subset
