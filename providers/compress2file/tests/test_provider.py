@@ -26,11 +26,23 @@ def call(method: str, **fields: object) -> dict:
     return reply
 
 
-def identity(root: str, generation: str, task: str) -> dict:
+def invocation(path: Path, root: str, generation: str, task: str, attempt: str) -> dict:
     return {
-        "instance": {"instance_id": root},
-        "session": {"native_session_id": "session", "binding_generation": generation},
-        "invocation": {"task_id": task},
+        "operation": "append",
+        "config": {"path": str(path)},
+        "identity": {
+            "instance": {"instance_id": root},
+            "session": {"native_session_id": "session", "binding_generation": generation},
+            "invocation": {"task_id": task},
+        },
+        "event": {
+            "name": "compact.before",
+            "agent": {"instance_id": task},
+            "session_id": "session",
+            "compaction": {"id": attempt, "trigger": "manual"},
+        },
+        "input_digest": "sha256:" + "0" * 64,
+        "allowed_effects": ["observe"],
     }
 
 
@@ -43,23 +55,14 @@ class ProviderTests(unittest.TestCase):
                 ("root", "first", "scope-2"),
                 ("other", "second", "scope-3"),
             ):
-                response = call(
-                    "invoke", config={"path": str(path)}, operation="append",
-                    identity=identity(root, generation, task),
-                    event={
-                        "name": "compact.before", "agent": {"instance_id": task},
-                        "session_id": "session",
-                        "compaction": {"id": "same", "trigger": "manual"},
-                    },
-                    input_digest="sha256:" + "0" * 64, allowed_effects=["observe"],
-                )
+                fields = invocation(path, root, generation, task, "same")
+                response = call("invoke", **fields)
                 self.assertEqual(response["status"], "ok")
             rows = [json.loads(line) for line in path.read_text().splitlines()]
             self.assertEqual([row["task_id"] for row in rows], ["scope-1", "scope-2", "scope-3"])
             self.assertEqual([row["instance"] for row in rows], ["root", "root", "other"])
             self.assertEqual([row["binding_generation"] for row in rows], ["first", "first", "second"])
             self.assertTrue(all(row["session"] == "session" for row in rows))
-
 
     def test_manifest_and_config(self) -> None:
         manifest = json.loads((ROOT / "capabilities.json").read_text())
@@ -75,21 +78,12 @@ class ProviderTests(unittest.TestCase):
     def test_private_append_and_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "archive"
-            config = {"path": str(path)}
+            fields = invocation(path, "root", "first", "instance", "first")
+            config = fields["config"]
             self.assertEqual(call("validate_config", config=config)["status"], "ok")
             self.assertFalse(path.exists())
-            event = {
-                "name": "compact.before",
-                "agent": {"instance_id": "instance"},
-                "session_id": "session",
-                "compaction": {"id": "first", "trigger": "manual"},
-                "native": {},
-            }
-            fields = dict(
-                config=config, event=event, operation="append",
-                identity=identity("root", "first", "instance"),
-                input_digest="sha256:" + "0" * 64, allowed_effects=["observe"],
-            )
+            event = fields["event"]
+            event["native"] = {}
             self.assertEqual(call("invoke", **fields)["input_digest"], fields["input_digest"])
             event["compaction"]["id"] = "second"
             event["compaction_context"] = {

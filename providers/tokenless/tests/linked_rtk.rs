@@ -1,7 +1,10 @@
 //! RTK linked into the Tokenless CLI never discovers an unrelated user executable.
 
 use aw_exec::{CommandSpec, Limits};
-use aw_provider::{Protocol, VERSION};
+#[path = "support/tool.rs"]
+mod tool;
+
+use aw_provider::Protocol;
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -55,13 +58,15 @@ print(json.dumps({'protocol_version':2,'operation':r['operation'],'attribution':
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     fn request(&self, before: bool) -> Value {
-        let mut value = json!({"api_version":VERSION,"method":"invoke","request_id":"request","operation":if before {"pre_tool"} else {"post_tool"},"config":{"version":1},"config_revision":"b".repeat(64),"budget_ms":3000,"allowed_effects":[if before {"block"} else {"replace_result"}],"event":{"name":if before {"tool.before"} else {"tool.after"},"agent":{"adapter":"qoder","binding_id":"target","instance_id":"instance"},"session_id":"session","tool":{"name":"Bash","native_name":"Bash","call_id":"call","input":{"command":"git status"},"result":"original output","result_projection":{"text":"original output","status":"success","content_origin":"command_output"}},"native":{}}});
-        if before {
-            value["event"]["tool"]["result"] = Value::Null;
-            value["event"]["tool"]
-                .as_object_mut()
-                .unwrap()
-                .remove("result_projection");
+        let mut value = tool::before(
+            "qoder",
+            "Bash",
+            "call",
+            json!({"command":"git status"}),
+            3000,
+        );
+        if !before {
+            tool::after(&mut value, "original output", "command_output");
         }
         value
     }
@@ -95,18 +100,7 @@ print(json.dumps({'protocol_version':2,'operation':r['operation'],'attribution':
     }
     fn execute(&self, command: &CommandSpec, value: Value) -> aw_exec::Output {
         let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
-        aw_exec::run(
-            command,
-            &serde_json::to_vec(request.as_value()).unwrap(),
-            Limits {
-                input_bytes: 1024 * 1024,
-                stdout_bytes: 1024 * 1024,
-                stderr_bytes: 65536,
-            },
-            Instant::now() + Duration::from_secs(10),
-            &AtomicBool::new(false),
-        )
-        .unwrap()
+        tool::execute(command, &request)
     }
     fn invoke(&self, command: &CommandSpec, value: Value) -> Value {
         let output = self.execute(command, value);
@@ -117,21 +111,6 @@ print(json.dumps({'protocol_version':2,'operation':r['operation'],'attribution':
         );
         serde_json::from_slice(&output.stdout).unwrap()
     }
-}
-
-fn retry_command(reply: &Value) -> Value {
-    assert_eq!(
-        reply["effects"][0]["reason_code"], "tokenless_retry",
-        "{reply}"
-    );
-    serde_json::from_str(
-        reply["effects"][0]["text"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("[tokenless:rewrite] Retry this tool with arguments: ")
-            .unwrap(),
-    )
-    .unwrap()
 }
 
 #[test]
@@ -145,7 +124,7 @@ fn legacy_rtk_arguments_are_accepted_but_never_read_or_executed() {
         vec!["--rtk", missing.to_str().unwrap(), "--rtk-sha256", "stale"],
     ] {
         let command = f.command(&f.path("tokenless"), &extra);
-        let retry = retry_command(&f.invoke(&command, f.request(true)));
+        let retry = tool::retry_arguments(&f.invoke(&command, f.request(true)));
         assert_eq!(
             retry["command"],
             format!("{} rtk git status", f.path("tokenless").display())
@@ -238,7 +217,7 @@ fn exercise_real_linked_rtk(adapter: &str, launcher: Launcher) {
         before["event"]["tool"]["name"] = json!("bash");
         before["event"]["tool"]["native_name"] = json!("Bash");
     }
-    let arguments = retry_command(&f.invoke(&command, before.clone()));
+    let arguments = tool::retry_arguments(&f.invoke(&command, before.clone()));
     let words = shlex::split(arguments["command"].as_str().unwrap()).unwrap();
     let launcher = cli.canonicalize().unwrap();
     assert!(
@@ -273,13 +252,8 @@ fn exercise_real_linked_rtk(adapter: &str, launcher: Launcher) {
     before["event"]["tool"]["input"] = arguments;
     before["event"]["tool"]["call_id"] = json!("new-call");
     assert_eq!(f.invoke(&command, before.clone())["effects"], json!([]));
-    before["operation"] = json!("post_tool");
-    before["allowed_effects"] = json!(["replace_result"]);
-    before["event"]["name"] = json!("tool.after");
     let text = String::from_utf8(output.stdout).unwrap();
-    before["event"]["tool"]["result"] = json!(text);
-    before["event"]["tool"]["result_projection"] =
-        json!({"text": text, "status":"success", "content_origin":"command_output"});
+    tool::after(&mut before, &text, "command_output");
     assert_eq!(f.invoke(&command, before.clone())["effects"], json!([]));
     // Output that PostTool would compress stays as RTK left it, so the empty
     // effects above come from ownership, not from a payload without savings.

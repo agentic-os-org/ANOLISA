@@ -16,7 +16,7 @@ pub(super) fn supported(tool: &Value) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-pub(super) fn reply(request: &Value, result: &Value) -> Result<Value, &'static str> {
+pub(super) fn reply(request: &Value, result: &Value, rewrite: bool) -> Result<Value, &'static str> {
     let original = &request["event"]["tool"]["input"];
     let neutral = json!({"input_digest":request["input_digest"],"effects":[]});
     match result["action"].as_str() {
@@ -28,9 +28,6 @@ pub(super) fn reply(request: &Value, result: &Value) -> Result<Value, &'static s
         Some(action @ ("block_and_suggest" | "replace_arguments"))
             if result["output_optimization"] == "rtk" =>
         {
-            let rewrite = request["allowed_effects"]
-                .as_array()
-                .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_input"));
             if (action == "replace_arguments") != rewrite {
                 return Err("invalid_pretool_result");
             }
