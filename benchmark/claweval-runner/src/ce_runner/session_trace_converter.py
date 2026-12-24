@@ -389,6 +389,67 @@ def derive_response_status(
     return 500 if is_error else 200
 
 
+def _audit_status_buckets(audit_data: dict | None) -> dict[str, list[dict]]:
+    """Group native MCP audit calls that carry an HTTP status by tool name."""
+    buckets: dict[str, list[dict]] = {}
+    if not isinstance(audit_data, dict):
+        return buckets
+    for service_audit in audit_data.values():
+        if not isinstance(service_audit, dict):
+            continue
+        calls = service_audit.get("calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            tool = call.get("tool")
+            status = call.get("status")
+            if not isinstance(tool, str) or not tool:
+                continue
+            if isinstance(status, bool) or not isinstance(status, int):
+                continue
+            if not 100 <= status <= 599:
+                continue
+            buckets.setdefault(tool, []).append(call)
+    return buckets
+
+
+def _response_values_match(dispatch_body: Any, audit_body: Any) -> bool:
+    """Compare JSON text from a session with the parsed audit response."""
+    if isinstance(dispatch_body, str):
+        try:
+            dispatch_body = json.loads(dispatch_body)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    return dispatch_body == audit_body
+
+
+def _apply_audit_statuses(body_events: list[dict], audit_data: dict | None) -> None:
+    """Use native bridge audit status without changing agent-visible text."""
+    buckets = _audit_status_buckets(audit_data)
+    for event in body_events:
+        if event.get("type") != "tool_dispatch":
+            continue
+        candidates = buckets.get(event.get("tool_name"))
+        if not candidates:
+            continue
+        request = event.get("request_body")
+        response = event.get("response_body")
+        match_index = next(
+            (
+                index
+                for index, call in enumerate(candidates)
+                if call.get("request_body") == request
+                and _response_values_match(response, call.get("response_body"))
+            ),
+            None,
+        )
+        if match_index is None:
+            continue
+        event["response_status"] = candidates.pop(match_index)["status"]
+
+
 def _parse_mcporter_call(
     command: str, task_tools: set[str]
 ) -> tuple[str, dict[str, str], bool] | None:
@@ -1079,6 +1140,7 @@ def convert_session_to_trace(
         audit_data = preloaded_audit_data
     else:
         audit_data = fetch_audit_data(task, port_offset=mock_port_offset)
+    _apply_audit_statuses(body_events, audit_data)
     service_audit_urls: dict[str, str] = {}
     for svc in task.get("services") or []:
         if not isinstance(svc, dict):
