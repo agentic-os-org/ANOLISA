@@ -85,6 +85,14 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
     return ";".join(step_models)
 
 
+def _resolved_trace_path(trace_file: Path) -> Path:
+    """Resolve a trace path without leaking an unnamed OS error."""
+    try:
+        return trace_file.resolve()
+    except OSError as exc:
+        raise ExtractionError(f"Cannot resolve trace file {trace_file}: {exc}") from exc
+
+
 def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
     """Yield trace JSON files under <trace_root>/<instance_id>/trace*.json."""
     root = Path(trace_root)
@@ -108,7 +116,7 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
         except OSError as exc:
             raise ExtractionError(f"Cannot scan trace directory {instance_dir}: {exc}") from exc
         for trace_file in traces:
-            key = (instance_dir.name, trace_file.resolve())
+            key = (instance_dir.name, _resolved_trace_path(trace_file))
             if key in seen:
                 continue
             seen.add(key)
@@ -120,7 +128,7 @@ def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, P
     seen: set[tuple[str, Path]] = set()
     for trace_file in sorted(trace_files):
         instance_id = trace_file.absolute().parent.name
-        key = (instance_id, trace_file.resolve())
+        key = (instance_id, _resolved_trace_path(trace_file))
         if key in seen:
             continue
         seen.add(key)
