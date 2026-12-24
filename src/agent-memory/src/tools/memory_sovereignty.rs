@@ -65,14 +65,56 @@ pub fn memory_about(svc: &MemoryService, topic: &str, limit: usize) -> Result<St
 
 // ── memory_forget ───────────────────────────────────────────────
 
+/// Resolve `[memory].agent_scope` for destructive `memory_forget`.
+///
+/// Unlike read-only `memory_search` (which warns and falls back to unscoped
+/// search when `MCP_CLIENT_NAME` is unset), `memory_forget` deletes files on
+/// disk and must fail closed whenever a scoped policy cannot be enforced.
+fn resolve_forget_agent_scope(
+    svc: &MemoryService,
+    client_name: Option<&str>,
+) -> Result<Option<String>> {
+    let config_scope = svc.config.memory.agent_scope.as_str();
+    if config_scope.is_empty() || config_scope == "shared" {
+        return Ok(None);
+    }
+    if !matches!(config_scope, "isolated" | "filter") {
+        return Err(MemoryError::InvalidArgument(format!(
+            "memory.agent_scope={config_scope:?} is not a recognised value \
+             (expected \"shared\", \"isolated\", or \"filter\"); \
+             refusing destructive memory_forget"
+        )));
+    }
+    let agent_id = client_name
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            MemoryError::InvalidArgument(format!(
+                "memory.agent_scope={config_scope:?} requires a non-empty MCP_CLIENT_NAME \
+                 for memory_forget; refusing unscoped deletion"
+            ))
+        })?;
+    Ok(Some(format!("{config_scope}:{agent_id}")))
+}
+
 /// Search and optionally delete memories about a topic.
 pub fn memory_forget(svc: &MemoryService, topic: &str, confirm: bool) -> Result<String> {
+    let client_name = std::env::var("MCP_CLIENT_NAME").ok();
+    memory_forget_with_client(svc, topic, confirm, client_name.as_deref())
+}
+
+fn memory_forget_with_client(
+    svc: &MemoryService,
+    topic: &str,
+    confirm: bool,
+    client_name: Option<&str>,
+) -> Result<String> {
     let index = svc
         .index
         .as_ref()
         .ok_or_else(|| MemoryError::NotImplemented("index required for memory_forget"))?;
 
-    let hits = index.search(topic, 20)?;
+    let scope = resolve_forget_agent_scope(svc, client_name)?;
+    let hits = index.search_scoped(topic, 20, scope.as_deref(), None)?;
 
     // BM25 scores are negative (closer to 0 = better match). We rely on the
     // search engine's own ranking (top-20) rather than a secondary score
@@ -771,5 +813,134 @@ mod tests {
         assert!(is_source_allowed(&svc, "auto-consolidation"));
         assert!(is_source_allowed(&svc, "auto-capture"));
         assert!(is_source_allowed(&svc, "manual-observe"));
+    }
+
+    fn indexed_service_in(dir: &std::path::Path, agent_scope: &str) -> MemoryService {
+        let mut config = crate::config::AppConfig::default();
+        config.global.user_id = "tester".into();
+        config.memory.paths.base_dir = dir.to_string_lossy().to_string();
+        config.memory.session.base_dir = dir.join("sessions").to_string_lossy().to_string();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.git.enabled = false;
+        config.memory.index.enabled = true;
+        config.memory.agent_scope = agent_scope.to_string();
+        MemoryService::new(config).unwrap()
+    }
+
+    fn write_and_index(svc: &MemoryService, rel_path: &str, body: &str, agent_id: Option<&str>) {
+        let written = svc.write(rel_path, body, true).unwrap();
+        let mtime_ms = crate::safe_fs::metadata(svc.mount.root_fd.as_fd(), Path::new(rel_path))
+            .map(|m| crate::index::store::mtime_ms_of(&m))
+            .unwrap_or_else(|_| Utc::now().timestamp_millis());
+        svc.index
+            .as_ref()
+            .unwrap()
+            .reindex_file(rel_path, body, mtime_ms, written, agent_id)
+            .unwrap();
+    }
+
+    #[test]
+    fn memory_forget_isolated_blocks_cross_agent_preview_and_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "isolated");
+
+        write_and_index(
+            &svc,
+            "notes/alpha.md",
+            "alpha secret codename zephyr projectx",
+            Some("alpha"),
+        );
+        write_and_index(
+            &svc,
+            "notes/beta.md",
+            "beta secret codename quasar projectx",
+            Some("beta"),
+        );
+        write_and_index(
+            &svc,
+            "notes/shared.md",
+            "unscoped shared note quasar projectx",
+            None,
+        );
+
+        // Preview and confirm on another agent's unique topic must find nothing
+        // and leave beta's and unscoped files intact.
+        let preview = memory_forget_with_client(&svc, "quasar", false, Some("alpha")).unwrap();
+        assert!(
+            preview.contains("Nothing to forget"),
+            "unexpected preview: {preview}"
+        );
+        let deleted = memory_forget_with_client(&svc, "quasar", true, Some("alpha")).unwrap();
+        assert!(
+            deleted.contains("Nothing to forget"),
+            "unexpected delete: {deleted}"
+        );
+        assert!(svc.read("notes/beta.md").is_ok());
+        assert!(svc.read("notes/shared.md").is_ok());
+
+        // On a shared keyword, isolated alpha only previews/deletes alpha's own note.
+        let own_preview =
+            memory_forget_with_client(&svc, "projectx", false, Some("alpha")).unwrap();
+        assert!(own_preview.contains("notes/alpha.md"));
+        assert!(!own_preview.contains("notes/beta.md"));
+        assert!(!own_preview.contains("notes/shared.md"));
+
+        let own_deleted = memory_forget_with_client(&svc, "projectx", true, Some("alpha")).unwrap();
+        assert!(own_deleted.contains("notes/alpha.md"));
+        assert!(!own_deleted.contains("notes/beta.md"));
+        assert!(!own_deleted.contains("notes/shared.md"));
+        assert!(svc.read("notes/alpha.md").is_err());
+        assert!(svc.read("notes/beta.md").is_ok());
+        assert!(svc.read("notes/shared.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_filter_keeps_other_agent_memories_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "filter");
+
+        write_and_index(&svc, "notes/alpha.md", "filtertoken alpha", Some("alpha"));
+        write_and_index(&svc, "notes/beta.md", "filtertoken beta", Some("beta"));
+        write_and_index(&svc, "notes/unscoped.md", "filtertoken shared", None);
+
+        let res = memory_forget_with_client(&svc, "filtertoken", true, Some("alpha")).unwrap();
+        assert!(res.contains("notes/alpha.md"), "missing alpha: {res}");
+        assert!(res.contains("notes/unscoped.md"), "missing unscoped: {res}");
+        assert!(!res.contains("notes/beta.md"), "leaked/deleted beta: {res}");
+        assert!(svc.read("notes/alpha.md").is_err());
+        assert!(svc.read("notes/unscoped.md").is_err());
+        assert!(svc.read("notes/beta.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_fails_closed_when_scoped_identity_or_config_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc_iso = indexed_service_in(tmp.path(), "isolated");
+        write_and_index(&svc_iso, "notes/beta.md", "secret quasar", Some("beta"));
+
+        for bad_client in [None, Some(""), Some("   "), Some("alpha' OR 1=1--")] {
+            let err = memory_forget_with_client(&svc_iso, "quasar", true, bad_client).unwrap_err();
+            assert!(
+                matches!(err, MemoryError::InvalidArgument(_)),
+                "expected InvalidArgument for client={bad_client:?}, got {err:?}"
+            );
+            assert!(svc_iso.read("notes/beta.md").is_ok());
+        }
+
+        let svc_bad = indexed_service_in(tmp.path(), "strict");
+        let err = memory_forget_with_client(&svc_bad, "quasar", true, Some("alpha")).unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidArgument(_)));
+        assert!(svc_iso.read("notes/beta.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_shared_retains_unscoped_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "shared");
+        write_and_index(&svc, "notes/beta.md", "sharedtopic beta", Some("beta"));
+
+        let res = memory_forget_with_client(&svc, "sharedtopic", true, None).unwrap();
+        assert!(res.contains("notes/beta.md"));
+        assert!(svc.read("notes/beta.md").is_err());
     }
 }
