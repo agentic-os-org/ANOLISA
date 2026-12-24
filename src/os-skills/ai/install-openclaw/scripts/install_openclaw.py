@@ -408,6 +408,10 @@ def strip_provider_prefix(model_id):
     return value.split("/", 1)[1].strip() if "/" in value else value
 
 
+def _has_forbidden_id_chars(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
 def validate_provider_id(value, flag="--provider-id"):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
@@ -422,22 +426,48 @@ def validate_provider_id(value, flag="--provider-id"):
             f"Invalid value for {flag}: provider ID {normalized!r} must not contain '/'. "
             "Pass the provider name only without a model suffix."
         )
+    if _has_forbidden_id_chars(normalized):
+        raise SystemExit(
+            f"Invalid value for {flag}: provider ID {normalized!r} must not contain "
+            "whitespace or control characters."
+        )
     return normalized
 
 
 def validate_model_id(value, flag):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
-    normalized = strip_provider_prefix(value)
-    if not normalized:
-        if "/" in value:
+    stripped = value.strip()
+    if "/" in stripped:
+        prefix, remainder = stripped.split("/", 1)
+        prefix = prefix.strip()
+        normalized = remainder.strip()
+        if not normalized:
             raise SystemExit(
                 f"Invalid value for {flag}: model ID segment is empty after stripping "
                 f"the provider prefix from {value!r}. Pass '<model>' or '<provider>/<model>'."
             )
+        if not prefix:
+            raise SystemExit(
+                f"Invalid value for {flag}: provider prefix before '/' must not be empty "
+                f"in {value!r}. Pass '<model>' or '<provider>/<model>'."
+            )
+        if _has_forbidden_id_chars(prefix):
+            raise SystemExit(
+                f"Invalid value for {flag}: provider prefix {prefix!r} must not contain "
+                "whitespace or control characters."
+            )
+    else:
+        normalized = stripped
+        if not normalized:
+            raise SystemExit(
+                f"Invalid value for {flag}: model ID must not be empty or whitespace-only "
+                f"(got {value!r}). Pass '<model>' or '<provider>/<model>'."
+            )
+    if _has_forbidden_id_chars(normalized):
         raise SystemExit(
-            f"Invalid value for {flag}: model ID must not be empty or whitespace-only "
-            f"(got {value!r}). Pass '<model>' or '<provider>/<model>'."
+            f"Invalid value for {flag}: model ID {normalized!r} must not contain "
+            "whitespace or control characters."
         )
     return normalized
 

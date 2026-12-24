@@ -116,6 +116,41 @@ class OpenClawModelIdValidationTests(unittest.TestCase):
                 self.assertEqual(metadata["model_id"], expected_model)
                 self.assertIn(expected_provider, config["models"]["providers"])
 
+    def test_rejects_control_characters_whitespace_and_empty_prefix_in_ids(self) -> None:
+        for bad_provider in ("my provider", "bailian\nfoo", "bailian\rbar", "bailian\t1", "bailian\x00x", "\x1bbailian"):
+            with self.subTest(flag="--provider-id", value=bad_provider):
+                args = _make_args(self.installer, "--provider-id", bad_provider)
+                with self.assertRaises(SystemExit) as ctx:
+                    self.installer.build_config(args)
+                self.assertIn("--provider-id", str(ctx.exception))
+                self.assertIn("whitespace or control characters", str(ctx.exception))
+
+        for flag in ("--model-id", "--extra-model"):
+            for bad_model in (
+                "qwen 3.6",
+                "qwen\t3.6",
+                "qwen\n3.6",
+                "qwen\r3.6",
+                "qwen\x003.6",
+                "qwen\x7f3.6",
+                "bailian\nfoo/qwen3.6-plus",
+                "my provider/qwen3.6-plus",
+            ):
+                with self.subTest(flag=flag, value=bad_model):
+                    args = _make_args(self.installer, flag, bad_model)
+                    with self.assertRaises(SystemExit) as ctx:
+                        self.installer.build_config(args)
+                    self.assertIn(flag, str(ctx.exception))
+                    self.assertIn("whitespace or control characters", str(ctx.exception))
+
+            for empty_prefix in ("/qwen3.6-plus", "  / qwen3.6-plus"):
+                with self.subTest(flag=flag, value=empty_prefix):
+                    args = _make_args(self.installer, flag, empty_prefix)
+                    with self.assertRaises(SystemExit) as ctx:
+                        self.installer.build_config(args)
+                    self.assertIn(flag, str(ctx.exception))
+                    self.assertIn("provider prefix before '/' must not be empty", str(ctx.exception))
+
     def test_cli_rejects_malformed_ids_without_modifying_existing_config(self) -> None:
         with tempfile.TemporaryDirectory(prefix="openclaw-model-ids-") as tmp:
             config_path = Path(tmp) / "openclaw.json"
