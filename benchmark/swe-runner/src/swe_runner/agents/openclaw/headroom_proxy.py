@@ -160,7 +160,7 @@ def resolve_proxy_url(config_path: Path) -> str | None:
         return None
     try:
         config = json.loads(config_path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(config, dict):
         return None
@@ -217,7 +217,7 @@ def fetch_proxy_counters(proxy_url: str) -> dict[str, object]:
             if isinstance(status, int) and not isinstance(status, bool) and not (200 <= status < 300):
                 snapshot["error"] = f"HTTPError: HTTP {status}"
                 return snapshot
-            payload = json.loads(response.read().decode("utf-8"))
+            payload = json.loads(response.read().decode("utf-8-sig"))
     except (http.client.HTTPException, OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
         snapshot["error"] = f"{type(exc).__name__}: {exc}"
         return snapshot

@@ -84,7 +84,7 @@ def _strip_ansi(text: str) -> str:
 
 def _extract_exec_command(arguments: object) -> str | None:
     if isinstance(arguments, str):
-        stripped = arguments.strip()
+        stripped = arguments.strip().lstrip("\ufeff")
         if not stripped:
             return None
         try:
