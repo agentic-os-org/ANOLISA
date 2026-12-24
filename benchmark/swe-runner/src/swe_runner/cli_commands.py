@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 RUN_OUTPUT_SUBDIR = "run"
 EVALUATE_OUTPUT_SUBDIR = "evaluate"
 ANALYZE_TRACES_OUTPUT_SUBDIR = "analyze-traces"
+MODEL_SUMMARY_FILENAME = "trace_model_summary.csv"
 
 
 class CommandUsageError(ValueError):
@@ -76,7 +77,7 @@ class TraceAnalysisCommandResult:
     @property
     def model_summary_csv(self) -> Path:
         """Model budget report alongside the per-instance summary."""
-        return self.summary_csv.with_name("trace_model_summary.csv")
+        return self.summary_csv.with_name(MODEL_SUMMARY_FILENAME)
 
 
 def command_output_dir(output_root: Path, command_name: str) -> Path:
@@ -400,6 +401,7 @@ def build_trace_analysis_preview(
             "detail_dir": str(analyze_output / "trace_details"),
             "summary_csv": str(analyze_output / "trace_summary.csv"),
             "trace_metrics_csv": str(analyze_output / "trace_metrics" / "trace_metrics.csv"),
+            "model_summary_csv": str(analyze_output / MODEL_SUMMARY_FILENAME),
         },
         "collection_plan": {
             "should_collect": plan.should_collect,

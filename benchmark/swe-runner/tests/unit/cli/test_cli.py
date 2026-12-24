@@ -14,6 +14,7 @@
 
 import csv
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -585,6 +586,7 @@ def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effect
         "detail_dir": str(output / "analyze-traces" / "trace_details"),
         "summary_csv": str(output / "analyze-traces" / "trace_summary.csv"),
         "trace_metrics_csv": str(output / "analyze-traces" / "trace_metrics" / "trace_metrics.csv"),
+        "model_summary_csv": str(output / "analyze-traces" / "trace_model_summary.csv"),
     }
     assert preview["collection_plan"] == {
         "should_collect": False,
@@ -597,6 +599,30 @@ def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effect
         "source_name": None,
     }
     assert not (output / "analyze-traces").exists()
+
+
+@pytest.mark.parametrize("name", ["run[small]", "case[/bold]", "run:rocket:1"])
+def test_analyze_traces_prints_literal_planned_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    if ":" in name and sys.platform == "win32":
+        pytest.skip("colons are not valid in Windows directory names")
+    monkeypatch.chdir(tmp_path)
+    case = Path("traces/case")
+    case.mkdir(parents=True)
+    (case / "trace1.json").write_text('{"model":"demo","total_input_tokens":9}', encoding="utf-8")
+    args = ["analyze-traces", "--trace-root", "traces", "--output", name]
+
+    preview = runner.invoke(app, [*args, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert not Path(name).exists()
+    planned = json.loads(preview.output)["planned_report_paths"]
+
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    for path in planned.values():
+        assert Path(path).exists()
+        assert path in result.output.replace("\n", "")
 
 
 def test_analyze_traces_dry_run_emits_plain_json_when_color_is_forced() -> None:
