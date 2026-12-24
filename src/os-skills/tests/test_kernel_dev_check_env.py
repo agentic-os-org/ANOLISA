@@ -59,7 +59,7 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         setup_build_entry,
         *,
         unprivileged: bool = False,
-        missing: str | None = None,
+        missing: str | tuple[str, ...] | None = None,
         gcc_body: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         run_kwargs: dict = {}
@@ -82,11 +82,11 @@ class TestCheckEnvBuildDir(unittest.TestCase):
             )
             rpm_body = "#!/bin/sh\necho 1.0.0\nexit 0\n"
             if missing is not None:
-                rpm_body = (
-                    "#!/bin/sh\n"
-                    f'[ "$2" = "{missing}" ] && exit 1\n'
-                    "echo 1.0.0\nexit 0\n"
+                missing_names = (missing,) if isinstance(missing, str) else tuple(missing)
+                checks = "".join(
+                    f'[ "$2" = "{name}" ] && exit 1\n' for name in missing_names
                 )
+                rpm_body = "#!/bin/sh\n" + checks + "echo 1.0.0\nexit 0\n"
             _write_exe(fake_bin / "rpm", rpm_body)
             _write_exe(
                 fake_bin / "gcc",
@@ -241,6 +241,91 @@ class TestCheckEnvBuildDir(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertIn(f"{missing} (missing)", proc.stdout)
                 self.assertNotIn("All dependencies are installed!", proc.stdout)
+
+    @staticmethod
+    def _install_lines(output: str) -> list[str]:
+        return [
+            line.strip()
+            for line in output.splitlines()
+            if line.strip().startswith("sudo ")
+        ]
+
+    def test_missing_kernel_devel_and_build_dir_lists_package_once(self) -> None:
+        proc = self._run_check_env(
+            lambda _root, _build: None, missing=f"kernel-devel-{KERNEL_VER}"
+        )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(
+            self._install_lines(proc.stdout),
+            [f"sudo yum install -y kernel-devel-{KERNEL_VER}"],
+            output,
+        )
+        self.assertIn("the build directory", proc.stdout)
+        self.assertIn(
+            f"(created by installing kernel-devel-{KERNEL_VER})", proc.stdout
+        )
+
+    def test_installed_kernel_devel_with_missing_build_dir_suggests_package_once(self) -> None:
+        proc = self._run_check_env(lambda _root, _build: None)
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(
+            self._install_lines(proc.stdout),
+            [f"sudo yum install -y kernel-devel-{KERNEL_VER}"],
+            output,
+        )
+
+    def test_missing_kernel_devel_with_existing_build_dir_lists_package_once(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(valid_build, missing=f"kernel-devel-{KERNEL_VER}")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(
+            self._install_lines(proc.stdout),
+            [f"sudo yum install -y kernel-devel-{KERNEL_VER}"],
+            output,
+        )
+
+    def test_missing_other_package_and_build_dir_keep_separate_commands(self) -> None:
+        proc = self._run_check_env(lambda _root, _build: None, missing="gcc")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(
+            self._install_lines(proc.stdout),
+            [
+                "sudo yum install -y gcc",
+                f"sudo yum install -y kernel-devel-{KERNEL_VER}",
+            ],
+            output,
+        )
+
+    def test_missing_kernel_devel_and_other_package_lists_each_once(self) -> None:
+        proc = self._run_check_env(
+            lambda _root, _build: None,
+            missing=("gcc", f"kernel-devel-{KERNEL_VER}"),
+        )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(
+            self._install_lines(proc.stdout),
+            [f"sudo yum install -y gcc kernel-devel-{KERNEL_VER}"],
+            output,
+        )
+
+    def test_healthy_host_has_no_install_hint(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(valid_build)
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn("All dependencies are installed!", proc.stdout)
+        self.assertEqual(self._install_lines(proc.stdout), [], output)
 
     def test_failing_gcc_version_probe_fails_check(self) -> None:
         def valid_build(_root: Path, build: Path) -> None:

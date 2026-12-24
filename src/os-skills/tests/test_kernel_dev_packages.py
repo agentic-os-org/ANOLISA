@@ -205,6 +205,68 @@ esac""",
         self.assertIn(f"sudo apt-get install -y linux-headers-{KERNEL}", proc.stdout)
         self.assertNotIn("kernel-build-dir", proc.stdout)
 
+    @staticmethod
+    def _install_lines(output: str) -> list[str]:
+        return [
+            line.strip()
+            for line in output.splitlines()
+            if line.strip().startswith("sudo ")
+        ]
+
+    def test_debian_missing_headers_and_build_dir_lists_package_once(self) -> None:
+        self.stub(
+            "dpkg-query",
+            'case "$3" in linux-headers-*) exit 1 ;; esac; echo "all ok installed"',
+        )
+        shutil.rmtree(self.root / "modules" / KERNEL / "build")
+        proc = self.run_script("check-env.sh")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(
+            self._install_lines(proc.stdout),
+            [f"sudo apt-get install -y linux-headers-{KERNEL}"],
+            output,
+        )
+        self.assertIn("the build directory", proc.stdout)
+
+    def test_debian_installed_headers_with_missing_build_dir_suggests_package_once(self) -> None:
+        self.stub("dpkg-query", "echo 'all ok installed'")
+        shutil.rmtree(self.root / "modules" / KERNEL / "build")
+        proc = self.run_script("check-env.sh")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(
+            self._install_lines(proc.stdout),
+            [f"sudo apt-get install -y linux-headers-{KERNEL}"],
+            output,
+        )
+
+    def test_debian_missing_other_package_and_build_dir_keep_separate_commands(self) -> None:
+        self.stub(
+            "dpkg-query",
+            'case "$3" in gcc) exit 1 ;; esac; echo "all ok installed"',
+        )
+        shutil.rmtree(self.root / "modules" / KERNEL / "build")
+        proc = self.run_script("check-env.sh")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(
+            self._install_lines(proc.stdout),
+            [
+                "sudo apt-get install -y gcc",
+                f"sudo apt-get install -y linux-headers-{KERNEL}",
+            ],
+            output,
+        )
+
+    def test_debian_healthy_host_has_no_install_hint(self) -> None:
+        self.stub("dpkg-query", "echo 'all ok installed'")
+        proc = self.run_script("check-env.sh")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn("All dependencies are installed!", proc.stdout)
+        self.assertEqual(self._install_lines(proc.stdout), [], output)
+
     def test_debian_install(self) -> None:
         for tool in ("apt-get", "dnf", "yum"):
             self.stub(tool, MANAGER)
