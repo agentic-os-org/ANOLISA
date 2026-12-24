@@ -1,4 +1,4 @@
-//! Exercise the full automatic deployment flow up to the pending client contract.
+//! Automatic group dispatch with a recording client and a scripted enforcer socket.
 use super::*;
 use asc_policy_translator_agentsight::{AgentSightBindingPlan, AgentSightScopePlan};
 use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource, policy::PreparedPolicy};
@@ -89,7 +89,10 @@ fn cedar(text: &str) -> PolicySource {
     })
 }
 
-fn grouped(db: &Arc<SqlitePolicyRepository>, recorder: &Arc<Recorder>) -> BindingReconciler {
+fn grouped(
+    db: &Arc<SqlitePolicyRepository>,
+    recorder: &Arc<impl TargetDeploymentClient + 'static>,
+) -> BindingReconciler {
     reconciler(db, recorder).with_cgroup_planner(|group, sources| {
         (
             CGROUP_ROUTE.into(),
@@ -535,4 +538,138 @@ fn a_full_legacy_ledger_can_register_the_replacement_and_reopen() {
     );
     drop(raw);
     assert!(SqlitePolicyRepository::open(&path).is_err());
+}
+
+// Echo the complete authorization back to the real Session client. Keep the last
+// version after the SQLite group is deleted, just as the enforcer does.
+fn session_socket(listener: &std::os::unix::net::UnixListener) -> Vec<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut changes = Vec::<Value>::new();
+    for stream in listener.incoming() {
+        let mut stream = stream.unwrap();
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let op = &req["command"]["params"]["operation"];
+        let p = &op["params"];
+        let success = |response: &str, data: &Value| json!({"Ok":{"response":"cgroup","data":{"response":response,"data":data}}});
+        let session = |response: &str, data: &Value| {
+            success("session", &json!({"response":response,"data":data}))
+        };
+        let result = match op["command"].as_str().unwrap() {
+            "register_observed_cgroup_target" => {
+                let mut target = p.clone();
+                target["registration_id"] = json!("90000000-0000-4000-8000-000000000001");
+                target["include_descendants"] = json!(true);
+                target["file_view_generation"] = json!(1);
+                success("registered", &target)
+            }
+            "session" => match p["command"].as_str().unwrap() {
+                "get" => changes.last().map_or_else(
+                    || json!({"Err":{"code":"not_found","message":"fixture"}}),
+                    |s| session("policy", s),
+                ),
+                "list" => session("policies", &json!(changes.last().as_slice())),
+                "apply" => {
+                    let request = &p["params"];
+                    assert_eq!(request["session_key"], "A");
+                    assert_eq!(request["expected_version"], changes.len());
+                    assert_eq!(request["security_version"], changes.len() + 1);
+                    assert!(request.get("grants").is_none());
+                    let status = json!({"request":request,"state":"enforced","policy_committed":true,
+                        "coverage_ready":true,"deadline_ns":null,"gaps":[]});
+                    let reply = session("policy", &status);
+                    changes.push(status);
+                    reply
+                }
+                command => panic!("unexpected Session operation {command}"),
+            },
+            command => panic!("unexpected operation {command}"),
+        };
+        writeln!(
+            stream,
+            "{}",
+            json!({"protocol_version":5,"request_id":req["request_id"],"result":result})
+        )
+        .unwrap();
+    }
+    changes
+}
+
+#[test]
+fn session_group_drives_deny_replacement_clear_and_recreation_over_uds() {
+    use asc_agentsight_client::{CgroupClient, CgroupRegistration};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = private_dir();
+    let socket = dir.path().join("session.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || session_socket(&listener));
+    let client = Arc::new(CgroupClient::new(&socket, |_| {
+        Ok(Some(CgroupRegistration::Observed { root_level: 4 }))
+    }));
+    let db = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+    let pap = cgroup_pap(&db, POD_UID);
+    let instance = container_instance(POD_UID, 'a');
+    let reconcile = |id: &ResourceId| {
+        let result = grouped(&db, &client)
+            .reconcile(id, &mut AttemptSchedule::default())
+            .unwrap();
+        assert_eq!(result, asc_pcp::Disposition::Completed);
+    };
+    let discover = || {
+        pap.recover_scopes().unwrap();
+        let scope = pap.list_scopes(1, 0).unwrap().items.pop().unwrap().scope_id;
+        db.sync_cgroup_instance(
+            &scope,
+            Some(&instance),
+            db.automatic_scope_generation(&scope).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = pap.create_policy("first", &cedar(P2)).unwrap();
+    let other = pap
+        .create_policy("other", &cedar(&P2.replace("token.txt", "other.txt")))
+        .unwrap();
+    let bindings = discover();
+    assert_eq!(bindings.len(), 2);
+    reconcile(&bindings[0].spec.binding_id);
+    for source in [other, first] {
+        let id = &bindings
+            .iter()
+            .find(|i| i.spec.policy.policy_id == source.policy_id)
+            .unwrap()
+            .spec
+            .binding_id;
+        pap.delete_policy_revision(&source.policy_id, source.revision)
+            .unwrap();
+        pap.sweep_deleting_scopes().unwrap();
+        reconcile(id);
+        assert_eq!(db.get_binding(id), Err(PapError::NotFound));
+    }
+    pap.create_policy("again", &cedar(P2)).unwrap();
+    reconcile(&discover()[0].spec.binding_id);
+    drop(UnixStream::connect(socket).unwrap());
+    let changes = server.join().unwrap();
+    assert_eq!(changes.len(), 4);
+    for (s, count) in changes.iter().zip([2, 1, 0, 1]) {
+        let request = &s["request"];
+        assert_eq!(
+            request["authorization_id"],
+            changes[0]["request"]["authorization_id"]
+        );
+        if count == 0 {
+            assert!(request.get("file_protection_policy").is_none());
+        } else {
+            assert_eq!(
+                request["file_protection_policy"]["targets"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count
+            );
+        }
+    }
 }

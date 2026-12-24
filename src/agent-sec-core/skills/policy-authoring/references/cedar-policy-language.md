@@ -109,7 +109,7 @@ resource.path == "/a\\b"    // 反斜杠
 `SecCore::Cgroup` 仅用于文件读写防护部署。下游自动部署规则可在精确选择
 `cgroupId` 或 Kubernetes 容器的同一 `when` 正向合取中增加
 `principal has sessionId && principal.sessionId == "A"`。ID 区分大小写，最长 256 个 UTF-8 字节，不能全为空白或含控制字符。
-省略会话条件时规则覆盖整个 cgroup。ActPlane 会话接口尚未接入，生产客户端拒绝会话计划。
+省略会话条件时规则覆盖整个 cgroup。会话下发仅支持通过内核观测核验的 Kubernetes memory v1 容器，依赖兼容的 ActPlane 和 Runtime。
 本 Skill 仍只生成裸 `principal`，会话隔离要求应列入 unresolved，不能省略条件后交付。
 
 只有使用

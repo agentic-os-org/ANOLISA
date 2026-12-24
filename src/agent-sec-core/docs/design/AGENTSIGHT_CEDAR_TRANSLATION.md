@@ -32,10 +32,13 @@ and `AgentSightClientFactory`, so both sources use the same deployment lifecycle
 | Prepared request | `agentsight.enforcement.apply.v2` for HTTP. `agentsight.cgroup.apply.v2` keeps the file payload and binds the selected mode to the container reference for replay. |
 
 Session plans carry `scope.kind = "session"`, the verified instance and
-`scope.sessionId`. Until ActPlane supports this integration, the production
-[cgroup client](../../v2/crates/asc-agentsight-client/src/client/cgroup.rs)
-returns `AGENTSIGHT_SESSION_UNSUPPORTED` before registration or enforcer I/O.
-It never falls back to a whole-cgroup plan.
+`scope.sessionId`. The [Session client](../../v2/crates/asc-agentsight-client/src/client/cgroup/session.rs)
+uses the [single-Runtime deny protocol](https://github.com/Daydreamer-Li/anolisa/blob/fbab8da2a91924960e34184bb71f70869271f83c/src/agentsight/docs/design/session-file-guard-integration_zh.md)
+on observed Kubernetes memory-v1 cgroups. It passes the unchanged ID as
+`session_key` and sends the complete file policy without `grants`. Removing
+the last source sends a higher version without `file_protection_policy`.
+This clears Session restrictions while preserving baseline rules and allows
+later replacement. Unsupported targets never fall back to the whole cgroup.
 
 Structured file policies use payload version 1. Native authoring keeps
 `specVersion: "0.1"`, and Cedar stays at revision 3. The policy database

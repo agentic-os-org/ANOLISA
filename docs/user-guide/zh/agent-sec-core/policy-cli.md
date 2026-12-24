@@ -808,7 +808,8 @@ when { principal has kubernetes && principal.kubernetes.containerName == "agent"
 删除 Policy 只重算受影响的计划，最后一个来源移除后撤销对应部署。
 如果同一路径的类型或排除项不一致，或合并后超过 64 个目标，先调整规则再重试。
 需要生成会话级 Binding 时，在同一条 `when` 中加上 `principal has sessionId && principal.sessionId == "A"`。
-ID 区分大小写，最长 256 个 UTF-8 字节。生产客户端对会话计划返回 `AGENTSIGHT_SESSION_UNSUPPORTED`，当前还不能依靠它实现运行时隔离。
+使用 Runtime 提供的原始 ID，区分大小写，最长 256 个 UTF-8 字节。会话下发要求通过内核观测核验的 Kubernetes memory v1 容器和兼容的 ActPlane 会话执行端。
+删除最后一条会话规则会清空会话限制，保留容器规则。按当前候选协议，从未收到策略的会话无法访问受管目录。
 创建成功后，核对当前容器实例和策略修订对应的 Binding 是否为 `READY`。
 详见[部署条件与限制](../../../../src/agent-sec-core/v2/README.md#cgroup-file-policies)。
 

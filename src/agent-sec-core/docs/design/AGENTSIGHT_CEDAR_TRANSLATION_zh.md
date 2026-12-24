@@ -25,8 +25,11 @@ AgentSecCore 将 Cedar 的文件删除、普通写入和文件禁读限制翻译
 | 准备后的请求 | HTTP 使用 `agentsight.enforcement.apply.v2`。容器使用 `agentsight.cgroup.apply.v2`，保存文件策略，并在目标引用中记录覆盖模式供重放校验。 |
 
 会话计划携带 `scope.kind = "session"`、已核验的实例和 `scope.sessionId`。
-ActPlane 会话接口尚未接入。[生产 cgroup 客户端](../../v2/crates/asc-agentsight-client/src/client/cgroup.rs)
-在登记目标或联系 enforcer 前返回 `AGENTSIGHT_SESSION_UNSUPPORTED`，禁止降级为整个 cgroup 的计划。
+[会话客户端](../../v2/crates/asc-agentsight-client/src/client/cgroup/session.rs)
+在通过内核观测核验的 Kubernetes memory v1 cgroup 上使用[单 Runtime 禁止策略协议](https://github.com/Daydreamer-Li/anolisa/blob/fbab8da2a91924960e34184bb71f70869271f83c/src/agentsight/docs/design/session-file-guard-integration_zh.md)。
+客户端将 ID 原样作为 `session_key`，下发完整文件策略，省略 `grants`。最后一份来源移除时，
+客户端用更高版本提交省略 `file_protection_policy` 的请求。该操作只清空会话限制，
+保留容器基线，允许后续重新下发。目标不受支持时禁止降级为整个 cgroup 的规则。
 
 结构化文件策略使用版本 1 的文件防护载荷。原生策略沿用 `specVersion: "0.1"`，Cedar 沿用修订版 3。
 策略数据库的 SQLite schema 升至版本 6，保存会话 ID 和共享部署记录。
