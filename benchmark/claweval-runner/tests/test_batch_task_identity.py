@@ -86,7 +86,7 @@ def test_different_yaml_paths_cannot_share_task_id(
     ("first_id", "second_id"),
     [
         ("T001", "t001"),
-        ("T002", " T002 "),
+        ("T002_Demo", "t002_demo"),
     ],
 )
 def test_task_ids_with_same_worker_identity_are_rejected_before_gateway(

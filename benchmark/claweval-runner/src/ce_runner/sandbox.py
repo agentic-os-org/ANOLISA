@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Callable
 import httpx
 
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
-from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log
+from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task_id
 
 if TYPE_CHECKING:
     from claw_eval.models.task import TaskDefinition
@@ -476,7 +476,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
     from claw_eval.runner.sandbox_runner import SandboxRunner
 
     task_def = TaskDefinition.from_yaml(task_yaml)
-    task_id = task_def.task_id
+    task_id = validate_task_id(task_def.task_id)
     raw_task_data = load_task_yaml(task_yaml)
     task_data = raw_task_data if isinstance(raw_task_data, dict) else {}
 
@@ -648,6 +648,7 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
     When provided, the converter reads this file instead of fetching live
     mock services, preventing cross-trial audit contamination.
     """
+    task_id = validate_task_id(task_id)
     from .infra import cleanup_session
     from .pipeline import phase_convert, phase_grade
     result = {

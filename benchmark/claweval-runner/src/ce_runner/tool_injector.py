@@ -65,7 +65,8 @@ from ._common import (OPENCLAW_CONFIG, _PYTHON, _agent_sessions_dir,
                        atomic_write_config, init_config_defaults,
                        load_config_for_update,
                        load_task_yaml, log,
-                       mock_mcp_name, sandbox_mcp_name, task_agent_id)
+                       mock_mcp_name, sandbox_mcp_name, task_agent_id,
+                       validate_task_id)
 from .skill_generator import cleanup_task_skill
 
 # Fixed sandbox tool names (from mcp_sandbox_tools.py)
@@ -308,7 +309,7 @@ class ToolInjector:
         raw_task_id = task.get("task_id")
         if not isinstance(raw_task_id, str) or not raw_task_id.strip():
             raise ValueError(f"Task YAML missing non-empty task_id: {task_yaml}")
-        task_id = raw_task_id.strip()
+        task_id = validate_task_id(raw_task_id)
         abs_task_yaml = os.path.abspath(task_yaml)
         agent_id = task_agent_id(task_id)
         mcp_name = mock_mcp_name(task_id)
@@ -502,7 +503,7 @@ class ToolInjector:
             raw_task_id = task.get("task_id")
             if not isinstance(raw_task_id, str) or not raw_task_id.strip():
                 raise ValueError(f"Task YAML missing non-empty task_id: {task_yaml}")
-            task_id = raw_task_id.strip()
+            task_id = validate_task_id(raw_task_id)
             if task_id in seen_task_ids:
                 raise ValueError(f"Duplicate task_id in parallel setup: {task_id}")
             seen_task_ids.add(task_id)

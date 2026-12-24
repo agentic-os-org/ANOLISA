@@ -27,7 +27,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from ._common import task_agent_id
+from ._common import task_agent_id, validate_task_id
 
 _DEFAULT_OPENCLAW_DIR = Path.home() / ".openclaw"
 _OPENCLAW_DIR = _DEFAULT_OPENCLAW_DIR
@@ -46,16 +46,9 @@ def _normalize_path_arg(value: str | Path | None) -> Path | None:
 
 def _is_safe_task_id(task_id: object) -> bool:
     """Return True when *task_id* is a single-segment, non-traversing task ID."""
-    if not isinstance(task_id, str):
-        return False
-    if (
-        not task_id.strip()
-        or task_id in {".", ".."}
-        or "/" in task_id
-        or "\\" in task_id
-        or "\x00" in task_id
-        or ".." in task_id
-    ):
+    try:
+        validate_task_id(task_id)
+    except ValueError:
         return False
     return True
 
@@ -120,7 +113,8 @@ def cleanup_task_skill(
     """Remove any leftover TOOLS.md and mcporter config from previous runs."""
     if not _is_safe_task_id(task_id):
         return
-    agent_id = task_agent_id(task_id)
+    safe_task_id = validate_task_id(task_id)
+    agent_id = task_agent_id(safe_task_id)
     explicit_dir = _normalize_path_arg(openclaw_dir)
     explicit_cfg = _normalize_path_arg(config_path)
     state_dir = resolve_openclaw_dir(
@@ -137,7 +131,7 @@ def cleanup_task_skill(
         else state_dir / "mcporter"
     )
 
-    mcporter = mcporter_dir / f"claw-eval-{task_id.lower()}.json"
+    mcporter = mcporter_dir / f"claw-eval-{safe_task_id.lower()}.json"
     _safe_unlink_file(mcporter, mcporter_dir)
 
     workspace = state_dir / f"workspace-{agent_id.lower()}"

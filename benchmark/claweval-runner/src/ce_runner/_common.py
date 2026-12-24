@@ -118,13 +118,56 @@ RESET_PATHS = {
 }
 
 
+def validate_task_id(task_id: object) -> str:
+    """Validate a single-segment, path-safe task ID without surrounding whitespace.
+
+    Rejects non-strings, blank values, leading/trailing whitespace, control
+    characters, path separators, drive/colon prefixes, and leading dots
+    (``"."``, ``".."``, ``".hidden"``) so task-derived agent workspaces,
+    batch metadata, grader lookups, and trace/snapshot filenames share one
+    exact identity and stay within their expected directories.
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("expected a nonempty string task_id")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in task_id):
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: control characters are not allowed"
+        )
+    if task_id != task_id.strip():
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: leading or trailing whitespace is not allowed"
+        )
+    if "/" in task_id or "\\" in task_id:
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: path separators are not allowed"
+        )
+    win_path = PureWindowsPath(task_id)
+    posix_path = PurePosixPath(task_id)
+    if (
+        task_id.startswith(".")
+        or ":" in task_id
+        or win_path.drive
+        or win_path.root
+        or win_path.is_absolute()
+        or posix_path.root
+        or posix_path.is_absolute()
+        or len(posix_path.parts) != 1
+        or len(win_path.parts) != 1
+    ):
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: must be a single path-safe identifier"
+        )
+    return task_id
+
+
 def task_agent_id(task_id: str) -> str:
     """Return the openclaw agent ID for a claw-eval task.
 
     openclaw normalises agent IDs to lowercase internally, so we return
     lowercase directly to avoid duplicate entries in the config.
     """
-    return f"claweval-{task_id}".lower()
+    safe_task_id = validate_task_id(task_id)
+    return f"claweval-{safe_task_id}".lower()
 
 
 def _agent_sessions_dir(agent_id: str) -> str:
