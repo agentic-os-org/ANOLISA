@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 class RunSession:
-    """Encapsulates the full run lifecycle: env check → agent → dataset → batch → metadata."""
+    """Encapsulates the full run lifecycle: agent → env check → dataset → batch → metadata."""
 
     def __init__(self, settings: Settings, *, redo: bool = False, retry_failed: bool = False) -> None:
         if redo and retry_failed:
@@ -48,19 +48,19 @@ class RunSession:
         """Execute the run session and return an aggregated report.
 
         Raises:
-            AgentEnvironmentError: if the agent environment check fails.
             KeyError: if the agent name is not recognized.
+            AgentEnvironmentError: if the agent environment check fails.
         """
         from swe_runner.run.io.report import RunReport
 
         agent_name = self._settings.agent.name
         output_dir = self._settings.output.output_dir
 
-        logger.info("SESSION_ENV_CHECK agent=%s output_dir=%s", agent_name, output_dir)
-        check_agent_environment(agent_name, disk_path=output_dir)
-
         logger.info("SESSION_AGENT_RESOLVE agent=%s", agent_name)
         agent_instance = get_agent(agent_name)
+
+        logger.info("SESSION_ENV_CHECK agent=%s output_dir=%s", agent_name, output_dir)
+        check_agent_environment(agent_name, disk_path=output_dir)
 
         instances = load_dataset(self._settings.dataset)
         logger.info("SESSION_DATASET_READY instances=%s agent=%s", len(instances), agent_name)

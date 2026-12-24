@@ -131,12 +131,13 @@ swe-runner
 
 `run` 是主流程命令。它会：
 
-1. 检查 Docker、磁盘空间和目标 agent 可执行文件。
-2. 加载数据集并应用过滤条件。
-3. 为每个实例准备工作区。
-4. 调用对应 agent adapter。
-5. 从工作区提取 git diff 作为 `model_patch`。
-6. 写入 per-instance result、`preds.json`、input manifest 和 run metadata。
+1. 先校验 `--agent` 名称与 CLI 参数，通过后再初始化日志和环境检查。
+2. 检查 Docker、磁盘空间和目标 agent 可执行文件。
+3. 加载数据集并应用过滤条件。
+4. 为每个实例准备工作区。
+5. 调用对应 agent adapter。
+6. 从工作区提取 git diff 作为 `model_patch`。
+7. 写入 per-instance result、`preds.json`、input manifest 和 run metadata。
 
 ### 数据集
 
@@ -329,7 +330,7 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
-| `--agent, -a` | 必填 | agent 名称：`cosh` 或 `openclaw` |
+| `--agent, -a` | 必填 | 已注册的 agent 名称：`cosh` 或 `openclaw`；未知名称会在创建日志和环境检查前报错 |
 | `--subset, -s` | `lite` | 数据集别名或 HuggingFace dataset path |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，run 结果写入其 `run/` 子目录 |
