@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.1
+
+### Fixes
+- Retain multiline SSE frames split across reads, report invalid stored token JSON, and honor collector stop signals before scanning and at zero interval.
+- Preserve request evidence in long causal steps. Recognize ChatML tool replies and role aliases, and count developer prompt tokens.
+- Keep embedded trajectory reference IDs distinct and use the latest Hermes activity timestamp.
+- Preserve cache-only usage in batch ATIF exports and group latency results case-insensitively, matching the database collation.
+- Resolve duplicate static SSL read candidates and reject non-decimal epoch values in Dashboard URL filters.
+- Validate capture and fault-report totals and h2load counts, count timestamped resource samples, and align repeated A/B sample times.
+- Skip the enforcer when the kernel release contains only whitespace, and fix make fragment resolution in checkout paths containing spaces.
+
 ## 0.19.0
 
 ### Deployment
