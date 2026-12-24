@@ -149,6 +149,9 @@ wait_for_mount_state() {
 	return 1
 }
 
+info "运行 bundled skill 回归测试"
+python3 -m unittest discover -s "$REPO_ROOT/tests" -p 'test_compare_skill_sources.py'
+
 if ! command -v fusermount3 >/dev/null 2>&1; then
 	info "fusermount3 不存在，跳过端到端挂载测试"
 	exit 0

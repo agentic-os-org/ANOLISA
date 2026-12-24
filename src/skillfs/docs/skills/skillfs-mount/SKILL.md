@@ -146,6 +146,44 @@ tail -f "$HOME/.openclaw/skillfs-${skillfs_pid}.log"
 
 ---
 
+### 对比当前配置与运行中挂载的选源（只读）
+
+在 Linux 上使用 `--managed` 挂载了包含多个来源或至少一个 `[[packages]]` 的配置时，
+如果修改了 `mount.toml`、包版本或 views 文件，需要确认当前配置和运行中的 worker
+各自选中了哪个副本，可以使用随 skill 提供的只读脚本：
+
+```bash
+# 对比当前配置和运行中挂载的选源与默认目录可见性
+python3 <skill_dir>/scripts/compare_skill_sources.py \
+  --config /path/to/skillfs-mount.toml --skill review
+
+# 输出机器可读 JSON
+python3 <skill_dir>/scripts/compare_skill_sources.py \
+  --config /path/to/skillfs-mount.toml --skill review --format json
+```
+
+`--skill` 必须填写精确的 skill **目录名**（不是 frontmatter 名称）。如果 `skillfs`
+不在 `PATH` 中，用 `--skillfs /path/to/skillfs` 指定构建。脚本使用配置查询报告中的
+`mountpoint` 发起运行查询，对比两份 schema version 1 JSON 报告，输出配置侧和 worker
+侧的选中副本（来源、包 ID、版本（如有）、`SKILL.md` 路径）、是否出现在默认
+`/skills` 列表中，以及建议的下一步。脚本只调用 `skillfs explain`，不会挂载、停止、
+重挂载或修改任何文件。
+
+| 结论 (`verdict`) | 含义与下一步 |
+| --- | --- |
+| `match` | 两侧选中的副本和默认列表可见性一致。匹配不代表文件内容相同或 agent 已加载该 skill，需要读取挂载内的 `SKILL.md` 并让 agent 验证。 |
+| `visibility_only` | 选中的来源/包/版本/路径一致，仅默认列表可见性不同。检查首个来源的 `skillfs-views.toml` 和默认视图；views 在挂载启动时读取，需要用户确认后停止并重新挂载。 |
+| `selection_changed` | 当前配置与 worker 启动时选中的副本不同。核对 `mount.toml` 的来源顺序和包版本；如果当前配置是预期状态，停止现有托管挂载并重新挂载，不要自动重启。 |
+| `unknown` | 配置诊断不完整或失败、运行查询为 `unavailable`、目标是生成的 `virtual` 条目（如 `skill-discover`）、报告版本不兼容或输出无法解析。此时不给出匹配/不匹配结论；先处理输出中的问题并重试。 |
+
+退出码：`0` 表示得到 `match`、`visibility_only` 或 `selection_changed`；`1` 表示
+`unknown`（包括查询失败或无法验证）；`2` 表示命令行用法错误。注意：挂载停止后运行
+查询返回 `unavailable` 属于 `unknown`，不能当作空选择；只有两侧查询都成功且技能均为
+`not_discovered` 时才表示两侧都没有选中副本。配置与运行查询都成功但存在生成的
+`virtual` 条目时同样返回 `unknown`。
+
+---
+
 ### STEP 5：卸载
 
 按 STEP 3 的启动方式选择卸载命令。
