@@ -30,22 +30,32 @@ pub struct CgroupObjectProvider {
 
 struct ObservedView {
     pod_uid: Uuid,
-    view: File,
-    generation: u64,
+    container_id: Option<String>,
+    view: RegisteredFileView,
     observer: std::sync::Arc<crate::cgroup_file_guard::SiblingObserver>,
+}
+
+impl ObservedView {
+    fn matches_instance(&self, pod_uid: Uuid, container_id: &str) -> bool {
+        self.pod_uid == pod_uid
+            && self
+                .container_id
+                .as_deref()
+                .is_none_or(|id| id == container_id)
+    }
 }
 
 impl CgroupObjectProvider {
     pub(super) fn set_observed_view(
         &mut self,
         pod_uid: Uuid,
-        view: File,
-        generation: u64,
+        container_id: Option<String>,
+        view: RegisteredFileView,
     ) -> Result<(), crate::cgroup_file_guard::GuardError> {
         self.observed = Some(ObservedView {
             pod_uid,
+            container_id,
             view,
-            generation,
             observer: std::sync::Arc::new(crate::cgroup_file_guard::SiblingObserver::load()?),
         });
         Ok(())
@@ -227,10 +237,10 @@ impl CgroupProvider for CgroupObjectProvider {
         let identity = request
             .kubernetes_identity()
             .map_err(|error| failure("invalid_request", error.to_string()))?;
-        if identity.pod_uid != view.pod_uid {
+        if !view.matches_instance(identity.pod_uid, &identity.container_id) {
             return Err(failure(
                 "target_stale",
-                "target does not belong to the configured Pod",
+                "target does not match the configured Pod and container instance",
             ));
         }
         RegisteredCgroup::observed(
@@ -243,7 +253,7 @@ impl CgroupProvider for CgroupObjectProvider {
                 pod_uid: identity.pod_uid,
                 container_id: identity.container_id.clone(),
                 include_descendants: true,
-                file_view_generation: view.generation,
+                file_view_generation: view.view.generation(),
             },
             std::sync::Arc::clone(&view.observer),
         )
@@ -299,17 +309,15 @@ impl CgroupProvider for CgroupObjectProvider {
     }
     fn view(&mut self, target: &CgroupTarget) -> Result<RegisteredFileView, RemoteError> {
         if let Some(view) = &self.observed {
-            if target.pod_uid != view.pod_uid || target.file_view_generation != view.generation {
+            if !view.matches_instance(target.pod_uid, &target.container_id)
+                || target.file_view_generation != view.view.generation()
+            {
                 return Err(failure(
                     "file_view_unavailable",
                     "configured business view changed",
                 ));
             }
-            return RegisteredFileView::new(
-                view.view.try_clone().map_err(io_error)?,
-                view.generation,
-            )
-            .map_err(|error| failure("file_view_unavailable", error.to_string()));
+            return Ok(view.view.clone());
         }
         RegisteredFileView::new(
             self.objects(target)?.view.try_clone().map_err(io_error)?,

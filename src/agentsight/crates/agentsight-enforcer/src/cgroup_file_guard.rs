@@ -21,7 +21,7 @@ mod kernel_identity;
 mod lifetime;
 mod observed_identity;
 pub use lifetime::KernelCgroupState;
-pub(crate) use observed_identity::{SiblingObserver, verify_lsm_callback as verify_observed_lsm};
+pub(crate) use observed_identity::{SiblingObserver, containerd_leaf};
 mod provider;
 pub use identity::{RegisteredCgroup, current_boot_id};
 pub use provider::{RegisteredFileView, ResolvedFilePolicy, open_directory};
@@ -88,6 +88,17 @@ pub enum GuardError {
     /// 不安全或无意义的文件请求。
     #[error("invalid exact-file protection: {0}")]
     InvalidFile(&'static str),
+    /// The workload path has no mapped root for its owning mount.
+    #[error("no file view for workload path {0}")]
+    FileViewUnavailable(String),
+    /// One directory tree cannot cover more than one workload mount.
+    #[error("directory tree {target} crosses workload mount {mount}")]
+    CrossMountTree {
+        /// Requested directory tree root.
+        target: String,
+        /// First nested mount that prevents full tree coverage.
+        mount: String,
+    },
 }
 
 /// 已解析的精确文件句柄；由可信接入方在目标文件视图内打开。
@@ -156,6 +167,16 @@ impl CgroupFileGuard {
         if !active.trim().split(',').any(|name| name == "bpf") {
             return Err(GuardError::Identity("BPF-LSM is not active"));
         }
+        Self::load_hooks()
+    }
+
+    /// Requires a real LSM callback without relying on securityfs in the container.
+    pub(crate) fn load_observed() -> Result<Self, GuardError> {
+        observed_identity::verify_lsm_callback()?;
+        Self::load_hooks()
+    }
+
+    fn load_hooks() -> Result<Self, GuardError> {
         let mut object = ObjectBuilder::default()
             .open_memory(include_bytes!(concat!(
                 env!("OUT_DIR"),

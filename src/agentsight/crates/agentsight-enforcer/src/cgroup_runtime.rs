@@ -87,11 +87,13 @@ pub struct CgroupRuntime<P> {
 impl<P: CgroupProvider> CgroupRuntime<P> {
     /// 所有必要 hooks 加载成功后才创建执行核心，失败不返回假ready。
     pub fn load(provider: P) -> Result<Self, GuardError> {
-        if provider.observed_mode() {
-            crate::cgroup_file_guard::verify_observed_lsm()?;
-        }
+        let guard = if provider.observed_mode() {
+            CgroupFileGuard::load_observed()?
+        } else {
+            CgroupFileGuard::load()?
+        };
         Ok(Self {
-            guard: CgroupFileGuard::load()?,
+            guard,
             provider,
             targets: HashMap::new(),
             records: HashMap::new(),
@@ -605,9 +607,9 @@ fn guard_error(error: GuardError) -> RemoteError {
         GuardError::NotFound => "not_found",
         GuardError::Identity(_) => "target_stale",
         GuardError::ObservationUnavailable(_) => "target_identity_unavailable",
-        GuardError::InvalidFile(_) => "unsupported_policy",
+        GuardError::InvalidFile(_) | GuardError::CrossMountTree { .. } => "unsupported_policy",
         GuardError::Validation(_) => "invalid_request",
-        GuardError::Io(_) => "file_view_unavailable",
+        GuardError::Io(_) | GuardError::FileViewUnavailable(_) => "file_view_unavailable",
         GuardError::Bpf(_) => "internal_error",
     };
     failure(code, error.to_string())

@@ -14,9 +14,27 @@ use agentsight_enforcement_protocol::{
 use super::{ExactFileProtection, GuardError};
 
 /// 明确已授权的本地视图，由同内核提供者创建；不能从普通客户端任意路径创建。
+#[derive(Clone)]
 pub struct RegisteredFileView {
-    root: File,
+    roots: std::sync::Arc<ViewRoots>,
     generation: u64,
+}
+
+const MAX_WORKLOAD_MOUNTS: usize = 256;
+
+struct WorkloadMount {
+    prefix: String,
+    root: Option<File>,
+}
+
+enum ViewRoots {
+    Single(File),
+    Mapped(Vec<WorkloadMount>),
+}
+
+struct RootResolver<'a> {
+    prefix: &'a str,
+    root: &'a File,
 }
 
 impl RegisteredFileView {
@@ -27,7 +45,93 @@ impl RegisteredFileView {
                 "directory view and nonzero generation required",
             ));
         }
-        Ok(Self { root, generation })
+        Ok(Self {
+            roots: std::sync::Arc::new(ViewRoots::Single(root)),
+            generation,
+        })
+    }
+
+    /// Builds a snapshot from trusted workload mount boundaries and verified root handles.
+    ///
+    /// The provider must bind the snapshot to a specific workload instance and supply
+    /// all non-root mount boundaries, including unmirrored ones (`None`). Each handle
+    /// must refer to the corresponding workload mount root, not merely a readable directory.
+    pub fn from_trusted_mounts(
+        mounts: Vec<(String, Option<File>)>,
+        generation: u64,
+    ) -> Result<Self, GuardError> {
+        if generation == 0 || !mounts.iter().any(|(_, root)| root.is_some()) {
+            return Err(GuardError::InvalidFile(
+                "mapped file view requires a root and nonzero generation",
+            ));
+        }
+        if mounts.len() > MAX_WORKLOAD_MOUNTS {
+            return Err(GuardError::Capacity("workload mount boundaries"));
+        }
+        let mut mounts = mounts
+            .into_iter()
+            .map(|(prefix, root)| {
+                validate_path(&prefix)?;
+                if let Some(file) = &root
+                    && !file.metadata()?.is_dir()
+                {
+                    return Err(GuardError::InvalidFile("mapped root must be a directory"));
+                }
+                Ok(WorkloadMount { prefix, root })
+            })
+            .collect::<Result<Vec<_>, GuardError>>()?;
+        // A matching child prefix is always longer than its matching parent.
+        mounts.sort_unstable_by(|a, b| {
+            b.prefix
+                .len()
+                .cmp(&a.prefix.len())
+                .then_with(|| a.prefix.cmp(&b.prefix))
+        });
+        if mounts
+            .windows(2)
+            .any(|pair| pair[0].prefix == pair[1].prefix)
+        {
+            return Err(GuardError::InvalidFile("duplicate workload mount boundary"));
+        }
+        Ok(Self {
+            roots: std::sync::Arc::new(ViewRoots::Mapped(mounts)),
+            generation,
+        })
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn resolver(&self, path: &str, is_tree: bool) -> Result<RootResolver<'_>, GuardError> {
+        let mounts = match self.roots.as_ref() {
+            ViewRoots::Single(root) => return Ok(RootResolver { prefix: "/", root }),
+            ViewRoots::Mapped(mounts) => mounts,
+        };
+        // Search all workload boundaries, not just the mounts visible to Sight.
+        let mount = mounts
+            .iter()
+            .find(|mount| is_under(path, &mount.prefix))
+            .ok_or_else(|| GuardError::FileViewUnavailable(path.to_owned()))?;
+        let root = mount
+            .root
+            .as_ref()
+            .ok_or_else(|| GuardError::FileViewUnavailable(path.to_owned()))?;
+        if is_tree
+            && let Some(nested) = mounts
+                .iter()
+                .rev()
+                .find(|mount| mount.prefix != path && is_under(&mount.prefix, path))
+        {
+            return Err(GuardError::CrossMountTree {
+                target: path.to_owned(),
+                mount: nested.prefix.clone(),
+            });
+        }
+        Ok(RootResolver {
+            prefix: &mount.prefix,
+            root,
+        })
     }
 
     /// 解析固定视图中的精确目标和目录树，所有持有对象在准备期间稳定。
@@ -47,7 +151,11 @@ impl RegisteredFileView {
         };
         for (index, target) in request.file_protection_policy.targets.iter().enumerate() {
             validate_path(&target.path)?;
-            let file = self.open(&target.path)?;
+            let root = self.resolver(
+                &target.path,
+                target.kind == FileProtectionTargetKind::DirectoryTree,
+            )?;
+            let file = root.open(&target.path)?;
             let metadata = file.metadata()?;
             let mask = u32::from(target.protections.read)
                 | (u32::from(target.protections.ordinary_write) << 1)
@@ -67,23 +175,22 @@ impl RegisteredFileView {
                 return Err(GuardError::InvalidFile("tree target is not a directory"));
             }
             let dev = metadata.dev();
-            let mut ancestor = Path::new(&target.path).parent();
-            while let Some(path) = ancestor {
-                let directory = if path == Path::new("/") {
-                    self.root.try_clone()?
-                } else {
-                    self.open(
-                        path.to_str()
-                            .ok_or(GuardError::InvalidFile("invalid ancestor path"))?,
-                    )?
-                };
+            // Workload ancestors above this mount have no matching local directory.
+            for path in Path::new(&target.path)
+                .ancestors()
+                .skip(1)
+                .take_while(|path| path.starts_with(root.prefix))
+            {
+                let directory = root.open(
+                    path.to_str()
+                        .ok_or(GuardError::InvalidFile("invalid ancestor path"))?,
+                )?;
                 resolved.boundaries.push(TreeBoundary {
                     file: directory,
                     target: index as u32,
                     mask: 8,
                     exclusion: false,
                 });
-                ancestor = path.parent();
             }
             resolved.boundaries.push(TreeBoundary {
                 file: file.try_clone()?,
@@ -92,7 +199,7 @@ impl RegisteredFileView {
                 exclusion: false,
             });
             // 扫描只用于已有映射身份/硬链接风险预检；运行时树规则能覆盖以后新建文件。
-            self.scan(
+            root.scan(
                 &target.path,
                 target,
                 dev,
@@ -120,7 +227,7 @@ impl RegisteredFileView {
                     if name.len() > 255 {
                         return Err(GuardError::InvalidFile("exclusion name exceeds 255 bytes"));
                     }
-                    let parent = self.open(parent)?;
+                    let parent = root.open(parent)?;
                     if !parent.metadata()?.is_dir() || parent.metadata()?.dev() != dev {
                         return Err(GuardError::InvalidFile(
                             "exclusion requires same-mount parent directory",
@@ -133,7 +240,7 @@ impl RegisteredFileView {
                     });
                     continue;
                 }
-                let file = self.open(&exclusion.path)?;
+                let file = root.open(&exclusion.path)?;
                 if !file.metadata()?.is_dir() || file.metadata()?.dev() != dev {
                     return Err(GuardError::InvalidFile(
                         "exclusion requires a same-mount directory",
@@ -150,7 +257,9 @@ impl RegisteredFileView {
         }
         Ok(resolved)
     }
+}
 
+impl RootResolver<'_> {
     fn scan(
         &self,
         path: &str,
@@ -228,9 +337,20 @@ impl RegisteredFileView {
     }
 
     fn open(&self, path: &str) -> Result<File, GuardError> {
+        if path == self.prefix {
+            return Ok(self.root.try_clone()?);
+        }
         validate_path(path)?;
-        let relative = CString::new(path.trim_start_matches('/'))
-            .map_err(|_| GuardError::InvalidFile("NUL path"))?;
+        let relative = if self.prefix == "/" {
+            &path[1..]
+        } else {
+            path.strip_prefix(self.prefix)
+                .and_then(|suffix| suffix.strip_prefix('/'))
+                .ok_or(GuardError::InvalidFile(
+                    "path outside selected workload mount",
+                ))?
+        };
+        let relative = CString::new(relative).map_err(|_| GuardError::InvalidFile("NUL path"))?;
         #[repr(C)]
         struct OpenHow {
             flags: u64,
@@ -410,6 +530,100 @@ mod tests {
         drop(view);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn one_policy_resolves_separate_roots_and_the_nested_mount_root() {
+        let fixture = std::env::temp_dir().join(format!("sight-roots-{}", Uuid::new_v4()));
+        let a = fixture.join("local-a");
+        let b = fixture.join("local-b");
+        std::fs::create_dir_all(a.join("logs")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("config"), b"a").unwrap();
+        std::fs::write(b.join("member"), b"b").unwrap();
+        let view = RegisteredFileView::from_trusted_mounts(
+            vec![
+                ("/work/data".into(), Some(open_directory(&a).unwrap())),
+                (
+                    "/work/data/secret".into(),
+                    Some(open_directory(&b).unwrap()),
+                ),
+            ],
+            7,
+        )
+        .unwrap();
+        let mut policy = request(serde_json::json!({
+            "version": 1, "topology_mode": "static_at_apply", "targets": [
+                {"path": "/work/data/config", "kind": "exact_file", "exclusions": [],
+                 "protections": {"read": true, "ordinary_write": false, "delete": false}},
+                {"path": "/work/data/logs", "kind": "directory_tree", "exclusions": [],
+                 "protections": {"read": true, "ordinary_write": false, "delete": false}},
+                {"path": "/work/data/secret", "kind": "directory_tree",
+                 "protections": {"read": true, "ordinary_write": false, "delete": false},
+                 "exclusions": [{"path": "/work/data/secret/ignore", "kind": "exact_entry"}]}
+            ]
+        }));
+        policy.coverage_mode = CgroupCoverageMode::FileSyscalls;
+        let resolved = view.resolve(&policy).unwrap();
+        assert_eq!(resolved.view_generation, 7);
+        assert_eq!(resolved.entries.len(), 1);
+        assert_eq!(
+            resolved.entries[0].file.metadata().unwrap().ino(),
+            std::fs::metadata(a.join("config")).unwrap().ino()
+        );
+        assert_eq!(resolved.boundaries.len(), 3);
+        assert_eq!(resolved.names.len(), 1);
+        assert_eq!(
+            resolved.names[0].parent.metadata().unwrap().ino(),
+            std::fs::metadata(&b).unwrap().ino()
+        );
+        assert!(matches!(
+            view.resolver("/work/database/config", false),
+            Err(GuardError::FileViewUnavailable(_))
+        ));
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn unmirrored_mount_boundaries_reject_trees_and_prevent_parent_fallback() {
+        let fixture = std::env::temp_dir().join(format!("sight-boundaries-{}", Uuid::new_v4()));
+        std::fs::create_dir(&fixture).unwrap();
+        let view = RegisteredFileView::from_trusted_mounts(
+            vec![
+                ("/data".into(), Some(open_directory(&fixture).unwrap())),
+                ("/data/other".into(), None),
+            ],
+            1,
+        )
+        .unwrap();
+        let mut policy = request(serde_json::json!({
+            "version": 1, "topology_mode": "static_at_apply", "targets": [
+                {"path": "/data", "kind": "directory_tree", "exclusions": [],
+                 "protections": {"ordinary_write": false, "delete": true}}
+            ]
+        }));
+        assert!(matches!(
+            view.resolve(&policy),
+            Err(GuardError::CrossMountTree { target, mount })
+                if target == "/data" && mount == "/data/other"
+        ));
+        policy.file_protection_policy.targets[0].path = "/data/other/file".into();
+        policy.file_protection_policy.targets[0].kind = FileProtectionTargetKind::ExactFile;
+        assert!(matches!(
+            view.resolve(&policy),
+            Err(GuardError::FileViewUnavailable(path)) if path == "/data/other/file"
+        ));
+        assert!(matches!(
+            RegisteredFileView::from_trusted_mounts(
+                vec![
+                    ("/data".into(), None),
+                    ("/data".into(), Some(open_directory(&fixture).unwrap())),
+                ],
+                1,
+            ),
+            Err(GuardError::InvalidFile("duplicate workload mount boundary"))
+        ));
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
     #[test]
     fn symlink_escape_fails_instead_of_using_service_view() {
         let root = std::env::temp_dir().join(format!("sight-view-{}", Uuid::new_v4()));

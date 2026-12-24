@@ -288,6 +288,10 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 
 **部署侧配置：**在 `AGENTSIGHT_CGROUP_CONFIG` 指定的私有文件中保留 `version: 1` 和 `trusted_uid`，用 `observed_kubernetes` 对象替代 `targets`，两者不得混用。`observed_kubernetes` 包含 `pod_uid`（部署侧可信 Pod UID）、`view`（共享业务文件视图在 Sight 中的绝对路径）、`file_view_generation`（非零整数）。不接受请求指定文件视图，不支持该模式的 `pin_directory` 或整个 sidecar 重启恢复。检查、提交前复核和查询都在 Sight 内完成；探针最多检查 64 个直接子 cgroup，遍历不完整、目标归属无法核验或对象已换代时拒绝。已有规则不按 Kubernetes 字符串拦截。
 
+**多卷文件视图：**可信部署可用 `views` 替代 `view`，并提供目标实例的完整 `container_id` 与 `workload_mounts`。`workload_mounts` 列出业务容器除 `/` 外的实际挂载边界，包括未镜像的挂载。每个 `views` 条目包含业务挂载路径 `business_path`、Sight 侧绝对挂载路径 `local_path`，以及从目标实例的实际视图中独立取得的卷根 `device`（`st_dev`）和 `inode`（`st_ino`）。两端必须挂载同一卷及同一实际子路径；Sight 检查本地根对象与工作负载对象身份一致，且是独立的只读挂载点。控制请求仍只填写业务绝对路径，不填写 sidecar 路径或 FD。
+
+一份 Binding 可以包含分属多个挂载的目标。Sight 对每个目标在全部业务挂载中按路径组件选择最长前缀；若选中的挂载没有视图，或目录树下还有独立挂载，拒绝整个新策略并保留旧策略。单个目录树不会跨挂载；镜像不可见的文件不会回退到任何本地同名路径。多卷视图只适用于配置指定的容器实例及其固定挂载拓扑；换代时需准备新的可信视图和配置，再重新登记。不支持多卷视图的热更换。回退时恢复已有的单 `view` 配置并重启持有者；持有者重启后重新登记并应用策略，不假定旧 Binding 自动恢复。
+
 **验收边界：**本地 Linux 5.10 cgroup v1 在隐藏 Sight 的 cgroupfs、隔离 PID namespace 的条件下，经实际 UDS 登记并验证了业务根及后代读、写、删真实拒绝、非目标放行、目标销毁与重新登记。启动时验证 BPF LSM 的 `file_open` 回调实际触发；这项检查不是 ACS 实机防护验收。`target_registration: true` 仍不区分登记模式；旧服务拒绝新操作或可信核验不可用时，报告不可用，不自动回退到旧登记或 PID 接口。
 
 ## 5. 下发或更新文件策略
