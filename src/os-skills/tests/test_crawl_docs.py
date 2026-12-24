@@ -109,6 +109,14 @@ class _SimpleTag:
         self.insert_before(text)
         self.decompose()
 
+    def extend(self, children: list[_SimpleTag | str]) -> None:
+        for child in children:
+            if isinstance(child, _SimpleTag):
+                if child.parent is not None:
+                    child.parent.children.remove(child)
+                child.parent = self
+            self.children.append(child)
+
     def decompose(self) -> None:
         if self.parent is not None and self in self.parent.children:
             self.parent.children.remove(self)

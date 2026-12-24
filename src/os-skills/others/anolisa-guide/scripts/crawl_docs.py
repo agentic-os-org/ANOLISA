@@ -210,6 +210,29 @@ def _use_newlines_in_code_blocks(body):
             line_break.replace_with("\n")
 
 
+def _join_adjacent_inline_code(body):
+    """Keep a split inline command in one Markdown code span."""
+    if body.find("code") is None:
+        return
+    parents = [body]
+    while parents:
+        previous_code = None
+        for child in list(parents.pop().children):
+            name = getattr(child, "name", None)
+            if name == "code":
+                if previous_code is None:
+                    previous_code = child
+                    parents.append(child)
+                else:
+                    previous_code.extend(list(child.children))
+                    child.decompose()
+            else:
+                # Text, including a single space, ends an adjacent run.
+                previous_code = None
+                if name and name != "pre":
+                    parents.append(child)
+
+
 def _link_base(soup, page_url):
     """Return the URL that relative targets in the served document refer to."""
     # As in browsers, only the first base with an href counts, even if unusable.
@@ -297,13 +320,7 @@ def extract_markdown(html, url, final_url=None):
     _separate_cell_paragraphs(markdown_body)
     _use_newlines_in_code_blocks(markdown_body)
 
-    # Consecutive Markdown delimiters form one backtick run. Keep a
-    # command split across adjacent code elements in a single span.
-    for code in markdown_body.find_all("code"):
-        previous = code.previous_sibling
-        if getattr(previous, "name", None) == "code" and not code.find_parent("pre"):
-            previous.extend(list(code.contents))
-            code.decompose()
+    _join_adjacent_inline_code(markdown_body)
 
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式
