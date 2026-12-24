@@ -752,6 +752,100 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
                 next_handler,
             )
 
+    async def test_builtin_write_edit_and_v1_tools_have_default_contracts(self) -> None:
+        middleware = api.TokenlessMiddleware(
+            _config=api.TokenlessConfig(rtk_enabled=False),
+        )
+        builtin_tools = [
+            "Read",
+            "Write",
+            "Edit",
+            "Bash",
+            "Glob",
+            "Grep",
+            "execute_shell_command",
+            "execute_python_code",
+            "view_text_file",
+            "write_text_file",
+            "insert_text_file",
+        ]
+
+        async def before_model(request):
+            return core.BeforeModelResponse(
+                tools=request.tools,
+                visible_markers=frozenset(),
+            )
+
+        observed_model_tools = []
+
+        async def next_model(**kwargs):
+            observed_model_tools.extend(kwargs["tools"])
+            return "model-response"
+
+        middleware.sdk.before_model = before_model
+        result = await middleware.on_model_call(
+            self.agent,
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {"type": "function", "function": {"name": name, "parameters": {}}}
+                    for name in builtin_tools
+                ],
+            },
+            next_model,
+        )
+        self.assertEqual(result, "model-response")
+        self.assertEqual(
+            [t["function"]["name"] for t in observed_model_tools[:-1]],
+            builtin_tools,
+        )
+
+        for name in ("Write", "Edit", "view_text_file", "write_text_file", "insert_text_file"):
+            contract = middleware.contract_for(name)
+            self.assertEqual(contract, api.ToolContract(core.ContentOrigin.FILE_CONTENT))
+        self.assertEqual(
+            middleware.contract_for("execute_shell_command"),
+            api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT, "command"),
+        )
+        self.assertEqual(
+            middleware.contract_for("execute_python_code"),
+            api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT),
+        )
+
+        middleware.config = replace(middleware.config, rtk_enabled=True)
+        pre_tool = mock.AsyncMock()
+        post_requests = []
+
+        async def post_tool(request):
+            post_requests.append(request)
+            return _post_response(request.content)
+
+        middleware.sdk.pre_tool = pre_tool
+        middleware.sdk.post_tool = post_tool
+
+        async def next_acting(**_kwargs):
+            yield _ToolResponse([_TextBlock("ok")])
+
+        await _collect(
+            middleware.on_acting(
+                self.agent,
+                {"tool_call": _Call("call-write", "Write", '{"path":"a.py","content":"x"}')},
+                next_acting,
+            )
+        )
+        await _collect(
+            middleware.on_acting(
+                self.agent,
+                {"tool_call": _Call("call-py", "execute_python_code", '{"code":"print(1)"}')},
+                next_acting,
+            )
+        )
+        pre_tool.assert_not_awaited()
+        self.assertEqual(post_requests[0].content_origin, core.ContentOrigin.FILE_CONTENT)
+        self.assertIsNone(post_requests[0].command)
+        self.assertEqual(post_requests[1].content_origin, core.ContentOrigin.COMMAND_OUTPUT)
+        self.assertIsNone(post_requests[1].command)
+
 
 if __name__ == "__main__":
     unittest.main()
