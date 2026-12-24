@@ -199,6 +199,24 @@ def connect(path: str, timeout: float) -> socket.socket:
     return connection
 
 
+def validate_challenge(payload: dict[str, Any]) -> bytes:
+    """Validate one auth.challenge payload and return its nonce."""
+    require_frame(payload, "auth.challenge", {"authVersion", "type", "nonce"})
+    return decode_value(payload, "nonce", NONCE_BYTES)
+
+
+def read_challenge(
+    connection: socket.socket,
+    deadline: float,
+    previous_nonce: bytes | None = None,
+) -> bytes:
+    """Read and validate one auth.challenge frame and return its nonce."""
+    nonce = validate_challenge(read_frame(connection, deadline))
+    if previous_nonce is not None and hmac.compare_digest(previous_nonce, nonce):
+        raise ProbeError("server reused a challenge nonce")
+    return nonce
+
+
 def client_handshake(
     connection: socket.socket,
     secret: bytes,
@@ -207,9 +225,7 @@ def client_handshake(
     """Authenticate as a control client and return the fresh nonce."""
     deadline = time.monotonic() + timeout
     connection.sendall(encode_frame({"authVersion": AUTH_VERSION, "type": "auth.init"}))
-    challenge = read_frame(connection, deadline)
-    require_frame(challenge, "auth.challenge", {"authVersion", "type", "nonce"})
-    nonce = decode_value(challenge, "nonce", NONCE_BYTES)
+    nonce = read_challenge(connection, deadline)
     connection.sendall(
         encode_frame(
             {
@@ -277,8 +293,7 @@ def command_replay(arguments: argparse.Namespace) -> None:
     secret = load_secret(arguments.secret)
     with connect(arguments.socket, arguments.timeout) as first:
         first.sendall(encode_frame({"authVersion": AUTH_VERSION, "type": "auth.init"}))
-        first_challenge = read_frame(first, time.monotonic() + arguments.timeout)
-        first_nonce = decode_value(first_challenge, "nonce", NONCE_BYTES)
+        first_nonce = read_challenge(first, time.monotonic() + arguments.timeout)
         stale_proof = proof(secret, CONTROL_CLIENT_DOMAIN, first_nonce)
 
     # The single-request listener may still be retiring the abandoned first
@@ -286,10 +301,11 @@ def command_replay(arguments: argparse.Namespace) -> None:
     time.sleep(min(arguments.timeout, 0.2))
     with connect(arguments.socket, arguments.timeout) as second:
         second.sendall(encode_frame({"authVersion": AUTH_VERSION, "type": "auth.init"}))
-        second_challenge = read_frame(second, time.monotonic() + arguments.timeout)
-        second_nonce = decode_value(second_challenge, "nonce", NONCE_BYTES)
-        if hmac.compare_digest(first_nonce, second_nonce):
-            raise ProbeError("server reused a challenge nonce")
+        read_challenge(
+            second,
+            time.monotonic() + arguments.timeout,
+            first_nonce,
+        )
         second.sendall(
             encode_frame(
                 {
