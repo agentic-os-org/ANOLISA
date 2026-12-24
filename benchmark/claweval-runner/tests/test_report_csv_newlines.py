@@ -599,6 +599,70 @@ class TestReportCsvNewlines(unittest.TestCase):
                 (self.run_output / summary.name).read_bytes(), summary.read_bytes()
             )
 
+    def test_mutually_impossible_pass_metrics_are_rejected(self) -> None:
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        summary = self.trace_dir / "batch_summary.json"
+        self.run_output.mkdir(parents=True)
+        previous = self.run_output / "report.json"
+        previous.write_bytes(b"previous")
+
+        # Exact #15920 repro plus implied-mean inconsistencies on a partial batch.
+        self.input_file.write_text(
+            json.dumps([{"task_id": "A", "trials": [{}, {}]}]), encoding="utf-8"
+        )
+        for bad_summary in (
+            {"trials_per_task": 2, "pass_at_2": 0, "pass_hat_2": 1},
+            {"trials_per_task": 2, "pass_at_2": 0, "mean_pass_at_1": 0.5},
+            {"trials_per_task": 2, "pass_hat_2": 0, "mean_pass_at_1": 1.0},
+            {"trials_per_task": 2, "pass_hat_2": 1, "mean_pass_at_1": 0.5},
+            {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 0, "mean_pass_at_1": 1.0},
+        ):
+            with self.subTest(bad_summary=bad_summary):
+                summary.write_text(json.dumps(bad_summary), encoding="utf-8")
+                self.run_cli("analyze.py", *args, expected_returncode=1)
+                self.assertEqual(previous.read_bytes(), b"previous")
+
+        # Compatible partial reports (with missing or consistent counters) still pass.
+        for good_summary in (
+            {"trials_per_task": 2, "pass_at_2": 1},
+            {"trials_per_task": 2, "pass_hat_2": 0, "mean_pass_at_1": 0.5},
+            {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 0, "mean_pass_at_1": 0.5},
+            {"trials_per_task": 2, "pass_at_2": 0, "pass_hat_2": 0, "mean_pass_at_1": 0.0},
+            {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 1, "mean_pass_at_1": 1.0},
+        ):
+            with self.subTest(good_summary=good_summary):
+                summary.write_text(json.dumps(good_summary), encoding="utf-8")
+                self.run_cli("analyze.py", *args)
+                self.assertEqual(
+                    (self.run_output / summary.name).read_bytes(), summary.read_bytes()
+                )
+
+        # A task already observed to be partial forces pass_at_2 - pass_hat_2 >= 1.
+        self.input_file.write_text(
+            json.dumps(
+                [
+                    {"task_id": "A", "trials": [{"passed": True}, {"passed": False}]},
+                    {"task_id": "B", "trials": [{}, {}]},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        summary.write_text(
+            json.dumps({"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 1}),
+            encoding="utf-8",
+        )
+        self.run_cli("analyze.py", *args, expected_returncode=1)
+
+        # When trials_per_task == 1, pass_at_1 and pass_hat_1 must agree.
+        self.input_file.write_text(
+            json.dumps([{"task_id": "A", "trials": [{}]}]), encoding="utf-8"
+        )
+        summary.write_text(
+            json.dumps({"trials_per_task": 1, "pass_at_1": 1, "pass_hat_1": 0}),
+            encoding="utf-8",
+        )
+        self.run_cli("analyze.py", *args, expected_returncode=1)
+
     def test_empty_worker_does_not_hide_known_counts(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         data[0]["trials"][1]["error"] = "timeout"

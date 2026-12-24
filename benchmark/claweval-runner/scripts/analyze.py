@@ -386,15 +386,49 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             sum(not t.get("error") and t.get("passed") is not False for t in group)
             for group in groups
         ]
+        pass_at_key = f"pass_at_{k}"
+        pass_hat_key = f"pass_hat_{k}"
         check(
-            f"pass_at_{k}",
+            pass_at_key,
             sum(n > 0 for n in minimum),
             sum(n > 0 for n in maximum) + missing,
         )
-        check(f"pass_hat_{k}", minimum.count(k), maximum.count(k) + missing)
+        check(pass_hat_key, minimum.count(k), maximum.count(k) + missing)
+
+        # Intersect bounds implied by pass_at_k / pass_hat_k with observed trials.
+        any_pass = summary.get(pass_at_key)
+        all_pass = summary.get(pass_hat_key)
+        if any_pass is not None and all_pass is not None:
+            if all_pass > any_pass:
+                raise ValueError(f"{pass_hat_key} cannot exceed {pass_at_key}")
+            forced_partial = sum(
+                1 for lo, hi in zip(minimum, maximum) if lo > 0 and hi < k
+            )
+            if any_pass - all_pass < forced_partial:
+                raise ValueError(
+                    f"{pass_at_key} and {pass_hat_key} disagree with batch_results.json"
+                )
+            implied_min = all_pass * k + (any_pass - all_pass)
+            implied_max = all_pass * k + (any_pass - all_pass) * (k - 1)
+        elif any_pass is not None:
+            implied_min = any_pass
+            implied_max = any_pass * k
+        elif all_pass is not None:
+            implied_min = all_pass * k
+            implied_max = all_pass * k + (len(data) - all_pass) * (k - 1)
+        else:
+            implied_min = 0
+            implied_max = len(data) * k
+
+        min_passes = max(sum(minimum), implied_min)
+        max_passes = min(sum(maximum) + missing * k, implied_max)
+        if min_passes > max_passes:
+            raise ValueError(
+                f"{pass_at_key}/{pass_hat_key} disagree with batch_results.json"
+            )
         if groups:
             _check_runner_means(
-                summary, groups, sum(minimum), sum(maximum) + missing * k, len(data) * k
+                summary, groups, min_passes, max_passes, len(data) * k
             )
         if groups and len(groups) == len(data):
             verified_time = _check_runner_wall_time(summary, groups)
