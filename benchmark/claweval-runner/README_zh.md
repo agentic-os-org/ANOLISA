@@ -200,8 +200,8 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--trials N` | 1 | 每任务试验次数(用于 pass@k) |
 | `--timeout N` | 600 | agent 超时(秒) |
 | `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像 |
-| `--tasks-file` | — | 精确任务目录名文件(每行一个) |
-| `--tasks-string` | — | 逗号分隔的精确任务名(与 --tasks-file 互斥) |
+| `--tasks-file` | — | UTF-8 文本文件（兼容 BOM），每行一个精确任务目录名（路径自动去首尾空白并展开 `~`，禁止目录） |
+| `--tasks-string` | — | 逗号分隔的单段精确任务目录名（限定在 `--tasks-dir` 下，与 `--tasks-file` 互斥） |
 | `--filter` | — | 对任务目录名做不区分大小写的子串匹配；忽略父目录路径 |
 | `--grade-parallel` | min(parallel,2) | LLM 裁判打分的并行 worker 数 |
 | `--chunk-size` | 4 | 每 chunk 的任务数(控制峰值内存;会自动提升到 --parallel) |
@@ -211,12 +211,15 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
-省略所有筛选参数可运行全部任务。指定 `--tasks-file`、`--tasks-string`、
+省略所有筛选参数可运行全部任务。指定 `--tasks-dir`、`--tasks-file`、`--tasks-string`、
 `--prefix`、`--filter`、`--tag` 或 `--range` 时，参数值必须包含至少一个
 非空白字符。使用 `--dry-run` 预览时也会检查。
 使用 `--tasks-file` 或 `--tasks-string` 时，指定的每个任务目录都必须包含
 `task.yaml`。如果目录或文件缺失，命令会列出对应的任务名并在环境初始化前
-报错退出，不会只运行或预览剩余的任务。
+报错退出，不会只运行或预览剩余的任务。`--tasks-dir` 与 `--tasks-file`
+自动去首尾空白并展开 `~`；`--tasks-file` 按 UTF-8（兼容 BOM）读取且禁止目录，
+精确任务名须为 `--tasks-dir` 下的单段目录名（禁止路径分隔符、盘符及 `.`/`..`），
+且解析后的任务目录与 `task.yaml` 均须位于 `--tasks-dir` 之内（禁止符号链接越界）。
 
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
 是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
