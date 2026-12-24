@@ -564,6 +564,10 @@ If multiple paths point to the same OpenClaw profile directory, collection
 reads it once per invocation. Distinct profile directories still count
 separately even when they contain matching session IDs.
 
+When reconstructing OpenClaw JSONL, a negative token count is skipped.
+The reader tries the next supported name for that count and defaults
+to zero if none is usable. An explicit zero still takes precedence.
+
 The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.
