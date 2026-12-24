@@ -42,6 +42,13 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinkin
 
 模板里的数字必须是 JSON 能表示的有限数字。遇到 `NaN`、`Infinity` 或 `1e400` 这类超出范围的数字时，脚本报错 `<模板路径>: non-finite JSON number` 并退出，原有配置不变，服务也不会启动。把报错模板中的这个数字改成正常数值（`1.0`、`1e-3` 等写法都可以）后重跑脚本。
 
+自定义模板时还要注意以下两种情况。脚本会以同样方式退出，三份原有配置都不变：
+
+- `<模板路径>: JSON number would change when written back`：数字写回后数值会变，例如 `1e-400` 会变成 `0.0`，位数过多的小数会被舍入。减少小数位数，或改用双精度浮点数能保留的值。`1.10`、`1e-3` 这类只改变写法、不改变数值的数字可以正常使用。
+- `<模板路径>: duplicate JSON key in one object`：同一个对象里有重复的键，写回后只会留下最后一个。合并这些内容或删除多余的键。不同对象可以使用同名键。
+
+报错只给出模板路径，不显示键名和数值。
+
 服务启动后会将进程号原子写入 `~/.qwenpaw/qwenpaw.pid`（权限 `0600`），重跑脚本时仅校验并停止该记录对应的当前用户 `qwenpaw app` 进程，避免全局匹配误停其他进程。
 
 执行前需要先将本 skill 目录上传到服务器，或通过工具将 `scripts/setup.sh` 和 `reference/` 目录写入服务器。

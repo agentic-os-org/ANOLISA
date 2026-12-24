@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check that QwenPaw setup never publishes numbers that JSON cannot represent."""
+"""Check that QwenPaw setup never publishes a config that lost template content."""
 
 import json
 import os
@@ -16,6 +16,21 @@ sys.dont_write_bytecode = True
 
 SKILL_DIR = Path(__file__).resolve().parents[1] / "ai" / "install-qwenpaw"
 TEMPLATES = ("config.json.example", "dashscope.json", "active_model.json")
+LOSSY_NUMBERS = (
+    "1e-400",
+    "-1e-400",
+    "0.1234567890123456789",
+    "9007199254740993.0",
+    "0e99999999999999999999",
+)
+# The last two repeat a name only after decoding, or in the assigned section.
+REPEATED_KEYS = (
+    '"private-key": {"enabled": false}, "private-key": {"limit": 3}',
+    '"nested": {"private-key": 1, "private-key": 1}',
+    '"nested": [0, [{"private-key": 1, "x": 0, "private-key": 2}]]',
+    '"nested": {"private-key": 1, "private\\u002dkey": 2}',
+    '"channels": {}, "api_key": "x", "model": "x"',
+)
 ARGS = ("sk-private-key", "private-id", "private-secret", "private-model")
 
 
@@ -104,8 +119,72 @@ class QwenPawNonfiniteNumbersTests(unittest.TestCase):
                         self.assertFalse(self.started.exists())
             shutil.copy(SKILL_DIR / "reference" / name, self.reference / name)
 
+    def assert_rejected(self, name: str, reason: str, before: dict, *private: str) -> None:
+        result = self.run_setup()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(f"{name}: {reason}", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        for text in ("private-key", "private-value", "private-secret", *private):
+            self.assertNotIn(text, result.stderr)
+        self.assertNotIn("JSON OK", result.stdout)
+        # Same names, bytes and modes: no staging, log or PID file.
+        self.assertEqual(self.files(), before)
+        self.assertFalse(self.started.exists())
+
+    def test_lossy_template_number_keeps_every_config(self) -> None:
+        before = self.files()
+        reason = "JSON number would change when written back"
+        for name in TEMPLATES:
+            for index, number in enumerate(LOSSY_NUMBERS):
+                member, encoding = (
+                    (f'"private-key": {number}', "utf-8"),
+                    (f'"nested": [{{"private-key": [1, {number}]}}]', "utf-8-sig"),
+                )[index % 2]
+                with self.subTest(name=name, number=number):
+                    self.add_member(name, member, encoding)
+                    self.assert_rejected(name, reason, before, number)
+            shutil.copy(SKILL_DIR / "reference" / name, self.reference / name)
+
+    def test_repeated_template_key_keeps_every_config(self) -> None:
+        before = self.files()
+        for name in TEMPLATES:
+            for index, member in enumerate(REPEATED_KEYS):
+                with self.subTest(name=name, member=member):
+                    self.add_member(name, member, ("utf-8", "utf-8-sig")[index % 2])
+                    self.assert_rejected(name, "duplicate JSON key", before)
+            shutil.copy(SKILL_DIR / "reference" / name, self.reference / name)
+
+    def test_equal_names_in_different_objects_are_kept(self) -> None:
+        extra = '{"a": {"k": 1, "K": 2}, "k": [{"k": 3}, {"k": 4}], "\\u00e9": 5, "e\\u0301": 6}'
+        for name in TEMPLATES:
+            self.add_member(name, f'"extra": {extra}')
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for path in self.configs:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["extra"], json.loads(extra))
+
+    def test_shipped_templates_change_only_the_assigned_values(self) -> None:
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.started.exists())
+        for name, path in zip(TEMPLATES, self.configs):
+            expected = json.loads((SKILL_DIR / "reference" / name).read_text(encoding="utf-8"))
+            if name == "config.json.example":
+                expected["channels"]["dingtalk"].update(client_id=ARGS[1], client_secret=ARGS[2])
+            elif name == "dashscope.json":
+                expected["api_key"] = ARGS[0]
+            else:
+                expected["model"] = ARGS[3]
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), expected)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_finite_template_numbers_are_kept(self) -> None:
-        numbers = "[0, -1, 0.5, -0.0, 1e-3, 1.5E+3, 1e308, 5e-324, 12345678901234567890]"
+        numbers = (
+            "[0, -1, 0.5, 1.10, -0.0, 0e5, 1e-3, 1.5E+3, 1e308, 5e-324,"
+            " 0.30000000000000004, 12345678901234567890]"
+        )
         for encoding in ("utf-8", "utf-8-sig"):
             for name in TEMPLATES:
                 self.add_member(name, f'"numbers": {numbers}, "text": ["NaN", "1e400"]', encoding)
@@ -119,7 +198,7 @@ class QwenPawNonfiniteNumbersTests(unittest.TestCase):
                     self.assertEqual(repr(saved["numbers"]), repr(json.loads(numbers)))
                     self.assertEqual(saved["text"], ["NaN", "1e400"])
 
-    def test_final_check_rejects_nonfinite_numbers(self) -> None:
+    def test_final_check_follows_the_template_rules(self) -> None:
         # Another writer changes a published file before the final check.
         hook = self.root / "hook"
         hook.mkdir()
@@ -134,12 +213,19 @@ class QwenPawNonfiniteNumbersTests(unittest.TestCase):
             "os.replace = replace\n",
             encoding="utf-8",
         )
-        for number, code in (("NaN", 1), ("1e400", 1), ("1e-3", 0)):
-            with self.subTest(number=number):
+        for content, code in (
+            ('{"value": NaN}', 1),
+            ('{"value": 1e400}', 1),
+            ('{"value": 1e-400}', 1),
+            ('{"value": 0.1234567890123456789}', 1),
+            ('{"value": 0e99999999999999999999}', 1),
+            ('{"value": 1, "value": 2}', 1),
+            ('{"value": {"k": 1, "\\u006b": 1}}', 1),
+            ('{"value": 1e-3, "other": {"value": 1.10}}', 0),
+        ):
+            with self.subTest(content=content):
                 self.started.unlink(missing_ok=True)
-                result = self.run_setup(
-                    PYTHONPATH=str(hook), TEST_CONTENT=f'{{"value": {number}}}'
-                )
+                result = self.run_setup(PYTHONPATH=str(hook), TEST_CONTENT=content)
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)
                 label = "ERROR" if code else "OK"
                 self.assertIn(f"JSON {label}: {self.configs[2]}", result.stdout)

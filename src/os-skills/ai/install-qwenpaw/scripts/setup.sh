@@ -181,6 +181,7 @@ import math
 import os
 import sys
 import tempfile
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
@@ -211,13 +212,29 @@ def _validate_utf8_strings(data, template: Path) -> None:
                 stack.append((f"{location}[{idx}]", value[idx]))
 
 
-def _finite_number(token: str) -> float:
+# The final check in step 5 repeats these two rules; keep them the same.
+# Their messages leave out the key and number, since output may be shared.
+def _exact_number(token: str) -> float:
     # json accepts NaN and Infinity, and reads 1e400 as inf. Neither can be
     # written back as valid JSON.
     value = float(token)
     if not math.isfinite(value):
         raise ValueError("non-finite JSON number")
+    try:
+        # Compare values, not text: 1.10 and 1e-3 may be reformatted safely.
+        exact = Decimal(token) == Decimal(json.dumps(value))
+    except InvalidOperation:
+        exact = False
+    if not exact:
+        raise ValueError("JSON number would change when written back")
     return value
+
+
+def _unique_keys(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key in one object")
+    return fields
 
 
 def render_template(template: Path, assignments: dict) -> str:
@@ -226,7 +243,10 @@ def render_template(template: Path, assignments: dict) -> str:
             raise SystemExit(f"错误: 找不到模板文件 {template}")
         with template.open(encoding="utf-8-sig") as fh:
             data = json.load(
-                fh, parse_constant=_finite_number, parse_float=_finite_number
+                fh,
+                object_pairs_hook=_unique_keys,
+                parse_constant=_exact_number,
+                parse_float=_exact_number,
             )
     except (ValueError, OSError) as exc:
         raise SystemExit(f"{template}: {exc}") from exc
@@ -363,13 +383,24 @@ done
 # 验证 JSON 合法性
 for jf in "$QWENPAW_DIR/config.json" "$SECRET_DIR/providers/builtin/dashscope.json" "$SECRET_DIR/providers/active_model.json"; do
   if python3 -c 'import json, math, sys
-def finite_number(token):
+from decimal import Decimal
+def exact_number(token):
     value = float(token)
-    if not math.isfinite(value):
-        raise ValueError("non-finite JSON number")
+    if not math.isfinite(value) or Decimal(token) != Decimal(json.dumps(value)):
+        raise ValueError("number cannot be kept")
     return value
+def unique_keys(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate key")
+    return fields
 with open(sys.argv[1], encoding="utf-8-sig") as fh:
-    json.load(fh, parse_constant=finite_number, parse_float=finite_number)' "$jf" 2>/dev/null; then
+    json.load(
+        fh,
+        object_pairs_hook=unique_keys,
+        parse_constant=exact_number,
+        parse_float=exact_number,
+    )' "$jf" 2>/dev/null; then
     echo "  JSON OK: $jf"
   else
     echo "  JSON ERROR: $jf"
