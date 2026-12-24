@@ -143,6 +143,23 @@ def test_integration_exit_for_batch_artifacts(tmp_path, monkeypatch, results, su
     assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=trials) == exit_code
 
 
+@pytest.mark.parametrize("value", [None, True, "1", 0.5, -1, 2])
+def test_summary_rejects_impossible_pass_counts(tmp_path, monkeypatch, value):
+    def produce(command):
+        rows = [{"task_id": "T001", "trials": [{}, {}]}]
+        _write_batch(tmp_path / "traces" / "run", rows, {"pass_hat_2": value})
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=2) == 1
+
+
+def test_summary_count_includes_extra_native_tasks(tmp_path, monkeypatch):
+    def produce(command):
+        rows = [{"task_id": task, "trials": [{}]} for task in ("T001", "T001_extra")]
+        _write_batch(tmp_path / "traces" / "run", rows, {"pass_hat_1": 2})
+
+    assert _run_cli(tmp_path, monkeypatch, "native", produce) == 0
+
+
 def test_native_batch_accepts_unnumbered_success_and_zero_based_error(tmp_path, monkeypatch):
     def produce(command):
         rows = [{"task_id": "T001", "trials": [{"trial": 0, "error": "timeout"}, {}]}]
