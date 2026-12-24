@@ -300,6 +300,32 @@ class CrawlDocsDestinationTests(unittest.TestCase):
                 self.assertEqual(link.find("code").get_text(), code)
                 self.assertEqual(body.find("img").get("alt"), f"key ] then {code}")
 
+    def test_heading_image_keeps_the_only_link_to_a_manual(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for heading, alt in (("h2", ""), ("h3", "Details")):
+            with self.subTest(heading=heading):
+                html = (
+                    f'<div class="markdown-body"><{heading}>Next '
+                    f'<a href="/manual"><img src="/guide.png" alt="{alt}"></a>'
+                    f'</{heading}></div>'
+                )
+                if alt:
+                    html = html.replace("</div>", "<pre>example</pre></div>")
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                section = _simple_soup(MarkdownIt().render(content)).find(heading)
+                link = section.find("a")
+                self.assertIsNotNone(link)
+                self.assertEqual(link.get("href"), crawler.BASE_URL + "/manual")
+                self.assertEqual(link.find("img").get("src"), crawler.BASE_URL + "/guide.png")
+                self.assertEqual(link.find("img").get("alt"), alt)
+
     def test_table_images_keep_their_sources_and_links(self) -> None:
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):

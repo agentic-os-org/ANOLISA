@@ -346,6 +346,9 @@ def _convert_guide(html: str) -> str:
         heading_style="ATX", bullets="-", strip=["script", "style"],
         table_infer_header=True, code_language_callback=_fence_language,
     )
+    # Headings use inline mode. Dropping an image with empty alt text
+    # can also discard the enclosing link when it has no other content.
+    options["keep_inline_images_in"] = ["a"]
     table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
     if "<pre" not in html and "<code" not in html and not has_labels and not table_markup:
