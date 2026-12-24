@@ -184,6 +184,16 @@ fn mem_log_filters_by_path() {
 
     let alpha_log = svc.mem_log(50, Some("alpha.md")).unwrap();
     let beta_log = svc.mem_log(50, Some("beta.md")).unwrap();
+    let recent = svc.mem_log(2, None).unwrap();
+    let empty = svc.mem_log(2, Some("")).unwrap();
+    assert_eq!(recent.len(), 2);
+    assert!(
+        empty
+            .iter()
+            .map(|e| &e.hash)
+            .eq(recent.iter().map(|e| &e.hash))
+    );
+    assert!(svc.mem_log(2, Some(" ")).unwrap().is_empty());
     assert!(
         alpha_log.len() > beta_log.len(),
         "alpha should have more commits: alpha={} beta={}",
