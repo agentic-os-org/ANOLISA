@@ -60,6 +60,7 @@ from report_formatting import (
     index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    reported_trial_pass,
     unique_batch_fields,
     validate_pass_flags,
 )
@@ -474,7 +475,7 @@ def build_structured_data(
                 "communication": trial.get("communication"),
                 "safety": trial.get("safety"),
                 "task_score": trial.get("task_score"),
-                "passed": trial.get("passed"),
+                "passed": reported_trial_pass(trial),
             }
 
             if trial.get("error"):

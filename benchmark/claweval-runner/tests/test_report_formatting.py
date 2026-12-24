@@ -576,3 +576,41 @@ def test_batch_error_markers_keep_recorded_meaning(entrypoint, error):
     entrypoint.validate_pass_flags([task])
     assert entrypoint.count_passed_tasks([task]) == int(not error)
     assert entrypoint.count_passed_trials([trial]) == int(not error)
+
+
+def test_trial_verdict_matches_pass_count_when_execution_failed(entrypoint: ModuleType) -> None:
+    data = [
+        {
+            "task_id": "T001",
+            "trials": [
+                {"passed": True, "error": "runner timed out"},
+                {"passed": False, "error": "worker failed"},
+                {"passed": None, "error": "trace lost"},
+                {"passed": True, "error": ""},
+                {"passed": False},
+                {"passed": None},
+            ],
+        }
+    ]
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    header, *rows = build(data)
+    assert [row[header.index("Passed")] for row in rows] == ["N", "N", "N/A", "Y", "N", "N/A"]
+    assert rows[0][header.index("Failure Reason")] == "runner timed out"
+    assert entrypoint.count_passed_trials(data[0]["trials"]) == 1
+
+
+@pytest.mark.parametrize("entrypoint", ["analyze"], indirect=True)
+def test_structured_report_never_credits_an_errored_trial(entrypoint: ModuleType) -> None:
+    report = entrypoint.build_structured_data(
+        [{"task_id": "T001", "trials": [
+            {"passed": True, "error": "runner timed out"},
+            {"passed": True},
+        ]}],
+        {},
+        "batch",
+    )
+    trials = report["tasks"][0]["trials"]
+    assert trials[0]["error"] == "runner timed out"
+    assert trials[0]["passed"] is False
+    assert trials[1]["passed"] is True
+    assert report["summary"]["passed_trials"] == 1
