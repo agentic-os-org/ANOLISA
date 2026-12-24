@@ -70,13 +70,19 @@ class _TraceChanged(RuntimeError):
         super().__init__("trace changed during grading; retry with the latest evidence")
 
 
+class _IncompleteTrace(RuntimeError):
+    """The writer may still have the trace open for appending."""
+
+
 def _trace_version(path: Path) -> tuple[int, int, int, int, int]:
     """Detect path replacement and in-place changes while the judge runs."""
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
+def _validate_single_trial(
+    events: list[dict[str, Any]], trace_id: str, *, require_trace_end: bool
+) -> None:
     """Check boundaries that load_trace loses when grouping events by type."""
     started = ended = False
     for index, event in enumerate(events, 1):
@@ -105,6 +111,13 @@ def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
                     "execution failure. Rerun the trial before grading."
                 )
             ended = True
+
+    # TraceWriter flushes each event. A stable snapshot between writes does
+    # not mean it is safe to replace the file under its open append handle.
+    if require_trace_end and not ended:
+        raise _IncompleteTrace(
+            "missing trace_end: wait for the trial to finish before grading"
+        )
 
 
 def _bind_env_snapshot(events: list[dict], snapshot: dict | None) -> dict | None:
@@ -400,8 +413,9 @@ def _publish_graded_trace(
 
 
 def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None = None,
-                env_snapshot_data: dict | None = None) -> dict:
-    """Grade a trace file and return scores."""
+                env_snapshot_data: dict | None = None, *,
+                require_trace_end: bool = False) -> dict:
+    """Grade an offline archive. Require a terminal event for live inputs."""
     trace_path = Path(trace_path)
     task_yaml_path = Path(task_yaml_path)
 
@@ -444,7 +458,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     if changed:
         raise _TraceChanged()
 
-    _validate_single_trial(_existing, start.trace_id)
+    _validate_single_trial(_existing, start.trace_id, require_trace_end=require_trace_end)
     env_snapshot_data = _bind_env_snapshot(_existing, env_snapshot_data)
 
     # Standalone regrades need the same evidence as the original conversion.
@@ -608,6 +622,11 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
 
 def main():
     parser = argparse.ArgumentParser(description="Run claw-eval grader on a trace")
+    parser.add_argument(
+        "--allow-missing-trace-end",
+        action="store_true",
+        help="Grade a closed legacy archive without trace_end. Never use on a live trace.",
+    )
     parser.add_argument("--trace", required=True, help="Path to trace JSONL")
     parser.add_argument("--task-yaml", required=True, help="Path to task.yaml")
     parser.add_argument("--judge-model", default=None, help="Judge model ID")
@@ -634,9 +653,10 @@ def main():
 
     try:
         result = grade_trace(
-            args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot
+            args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot,
+            require_trace_end=not args.allow_missing_trace_end,
         )
-    except _TraceChanged as exc:
+    except (_TraceChanged, _IncompleteTrace) as exc:
         # Distinguish a rejected publication from a post-write failure.
         parser.exit(getattr(os, "EX_TEMPFAIL", 75), f"[grader] {exc}\n")
     print(json.dumps(result, indent=2))

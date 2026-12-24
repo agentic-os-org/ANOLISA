@@ -426,6 +426,14 @@ the task YAML must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 
+The grading CLI and batch runner require a terminal event. If
+`trace_end` is missing, the CLI exits with status 75 before calling the judge
+or replacing the file. The runner reports `grader_rc_75`. Retry after the
+writer finishes. For a closed legacy archive that never had a terminal
+event, use `--allow-missing-trace-end` on a separate copy. Never use this
+option on a live file. Direct Python calls to `grade_trace` keep the offline
+default. Pass `require_trace_end=True` for files that may still be growing.
+
 A native ClawEval run can write `trace_end` even when the agent loop
 fails. If `trace_end.failure_modes` is nonempty, the grader exits without
 changing the trace. Rerun the trial to collect a complete trace. An
