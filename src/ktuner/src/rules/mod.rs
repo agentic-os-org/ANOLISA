@@ -6173,20 +6173,42 @@ fn swap_on_a_rotational_disk_at(
         return false;
     };
     content.split(|&byte| byte == b'\n').skip(1).any(|line| {
-        let Some(area) = line.split(|byte: &u8| byte.is_ascii_whitespace()).next() else {
+        let Some(area) = line.split(|&b| b == b' ' || b == b'\t').next() else {
             return false;
         };
+        let area = decode_swap_path(area);
         match area.strip_prefix(b"/dev/") {
             Some(name) => device_on_a_rotational_disk(info, name, sys_class_block, STACK_DEPTH)
                 .unwrap_or(false),
             None => swap_file_on_a_rotational_disk(
                 info,
-                Path::new(OsStr::from_bytes(area)),
+                Path::new(OsStr::from_bytes(&area)),
                 sys_dev_block,
                 sys_class_block,
             ),
         }
     })
+}
+
+/// Undo the four escapes emitted by swap_show's seq_file_path call once.
+/// All other bytes, including non-UTF-8 names, pass through unchanged.
+fn decode_swap_path(mut path: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !path.contains(&b'\\') {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut decoded = Vec::with_capacity(path.len());
+    while !path.is_empty() {
+        let (byte, len) = match path.first_chunk::<4>() {
+            Some(br"\040") => (b' ', 4),
+            Some(br"\011") => (b'\t', 4),
+            Some(br"\012") => (b'\n', 4),
+            Some(br"\134") => (b'\\', 4),
+            _ => (path[0], 1),
+        };
+        decoded.push(byte);
+        path = &path[len..];
+    }
+    std::borrow::Cow::Owned(decoded)
 }
 
 /// How many stacked devices [`device_on_a_rotational_disk`] follows below a swap
@@ -20565,6 +20587,28 @@ mod tests {
             !gate(&on_hdd),
             "an area whose file is gone keeps today's advice"
         );
+
+        // swap_show escapes four bytes. A literal backslash followed by
+        // digits must survive a single decoding pass.
+        for (name, printed) in [
+            ("a b", r"a\040b"),
+            ("a\tb", r"a\011b"),
+            ("a\nb", r"a\012b"),
+            (r"a\040b", r"a\134040b"),
+            ("a\rb", "a\rb"),
+            ("a\x0cb", "a\x0cb"),
+        ] {
+            let area = dir.join(name);
+            std::fs::write(&area, b"swap").unwrap();
+            std::fs::write(
+                &swaps,
+                format!("Filename\tType\n{}/{printed}  \tfile\n", dir.display()),
+            )
+            .unwrap();
+            assert!(gate(&on_hdd), "HDD swap file {name:?}");
+            assert!(!gate(&on_a_partition), "SSD swap file {name:?}");
+            std::fs::remove_file(area).unwrap();
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
