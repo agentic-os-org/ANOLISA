@@ -20,6 +20,7 @@ import csv
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -234,6 +235,15 @@ def write_comparison(
         ) from error
     if aliases_source:
         raise BatchComparisonError(f"Output aliases a batch input: {output}")
+    # Replacing a FIFO would disconnect its reader and leave an ordinary
+    # CSV at the pipe path. File output requires a regular destination.
+    try:
+        mode = output.stat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            raise BatchComparisonError(f"Output is not a regular file: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
