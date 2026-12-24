@@ -220,6 +220,37 @@ def test_archived_batch_renders_summary_without_judge(
     assert "Step 3: Building summary table" in output
 
 
+@pytest.mark.parametrize("trace_arg", ["   ", " \t ", " explicit batch "])
+def test_analysis_uses_config_when_trace_override_is_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trace_arg: str
+) -> None:
+    module = _script("analyze", monkeypatch)
+    configured = _batch(tmp_path / "traces", "configured-batch", 100)
+    explicit = _batch(tmp_path, " explicit batch ", 200)
+    config = tmp_path / "config.yaml"
+    config.write_text("defaults:\n  trace_dir: traces\n", encoding="utf-8")
+    output = tmp_path / "output"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze.py", "--config", str(config), "--trace-dir", trace_arg,
+            "--output-dir", str(output),
+        ],
+    )
+
+    module.main()
+
+    selected = explicit if trace_arg.strip() else configured
+    report = json.loads(
+        (output / selected.name / "report.json").read_text(encoding="utf-8")
+    )
+    assert report["trace_name"] == selected.name
+    other = configured if selected == explicit else explicit
+    assert not (output / other.name).exists()
+
+
 @pytest.mark.parametrize(
     ("cwd", "trace_arg"),
     [

@@ -576,11 +576,10 @@ Examples:
 
     # Resolve trace dir
     trace_dir = settings["trace_dir"]
-    if args.trace_dir:
-        trace_dir = args.trace_dir
-    elif settings["trace_dir"] and os.path.isdir(settings["trace_dir"]):
+    explicit_trace_dir = bool(args.trace_dir and args.trace_dir.strip())
+    if not explicit_trace_dir and os.path.isdir(trace_dir):
         # If trace_dir points to the parent "traces" dir, find latest
-        latest = find_latest_batch_dir(Path(settings["trace_dir"]))
+        latest = find_latest_batch_dir(Path(trace_dir))
         if latest:
             trace_dir = str(latest)
             print(f"Using latest trace dir: {trace_dir}", file=sys.stderr)
