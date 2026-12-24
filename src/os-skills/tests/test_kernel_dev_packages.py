@@ -44,6 +44,7 @@ class KernelPackages(unittest.TestCase):
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.stub("uname", f'[ "$1" = -m ] && echo x86_64 || echo {KERNEL}')
         self.stub("gcc", "echo 'gcc (test) 13'")
+        self.stub("dpkg", '[ "$1" = --print-architecture ] && echo amd64')
         self.stub("sudo", 'exec "$@"')
         build = self.root / "modules" / KERNEL / "build"
         build.mkdir(parents=True)
@@ -100,15 +101,15 @@ class KernelPackages(unittest.TestCase):
         self.stub(
             "dpkg-query",
             r"""
-[ "$1" = -W ] && [ "$2" = '-f=${db:Status-Eflag} ${db:Status-Status}\n' ] || exit 2
+[ "$1" = -W ] && [ "$2" = '-f=${Architecture} ${db:Status-Eflag} ${db:Status-Status}\n' ] || exit 2
 echo "$3" >> calls
 case "$FAIL:$3" in
-    missing:make) echo "ok config-files" ;;
-    missing:flex) echo "ok half-configured" ;;
-    missing:bison) echo "reinstreq installed" ;;
-    missing:libelf-dev) echo "ok installed"; exit 1 ;;
+    missing:make) echo "amd64 ok config-files" ;;
+    missing:flex) echo "amd64 ok half-configured" ;;
+    missing:bison) echo "amd64 reinstreq installed" ;;
+    missing:libelf-dev) echo "amd64 ok installed"; exit 1 ;;
     missing:linux-headers-*) exit 1 ;;
-    *) echo "ok installed" ;;
+    *) echo "amd64 ok installed" ;;
 esac""",
         )
         proc = self.run_script("check-env.sh")
@@ -143,6 +144,35 @@ esac""",
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("(missing)", proc.stdout)
 
+    @unittest.skipUnless(shutil.which("dpkg-query"), "requires dpkg-query")
+    def test_debian_package_checks_use_native_or_all_architecture(self) -> None:
+        entries = {
+            "libelf-dev": [("amd64", "install ok installed"), ("i386", "install ok installed")],
+            "libssl-dev": [("i386", "install ok installed")],
+            "libncurses-dev": [("amd64", "deinstall ok config-files"),
+                               ("i386", "install ok installed")],
+        }
+        with (self.root / "status").open("w", encoding="utf-8") as status:
+            for package in sorted(DEB_COMMON | {f"linux-headers-{KERNEL}"}):
+                for arch, state in entries.get(package, [("all", "install ok installed")]):
+                    multiarch = "Multi-Arch: same\n" if arch != "all" else ""
+                    status.write(
+                        f"Package: {package}\nStatus: {state}\n"
+                        f"Architecture: {arch}\n{multiarch}"
+                        "Version: 1\nMaintainer: Test <test@example.org>\n"
+                        "Description: test dependency\n\n"
+                    )
+        self.stub(
+            "dpkg-query",
+            f'exec "{shutil.which("dpkg-query")}" --admindir="$PWD" "$@"',
+        )
+
+        proc = self.run_script("check-env.sh")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("sudo apt-get install -y libssl-dev libncurses-dev", proc.stdout)
+        self.assertNotIn("libelf-dev (missing)", proc.stdout)
+        self.assertNotIn("gcc (missing)", proc.stdout)
+
     def test_missing_query_tool(self) -> None:
         proc = self.run_script("check-env.sh")
         self.assertNotEqual(proc.returncode, 0)
@@ -167,7 +197,7 @@ esac""",
         self.assertIn(f"kernel-devel-{KERNEL} (1.0)", proc.stdout)
 
     def test_debian_missing_build_directory(self) -> None:
-        self.stub("dpkg-query", "echo 'ok installed'")
+        self.stub("dpkg-query", "echo 'all ok installed'")
         (self.root / "modules" / KERNEL / "build" / "Makefile").unlink()
         proc = self.run_script("check-env.sh")
         self.assertEqual(proc.returncode, 1)

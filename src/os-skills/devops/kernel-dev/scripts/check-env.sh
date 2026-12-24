@@ -38,6 +38,10 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
 if command -v dpkg-query &>/dev/null &&
     { command -v apt-get &>/dev/null || ! command -v rpm &>/dev/null; }; then
     PKG_MGR=apt-get
+    if ! DEB_ARCH=$(dpkg --print-architecture 2>/dev/null) || [ -z "$DEB_ARCH" ]; then
+        echo "Error: cannot determine native Debian package architecture." >&2
+        exit 1
+    fi
 elif command -v rpm &>/dev/null; then
     PKG_MGR=yum
     if command -v dnf &>/dev/null; then
@@ -63,13 +67,17 @@ echo ""
 
 MISSING=()
 check_package() {
-    local pkg="$1" status version
+    local pkg="$1" status version arch flag state
     if [ "$PKG_MGR" = apt-get ]; then
         # A hold changes the requested action, not the installed state.
-        if status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) &&
-            [ "$status" = "ok installed" ]; then
-            echo -e "  ${GREEN}✓${NC} $pkg"
-            return 0
+        # Multi-Arch packages can return one status row per architecture.
+        if status=$(dpkg-query -W -f='${Architecture} ${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null); then
+            while read -r arch flag state; do
+                if [[ ( "$arch" = "$DEB_ARCH" || "$arch" = all ) && "$flag $state" = "ok installed" ]]; then
+                    echo -e "  ${GREEN}✓${NC} $pkg"
+                    return 0
+                fi
+            done <<< "$status"
         fi
     elif version=$(rpm -q "$pkg" --qf '%{VERSION}\n' 2>/dev/null) &&
         [[ "$version" =~ [^[:space:]] ]]; then
