@@ -67,12 +67,22 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     let providers = spec["providers"].as_object().ok_or(Error::InvalidSchema)?;
     let events = spec["events"].as_object().ok_or(Error::InvalidSchema)?;
     for (name, provider) in providers {
-        require(
-            provider.get("include_compaction_context").is_none()
-                || provider["protocol"] == crate::PROVIDER_PROTOCOL,
-            &format!("/spec/providers/{name}/include_compaction_context"),
-            "compaction context requires a structured Provider",
-        )?;
+        for (grant, reason) in [
+            (
+                "include_compaction_context",
+                "compaction context requires a structured Provider",
+            ),
+            (
+                "include_process_identity",
+                "process identity requires a structured Provider",
+            ),
+        ] {
+            require(
+                provider.get(grant).is_none() || provider["protocol"] == crate::PROVIDER_PROTOCOL,
+                &format!("/spec/providers/{name}/{grant}"),
+                reason,
+            )?;
+        }
         if let Some(view) = provider.get("view") {
             require(
                 view["transport"]["argv"][0]

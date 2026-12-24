@@ -181,6 +181,18 @@ impl Process {
         json!({"pid":self.pid,"start_ticks":self.start,"uid":self.uid,"pid_namespace":self.namespace,"alive":self.check().is_ok()})
     }
 
+    /// Resolve only for an authorized recipient. The root may have exited since admission.
+    pub(super) fn provider_reference(&self) -> Option<aw_provider::LinuxProcess> {
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        self.check().ok()?;
+        Some(aw_provider::LinuxProcess {
+            pid: self.pid,
+            start_ticks: self.start.parse().ok()?,
+            pid_namespace: self.namespace.clone(),
+            boot_id: boot_id.trim().to_owned(),
+        })
+    }
+
     pub(super) fn generation(&self) -> String {
         let key = json!([self.namespace, self.pid, self.start]);
         format!("{:x}", Sha256::digest(key.to_string().as_bytes()))

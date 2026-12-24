@@ -112,6 +112,7 @@ impl From<AdmissionError> for Error {
 struct Provider {
     native: bool,
     hook: bool,
+    include_process_identity: bool,
     command: CommandSpec,
     config: Value,
     timeout: Duration,
@@ -580,6 +581,7 @@ fn provider(value: &Value, context: &ProcessContext) -> Result<Provider, Error> 
     let output_bytes = positive(&value["max_output_bytes"])?;
     Ok(Provider {
         native: value["protocol"] == "native-hook/v1alpha1",
+        include_process_identity: value["include_process_identity"] == true,
         hook: value["protocol"]
             .as_str()
             .unwrap_or(aw_config::HOOK_PROTOCOL)

@@ -95,6 +95,7 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 | `providers.<id>.timeout_ms` | Positive per-call ceiling (also capped by remaining event budget) |
 | `providers.<id>.max_output_bytes` | Positive stdout ceiling |
 | `providers.<id>.config` | Required opaque JSON object for structured Providers; `{}` for native Hooks; omit or `{}` for boolean Hooks |
+| `providers.<id>.include_process_identity` | Set `true` to share the verified [root process identity](providers/protocol.md#root-process-identity) with this structured Provider. Omit to disable. |
 | `events.<name>.enabled` | Required boolean for declared events (omitted = disabled) |
 | `events.<name>.required` | Defaults to `false`. A disabled event cannot be required. An applicable enabled event is required for a target if this flag is `true` or any applicable step has `assurance: enforce`. |
 | `events.<name>.budget_ms` | Optional positive override of default event budget |

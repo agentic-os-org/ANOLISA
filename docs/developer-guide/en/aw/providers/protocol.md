@@ -91,11 +91,34 @@ Every `invoke` carries four `identity` layers, each with `provenance` (`platform
 | Layer | Fields |
 | --- | --- |
 | `configuration` | `config_revision`, reserved `deployment_id` (`null` in local Service) |
-| `instance` | `target`, root `instance_id`, `startup_generation`, reserved `managed_target` (`null` in local Service) |
+| `instance` | `target`, root `instance_id`, `startup_generation`, optional process reference in `managed_target` |
 | `session` | Root `instance_id`, `native_session_id`, `binding_generation` |
 | `invocation` | Scoped `task_id`, `call_id`, normalized `tool_name`, `input_sha256` |
 
-Use `identity.instance.instance_id` and `identity.session.binding_generation` to correlate across session start, tool callbacks, and session end (`event.agent.instance_id` identifies the active task scope; reserved task generation appears in `binding.task_version`). `Protocol::bind_obligation` preserves the admitted `identity` and `binding` for `execute_obligation`.
+Use `identity.instance.instance_id` and `identity.session.binding_generation` to correlate across session start, tool callbacks, and session end (`event.agent.instance_id` identifies the active task scope; reserved task generation appears in `binding.task_version`). AW checks the grant separately for each `invoke` and `execute_obligation` recipient.
+
+#### Root process identity
+
+Set `include_process_identity: true` on the trusted `aw-provider/v1alpha2` definition, alongside `config`. Private configuration and Hook data cannot grant access. Enable this option only after the recipient supports the object form of `identity.instance.managed_target`.
+
+**Migration from string references.** Earlier `aw-provider/v1alpha2` schemas allowed a string `reference` for `kind: linux_process`. This kind now requires an object with `pid`, `start_ticks`, `pid_namespace` and `boot_id`. To keep an opaque string, configure the sender and receiver to use a different `kind` that both support. Integrations that use the default `managed_target: null` need no changes.
+
+The Service checks the root process before each authorized request. Child tasks use the same root. The reference identifies the managed Agent (`platform_confirmed`) or the verified owner of an application instance (`peer_verified`). A shared host can run several sessions. A tool worker can run in a separate process.
+
+```json
+{
+  "kind": "linux_process",
+  "provenance": "peer_verified",
+  "reference": {
+    "pid": 42,
+    "start_ticks": 456,
+    "pid_namespace": "pid:[123]",
+    "boot_id": "12345678-1234-1234-1234-123456789abc"
+  }
+}
+```
+
+Treat `null` as unavailable. This is the default and also applies if the Service cannot verify the reference. Before you apply a process policy, verify the sender's authority and use the same Linux procfs PID view as the Service. Match all four fields against the live target. Read `start_ticks` from field 22 of `/proc/<pid>/stat`, `pid_namespace` from the `/proc/<pid>/ns/pid` link and `boot_id` from `/proc/sys/kernel/random/boot_id`. If the view or identity differs, stop the binding. A PID can be reused. The request digest covers this reference but grants no authority.
 
 ### Model sends and context compaction
 

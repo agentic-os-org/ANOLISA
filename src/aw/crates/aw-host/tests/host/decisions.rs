@@ -377,3 +377,58 @@ fn failed_obligation_registration_prevents_spawn_and_failed_receipt_write_blocks
         );
     }
 }
+
+#[test]
+fn decision_and_executor_have_independent_process_grants() {
+    for recipient in ["semantic", "snapshots"] {
+        let fixture = Fixture::new();
+        let mut document = workflow(&fixture, "enforce");
+        document["spec"]["providers"][recipient]["include_process_identity"] = json!(true);
+        let host = fixture.prepare(&document);
+        let cancelled = AtomicBool::new(false);
+        let opened = host
+            .event(
+                callback("snapshot-completed"),
+                Instant::now() + TIMEOUT,
+                &cancelled,
+            )
+            .unwrap()
+            .with_identity(aw_provider::IdentityContext {
+                instance_id: "root".into(),
+                startup_generation: Some("generation".into()),
+                provenance: aw_provider::Provenance::PeerVerified,
+                task_id: Some("instance-1".into()),
+            })
+            .unwrap()
+            .with_process_identity(&|| {
+                Some(aw_provider::LinuxProcess {
+                    pid: 42,
+                    start_ticks: 456,
+                    boot_id: "12345678-1234-1234-1234-123456789abc".into(),
+                    pid_namespace: "pid:[123]".into(),
+                })
+            })
+            .with_binding(context(), &|| true)
+            .unwrap()
+            .with_obligation_audit(&|_| true);
+        let invocation = opened.invoke("semantic").unwrap();
+        invocation.result.unwrap();
+        let check = |id: &str, name: &str| {
+            let identity = &fixture.call(id)["request"]["identity"];
+            assert_eq!(identity["instance"]["instance_id"], "root");
+            assert_eq!(identity["invocation"]["task_id"], "instance-1");
+            let target = &identity["instance"]["managed_target"];
+            if name == recipient {
+                assert_eq!(target["reference"]["pid"], 42);
+            } else {
+                assert!(target.is_null());
+            }
+        };
+        check(&invocation.record.request_id, "semantic");
+        let actions = invocation.trace.unwrap().actions;
+        assert_eq!(actions.len(), 2);
+        for action in actions {
+            check(&action.record.request_id, "snapshots");
+        }
+    }
+}

@@ -1,7 +1,8 @@
 //! Correlate external responses without granting execution or adoption authority.
 
 use crate::{
-    identity, parsing, Error, EventGate, IdentityContext, REQUEST_SCHEMA, RESPONSE_SCHEMA, VERSION,
+    identity, parsing, Error, EventGate, IdentityContext, LinuxProcess, REQUEST_SCHEMA,
+    RESPONSE_SCHEMA, VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -287,7 +288,7 @@ impl Protocol {
     /// Rejects an existing digest, a different method or an invalid request. Use
     /// [`Self::parse_request`] for untrusted bytes so duplicate fields remain visible.
     pub fn bind_invocation(&self, value: Value) -> Result<Request, Error> {
-        self.bind_request(value, "invoke", None)
+        self.bind_request(value, "invoke", None, None)
     }
 
     /// Bind an invocation with identity context supplied by the admitting runtime.
@@ -299,10 +300,23 @@ impl Protocol {
         value: Value,
         context: &IdentityContext,
     ) -> Result<Request, Error> {
+        self.bind_runtime_invocation_with_process(value, context, None)
+    }
+
+    /// Bind the verified root process only when this recipient has a grant.
+    ///
+    /// # Errors
+    /// Rejects conflicting or invalid identity and malformed invocations.
+    pub fn bind_runtime_invocation_with_process(
+        &self,
+        value: Value,
+        context: &IdentityContext,
+        process: Option<&LinuxProcess>,
+    ) -> Result<Request, Error> {
         if value.get("identity").is_some() {
             return Err(Error::Invalid("expected an invocation without identity"));
         }
-        self.bind_request(value, "invoke", Some(context))
+        self.bind_request(value, "invoke", Some(context), process)
     }
 
     /// Binds a locally authorized action to its existing identity and exact request bytes.
@@ -312,7 +326,7 @@ impl Protocol {
     /// Rejects missing or mismatched identity, incorrect methods, malformed obligations
     /// and invalid or oversized context.
     pub fn bind_obligation(&self, value: Value) -> Result<Request, Error> {
-        self.bind_request(value, "execute_obligation", None)
+        self.bind_request(value, "execute_obligation", None, None)
     }
 
     fn bind_request(
@@ -320,12 +334,13 @@ impl Protocol {
         mut value: Value,
         method: &str,
         context: Option<&IdentityContext>,
+        process: Option<&LinuxProcess>,
     ) -> Result<Request, Error> {
         if value["method"] != method || value.get("input_digest").is_some() {
             return Err(Error::Invalid("expected an unbound Provider request"));
         }
         crate::exact_input::project_wire_input(&mut value)?;
-        identity::complete_local(&mut value, context);
+        identity::complete_local(&mut value, context, process);
         let digest = binding(&value)?;
         let object = value
             .as_object_mut()
@@ -358,7 +373,7 @@ impl Protocol {
             ));
         }
         crate::exact_input::project_wire_input(&mut value)?;
-        identity::complete_local(&mut value, None);
+        identity::complete_local(&mut value, None, None);
         encode(&value["event"])?;
         let object = value
             .as_object_mut()

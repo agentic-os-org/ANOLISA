@@ -201,6 +201,7 @@ fn structured_before_and_after_outputs_and_agent_exit_status_are_preserved() {
     let fixture = Fixture::new();
     let mut document = fixture.document();
     fixture.provider(&mut document);
+    document["spec"]["providers"]["policy"]["include_process_identity"] = json!(true);
     let service = Service::start(&fixture, &document);
     let allowed =
         fixture.successful(fixture.launch(&["--run-id", "allow", "--scenario", "allow"], None));
@@ -222,6 +223,11 @@ fn structured_before_and_after_outputs_and_agent_exit_status_are_preserved() {
     assert_eq!(instance, &invocations[1]["identity"]["instance"]);
     assert_eq!(instance["provenance"], "platform_confirmed");
     assert!(instance["startup_generation"].as_str().is_some());
+    let target = &instance["managed_target"];
+    assert_eq!(target["kind"], "linux_process");
+    assert_eq!(target["provenance"], "platform_confirmed");
+    let pid = fs::read_to_string(fixture.root.join("started-allow")).unwrap();
+    assert_eq!(target["reference"]["pid"], pid.parse::<u32>().unwrap());
     service.released(&fixture);
     let blocked =
         fixture.successful(fixture.launch(&["--run-id", "deny", "--scenario", "block"], None));

@@ -135,6 +135,10 @@ Qoder 与 OpenClaw 的模板行为差异：
 4. 确认校验输出 `configuration valid`，并用一次实际工具调用验证规则生效。
 5. 如需回退，退出 Agent、停止服务，将 `$AW_HOME/aw.yaml.bak` 覆盖回 `$AW_HOME/aw.yaml` 后重启。
 
+### 共享 Agent 进程身份
+
+确认受信任的 Provider 支持[根进程身份](../../../developer-guide/zh/aw/providers/protocol.md#根进程身份)后，在完整配置的 `spec.providers.<name>` 下设置 `include_process_identity: true`。该 Provider 即可接收已核验的根进程 PID、启动时钟计数、PID 命名空间和系统启动 ID。删除该设置可停止共享进程引用。
+
 ## 为 Hook 步骤选择工具
 
 在 `tool.before.steps` 或 `tool.after.steps` 的步骤中添加 `match`，缩小该步骤覆盖的工具范围。例如，同时匹配 Qoder 与 OpenClaw 的 Shell 工具：
