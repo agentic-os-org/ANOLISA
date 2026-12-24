@@ -1,6 +1,6 @@
 //! Confirm removal through a newly adopted ConfigChange route without sending a prompt.
 
-use super::{files, merge, Registration};
+use super::{files, Registration};
 use crate::Result;
 use serde_json::{json, Value};
 use std::{
@@ -63,9 +63,7 @@ impl Registration {
             ready: receipt.clone(),
         };
         Self::remove_qoder_groups(settings, &owned)?;
-        if let Self::Qoder { groups, .. } = &removal {
-            files::update(settings, |value| merge(value, groups))?;
-        }
+        removal.install()?;
         let deadline = Instant::now() + Duration::from_secs(15);
         for sequence in 0..15 {
             std::thread::sleep(Duration::from_millis(500));
@@ -75,7 +73,7 @@ impl Registration {
                 if ack["token"] != token || ack["adapter"] != "qoder" {
                     return Err("detach confirmation mismatch".into());
                 }
-                removal.remove_groups()?;
+                removal.remove()?;
                 return Ok(());
             }
             if Instant::now() >= deadline {

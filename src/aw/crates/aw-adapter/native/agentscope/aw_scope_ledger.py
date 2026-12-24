@@ -19,6 +19,36 @@ class CallbackFailure(RuntimeError):
     """A fixed adapter failure code, separate from a native policy denial."""
 
 
+async def _run_callback(
+    arguments: list[str], value: bytearray | dict[str, Any], deadline: float, **options: Any
+) -> tuple[int, bytes, bytes]:
+    """Keep child startup and the request within one absolute deadline."""
+    proc = None
+    try:
+        async with asyncio.timeout_at(deadline):
+            proc = await asyncio.create_subprocess_exec(
+                *arguments,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                **options,
+            )
+            stdout, stderr = await proc.communicate(
+                value if isinstance(value, bytearray) else json.dumps(value).encode()
+            )
+    except BaseException:
+        if proc is not None:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await proc.wait()
+        raise
+    return proc.returncode, stdout, stderr
+
+
 # Legacy task scope per bridge process, opened before the first hook event and
 # closed at process exit; the invocation ledger recycles correlation capacity
 # per call instead of per instance release.
@@ -284,30 +314,9 @@ class AwTaskScope:
         if close_event:
             arguments += ["--close-event", "true"]
         deadline = asyncio.get_running_loop().time() + timeout
-        proc = None
-        try:
-            async with asyncio.timeout_at(deadline):
-                proc = await asyncio.create_subprocess_exec(
-                    *arguments,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                    env=self.config.get("provider_environment"),
-                )
-                stdout, stderr = await proc.communicate(
-                    json.dumps(value).encode()
-                )
-        except BaseException:
-            if proc is not None:
-                if proc.returncode is None:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                await proc.wait()
-            raise
-        return proc.returncode, stdout, stderr
+        return await _run_callback(
+            arguments, value, deadline, env=self.config.get("provider_environment")
+        )
 
     async def reserve(self) -> None:
         if not self.config.get("resident_policy_reload"):

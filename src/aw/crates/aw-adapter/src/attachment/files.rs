@@ -34,11 +34,24 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn create(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn settings(path: &Path) -> Result<Option<serde_json::Value>> {
+    match read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn stage<'a>(path: &'a Path, bytes: &[u8]) -> Result<(&'a Path, tempfile::NamedTempFile)> {
     let parent = path.parent().ok_or("native settings have no parent")?;
     let mut next = tempfile::NamedTempFile::new_in(parent)?;
     next.write_all(bytes)?;
     next.as_file().sync_all()?;
+    Ok((parent, next))
+}
+
+pub(super) fn create(path: &Path, bytes: &[u8]) -> Result<()> {
+    let (parent, next) = stage(path, bytes)?;
     next.persist_noclobber(path).map_err(|error| error.error)?;
     sync_parent(parent).map_err(after_publication)
 }
@@ -60,35 +73,22 @@ pub(super) fn update(
     let mut value: serde_json::Value = serde_json::from_slice(&original)?;
     let previous = value.clone();
     change(&mut value)?;
-    if read(path)? != original {
-        return Err("native settings changed before publication".into());
-    }
+    let check_original = || -> Result<()> {
+        if read(path)? != original {
+            return Err("native settings changed before publication".into());
+        }
+        Ok(())
+    };
+    check_original()?;
     if value == previous {
         return Ok(());
     }
-    let parent = path.parent().ok_or("native settings have no parent")?;
-    let mut next = tempfile::NamedTempFile::new_in(parent)?;
-    next.write_all(&serde_json::to_vec(&value)?)?;
-    next.as_file().sync_all()?;
-    if read(path)? != original {
-        return Err("native settings changed before publication".into());
-    }
+    let (parent, next) = stage(path, &serde_json::to_vec(&value)?)?;
+    check_original()?;
     let source = std::ffi::CString::new(next.path().as_os_str().as_bytes())?;
     let destination = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     // Exchange retains the actual displaced inode, including racing native writes.
-    // SAFETY: both terminated path buffers remain live during renameat2.
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    crate::publication::rename(&source, &destination, libc::RENAME_EXCHANGE)?;
     finish_exchange(parent, next, &original).map_err(after_publication)
 }
 
@@ -153,9 +153,7 @@ mod tests {
 
     #[test]
     fn settings_updates_preserve_native_data_and_reject_symlinks_and_racing_edits() {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/attachment-tests");
-        fs::create_dir_all(&parent).unwrap();
-        let directory = tempfile::tempdir_in(parent).unwrap();
+        let directory = crate::test_support::target_tempdir("attachment-tests");
         let path = directory.path().join("settings.json");
         fs::write(&path, b"{\"native\":true}").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

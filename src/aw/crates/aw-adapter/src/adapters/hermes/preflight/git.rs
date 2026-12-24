@@ -18,11 +18,7 @@ pub(super) fn inspect(
     let output = aw_exec::run(
         &probe,
         &[],
-        aw_exec::Limits {
-            input_bytes: 0,
-            stdout_bytes: 4 * 1024 * 1024,
-            stderr_bytes: 4096,
-        },
+        super::PROBE_LIMITS,
         std::time::Instant::now() + PROBE_TIMEOUT,
         cancelled,
     )?;

@@ -1,6 +1,5 @@
 use super::*;
 use crate::adapter;
-use aw_core::admission::StepExecution;
 
 #[test]
 fn compact_projects_only_the_reply_session_and_attempt() {
@@ -90,32 +89,7 @@ fn withholding_is_limited_to_the_ordinary_resident_launch() {
 
 #[test]
 fn replacement_registers_outermost_so_observers_unwind_first() {
-    let steps: Vec<_> = ["observe", "user", "compress"]
-        .into_iter()
-        .map(|id| AdmittedStep {
-            assurance: None,
-            post_permission: false,
-            event: "tool.after".into(),
-            step_id: id.into(),
-            provider: id.into(),
-            event_tools: vec!["*".into()],
-            step_tools: vec!["*".into()],
-            on_error: "report".into(),
-            execution: if id == "user" {
-                StepExecution::Native
-            } else {
-                StepExecution::Provider {
-                    operation: "record".into(),
-                    effects: vec![if id == "compress" {
-                        "replace_result"
-                    } else {
-                        "observe"
-                    }
-                    .into()],
-                }
-            },
-        })
-        .collect();
+    let steps = crate::test_support::replacement_steps_with_native();
     let (events, hooks) = event_routes(
         &json!({"spec":{"events":{},"execution":{"default_event_budget_ms":5000}}}),
         &steps,
@@ -149,9 +123,7 @@ fn managed_console_uses_private_registry_and_other_modes_keep_native_plugins() {
         let root = tempfile::tempdir().unwrap();
         let working = root.path().join("home");
         fs::create_dir(&working).unwrap();
-        let launch = root.path().join("launch");
-        fs::create_dir(&launch).unwrap();
-        let files = crate::test_support::Artifacts(launch);
+        let files = crate::test_support::Artifacts::create(root.path().join("launch"));
         let mut prepared = Prepared {
             input: LaunchInput {
                 document: json!({"spec":{"events":{},"execution":{"default_event_budget_ms":5000}}}),

@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 mod native;
-pub(super) use native::normalize_tools;
+pub(super) use native::{normalize_final, normalize_tools};
 
 const fn eq_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -230,6 +230,11 @@ pub(crate) fn format_route_error(
     }
 }
 
+fn sdk_route_error(error: RouteError) -> crate::Error {
+    let (invalid, range, non_integral) = SDK_BUDGET_ERRORS;
+    format_route_error(error, invalid, range, non_integral)
+}
+
 pub(crate) fn resident_supported(capabilities: &AdapterCapabilities) -> Result<()> {
     if RESIDENT_DIALECTS
         .iter()
@@ -267,16 +272,8 @@ pub(crate) fn compile_standard_resident_routes(
     {
         return Err("resident policy updates require a supported resident Source profile".into());
     }
-    aw_core::routes::compile(document, steps, &RouteOptions::standard(capabilities)).map_err(
-        |error| {
-            format_route_error(
-                error,
-                SDK_BUDGET_ERRORS.0,
-                SDK_BUDGET_ERRORS.1,
-                SDK_BUDGET_ERRORS.2,
-            )
-        },
-    )
+    aw_core::routes::compile(document, steps, &RouteOptions::standard(capabilities))
+        .map_err(sdk_route_error)
 }
 
 pub(crate) fn compile_resident_routes(
@@ -341,14 +338,7 @@ pub(crate) fn routes(
         .and_then(|dialect| dialect.options)
         .map(|build| build(adapter))
         .unwrap_or_else(|| sdk_worker_explicit(adapter));
-    let prepared = aw_core::routes::compile(document, steps, &options).map_err(|error| {
-        format_route_error(
-            error,
-            SDK_BUDGET_ERRORS.0,
-            SDK_BUDGET_ERRORS.1,
-            SDK_BUDGET_ERRORS.2,
-        )
-    })?;
+    let prepared = aw_core::routes::compile(document, steps, &options).map_err(sdk_route_error)?;
     Ok(convert_routes(&prepared))
 }
 
@@ -379,20 +369,7 @@ mod tests {
 
     #[test]
     fn skill_resolution_is_selected_only_for_its_operation_and_native_tool() {
-        let mut step = AdmittedStep {
-            assurance: None,
-            post_permission: false,
-            event: "tool.before".into(),
-            step_id: "skill".into(),
-            provider: "security".into(),
-            event_tools: vec!["*".into()],
-            step_tools: vec!["native:qoder-sdk:Skill".into()],
-            on_error: "block".into(),
-            execution: StepExecution::Provider {
-                operation: "check_skill".into(),
-                effects: vec!["observe".into(), "block".into()],
-            },
-        };
+        let mut step = crate::test_support::skill_step("qoder-sdk");
         assert!(checks_skill(&step, "qoder-sdk"));
         assert!(!checks_skill(&step, "qwenpaw"));
         let document = json!({"spec":{"execution":{"default_event_budget_ms":1000}}});

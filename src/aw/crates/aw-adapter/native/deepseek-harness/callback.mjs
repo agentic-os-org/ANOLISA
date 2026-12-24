@@ -15,14 +15,12 @@ export function transport(config) {
   const stopAll = () => {
     for (const child of children) stop(child);
   };
-  process.on("exit", stopAll);
-  process.on("SIGINT", stopAll);
-  process.on("SIGTERM", stopAll);
+  const stopEvents = ["exit", "SIGINT", "SIGTERM"];
+  for (const event of stopEvents) process.on(event, stopAll);
   return {
     dispose() {
       stopAll();
-      for (const event of ["exit", "SIGINT", "SIGTERM"])
-        process.off(event, stopAll);
+      for (const event of stopEvents) process.off(event, stopAll);
     },
     async invoke(hook, payload, signal) {
       const input = Buffer.from(JSON.stringify(payload));

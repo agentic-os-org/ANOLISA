@@ -57,11 +57,7 @@ pub fn groups(executable: &Path, descriptor: &Path, sequential: Option<bool>) ->
 }
 
 fn read_settings(settings: &Path) -> Result<Value> {
-    match super::files::read(settings) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(error) => Err(error),
-    }
+    Ok(super::files::settings(settings)?.unwrap_or_else(|| json!({})))
 }
 
 /// Check whether any native Hook still uses the startup descriptor in these groups.

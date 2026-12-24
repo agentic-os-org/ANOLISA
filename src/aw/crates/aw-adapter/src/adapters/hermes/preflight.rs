@@ -15,6 +15,11 @@ use std::{
 
 // Large editable checkouts under cold filesystem I/O can exceed the 5-second default probe deadline.
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_LIMITS: aw_exec::Limits = aw_exec::Limits {
+    input_bytes: 0,
+    stdout_bytes: 4 * 1024 * 1024,
+    stderr_bytes: 4096,
+};
 
 /// Validate the selected installation before and after native dotenv loading.
 pub(super) fn checked_profile_command(
@@ -116,11 +121,7 @@ with open(sys.argv[-1], 'w', encoding='utf-8') as stream:
     let (output, bytes) = adapter::Probe(cancelled).run_python(
         installation,
         &[],
-        aw_exec::Limits {
-            input_bytes: 0,
-            stdout_bytes: 4 * 1024 * 1024,
-            stderr_bytes: 4096,
-        },
+        PROBE_LIMITS,
         std::time::Instant::now() + PROBE_TIMEOUT,
         aw_exec::CleanupMode::Immediate,
     )
@@ -179,11 +180,7 @@ with open(sys.argv[-1], 'w', encoding='utf-8') as stream:
     let (output, bytes) = adapter::Probe(cancelled).run_python(
         discovery.clone(),
         &[],
-        aw_exec::Limits {
-            input_bytes: 0,
-            stdout_bytes: 4 * 1024 * 1024,
-            stderr_bytes: 4096,
-        },
+        PROBE_LIMITS,
         std::time::Instant::now() + PROBE_TIMEOUT,
         aw_exec::CleanupMode::Immediate,
     )?;

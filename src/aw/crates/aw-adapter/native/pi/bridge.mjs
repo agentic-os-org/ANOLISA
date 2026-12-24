@@ -37,6 +37,10 @@ function identifier(value, label) {
   return value;
 }
 
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 async function invoke(config, hook, payload, signal, verify) {
   const input = Buffer.from(JSON.stringify(payload));
   if (input.length > 1024 * 1024) throw new Error("native_input_limit");
@@ -62,9 +66,7 @@ async function invoke(config, hook, payload, signal, verify) {
   try { directive = stdout.length ? JSON.parse(stdout.toString("utf8")) : {}; }
   catch { throw new Error("invalid_pi_directive_json"); }
   if (
-    !directive ||
-    typeof directive !== "object" ||
-    Array.isArray(directive) ||
+    !isObject(directive) ||
     Object.keys(directive).some(
       (key) => !["block", "reason", "aw_replacement", "aw_withheld", "aw_updated_input"].includes(key),
     ) ||
@@ -78,8 +80,8 @@ async function invoke(config, hook, payload, signal, verify) {
   }
   if (Object.hasOwn(directive, "aw_updated_input") &&
       (hook.event !== "tool.before" ||
-       Object.keys(directive).length !== 1 || !directive.aw_updated_input || typeof directive.aw_updated_input !== "object" ||
-       Array.isArray(directive.aw_updated_input))) throw new Error("invalid_pi_input_replacement");
+       Object.keys(directive).length !== 1 || !isObject(directive.aw_updated_input)))
+    throw new Error("invalid_pi_input_replacement");
   if (verify && directive.aw_updated_input) {
     // Bind the ledger to Provider number tokens as well as Pi's executable projection.
     directive.wireInput = config.scope.approvalInput(response.replacementJson, directive.aw_updated_input);
@@ -100,19 +102,17 @@ async function invoke(config, hook, payload, signal, verify) {
   return directive;
 }
 
+function singleTextBlock(content) {
+  return Array.isArray(content) && content.length === 1 && content[0]?.type === "text";
+}
+
 // Only projected text fields may change in the returned envelope.
 function validateReplacement(result, replacement) {
   if (
     !result ||
-    !replacement ||
-    typeof replacement !== "object" ||
-    Array.isArray(replacement) ||
-    !Array.isArray(result.content) ||
-    result.content.length !== 1 ||
-    result.content[0]?.type !== "text" ||
-    !Array.isArray(replacement.content) ||
-    replacement.content.length !== 1 ||
-    replacement.content[0]?.type !== "text"
+    !isObject(replacement) ||
+    !singleTextBlock(result.content) ||
+    !singleTextBlock(replacement.content)
   ) {
     throw new Error("invalid_pi_replacement");
   }
@@ -164,14 +164,11 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   const previousAfter = agent.afterToolCall;
   const active = new Map();
   const checkedResults = new Map();
-  const beforeRoutes = config.hooks.filter(
-    (hook) => hook.event === "tool.before",
-  );
+  const routesFor = event => config.hooks.filter(hook => hook.event === event);
+  const beforeRoutes = routesFor("tool.before");
   const askRoutes = beforeRoutes.filter(hook => hook.ask);
   const inputRoute = beforeRoutes.find(hook => hook.replace_input);
-  const afterRoutes = config.hooks.filter(
-    (hook) => hook.event === "tool.after",
-  );
+  const afterRoutes = routesFor("tool.after");
   const protects = (hook, name) => protectsResult(hook, name, "pi", config.replacement_step);
   const protectsTool = name => afterRoutes.some(hook => protects(hook, name));
   const strict = afterRoutes.some(hook => hook.on_error === "withhold_result");
@@ -207,15 +204,13 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
           };
       } catch (error) {
         process.stderr.write(`AW ${hook.event} step ${hook.step} failed; cause=${callbackFailure(error)}; on_error=${hook.on_error}\n`);
+        signal?.throwIfAborted();
+        scope?.checkExecution();
         if (hook.event === "tool.after") {
-          signal?.throwIfAborted();
-          scope?.checkExecution();
           // Finish the ordered event even after one callback failed.
           if (protects(hook, payload.tool_call.name)) withhold = true;
           continue;
         }
-        signal?.throwIfAborted();
-        scope?.checkExecution();
         // An unmatched callback may only be opening the event for a shadow
         // or a later mandatory step. Keep walking the ordered callbacks.
         if (!enforcesTool(hook, payload.tool_call.name, "pi")) continue;
@@ -299,11 +294,13 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       throw new Error("AW Pi in-flight tool capacity exceeded");
     }
     // A selected event must submit its complete ordered step list to the Service.
-    const unchecked = () => {
-      if (needsPolicy) return { block: true, reason: "AW tool policy unavailable" };
+    const rememberNative = () => {
       active.set(call, { object: context.toolCall, name: toolName, checkAfter });
       return original;
     };
+    const unchecked = () => needsPolicy
+      ? { block: true, reason: "AW tool policy unavailable" }
+      : rememberNative();
     // Native permission may have awaited while the attachment was retired.
     if (scope?.attached === false) return unchecked();
     if (!checkBefore && !checkAfter) {
@@ -323,9 +320,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         scope.checkExecution();
       }
       signal?.throwIfAborted();
-      if (scope?.attached === false) return unchecked();
-      active.set(call, { object: context.toolCall, name: toolName, checkAfter });
-      return original;
+      return scope?.attached === false ? unchecked() : rememberNative();
     };
     if (!checkBefore && !approval) encoded = resultInputJson(encoded, afterRoutes);
     if (!encoded || Buffer.byteLength(encoded) > 1024 * 1024) return oversized();
@@ -533,10 +528,10 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   }
   agent[installed] = true;
   const lifecycle = {
-    "compact.before": config.hooks.filter(hook => hook.event === "compact.before"),
-    "session.start": config.hooks.filter(hook => hook.event === "session.start"),
-    "turn.stop": config.hooks.filter(hook => hook.event === "turn.stop"),
-    "session.end": config.hooks.filter(hook => hook.event === "session.end"),
+    "compact.before": routesFor("compact.before"),
+    "session.start": routesFor("session.start"),
+    "turn.stop": routesFor("turn.stop"),
+    "session.end": routesFor("session.end"),
   };
   const reportsLifecycle = Object.values(lifecycle).some(hooks => hooks.length);
   const lifecycleSession = reportsLifecycle
@@ -585,7 +580,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       await observeLifecycle("session.end", { reason });
     },
     async submit(text, turn, signal, skill) {
-      const hooks = config.hooks.filter(hook => hook.event === "input.submit");
+      const hooks = routesFor("input.submit");
       if (!hooks.length) return;
       const payload = { ...skill, event: "input.submit", text, aw_turn_id: turn,
         session_id: identifier(session.sessionManager.getSessionId(), "session id") };
@@ -659,25 +654,19 @@ const installed = Symbol("aw.pi.installed");
 
 
 export function publishReady(config = configuration()) {
-      const temporary = `${config.ready_path}.${process.pid}.tmp`;
-      try {
-        writeFileSync(
-          temporary,
-          JSON.stringify({
-            version: 1,
-            adapter: "pi",
-            pid: process.pid,
-            token: config.ready_token,
-            hooks: config.hooks.length,
-          }),
-          { mode: 0o600, flag: "wx" },
-        );
-        renameSync(temporary, config.ready_path);
-      } finally {
-        try {
-          unlinkSync(temporary);
-        } catch (error) {
-          if (error.code !== "ENOENT") throw error;
-        }
-      }
+  const temporary = `${config.ready_path}.${process.pid}.tmp`;
+  try {
+    const receipt = {
+      version: 1,
+      adapter: "pi",
+      pid: process.pid,
+      token: config.ready_token,
+      hooks: config.hooks.length,
+    };
+    writeFileSync(temporary, JSON.stringify(receipt), { mode: 0o600, flag: "wx" });
+    renameSync(temporary, config.ready_path);
+  } finally {
+    try { unlinkSync(temporary); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
 }

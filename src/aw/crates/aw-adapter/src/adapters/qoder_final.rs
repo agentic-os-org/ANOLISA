@@ -4,7 +4,7 @@ use crate::{
     adapter::{self, LaunchContext, LaunchInput, NativeContext},
     Result,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{fs, path::Path, sync::atomic::AtomicBool};
 
 pub(super) fn profile(
@@ -92,32 +92,17 @@ pub(super) fn configure(context: &LaunchContext<'_>) -> Result<std::path::PathBu
 }
 
 pub(super) fn normalize(binding: &NativeContext, native: &Value) -> Result<Value> {
-    if native["hook_event_name"] != "AWFinalToolResult"
-        || native["tool_name"] != "Bash"
-        || native.get("aw_source").is_some()
-        || !native["tool_response"]["isError"].is_boolean()
-        || !native["tool_response"]["content"]
-            .as_array()
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .all(|item| item["type"] == "text" && item["text"].is_string())
-            })
-    {
-        return Err("Qoder final gate requires a bound Bash text result".into());
+    const ERROR: &str = "Qoder final gate requires a bound Bash text result";
+    if native["tool_name"] != "Bash" {
+        return Err(ERROR.into());
     }
-    let mut payload = native.clone();
-    payload["hook_event_name"] = json!("PostToolUse");
-    let mut event =
-        super::sdk_tools::normalize_tools(binding, "tool.after", &payload, "qoder-sdk")?;
-    event["name"] = json!("security.violation");
-    event["native"] = native.clone();
-    Ok(event)
+    super::sdk_tools::normalize_final(binding, native, "qoder-sdk", ERROR)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn final_profiles_require_exact_worker_sources_and_platforms() {

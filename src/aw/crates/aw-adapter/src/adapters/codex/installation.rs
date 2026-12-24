@@ -1,60 +1,25 @@
 //! Install stable, reviewable hook definitions without granting native trust.
 
 use super::{hook_command, native_event};
-use crate::Result;
+use crate::{
+    publication::{self, check_cancelled},
+    Result,
+};
 use aw_config::requirements::HookRequirement;
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-        },
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
-struct InstallationLock(fs::File);
-
-impl Drop for InstallationLock {
-    fn drop(&mut self) {
-        // An unrelated concurrent fork may retain the descriptor until exec.
-        // SAFETY: the owned file keeps the locked descriptor valid through Drop.
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-fn installation_lock(directory: &Path) -> Result<InstallationLock> {
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(directory.join(".aw-install.lock"))?;
-    let stat = lock.metadata()?;
-    // SAFETY: geteuid reads identity; flock applies only to the owned descriptor.
-    if !stat.is_file()
-        || stat.uid() != unsafe { libc::geteuid() }
-        || stat.mode() & 0o777 != 0o600
-        || stat.nlink() != 1
-        || unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
-    {
-        return Err("Codex AW installation lock is unsafe or already held".into());
-    }
-    Ok(InstallationLock(lock))
-}
-
-fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err(aw_exec::Error::Cancelled.into());
-    }
-    Ok(())
+fn installation_lock(directory: &Path) -> Result<publication::InstallationLock> {
+    publication::installation_lock(directory, "Codex")
 }
 
 fn publish(candidate: &Path, live: &Path, original: &[u8], cancelled: &AtomicBool) -> Result<()> {
@@ -80,19 +45,7 @@ fn publish_reserved(
         let source = std::ffi::CString::new(backup.as_os_str().as_bytes())?;
         let destination = std::ffi::CString::new(live.as_os_str().as_bytes())?;
         check_cancelled(cancelled)?;
-        // SAFETY: both terminated paths remain valid for the entire renameat2 call.
-        if unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                destination.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        publication::rename(&source, &destination, libc::RENAME_EXCHANGE)?;
         Ok(())
     };
     if let Err(error) = exchange() {
@@ -258,6 +211,7 @@ fn install_in(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn installation_lock_serializes_aw_writers() {

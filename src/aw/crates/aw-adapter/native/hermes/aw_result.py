@@ -172,10 +172,11 @@ def checked_input(response):
 def replacement(reply, *, best_effort=False):
     if reply == {}:
         return None
-    if isinstance(reply, dict) and reply.get("aw_withheld") is True:
-        return None if best_effort else WITHHELD
-    if isinstance(reply, dict) and set(reply) == {"aw_replacement"} and isinstance(reply["aw_replacement"], str):
-        return reply["aw_replacement"]
+    if isinstance(reply, dict):
+        if reply.get("aw_withheld") is True:
+            return None if best_effort else WITHHELD
+        if set(reply) == {"aw_replacement"} and isinstance(reply["aw_replacement"], str):
+            return reply["aw_replacement"]
     raise ValueError("invalid Hermes result directive")
 
 
@@ -195,9 +196,11 @@ def select_result(hooks, payload, invoke, *, managed=False):
             value = replacement(reply, best_effort=hook.get("assurance") == "best_effort")
             if not managed and not enforces(hook, name):
                 continue
-            if value is not None and reply.get("aw_withheld") is True:
+            if value is None:
+                continue
+            if reply.get("aw_withheld") is True:
                 withheld = True
-            elif value is not None:
+            else:
                 result = value
         except Exception as error:
             LOG.warning("AW Hermes result check failed (%s), action=%s",

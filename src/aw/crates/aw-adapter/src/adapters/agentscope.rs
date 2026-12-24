@@ -9,7 +9,7 @@ use crate::{
 };
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::collections::BTreeMap;
 
 pub(crate) struct AgentScope;
 struct Prepared {
@@ -117,10 +117,11 @@ impl PreparedLaunch for Prepared {
     }
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
         let (events, hooks) = event_routes(&self.input.document, context.steps)?;
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let ready = context.files.directory().join("agentscope-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("agentscope-ready.json"),
+            "agentscope",
+            hooks.len(),
+        )?;
         // Providers spawned by the task scope inherit this environment; the
         // bridge process itself runs with bridge import paths appended, which
         // must not leak into Provider processes.
@@ -140,7 +141,7 @@ impl PreparedLaunch for Prepared {
             "agentscope-hooks.json",
             &serde_json::to_vec(&json!({
                 "executable": context.executable, "binding": context.binding_path,
-                "ready_path": ready, "ready_token": token, "hooks": hooks,
+                "ready_path": readiness.path, "ready_token": readiness.token, "hooks": hooks,
                 "provider_environment": provider_environment,
                 "resident_policy_reload": true,
             }))?,
@@ -190,13 +191,7 @@ impl PreparedLaunch for Prepared {
             command,
             provider_environment,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "agentscope".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
     }
 }
@@ -423,20 +418,7 @@ mod tests {
 
     #[test]
     fn skill_routes_select_only_the_admitted_native_operation() {
-        let mut step = AdmittedStep {
-            assurance: None,
-            post_permission: false,
-            event: "tool.before".into(),
-            step_id: "skill".into(),
-            provider: "security".into(),
-            event_tools: vec!["*".into()],
-            step_tools: vec!["native:agentscope:Skill".into()],
-            on_error: "block".into(),
-            execution: StepExecution::Provider {
-                operation: "check_skill".into(),
-                effects: vec!["observe".into(), "block".into()],
-            },
-        };
+        let mut step = crate::test_support::skill_step("agentscope");
         let document = json!({"spec":{"events":{},"execution":{"default_event_budget_ms":5000}}});
         assert_eq!(
             event_routes(&document, &[step.clone()]).unwrap().1[0]["skill_check"],
@@ -450,32 +432,7 @@ mod tests {
 
     #[test]
     fn replacement_registers_outermost_so_observers_unwind_first() {
-        let steps: Vec<_> = ["observe", "user", "compress"]
-            .into_iter()
-            .map(|id| AdmittedStep {
-                assurance: None,
-                post_permission: false,
-                event: "tool.after".into(),
-                step_id: id.into(),
-                provider: id.into(),
-                event_tools: vec!["*".into()],
-                step_tools: vec!["*".into()],
-                on_error: "report".into(),
-                execution: if id == "user" {
-                    StepExecution::Native
-                } else {
-                    StepExecution::Provider {
-                        operation: "record".into(),
-                        effects: vec![if id == "compress" {
-                            "replace_result"
-                        } else {
-                            "observe"
-                        }
-                        .into()],
-                    }
-                },
-            })
-            .collect();
+        let steps = crate::test_support::replacement_steps_with_native();
         let (events, hooks) = event_routes(
             &json!({"spec":{"events":{},"execution":{"default_event_budget_ms":5000}}}),
             &steps,

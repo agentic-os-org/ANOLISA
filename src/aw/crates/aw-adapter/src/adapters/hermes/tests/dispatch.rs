@@ -3,39 +3,14 @@ use super::*;
 #[test]
 fn observation_only_launch_registers_two_noop_callbacks() {
     let profile = Profile::new("unknown: keep\n");
-    let directory = profile.0.join("observe-launch");
-    fs::create_dir(&directory).unwrap();
-    let files = crate::test_support::Artifacts(directory);
-    let mut prepared = Prepared {
-        revision: "a".repeat(40),
-        gateway: false,
-        input: LaunchInput {
-            document: json!({"spec":{"agents":{"hermes":{"evidence":{"mode":"auto"}}},
+    let files = crate::test_support::Artifacts::create(profile.0.join("observe-launch"));
+    let mut prepared = profile.chat(
+        json!({"spec":{"agents":{"hermes":{"evidence":{"mode":"auto"}}},
                 "execution":{"default_event_budget_ms":1000},"events":{}}}),
-            target: "hermes".into(),
-            options: crate::NativeOptions::default(),
-            command: aw_exec::CommandSpec {
-                program: "hermes".into(),
-                args: vec!["chat".into()],
-                cwd: profile.0.clone(),
-                environment: BTreeMap::new(),
-            },
-        },
-        profile: profile.0.clone(),
-        python: "/usr/bin/python3".into(),
-        callback_timeout: 30.0,
-    };
-    let plan = prepared
-        .configure(&LaunchContext {
-            files: &files,
-            binding_path: &profile.0.join("binding"),
-            executable: std::path::Path::new("/usr/bin/aw"),
-            steps: &[],
-        })
-        .unwrap();
+    );
+    let plan = profile.configure_chat(&mut prepared, &files);
     assert_eq!(plan.readiness.unwrap().hooks, 2);
-    let launch: Value =
-        serde_json::from_slice(&fs::read(files.0.join("hermes-launch.json")).unwrap()).unwrap();
+    let launch: Value = files.json("hermes-launch.json");
     assert_eq!(launch["hooks"].as_array().unwrap().len(), 2);
     for hook in launch["hooks"].as_array().unwrap() {
         assert_eq!(hook["step"], adapter::OBSERVE_STEP);
@@ -98,28 +73,14 @@ fn installation_uses_the_adapter_selection_snapshot() {
 #[test]
 fn empty_policy_keeps_native_command_and_zero_hook_readiness() {
     let profile = Profile::new("unknown: keep\n");
-    let artifacts_path = profile.0.join("launch");
-    fs::create_dir(&artifacts_path).unwrap();
-    let files = crate::test_support::Artifacts(artifacts_path);
-    let command = aw_exec::CommandSpec {
-        program: "hermes".into(),
-        args: vec!["chat".into(), "--cli".into()],
-        cwd: profile.0.clone(),
-        environment: BTreeMap::from([("PROFILE_SENTINEL".into(), "keep".into())]),
-    };
-    let mut prepared = Prepared {
-        revision: "a".repeat(40),
-        gateway: false,
-        input: LaunchInput {
-            document: json!({"spec":{"providers":{},"events":{}}}),
-            target: "hermes".into(),
-            options: crate::NativeOptions::default(),
-            command,
-        },
-        profile: profile.0.clone(),
-        python: "/usr/bin/python3".into(),
-        callback_timeout: 30.0,
-    };
+    let files = crate::test_support::Artifacts::create(profile.0.join("launch"));
+    let mut prepared = profile.chat(json!({"spec":{"providers":{},"events":{}}}));
+    prepared.input.command.args.push("--cli".into());
+    prepared
+        .input
+        .command
+        .environment
+        .insert("PROFILE_SENTINEL".into(), "keep".into());
     prepared.validate_steps(&[]).unwrap();
     let plan = prepared
         .configure(&LaunchContext {
@@ -154,8 +115,7 @@ fn empty_policy_keeps_native_command_and_zero_hook_readiness() {
         plan.provider_environment[&OsString::from("PROFILE_SENTINEL")],
         "keep"
     );
-    let launch: Value =
-        serde_json::from_slice(&fs::read(files.0.join("hermes-launch.json")).unwrap()).unwrap();
+    let launch: Value = files.json("hermes-launch.json");
     assert_eq!(launch["hooks"], json!([]));
     use std::os::unix::ffi::OsStringExt;
     let invalid = profile.0.join(OsString::from_vec(b"invalid-\xff".to_vec()));
@@ -198,51 +158,14 @@ fn empty_policy_keeps_native_command_and_zero_hook_readiness() {
 
 #[test]
 fn generated_profile_marks_only_the_admitted_replacement_step() {
-    use aw_core::admission::StepExecution;
     let profile = Profile::new("unknown: keep\n");
-    let launch = profile.0.join("launch");
-    fs::create_dir(&launch).unwrap();
-    let files = crate::test_support::Artifacts(launch);
-    let steps: Vec<_> = ["observe", "compress"]
-        .into_iter()
-        .map(|id| AdmittedStep {
-            assurance: None,
-            post_permission: false,
-            event: "tool.after".into(),
-            step_id: id.into(),
-            provider: "fixture".into(),
-            event_tools: vec!["*".into()],
-            step_tools: vec!["*".into()],
-            on_error: "report".into(),
-            execution: StepExecution::Provider {
-                operation: "record".into(),
-                effects: vec![if id == "compress" {
-                    "replace_result"
-                } else {
-                    "observe"
-                }
-                .into()],
-            },
-        })
-        .collect();
-    let mut prepared = Prepared {
-        revision: super::super::VERIFIED_GATEWAY.into(),
-        gateway: false,
-        input: LaunchInput {
-            document: json!({"spec":{"execution":{"default_event_budget_ms":1000},"events":{}}}),
-            target: "hermes".into(),
-            options: crate::NativeOptions::default(),
-            command: aw_exec::CommandSpec {
-                program: "/hermes".into(),
-                args: vec!["chat".into(), "--cli".into()],
-                cwd: profile.0.clone(),
-                environment: BTreeMap::new(),
-            },
-        },
-        profile: profile.0.clone(),
-        python: "/usr/bin/python3".into(),
-        callback_timeout: 30.0,
-    };
+    let files = crate::test_support::Artifacts::create(profile.0.join("launch"));
+    let steps = crate::test_support::replacement_steps();
+    let mut prepared =
+        profile.chat(json!({"spec":{"execution":{"default_event_budget_ms":1000},"events":{}}}));
+    prepared.revision = super::super::VERIFIED_GATEWAY.into();
+    prepared.input.command.program = "/hermes".into();
+    prepared.input.command.args.push("--cli".into());
     let plan = prepared
         .configure(&LaunchContext {
             files: &files,
@@ -251,8 +174,7 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
             steps: &steps,
         })
         .unwrap();
-    let launch: Value =
-        serde_json::from_slice(&fs::read(files.0.join("hermes-launch.json")).unwrap()).unwrap();
+    let launch: Value = files.json("hermes-launch.json");
     assert_eq!(launch["final_result"], true);
     assert_eq!(launch["hooks"][0]["replace_result"], false);
     assert_eq!(launch["hooks"][1]["replace_result"], true);
