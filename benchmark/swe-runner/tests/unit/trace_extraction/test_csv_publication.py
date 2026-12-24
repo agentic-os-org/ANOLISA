@@ -86,6 +86,38 @@ def test_failed_publication_rolls_back_replacements_and_stale_details(
     assert b"new" in (output / "trace_metrics/trace_metrics.csv").read_bytes()
 
 
+def test_concurrent_publication_cannot_mix_two_exports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, output = tmp_path / "traces", tmp_path / "out"
+    _trace(root, "first")
+    _trace(root, "second")
+    first = [root / "first/trace.json"]
+    second = [root / "second/trace.json"]
+    replace = Path.replace
+    attempts = []
+
+    def try_second_export(path: Path, target: Path) -> Path:
+        if target == output / "trace_details/first.csv":
+            try:
+                write_trace_analysis_csvs(root, output, trace_files=second)
+            except ExtractionError as exc:
+                attempts.append(str(exc))
+            else:
+                attempts.append("published")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", try_second_export)
+        details, summary = write_trace_analysis_csvs(root, output, trace_files=first)
+
+    assert [path.name for path in details.iterdir()] == ["first.csv"]
+    assert b"first" in summary.read_bytes()
+    assert len(attempts) == 1 and "already being published" in attempts[0]
+    assert not list(output.glob(".trace-csv-*"))
+    write_trace_analysis_csvs(root, output, trace_files=second)
+    assert [path.name for path in details.iterdir()] == ["second.csv"]
+    assert b"second" in summary.read_bytes()
+
+
 def test_invalid_metrics_destination_preserves_prior_csvs_and_other_files(tmp_path: Path) -> None:
     root, output = tmp_path / "traces", tmp_path / "out"
     _trace(root, "original")
