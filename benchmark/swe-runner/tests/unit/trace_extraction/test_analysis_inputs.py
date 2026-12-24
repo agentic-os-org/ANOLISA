@@ -64,6 +64,21 @@ def test_unreadable_trace_preserves_cause(tmp_path: Path) -> None:
     assert isinstance(error.value.__cause__, PermissionError)
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_resolve_failure_reports_trace_filename(tmp_path: Path, selected: bool) -> None:
+    path = tmp_path / "case" / "trace.json"
+    path.parent.mkdir()
+    path.write_text("{}", encoding="utf-8")
+    kwargs = {"trace_files": [path]} if selected else {}
+
+    with patch.object(Path, "resolve", side_effect=PermissionError("resolve denied")):
+        with pytest.raises(ExtractionError) as error:
+            analyze_trace_files(tmp_path, **kwargs)
+
+    assert str(path) in str(error.value)
+    assert isinstance(error.value.__cause__, PermissionError)
+
+
 def test_trace_root_must_be_a_directory(tmp_path: Path) -> None:
     path = tmp_path / "root.json"
     path.write_text("{}", encoding="utf-8")
