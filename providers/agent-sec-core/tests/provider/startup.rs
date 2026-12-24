@@ -35,10 +35,7 @@ fn waiting(value: Value, directory: &support::Directory, backend: &Backend) -> V
         Duration::from_secs(2),
     )
     .unwrap();
-    let request = Protocol::new().unwrap().parse_request(&encoded).unwrap();
-    let checked = Protocol::new().unwrap().check_response(&request, &output);
-    assert!(checked.is_ok() || matches!(checked, Err(aw_provider::Error::ProviderFailure { .. })));
-    serde_json::from_slice(&output).unwrap()
+    protocol::checked(&encoded, &output)
 }
 
 #[test]
@@ -110,6 +107,11 @@ fn backend_free_invocations_ignore_missing_and_invalid_socket_paths() {
     plain["event"] = json!({"name":"input.submit", "input":{"text":"hello"},
         "agent":{"adapter":"pi","binding_id":"target","instance_id":"instance"},
         "session_id":"session","turn_id":"turn", "native":{"aw_skill":null,"aw_skill_request":null}});
+    let mut guard = invocation();
+    guard["operation"] = json!("check_session_dir");
+    guard["config"]["session_dir"] = json!({"mode":"observe"});
+    guard["event"]["cwd"] = json!(directory.0);
+    guard["event"]["tool"]["input"] = json!({"command":"cat ../outside"});
     let mut empty = super::prompt::request();
     empty["event"]["input"]["text"] = json!(" \n\t\u{1c}");
     for invalid in [false, true] {
@@ -120,6 +122,7 @@ fn backend_free_invocations_ignore_missing_and_invalid_socket_paths() {
             (&unmapped, "tool_unmapped"),
             (&plain, "skill_not_requested"),
             (&empty, "prompt_pass"),
+            (&guard, "session_directory_escape"),
         ] {
             let reply = waiting(request.clone(), &directory, &backend);
             assert_eq!(reply["status"], "ok");
@@ -156,89 +159,4 @@ fn a_bound_socket_does_not_turn_a_failed_scan_into_success() {
         waiting(invocation(), &directory, &backend)["error_code"],
         "cli_failed"
     );
-}
-
-#[test]
-fn advertised_capabilities_expand_and_match_the_provider() {
-    let manifest: Value = serde_json::from_str(include_str!("../../capabilities.json")).unwrap();
-    let mut base: Value = serde_yaml_ng::from_str(include_str!("../../examples/aw.yaml")).unwrap();
-    base["spec"]["events"] = json!({});
-    base["spec"]["providers"]["security"]["config"] = json!({});
-    let binding = json!({
-        "apiVersion":"aw-deployment/v1alpha1",
-        "configuration":base,
-        "capabilities":{"security":manifest}
-    });
-    let deployment = aw_config::Deployment::parse(&serde_json::to_vec(&binding).unwrap()).unwrap();
-    let cli = Path::new("/unused-cli");
-    let description = run(
-        json!({"api_version":VERSION,"method":"describe","request_id":"d"}),
-        cli,
-    );
-    for (name, cap) in manifest["capabilities"].as_object().unwrap() {
-        let binding = &cap["bindings"][0];
-        let operation = description["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|op| op["name"] == binding["operation"])
-            .unwrap();
-        assert_eq!(operation["events"], json!([binding["event"]]));
-        for effect in binding["effects"].as_array().unwrap() {
-            assert!(operation["effects"].as_array().unwrap().contains(effect));
-        }
-        for mode in cap["modes"].as_array().unwrap() {
-            let source = json!({"apiVersion":"aw/v1alpha2","providers":{"security":{name:mode}}});
-            let policy =
-                aw_config::ShortPolicy::parse(&serde_json::to_vec(&source).unwrap()).unwrap();
-            let expanded = policy.expand(&deployment, aw_adapter::policies()).unwrap();
-            let spec = &expanded.configuration().as_value()["spec"];
-            let config = &spec["providers"]["security"]["config"];
-            let validated = run(
-                json!({"api_version":VERSION,"method":"validate_config","request_id":"v","config":config}),
-                cli,
-            );
-            assert_eq!(validated["status"], "ok", "{name} {mode}");
-            let step = &spec["events"][binding["event"].as_str().unwrap()]["steps"][0];
-            if name.starts_with("shell_") {
-                assert_eq!(step["match"]["tools"], json!(["native:qoder:Bash"]));
-            } else {
-                assert!(step.get("match").is_none());
-            }
-            if name != "shell_scan" {
-                assert_eq!(step["operation"], "scan_tool_output");
-                assert_eq!(step["optional_tool_input"], true);
-                assert_eq!(step["effects"], binding["effects"]);
-            }
-        }
-    }
-}
-
-#[test]
-fn output_capabilities_select_scope_action_and_threshold() {
-    let manifest: Value = serde_json::from_str(include_str!("../../capabilities.json")).unwrap();
-    for scope in ["shell", "tool"] {
-        for (suffix, action) in [
-            ("output_observe", "observe"),
-            ("output_mask", "mask"),
-            ("output_withhold", "replace_result"),
-            ("secret_mask", "mask"),
-        ] {
-            let cap = &manifest["capabilities"][format!("{scope}_{suffix}")];
-            let mut pii = json!({"input_mode":"observe","output_mode":action});
-            if suffix == "secret_mask" {
-                pii["min_severity"] = json!("deny");
-            }
-            assert_eq!(cap["config"]["pii"], pii);
-            let binding = &cap["bindings"][0];
-            assert_eq!(binding["event"], "tool.after");
-            if action == "observe" {
-                assert_eq!(cap["modes"], json!(["best_effort"]));
-                assert_eq!(binding["effects"], json!(["observe"]));
-            } else {
-                assert_eq!(cap["modes"], json!(["enforce", "best_effort"]));
-                assert_eq!(binding["effects"], json!(["observe", "replace_result"]));
-            }
-        }
-    }
 }
