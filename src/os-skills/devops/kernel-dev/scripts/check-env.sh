@@ -152,6 +152,19 @@ else
 fi
 echo ""
 
+print_install_hint() {
+    if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "aarch64" ]; then
+        echo "  Please install the missing packages manually."
+        return 0
+    fi
+    if [ ${#MISSING[@]} -gt 0 ]; then
+        echo "  sudo $PKG_MGR install -y ${MISSING[*]}"
+    fi
+    if [ "$BUILD_DIR_MISSING" = true ] && ! contains_package "$DEVEL_PKG" "${MISSING[@]}"; then
+        echo "  sudo $PKG_MGR install -y $DEVEL_PKG"
+    fi
+}
+
 # Summary
 echo "========================================"
 echo "  Summary"
@@ -175,15 +188,6 @@ else
     echo ""
     echo -e "${YELLOW}To install missing packages, run:${NC}"
     echo ""
-    if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "aarch64" ]; then
-        if [ ${#MISSING[@]} -gt 0 ]; then
-            echo "  sudo $PKG_MGR install -y ${MISSING[*]}"
-        fi
-        if [ "$BUILD_DIR_MISSING" = true ]; then
-            echo "  sudo $PKG_MGR install -y $DEVEL_PKG"
-        fi
-    else
-        echo "  Please install the missing packages manually."
-    fi
+    print_install_hint
     exit 1
 fi
