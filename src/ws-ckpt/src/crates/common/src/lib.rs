@@ -258,6 +258,52 @@ pub enum Request {
         /// Opaque continuation token returned by the previous reverse page.
         cursor: Option<String>,
     },
+    /// Create an independent writable workspace from a snapshot of an
+    /// already registered workspace, then register it at `destination`.
+    Fork {
+        /// Source workspace path or ID.
+        workspace: String,
+        /// Source snapshot ID or unique prefix.
+        snapshot: String,
+        /// New workspace path; it must be absent and its parent must exist.
+        destination: String,
+    },
+    /// Read the fork provenance tree around `workspace`.
+    WorkspaceTree {
+        /// Workspace path or ID.
+        workspace: String,
+        /// Walk up to the root and include every descendant.
+        all: bool,
+    },
+    /// List registrations with provenance and retention information.
+    WorkspaceList,
+    /// Inspect a local checkpoint lineage.
+    SnapshotTree {
+        /// Registered workspace selector.
+        workspace: String,
+        /// Snapshot ID or unique prefix.
+        snapshot: String,
+        /// Include the entire connected component.
+        all: bool,
+    },
+    /// Preview a workspace operation or execute an unchanged preview.
+    ManageWorkspace {
+        /// Registered workspace selector.
+        workspace: String,
+        /// Operation explicitly requested by the caller.
+        action: WorkspaceAction,
+        /// Digest of the preview, absent for a read-only request.
+        confirmation: Option<String>,
+    },
+    /// Report which snapshots [`Request::Cleanup`] would remove, without
+    /// removing any. This is a separate request rather than a `Cleanup` field
+    /// so that an older daemon rejects it instead of running the cleanup.
+    CleanupPreview {
+        /// Workspace path or ID.
+        workspace: String,
+        /// Same meaning and default as in `Cleanup`.
+        keep: Option<u32>,
+    },
 }
 
 /// Field-level patch op: `Unchanged` (default) / `Set(v)`.
@@ -447,10 +493,152 @@ pub enum Response {
         workspaces_without_watcher: Vec<String>,
         /// Cumulative inotify queue overflows observed on the shared
         /// watcher instance. Each one interrupted event delivery; the
-        /// daemon treats every watched workspace as actively written
+        /// daemon treats every workspace as actively written
         /// across an overflow until quiescence is re-observed.
         watcher_queue_overflows: u64,
     },
+    /// A forked workspace is published, registered and has its initial
+    /// read-only checkpoint.
+    ForkOk {
+        /// Fresh workspace ID, allocated by the same history as `init`.
+        ws_id: String,
+        /// Registered workspace path (the `destination` the caller asked for).
+        path: String,
+        /// Workspace the content was forked from.
+        source_ws_id: String,
+        /// Snapshot the content was forked from.
+        source_snapshot_id: String,
+        /// Read-only checkpoint created from the forked content.
+        initial_snapshot_id: String,
+        /// Conditions that left the workspace usable but not fully durable.
+        ///
+        /// Empty on a clean fork. A non-empty entry means the workspace works
+        /// now but its registration is not guaranteed to survive a daemon
+        /// restart, so the caller must not treat it as permanent.
+        warnings: Vec<String>,
+    },
+    /// Fork provenance tree, ordered so parents precede their children.
+    WorkspaceTreeOk {
+        /// Workspace the query named.
+        target_ws_id: String,
+        /// Title of the displayed tree (the root workspace ID).
+        root_ws_id: String,
+        /// Nodes in display order; `depth` is the distance from the root.
+        nodes: Vec<WorkspaceTreeNode>,
+        /// Provenance records that could not be read or no longer resolve.
+        warnings: Vec<String>,
+    },
+    /// Registered workspaces with lineage.
+    WorkspaceListOk {
+        /// Entries ordered by workspace ID.
+        nodes: Vec<WorkspaceTreeNode>,
+    },
+    /// Local checkpoint tree, parents before children.
+    SnapshotTreeOk {
+        /// Workspace that owns all the returned checkpoints.
+        ws_id: String,
+        /// Checkpoints in display order.
+        nodes: Vec<SnapshotTreeNode>,
+    },
+    /// The preview or the exact plan executed after confirmation.
+    WorkspacePlanOk {
+        /// Scope of the requested change.
+        plan: Box<WorkspacePlan>,
+        /// Whether the caller submitted a matching confirmation.
+        applied: bool,
+    },
+    /// Reply to [`Request::CleanupPreview`].
+    CleanupPreviewOk {
+        /// Selection at the time of the request.
+        preview: CleanupPreview,
+    },
+}
+
+/// Operation included in a workspace confirmation digest.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAction {
+    /// Replace the preferred fork in a tree.
+    Promote,
+    /// Rebind the selected fork and remove the others.
+    Prune,
+    /// Delete one fork and reconnect its children.
+    Delete,
+}
+
+/// Scope of one workspace mutation.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePlan {
+    /// Operation being confirmed.
+    pub action: WorkspaceAction,
+    /// Explicitly selected workspace.
+    pub target: WorkspaceTreeNode,
+    /// Original path and root identity.
+    pub root: WorkspaceTreeNode,
+    /// Previously selected workspace, if any.
+    pub previous: Option<String>,
+    /// Registrations and their checkpoints to remove, in execution order.
+    pub remove: Vec<WorkspaceTreeNode>,
+    /// Opaque digest covering identities, provenance and snapshot inventory.
+    pub digest: String,
+}
+
+/// An edge retained after removal of an intermediate fork.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ForkHop {
+    /// Former source workspace.
+    pub ws_id: String,
+    /// Snapshot used in that workspace.
+    pub snapshot_id: String,
+}
+
+/// One checkpoint of a single workspace.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotTreeNode {
+    /// Local snapshot ID.
+    pub id: String,
+    /// Parent snapshot, if any.
+    pub parent_id: Option<String>,
+    /// Relative depth within this result.
+    pub depth: u32,
+    /// Selected checkpoint.
+    pub target: bool,
+    /// Current live parent.
+    pub head: bool,
+    /// Fork baseline.
+    pub initial: bool,
+    /// Whether the indexed subvolume is present.
+    pub available: bool,
+}
+
+/// A snapshot named in a preview.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRef {
+    /// Complete snapshot ID.
+    pub id: String,
+    /// Creation time, which decides the cleanup order.
+    pub created_at: DateTime<Utc>,
+}
+
+/// What a manual cleanup would do. A later cleanup selects snapshots again.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPreview {
+    /// Resolved workspace ID.
+    pub ws_id: String,
+    /// Number of unpinned snapshots to keep, after applying the default.
+    pub keep: u32,
+    /// Number of snapshots that cleanup would remove.
+    pub remove_count: u64,
+    /// The oldest of them; shorter than `remove_count` for a long history.
+    pub remove: Vec<SnapshotRef>,
+    /// Number of unpinned snapshots that `keep` retains.
+    pub retain_count: u64,
+    /// The oldest retained snapshot. Every older eligible one would be removed.
+    pub oldest_retained: Option<SnapshotRef>,
+    /// Number of pinned snapshots, which cleanup never removes.
+    pub pinned_count: u64,
+    /// Number of unpinned entries skipped because their subvolume is missing.
+    pub missing_count: u64,
 }
 
 /// Daemon-resolved recovery target; execution revalidates it under lifecycle locks.
@@ -1204,6 +1392,39 @@ pub struct WorkspaceInfo {
     pub path: String,
     pub snapshot_count: u32,
 }
+
+/// One node of the workspace fork provenance tree.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceTreeNode {
+    /// The daemon has reserved this workspace for a confirmed operation.
+    #[serde(default)]
+    pub recovery_pending: bool,
+    /// Stable registration identity.
+    pub ws_id: String,
+    /// Public workspace entry.
+    pub path: String,
+    /// Source snapshot is still available.
+    pub source_available: bool,
+    /// First removed parent, preserved across further reconnections.
+    pub reconnected_from: Option<ForkHop>,
+    /// Time this workspace was selected, if it is still preferred.
+    pub retained_at: Option<DateTime<Utc>>,
+    /// Number of local indexed snapshots.
+    pub snapshot_count: usize,
+    /// Distance from the root of the displayed tree.
+    pub depth: u32,
+    /// Workspace this one was forked from, when a provenance record exists.
+    pub source_ws_id: Option<String>,
+    /// Snapshot this workspace was forked from.
+    pub source_snapshot_id: Option<String>,
+    /// Whether the source workspace is still registered.
+    pub source_registered: bool,
+    /// Whether this is the workspace the query named.
+    pub target: bool,
+}
+
+/// Schema identifier for `ws-ckpt tree -w --format json`.
+pub const WORKSPACE_TREE_JSON_SCHEMA: &str = "ws-ckpt/tree/v1";
 
 /// Status report for the daemon and its managed workspaces.
 ///
@@ -3014,6 +3235,112 @@ mod tests {
     }
 
     #[test]
+    fn fork_request_and_response_round_trip() {
+        let request = Request::Fork {
+            workspace: "/tmp/source".to_string(),
+            snapshot: "snap-1".to_string(),
+            destination: "/tmp/forked".to_string(),
+        };
+        assert!(matches!(
+            round_trip_request(&request),
+            Request::Fork { workspace, snapshot, destination }
+                if workspace == "/tmp/source"
+                    && snapshot == "snap-1"
+                    && destination == "/tmp/forked"
+        ));
+
+        let response = Response::ForkOk {
+            ws_id: "ws-forked".to_string(),
+            path: "/tmp/forked".to_string(),
+            source_ws_id: "ws-source".to_string(),
+            source_snapshot_id: "snap-1".to_string(),
+            initial_snapshot_id: "fork-initial".to_string(),
+            warnings: vec!["state manifest write failed".to_string()],
+        };
+        let frame = encode_frame(&response).expect("encode_frame failed");
+        let decoded: Response = decode_payload(&frame[4..]).expect("decode_payload failed");
+        assert!(matches!(
+            decoded,
+            Response::ForkOk { ws_id, path, source_ws_id, source_snapshot_id,
+                               initial_snapshot_id, warnings }
+                if ws_id == "ws-forked"
+                    && path == "/tmp/forked"
+                    && source_ws_id == "ws-source"
+                    && source_snapshot_id == "snap-1"
+                    && initial_snapshot_id == "fork-initial"
+                    && warnings == ["state manifest write failed"]
+        ));
+    }
+
+    #[test]
+    fn workspace_tree_round_trip() {
+        let request = Request::WorkspaceTree {
+            workspace: "/tmp/forked".to_string(),
+            all: true,
+        };
+        assert!(matches!(
+            round_trip_request(&request),
+            Request::WorkspaceTree { workspace, all }
+                if workspace == "/tmp/forked" && all
+        ));
+
+        let response = Response::WorkspaceTreeOk {
+            target_ws_id: "ws-forked".to_string(),
+            root_ws_id: "ws-source".to_string(),
+            nodes: vec![
+                WorkspaceTreeNode {
+                    recovery_pending: false,
+                    retained_at: None,
+                    reconnected_from: None,
+                    source_available: false,
+                    snapshot_count: 0,
+                    ws_id: "ws-source".to_string(),
+                    path: "/tmp/source".to_string(),
+                    depth: 0,
+                    source_ws_id: None,
+                    source_snapshot_id: None,
+                    source_registered: false,
+                    target: false,
+                },
+                WorkspaceTreeNode {
+                    recovery_pending: false,
+                    retained_at: None,
+                    reconnected_from: None,
+                    source_available: false,
+                    snapshot_count: 0,
+                    ws_id: "ws-forked".to_string(),
+                    path: "/tmp/forked".to_string(),
+                    depth: 1,
+                    source_ws_id: Some("ws-source".to_string()),
+                    source_snapshot_id: Some("snap-1".to_string()),
+                    source_registered: true,
+                    target: true,
+                },
+            ],
+            warnings: vec!["ws-gone: forked from ws-gone, which is not registered".to_string()],
+        };
+        let frame = encode_frame(&response).expect("encode_frame failed");
+        let decoded: Response = decode_payload(&frame[4..]).expect("decode_payload failed");
+        match decoded {
+            Response::WorkspaceTreeOk {
+                target_ws_id,
+                root_ws_id,
+                nodes,
+                warnings,
+            } => {
+                assert_eq!(target_ws_id, "ws-forked");
+                assert_eq!(root_ws_id, "ws-source");
+                assert_eq!(nodes.len(), 2);
+                assert_eq!(nodes[1].depth, 1);
+                assert_eq!(nodes[1].source_snapshot_id.as_deref(), Some("snap-1"));
+                assert!(nodes[1].target);
+                assert_eq!(warnings.len(), 1);
+            }
+            other => panic!("expected WorkspaceTreeOk, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn request_list_round_trip() {
         let req = Request::List {
             workspace: Some("/tmp/ws".to_string()),
@@ -3636,13 +3963,24 @@ mod tests {
         const CHILD: &str = "WS_CKPT_TEST_LIMIT_CONFIG_SIZE";
         let path = Path::new("config.toml");
         if std::env::var_os(CHILD).is_some() {
+            use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+
             let mut config = FileConfig::default();
             config.backend.btrfs_base = Some(BtrfsBaseConfig {
                 btrfs_mount: Some(Path::new("/").join("x".repeat(4096))),
             });
             assert!(toml::to_string_pretty(&config).unwrap().len() > 2048);
+            // Restore the soft limit before LLVM writes the child's coverage profile.
+            let original = getrlimit(Resource::Fsize);
+            let limit = Rlimit {
+                current: Some(1024),
+                ..original
+            };
+            setrlimit(Resource::Fsize, limit).unwrap();
+            let result = save_config_file(path, &config);
+            setrlimit(Resource::Fsize, original).unwrap();
             assert!(matches!(
-                save_config_file(path, &config),
+                result,
                 Err(WsCkptError::Io(e)) if e.kind() == io::ErrorKind::FileTooLarge
             ));
             return;
@@ -3654,7 +3992,7 @@ mod tests {
         fs::write(&target, original).unwrap();
         let expected = load_config_file(&target).unwrap();
         let output = std::process::Command::new("bash")
-            .args(["-c", r#"trap "" XFSZ && ulimit -f 1 && exec "$@""#, "bash"])
+            .args(["-c", r#"trap "" XFSZ && exec "$@""#, "bash"])
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", "tests::failed_config_write_preserves_original"])
             .env(CHILD, "1")
@@ -4674,6 +5012,75 @@ mod tests {
             bincode::serialize(&responses[0]).unwrap(),
             bincode::serialize(&(12_u32, "/ws")).unwrap()
         );
+    }
+
+    #[test]
+    fn cleanup_preview_is_appended_to_the_wire_layout() {
+        // Clients and daemons without preview support still exchange these bytes.
+        assert_eq!(
+            bincode::serialize(&Request::Cleanup {
+                workspace: "/ws".into(),
+                keep: Some(5),
+            })
+            .unwrap(),
+            bincode::serialize(&(7_u32, "/ws", Some(5_u32))).unwrap()
+        );
+        assert_eq!(
+            bincode::serialize(&Response::CleanupOk {
+                removed: vec!["s1".into()],
+            })
+            .unwrap(),
+            bincode::serialize(&(8_u32, ["s1"].as_slice())).unwrap()
+        );
+        // The previous last variants keep their tags, so an older daemon has no
+        // request with the new tag and rejects the frame.
+        let last_request = Request::ManageWorkspace {
+            workspace: "/ws".into(),
+            action: WorkspaceAction::Promote,
+            confirmation: None,
+        };
+        assert_eq!(
+            bincode::serialize(&last_request).unwrap()[..4],
+            36_u32.to_le_bytes()
+        );
+
+        let request = bincode::serialize(&Request::CleanupPreview {
+            workspace: "/ws".into(),
+            keep: Some(5),
+        })
+        .unwrap();
+        assert_eq!(
+            request,
+            bincode::serialize(&(37_u32, "/ws", Some(5_u32))).unwrap()
+        );
+        assert!(matches!(
+            bincode::deserialize(&request).unwrap(),
+            Request::CleanupPreview { workspace, keep: Some(5) } if workspace == "/ws"
+        ));
+
+        let snapshot = SnapshotRef {
+            id: "s1".into(),
+            created_at: Utc::now(),
+        };
+        let expected = CleanupPreview {
+            ws_id: "ws-abc123".into(),
+            keep: 5,
+            remove_count: 1,
+            remove: vec![snapshot.clone()],
+            retain_count: 5,
+            oldest_retained: Some(snapshot),
+            pinned_count: 2,
+            missing_count: 3,
+        };
+        let response = bincode::serialize(&Response::CleanupPreviewOk {
+            preview: expected.clone(),
+        })
+        .unwrap();
+        assert_eq!(response[..4], 36_u32.to_le_bytes());
+        assert!(matches!(
+            bincode::deserialize(&response).unwrap(),
+            Response::CleanupPreviewOk { preview } if preview == expected
+        ));
     }
 
     #[test]

@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-23
+
+### Changed
+
+- Update the component catalog to agent-memory `0.2.18`, AgentSight `0.19.0`,
+  os-skills `0.9.1`, SkillFS `0.7.1`, Tokenless `0.9.11`, and ws-ckpt `0.8.1`.
+
+### Fixed
+
+- Report quarantined records in `anolisa doctor <component>` even when no RPM
+  is visible. Prefer exact record names over package aliases in `repair` and
+  `forget`, and preserve the custom system `--prefix` in retry commands
+  ([#14717](https://github.com/agentic-os-org/ANOLISA/pull/14717)).
+- Keep `anolisa update --check --motd` silent when only default components
+  are missing. When an update or RPM state reconciliation is pending and
+  checks fail or defaults are missing, the banner directs users to the full
+  report ([#14716](https://github.com/agentic-os-org/ANOLISA/pull/14716)).
+- Honor `--quiet` in `anolisa telemetry status` and `anolisa register status`
+  while preserving JSON output. Service status messages no longer appear
+  before the registration JSON response ([#14712](https://github.com/agentic-os-org/ANOLISA/pull/14712)).
+- Restore write access for components running without root when telemetry
+  sets up existing shared operation logs on Linux. Setup preserves log
+  contents and rejects symlinks and files with multiple hard links
+  ([#14713](https://github.com/agentic-os-org/ANOLISA/pull/14713)).
+
 ## [0.5.2] - 2026-12-20
 
 ### Upgrade notes

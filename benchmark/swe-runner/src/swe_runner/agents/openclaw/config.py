@@ -45,6 +45,16 @@ def resolve_openclaw_state_dir() -> Path:
     return Path.home() / ".openclaw"
 
 
+def resolve_openclaw_config_path_from_env() -> Path | None:
+    """Return the OpenClaw config path selected by OPENCLAW_CONFIG_PATH, or None."""
+    env_config_path = (os.getenv("OPENCLAW_CONFIG_PATH") or "").strip()
+    if not env_config_path:
+        return None
+    if "\x00" in env_config_path:
+        raise RuntimeError("Invalid OPENCLAW_CONFIG_PATH: path must not contain NUL bytes")
+    return Path(env_config_path).expanduser()
+
+
 def resolve_openclaw_config_path(config_path: Path | None = None) -> Path:
     """Resolve the host OpenClaw config used as the per-case profile template."""
     if config_path is not None:
@@ -52,11 +62,9 @@ def resolve_openclaw_config_path(config_path: Path | None = None) -> Path:
         if not raw_path.strip() or "\x00" in raw_path:
             raise RuntimeError("Invalid OpenClaw config path: path must be non-empty and free of NUL bytes")
         return Path(config_path).expanduser()
-    env_config_path = (os.getenv("OPENCLAW_CONFIG_PATH") or "").strip()
-    if env_config_path:
-        if "\x00" in env_config_path:
-            raise RuntimeError("Invalid OPENCLAW_CONFIG_PATH: path must not contain NUL bytes")
-        return Path(env_config_path).expanduser()
+    env_config_path = resolve_openclaw_config_path_from_env()
+    if env_config_path is not None:
+        return env_config_path
     return resolve_openclaw_state_dir() / "openclaw.json"
 
 

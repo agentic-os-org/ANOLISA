@@ -15,7 +15,7 @@ NC='\033[0m'
 
 # Parse arguments
 MODULE_NAME="${1:?Usage: $0 <module_name> [module_params...]}"
-if [[ ! "$MODULE_NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+if [[ ! "$MODULE_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
     echo -e "${RED}✗ Invalid module name: $MODULE_NAME${NC}" >&2
     exit 1
 fi
@@ -45,7 +45,7 @@ print_recent_dmesg() {
     fi
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(dirname "$SCRIPT_DIR")"
 
 # Search for module file in examples directories
@@ -93,19 +93,35 @@ echo -e "${BLUE}Step 1: Module Information${NC}"
 modinfo "$MODULE_FILE"
 echo ""
 
-# Check if module is already loaded
-echo -e "${BLUE}Step 2: Check Existing Module${NC}"
 # Match the exact module name in lsmod output: the first column is the
 # module name followed by whitespace, so a longer module whose name starts
 # with this one (hello_module2 vs hello_module) must not be confused with it.
-if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+LSMOD_OUTPUT=""
+query_lsmod() {
+    local lsmod_rc=0
+    LSMOD_OUTPUT="$(lsmod)" || lsmod_rc=$?
+    if [ "$lsmod_rc" -ne 0 ]; then
+        echo -e "${RED}✗${NC} Failed to query loaded modules (lsmod exited with status $lsmod_rc)" >&2
+        exit 1
+    fi
+}
+
+is_module_loaded() {
+    grep -q -- "^${KERNEL_MODULE_NAME}[[:space:]]" <<< "$LSMOD_OUTPUT"
+}
+
+# Check if module is already loaded
+echo -e "${BLUE}Step 2: Check Existing Module${NC}"
+query_lsmod
+if is_module_loaded; then
     echo -e "${YELLOW}⚠${NC} Module is already loaded, unloading..."
     if ! rmmod "$MODULE_NAME"; then
         echo -e "${RED}✗${NC} Failed to unload existing module: $MODULE_NAME" >&2
         exit 1
     fi
     sleep 1
-    if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+    query_lsmod
+    if is_module_loaded; then
         echo -e "${RED}✗${NC} Module is still loaded after unload attempt: $MODULE_NAME" >&2
         exit 1
     fi
@@ -126,9 +142,10 @@ echo ""
 
 # Verify module is loaded
 echo -e "${BLUE}Step 4: Verify Module Loaded${NC}"
-if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+query_lsmod
+if is_module_loaded; then
     echo -e "${GREEN}✓${NC} Module is loaded"
-    lsmod | grep "^${KERNEL_MODULE_NAME} "
+    grep -- "^${KERNEL_MODULE_NAME}[[:space:]]" <<< "$LSMOD_OUTPUT"
 else
     echo -e "${RED}✗${NC} Module failed to load"
     exit 1
@@ -170,7 +187,8 @@ echo ""
 
 # Verify module is unloaded
 echo -e "${BLUE}Step 9: Verify Module Unloaded${NC}"
-if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+query_lsmod
+if is_module_loaded; then
     echo -e "${RED}✗${NC} Module failed to unload"
     exit 1
 else

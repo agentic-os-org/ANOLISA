@@ -199,6 +199,10 @@ pub(crate) fn parse_path(raw: &str) -> Result<PathPattern, SpecError> {
     }) {
         return Err(SpecError::InvalidPath(raw.to_owned()));
     }
+    // Stripping the subtree suffix first would turn "//*" and "//**" into a valid root path.
+    if raw.contains("//") {
+        return Err(SpecError::InvalidPath(raw.to_owned()));
+    }
     // Cedar `like` treats every '*' as a wildcard; refusing the character keeps the rendered
     // pattern exactly as broad as the caller asked, with no escaping subtleties.
     if raw.contains('*') && !raw.ends_with("/*") && !raw.ends_with("/**") {
@@ -339,6 +343,8 @@ mod tests {
         let double = compile_spec(&spec_with_read("/data/**")).unwrap();
         assert_eq!(star.text, double.text);
         let root = compile_spec(&spec_with_read("/**")).unwrap();
+        let root_star = compile_spec(&spec_with_read("/*")).unwrap();
+        assert_eq!(root.text, root_star.text);
         assert!(root.text.contains("resource.path like \"/*\""));
     }
 
@@ -370,6 +376,8 @@ mod tests {
     fn invalid_paths_programs_and_versions_are_rejected() {
         for path in [
             "relative/file",
+            "//*",
+            "//**",
             "/data/../etc",
             "/data//x",
             "/data/./x",

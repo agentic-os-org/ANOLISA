@@ -185,6 +185,7 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
     }
     if binding.adapter == "qoder" && native["hook_event_name"] == "UserPromptSubmit" {
         let id = binding.binding.instance_id.clone();
+        let optional = binding.native_fallback();
         let output = super::dispatch::invoke_bound(
             aw_adapter::select("qoder")?,
             binding,
@@ -192,9 +193,11 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
             bytes,
             Instant::now() + Duration::from_secs(59),
         );
-        if !output
+        // The startup hook permits an optional dispatch error. Keep the
+        // admitted request busy until Qoder sends its idle notification.
+        if output
             .as_ref()
-            .is_ok_and(|output| !aw_adapter::reload::denied(output))
+            .map_or(!optional, aw_adapter::reload::denied)
         {
             client.call(
                 Operation::BridgeLifecycle {

@@ -66,6 +66,19 @@ def checkpoint_message_args(message: str) -> List[str]:
     return cli_option_args("--message", message)
 
 
+_SNAPSHOT_NOT_FOUND_RE = re.compile(
+    r"snapshot not found(?: in [^:\r\n]*)?: ([^\r\n]*)", re.IGNORECASE
+)
+
+
+def _is_snapshot_not_found_message(diagnostic: str) -> bool:
+    """True when the diagnostic itself says the snapshot was not found."""
+    return bool(
+        re.search(r"snapshot not found\b", diagnostic, re.IGNORECASE)
+        or re.search(r":\s*not found\s*$", diagnostic, re.IGNORECASE)
+    )
+
+
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
     """Map CLI stderr to a user-friendly error message.
 
@@ -75,8 +88,8 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
     if context:
         ctx_str = f" (context: {json.dumps(context)})"
 
-    lowered = stderr.lower()
     diagnostic = re.sub(r"\x1b\[[0-9;]*m", "", stderr)
+    lowered = diagnostic.lower()
 
     # A filename may itself contain words such as "timeout" or "active write".
     if "cannot be represented as utf-8" in lowered:
@@ -88,18 +101,34 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
             f"{diagnostic.strip()}{ctx_str}"
         )
 
-    # Typed or structured SnapshotNotFound errors take priority over generic
-    # substring heuristics: the snapshot ID itself may contain words like
-    # "active write", "already exists", or " timeout ". Strip only the
-    # diagnostic separator through the regex and let [^\r\n]* drop line endings.
-    snapshot_not_found = re.search(
-        r"snapshot not found: ([^\r\n]*)", diagnostic, re.IGNORECASE
-    )
-    if "[snapshotnotfound]" in lowered or snapshot_not_found:
-        snapshot_id = snapshot_not_found.group(1) if snapshot_not_found else ""
+    # Typed or structured NotFound errors take priority over generic substring
+    # heuristics: snapshot IDs and workspace paths may contain words like
+    # "active write", "already exists", "snapshot", or " timeout ". A typed
+    # WorkspaceNotFound wins over untyped snapshot patterns because the path
+    # itself may contain "snapshot not found: ...". Strip only the diagnostic
+    # separator through the regex and let [^\r\n]* drop line endings.
+    if "[workspacenotfound]" in lowered:
+        return f"Workspace not found.{ctx_str}"
+    snapshot_match = _SNAPSHOT_NOT_FOUND_RE.search(diagnostic)
+    if "[snapshotnotfound]" in lowered:
+        if snapshot_match is not None:
+            snapshot_id = snapshot_match.group(1)
+            if snapshot_id:
+                return f"Snapshot '{snapshot_id}' not found.{ctx_str}"
+            return f"Snapshot not found.{ctx_str}"
+        if _is_snapshot_not_found_message(diagnostic):
+            return f"Snapshot not found.{ctx_str}"
+        # Other typed SnapshotNotFound variants (ambiguous prefix, missing
+        # subvolume, multiple workspaces, broken lineage) keep their actionable
+        # diagnostic instead of collapsing to a generic not-found message.
+        return f"{diagnostic.strip()}{ctx_str}"
+    if snapshot_match is not None:
+        snapshot_id = snapshot_match.group(1)
         if snapshot_id:
             return f"Snapshot '{snapshot_id}' not found.{ctx_str}"
         return f"Snapshot not found.{ctx_str}"
+    if re.search(r"workspace not found:", diagnostic, re.IGNORECASE):
+        return f"Workspace not found.{ctx_str}"
 
     # CLI environment issues take priority over generic "not found" (snapshot)
     if "binary not found" in lowered or "not found on path" in lowered:
@@ -134,7 +163,7 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
     if _TIMEOUT_ERROR_RE.search(lowered):
         return f"Command timed out.{ctx_str}"
 
-    return f"ws-ckpt error: {diagnostic.strip()}{ctx_str}"
+    return f"{diagnostic.strip()}{ctx_str}"
 
 
 class CheckpointManager:
@@ -315,8 +344,11 @@ def get_manager() -> CheckpointManager:
     return _manager
 
 
-def resolve_workspace_path(workspace: str) -> str:
+def resolve_workspace_path(
+    workspace: str, *, require_absolute_path_or_id: bool = False
+) -> str:
     """Resolve bare selectors through the daemon, preserving its registered path."""
+    config_hint = "Use an absolute path or a registered workspace ID."
     if not isinstance(workspace, str) or not workspace.strip():
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: workspace path is empty."
@@ -326,6 +358,8 @@ def resolve_workspace_path(workspace: str) -> str:
             f"Cannot resolve workspace {workspace!r}: workspace path contains NUL or control characters."
         )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
+        if require_absolute_path_or_id and not Path(workspace).is_absolute():
+            raise ValueError(config_hint)
         return workspace
     try:
         output = get_manager()._run(
@@ -335,13 +369,14 @@ def resolve_workspace_path(workspace: str) -> str:
             raise ValueError(output.stderr or output.stdout)
         report = json.loads(output.stdout)
         entries = report.get("workspaces") if isinstance(report, dict) else None
-        resolved_path = (
-            entries[0].get("path")
+        entry = (
+            entries[0]
             if isinstance(entries, list)
             and len(entries) == 1
             and isinstance(entries[0], dict)
-            else None
+            else {}
         )
+        resolved_path = entry.get("path")
         if (
             not isinstance(resolved_path, str)
             or not resolved_path.strip()
@@ -351,12 +386,17 @@ def resolve_workspace_path(workspace: str) -> str:
             or not Path(resolved_path).is_absolute()
         ):
             raise ValueError("expected one registered workspace with an absolute path")
+        # Status can resolve a bare relative directory as well as an ID.
+        if require_absolute_path_or_id and entry.get("ws_id") != workspace:
+            raise ValueError("selector does not match the registered workspace ID")
         return resolved_path
     except (OSError, ValueError, TypeError) as error:
-        raise ValueError(
-            f"Cannot resolve workspace {workspace!r}: {error}. "
-            "Check daemon status or use the registered absolute path."
-        ) from error
+        hint = (
+            config_hint
+            if require_absolute_path_or_id
+            else "Check daemon status or use the registered absolute path."
+        )
+        raise ValueError(f"Cannot resolve workspace {workspace!r}: {error}. {hint}") from error
 
 
 def workspace_registration_path(workspace: str) -> str:

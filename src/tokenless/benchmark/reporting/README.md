@@ -86,7 +86,9 @@ still visible even when no measurement row can be associated with them.
 When both `started_at` and `ended_at` are present in L4 run metadata, the
 report checks both UTC offsets before calculating elapsed time. An offset
 with minutes or seconds above 59 (such as `+00:60`) stops generation with
-exit code 2. A missing endpoint leaves the duration unmeasured.
+exit code 2. A missing endpoint or an end time before the start leaves the
+duration unmeasured. Equal instants give zero seconds. The order of the
+timestamps does not affect the task score.
 
 L4 input/output/cache-read/request fields must be non-negative integers; null,
 strings, booleans and known aggregate mismatches are not valid billing observations.
@@ -105,6 +107,11 @@ must not be assumed additive. Evidence-free arm directories are rejected;
 missing predictions without completion evidence leave submitted patches unknown.
 Evidence-free errors identify the input and collected-root ordinals, repeat and
 arm without exposing the original directory path.
+For L4 runs, `attempt_complete` applies only to `selection.json`. Without that
+file, completion requires an `ended_at` in `run_metadata.json` in the
+[collector's extended timestamp format](../l4-end-to-end/README.md),
+such as `2026-12-01T00:00:00Z`. A compact time such as `20261201T004500Z` can
+still be used to calculate duration, but cannot establish completion on its own.
 
 Official repair tests retain their FAIL_TO_PASS/PASS_TO_PASS meaning. A passed
 patch does not prove compression was active, and the reader does not invent L4

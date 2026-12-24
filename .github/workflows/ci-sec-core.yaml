@@ -249,7 +249,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          key: sec-core-v2
+          # Set repository variable SEC_CORE_V2_CACHE_TRIAL=true for the isolated dependencies-only trial.
+          cache-targets: ${{ vars.SEC_CORE_V2_CACHE_TRIAL == 'true' && 'false' || 'true' }}
+          key: ${{ vars.SEC_CORE_V2_CACHE_TRIAL == 'true' && 'sec-core-v2-deps-trial' || 'sec-core-v2' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src/agent-sec-core/v2
       - name: Install build dependencies
@@ -574,8 +576,16 @@ jobs:
           fi
           cargo llvm-cov clean --workspace
           RUSTFLAGS="-C target-feature=+crt-static" cargo llvm-cov --locked --no-fail-fast --no-report --target x86_64-unknown-linux-gnu -- --skip bwrap_seccomp
-          sudo --preserve-env=ASC_LANDLOCK_INTEGRATION env ASC_SANDBOX_INTEGRATION=1 LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/root-%p-%m.profraw" "$(find target/llvm-cov-target/x86_64-unknown-linux-gnu/debug/deps -maxdepth 1 -type f -executable -name 'all-*' | head -1)" suite::strict_runtime:: --nocapture
-          sudo chown "$(id -u):$(id -g)" target/llvm-cov-target/*.profraw
+          # After noexec staging, namespace root cannot override the runner's
+          # directory permissions. Collect its profiles separately until merge.
+          root_profiles=$(sudo mktemp -d)
+          trap 'sudo rm -rf -- "$root_profiles"' EXIT
+          sudo --preserve-env=ASC_LANDLOCK_INTEGRATION env ASC_SANDBOX_INTEGRATION=1 \
+            LLVM_PROFILE_FILE="$root_profiles/root-%p-%m.profraw" \
+            "$(find target/llvm-cov-target/x86_64-unknown-linux-gnu/debug/deps -maxdepth 1 -type f -executable -name 'all-*' | head -1)" \
+            suite::strict_runtime:: --nocapture
+          sudo chown -R "$(id -u):$(id -g)" "$root_profiles"
+          mv "$root_profiles"/*.profraw target/llvm-cov-target/
           cargo llvm-cov report --target x86_64-unknown-linux-gnu --cobertura --output-path ../rust-sandbox-coverage.xml
       - name: Build and verify the static sandbox helper
         if: ${{ !cancelled() }}

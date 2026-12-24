@@ -288,6 +288,22 @@ class TestHandlers:
                 result = json.loads(handle_ws_ckpt_checkpoint({}))
         assert result["success"] is False
 
+    @pytest.mark.parametrize(
+        ("field", "value"), [("id", 123), ("workspace", 123), ("workspace", False)]
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/default", None))
+    @patch("hermes.tools._resolve_and_check_workspace_cwd", return_value=("/default", None))
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "created"))
+    def test_checkpoint_rejects_non_string_args(
+        self, mock_cmd, mock_cwd_guard, mock_default, field, value
+    ):
+        result = json.loads(handle_ws_ckpt_checkpoint({"id": "snap1", field: value}))
+
+        assert result == {"success": False, "error": f"'{field}' must be a string"}
+        mock_default.assert_not_called()
+        mock_cwd_guard.assert_not_called()
+        mock_cmd.assert_not_called()
+
     def test_rollback_missing_target(self):
         result = json.loads(handle_ws_ckpt_rollback({}))
         assert result["success"] is False
@@ -427,12 +443,29 @@ class TestHandlers:
         mock_cmd.assert_not_called()
         mock_manager.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("workspace_args", "expected_workspace"),
+        [
+            ({}, "/default"),
+            ({"workspace": "  "}, "/default"),
+            ({"workspace": "  /explicit  "}, "/explicit"),
+        ],
+    )
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "snap1 created"))
     @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
-    @patch("hermes.tools._resolve_workspace", return_value=("/ws", None))
-    def test_checkpoint_success(self, _ws, _cwd, _cmd):
-        result = json.loads(handle_ws_ckpt_checkpoint({"id": "snap1"}))
-        assert result["success"] is True
+    @patch("hermes.tools._require_workspace", return_value=("/default", None))
+    def test_checkpoint_success(
+        self, _default, _cwd, mock_cmd, workspace_args, expected_workspace
+    ):
+        result = json.loads(handle_ws_ckpt_checkpoint({"id": "  snap1  ", **workspace_args}))
+
+        assert result == {"success": True, "output": "snap1 created"}
+        mock_cmd.assert_called_once_with(
+            [
+                "ws-ckpt", "checkpoint", "-w", expected_workspace, "-s", "snap1",
+                "--message", "manual checkpoint",
+            ]
+        )
 
     @patch("hermes.tools.subprocess.run")
     @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
@@ -551,16 +584,27 @@ class TestRejectIfCwdInsideWorkspace:
 
 
 class TestHandleWsCkptConfig:
+    @patch("hermes.tools._require_workspace")
+    @patch("hermes.tools._run_ws_ckpt_cmd")
+    def test_config_rejects_non_string_action(self, mock_cmd, mock_workspace):
+        result = json.loads(handle_ws_ckpt_config({"action": 1}))
+
+        assert result == {"success": False, "error": "'action' must be a string"}
+        mock_workspace.assert_not_called()
+        mock_cmd.assert_not_called()
+
     # --- view ---
+    @pytest.mark.parametrize("args", [{}, {"action": ""}, {"action": "  VIEW  "}])
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, '{"schema":"ws-ckpt-policy/v1","effective":{"is_disabled":true}}'))
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
     @patch("hermes.tools.load_config")
-    def test_view_success(self, mock_cfg, _ws, _cmd):
+    def test_view_success(self, mock_cfg, _ws, mock_cmd, args):
         from hermes.config import HermesPluginConfig
         mock_cfg.return_value = HermesPluginConfig(workspace="/ws", auto_checkpoint=False)
-        result = json.loads(handle_ws_ckpt_config({}))
+        result = json.loads(handle_ws_ckpt_config(args))
         assert result["success"] is True
         assert "autoCheckpoint" in result["output"]
+        mock_cmd.assert_called_once_with(["ws-ckpt", "config", "-w", "/ws", "--format", "json"])
 
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(False, "daemon down"))
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
@@ -654,6 +698,35 @@ class TestHandleWsCkptConfig:
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsNum", "value": "abc"}))
         assert result["success"] is False
         assert "positive integer" in result["error"]
+
+    @pytest.mark.parametrize(
+        "value",
+        ["1_0", "1__0", "_10", "10_", "١٠", "１０", "1 0", "1.0", "1e1", "--1", "+-1"],
+    )
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_maxSnapshotsNum_rejects_non_decimal_spellings(self, _ws, cmd, value: str) -> None:
+        result = json.loads(handle_ws_ckpt_config(
+            {"action": "update", "key": "maxSnapshotsNum", "value": value}
+        ))
+        assert result["success"] is False
+        assert "positive integer" in result["error"]
+        cmd.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [("+07", "7"), (" 7 ", "7"), (7, "7")],
+    )
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_maxSnapshotsNum_normalizes_decimal_forms(self, _ws, cmd, value, expected: str) -> None:
+        result = json.loads(handle_ws_ckpt_config(
+            {"action": "update", "key": "maxSnapshotsNum", "value": value}
+        ))
+        assert result["success"] is True
+        cmd.assert_called_once_with(
+            ["ws-ckpt", "config", "-w", "/ws", "--enable-auto-cleanup", "--auto-cleanup-keep", expected]
+        )
 
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
     def test_maxSnapshotsNum_zero(self, _):
@@ -1246,6 +1319,83 @@ class TestHandlerFailurePaths:
         assert result["success"] is True
 
 
+class TestHandlerErrorMapping:
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [SnapshotNotFound]: snapshot not found: timeout-fix"),
+    )
+    @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
+    @patch("hermes.tools._resolve_workspace", return_value=("/ws", None))
+    def test_checkpoint_failure_uses_mapped_error(self, _ws, _cwd, _cmd):
+        result = json.loads(handle_ws_ckpt_checkpoint({"id": "snap1"}))
+        assert result["success"] is False
+        assert result["error"] == "Snapshot 'timeout-fix' not found."
+        assert "timed out" not in result["error"].lower()
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [SnapshotNotFound]: snapshot not found: timeout-fix"),
+    )
+    @patch("hermes.tools._resolve_workspace", return_value=("/ws", None))
+    def test_delete_failure_uses_mapped_error(self, _ws, _cmd):
+        result = json.loads(handle_ws_ckpt_delete({"snapshot": "snap1"}))
+        assert result["success"] is False
+        assert result["error"] == "Snapshot 'timeout-fix' not found."
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [SnapshotNotFound]: snapshot not found: timeout-fix"),
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_list_failure_uses_mapped_error(self, _ws, _cmd):
+        for args in ({}, {"limit": 2}):
+            result = json.loads(handle_ws_ckpt_list(args))
+            assert result["success"] is False
+            assert result["error"] == "Snapshot 'timeout-fix' not found."
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot-timeout"),
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_status_failure_uses_mapped_error(self, _ws, _cmd):
+        result = json.loads(handle_ws_ckpt_status({}))
+        assert result["success"] is False
+        assert result["error"] == "Workspace not found."
+        assert "Snapshot" not in result["error"]
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot-timeout"),
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    @patch("hermes.tools.load_config")
+    def test_config_view_failure_uses_mapped_error(self, mock_cfg, _ws, _cmd):
+        from hermes.config import HermesPluginConfig
+
+        mock_cfg.return_value = HermesPluginConfig(workspace="/ws", auto_checkpoint=False)
+        result = json.loads(handle_ws_ckpt_config({"action": "view"}))
+        assert result["success"] is True
+        assert "failed to query daemon: Workspace not found." in result["output"]
+        assert "Snapshot" not in result["output"]
+
+    @patch(
+        "hermes.tools._run_ws_ckpt_cmd",
+        return_value=(False, "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot-timeout"),
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_config_update_failure_uses_mapped_error(self, _ws, _cmd):
+        for args in (
+            {"action": "update", "key": "maxSnapshotsNum", "value": "10"},
+            {"action": "update", "key": "maxSnapshotsDuration", "value": "7d"},
+            {"action": "update", "key": "maxSnapshotsNum", "value": "unset"},
+        ):
+            result = json.loads(handle_ws_ckpt_config(args))
+            assert result["success"] is False
+            assert "Workspace not found." in result["error"]
+            assert "Snapshot" not in result["error"]
+
+
 # ---------------------------------------------------------------------------
 # TOOLS tuple
 # ---------------------------------------------------------------------------
@@ -1503,13 +1653,24 @@ class TestBareWorkspaceIdCwdGuard:
         mock_persist.assert_not_called()
         mock_migrate.assert_not_called()
 
-    def test_config_workspace_fails_closed_when_bare_id_unresolvable(
-        self, tmp_path, monkeypatch
+    @pytest.mark.parametrize(
+        ("workspace", "status_fail"),
+        [
+            ("relative/sub", False),
+            ("./sub", False),
+            ("../sub", False),
+            ("project", False),  # Status resolved a path with a different ID.
+            ("ws-000000", True),
+        ],
+    )
+    def test_config_workspace_rejects_invalid_selector_before_side_effects(
+        self, tmp_path, monkeypatch, workspace, status_fail
     ):
-        mgr, _ws_dir, _sub_dir, outside_dir, _calls = self._setup_daemon_env(
-            tmp_path, monkeypatch, status_fail=True
+        mgr, _ws_dir, _sub_dir, outside_dir, calls = self._setup_daemon_env(
+            tmp_path, monkeypatch, status_fail=status_fail
         )
         mgr.set_workspace(str(outside_dir))
+        mgr.config.cron_schedules = ["0 * * * *"]
         monkeypatch.chdir(outside_dir)
 
         with (
@@ -1518,15 +1679,18 @@ class TestBareWorkspaceIdCwdGuard:
         ):
             result = json.loads(
                 handle_ws_ckpt_config(
-                    {"action": "update", "key": "workspace", "value": "ws-unknown"}
+                    {"action": "update", "key": "workspace", "value": workspace}
                 )
             )
 
         assert result["success"] is False
-        assert "Cannot resolve workspace" in result["error"]
+        assert "absolute path or a registered workspace ID" in result["error"]
         assert mgr.config.workspace == str(outside_dir)
+        assert mgr.config.cron_schedules == ["0 * * * *"]
         mock_persist.assert_not_called()
         mock_migrate.assert_not_called()
+        if "/" in workspace:
+            assert calls == []
 
     def test_config_workspace_allows_bare_id_when_cwd_outside_and_preserves_selector(
         self, tmp_path, monkeypatch

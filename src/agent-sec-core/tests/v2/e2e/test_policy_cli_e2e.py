@@ -168,7 +168,7 @@ def test_raw_cedar_files_round_trip_through_the_daemon(cli, daemon, tmp_path):
             assert daemon.request("policy", "list")["items"] == [updated]
 
     source = json.loads(envelope.read_text())
-    for revision in ("1", "2", "99"):
+    for revision in ("1", "2", "4", "99"):
         source["content"]["schema"]["revision"] = int(revision)
         envelope.write_text(json.dumps(source))
         for rejected in (

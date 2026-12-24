@@ -193,8 +193,9 @@ class HermesLifecycleTest(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_post_tool_applies_core_output(self):
+        compact = '{"debug":true,"items":[]}'
         self.response = {
-            "output": "compact",
+            "output": compact,
             "disposition": "applied",
             "recoverability": "lossless",
         }
@@ -202,13 +203,13 @@ class HermesLifecycleTest(unittest.TestCase):
         result = self.plugin.on_transform_tool_result(
             tool_name="web_search",
             args={"query": "tokenless"},
-            result='{"debug":true,"items":[]}',
+            result='{"debug": true, "items": []}',
             session_id="session-1",
             tool_call_id="call-1",
             status="ok",
         )
 
-        self.assertEqual(result, "compact")
+        self.assertEqual(result, compact)
         _, request, timeout, operation = self.requests[0]
         self.assertEqual(timeout, 8)
         self.assertEqual(operation, "post_tool")
@@ -221,7 +222,7 @@ class HermesLifecycleTest(unittest.TestCase):
             {
                 "replace_output": True,
                 "recovery": {"kind": "shell"},
-                "replace_with_text": True,
+                "replace_with_text": False,
             },
         )
 
@@ -318,7 +319,10 @@ class HermesLifecycleTest(unittest.TestCase):
                     self.assertEqual(request["content"], original)
                     self.assertEqual(request["status"], "error")
                     self.assertEqual(request["capabilities"]["recovery"]["kind"], "none")
-                    self.assertEqual(result, f"{original}\n\n{diagnostic}")
+                    self.assertEqual(
+                        json.loads(result),
+                        {**json.loads(original), "additional_context": diagnostic},
+                    )
 
     def test_denied_and_interrupted_terminal_keep_the_full_envelope(self) -> None:
         self.response = {"disposition": "passthrough"}
@@ -612,7 +616,7 @@ class HermesLifecycleTest(unittest.TestCase):
 
     def test_post_tool_ignores_exit_code_for_non_shell_tools_when_status_omitted(self):
         self.response = {
-            "output": "compact job json",
+            "output": '{"exit_code":1,"items":[{"id":1}]}',
             "disposition": "applied",
             "recoverability": "lossless",
         }
@@ -628,7 +632,7 @@ class HermesLifecycleTest(unittest.TestCase):
             session_id="session-1",
             tool_call_id="call-non-shell",
         )
-        self.assertEqual(result, "compact job json")
+        self.assertEqual(result, '{"exit_code":1,"items":[{"id":1}]}')
         req = self.requests[-1][1]["input"]
         self.assertEqual(req["status"], "success")
         self.assertNotIn("exit_code", req)
@@ -637,6 +641,159 @@ class HermesLifecycleTest(unittest.TestCase):
         self.assertEqual(
             self.plugin._protocol_status("", error_payload, is_shell=False), "error"
         )
+
+    def _transform(self, tool_name, result, status="ok"):
+        """Run one PostTool call and return its result and Core input."""
+        transformed = self.plugin.on_transform_tool_result(
+            tool_name=tool_name, args={}, result=result, status=status
+        )
+        return transformed, self.requests[-1][1]["input"]
+
+    def test_terminal_exit_code_overrides_only_a_success_status(self):
+        # Hermes 0.19.0 reports "ok" whenever the envelope has no error text.
+        self.response = {"disposition": "passthrough"}
+        for status, exit_code, expected in (
+            ("ok", 1, "error"),
+            ("OK", 124, "error"),
+            ("success", -1, "error"),
+            ("ok", 0, "success"),
+            ("ok", None, "success"),
+            ("ok", True, "success"),
+            ("ok", "1", "success"),
+            ("error", 0, "error"),
+            ("blocked", 1, "denied"),
+            ("denied", 1, "denied"),
+            ("interrupted", 130, "interrupted"),
+        ):
+            with self.subTest(status=status, exit_code=exit_code):
+                envelope = {"output": "log\n", "exit_code": exit_code, "error": None}
+                _, request = self._transform("terminal", json.dumps(envelope), status)
+                self.assertEqual(request["status"], expected)
+
+        _, request = self._transform("terminal", "plain output")
+        self.assertEqual(request["status"], "success")
+        self.requests.clear()
+        self.assertIsNone(
+            self.plugin.on_transform_tool_result(
+                tool_name="terminal", result='{"exit_code": 1}', status="future_status"
+            )
+        )
+        self.assertEqual(self.requests, [])
+
+    def test_exit_code_of_other_tools_keeps_the_host_success(self):
+        self.response = {"disposition": "passthrough"}
+        for tool_name, payload in (
+            ("process", {"status": "already_exited", "exit_code": 1, "output": "log"}),
+            ("process", {"status": "exited", "exit_code": -15}),
+            ("execute_code", {"exit_code": 1, "output": "log"}),
+            ("web_search", {"exit_code": 1}),
+        ):
+            with self.subTest(tool_name=tool_name, payload=payload):
+                _, request = self._transform(tool_name, json.dumps(payload))
+                self.assertEqual(request["status"], "success")
+
+    def test_failed_retrieve_reported_as_ok_is_not_a_retrieve_result(self):
+        self.response = {"disposition": "passthrough"}
+        self.plugin.on_transform_tool_result(
+            tool_name="terminal",
+            args={"command": "tokenless retrieve 0123456789abcdef01234567"},
+            result=json.dumps({"output": "not found", "exit_code": 1, "error": None}),
+            status="ok",
+        )
+        request = self.requests[-1][1]["input"]
+        self.assertEqual(request["status"], "error")
+        self.assertEqual(request["result_kind"], "tool")
+        self.assertEqual(request["capabilities"]["recovery"]["kind"], "none")
+
+    def test_json_results_are_replaced_only_by_equivalent_json(self):
+        original = '{"bytes_written": 5, "resolved_path": "/tmp/a", "error": null}'
+        compact = '{"bytes_written":5,"resolved_path":"/tmp/a","error":null}'
+        for tool_name, result, output, expected in (
+            ("write_file", original, compact, compact),
+            ("write_file", original, "bytes_written: 5", None),
+            ("write_file", original, '{"resolved_path":"/tmp/a"}', None),
+            ("write_file", original, "[5]", None),
+            ("process", '{"status": "exited"}', "status: exited", None),
+            ("web_search", '[{"id": 1}]', '[{"id":1}]', '[{"id":1}]'),
+            ("web_search", '[{"id": 1}]', '{"id":1}', None),
+        ):
+            with self.subTest(tool_name=tool_name, output=output):
+                self.response = {"disposition": "applied", "output": output}
+                transformed, request = self._transform(tool_name, result)
+                self.assertEqual(transformed, expected)
+                self.assertTrue(request["capabilities"]["replace_output"])
+                self.assertFalse(request["capabilities"]["replace_with_text"])
+
+    def test_todo_results_only_accept_lossless_json(self):
+        original = '{"todos": [{"id": "1"}, {"id": "2"}], "summary": {"total": 2}}'
+        compact = '{"todos":[{"id":"1"},{"id":"2"}],"summary":{"total":2}}'
+        sampled = '{"todos":[{"id":"1"},"1 of 2 records omitted."],"summary":{"total":2}}'
+        for output, expected in ((compact, compact), (sampled, None)):
+            with self.subTest(output=output):
+                self.response = {"disposition": "applied", "output": output}
+                transformed, request = self._transform("todo", original)
+                self.assertEqual(transformed, expected)
+                self.assertEqual(request["capabilities"]["recovery"], {"kind": "none"})
+                # The same sampling stays available to tools Hermes does not replay.
+                self.assertEqual(self._transform("web_search", original)[0], output)
+
+    def test_text_results_still_accept_text(self):
+        self.response = {"disposition": "applied", "output": "short"}
+        for tool_name, result in (
+            ("web_search", "a long plain result"),
+            ("web_search", '"a JSON string"'),
+            ("terminal", "plain output"),
+            ("web_search", '{"truncated": '),
+            ("web_search", "[" * 100_000),
+        ):
+            with self.subTest(tool_name=tool_name, result=result[:20]):
+                transformed, request = self._transform(tool_name, result)
+                self.assertEqual(transformed, "short")
+                self.assertTrue(request["capabilities"]["replace_with_text"])
+
+        envelope = {"output": '{"id": 1}', "exit_code": 0, "error": None}
+        transformed, request = self._transform("terminal", json.dumps(envelope))
+        self.assertEqual(json.loads(transformed), {**envelope, "output": "short"})
+        self.assertTrue(request["capabilities"]["replace_with_text"])
+
+    def test_error_context_keeps_json_results_parseable(self):
+        context = '安装 "ripgrep" first.\nThen retry.'
+        self.response = {"disposition": "tool_error", "additional_context": context}
+        for tool_name, status, result in (
+            ("terminal", "ok", '{"output": "x", "exit_code": 1, "error": null}'),
+            ("terminal", "ok", '{"output": "x", "exit_code": 124, "error": null}\n'),
+            ("write_file", "error", '{"error": "denied", "big": 12345678901234567890.10}'),
+            ("web_search", "error", '{ "error": "\\ud800" }'),
+            ("web_search", "error", "{}"),
+        ):
+            with self.subTest(tool_name=tool_name, result=result):
+                transformed, _ = self._transform(tool_name, result, status)
+                self.assertEqual(
+                    json.loads(transformed),
+                    {**json.loads(result), "additional_context": context},
+                )
+                # Every byte before the closing brace is the host's own text.
+                self.assertTrue(transformed.startswith(result.rstrip()[:-1].rstrip()))
+
+        for result in ('[{"error": "x"}]', '"failed"', '{"error":"x","additional_context":"host"}'):
+            with self.subTest(result=result):
+                self.assertIsNone(self._transform("web_search", result, "error")[0])
+        self.assertEqual(
+            self._transform("web_search", "Error: x", "error")[0], f"Error: x\n\n{context}"
+        )
+
+    def test_blank_replacement_keeps_the_original_result(self):
+        for output in ("", " \n\t"):
+            self.response = {"disposition": "applied", "output": output}
+            for tool_name, result in (
+                ("terminal", '{"output": "log", "exit_code": 0, "error": null}'),
+                ("terminal", '{"output": "log", "exit_code": 1, "error": null}'),
+                ("terminal", "plain output"),
+                ("web_search", "plain output"),
+                ("web_search", '{"items": []}'),
+            ):
+                with self.subTest(output=output, result=result):
+                    self.assertIsNone(self._transform(tool_name, result)[0])
 
 
 @unittest.skipUnless(os.path.exists(_DEBUG_TOKENLESS_BIN), "tokenless debug binary not built")
@@ -732,16 +889,39 @@ class HermesRealBinaryTest(unittest.TestCase):
                         "error": None,
                     }
                 )
-                self.assertIsNone(
-                    self.plugin.on_transform_tool_result(
-                        tool_name="terminal",
-                        args={"command": "cargo build"},
-                        result=hard_failure,
-                        status="error",
-                        session_id="hermes-real-session",
-                        tool_call_id="hermes-real-call-2",
+                # Hermes labels this envelope "ok" because `error` is empty.
+                for status in ("error", "ok"):
+                    self.assertIsNone(
+                        self.plugin.on_transform_tool_result(
+                            tool_name="terminal",
+                            args={"command": "cargo build"},
+                            result=hard_failure,
+                            status=status,
+                            session_id="hermes-real-session",
+                            tool_call_id="hermes-real-call-2",
+                        )
                     )
+
+    def test_json_tool_results_stay_json_and_todos_stay_complete(self):
+        # 60 records are enough for Core to prefer TOON or to sample the list.
+        todos = [{"id": str(idx), "content": f"task {idx}", "status": "open"} for idx in range(60)]
+        original = {"todos": todos, "summary": {"total": 60}}
+        with tempfile.TemporaryDirectory(prefix="tokenless-hermes-real-") as tmp:
+            env = {
+                "TOKENLESS_DATA_DIR": tmp,
+                "TOKENLESS_COMPRESSION_ENABLED": "1",
+                "TOKENLESS_STATS_ENABLED": "0",
+                "TOKENLESS_SLS_ENABLED": "0",
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(self.plugin, "_resolve_binary", return_value=_DEBUG_TOKENLESS_BIN),
+            ):
+                transformed = self.plugin.on_transform_tool_result(
+                    tool_name="todo", args={}, result=json.dumps(original), status="ok"
                 )
+        self.assertIsNotNone(transformed)
+        self.assertEqual(json.loads(transformed), original)
 
 
 if __name__ == "__main__":

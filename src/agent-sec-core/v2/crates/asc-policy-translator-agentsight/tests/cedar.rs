@@ -94,7 +94,7 @@ fn projected_pst_preserves_source_translation_results_and_binding_metadata() {
             AgentSightTranslator.translate(&binding).unwrap(),
         );
         let mut invalid = binding.clone();
-        invalid.scope.process.pid = 0;
+        invalid.scope.instance.process_mut().unwrap().pid = 0;
         assert!(matches!(
             AgentSightTranslator.translate_cedar_pst(&invalid, &files).unwrap(),
             TranslationOutcome::Rejected(error) if error.code == "INVALID_BINDING"

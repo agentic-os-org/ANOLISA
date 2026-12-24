@@ -30,13 +30,15 @@ providers:
 ```
 
 - Reference installed Providers by ID (`providers: {}` enables no Provider capabilities).
-- Optionally add `hooks` to run local boolean commands (absolute path) or bound Provider operations on named events (`tools: ["*"]` matches all tools):
+- Optionally add `hooks` to run local commands (absolute path) or bound Provider operations on named events (`tools: ["*"]` matches all tools):
 
 ```yaml
 hooks:
   tool.before:
     - id: check-shell
       command: ["/opt/hooks/check-shell"]
+      reply: decision
+      timeout_ms: 1500
       effect: block
       reason_code: shell_denied
       tools: [shell]
@@ -65,7 +67,11 @@ Key short-policy compilation rules:
 
 - **Tool mappings**: Built-in Adapters supply default Shell mappings and authorized result slots. AgentScope binds its Toolkit Shell tool once; Codex selects `/command` or `/cmd` explicitly (command arrays and `apply_patch` are never auto-classified as Shell); generic `sdk` binds exact callback tool names (e.g. `{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`). `LanguageSource` using compression must enable `replace_result=True` / `replaceResult: true`; `ProfileSource` must declare that effect on its `tool.after` seam.
 - **Large input omission** applies when every `tool.after` consumer declares `optional_tool_input: true` and the policy has no `tool.before` or `permission.request` steps. AW preserves exact argument snapshots (`raw_input_json`) for validation. For other inputs, if the encoded JSON exceeds `256 KiB`, AW sends `{"aw_input_omitted":true}` in `event.tool.input` to the Provider. Hermes, Pi, DeepSeek Harness, and Qoder SDK also reduce the projection before they send the callback to AW. The native tool receives the original arguments.
-- **Capability bindings and ordering**: `shell_scan` binds `tool.before` -> `scan_code`; `tool_output_mask` binds `tool.after` -> `scan_tool_output`; `tool_output_compression` accepts only `best_effort` on `tool.after` -> `post_tool`. Enforced steps mark their event required; optional-only policies select native fallback. Single result replacement always runs last (conflicting claims fail validation); other steps order as enforced Provider -> enforced custom -> optional.
+- **Capability bindings and ordering**
+  - `shell_scan` calls `scan_code` at `tool.before`. At `tool.after`, `sec-core.tool_output_mask` calls `scan_tool_output` and `tokenless.tool_output_compression` calls `post_tool`. Compression accepts only `best_effort`.
+  - Both output capabilities claim `replace_result` at `tool.after`. AW permits only one result replacement step per target. If you enable masking and compression on the same target, `aw config validate` rejects the policy when it reads the deployment binding. It reports `multiple result replacement owners for one target`.
+  - AW runs the result replacement step last. Before that step, AW runs enforced Provider steps, enforced custom steps, and optional steps in that order.
+- AW sets **`required: true`** in the expanded policy only if the event has an `enforce` step and every target that matches a step also matches an `enforce` step. If Pi matches an `enforce` step and OpenClaw matches only a `best_effort` step, the shared flag is `false`. Pi still requires the event.
 - **Step IDs & revisions**: Step IDs default to `<provider>.<capability>.<binding>` (or a digest when ambiguous/long/split); inspect with `aw config show --agent TARGET`. When a binding is present, `aw config validate` validates expansion and reports `policy_source_sha256`, `policy_mapping_sha256`, `provider_versions`, and `config_revision`.
 
 ## Document fields
@@ -86,13 +92,15 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 | `daemon.limits` | Resident concurrency limits; see [Concurrent service budgets](deployment/lifecycle.md#concurrent-service-budgets) |
 | `agents.<id>.argv` | Nonempty executable + args array (no shell expansion) |
 | `agents.<id>.qoder.sequential` | Optional boolean for `adapter: qoder`; marks generated native groups sequential |
-| `providers.<id>.protocol` | Default `aw-hook/v1alpha1` (boolean); `aw-provider/v1alpha2` (structured); `native-hook/v1alpha1` (raw bytes) |
+| `providers.<id>.protocol` | Default `aw-hook/v1alpha1` (command); `aw-provider/v1alpha2` (structured); `native-hook/v1alpha1` (raw bytes) |
+| `providers.<id>.reply` | Only `aw-hook/v1alpha1` accepts `decision`. Omit this field to require a boolean. |
 | `providers.<id>.transport` | `{type: stdio, location: agent, argv: [...]}` |
 | `providers.<id>.timeout_ms` | Positive per-call ceiling (also capped by remaining event budget) |
 | `providers.<id>.max_output_bytes` | Positive stdout ceiling |
-| `providers.<id>.config` | Required opaque JSON object for structured Providers; `{}` for native Hooks; omit or `{}` for boolean Hooks |
+| `providers.<id>.config` | Required opaque JSON object for structured Providers; `{}` for native Hooks; omit or `{}` for command Hooks |
+| `providers.<id>.include_process_identity` | Set `true` to share the verified [root process identity](providers/protocol.md#root-process-identity) with this structured Provider. Omit to disable. |
 | `events.<name>.enabled` | Required boolean for declared events (omitted = disabled) |
-| `events.<name>.required` | Default `false` (disabled events cannot be required) |
+| `events.<name>.required` | Defaults to `false`. A disabled event cannot be required. An applicable enabled event is required for a target if this flag is `true` or any applicable step has `assurance: enforce`. |
 | `events.<name>.budget_ms` | Optional positive override of default event budget |
 | `events.<name>.approval_timeout_ms` | Human approval wait on `tool.before` / `permission.request`: `100..300000` ms, default `60000` |
 | `events.<name>.steps` | Required ordered array (`[]` invokes no Provider) |
@@ -102,10 +110,10 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 | `steps[].id`, `steps[].enabled` | Unique ID within event; `enabled` defaults to `true` |
 | `steps[].provider` | Declared Provider ID matching step protocol |
 | `steps[].match.tools` | Optional tool selector array intersecting the event selector |
-| `steps[].operation` | Default `invoke` for boolean Hooks; required operation name for structured Providers |
+| `steps[].operation` | Default `invoke` for command Hooks; required operation name for structured Providers |
 | `steps[].native` | `{}` for native command execution (mutually exclusive with `operation` and `effects`) |
 | `steps[].effects` | Nonempty unique list (omitted for native steps) |
-| `steps[].reason_code` | Optional boolean-Hook match reason (1–128 chars `[A-Za-z0-9._-]`) |
+| `steps[].reason_code` | Optional command Hook reason code (1–128 chars `[A-Za-z0-9._-]`) |
 | `steps[].on_error` | `report`, `block`, or `withhold_result` (constrained by event phase) |
 
 Limits: numeric fields accept `1..4294967295`; at most 128 Agents, Providers, steps per event, or argv items; NUL bytes are rejected; public objects reject unknown fields (only `providers.<id>.config` accepts private fields); references and duplicate step IDs are checked even on disabled steps.
@@ -158,10 +166,26 @@ AW admits metadata manifests, declarative Markdown, and Agent `tools` selections
 
 AW enforces `skills.disableShellExecution: true` before the first prompt (verified on SDK `1.0.56` / Worker `1.1.78`; direct Queries and `--reloadable` reject this profile). Snapshots are removed after confirmed drain; if cleanup fails, inspect and restart the worker. See [Native Bash command consumers](agents/qoder-sdk.md#native-bash-command-consumers).
 
-## Default boolean hooks
+<a id="default-boolean-hooks"></a>
 
-Omitting `providers.<id>.protocol` selects `aw-hook/v1alpha1` (`operation: invoke` or omitted; no `describe`/`validate_config`).
-The executable reads the normalized event JSON on stdin and prints `true` or `false` (`<= 32` bytes stdout) with exit `0`. Nonzero exit, timeout, or invalid output triggers `on_error`. See [Custom Hooks](providers/hooks.md).
+## Command Hook replies
+
+An `aw/v1alpha2` `hooks` entry with `command` uses `aw-hook/v1alpha1`. Only command entries accept `timeout_ms` (integer from 1 to 55000, default 1000). The event deadline still applies. In `aw/v1alpha1`, omit `providers.<id>.protocol` and use the default operation `invoke`. AW skips `describe` and `validate_config`.
+
+Read one normalized event as JSON from stdin. By default, the command must print one JSON boolean and exit with code 0. The stdout limit is 32 bytes. Empty output or a nonzero exit triggers `on_error`. AW keeps stderr private.
+
+To enable the replies in the table, set `reply: decision` on the short policy command entry or under `providers.<id>` in the full configuration. The stdout limit increases to 65536 bytes. A lower `max_output_bytes` applies to both formats. Empty output in the table can contain ASCII whitespace.
+
+| Exit | stdout | Effect |
+| --- | --- | --- |
+| 0 | Empty, `false` or `{"decision":"allow"}` | No effect. Native checks still apply. |
+| 0 | `true` | Apply the admitted effects with the step's reason code, if set. |
+| 0 | `{"decision":"block","reason":"Command denied","reason_code":"denied"}` | Request a block. Both reason fields are optional. |
+| 2 | Empty | Request a block. AW trims UTF-8 stderr and uses any remaining text as the reason. Limit stderr to 65536 bytes. |
+
+Only `block` accepts a nonblank `reason` string and a `reason_code` override (1 to 128 characters in `[A-Za-z0-9._-]`). AW rejects extra or duplicate fields. The short policy uses the Hook ID as the default code. Use only text safe to show the caller in a reason or exit-2 diagnostic.
+
+A block requires an admitted `block` effect. For `input.submit`, set `mode: enforce` and `effect: block`. For `tool.before`, `enforce` defaults to `block`. A block on an observation step, invalid output, any other exit status or a timeout triggers `on_error`. On timeout or cancellation, AW stops the command process group. See the [boolean Hook example](providers/hooks.md).
 
 ## Native commands and runtime support
 

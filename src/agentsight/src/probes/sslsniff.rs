@@ -2236,16 +2236,30 @@ fn find_static_ssl_offsets_with(
             verbose,
         );
     }
-    let read_off = if read_matches.len() == 1 {
-        read_matches[0]
+    let read_off = if let [read] = read_matches.as_slice() {
+        *read
     } else {
-        if verbose {
-            eprintln!(
-                "Static SSL: SSL_read pattern has {} matches, expected 1",
-                read_matches.len()
-            );
+        // The scan reports ascending offsets. Check the first write in each
+        // read's window without comparing every pair of matches.
+        let mut adjacent_reads = read_matches.iter().copied().filter(|&read| {
+            let lower = read.saturating_sub(ADJACENCY_THRESHOLD - 1);
+            let first = write_matches.partition_point(|&write| write < lower);
+            write_matches
+                .get(first)
+                .is_some_and(|&write| write.abs_diff(read) < ADJACENCY_THRESHOLD)
+        });
+        match (adjacent_reads.next(), adjacent_reads.next()) {
+            (Some(read), None) => read,
+            _ => {
+                if verbose {
+                    eprintln!(
+                        "Static SSL: SSL_read pattern has {} matches, no unique read adjacent to SSL_write in {path}",
+                        read_matches.len()
+                    );
+                }
+                return StaticSslScan::NoOffsets;
+            }
         }
-        return StaticSslScan::NoOffsets;
     };
 
     // --- SSL_do_handshake: collect matches across all known variants ---
@@ -4204,6 +4218,40 @@ mod tests {
             assert_eq!(off.ssl_read, 0x2000);
             assert_eq!(off.ssl_do_handshake, 0x100);
         });
+    }
+
+    #[test]
+    fn static_ssl_offsets_resolves_duplicate_legacy_read_with_one_adjacent_write() {
+        for (read, other_read) in [(0x2000, 0x4200), (0x4200, 0x2000)] {
+            let write = read - 0x1b0;
+            let mut img =
+                build_static_ssl_image(Some((0x100, HS_BUN_PAT)), Some(read), Some(write));
+            img[other_read..other_read + READ_PAT_T.len()].copy_from_slice(READ_PAT_T);
+            with_static_ssl_fixture("duplicate-legacy-read", &img, |path| {
+                let off = find_static_ssl_offsets(path).expect("one adjacent read must resolve");
+                assert_eq!(off.ssl_read, read);
+                assert_eq!(off.ssl_write, write);
+                assert_eq!(off.ssl_do_handshake, 0x100);
+            });
+        }
+    }
+
+    #[test]
+    fn static_ssl_offsets_rejects_duplicate_legacy_reads_without_a_unique_pair() {
+        let read = 0x2000;
+        let other_read = 0x3800;
+        // Both reads share a nearby write, each has its own, or neither is
+        // near the write (including a match exactly at the excluded boundary).
+        for writes in [&[0x2c00][..], &[0x1e50, 0x3800 + 0x200], &[0x1000]] {
+            let mut img = build_multi_write_image(0x100, read, writes);
+            img[other_read..other_read + READ_PAT_T.len()].copy_from_slice(READ_PAT_T);
+            with_static_ssl_fixture("ambiguous-legacy-read", &img, |path| {
+                assert!(matches!(
+                    find_static_ssl_offsets_with(path, scan_file_patterns),
+                    StaticSslScan::NoOffsets
+                ));
+            });
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  AwError,
   Instance,
   SingleUseAcpOptions,
   resolveAcpPermissionResponse,
@@ -35,23 +36,61 @@ test("raw snapshots require unique decoded names within each object", () => {
   }
 });
 
+const acpOptions = [
+  { optionId: "yes", name: "Allow", kind: "allow_once" },
+  { optionId: "no", name: "Reject", kind: "reject_once" },
+];
+const invalidPermission = (error) =>
+  error instanceof AwError && error.code === "invalid_acp_permission";
+
 test("ACP responses require an AW request ID", () => {
-  const options = [
-    { optionId: "yes", name: "Allow", kind: "allow_once" },
-    { optionId: "no", name: "Reject", kind: "reject_once" },
-  ];
   const response = { outcome: { outcome: "cancelled" } };
   for (const id of ["", " ", "a b", "a\n", "a\x7f", "é", "x".repeat(129), 1, null]) {
-    assert.throws(() => resolveAcpPermissionResponse(id, options, response), {
-      code: "invalid_acp_permission",
-    });
+    assert.throws(
+      () => resolveAcpPermissionResponse(id, acpOptions, response),
+      invalidPermission,
+    );
   }
   for (const requestId of ["req-1", "!", "~".repeat(128)]) {
-    assert.deepEqual(resolveAcpPermissionResponse(requestId, options, response), {
+    assert.deepEqual(resolveAcpPermissionResponse(requestId, acpOptions, response), {
       version: "aw-approval/v1alpha1",
       requestId,
       decision: "cancelled",
     });
+  }
+});
+
+test("ACP rejects malformed option lists with a typed error", () => {
+  const response = { outcome: { outcome: "cancelled" } };
+  for (const options of [
+    null, undefined, 123, "ab", {}, [], [acpOptions[0]], [...acpOptions, acpOptions[0]],
+  ]) {
+    assert.throws(() => SingleUseAcpOptions.fromNative(options), invalidPermission);
+    assert.throws(
+      () => resolveAcpPermissionResponse("req-1", options, response),
+      invalidPermission,
+    );
+  }
+  const persistent = { optionId: "keep", name: "Always", kind: "allow_always" };
+  assert.throws(
+    () => resolveAcpPermissionResponse("req-1", [...acpOptions, persistent], response),
+    invalidPermission,
+  );
+});
+
+test("ACP requires objects for the response and its outcome", () => {
+  for (const response of [
+    null, undefined, "cancelled", [],
+    Object.assign([], { outcome: { outcome: "cancelled" } }),
+    { outcome: null },
+    { outcome: "cancelled" },
+    { outcome: [] },
+    { outcome: Object.assign([], { outcome: "cancelled" }) },
+  ]) {
+    assert.throws(
+      () => resolveAcpPermissionResponse("req-1", acpOptions, response),
+      invalidPermission,
+    );
   }
 });
 

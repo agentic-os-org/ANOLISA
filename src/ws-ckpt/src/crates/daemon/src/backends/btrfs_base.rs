@@ -268,6 +268,14 @@ impl StorageBackend for BtrfsBaseBackend {
         &self.snapshots_dir
     }
 
+    fn snapshot_uuid(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<[u8; 16]> {
+        btrfs_common::ensure_snapshot_id_is_single_component(snapshot_id)?;
+        Ok(
+            btrfs_identity::subvolume_lineage(&self.snapshots_dir.join(ws_id).join(snapshot_id))?
+                .uuid,
+        )
+    }
+
     async fn live_generation(&self, ws_id: &str) -> anyhow::Result<WorkspaceGenerationTokenV2> {
         btrfs_identity::live_generation(&self.data_root, ws_id)
     }
@@ -290,7 +298,8 @@ impl StorageBackend for BtrfsBaseBackend {
         if let Some(expected) = verified {
             btrfs_common::verify_init_target_identity(Path::new(original_path), expected)?;
         }
-        recover_orphan_backup(original_path, &self.data_root.join(ws_id)).await?;
+        let peer_uid = verified.map(|v| v.peer_uid);
+        recover_orphan_backup(original_path, &self.data_root.join(ws_id), peer_uid).await?;
 
         // Resolve symlink to real path to avoid copying the symlink itself
         let resolved = resolve_symlink_path(original_path).await?;

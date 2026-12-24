@@ -40,13 +40,17 @@ for distribution in importlib.metadata.distributions(path=[str(site_packages)]):
         "bom-ref": reference,
         "purl": reference,
     }
-    license_name = distribution.metadata.get("License")
-    if not license_name and "License :: OSI Approved :: MIT License" in (
-        distribution.metadata.get_all("Classifier", [])
-    ):
-        license_name = "MIT"
-    if license_name:
-        component["licenses"] = [{"license": {"id": license_name}}]
+    expression = distribution.metadata.get("License-Expression")
+    if expression:
+        component["licenses"] = [{"expression": expression}]
+    else:
+        license_name = distribution.metadata.get("License")
+        if not license_name and "License :: OSI Approved :: MIT License" in (
+            distribution.metadata.get_all("Classifier", [])
+        ):
+            license_name = "MIT"
+        if license_name:
+            component["licenses"] = [{"license": {"id": license_name}}]
     packages.append(component)
 if not packages:
     raise ValueError(f"bundled Python has no package metadata: {site_packages}")

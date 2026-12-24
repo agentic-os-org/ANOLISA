@@ -73,7 +73,7 @@ class HermesInstallUvProbeTest(unittest.TestCase):
         for label, bad_path_uv in (("exit_127", "exit 127\n"), ("whitespace_only", 'printf " \\t \\r\\n"\n')):
             with self.subTest(case=label):
                 result, state, calls, _, home = self._run_install_uv(path_uv=bad_path_uv, curl_body=curl_body)
-                self.assertEqual((result.returncode, calls, state.get("UV_CMD"), state.get("UV_VERSION")), (0, ["-LsSf https://astral.sh/uv/install.sh"], str(home / ".local/bin/uv"), "uv 0.9.6"), result.stdout + result.stderr)
+                self.assertEqual((result.returncode, calls, state.get("UV_CMD"), state.get("UV_VERSION")), (0, ["--proto =https --proto-redir =https -LsSf https://astral.sh/uv/install.sh"], str(home / ".local/bin/uv"), "uv 0.9.6"), result.stdout + result.stderr)
                 self.assertTrue("WARN: uv at PATH is unusable" in result.stdout and "SUCCESS: uv installed (uv 0.9.6)" in result.stdout, result.stdout)
 
     def test_downloaded_unusable_uv_emits_error_and_manual_url_instead_of_silent_abort(self) -> None:
@@ -81,7 +81,7 @@ class HermesInstallUvProbeTest(unittest.TestCase):
             with self.subTest(case=label):
                 curl_body = f'cat <<"EOF"\nmkdir -p "$HOME/.local/bin"\nprintf \'#!/bin/sh\\n{downloaded_uv}\\n\' > "$HOME/.local/bin/uv"\nchmod +x "$HOME/.local/bin/uv"\nEOF\n'
                 result, _, calls, _, _ = self._run_install_uv(curl_body=curl_body)
-                self.assertEqual((result.returncode, calls), (1, ["-LsSf https://astral.sh/uv/install.sh"]), result.stdout + result.stderr)
+                self.assertEqual((result.returncode, calls), (1, ["--proto =https --proto-redir =https -LsSf https://astral.sh/uv/install.sh"]), result.stdout + result.stderr)
                 self.assertTrue("ERROR: uv was installed but no usable uv binary could be executed" in result.stdout and MANUAL_INSTALL_URL in result.stdout and "SUCCESS: uv installed" not in result.stdout, result.stdout)
 
     def test_healthy_path_uv_and_full_script_entrypoint_fallback(self) -> None:

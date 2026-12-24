@@ -44,6 +44,7 @@ _CLAW_EVAL_SRC = _REPO_ROOT / "claw-eval" / "src"
 if _CLAW_EVAL_SRC.is_dir():
     sys.path.insert(0, str(_CLAW_EVAL_SRC))
 
+from ce_runner import session_order
 from ce_runner._common import (OPENCLAW_CONFIG, load_task_yaml, log, _REPO_DIR)
 from ce_runner.infra import (configure_tools, cleanup_mock_services,
                               reset_services, start_mock_services,
@@ -83,43 +84,16 @@ def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
 
 def _parse_assistant_response(session_file: str) -> str:
     """Extract the last assistant text from the latest OpenClaw turn."""
-    last_text = ""
-    try:
-        with open(session_file, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict) or event.get("type") != "message":
-                    continue
-                msg = event.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                role = msg.get("role")
-                if role == "user":
-                    # A reused session can end before this prompt has an answer.
-                    last_text = ""
-                if role != "assistant":
-                    continue
-                content = msg.get("content", [])
-                if isinstance(content, str):
-                    last_text = content
-                elif isinstance(content, list):
-                    texts = [
-                        c.get("text", "") for c in content
-                        if isinstance(c, dict) and c.get("type") == "text"
-                        and isinstance(c.get("text"), str)
-                    ]
-                    text = "\n".join(t for t in texts if t)
-                    if text:
-                        last_text = text
-    except Exception as e:
-        log(f"  [ERROR] Failed to parse session file: {e}")
-    return last_text
+    def reply(msg: dict) -> str | None:
+        # A reused session can end before this prompt has an answer.
+        if msg["role"] == "user" or session_order.failed_stop_reason(msg):
+            return ""
+        return session_order.message_text(msg)
+
+    return session_order.latest_value(
+        session_file, reply, "",
+        on_error=lambda exc: log(f"  [ERROR] Failed to parse session file: {exc}"),
+    )
 
 
 def _resolve_sessions_dir(

@@ -33,6 +33,7 @@ import os
 import stat
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 try:
@@ -58,9 +59,46 @@ CONFIG_FILES = [
     "config_user_agent.yaml",
 ]
 
+# These configs always get a user_agent_model section.
+_USER_AGENT_CONFIG_FILES = {"config.yaml", "config_user_agent.yaml"}
+
 
 class ConfigFileError(ValueError):
     """Raised when a YAML config file cannot be read or is not a mapping."""
+
+
+class _DuplicateKeyError(yaml.YAMLError):
+    """A YAML mapping that lists the same key more than once."""
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects repeated keys, of which PyYAML keeps only the last."""
+
+    def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
+        # Check here, before merge keys are expanded: a key that overrides one
+        # inherited through "<<" is not a duplicate.
+        node = super().compose_mapping_node(anchor)
+        first_lines: dict[object, int] = {}
+        for key_node, _ in node.value:
+            # PyYAML applies every "<<", and rejects keys that are not scalars.
+            if key_node.tag == "tag:yaml.org,2002:merge" or not isinstance(
+                key_node, yaml.ScalarNode
+            ):
+                continue
+            if key_node.tag == "tag:yaml.org,2002:value":
+                key = key_node.value  # a plain "=", which PyYAML reads as a string
+            else:
+                # Compare values, because "1" and "0x1" are the same key.
+                key = self.construct_object(key_node)
+            line, column = key_node.start_mark.line + 1, key_node.start_mark.column + 1
+            if key in first_lines:
+                # Leave the key out of the message: it may hold private data.
+                raise _DuplicateKeyError(
+                    f"duplicate key at line {line}, column {column} "
+                    f"(first used at line {first_lines[key]})"
+                )
+            first_lines[key] = line
+        return node
 
 
 def _configure_stdio() -> None:
@@ -102,7 +140,7 @@ def load_yaml(path: Path | str) -> dict:
         raise ConfigFileError(f"Config path is a directory: {expanded}")
     try:
         with open(expanded, encoding="utf-8") as f:
-            loaded = yaml.safe_load(f)
+            loaded = yaml.load(f, Loader=_UniqueKeyLoader)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ConfigFileError(f"Failed to read YAML config {expanded}: {exc}") from exc
     if loaded is None:
@@ -149,8 +187,14 @@ def prompt_input(label: str, default: str = "", hide_default: bool = False) -> s
 
 
 def _updated_config_data(expanded_path: Path, model: dict, judge: dict,
-                         user_agent_model: dict | None = None) -> dict:
-    """Return updated YAML data without writing it to disk."""
+                         user_agent_model: dict | None = None,
+                         names: Iterable[str] = ()) -> dict:
+    """Return updated YAML data without writing it to disk.
+
+    ``names`` lists every config name that shares this file; by default only
+    the name of ``expanded_path`` decides whether to add ``user_agent_model``.
+    """
+    config_names = set(names) or {expanded_path.name}
     data = load_yaml(expanded_path)
 
     # YAML aliases can share mappings across roles; each update needs its own copy.
@@ -181,7 +225,7 @@ def _updated_config_data(expanded_path: Path, model: dict, judge: dict,
     data["judge"] = judge_config
 
     if user_agent_model:
-        if "user_agent_model" in data or expanded_path.name in ("config.yaml", "config_user_agent.yaml"):
+        if "user_agent_model" in data or config_names & _USER_AGENT_CONFIG_FILES:
             user_agent_config = data.get("user_agent_model")
             user_agent_config = (
                 dict(user_agent_config) if isinstance(user_agent_config, dict) else {}
@@ -234,11 +278,23 @@ def _restore_target(target: Path, existed: bool, content: bytes | None, mode: in
 
 def update_config_files(paths: list[Path | str], model: dict, judge: dict,
                         user_agent_model: dict | None = None) -> None:
-    """Validate every config file before writing, and roll back on a later failure."""
-    prepared: list[tuple[Path, dict, Path, bool, bytes | None, int | None]] = []
+    """Validate every config file before writing, and roll back on a later failure.
+
+    Paths that resolve to the same file are updated together and written once.
+    """
+    shared: dict[str, list[Path]] = {}
     for path in paths:
         expanded_path = _expand_path(path)
-        data = _updated_config_data(expanded_path, model, judge, user_agent_model)
+        # realpath() also accepts a symlink loop, which load_yaml() then reports.
+        shared.setdefault(os.path.realpath(expanded_path), []).append(expanded_path)
+
+    prepared: list[tuple[Path, dict, Path, bool, bytes | None, int | None]] = []
+    for aliases in shared.values():
+        expanded_path = aliases[0]
+        data = _updated_config_data(
+            expanded_path, model, judge, user_agent_model,
+            names=[alias.name for alias in aliases],
+        )
         target = expanded_path.resolve() if expanded_path.is_symlink() else expanded_path
         existed = target.exists()
         content = target.read_bytes() if existed else None
@@ -300,23 +356,30 @@ def run_interactive(config_dir: Path | str, api_key: str = None):
             else prompt_input("User Agent API Key", default=api_key, hide_default=True)
         )
 
+        model_default = _clean_optional_str(os.environ.get("MODEL_ID")) or _DEFAULT_MODEL_ID
+        base_url_default = (
+            _clean_optional_str(os.environ.get("MODEL_BASE_URL")) or _DEFAULT_BASE_URL
+        )
+        judge_default = (
+            _clean_optional_str(os.environ.get("JUDGE_MODEL_ID")) or _DEFAULT_JUDGE_MODEL_ID
+        )
+
         # Model config with defaults
         print("\n-- Model (agent under test) --")
-        model_id = prompt_input("Model ID", _DEFAULT_MODEL_ID)
-        base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        model_id = prompt_input("Model ID", model_default)
+        base_url = prompt_input("Base URL", base_url_default)
         model = {"api_key": api_key, "base_url": base_url, "model_id": model_id}
 
         # Judge config with defaults
         print("\n-- Judge --")
-        judge_default = _clean_optional_str(os.environ.get("JUDGE_MODEL_ID")) or _DEFAULT_JUDGE_MODEL_ID
         judge_model_id = prompt_input("Model ID", judge_default)
-        judge_base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        judge_base_url = prompt_input("Base URL", base_url_default)
         judge = {"api_key": judge_api_key, "base_url": judge_base_url, "model_id": judge_model_id}
 
         # User agent config with defaults
         print("\n-- User Agent --")
-        ua_model_id = prompt_input("Model ID", _DEFAULT_MODEL_ID)
-        ua_base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        ua_model_id = prompt_input("Model ID", model_default)
+        ua_base_url = prompt_input("Base URL", base_url_default)
         ua_model = {"api_key": ua_api_key, "base_url": ua_base_url, "model_id": ua_model_id}
     except (EOFError, KeyboardInterrupt):
         print("\nError: interactive input aborted", file=sys.stderr)
@@ -359,8 +422,16 @@ def run_cli(args):
         print("Error: --api-key is required in CLI mode", file=sys.stderr)
         sys.exit(1)
 
-    base_url = _clean_optional_str(args.base_url) or _DEFAULT_BASE_URL
-    model_id = _clean_optional_str(args.model_id) or _DEFAULT_MODEL_ID
+    base_url = (
+        _clean_optional_str(args.base_url)
+        or _clean_optional_str(os.environ.get("MODEL_BASE_URL"))
+        or _DEFAULT_BASE_URL
+    )
+    model_id = (
+        _clean_optional_str(args.model_id)
+        or _clean_optional_str(os.environ.get("MODEL_ID"))
+        or _DEFAULT_MODEL_ID
+    )
     judge_model_id = (
         _clean_optional_str(args.judge_model_id)
         or _clean_optional_str(os.environ.get("JUDGE_MODEL_ID"))

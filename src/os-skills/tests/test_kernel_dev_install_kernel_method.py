@@ -101,6 +101,17 @@ class TestKernelDevInstallKernelMethod(unittest.TestCase):
                 self.assertNotIn("Reboot to use new kernel", output)
                 self.assertEqual(call_log.read_text(encoding="utf-8"), "")
 
+    def test_install_srpm_ignores_non_file_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            patched, fake_bin, call_log, out_dir, _ = self._prepare(Path(tmp))
+            rpm_dir = out_dir / "RPMS" / "x86_64"
+            (rpm_dir / "kernel-stage.rpm").mkdir(parents=True)
+            (rpm_dir / "kernel-missing.rpm").symlink_to("missing")
+            proc = self._run(["bash", str(patched), "install", "srpm"], fake_bin)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("No kernel RPM packages found", proc.stdout + proc.stderr)
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
     def test_install_srpm_passes_multiple_rpms_safely_and_skips_unrelated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             patched, fake_bin, call_log, out_dir, _ = self._prepare(Path(tmp))
@@ -109,6 +120,7 @@ class TestKernelDevInstallKernelMethod(unittest.TestCase):
             rpm_core = rpm_dir / "kernel-core-6.6.0.x86_64.rpm"
             rpm_devel = rpm_dir / "kernel-devel-6.6.0.x86_64.rpm"
             unrelated = rpm_dir / "other-6.6.0.x86_64.rpm"
+            (rpm_dir / "kernel-staging.rpm").mkdir()
             for item in (rpm_core, rpm_devel, unrelated):
                 item.write_text("rpm", encoding="utf-8")
 

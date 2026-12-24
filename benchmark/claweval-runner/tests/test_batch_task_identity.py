@@ -116,9 +116,13 @@ def test_resume_keeps_pending_collision_after_completed_task(
     _task(tmp_path, "first", "task_id: T001\n")
     _task(tmp_path, "second", "task_id: t001\n")
     trace = tmp_path / "trace"
+    completed = {
+        "trial": 1, "passed": True, "task_score": 1.0, "wall_time_s": 1.0,
+        "completion": 1.0, "robustness": 1.0, "communication": 1.0, "safety": 1.0,
+    }
     batch_resume.write_batch_checkpoint(
         trace,
-        [{"task_id": "T001", "trial": {"trial": 1, "passed": True, "task_score": 1.0}}],
+        [{"task_id": "T001", "trial": completed}],
         task_meta={"T001": {"task_name": "first"}, "t001": {"task_name": "second"}},
         trials_per_task=1,
         chunk_size=1,
@@ -269,6 +273,9 @@ def test_valid_task_order_and_metadata_are_preserved(
     )
     assert yamls == [str(first / "task.yaml"), str(second / "task.yaml")]
     assert directory_map == {yamls[0]: str(first), yamls[1]: str(second)}
+    for values in metadata.values():
+        digest = values.pop("task_yaml_sha256")
+        assert len(bytes.fromhex(digest)) == 32
     assert metadata == {
         "T002": {"task_name": "second", "difficulty": "hard"},
         "T001": {"task_name": "", "difficulty": ""},

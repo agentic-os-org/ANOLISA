@@ -8,6 +8,7 @@
 ## 选择接入模式
 
 - **AW 托管启动**（`aw run --config aw.yaml --agent <target>`）：适用于 CLI Agent 及受管 worker。详见[配置与启动](configuration.md)。
+- **[直接启动](cli-reference.md#aw-instance-exec)**（`aw instance exec`）让服务管理器通过原 PID 监管 Python 或 Node.js 应用。SDK Profile 自动连接服务。
 - **协作式 PID 挂接**（`aw connect --config aw.yaml --sdk-pid <PID>`）：适用于应用自启动的常驻 Claude、Pi、Qoder 与 QwenPaw worker。详见[协作式控制](../../../developer-guide/zh/aw/deployment/native-sdk.md#协作式-attach-与-detach)、[Claude Python 工厂](../../../developer-guide/zh/aw/agents/claude-sdk.md)与 [Pi TypeScript 工厂](../../../developer-guide/zh/aw/deployment/native-sdk.md#pi-worker-接入)。
 - **无框架通用 SDK（`sdk/application`）**（Python 或 TypeScript 的 `LanguageSource` / `SourceSession`）：适用于需要输入、工具、生命周期或模型发送检查的自研 Python / Node.js Agent。详见[通用应用接入](../../../developer-guide/zh/aw/deployment/native-sdk.md#通用应用接入)与[模型发送检查](../../../developer-guide/zh/aw/deployment/native-sdk.md#在模型发送前检查每次尝试)。
 - **声明式 Python Profile（`aw_sdk.profile_source`）**（`ProfileSource.probe()` -> `install()` -> `verify()` -> `activate()`）：适用于为 `session.start`、`input.submit`、`tool.before`、`tool.after`、`turn.stop`、`session.end` 声明调用点的 Python 应用。详见 [Python SDK](../../../developer-guide/zh/aw/deployment/python-sdk.md)。
@@ -61,14 +62,14 @@
 
 - `tool.before` 支持 `observe` 或 `block`；`tool.after` 通过结构化 Provider 支持 `observe` 或 `replace_result`。布尔脚本与原生命令不能请求结果替换。
 - 步骤可按[工具选择器](configuration.md#为-hook-步骤选择工具)过滤工具；原生权限与拒绝始终优先。
-- Qoder CLI 尚未接入失败工具的 Post 回调。
+- Qoder CLI 将失败工具调用交给 `tool.after` 做[审计](../../../developer-guide/zh/aw/agents/qoder.md)。下文的 Bash 失败结果替换需要 Qoder SDK。
 
 各 Adapter 专项说明：
 
 - **Codex（`0.163.0`、`0.166.0`）**：在关闭 Code Mode、无其他 `PostToolUse` Hook 且（`0.166.0`）配置静态直接工具模型目录时，已验收通过 `PostToolUse` 替换普通模型可见文本；策略前捕获、遥测与 Hook 故障不在保护范围。必需的 `tool.before` 会拒绝其他原生 `PreToolUse` Hook（防止其在 AW 检查后改参）。本地 `app-server` stdio 在线程/轮次 `cwd` 与配置不变时具备同等效果；`0.166.0` 网关限制为新建固定 cwd 线程，支持模型出口独立凭证检查及[初始化后挂接](../../../developer-guide/zh/aw/agents/codex.md#在-app-server-初始化后挂接)。Shell 与 MCP 通知仍可能携带原文。详见 [Codex 指南](../../../developer-guide/zh/aw/agents/codex.md)。
 - **各 Adapter 的 `input.submit`**：普通 resident Qoder SDK 与 QwenPaw、Claude SDK 前台/常驻工厂、Pi worker、AgentScope `2.0.6`（`reply` / `reply_stream`，见[输入合同](../../../developer-guide/zh/aw/agents/agentscope.md#在回复前检查用户输入)）、DeepSeek Harness headless 轮次及本地 Codex CLI headless 轮次支持模型派发前的 `observe` 与 `block`。Claude 接受字符串或单条异步文本消息，拒绝或取消后完成清理再复用；Pi 要求 `runWorker` 与字面量交互文本（拒绝媒体、`input`/`context`/`before_provider_request` 处理器、展开斜杠命令、队列输入与直接改写）；DeepSeek 启用后拒绝非文本提交（Web/SDK/ACP 路径待原生验收）。受限 reloadable 模式和不支持该能力的 Adapter 拒绝此事件。详见[用户提交检查](security.md#检查用户提交)。
 - **工具 PII（`Qoder SDK` / `QwenPaw`）**：已在 Qoder SDK `1.0.56` / Worker `1.1.78` 普通常驻 Query 和 QwenPaw `2.2.2.post1` / AgentScope `2.0.10` App 回复上验收。输入检查先于工具派发；输出检查替换一个获准文本槽，必需检查失败时扣留结果。QwenPaw 在 SSE/模型交付前缓冲选中工具流。Qoder SDK `--reloadable` 拒绝结果替换；多块/媒体、受管 MCP 与后台 PII 需单独验收。详见 [PII 配置](security.md#在-qoder-sdk-或-qwenpaw-中检查工具-pii)与[原生验收用例](../../../../contribute/zh/aw/testing.md#工具-pii-验收)。
-- **Qoder SDK `Read`、前台 Bash 失败与最终结果门禁**：前台 `Read` 文本结果支持 PII 内容替换并保留文件元数据（图像等非文本需单独验收）。[前台 Bash 非零退出](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)时，Worker 会截断含退出码首行在内超过 10,000 UTF-16 代码单元的诊断，导致替换检查失败（`best_effort` 下可能交付原文）。Qoder SDK `1.0.57` / Worker `1.1.81` 在 Linux `arm64`/`x64` 上另提供单次前台 Bash Query 的必需[最终结果门禁](../../../developer-guide/zh/aw/agents/qoder-sdk.md#最终工具结果检查)。
+- **Qoder SDK `Read`、前台 Bash 失败与最终结果门禁**：前台 `Read` 文本结果支持 PII 内容替换并保留文件元数据（图像等非文本需单独验收）。[前台 Bash 非零退出](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)时，Worker 会截断含退出码首行在内超过 10,000 UTF-16 代码单元的诊断，导致替换检查失败（`best_effort` 下可能交付原文）。受保护结果配置 `on_error: report` 时，诊断截断或可恢复的 Provider 故障只会让该结果保留退出码和固定提示。当前 Query 可继续运行。Qoder SDK `1.0.57` / Worker `1.1.81` 在 Linux `arm64`/`x64` 上另提供单次前台 Bash Query 的必需[最终结果门禁](../../../developer-guide/zh/aw/agents/qoder-sdk.md#最终工具结果检查)。
 
 ### 按 Agent 的 16 Hook 覆盖
 

@@ -34,8 +34,48 @@ export interface SessionIdentity {
   readonly sessionEpoch: string;
 }
 
+/** A trusted Task and session key for repeated or concurrent tool calls. */
+export interface SessionBinding {
+  run<T>(operation: () => T): Promise<Awaited<T>>;
+  /** Reject new calls. Existing calls still depend on the original Task. */
+  close(): void;
+}
+
+/** Publish while the operation runs and while its Promise callbacks resume. */
+export class AsyncSessionCarrier {
+  constructor(publish: (identity: { readonly instanceId: string; readonly sessionKey: string } | null) => boolean);
+  bindSession(task: Task, sessionKey: string): SessionBinding;
+  /** Call inside runTool or a binding's run. Each callback belongs to one call. */
+  bindCallback<This, Args extends unknown[], Result>(
+    callback: (this: This, ...args: Args) => Result,
+  ): (this: This, ...args: Args) => Result;
+  runTool<T>(task: Task, sessionKey: string, operation: () => T): Promise<Awaited<T>>;
+}
+
 /** A synchronous writer must return true after it sets or clears the marker. */
 export class SessionCarrier {
   constructor(publish: (identity: SessionIdentity | null) => boolean);
   runToolSync: TidCarrier["runToolSync"];
 }
+
+/** A trusted key that remains unique through the session lifetime. */
+export interface SessionKeyIdentity {
+  readonly instanceId: string;
+  readonly sessionKey: string;
+}
+
+/** Bind the authenticated AgentSight v3 table to one AW instance. */
+export function createSightSessionWriter(fd: number, handoff: unknown, binding: {
+  instanceId: string;
+  awInstanceId: string;
+  /** Allow a private 0600 file for ABI tests only. */
+  testFile?: boolean;
+}): {
+  (identity: SessionKeyIdentity | null): boolean;
+  runToolSync<T>(
+    task: Task,
+    sessionKey: string,
+    fn: () => T & (T extends Deferred ? never : unknown),
+  ): T;
+  close(): void;
+};

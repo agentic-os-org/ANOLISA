@@ -96,11 +96,7 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
         ],
         true,
     )?;
-    let bytes = crate::configuration::load(
-        Path::new(args.required("--config")?),
-        args.flags.get("--binding").map(Path::new),
-    )?
-    .bytes;
+    let bytes = super::state_paths::launch(args)?;
     let target = args.required("--agent")?;
     let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, target)?;
     let config = input.configuration();

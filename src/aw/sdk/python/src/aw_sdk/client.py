@@ -2,12 +2,11 @@
 
 import asyncio
 from copy import deepcopy
-import json
 import inspect
 import logging
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from aw_sdk._cleanup import (
     close_task_event,
@@ -20,7 +19,8 @@ from aw_sdk._cleanup import (
     schedule_release_retry,
     shutdown,
 )
-from aw_sdk._source_helpers import is_plain_json, matches_tool, parse_sdk_directive, reply_directive
+from aw_sdk._source_profile import SOURCE_PROTOCOL, approval_snapshot, confirm_tool_owners
+from aw_sdk._source_helpers import matches_tool, parse_sdk_directive, reply_directive
 from aw_sdk.approval import _present_approvals, _presenter_slots
 from aw_sdk.approval import poll_approval, presenter_capabilities
 from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
@@ -58,6 +58,7 @@ class Instance:
             raise AwError("invalid_reconnect_interval")
         if type(reloadable) is not bool:
             raise AwError("invalid_reloadable")
+        self.tool_sources: list[dict] | None = None
         self.reloadable = reloadable
         self.endpoint, self.target = endpoint, target
         self.capabilities = presenter_capabilities(capabilities, on_approval_requested)
@@ -387,6 +388,7 @@ class Task:
         self.environment = dict(instance.environment if environment is None else environment)
         self.fallback = connection is None
         self.routes: dict = {"events": {}, "hooks": []}
+        self.tool_owners: Mapping[str, str] | None = None
         self.binding: dict | None = None
         self._acknowledged = False
         self.closed = False
@@ -455,10 +457,13 @@ class Task:
         if self.binding is None:
             return
         instance_id = self.binding["instance_id"]
-        self.routes = (
-            await self.call({"method": "scope_policy", "instance_id": instance_id}) or self.routes
-        )
+        routes = await self.call({"method": "scope_policy", "instance_id": instance_id})
         if not self.fallback:
+            if not routes and self.instance.capabilities.get("version") == SOURCE_PROTOCOL:
+                raise AwError("scope_policy_unavailable")
+            self.routes = routes or self.routes
+            if self.instance.tool_sources is not None:
+                self.tool_owners = confirm_tool_owners(self.routes, self.instance.tool_sources)
             await self.instance.installed(self.routes, install=install)
             await self.call({"method": "acknowledge_scope", "instance_id": instance_id})
             self._acknowledged = not self.fallback
@@ -503,6 +508,10 @@ class Task:
             raise
 
     async def abort_event(self, hook: dict, payload: dict, cause: BaseException | None = None) -> None:
+        if isinstance(cause, AwError) and cause.code in (
+            "sdk_tool_source_mismatch", "sdk_tool_unassigned"
+        ):
+            return
         await drain(self._abort_event(hook, payload, cause))
 
     async def _abort_event(self, hook: dict, payload: dict, cause: BaseException | None) -> None:
@@ -580,6 +589,9 @@ class Task:
             raise AwError("semantic_profile_required")
         if event not in self.instance.capabilities["events"]:
             raise AwError("semantic_event_unavailable")
+        if (self.tool_owners and event in self.tool_owners
+                and payload.get("aw_tool_source") != self.tool_owners[event]):
+            raise AwError("sdk_tool_source_mismatch")
         native = {**deepcopy(payload), "api_version": "aw-hook-source/v1", "event": event}
         check_snapshot = None
         interactive = (
@@ -594,32 +606,7 @@ class Task:
         ):
             return {"decision": "continue", "coverage": "not_configured"}
         if interactive:
-
-            def encode(value: Any) -> str:
-                return json.dumps(
-                    value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-                )
-
-            if not is_plain_json(native["input"], wire_integers=True):
-                raise AwError("approval_input_not_lossless")
-            logical = encode(native["input"])
-            native.setdefault("raw_input_json", logical)
-            native.setdefault("cwd", self.cwd)
-
-            def check_snapshot() -> None:
-                if verify_native:
-                    verify_native()
-                if (
-                    payload.get("cwd", self.cwd) != native["cwd"]
-                    or encode(payload.get("input")) != logical
-                    or any(
-                        payload.get(key) != native.get(key)
-                        for key in ("name", "call_id", "session_id")
-                    )
-                    or payload.get("raw_input_json", logical)
-                    != native["raw_input_json"]
-                ):
-                    raise AwError("approval_snapshot_changed")
+            check_snapshot = approval_snapshot(native, payload, self.cwd, verify_native)
 
         updated_input: dict[str, Any] | None = None
         replacement_json = None

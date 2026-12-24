@@ -110,7 +110,7 @@ impl Launch<'_> {
     pub fn check(&self) -> Report {
         let mut report = Report::new(Operation::Check, self.mode);
         if let Err((stage, error)) = self.install(None, &mut report) {
-            report.reject(stage, &error);
+            self.reject_setup(&mut report, stage, &error);
         }
         report
     }
@@ -138,10 +138,10 @@ impl Launch<'_> {
         mut emit: impl FnMut(&Report) -> io::Result<()>,
     ) -> Result<Infallible, LandlockError> {
         let mut report = Report::new(Operation::Launch, self.mode);
-        let executable = match self.install(executable, &mut report) {
+        let (executable, forbid) = match self.install(executable, &mut report) {
             Ok(executable) => executable,
             Err((stage, error)) => {
-                report.reject(stage, &error);
+                self.reject_setup(&mut report, stage, &error);
                 emit(&report)?;
                 return Err(error);
             }
@@ -160,20 +160,47 @@ impl Launch<'_> {
             }
         }
         emit(&report)?;
-        let error = Command::new(executable)
+        let error = Command::new(&executable)
             .args(self.args)
             .arg0(self.program)
             .exec();
-        report.reject(FailureStage::Exec, &error);
+        let message = exec_message(&executable, &error, &report, forbid.as_deref());
+        report.reject(FailureStage::Exec, &message);
         emit(&report)?;
         Err(error.into())
+    }
+
+    fn reject_setup(&self, report: &mut Report, stage: FailureStage, error: &LandlockError) {
+        let context = match stage {
+            FailureStage::Target | FailureStage::Exec => format!(
+                "Cannot start {}. Check the path and permissions",
+                self.program.to_string_lossy().escape_debug()
+            ),
+            FailureStage::Policy => {
+                let policy = if self.policy_path.to_str().is_some_and(inline_policy) {
+                    "inline Cedar policy".to_owned()
+                } else {
+                    format!(
+                        "policy {}",
+                        self.policy_path.to_string_lossy().escape_debug()
+                    )
+                };
+                format!("Cannot apply {policy}. Check the Cedar rules and grant paths")
+            }
+            FailureStage::AbiProbe => "Cannot use the kernel ABI. Check Landlock support".into(),
+            FailureStage::Descriptors => "Cannot secure inherited file descriptors".into(),
+            FailureStage::Installation => {
+                "Cannot install the filesystem rules. Check kernel support".into()
+            }
+        };
+        report.reject(stage, &format_args!("[Landlock] {context}: {error}"));
     }
 
     fn install(
         &self,
         executable: Option<&Path>,
         report: &mut Report,
-    ) -> Result<PathBuf, SetupError> {
+    ) -> Result<(PathBuf, Option<String>), SetupError> {
         let abi = probe_abi();
         report.kernel_abi = abi.as_ref().ok().copied();
         let handled = file_access_for_abi(report.kernel_abi.unwrap_or(3));
@@ -230,8 +257,45 @@ impl Launch<'_> {
         })?;
         report.installation = Installation::Installed;
         report.decision = Decision::Allow;
-        Ok(executable)
+        Ok((executable, plan.exec_forbid))
     }
+}
+
+fn exec_message(
+    executable: &Path,
+    error: &io::Error,
+    report: &Report,
+    forbid: Option<&str>,
+) -> String {
+    let target = executable.to_string_lossy();
+    let mut message = format!(
+        "[Landlock] Cannot execute {}: {error}.",
+        target.escape_debug()
+    );
+    // An interpreter, mount or ordinary file permissions can also cause EACCES.
+    if error.kind() == io::ErrorKind::PermissionDenied
+        && report.handled_access.contains(&"execute")
+        && !report.projected.iter().any(|grant| {
+            grant.access.contains(&"execute")
+                && (executable == Path::new(&grant.path)
+                    || (grant.recursive && executable.starts_with(&grant.path)))
+        })
+    {
+        if let Some(reason) = forbid {
+            message.push_str(" Cedar explicitly forbids file.exec.");
+            if !reason.is_empty() {
+                message.push(' ');
+                message.push_str(reason);
+            }
+        } else {
+            message.push_str(
+                " No effective file.exec grant covers this path. Use an authorized executable.",
+            );
+        }
+    } else {
+        message.push_str(" Check the executable, interpreter and file permissions.");
+    }
+    message
 }
 
 fn validate_projection(has_applicable_rules: bool, report: &Report) -> Result<(), LandlockError> {

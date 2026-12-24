@@ -12,7 +12,7 @@ import {
   pluginState, UNAVAILABLE_MSG, defaultWorkspaceError, cwdInsideWorkspace,
   cwdInsideWorkspaceReason, workspaceRegistrationPath, rememberRollback, beginWorkspaceSetup,
 } from "./state.js";
-import { parseWorkspaceCleanupJson } from "./config.js";
+import { parseWorkspaceCleanupJson, STALE_CRON_WARNING } from "./config.js";
 import { persistConfig } from "./persist.js";
 import { CrontabManager, parseSchedulesUpdate, type CronSyncDiagnostics } from "./cron.js";
 
@@ -30,9 +30,12 @@ export function textToolResult(
   };
 }
 
-async function workspaceCwdError(selector: string): Promise<string | undefined> {
+async function workspaceCwdError(
+  selector: string,
+  options?: { requireAbsolutePathOrId: boolean },
+): Promise<string | undefined> {
   try {
-    const workspace = await new CommandExecutor().resolveWorkspacePath(selector);
+    const workspace = await new CommandExecutor().resolveWorkspacePath(selector, options);
     const check = cwdInsideWorkspace(workspace);
     return check.inside ? cwdInsideWorkspaceReason(check.cwd, workspace) : undefined;
   } catch (error) {
@@ -417,7 +420,10 @@ export async function handleConfig(
       lines.push(`  maxSnapshotsNum: (daemon unreachable)`);
       lines.push(`  maxSnapshotsDuration: (daemon unreachable)`);
       lines.push(`  workspace: ${cfg.workspace}`);
-      lines.push(`\n(could not query daemon: ${cfgResult.stderr.trim() || "no output"})`);
+      const daemonError = cfgResult.stderr.trim()
+        ? mapErrorToLLMMessage(cfgResult.stderr)
+        : "no output";
+      lines.push(`\n(could not query daemon: ${daemonError})`);
       return { text: lines.join("\n"), isError: false };
     }
     const parsed = parseWorkspaceCleanupJson(cfgResult.stdout);
@@ -476,7 +482,7 @@ export async function handleConfig(
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
-          return { text: `Failed to reset workspace policy: ${result.stderr}`, isError: true };
+          return { text: `Failed to reset workspace policy: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
         }
         return { text: `Cleared: maxSnapshotsNum unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
@@ -492,7 +498,7 @@ export async function handleConfig(
       const cmd = new CommandExecutor();
       const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: String(num) });
       if (result.exitCode !== 0) {
-        return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
+        return { text: `Failed to configure workspace: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
       }
       return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsNum = ${num} (auto-cleanup enabled, keep ${num})`, isError: false };
     }
@@ -509,7 +515,7 @@ export async function handleConfig(
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
-          return { text: `Failed to reset workspace policy: ${result.stderr}`, isError: true };
+          return { text: `Failed to reset workspace policy: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
         }
         return { text: `Cleared: maxSnapshotsDuration unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
@@ -525,7 +531,7 @@ export async function handleConfig(
       const cmd = new CommandExecutor();
       const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: duration });
       if (result.exitCode !== 0) {
-        return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
+        return { text: `Failed to configure workspace: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
       }
       return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${duration} (auto-cleanup enabled, keep ${duration})`, isError: false };
     }
@@ -589,7 +595,7 @@ export async function handleConfig(
       let finishSetup: (() => void) | undefined;
       try {
         // Validate the target before taking ownership of the manager binding.
-        const cwdError = await workspaceCwdError(value);
+        const cwdError = await workspaceCwdError(value, { requireAbsolutePathOrId: true });
         if (cwdError) return { text: cwdError, isError: true };
         if (pluginState.workspaceSetup) return { text: WORKSPACE_UPDATE_BUSY, isError: true };
 
@@ -652,12 +658,14 @@ export async function handleConfig(
       }
       const diagnostics: CronSyncDiagnostics = {};
       if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules, undefined, { diagnostics }))) {
-        if (diagnostics.lockError) {
-          warnings += `\n\nWARNING: Failed to sync crontab due to cron lock failure: ${diagnostics.lockError.message} ` +
-            "Config saved, but cron snapshots will not run until the lock issue is resolved.";
-        } else {
-          warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
-            "Config saved but cron snapshots will not run until next session start or manual retry.";
+        const reason = diagnostics.lockError
+          ? `due to cron lock failure: ${diagnostics.lockError.message}`
+          : "after 3 attempts.";
+        warnings += `\n\nWARNING: Failed to sync crontab ${reason} ${STALE_CRON_WARNING}`;
+        if (parsed.schedules.length === 0) {
+          warnings += " Session start does not retry removal when no schedules are configured.";
+        } else if (!diagnostics.lockError) {
+          warnings += " Apply the new schedules with a manual retry.";
         }
       }
       return {

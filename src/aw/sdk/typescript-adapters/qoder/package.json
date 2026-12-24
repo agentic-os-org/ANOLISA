@@ -11,6 +11,11 @@
     "linux"
   ],
   "exports": {
+    "./session": {
+      "types": "./dist/session.d.ts",
+      "import": "./dist/session.mjs",
+      "default": "./dist/session.mjs"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs",

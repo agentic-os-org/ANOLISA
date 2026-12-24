@@ -91,10 +91,28 @@ fn is_shell_special_or_whitespace(ch: char) -> bool {
         )
 }
 
-fn consume_ansi_c_quoted(chars: &[char], start: usize, out: &mut String) -> usize {
+fn ansi_c_quote_body_start(chars: &[char], dollar_idx: usize) -> Option<usize> {
+    let mut j = dollar_idx + 1;
+    while j < chars.len() {
+        if chars[j] == '\\' && j + 1 < chars.len() && chars[j + 1] == '\n' {
+            j += 2;
+        } else if chars[j] == '\\'
+            && j + 2 < chars.len()
+            && chars[j + 1] == '\r'
+            && chars[j + 2] == '\n'
+        {
+            j += 3;
+        } else {
+            break;
+        }
+    }
+    (j < chars.len() && chars[j] == '\'').then_some(j + 1)
+}
+
+fn consume_ansi_c_quoted(chars: &[char], body_start: usize, out: &mut String) -> usize {
     out.push('$');
     out.push('\'');
-    let mut i = start + 2;
+    let mut i = body_start;
     while i < chars.len() {
         let c = chars[i];
         out.push(c);
@@ -178,8 +196,10 @@ fn normalize_bash_lexical(code: &str) -> String {
             continue;
         }
 
-        if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '\'' {
-            i = consume_ansi_c_quoted(&chars, i, &mut out);
+        if ch == '$'
+            && let Some(body_start) = ansi_c_quote_body_start(&chars, i)
+        {
+            i = consume_ansi_c_quoted(&chars, body_start, &mut out);
             continue;
         }
 
@@ -216,6 +236,267 @@ fn normalize_bash_lexical(code: &str) -> String {
     }
 
     out
+}
+
+fn bash_word_break(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'&' | b'(' | b')' | b'<' | b'>')
+}
+
+fn bash_boundary(byte: Option<u8>) -> bool {
+    match byte {
+        None => true,
+        Some(byte) => bash_word_break(byte) || matches!(byte, b';' | b'\n' | b'|'),
+    }
+}
+
+fn bash_case_word(bytes: &[u8], start: usize) -> bool {
+    bytes[start..].starts_with(b"case") && bash_boundary(bytes.get(start + 4).copied())
+}
+
+fn bash_command_prefix_len(bytes: &[u8], start: usize) -> usize {
+    const WORDS: [&[u8]; 10] = [
+        b"if", b"then", b"else", b"elif", b"do", b"while", b"until", b"time", b"coproc", b"select",
+    ];
+    let symbol = bytes.get(start).copied();
+    if matches!(symbol, Some(b'{' | b'!')) && bash_boundary(bytes.get(start + 1).copied()) {
+        return 1;
+    }
+    WORDS
+        .iter()
+        .find_map(|word| {
+            (bytes[start..].starts_with(word)
+                && bash_boundary(bytes.get(start + word.len()).copied()))
+            .then_some(word.len())
+        })
+        .unwrap_or(0)
+}
+
+fn bash_identifier_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&byte) = bytes.get(i) {
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}
+
+fn bash_empty_parens_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while matches!(bytes.get(i).copied(), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'(') && bytes.get(i + 1) == Some(&b')')).then_some(i + 2)
+}
+
+fn bash_function_header_len(bytes: &[u8], start: usize) -> usize {
+    if bytes[start..].starts_with(b"function") && bash_boundary(bytes.get(start + 8).copied()) {
+        let mut i = start + 8;
+        while matches!(bytes.get(i).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            i += 1;
+        }
+        let Some(end) = bash_identifier_end(bytes, i) else {
+            return 0;
+        };
+        return bash_empty_parens_end(bytes, end).unwrap_or(end) - start;
+    }
+    let Some(end) = bash_identifier_end(bytes, start) else {
+        return 0;
+    };
+    bash_empty_parens_end(bytes, end).map_or(0, |end| end - start)
+}
+
+fn bash_command_header_len(bytes: &[u8], start: usize) -> usize {
+    let prefix = bash_command_prefix_len(bytes, start);
+    if prefix > 0 {
+        prefix
+    } else {
+        bash_function_header_len(bytes, start)
+    }
+}
+
+fn bash_paren_advance(byte: u8, word_start: &mut bool, command_start: &mut bool) {
+    *word_start = bash_word_break(byte) || matches!(byte, b';' | b'\n' | b'|');
+    if matches!(byte, b';' | b'\n' | b'|' | b'&') {
+        *command_start = true;
+    } else if !matches!(byte, b' ' | b'\t' | b'<' | b'>') {
+        *command_start = false;
+    }
+}
+
+enum BashQuoteFrame {
+    Quote {
+        delimiter: u8,
+        escapes: bool,
+    },
+    Parens {
+        word_start: bool,
+        command_start: bool,
+    },
+}
+
+fn bash_quote_end(bytes: &[u8], start: usize, ansi_c: bool) -> Option<usize> {
+    let quote = bytes[start];
+    let mut frames = vec![BashQuoteFrame::Quote {
+        delimiter: quote,
+        escapes: ansi_c || quote == b'"',
+    }];
+    let mut i = start + 1;
+    while let Some(&byte) = bytes.get(i) {
+        let next = bytes.get(i + 1).copied();
+        match frames.last_mut()? {
+            BashQuoteFrame::Quote { delimiter, escapes } => match byte {
+                byte if byte == *delimiter => {
+                    frames.pop();
+                    if frames.is_empty() {
+                        return Some(i + 1);
+                    }
+                }
+                b'\\' if *escapes && next.is_some() => i += 1,
+                b'$' if *delimiter == b'"' && next == Some(b'(') => {
+                    // Quotes inside a substitution belong to its own lexical context.
+                    frames.push(BashQuoteFrame::Parens {
+                        word_start: true,
+                        command_start: true,
+                    });
+                    i += 1;
+                }
+                b'`' if *delimiter == b'"' => frames.push(BashQuoteFrame::Quote {
+                    delimiter: b'`',
+                    escapes: true,
+                }),
+                _ => {}
+            },
+            BashQuoteFrame::Parens {
+                word_start,
+                command_start,
+            } => match byte {
+                b'\'' | b'"' | b'`' => {
+                    *word_start = false;
+                    *command_start = false;
+                    frames.push(BashQuoteFrame::Quote {
+                        delimiter: byte,
+                        escapes: byte != b'\'',
+                    });
+                }
+                b'$' if next == Some(b'\'') => {
+                    *word_start = false;
+                    *command_start = false;
+                    frames.push(BashQuoteFrame::Quote {
+                        delimiter: b'\'',
+                        escapes: true,
+                    });
+                    i += 1;
+                }
+                b'$' if next == Some(b'(') => {
+                    *word_start = false;
+                    *command_start = false;
+                    frames.push(BashQuoteFrame::Parens {
+                        word_start: true,
+                        command_start: true,
+                    });
+                    i += 1;
+                }
+                b'(' => {
+                    *word_start = true;
+                    *command_start = false;
+                    frames.push(BashQuoteFrame::Parens {
+                        word_start: true,
+                        command_start: true,
+                    });
+                }
+                b')' => {
+                    frames.pop();
+                }
+                b'\\' if next.is_some() => {
+                    if next != Some(b'\n') {
+                        *word_start = false;
+                        *command_start = false;
+                    }
+                    i += 1;
+                }
+                b'#' if *word_start => {
+                    i = bytes[i..].iter().position(|&b| b == b'\n')? + i;
+                    continue;
+                }
+                // Case patterns close with `)`, so use legacy boundaries instead of guessing.
+                b'c' if *word_start && *command_start && bash_case_word(bytes, i) => return None,
+                byte if *word_start && *command_start && bash_command_header_len(bytes, i) > 0 => {
+                    i += bash_command_header_len(bytes, i) - 1;
+                }
+                byte => bash_paren_advance(byte, word_start, command_start),
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_bash_segments(code: &str) -> Option<Vec<String>> {
+    let bytes = code.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut word_start = true;
+    while i < bytes.len() {
+        let width = match bytes[i] {
+            b'\'' | b'"' => {
+                i = bash_quote_end(bytes, i, false)?;
+                word_start = false;
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = bash_quote_end(bytes, i + 1, true)?;
+                word_start = false;
+                continue;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                // Only an immediately following LF is a raw Bash continuation.
+                if bytes[i + 1] != b'\n' {
+                    word_start = false;
+                }
+                i += 2;
+                continue;
+            }
+            b'#' if word_start => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b';' | b'\n' | b'|' => 1,
+            b'&' if bytes.get(i + 1) == Some(&b'&') => 2,
+            byte => {
+                word_start = bash_word_break(byte);
+                i += 1;
+                continue;
+            }
+        };
+        // Only ASCII separators create slice boundaries, even after skipping escaped UTF-8 bytes.
+        segments.push(code[start..i].to_owned());
+        i += width;
+        start = i;
+        word_start = true;
+    }
+    segments.push(code[start..].to_owned());
+    Some(segments)
+}
+
+fn segments_for_language(code: &str, language: Language) -> Result<Vec<String>, CodeScanError> {
+    match language {
+        Language::Python => split_segments(&normalize_python_parens(code)),
+        Language::Bash => match split_bash_segments(code) {
+            Some(segments) => Ok(segments),
+            // Incomplete shell text keeps the legacy separators.
+            None => split_segments(code),
+        },
+    }
 }
 
 /// Splits `code` on command separators, reproducing Python's `re.split`.
@@ -466,7 +747,11 @@ fn compile(pattern: &str, rule_id: &str, input_len: usize) -> Result<CompiledReg
         .map_err(|_| CodeScanError::RegexCompile(rule_id.to_owned()))
 }
 
-fn backtrack_limit(input_len: usize) -> usize {
+/// Work budget for one backtracking match over `input_len` bytes.
+///
+/// Shared with the inline interpreter extractor, whose pattern also runs on the
+/// backtracking VM and is similarly bounded by the 4 MiB request limit.
+pub(crate) fn backtrack_limit(input_len: usize) -> usize {
     input_len
         .saturating_mul(BACKTRACK_STEPS_PER_BYTE)
         .clamp(MIN_BACKTRACK_LIMIT, MAX_BACKTRACK_LIMIT)
@@ -488,14 +773,7 @@ fn match_with_targets(
     target_patterns: &[CompiledRegex],
     language: Language,
 ) -> Result<Vec<String>, CodeScanError> {
-    let normalized;
-    let code = if language == Language::Python {
-        normalized = normalize_python_parens(code);
-        normalized.as_str()
-    } else {
-        code
-    };
-    let segments = split_segments(code)?;
+    let segments = segments_for_language(code, language)?;
 
     let mut evidence = Vec::new();
     for segment in &segments {
@@ -963,5 +1241,394 @@ mod tests {
                 "{pattern} should use regex"
             );
         }
+    }
+
+    #[test]
+    fn bash_split_ansi_c_opener_keeps_quote_sync_and_escapes() {
+        assert_eq!(
+            normalize_bash_lexical("echo $\\\n'a\\'b'; r\\\nm -rf /etc/passwd"),
+            "echo $'a\\'b'; rm -rf /etc/passwd"
+        );
+        assert_eq!(
+            normalize_bash_lexical("echo $\\\r\n'a\\'b'; r\\\r\nm -rf /etc/passwd"),
+            "echo $'a\\'b'; rm -rf /etc/passwd"
+        );
+        assert_eq!(
+            normalize_bash_lexical("echo $\\\n\\\r\n'a\\'b'; r\\\nm -rf /etc/passwd"),
+            "echo $'a\\'b'; rm -rf /etc/passwd"
+        );
+        // Atomic `\\` escape pair leaves the following `$` unescaped.
+        assert_eq!(
+            normalize_bash_lexical("echo \\\\$\\\n'a\\'b'; r\\\nm -rf /etc/passwd"),
+            "echo \\\\$'a\\'b'; rm -rf /etc/passwd"
+        );
+        // Escaped `\$` must not start an ANSI-C quote, and literal single quotes stay intact.
+        assert_eq!(
+            normalize_bash_lexical("echo \\$\\\n'a\\'b'; r\\\nm"),
+            "echo \\$'a\\'b'; r\\\nm"
+        );
+        assert_eq!(
+            normalize_bash_lexical("echo '$\\\nfoo'; r\\\nm"),
+            "echo '$\\\nfoo'; rm"
+        );
+    }
+
+    #[test]
+    fn bash_split_ansi_c_opener_matches_plain_and_target_rules() {
+        let plain = plain_rule("printf-fixture", r"\bprintf[ \t]+fixture\b", Severity::Warn);
+        let mut targeted = plain_rule("printf-target", r"\bprintf\b", Severity::Warn);
+        targeted.target_regexes = Some(vec![r"\bfixture\b".to_owned()]);
+
+        for sample in [
+            "echo $\\\n'a\\'b'; pri\\\nntf fixture",
+            "echo $\\\r\n'a\\'b'; pri\\\r\nntf fixture",
+        ] {
+            let plain_hits =
+                run_regex_rules(sample, std::slice::from_ref(&plain), Language::Bash).unwrap();
+            assert_eq!(plain_hits.len(), 1, "plain rule missed: {sample:?}");
+
+            let target_hits =
+                run_regex_rules(sample, std::slice::from_ref(&targeted), Language::Bash).unwrap();
+            assert_eq!(target_hits.len(), 1, "target rule missed: {sample:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lexical_compat {
+    use super::*;
+
+    fn check(language: Language, text: &str, expected: &[&str]) {
+        assert_eq!(segments_for_language(text, language).unwrap(), expected);
+    }
+
+    #[test]
+    fn shell_quoted_label() {
+        check(
+            Language::Bash,
+            r#"echo "quarter \"blue; green\" total"; echo done"#,
+            &[r#"echo "quarter \"blue; green\" total""#, " echo done"],
+        );
+    }
+
+    #[test]
+    fn shell_escaped_label() {
+        check(
+            Language::Bash,
+            r"echo draft\&\&review && echo done",
+            &[r"echo draft\&\&review ", " echo done"],
+        );
+    }
+
+    #[test]
+    fn shell_separator_order() {
+        check(
+            Language::Bash,
+            "echo first; echo second && echo third\necho fourth|echo fifth",
+            &[
+                "echo first",
+                " echo second ",
+                " echo third",
+                "echo fourth",
+                "echo fifth",
+            ],
+        );
+    }
+
+    #[test]
+    fn shell_comments_and_adjacent_separators() {
+        check(
+            Language::Bash,
+            "echo color#blue;# blue; green\necho second||echo third;",
+            &[
+                "echo color#blue",
+                "# blue; green",
+                "echo second",
+                "",
+                "echo third",
+                "",
+            ],
+        );
+    }
+
+    #[test]
+    fn shell_quote_and_line_continuation_forms() {
+        check(
+            Language::Bash,
+            "echo 'blue; green' $'café\\'s; tea' \\\nnext; echo done",
+            &["echo 'blue; green' $'café\\'s; tea' \\\nnext", " echo done"],
+        );
+    }
+
+    #[test]
+    fn shell_raw_crlf_and_normalized_view_keep_distinct_boundaries() {
+        let raw = "echo blue\\\r\ngreen; echo done";
+        check(
+            Language::Bash,
+            raw,
+            &["echo blue\\\r", "green", " echo done"],
+        );
+        assert_eq!(normalize_bash_lexical(raw), "echo bluegreen; echo done");
+    }
+
+    #[test]
+    fn shell_nested_quoted_labels_keep_text_and_order() {
+        let text = r#"echo "label $(echo "blue; $(echo 'green | teal')") total"; echo done"#;
+        let label = r#"echo "label $(echo "blue; $(echo 'green | teal')") total""#;
+        check(Language::Bash, text, &[label, " echo done"]);
+        let echo = compile("echo", "test", text.len()).unwrap();
+        let words = [compile("green|done", "test", text.len()).unwrap()];
+        assert_eq!(
+            match_with_targets(text, &echo, &words, Language::Bash).unwrap(),
+            [label, "echo done"],
+        );
+    }
+
+    #[test]
+    fn shell_nested_case_uses_legacy_boundaries() {
+        let text =
+            "echo \"label $(case value in plain) echo 'blue; green';; esac) total\"; echo done";
+        let legacy = [
+            "echo \"label $(case value in plain) echo 'blue",
+            " green'",
+            "",
+            " esac) total\"",
+            " echo done",
+        ];
+        check(Language::Bash, text, &legacy);
+        let echo = compile("echo", "test", text.len()).unwrap();
+        let words = [compile("blue|done", "test", text.len()).unwrap()];
+        assert_eq!(
+            match_with_targets(text, &echo, &words, Language::Bash).unwrap(),
+            [legacy[0], "echo done"],
+        );
+    }
+
+    #[test]
+    fn shell_nested_case_after_command_keyword_uses_legacy_boundaries() {
+        for (text, legacy) in [
+            (
+                "echo \"label $(if ready; then case flag in plain) echo 'blue; green';; esac) total\"; echo done",
+                [
+                    "echo \"label $(if ready",
+                    " then case flag in plain) echo 'blue",
+                    " green'",
+                    "",
+                    " esac) total\"",
+                    " echo done",
+                ],
+            ),
+            (
+                "echo \"label $(for item in plain; do case item in plain) echo 'blue; green';; esac) total\"; echo done",
+                [
+                    "echo \"label $(for item in plain",
+                    " do case item in plain) echo 'blue",
+                    " green'",
+                    "",
+                    " esac) total\"",
+                    " echo done",
+                ],
+            ),
+            (
+                "echo \"label $({ case item in plain) echo 'blue; green';; esac; }) total\"; echo done",
+                [
+                    "echo \"label $({ case item in plain) echo 'blue",
+                    " green'",
+                    "",
+                    " esac",
+                    " }) total\"",
+                    " echo done",
+                ],
+            ),
+        ] {
+            check(Language::Bash, text, &legacy);
+            let echo = compile("echo", "test", text.len()).unwrap();
+            let targets = [compile("label|done", "test", text.len()).unwrap()];
+            assert_eq!(
+                match_with_targets(text, &echo, &targets, Language::Bash).unwrap(),
+                [legacy[0], "echo done"],
+            );
+        }
+        for (text, legacy) in [
+            (
+                "echo \"label $(while case flag in plain) echo 'blue; green';; esac) total\"; echo done",
+                [
+                    "echo \"label $(while case flag in plain) echo 'blue",
+                    " green'",
+                    "",
+                    " esac) total\"",
+                    " echo done",
+                ],
+            ),
+            (
+                "echo \"label $(! case item in plain) echo 'blue; green';; esac) total\"; echo done",
+                [
+                    "echo \"label $(! case item in plain) echo 'blue",
+                    " green'",
+                    "",
+                    " esac) total\"",
+                    " echo done",
+                ],
+            ),
+        ] {
+            check(Language::Bash, text, &legacy);
+            let echo = compile("echo", "test", text.len()).unwrap();
+            let targets = [compile("label|done", "test", text.len()).unwrap()];
+            assert_eq!(
+                match_with_targets(text, &echo, &targets, Language::Bash).unwrap(),
+                [legacy[0], "echo done"],
+            );
+        }
+    }
+
+    #[test]
+    fn shell_nested_function_case_uses_legacy_boundaries() {
+        for (text, legacy) in [
+            (
+                r#"echo "label $(f() { case x in a) echo "blue; green";; esac; }; f) total"; echo done"#,
+                &[
+                    r#"echo "label $(f() { case x in a) echo "blue"#,
+                    r#" green""#,
+                    "",
+                    " esac",
+                    " }",
+                    r#" f) total""#,
+                    " echo done",
+                ][..],
+            ),
+            (
+                r#"echo "label $(f () { case x in a) echo "blue; green";; esac; }; f) total"; echo done"#,
+                &[
+                    r#"echo "label $(f () { case x in a) echo "blue"#,
+                    r#" green""#,
+                    "",
+                    " esac",
+                    " }",
+                    r#" f) total""#,
+                    " echo done",
+                ][..],
+            ),
+            (
+                "echo \"label $(function f { case x in a) echo 'blue; green';; esac; }) total\"; echo done",
+                &[
+                    "echo \"label $(function f { case x in a) echo 'blue",
+                    " green'",
+                    "",
+                    " esac",
+                    " }) total\"",
+                    " echo done",
+                ][..],
+            ),
+            (
+                "echo \"label $(function f() { case x in a) echo 'blue; green';; esac; }) total\"; echo done",
+                &[
+                    "echo \"label $(function f() { case x in a) echo 'blue",
+                    " green'",
+                    "",
+                    " esac",
+                    " }) total\"",
+                    " echo done",
+                ][..],
+            ),
+        ] {
+            check(Language::Bash, text, legacy);
+            let echo = compile("echo", "test", text.len()).unwrap();
+            let targets = [compile("label|done", "test", text.len()).unwrap()];
+            assert_eq!(
+                match_with_targets(text, &echo, &targets, Language::Bash).unwrap(),
+                [legacy[0], "echo done"],
+            );
+        }
+    }
+
+    #[test]
+    fn shell_nested_keyword_words_keep_quote_context() {
+        for text in [
+            r#"echo "label $(if ready; then echo 'blue; green'; fi) total"; echo done"#,
+            r#"echo "label $(while ready; do { echo 'blue; green'; } done) total"; echo done"#,
+            r#"echo "label $(! echo 'blue; green') total"; echo done"#,
+            r#"echo "label $(if ready; then echo 'blue; green'; else echo 'red; gold'; fi) total"; echo done"#,
+        ] {
+            let label = text.strip_suffix("; echo done").unwrap();
+            check(Language::Bash, text, &[label, " echo done"]);
+        }
+    }
+
+    #[test]
+    fn shell_nested_case_argument_keeps_quote_context() {
+        let text = r#"echo "label $(echo case) total"; echo done"#;
+        let label = r#"echo "label $(echo case) total""#;
+        check(Language::Bash, text, &[label, " echo done"]);
+        let echo = compile("echo", "test", text.len()).unwrap();
+        let words = [compile("total|done", "test", text.len()).unwrap()];
+        assert_eq!(
+            match_with_targets(text, &echo, &words, Language::Bash).unwrap(),
+            [label, "echo done"],
+        );
+    }
+
+    #[test]
+    fn shell_nested_ordinary_words_keep_quote_context() {
+        let text = r#"echo "label $(count blue items) total"; echo done"#;
+        check(
+            Language::Bash,
+            text,
+            &[r#"echo "label $(count blue items) total""#, " echo done"],
+        );
+    }
+
+    #[test]
+    fn shell_incomplete_text_preserves_legacy_boundaries() {
+        check(
+            Language::Bash,
+            "echo 'blue; green",
+            &["echo 'blue", " green"],
+        );
+        check(Language::Bash, "echo blue\\", &["echo blue\\"]);
+    }
+
+    #[test]
+    fn python_ordinary_statements_keep_order() {
+        check(
+            Language::Python,
+            "label = 'blue'\ncount = 2; print(label, count)",
+            &["label = 'blue'", "count = 2", " print(label, count)"],
+        );
+    }
+
+    #[test]
+    fn python_utf8_and_parentheses() {
+        check(
+            Language::Python,
+            "label = ('café')\nprint(label)",
+            &["label = ('café')", "print(label)"],
+        );
+    }
+
+    #[test]
+    fn python_multiline_matching_preserves_normalized_text_and_order() {
+        let text = "print(\n    'blue',\n    'green')\nprint('done')";
+        check(
+            Language::Python,
+            text,
+            &["print(     'blue',     'green')", "print('done')"],
+        );
+        let print = compile("print", "test", text.len()).unwrap();
+        let words = [compile("green|done", "test", text.len()).unwrap()];
+        assert_eq!(
+            match_with_targets(text, &print, &words, Language::Python).unwrap(),
+            ["print(     'blue',     'green')", "print('done')"],
+        );
+    }
+
+    #[test]
+    fn shell_target_matching_keeps_one_ordinary_label_together() {
+        let text = r#"echo "quarter \"blue; green\" total"; echo done"#;
+        let echo = compile("echo", "test", text.len()).unwrap();
+        let words = [compile("green|done", "test", text.len()).unwrap()];
+        assert_eq!(
+            match_with_targets(text, &echo, &words, Language::Bash).unwrap(),
+            [r#"echo "quarter \"blue; green\" total""#, "echo done"],
+        );
     }
 }

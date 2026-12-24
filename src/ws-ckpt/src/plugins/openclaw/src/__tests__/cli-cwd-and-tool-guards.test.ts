@@ -475,6 +475,45 @@ describe("tool-registry — runtime parameter validation guards", () => {
     );
   });
 
+  it("ws-ckpt-config maps daemon query failures and keeps the empty-stderr fallback", async () => {
+    const configTool = tools.get("ws-ckpt-config")!;
+
+    execMock.mockRejectedValueOnce({
+      code: 1,
+      stderr: "\x1b[31mError [WorkspaceNotFound]: workspace not found: /tmp/snapshot-timeout\x1b[0m",
+    });
+    const mapped = await configTool.execute("c-view-err", { action: "view" });
+    expect(mapped.content[0].text).toContain("Workspace not found.");
+    expect(mapped.content[0].text).not.toContain("\x1b");
+    expect(mapped.content[0].text).not.toContain("snapshot-timeout");
+
+    const configSpy = vi
+      .spyOn(CommandExecutor.prototype, "config")
+      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "   " });
+    const empty = await configTool.execute("c-view-empty", { action: "view" });
+    configSpy.mockRestore();
+    expect(empty.content[0].text).toContain("no output");
+  });
+
+  it.each([
+    { label: "maxSnapshotsNum unset", key: "maxSnapshotsNum", value: "unset", prefix: "Failed to reset workspace policy:" },
+    { label: "maxSnapshotsNum set", key: "maxSnapshotsNum", value: "5", prefix: "Failed to configure workspace:" },
+    { label: "maxSnapshotsDuration unset", key: "maxSnapshotsDuration", value: "unset", prefix: "Failed to reset workspace policy:" },
+    { label: "maxSnapshotsDuration set", key: "maxSnapshotsDuration", value: "7d", prefix: "Failed to configure workspace:" },
+  ])("ws-ckpt-config maps $label failures", async ({ key, value, prefix }) => {
+    const configTool = tools.get("ws-ckpt-config")!;
+    execMock.mockRejectedValueOnce({
+      code: 1,
+      stderr: "\x1b[31mError [WorkspaceNotFound]: workspace not found: /tmp/snapshot-timeout\x1b[0m",
+    });
+    const res = await configTool.execute("c-update-err", { action: "update", key, value });
+    expect(res.details).toEqual({ status: "failed" });
+    expect(res.content[0].text).toContain(prefix);
+    expect(res.content[0].text).toContain("Workspace not found.");
+    expect(res.content[0].text).not.toContain("\x1b");
+    expect(res.content[0].text).not.toContain("snapshot-timeout");
+  });
+
   it.each([
     { label: "non-string action (number)", params: { action: 123 } },
     { label: "non-string action (object)", params: { action: {} } },

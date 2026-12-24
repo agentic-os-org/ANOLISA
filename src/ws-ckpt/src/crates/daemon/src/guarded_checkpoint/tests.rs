@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
 use ws_ckpt_common::backend::{
     BackendType, CreateAdmissionRefused, DiffError, EnvironmentStatus, GcResult, StorageBackend,
 };
@@ -40,6 +38,7 @@ struct TestBackend {
     create_calls: AtomicUsize,
     diff_calls: AtomicUsize,
     rollback_calls: AtomicUsize,
+    fail_resulting_generation: AtomicBool,
     rollback_error: Mutex<Option<String>>,
     admission_refused: AtomicBool,
     diff_error: Mutex<Option<anyhow::Error>>,
@@ -58,6 +57,7 @@ impl TestBackend {
             create_calls: AtomicUsize::new(0),
             diff_calls: AtomicUsize::new(0),
             rollback_calls: AtomicUsize::new(0),
+            fail_resulting_generation: AtomicBool::new(false),
             rollback_error: Mutex::new(None),
             admission_refused: AtomicBool::new(false),
             diff_error: Mutex::new(None),
@@ -165,6 +165,11 @@ impl StorageBackend for TestBackend {
 
     async fn live_generation(&self, _: &str) -> anyhow::Result<WorkspaceGenerationTokenV2> {
         self.generation_calls.fetch_add(1, Ordering::SeqCst);
+        if self.rollback_calls.load(Ordering::SeqCst) > 0
+            && self.fail_resulting_generation.swap(false, Ordering::SeqCst)
+        {
+            anyhow::bail!("injected generation read failure");
+        }
         Ok(self.generation)
     }
 }
@@ -482,24 +487,6 @@ async fn dispatcher_rejects_guarded_request_without_peer_context() {
 #[tokio::test]
 async fn listener_binds_kernel_peer_uid_for_guarded_round_trip() {
     let fixture = Fixture::new(false);
-    let cancel = CancellationToken::new();
-    let listener_state = fixture.state.clone();
-    let listener_cancel = cancel.clone();
-    let listener = tokio::spawn(async move {
-        crate::listener::run_listener(listener_state, listener_cancel).await
-    });
-
-    let mut client = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            match tokio::net::UnixStream::connect(&fixture.state.socket_path).await {
-                Ok(client) => break client,
-                Err(_) if listener.is_finished() => panic!("listener exited before accepting"),
-                Err(_) => tokio::task::yield_now().await,
-            }
-        }
-    })
-    .await
-    .expect("listener socket did not become ready");
     let request = Request::GuardedCheckpointV2 {
         ws_id: WS_ID.to_string(),
         expected_generation: fixture.backend.generation,
@@ -509,18 +496,7 @@ async fn listener_binds_kernel_peer_uid_for_guarded_round_trip() {
         metadata: None,
         pin: false,
     };
-    client
-        .write_all(&encode_frame(&request).expect("encode request"))
-        .await
-        .expect("send request");
-    let len = client.read_u32_le().await.expect("response length");
-    let mut payload = vec![0; len as usize];
-    client
-        .read_exact(&mut payload)
-        .await
-        .expect("response payload");
-    let response: Response = decode_payload(&payload).expect("decode response");
-    match response {
+    match crate::listener::exchange(&fixture.state, request).await {
         Response::GuardedCheckpointV2Ok { evidence } => {
             assert_eq!(evidence.caller_uid, nix::unistd::geteuid().as_raw());
             assert!(matches!(
@@ -530,9 +506,6 @@ async fn listener_binds_kernel_peer_uid_for_guarded_round_trip() {
         }
         other => panic!("expected guarded response, got {other:?}"),
     }
-
-    cancel.cancel();
-    listener.await.expect("listener task").expect("listener");
 }
 
 #[tokio::test]
@@ -618,6 +591,86 @@ async fn exact_duplicate_is_idempotent_and_conflicting_digest_is_rejected() {
     );
     assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 1);
     assert_snapshot_page(&fixture.state, &[CHECKPOINT_ID]).await;
+}
+
+#[tokio::test]
+async fn pending_removal_rejects_new_guarded_writes_without_reserving_receipts() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    let digest = preview_digest(&fixture, 1000).await;
+    fixture
+        .state
+        .reserved_members
+        .insert(WS_ID.to_string(), "/registered".into());
+
+    assert_rejected(
+        create_checkpoint(&fixture, 1000).await,
+        GuardedCheckpointRejectionCodeV2::WriteLockConflict,
+    );
+    assert_rollback_rejected(
+        switch(&fixture, 1000, digest).await,
+        GuardedRollbackRejectionCodeV2::WriteLockConflict,
+    );
+    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 0);
+    let workspace = fixture.state.get_by_wsid(WS_ID).unwrap();
+    let workspace = workspace.read().await;
+    assert!(workspace.index.governed_evidence.is_empty());
+    assert!(workspace.index.guarded_rollbacks.is_empty());
+    assert!(!workspace.index.snapshots.contains_key(CHECKPOINT_ID));
+}
+
+#[tokio::test]
+async fn pending_removal_keeps_guarded_receipts_readable_and_retries_idempotent() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    let digest = preview_digest(&fixture, 1000).await;
+    assert!(matches!(
+        switch(&fixture, 1000, digest).await,
+        Response::GuardedRollbackV2Ok { .. }
+    ));
+    assert!(matches!(
+        create_checkpoint(&fixture, 1000).await,
+        Response::GuardedCheckpointV2Ok { .. }
+    ));
+    fixture
+        .state
+        .reserved_members
+        .insert(WS_ID.to_string(), "/registered".into());
+
+    assert!(matches!(
+        checkpoint_evidence(
+            &fixture.state,
+            Some(1000),
+            WS_ID,
+            fixture.backend.generation,
+            CHECKPOINT_ID,
+            DIGEST
+        )
+        .await,
+        Response::CheckpointEvidenceV2Ok { evidence: Some(_) }
+    ));
+    assert!(matches!(
+        rollback_evidence(
+            &fixture.state,
+            Some(1000),
+            WS_ID,
+            OPERATION_ID,
+            OPERATION_DIGEST
+        )
+        .await,
+        Response::GuardedRollbackEvidenceV2Ok { evidence: Some(_) }
+    ));
+    assert!(matches!(
+        create_checkpoint(&fixture, 1000).await,
+        Response::GuardedCheckpointV2Ok { .. }
+    ));
+    assert!(matches!(
+        switch(&fixture, 1000, digest).await,
+        Response::GuardedRollbackV2Ok { .. }
+    ));
+    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 1);
 }
 
 /// #7234: a refused space admission is a known-no-effect rejection and the
@@ -1590,6 +1643,72 @@ async fn guarded_rollback_evidence_is_bound_to_kernel_peer_uid() {
         GuardedRollbackRejectionCodeV2::CallerMismatch,
     );
     assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn guarded_rollback_moves_head_only_on_confirmed_switch() {
+    use ws_ckpt_common::LIVE_CHILD;
+
+    // Both failures produce Unknown, but only a completed switch changes ancestry.
+    for (backend_error, expected_head) in [
+        (Some("switch unconfirmed"), CHECKPOINT_ID),
+        (None, TARGET_ID),
+    ] {
+        let fixture = Fixture::new(true);
+        fixture.add_target_snapshot().await;
+        assert!(matches!(
+            create_checkpoint(&fixture, 1000).await,
+            Response::GuardedCheckpointV2Ok { .. }
+        ));
+        let digest = preview_digest(&fixture, 1000).await;
+        *fixture.backend.rollback_error.lock().unwrap() = backend_error.map(String::from);
+        fixture
+            .backend
+            .fail_resulting_generation
+            .store(true, Ordering::SeqCst);
+
+        let evidence = match switch(&fixture, 1000, digest).await {
+            Response::GuardedRollbackV2Uncertain { evidence } => evidence,
+            other => panic!("expected an uncertain rollback, got {other:?}"),
+        };
+        assert!(matches!(
+            evidence.outcome,
+            GuardedRollbackOutcomeV2::Unknown { .. }
+        ));
+        let workspace = fixture.state.get_by_wsid(WS_ID).unwrap();
+        let saved = crate::index_store::load(&fixture.state.index_dir(WS_ID))
+            .await
+            .unwrap();
+        for index in [&workspace.read().await.index, &saved] {
+            assert_eq!(index.guarded_rollbacks[OPERATION_ID], evidence);
+            assert_eq!(index.head.as_deref(), Some(expected_head));
+            for id in [CHECKPOINT_ID, TARGET_ID] {
+                let markers = index.snapshots[id]
+                    .child_ids
+                    .iter()
+                    .filter(|c| *c == LIVE_CHILD)
+                    .count();
+                assert_eq!(markers, usize::from(id == expected_head));
+            }
+        }
+
+        assert!(matches!(
+            switch(&fixture, 1000, digest).await,
+            Response::GuardedRollbackV2Uncertain { evidence: replay } if replay == evidence
+        ));
+        assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 1);
+
+        let next =
+            crate::snapshot_mgr::checkpoint(&fixture.state, WS_ID, "next", None, None, false)
+                .await
+                .unwrap();
+        assert!(matches!(next, Response::CheckpointOk { .. }), "{next:?}");
+        let ws = workspace.read().await;
+        assert_eq!(
+            ws.index.snapshots["next"].parent_id.as_deref(),
+            Some(expected_head)
+        );
+    }
 }
 
 #[tokio::test]

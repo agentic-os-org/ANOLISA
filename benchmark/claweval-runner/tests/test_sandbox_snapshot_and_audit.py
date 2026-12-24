@@ -19,6 +19,9 @@ def _run_sandbox(
     cli_error: str = "",
     audit_status: int = 200,
     required: bool | None = None,
+    session: Path | None = None,
+    interrupt_stop: bool = False,
+    via_cli: bool = False,
 ) -> tuple[dict, list[str]]:
     from ce_runner import infra as infra_mod
     from ce_runner import sandbox as sandbox_mod
@@ -67,6 +70,8 @@ def _run_sandbox(
 
         def stop_container(self, _handle):
             events.append("stop_container")
+            if interrupt_stop:
+                raise KeyboardInterrupt("stopping container")
 
     # Stub optional claw_eval modules imported lazily inside execute_task_sandbox
     for mod_name in (
@@ -85,7 +90,19 @@ def _run_sandbox(
     sys.modules["claw_eval.runner.sandbox_runner"].SandboxRunner = FakeSandboxRunner
 
     monkeypatch.setattr(infra_mod, "kill_mcp_bridges", lambda *_a: None)
-    monkeypatch.setattr(infra_mod, "configure_tools", lambda *_a, **_kw: ("agent1", None, None))
+    if session is None:
+        monkeypatch.setattr(infra_mod, "configure_tools", lambda *_a, **_kw: ("agent1", None, None))
+    else:
+        from ce_runner.tool_injector import ToolInjectionContext, ToolInjector
+
+        config = tmp_path / "openclaw.json"
+        ctx = ToolInjectionContext("T_SANDBOX", "claweval-t_sandbox")
+        config.write_text(json.dumps({"agents": {"list": [{"id": ctx.agent_id}]}}), encoding="utf-8")
+        monkeypatch.setenv("OPENCLAW_CONFIG", str(config))
+        monkeypatch.setattr(
+            infra_mod, "configure_tools",
+            lambda *_a, **_kw: (ctx.agent_id, ToolInjector(config), ctx),
+        )
     monkeypatch.setattr(infra_mod, "cleanup_mock_services", lambda: events.append("cleanup_mock_services"))
     monkeypatch.setattr(infra_mod, "reset_services", lambda *_a, **_kw: None)
     monkeypatch.setattr(infra_mod, "start_mock_services", lambda *_a, **_kw: events.append("start_mock_services"))
@@ -94,7 +111,7 @@ def _run_sandbox(
 
     def run_cli(*_args, **_kwargs):
         monkeypatch.setattr(agent_mod._tls, "reason", cli_error, raising=False)
-        return "" if cli_error else str(tmp_path / "session.jsonl")
+        return "" if cli_error else str(session or tmp_path / "session.jsonl")
 
     monkeypatch.setattr(sandbox_mod, "run_agent", run_cli)
     monkeypatch.setattr(sandbox_mod, "collect_env_snapshot", lambda *_a, **_kw: {})
@@ -109,6 +126,18 @@ def _run_sandbox(
         )
 
     monkeypatch.setattr(conv_mod.httpx, "get", get_audit)
+    if via_cli:
+        from ce_runner import run_task
+
+        monkeypatch.setattr(run_task, "check_gateway", lambda *_: 18789)
+        monkeypatch.setattr(run_task, "make_trace_dir", lambda *_: str(trace_dir))
+        monkeypatch.setattr(run_task, "require_valid_config", lambda *_: None)
+        monkeypatch.setattr(run_task, "kill_mcp_bridges", lambda *_: None)
+        monkeypatch.setattr(run_task, "cleanup_mock_services", lambda: None)
+        monkeypatch.setattr(run_task, "convert_and_grade_sandbox", lambda *a, **kw: pytest.fail("graded"))
+        run_task.run_single(SimpleNamespace(task=str(task_yaml), timeout=30, config=None, trace_prefix="test"))
+        pytest.fail("expected sandbox failure")
+
     res = sandbox_mod.execute_task_sandbox(
         str(task_yaml), str(task_dir), str(trace_dir), model_config={}
     )
@@ -200,6 +229,87 @@ def test_single_task_audit_failure_respects_expected_actions(
         assert "error" not in res
         snapshot = Path(res["audit_data_path"]).read_text(encoding="utf-8")
         assert json.loads(snapshot) == {}
+
+
+@pytest.mark.parametrize("failure", ["snapshot", "audit", "archive", "interrupt", "stop", "none"])
+def test_completed_session_survives_sandbox_cleanup(tmp_path, monkeypatch, failure):
+    from ce_runner import sandbox
+
+    session = tmp_path / "agents" / "claweval-t_sandbox" / "sessions" / "answer.jsonl"
+    session.parent.mkdir(parents=True)
+    answer = '{"answer":"完成"}\n'.encode()
+    session.write_bytes(answer)
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    if failure in ("audit", "archive"):
+        (traces / "audit_snapshots").touch()
+    if failure == "archive":
+        (traces / "sessions").touch()
+    if failure in ("snapshot", "interrupt"):
+        def fail_save(*args):
+            if failure == "interrupt":
+                raise KeyboardInterrupt("saving snapshot")
+            raise OSError("snapshot unavailable")
+
+        monkeypatch.setattr(sandbox, "save_env_snapshot", fail_save)
+
+    if failure in ("interrupt", "stop"):
+        with pytest.raises(KeyboardInterrupt, match="saving snapshot|stopping container"):
+            _run_sandbox(tmp_path, monkeypatch, session=session, interrupt_stop=failure == "stop")
+    else:
+        result, events = _run_sandbox(tmp_path, monkeypatch, session=session)
+        assert events[-2:] == ["cleanup_mock_services", "stop_container"]
+        if failure == "none":
+            assert result["session_file"] == str(session)
+            assert session.read_bytes() == answer
+            assert not (traces / "sessions").exists()
+            return
+        assert ("snapshot unavailable" if failure == "snapshot" else "audit_snapshots") in result["error"]
+
+    config = json.loads((tmp_path / "openclaw.json").read_text(encoding="utf-8"))
+    assert config["agents"]["list"] == []
+    if failure == "archive":
+        assert session.read_bytes() == answer
+        assert (traces / "sessions").is_file()
+    else:
+        (saved,) = (traces / "sessions").glob("*.session.jsonl")
+        assert saved.read_bytes() == answer
+        assert not session.exists()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_outer_cleanup_protects_session_after_failed_config_write(tmp_path, monkeypatch, interrupt):
+    import atexit
+    from ce_runner import tool_injector
+
+    session = tmp_path / "agents" / "claweval-t_sandbox" / "sessions" / "answer.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_bytes(b'{"answer":42}\n')
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    (traces / "sessions").touch()
+    if not interrupt:
+        (traces / "audit_snapshots").touch()
+
+    def fail_write(*args):
+        raise OSError("cannot unregister agent")
+
+    # The outer cleanup uses infra.atomic_write_config and can retry.
+    monkeypatch.setattr(tool_injector, "atomic_write_config", fail_write)
+    hooks = []
+    monkeypatch.setattr(atexit, "register", hooks.append)
+    monkeypatch.setattr(atexit, "unregister", hooks.remove)
+    with pytest.raises(KeyboardInterrupt if interrupt else SystemExit) as caught:
+        _run_sandbox(tmp_path, monkeypatch, session=session, via_cli=True, interrupt_stop=interrupt)
+    if interrupt:
+        (emergency_cleanup,) = hooks
+        emergency_cleanup()
+    else:
+        assert caught.value.code == 1
+        assert not hooks
+    config = json.loads((tmp_path / "openclaw.json").read_text(encoding="utf-8"))
+    assert config["agents"]["list"] == []
+    assert session.read_bytes() == b'{"answer":42}\n'
 
 
 def test_unwritable_audit_snapshot_stops_before_conversion(tmp_path, monkeypatch):

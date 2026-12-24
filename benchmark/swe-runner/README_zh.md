@@ -131,12 +131,13 @@ swe-runner
 
 `run` 是主流程命令。它会：
 
-1. 检查 Docker、磁盘空间和目标 agent 可执行文件。
-2. 加载数据集并应用过滤条件。
-3. 为每个实例准备工作区。
-4. 调用对应 agent adapter。
-5. 从工作区提取 git diff 作为 `model_patch`。
-6. 写入 per-instance result、`preds.json`、input manifest 和 run metadata。
+1. 先校验 `--agent` 名称与 CLI 参数，通过后再初始化日志和环境检查。
+2. 检查 Docker、磁盘空间和目标 agent 可执行文件。
+3. 加载数据集并应用过滤条件。
+4. 为每个实例准备工作区。
+5. 调用对应 agent adapter。
+6. 从工作区提取 git diff 作为 `model_patch`。
+7. 写入 per-instance result、`preds.json`、input manifest 和 run metadata。
 
 ### 数据集
 
@@ -205,6 +206,9 @@ swe-runner run --agent cosh --instances-file selected-instances.txt
 报错。文件只读取一次，解析出的 ID 保存到 run settings。匹配实例保持数据集
 顺序，再应用 `--filter` 和 `--slice`；所选数据集中不存在的 ID 不匹配任何实例。
 
+过滤后保留的 Git diff 必须是有效的 UTF-8 文本。如果含有无法解码的字节，
+该实例会报告后处理错误，不会提交字节被改写或仅包含部分修改的 prediction。
+
 ### 续跑与重跑
 
 默认情况下，runner 会检查 `<output>/run/results/*.json`，跳过已经有
@@ -216,6 +220,11 @@ swe-runner run --agent cosh --subset lite --redo
 
 重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
 条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
+
+如果批次在保存部分结果后中止，运行器仍会报错。退出前，它会尝试把已完成的
+尝试写入 `run/run_metadata.json`，以免续跑跳过这些实例时丢失追踪关联。
+排队但未开始的实例不计入尝试次数。如果进程被强制终止或元数据文件不可写，
+记录仍可能不完整。
 
 ### Docker registry
 
@@ -234,11 +243,14 @@ swe-runner run \
 
 `--use-skill` 和 `--per-case-prompt` 互斥。两者都通过用户指定目录匹配资源。
 
-Run settings 会展开 `output.output_dir`、`agent.skills_dir` 和
-`agent.prompts_dir` 中的 `~/` 等用户主目录前缀。`run` 命令的 `--output`、
-`--skills-dir` 和 `--prompts-dir` 也接受加引号的主目录路径，profile、日志、
-结果和 guidance 会使用相同的展开路径。相对路径仍以工作目录为基准，
-名称内部的 tilde 字符保持字面含义。
+Run settings 会展开 `output.output_dir`、`agent.skills_dir`、`agent.prompts_dir`
+和 `agent.base_config` 中的 `~/` 等用户主目录前缀。各命令的路径参数（`run` 的
+`--output`、`--skills-dir`、`--prompts-dir`、`--base-config`、`--instances-file`，
+`evaluate` 的 `--predictions`、`--output`，`analyze-traces` 的 `--output`、
+`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata`，以及 `token-report`
+的 `--profiles-dir`、`--output`）均接受加引号的主目录路径，profile、日志、结果与
+报告会使用相同的展开路径。相对路径仍以工作目录为基准，名称内部的 tilde 字符保持
+字面含义。
 
 #### Skill
 
@@ -318,7 +330,7 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
-| `--agent, -a` | 必填 | agent 名称：`cosh` 或 `openclaw` |
+| `--agent, -a` | 必填 | 已注册的 agent 名称：`cosh` 或 `openclaw`；未知名称会在创建日志和环境检查前报错 |
 | `--subset, -s` | `lite` | 数据集别名或 HuggingFace dataset path |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，run 结果写入其 `run/` 子目录 |
@@ -335,9 +347,17 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 | `--per-case-prompt` | `false` | 从 `--prompts-dir` 读取 per-instance prompt |
 | `--prompts-dir` | 无 | per-instance prompt 资源根目录 |
 | `--tokenless` | `false` | 启用 tokenless/rtk 注入，当前仅 `openclaw` 支持 |
+| `--headroom` | `false` | 启用 Headroom 上下文引擎，与 `--tokenless` 互斥，当前仅 `openclaw` 支持 |
+| `--base-config` | 无 | 复制到每个实例 profile 的基础配置文件，当前仅 `openclaw` 支持 |
+| `--temperature` | 无 | 采样温度覆盖值（`0.0` 到 `2.0`），当前仅 `openclaw` 支持 |
+| `--seed` | 无 | 采样随机种子覆盖值（需温度大于 `0` 才生效），当前仅 `openclaw` 支持 |
 | `--redo` | `false` | 重新运行已经有 result 文件的实例 |
 | `--retry-failed` | `false` | 重试已有的失败运行并运行新实例，保留已有的成功运行 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |
+
+agent 专属参数（`--tokenless`、`--headroom`、`--base-config`、`--temperature`、
+`--seed`）会在创建日志和执行环境检查前按所选 agent 的声明能力进行校验；传入
+不支持的参数会直接报错，避免被静默忽略。
 
 所选批次的 `instance_id` 必须唯一。由于工作区和输出路径按 ID 组织，重复
 ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和直接调用
@@ -347,6 +367,10 @@ ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和�
 `success: true` 的结果，因此准备失败、agent 失败或缺少成功标记的实例都会
 重试。运行成功表示 agent 完成并生成补丁，并不表示评估器已通过该补丁。
 `--retry-failed` 与 `--redo` 互斥。
+
+如果无法列出结果目录或其子目录的内容，续跑会在准备 agent 之前停止。
+请恢复目录访问权限后重试，避免重复执行已成功的实例。首次运行时允许结果目录
+尚不存在。单个无法读取或格式错误的结果文件仍按原规则跳过。
 
 ## Agent adapter
 
@@ -382,6 +406,11 @@ OpenClaw profile、session 和 sandbox agent。
 - 通过 `openclaw --profile <profile> agent --local --json ...` 执行。
 - 运行结束后清理 profile symlink、临时 workspace 和对应 sandbox 容器。
 
+在基线和单插件实验中，如果基础配置包含本次未指定的 `tokenless` 或 `headroom`，
+运行器会在实例配置中禁用该插件，从 `plugins.allow` 中移除其 ID，并从
+`plugins.load.paths` 中移除对应路径。为防止自动加载，运行器还会将该插件加入
+`plugins.deny`，并从中移除本次指定的插件。
+
 基础 OpenClaw 配置路径解析顺序：
 
 1. adapter 显式传入的配置路径
@@ -396,9 +425,25 @@ OpenClaw profile、session 和 sandbox agent。
 `evaluate` 封装 SWE-bench 官方 evaluation 流程。它读取 `preds.json` 中
 非空的 `model_patch`，并只评估这些实例。
 
+每次评估只使用一个 `model_name_or_path`。SWE-bench 按第一个模型命名汇总报告。
+为避免把其他模型的结果算在它名下，如果待评估补丁的模型名缺失、为空白、不是
+字符串或彼此不同，运行器会拒绝评估。请按模型拆分预测文件并分别评估。
+跳过的空补丁不参与此检查。
+
 重新评测时，工具会用本次规范化预测的 SHA-256 校验已有快照。如果快照内容已变化，
 `evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
 可以用 `--output` 指向新目录继续评测，再核查旧快照。
+
+复用 `--run-id` 时，请保持数据集和分区不变。如果 SWE-bench 已保存 `run.json`，
+工具会在发布预测前核对解析后的数据集和分区。评测来源不同或元数据无法读取时，
+请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。
+
+使用本地 `.json`、`.jsonl` 或 `.parquet` 文件启动新评测时，工具会将文件的
+SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变，修改文件后
+也要换用新的 `--run-id`。评测过程中请勿修改文件。此检查不适用于 Hub 数据集、
+目录或未记录摘要的旧运行。
+
+已保存的 `report.json` 若含重复字段，无法确认唯一判分结果。请更换运行 ID 重新评分。
 
 复用 `--run-id` 时，已完成实例的补丁必须保持不变。SWE-bench 会跳过已有
 `report.json` 的实例，因此工具在发布新预测之前，会逐字节比对这些实例的
@@ -429,6 +474,11 @@ swe-runner evaluate \
 `evaluate` 会跳过空白或为 `null` 的 `model_patch`。
 如果没有可评估的补丁，命令会在调用 SWE-bench 前报告输入错误。
 
+`evaluate` 也会在创建评估日志和预测快照之前校验参数：`--workers`（`>= 1`）、
+`--timeout`（`> 0`）、`--cache-level`（`none`/`base`/`env`/`instance`）、
+非空 `--subset`/`--split`，以及单层路径形式的 `--run-id`（不含路径分隔符、
+`..` 或首尾空白）。
+
 如果要本地构建 evaluation 镜像，使用：
 
 ```bash
@@ -443,9 +493,9 @@ swe-runner evaluate --namespace none
 | `--subset, -s` | `lite` | 内置别名、自定义数据集 ID 或数据集路径 |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，评估结果写入其 `evaluate/` 子目录 |
-| `--workers, -w` | `4` | SWE-bench evaluation 并发数 |
-| `--timeout` | `1800` | 单实例评估超时，单位秒 |
-| `--run-id` | 自动生成 | SWE-bench evaluation run id |
+| `--workers, -w` | `4` | SWE-bench evaluation 并发数（正整数，`>= 1`） |
+| `--timeout` | `1800` | 单实例评估超时，单位秒（正整数，`> 0`） |
+| `--run-id` | 自动生成 | 单层路径形式的 SWE-bench evaluation run id |
 | `--cache-level` | `env` | Docker 缓存级别：`none` / `base` / `env` / `instance` |
 | `--namespace` | `swebench` | evaluation 镜像命名空间；`none` 表示本地构建 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |
@@ -457,6 +507,21 @@ swe-runner evaluate --namespace none
 从 session JSONL 补录 trace。补录前会逐个检查选中的 profile。任何 profile
 只有 SQLite transcript 而没有 session JSONL 时，补录会报错并提示使用 SQLite
 reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
+`<id>.trajectory.jsonl` 是轨迹附属文件，不是会话记录。它不计入用量，也不能
+替代仅使用 SQLite 的 profile 中缺少的会话 JSONL。
+
+未使用的 profile 可以没有 sessions 目录。如果无法检查或列出已有的 profile、
+agents 或 sessions 目录，补录会报告出错路径并停止，不会覆盖原有 trace 和 CSV。
+
+如果多个路径指向同一个 OpenClaw profile 目录，每次执行补录时只读取该目录一次。
+不同 profile 目录中的会话即使 ID 相同，也会分别计入统计。
+
+JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容块。
+按时间窗口采集时，读取器会从提示词中提取 `Issue ID`，并将工具调用和返回结果计入轨迹指标。
+
+当 `models` 和 `model` 都没有可用名称时，导出器按首次出现的顺序提取
+`steps` 数组中的非空白模型名并去重。如果 `steps` 缺失或类型不是数组，
+模型列留空，其他指标继续统计。
 
 如果 OpenClaw JSONL 记录超出 Python 的整数转换或 JSON 嵌套深度限制，
 读取器会记录文件名和记录序号，跳过该条记录并继续读取。被跳过的轮次不计入
@@ -466,12 +531,39 @@ reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 分析可以与记录同时运行，读到的编号文件都已写完并关闭。文件系统不支持硬链接时，
 并发写入同一目录的 recorder 应使用相同版本，以便按同一规则预留文件编号。
 
+不同的 OpenClaw 实例 ID 可能对应同一个轨迹目录。分析 JSONL 来源的轨迹时，如果
+记录的 `issue_id` 能映射回当前目录，就按原始 ID 分组。缺少这项信息的旧轨迹，
+以及移入其他名称目录的轨迹，仍按目录名分组。
+
+`trace_model_summary.csv` 按记录的模型汇总执行，包含不同用例数、执行次数、输入与输出
+Token 总数，以及每次执行的平均 Token 数和步骤数。用例数显示各模型的覆盖范围，
+平均值对每次执行赋予相同权重。使用多个模型的 session 保留在记录的模型组合组中，
+只计数一次。未记录模型的 trace 归入模型字段为空的组。
+
+用例和模型汇总都会计入每次执行。如果 trace JSON 中的计数为负数或无法解析，
+明细 CSV 会保留原值以便排查，汇总时从受影响的统计项中排除该值。例如，输入
+Token 数为负数时，有效的输出 Token 数仍参与输出均值计算。计算 Token 总量和
+平均总量时，只使用同一次执行中均有效的输入和输出计数。缺失或空白的计数仍默认为零。
+
 每个实例在 `trace_details/` 下各有一份 CSV。多个实例 ID 映射到同一文件名时，
-优先保留无需替换字符的 ID，重名文件加上 `~2` 等数字后缀。可用第一列的原始
+优先保留无需替换字符的 ID，其余重名文件加上原始 ID 的短哈希后缀。可用第一列的原始
 实例 ID 匹配对应的汇总行。
+
+分析已有 trace 时，如果无法列出根目录内容或检查某个实例目录，命令会停止，
+并保留上一次的 CSV。恢复对报错路径的访问后再重试。空目录仍然有效。
+
+导出程序先写完所有 CSV，再替换上一次的报告。重新导出前，请关闭占用报告文件的程序。
+替换失败时，导出程序会尝试恢复原来的 CSV。若有文件未能恢复，可在分析输出目录下的
+`.trace-csv-backup-*` 中找回。请勿同时向同一目录导出多份报告。
 
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
 tokenizer 标记按普通文本计数。
+
+Trace 文件必须是 UTF-8 编码的 JSON 对象。不可读取的文件、无效 JSON 及
+非对象根节点会作为分析错误报告，并包含对应路径。
+
+会话记录中的无效时间戳会触发警告，并在可用时采用其他支持的时间字段。
+即使记录没有有效时间戳，消息和 token 用量仍会保留；显式分析时间范围仍会校验。
 
 分析已有 trace：
 
@@ -497,6 +589,13 @@ swe-runner analyze-traces \
   --openclaw-profiles-dir ./output/run/openclaw-profiles
 ```
 
+与 `--run-metadata` 同时指定 `--openclaw-profiles-dir` 时，trace 采集会直接扫描该目录，
+覆盖 `run_metadata.json` 中记录的 `openclaw_profile_dirs` 路径，同时保留记录的
+`session_ids` 与实例绑定关系。
+
+`--openclaw-profiles-dir` 与 `--end` 均须配合 `--start` 或 `--run-metadata` 使用。
+正常运行和 `--dry-run` 都会在创建输出目录、写入日志或分析已有 trace 之前拒绝无效的采集参数。
+
 ### Analyze 参数速查
 
 | 参数 | 默认值 | 说明 |
@@ -504,10 +603,18 @@ swe-runner analyze-traces \
 | `--trace-root` | `<output>/analyze-traces/traces` | trace JSON 根目录 |
 | `--output, -o` | `./output` | 输出根目录 |
 | `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)`。正常运行和预演都会在写入日志或采集 trace 前拒绝无效值。 |
-| `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录 |
+| `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录（须配合 `--start` 或 `--run-metadata`） |
 | `--start` | 无 | 补录窗口开始时间，ISO-8601 或 epoch |
-| `--end` | `now` | 补录窗口结束时间 |
+| `--end` | `now` | 补录窗口结束时间（须配合 `--start` 或 `--run-metadata`） |
 | `--run-metadata` | 无 | `run` 命令生成的 `run_metadata.json` |
+
+## `swe-runner token-report`
+
+运行事件表包含 `session_id` 列时，命令只用计量会话自身的汇总核对逐轮用量。
+如果只有其他会话提供汇总，该实例会列入 `instances_without_aggregate`。
+同一会话内的用量不一致时，命令仍生成报告并以非零状态退出。
+缺少该列的旧库仍按整个数据库核对。没有计量轮次时也会核对全库，避免漏掉非零用量。
+多个会话都包含计量记录时，命令仍会报错。
 
 ## 输出目录
 
@@ -541,7 +648,8 @@ output/
     │   └── <instance_id>.csv
     ├── trace_metrics/
     │   └── trace_metrics.csv
-    └── trace_summary.csv
+    ├── trace_summary.csv
+    └── trace_model_summary.csv
 ```
 
 重要文件：
@@ -563,6 +671,7 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 | `evaluate/*.json` | SWE-bench evaluation 汇总报告 |
 | `analyze-traces/trace_details/*.csv` | 每条 trace 的基础指标 |
 | `analyze-traces/trace_summary.csv` | 每个实例的汇总指标 |
+| `analyze-traces/trace_model_summary.csv` | 按模型汇总的 Token 预算与用例覆盖范围 |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | 更细的 trace、工具调用和 token 指标 |
 
 ## 项目结构

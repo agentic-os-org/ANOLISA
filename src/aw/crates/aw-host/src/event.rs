@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod identity;
+
 type ResultProjection = fn(&mut Value) -> Result<(), aw_provider::Error>;
 
 struct BoundContext<'a> {
@@ -33,6 +35,7 @@ pub struct Event<'a> {
     pub(super) host: &'a Host,
     binding: Option<BoundContext<'a>>,
     identity: Option<IdentityContext>,
+    process: Option<&'a (dyn Fn() -> Option<aw_provider::LinuxProcess> + Sync)>,
     pub(super) obligation_audit: Option<&'a (dyn Fn(ObligationUpdate<'_>) -> bool + Sync)>,
     value: Value,
     native_input: Option<Vec<u8>>,
@@ -154,6 +157,7 @@ impl Host {
             host: self,
             binding: None,
             identity: None,
+            process: None,
             obligation_audit: None,
             value,
             native_input,
@@ -171,21 +175,6 @@ impl Host {
 }
 
 impl<'a> Event<'a> {
-    /// Attach the admitted instance and task context separately from callback data.
-    ///
-    /// # Errors
-    /// Rejects an already attached context or conflicting instance or task identity.
-    pub fn with_identity(mut self, identity: IdentityContext) -> Result<Self, Error> {
-        let scope = identity.task_id.as_deref().unwrap_or(&identity.instance_id);
-        if self.identity.is_some() || self.value["agent"]["instance_id"] != scope {
-            return Err(Error::Invalid(
-                "authoritative identity does not match event",
-            ));
-        }
-        self.identity = Some(identity);
-        Ok(self)
-    }
-
     /// Attaches authority from the runtime that admitted the event and its owner.
     ///
     /// Local embedders must authenticate session, instance and task ownership
@@ -625,24 +614,19 @@ impl<'a> Event<'a> {
                                     aw_provider::Error::Invalid("bound cwd requires UTF-8"),
                                 )?;
                                 value["event"]["cwd"] = Value::from(cwd);
-                                let request = match &self.identity {
-                                    Some(context) => {
-                                        self.host.protocol.bind_runtime_invocation(value, context)
-                                    }
-                                    None => self.host.protocol.bind_invocation(value),
-                                }?;
+                                let request = self.bind_provider(value, provider)?;
                                 if decision {
                                     request_identity = request.as_value()["identity"].clone();
                                 }
                                 Ok(request)
                             }
                         };
+                        let reason_code = match &step.execution {
+                            StepExecution::Hook { reason_code, .. } => reason_code.as_deref(),
+                            _ => None,
+                        };
                         let Exchange { record, result } =
-                            if let StepExecution::Hook { reason_code, .. } = &step.execution {
-                                transport.hook(record, build, reason_code.as_deref())
-                            } else {
-                                transport.exchange(record, build)
-                            };
+                            transport.exchange_with_reason(record, build, reason_code);
                         let result = result.and_then(|reply| match reply {
                             Reply::Invocation(mut outcome) => {
                                 if let Some(trace) = &mut trace {

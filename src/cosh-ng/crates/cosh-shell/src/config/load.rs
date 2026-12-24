@@ -78,6 +78,27 @@ library_tests! {
             load_config_file_into(&path, &mut startup_config);
             assert_eq!(startup_config.log_level, "info");
         }
+
+        #[test]
+        fn analysis_mode_env_follows_status_rules() {
+            let _guard = crate::diagnostics::test_env::env_guard();
+            let previous = std::env::var_os("COSH_SHELL_ANALYSIS_MODE");
+            let mut config = CoshConfig {
+                analysis_mode: "manual".into(),
+                ..CoshConfig::default()
+            };
+            std::env::set_var("COSH_SHELL_ANALYSIS_MODE", "bogus");
+            apply_env_overrides(&mut config);
+            let invalid = config.analysis_mode.clone();
+            std::env::set_var("COSH_SHELL_ANALYSIS_MODE", " Auto ");
+            apply_env_overrides(&mut config);
+            match previous {
+                Some(value) => std::env::set_var("COSH_SHELL_ANALYSIS_MODE", value),
+                None => std::env::remove_var("COSH_SHELL_ANALYSIS_MODE"),
+            }
+            assert_eq!(invalid, "manual", "an invalid env value must not mask config");
+            assert_eq!(config.analysis_mode, "auto");
+        }
     }
 }
 
@@ -130,8 +151,25 @@ pub(super) fn config_read_file_path_for_home(home: &Path) -> PathBuf {
     home.join(".copilot-shell/config.toml")
 }
 
+/// User state root, `<COSH_HOME>/cosh` or `~/.copilot-shell/cosh`. `COSH_HOME`
+/// relocates the root the same way `cosh-core::state::states_dir` does, so one
+/// state root never shares guide, trust or hook-feedback state with another.
+/// An empty value falls back to HOME.
 pub(super) fn copilot_shell_cosh_dir() -> Option<PathBuf> {
-    dirs_next_or_home().map(|d| d.join(".copilot-shell/cosh"))
+    copilot_shell_cosh_dir_at(
+        std::env::var_os("COSH_HOME").as_deref(),
+        dirs_next_or_home(),
+    )
+}
+
+fn copilot_shell_cosh_dir_at(
+    cosh_home: Option<&std::ffi::OsStr>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match cosh_home.filter(|value| !value.is_empty()) {
+        Some(value) => Some(PathBuf::from(value).join("cosh")),
+        None => home.map(|d| d.join(".copilot-shell/cosh")),
+    }
 }
 
 pub(super) fn dirs_next_or_home() -> Option<PathBuf> {
@@ -148,8 +186,11 @@ fn apply_env_overrides(config: &mut CoshConfig) {
     if let Ok(v) = std::env::var("COSH_SHELL_LOGIN_IDENTITY") {
         config.login_identity = parse_bool_value(&v);
     }
-    if let Ok(v) = std::env::var("COSH_SHELL_ANALYSIS_MODE") {
-        config.analysis_mode = v;
+    if let Some(mode) = std::env::var("COSH_SHELL_ANALYSIS_MODE")
+        .ok()
+        .and_then(|v| super::shell_prefs::parse_analysis_mode(&v))
+    {
+        config.analysis_mode = mode.to_string();
     }
     if let Ok(v) = std::env::var("COSH_SHELL_APPROVAL_MODE") {
         config.approval_mode = CoshApprovalMode::from_config(&v);

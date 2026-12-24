@@ -105,7 +105,10 @@ If OpenClaw blocks a restored workspace, follow
 }
 ```
 
-Set `workspace` to a path or a registered workspace ID.
+When setting the default `workspace` with `ws-ckpt-config` in OpenClaw or
+Hermes, enter an absolute path or an exact registered workspace ID. If the
+value is invalid, the tool reports an error and keeps the current workspace
+and scheduled checkpoints.
 Before using the default `~/.openclaw/workspace`, check the
 [OpenClaw version restrictions](#plugin-installation).
 
@@ -136,8 +139,9 @@ CLI's `-w`: only the generated workspace ID format (`ws-` plus six lowercase
 hex digits, optionally with a collision suffix such as `-2`, for example
 `ws-abc123` or `ws-abc123-2`) is kept as an ID. Any other bare name, including
 `ws-project`, is a relative directory path.
-For a relative workspace path such as `project` or `./project`, both plugins save an
-absolute path based on the Agent's working directory at sync time. The job
+For an existing configuration with a relative workspace path such as `project`
+or `./project`, both plugins save an absolute path based on the Agent's working
+directory at sync time. The job
 keeps that target when cron runs from another directory. The next sync
 replaces old generated entries that used the same relative spelling.
 If resolving the workspace or launcher requires a working directory whose

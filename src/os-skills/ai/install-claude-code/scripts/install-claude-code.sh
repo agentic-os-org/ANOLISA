@@ -4,12 +4,13 @@
 # Automated Claude Code installer for RPM-based Linux, Debian and Ubuntu
 #
 # Usage:
-#   bash install-claude-code.sh [--config] [--skip-tokenless]
+#   bash install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]
 #
 # Options:
-#   --config    Also write DashScope/Qwen configuration to ~/.claude/settings.json
-#               (will prompt for API key interactively, or use CLAUDE_API_KEY env var)
+#   --config          Also write DashScope/Qwen configuration to ~/.claude/settings.json
+#                     (will prompt for API key interactively, or use CLAUDE_API_KEY env var)
 #   --skip-tokenless  Skip tokenless plugin auto-installation
+#   -h, --help        Show this help message and exit
 #
 # Installation priority:
 #   1. Native installer (curl from claude.ai)
@@ -39,13 +40,57 @@ SKIP_TOKENLESS=false
 # tokenless step still runs, then the script exits non-zero: callers only see
 # the exit code, and "configured" must not be reported for a failed write.
 CONFIG_WRITE_FAILED=false
-for arg in "$@"; do
-  case "$arg" in
-    --config) WRITE_CONFIG=true ;;
-    --skip-tokenless) SKIP_TOKENLESS=true ;;
-    *) warn "Unknown argument: $arg" ;;
-  esac
-done
+
+usage() {
+  printf '%s\n' \
+    'Usage: bash install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]' \
+    '' \
+    'Automated Claude Code installer for RPM-based Linux, Debian and Ubuntu.' \
+    '' \
+    'Options:' \
+    '  --config          Also write DashScope/Qwen configuration to ~/.claude/settings.json' \
+    '                    (prompts for API key interactively, or uses CLAUDE_API_KEY)' \
+    '  --skip-tokenless  Skip tokenless plugin auto-installation' \
+    '  -h, --help        Show this help message and exit'
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --config)
+        WRITE_CONFIG=true
+        shift
+        ;;
+      --skip-tokenless)
+        SKIP_TOKENLESS=true
+        shift
+        ;;
+      --)
+        shift
+        if [[ $# -gt 0 ]]; then
+          err "Unexpected argument: $1" >&2
+          usage >&2
+          exit 2
+        fi
+        break
+        ;;
+      -*)
+        err "Unknown option: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+      *)
+        err "Unexpected argument: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+}
 
 # --- Helpers ---
 command_exists() { command -v "$1" &>/dev/null; }
@@ -64,8 +109,31 @@ ensure_path() {
   if [[ ":$PATH:" != *":$dir:"* ]]; then
     export PATH="$dir:$PATH"
     local rc="$HOME/.bashrc"
-    if ! grep -qF "$dir" "$rc" 2>/dev/null; then
-      echo "export PATH=\"$dir:\$PATH\"" >> "$rc"
+    local line="export PATH=\"$dir:\$PATH\""
+    local match_dir="${dir%/}"
+    match_dir="${match_dir:-/}"
+    local escaped_dir path_re
+    escaped_dir="$(printf '%s' "$match_dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
+    # Only an uncommented PATH= assignment containing this exact directory
+    # counts as an existing entry: lookalike paths, unrelated *_PATH variables,
+    # inline comments, or separate commands on the same line must not suppress it.
+    path_re='^([^#]*[[:space:];&|(])?PATH\+?=([^#;&|=]*["'\'':])?'"${escaped_dir}"'/?($|\\$|[:;"'\''[:space:]&|)$])'
+    if ! grep -qE -- "$path_re" "$rc" 2>/dev/null; then
+      # Appending with `echo >>` glues the export onto a last line that has no
+      # trailing newline (for example an alias), breaking that command and the
+      # PATH update. Read the file as-is to detect the missing newline.
+      local existing=""
+      IFS= read -r -d '' existing 2>/dev/null < "$rc" || true
+      if [[ -n "$existing" && "${existing: -1}" != $'\n' ]]; then
+        if ! printf '\n' 2>/dev/null >> "$rc"; then
+          warn "Could not update $rc — add: $line"
+          return 0
+        fi
+      fi
+      if ! printf '%s\n' "$line" 2>/dev/null >> "$rc"; then
+        warn "Could not update $rc — add: $line"
+        return 0
+      fi
       info "Added $dir to PATH in $rc"
     fi
   fi
@@ -410,7 +478,15 @@ write_config() {
     return 0
   fi
 
-  mkdir -p "$HOME/.claude"
+  # A regular file at ~/.claude (or an unwritable HOME) makes mkdir fail;
+  # under `set -e` that used to abort the whole install before the tokenless
+  # step and the final banner. Report it like the other configuration
+  # failures and let the caller finish.
+  if ! mkdir -p "$HOME/.claude" 2>/dev/null; then
+    CONFIG_WRITE_FAILED=true
+    err "$HOME/.claude could not be created (not a usable directory) — leaving the API configuration unwritten."
+    return 0
+  fi
   local settings_file="$HOME/.claude/settings.json"
 
   # The four keys go into the document the user already has, not over it: this
@@ -618,6 +694,19 @@ def _validate_unicode(document):
 def merge():
     raw_existing = None
     try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        # An absent path (or a dangling symlink) has nothing to merge into.
+        info = None
+    except OSError as error:
+        print(f"cannot read {path}: {error}", file=sys.stderr)
+        sys.exit(3)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        # open() blocks forever on a FIFO and raises on a directory; refuse
+        # before touching the path, like the no-python3 branch does.
+        print(f"{path} is not a regular file", file=sys.stderr)
+        sys.exit(3)
+    try:
         with open(path, "rb") as handle:
             raw_existing = handle.read()
         document = json.loads(
@@ -726,7 +815,7 @@ find_tokenless_adapter_dir() {
   )
   # Source tree layout relative to this script
   local script_dir
-  script_dir="$(cd "$(dirname "$0")" && pwd)"
+  script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
   candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
 
   for candidate in "${candidates[@]}"; do
@@ -774,6 +863,8 @@ install_tokenless_plugin() {
 # Main
 # =============================================================================
 main() {
+  parse_args "$@"
+
   echo ""
   echo "============================================"
   echo "  Claude Code Installer for Linux"

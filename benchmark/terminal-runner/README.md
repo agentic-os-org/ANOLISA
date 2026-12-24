@@ -148,7 +148,10 @@ the configured fallbacks.
 The external agent attributes per-round token usage to the session ID returned
 by OpenClaw. When that ID is known, the matching session JSONL must be present
 to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
-the runner uses the newest session JSONL in the trial profile.
+the runner uses the newest regular session JSONL in the trial profile.
+It ignores `*.trajectory.jsonl` files even if they were written later.
+If the selected transcript has no usable rounds, the runner omits usage
+instead of borrowing it from an older session.
 
 Only assistant messages count toward model usage. The runner also accepts
 older records without a `message.role` field. It skips malformed records
@@ -189,6 +192,10 @@ harbor run \
 5. Feeds the results back to OpenClaw for the next iteration
 6. Stops when OpenClaw outputs `TASK_COMPLETE` or `OPENCLAW_MAX_ITERATIONS` is hit
 
+Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
+
+A successful CLI exit without a JSON reply on either stream stops the trial with an error. The no-output timeout still permits one retry. A valid reply with no command can still prompt another turn.
+
 A zero CLI exit code does not guarantee a successful turn. The external agent
 fails the trial if the reply sets `meta.aborted` to `true`, reports `error` or
 `aborted` in `meta.stopReason`, or supplies a nonempty `meta.error.kind` string.
@@ -213,6 +220,20 @@ If Harbor cancels a trial during an OpenClaw call or its retry, the external
 agent stops that call and waits for the worker to finish cleanup before
 propagating cancellation. A call still queued for a worker is skipped.
 
+### Command feedback limits
+
+The runner sends command results as one `--message` argument of at most
+131,071 UTF-8 bytes. When OpenClaw echoes prompts in `meta.finalPromptText`,
+the runner counts JSON escapes against the limit of the stream carrying the
+reply (`OPENCLAW_MAX_STDOUT_BYTES` or `OPENCLAW_MAX_STDERR_BYTES`). It reserves
+the previous reply's non-prompt bytes, then uses up to seven eighths of the
+remaining space for feedback. This leaves room for a longer next reply.
+Larger increases can still hit the limit.
+
+The runner marks omissions with `[truncated]` and keeps the start and end
+of shortened fields. If even the labels take too much space, it keeps both
+ends of the batch. The records in `harbor_executions` retain their usual limits.
+
 ### Per-trial isolation
 
 Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived from the Harbor session ID is already in use, the runner leaves that path untouched and allocates a unique profile. Check `openclaw_profile_dir` in the trial metadata to locate the files after a run.
@@ -227,7 +248,12 @@ Skill hints are loaded per-task (highest priority first):
 2. **`dataset/<task>/solution/solve.sh`** — auto-parsed into a step-by-step hint. **Disabled by default**; enable with `SKILL_FROM_SOLUTION=1`.
 
 The dataset directory is resolved via the `DATASET_DIR` env var (default `dataset`, relative to the `harbor run` working directory).
+
+Harbor `--agent-env` values for `DATASET_DIR` and `SKILL_FROM_SOLUTION` take precedence over host settings for that trial. Use `--agent-env SKILL_FROM_SOLUTION=0` to disable solution hints even if the host enables them. Manual hints still take priority.
+
 When `SKILL_FROM_SOLUTION=1`, auto-parsing removes unquoted trailing shell comments while preserving `#` inside quoted or escaped command text.
+Heredocs end only on an exact delimiter line. With `<<-`, the parser strips
+leading tabs from the body and delimiter line but preserves spaces.
 
 ---
 

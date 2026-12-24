@@ -125,7 +125,10 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       if (size === undefined || data.length < size + 4) return;
       try {
         if (data.length !== size + 4) throw new AwError("invalid_frame");
-        const text = data.subarray(4).toString("utf8");
+        // Keep a leading BOM visible so JSON.parse rejects it.
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          data.subarray(4),
+        );
         const response = JSON.parse(text);
         if (response.api_version !== SERVICE)
           throw new AwError("protocol_version");

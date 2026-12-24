@@ -29,8 +29,11 @@ from ce_runner import mcp_mock_services
 from ce_runner.session_trace_converter import convert_session_to_trace
 
 
-def _dispatch(tmp_path: Path, text: str, details: dict) -> dict:
-    name = "ce-mock-T001__lookup"
+def _dispatch(
+    tmp_path: Path, text: str, details: dict, *,
+    server: str = "ce-mock-T001", task_id: str = "T001",
+) -> dict:
+    name = f"{server}__lookup"
     call = {"type": "toolCall", "id": "1", "name": name, "arguments": {}}
     messages = [
         {"role": "assistant", "content": [call]},
@@ -50,7 +53,7 @@ def _dispatch(tmp_path: Path, text: str, details: dict) -> dict:
         encoding="utf-8",
     )
     trace = tmp_path / "trace.jsonl"
-    task = {"task_id": "T001", "tools": [{"name": "lookup"}]}
+    task = {"task_id": task_id, "tools": [{"name": "lookup"}]}
     convert_session_to_trace(str(session), task, str(trace), preloaded_audit_data={})
     events = map(json.loads, trace.read_text(encoding="utf-8").splitlines())
     return next(event for event in events if event["type"] == "tool_dispatch")
@@ -107,3 +110,36 @@ def test_only_matched_mock_errors_count(
 ) -> None:
     details = {"mcpServer": server, "mcpTool": tool, "status": "error"}
     assert _dispatch(tmp_path, "{}", details)["response_status"] == expected
+
+
+@pytest.mark.parametrize("server", ["ce-mock-T002", "ce-sb-T002", "ce-mock-ff8b31a1df3dfa58e5831a"])
+@pytest.mark.parametrize("status", ["ok", "error"])
+def test_foreign_native_result_preserves_trace(tmp_path: Path, server: str, status: str) -> None:
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"previous trace")
+    details = {"mcpServer": server, "mcpTool": "lookup", "status": status}
+    with pytest.raises(ValueError, match="MCP server does not match"):
+        _dispatch(tmp_path, "{}", details, server=server)
+    assert trace.read_bytes() == b"previous trace"
+
+
+@pytest.mark.parametrize(
+    ("server", "task_id"),
+    [
+        ("ce-mock-ff8b31a1df3dfa58e5831a", "T093_pinbench_email_triage_report"),
+        ("ce-sb-T001", "T001"),
+        ("ce-mock-T001", " T001 "),
+        ("ce-mock-T093_pinbench_email_triage_report", "T093_pinbench_email_triage_report"),
+        ("external", "T001"),
+    ],
+)
+def test_matching_or_external_server(tmp_path: Path, server: str, task_id: str) -> None:
+    details = {"mcpServer": server, "mcpTool": "lookup"}
+    event = _dispatch(tmp_path, "{}", details, server=server, task_id=task_id)
+    assert event["response_status"] == 200
+
+
+def test_literal_unknown_is_an_explicit_task_id(tmp_path: Path) -> None:
+    details = {"mcpServer": "ce-mock-T001", "mcpTool": "lookup"}
+    with pytest.raises(ValueError, match="MCP server does not match"):
+        _dispatch(tmp_path, "{}", details, task_id="unknown")

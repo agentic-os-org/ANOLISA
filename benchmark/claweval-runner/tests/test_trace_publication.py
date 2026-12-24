@@ -167,3 +167,111 @@ def test_failed_sync_preserves_output_link_and_previous_trace(
     assert target.read_bytes() == b"previous\n"
     assert target.stat().st_mode & 0o777 == 0o640
     assert set(tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize("capture", ["first", "retry", "legacy", None])
+def test_capture_identity_survives_failed_first_grade(
+    tmp_path, inputs, monkeypatch, capture
+):
+    from pathlib import Path
+
+    from ce_runner import infra, pipeline, sandbox
+
+    session, task, audit = inputs
+    snapshot = None
+    if capture == "legacy":
+        legacy = tmp_path / "old.json"
+        legacy.write_text("{}", encoding="utf-8")
+        snapshot = str(legacy)
+    elif capture:
+        snapshot = sandbox.save_env_snapshot(
+            {"cmd:verify": {"exit_code": -1}},
+            str(tmp_path / f"T001_t1_{capture}.jsonl"),
+            "T001",
+        )
+
+    observed = []
+
+    def fail_grade(trace_file, *args, **kwargs):
+        observed.append(Path(trace_file).read_bytes())
+        return {"error": "grader_rc_1"}
+
+    monkeypatch.setattr(pipeline, "phase_grade", fail_grade)
+    monkeypatch.setattr(infra, "cleanup_session", lambda *args: None)
+    result = sandbox.convert_and_grade_sandbox(
+        "T001",
+        str(session),
+        str(task),
+        str(tmp_path),
+        {},
+        env_snapshot_path=snapshot,
+        audit_data_path=str(audit),
+    )
+
+    assert result["error"] == "grader_rc_1"
+    assert observed == [Path(result["trace_file"]).read_bytes()]
+    header = json.loads(observed[0].splitlines()[0])
+    assert header["type"] == "trace_start"
+    if capture in ("first", "retry"):
+        expected = json.loads(Path(snapshot).read_bytes())["env_snapshot_id"]
+        assert header["env_snapshot_id"] == expected
+        assert str(tmp_path) not in json.dumps(header)
+    else:
+        assert "env_snapshot_id" not in header
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_standalone_audit_contacts_the_worker_directly(inputs, tmp_path, status):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    # One listener handles both routes. A proxy receives an absolute URL,
+    # while a direct worker request carries just the path.
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            direct = self.path == "/todo/audit"
+            self.send_response(status if direct else 200)
+            self.end_headers()
+            self.wfile.write(b'{"updates":2}' if direct else b'{"updates":0}')
+
+    session, task, _ = inputs
+    task.write_text(
+        "task_id: T001\n"
+        "services:\n  - name: todo\n"
+        "    reset_endpoint: http://127.0.0.1:9102/todo/reset\n"
+        "expected_actions:\n  - service: todo\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "trace.jsonl"
+    output.write_bytes(b"previous trace\n")
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        port = server.server_port
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env["http_proxy"] = f"http://127.0.0.1:{port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = subprocess.run(
+                [sys.executable, converter.__file__, "--session", str(session),
+                 "--task-yaml", str(task), "--mock-port-offset", str(port - 9102),
+                 "--output", str(output)],
+                env=env, text=True, capture_output=True, timeout=20,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert requests == ["/todo/audit"]
+    if status == 503:
+        assert result.returncode != 0
+        assert "503" in result.stderr
+        assert output.read_bytes() == b"previous trace\n"
+    else:
+        assert result.returncode == 0, result.stderr
+        events = map(json.loads, output.read_text(encoding="utf-8").splitlines())
+        snapshot, = [e for e in events if e["type"] == "audit_snapshot"]
+        assert snapshot["audit_url"] == f"http://127.0.0.1:{port}/todo/audit"
+        assert snapshot["audit_data"] == {"updates": 2}

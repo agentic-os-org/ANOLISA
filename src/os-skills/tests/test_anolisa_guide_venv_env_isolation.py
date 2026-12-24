@@ -53,21 +53,25 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
             "PYTHONHOME": str(self.root / "broken_pythonhome"), "PYTHONPATH": str(self.external_pypath),
             "PIP_USER": "1", "PIP_TARGET": str(self.root / "pip_target"), "PIP_PREFIX": str(self.root / "pip_prefix"),
             "PIP_ROOT": str(self.root / "pip_root"), "PIP_DRY_RUN": "1", "PIP_NO_DEPS": "1",
+            "PYTHONWARNINGS": "error", "PYTHONINSPECT": "1",
         }
         with mock.patch.dict(os.environ, baseline, clear=True):
             check_env = setup_env._isolated_venv_env()
             install_env = setup_env._isolated_venv_env(strip_pip_overrides=True)
             self.assertEqual(os.environ["PYTHONHOME"], baseline["PYTHONHOME"])
             self.assertEqual(os.environ["PYTHONPATH"], baseline["PYTHONPATH"])
+            self.assertEqual(os.environ["PYTHONWARNINGS"], "error")
             self.assertEqual(os.environ["PIP_USER"], "1")
 
         self.assertNotIn("PYTHONHOME", check_env)
         self.assertNotIn("PYTHONPATH", check_env)
+        self.assertNotIn("PYTHONWARNINGS", check_env)
+        self.assertNotIn("PYTHONINSPECT", check_env)
         self.assertEqual(check_env["HTTPS_PROXY"], baseline["HTTPS_PROXY"])
         self.assertEqual(check_env["PATH"], baseline["PATH"])
         self.assertEqual(check_env["PIP_USER"], "1")
 
-        for key in ("PYTHONHOME", "PYTHONPATH") + STRIPPED_PIP_OVERRIDE_VARS:
+        for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT") + STRIPPED_PIP_OVERRIDE_VARS:
             self.assertNotIn(key, install_env, f"{key} must be stripped for pip install inside venv")
         self.assertEqual(install_env["HTTPS_PROXY"], baseline["HTTPS_PROXY"])
         self.assertEqual(install_env["HTTP_PROXY"], baseline["HTTP_PROXY"])
@@ -156,30 +160,59 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
         broken_home = self.root / "broken_pythonhome"
         broken_home.mkdir()
         os.chdir(self.caller_cwd)
-        poison_env = {"PYTHONPATH": str(self.external_pypath), "PYTHONHOME": str(broken_home), "HTTPS_PROXY": "http://proxy.test:8080"}
+        poison_env = {
+            "PYTHONPATH": str(self.external_pypath),
+            "PYTHONHOME": str(broken_home),
+            "PYTHONWARNINGS": "error",
+            "PYTHONINSPECT": "1",
+            "HTTPS_PROXY": "http://proxy.test:8080",
+        }
 
-        with mock.patch.dict(os.environ, poison_env), mock.patch.object(check_docs, "VENV_DIR", self.venv_dir):
-            sanitized = check_docs._build_subprocess_env()
-            self.assertNotIn("PYTHONHOME", sanitized)
-            self.assertNotIn("PYTHONPATH", sanitized)
-            self.assertEqual(sanitized["HTTPS_PROXY"], poison_env["HTTPS_PROXY"])
-            self.assertFalse(check_docs.check_venv(), "empty venv must fail check_docs.check_venv() despite stray cwd/PYTHONPATH modules")
+        def assert_isolated(env):
+            for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT"):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["HTTPS_PROXY"], poison_env["HTTPS_PROXY"])
 
-            captured_env = {}
-            def fake_run(cmd, *args, **kwargs):
-                captured_env.update(kwargs.get("env") or {})
-                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="[失败] simulated")
+        with mock.patch.dict(os.environ, poison_env, clear=True), mock.patch.object(check_docs, "VENV_DIR", self.venv_dir):
+            assert_isolated(check_docs._build_subprocess_env())
+            self.assertFalse(check_docs.check_venv(), "stray modules must not satisfy a missing dependency")
 
-            with mock.patch.object(check_docs.subprocess, "run", side_effect=fake_run):
+            failed = subprocess.CompletedProcess([], 1, stdout="", stderr="[失败] simulated")
+            with mock.patch.object(check_docs.subprocess, "run", return_value=failed) as run:
                 self.assertIsNone(check_docs.ensure_venv())
-            self.assertNotIn("PYTHONHOME", captured_env)
-            self.assertNotIn("PYTHONPATH", captured_env)
+            probe, setup = run.call_args_list
+            self.assertEqual(probe[0][0][1], "-c")
+            self.assertEqual(Path(setup[0][0][1]), SCRIPTS_DIR / "setup_env.py")
+            assert_isolated(probe[1]["env"])
+            assert_isolated(setup[1]["env"])
 
-            # Now make the venv healthy and poison caller cwd with a throwing requests.py.
-            self._write_modules(site_packages, {"requests": "SOURCE = 'venv'\n", "bs4": "SOURCE = 'venv'\n", "markdownify": "SOURCE = 'venv'\n"})
+            # The real import probe must tolerate a warning without triggering a rebuild.
+            self._write_modules(site_packages, {
+                "requests": "import warnings\nwarnings.warn('probe')\n",
+                "bs4": "SOURCE = 'venv'\n",
+                "markdownify": "SOURCE = 'venv'\n",
+            })
             self._write_modules(self.caller_cwd, {"requests": "raise RuntimeError('cwd poisoned requests')\n"})
-            self.assertTrue(check_docs.check_venv(), "healthy venv must pass check_docs.check_venv() despite throwing cwd requests.py")
-            self.assertEqual(check_docs.ensure_venv(), check_docs.get_venv_python())
+            marker = site_packages / "marker.txt"
+            marker.write_text("keep", encoding="utf-8")
+            self.assertTrue(check_docs.check_venv())
+            with mock.patch.object(check_docs.subprocess, "run", wraps=subprocess.run) as reuse:
+                self.assertEqual(check_docs.ensure_venv(), check_docs.get_venv_python())
+            reuse.assert_called_once()
+            self.assertEqual(reuse.call_args[0][0][1], "-c")
+            assert_isolated(reuse.call_args[1]["env"])
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+            with mock.patch.object(check_docs, "USER_CACHE_DIR", self.venv_dir.parent), \
+                 mock.patch.object(check_docs, "ensure_venv", return_value=check_docs.get_venv_python()), \
+                 mock.patch.object(check_docs, "check_freshness", return_value=(True, "fixture")), \
+                 mock.patch.object(check_docs.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as crawl:
+                self.assertTrue(check_docs.run_crawl(self.venv_dir.parent / "out"))
+            crawl.assert_called_once()
+            self.assertEqual(Path(crawl.call_args[0][0][1]), SCRIPTS_DIR / "crawl_docs.py")
+            assert_isolated(crawl.call_args[1]["env"])
+            self.assertEqual(os.environ["PYTHONWARNINGS"], "error")
+            self.assertEqual(os.environ["PYTHONINSPECT"], "1")
 
 
 if __name__ == "__main__":

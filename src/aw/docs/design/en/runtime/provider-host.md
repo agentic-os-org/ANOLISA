@@ -131,15 +131,16 @@ Fixture success alone does not establish real-model adoption.
 
 ## Default invoke-only hooks
 
-A boolean hook uses only `invoke`, optionally omitted from its step. The Host
-binds and validates an invocation internally, sends only its normalized event
-to the command, and requires exit 0, complete stdin delivery and one JSON boolean.
+A command Hook uses only `invoke`, optionally omitted from its step. The Host
+binds and validates an invocation internally and requires complete delivery of the normalized event.
+By default, the Host requires exit 0 and one JSON boolean. Only `reply: decision` enables
+[empty success, decision objects and exit 2](../../../../../../docs/developer-guide/en/aw/configuration.md#command-hook-replies).
 Hook size/depth limits apply to the bare event; the internal envelope does not
 consume its quota. Structured Provider requests keep their full-message limits.
 True projects all admitted step effects with its optional configured reason code;
 false projects none. AW constructs and checks the correlated outcome itself.
 No protocol fields or effect response objects are needed in the script. The
-Host caps boolean stdout at 32 bytes as well as the configured ceiling and uses
+Host applies the 32-byte cap to the default format, respects lower configured limits and uses
 the ordinary executor's immediate group cleanup. Shared deadlines, cancellation,
 once-only claims and failure actions remain the existing Host rules. Explicit
 structured Providers retain their handshake and response validation; no failed

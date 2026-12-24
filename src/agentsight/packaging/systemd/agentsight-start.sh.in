@@ -5,7 +5,7 @@
 # arrives or a worker fails, and both cases are handled explicitly below.
 
 if [[ ${1:-} == --enforcer ]]; then
-    if ! kernel_release=$(uname -r) || [[ -z $kernel_release ]]; then
+    if ! kernel_release=$(uname -r) || [[ -z ${kernel_release//[[:space:]]/} ]]; then
         printf 'AgentSight: cannot determine kernel release; enforcer not started.\n' >&2
         exit 0
     fi

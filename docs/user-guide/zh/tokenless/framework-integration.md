@@ -90,10 +90,20 @@ Core 策略。Hook 只把宿主对象映射为 v2 字段；它可以跳过明显
 无意义地启动子进程。
 
 原生 Shell 包装中的主要 `stdout` 或 `stderr` 字段从 200 字符起进入文本路由，让短日志
-与纯文本使用相同的领域压缩器；Qoder 原生 Bash 只选择字符串 `stdout`，包括较短或为空的值。
-`stdout` 与 `stderr` 都缺失或均无可用文本时，不替换原始结果。Claude Code 的 Bash 在
+与纯文本使用相同的领域压缩器；Qoder 原生 Bash 仅在 `kind` 缺失或为 `"completed"`、`stderr` 为空，
+且不存在任何附属或异常字段（`returnCodeInterpretation`、`staleReadFileStateHint`、`persistedOutput`、
+`persistedOutputPath`、`persistedOutputSize`、`backgroundTaskId`、
+`errorMessage`、`signal`、`error`、`interrupted`、`timedOut`、`isError`、`isImage` 或多模态块）时，
+才选择字符串 `stdout`（包括较短或为空的值）并保留对象替换：原因是 `qodercli` 对对象替换只读取 `stdout`，
+而 CodeMode 要求 `toolUseResult` 保持为已完成对象；其余情况均原样透传不替换。
+Qoder 的 `PowerShell` 在满足净收益时以纯文本（`stdout:`、`stderr:` 及可选的 `returnCodeInterpretation`）返回，
+并跳过非零退出码（含各退出码别名、嵌套 `process` 与顶层载荷元数据）、`errorMessage`、`staleReadFileStateHint`、后台任务、已落盘、中断、超时、信号终止或报错标记的结果；
+若 `qodercli` 未将 `staleReadFileStateHint` 写入 `PowerShell` 的 `tool_response`，替换该结果时无法保留该宿主侧提示。Qoder 与千问办公均不在
+`PostToolUse` 响应中输出 `suppressOutput`，以免 `qodercli` 和 `qoderclicn` 将 `returnDisplay`
+覆写为 `"[Output suppressed by hook]"`。Claude Code 的 Bash 在
 `stderr` 为空且 `stdout` 非空时直接选择字符串 `stdout`，不限长度，此时信封只有这一个流，命令成功或失败都一样；
-两者都为空时仍按原信封路由。千问办公会在 Shell
+两者都为空时仍按原信封路由。千问办公会直接跳过同时缺少 `stdout` 与 `stderr`（且不含 `process`、`error` 或 `isError`）
+的 Shell 对象而不调用 `tokenless compress`，在 Shell
 调用中透传 `exit_code`，在不存在未识别元数据、中断或图片且具备净收益时，
 按需组合本地 `[stderr]`、`[stdout]` 与 `[exit code: N]` 并以文本字符串替换；其余异常、拒绝或未识别
 Shell 包装保持透传，并为非 Shell 的结构化 MCP 结果保留对象和数组类型。
@@ -113,7 +123,7 @@ OpenClaw、Hermes 与 DeepSeek Harness 已把 PostTool 决策委托给 Core。�
 
 | 类别 | Adapter 默认行为 |
 |------|------------------|
-| 内容读取类，包括 Read/Glob/Grep/LSP/NotebookRead 别名 | 跳过响应压缩 |
+| 内容读取与文件写入/编辑类，包括 Read/Glob/Grep/LSP/NotebookRead 别名及 `Write`/`Edit` | 跳过响应压缩 |
 | Shell/exec | 字符串 65,536 字符、数组保留 128 项、深度 8 |
 | 其他结构化工具 | 字符串 1,048,576 字符、数组保留 65,536 项、深度 32 |
 
@@ -130,7 +140,7 @@ Wrapper（含可选的执行批次参数）。只有完整回执确认成功调�
 以及输出已改变或无法确认时，均保持旁路。三种 Adapter 在回执查询前均为 RTK 输出声明
 `recovery: none`，因此回退仅接受无损候选，不会为这些调用启用 Stash/retrieve 恢复。
 
-Claude Code 需要 2.1.121 或更高版本才能使用 `updatedToolOutput`。版本更旧或无法确定时，响应压缩会关闭，以免重复注入原文。结构化工具输出会保留宿主 Schema，不会转换成文本 TOON；以字符串承载的 JSON 在 TOON 更小时可以使用 TOON。
+Claude Code 需要 2.1.121 或更高版本才能使用 `updatedToolOutput`。版本更旧或无法确定时，响应压缩会关闭，以免重复注入原文。`Write` 与 `Edit` 已从 `PostToolUse` matcher 排除并按 `file_content` 跳过，以保持写入/编辑确认信息完整。结构化工具输出会保留宿主 Schema，不会转换成文本 TOON；以字符串承载的 JSON 在 TOON 更小时可以使用 TOON。含多模态块的 MCP 结果原样透传；对于纯文本 MCP 内容块数组（以及结果对象内的 `content` 数组），Core 生成的裸字符串省略提示会包装为 `{"type": "text", "text": "..."}` 块，仅在序列化结果（以及发生包装时的可见文本）同时减少字符数与估算 Token 数时才应用替换。
 
 对于只含一个文本块的 MCP `browser_snapshot` 结果，Claude Code 适配器会将文本交给 Core。Core 接受压缩后，`updatedToolOutput` 保留 MCP 数组和块元数据，并替换该块中的文本。
 
@@ -172,14 +182,22 @@ $adapter = Join-Path (npm root -g) 'anolisa-tokenless/adapters/tokenless/qwenwor
 `qwenwork` Adapter 面向千问办公 QwenWorkCN，与 Qoder CLI、Qwen Code、QwenPaw 独立。
 已在 QwenWorkCN 1.2.5 的 macOS 本地会话中实测 Bash 输出压缩、完整 MCP 响应替换、
 JSON 转 TOON 输出及 Read 透传。适配器也接受 QwenWorkCN 1.3.2 中观察到的
-macOS 工作区 Shell 契约。Linux VM 执行仍不受支持，Hook 在非 macOS 环境直接透传。
+macOS 工作区 Shell 契约。适配器清单中的 `compatibleVersions` 已声明为
+`1.2.5 || 1.3.2 || 2.6.2`；`anolisa` 与 `lifecycle.py` 的版本告警仍以 `1.2.5` 和
+`1.3.2` 为准。Linux VM 执行仍不受支持，Hook 在非 macOS 环境直接透传。
 
 适配器仅对独立的 `tokenless retrieve <hash>` 命令使用 `PreToolUse`。普通 Shell 命令按原始参数执行。
 `PostToolUse` 将符合条件的完整 Bash 及非 Bash 结果交给公共策略。`mcp_list`、`mcp_get`、`mcp_call`
 仅包含遥测信息的回调保持透传，避免用遥测替换真实内容；完整的 `mcp_call` 响应仍可正常压缩。
 被接受的结果通过 `updatedToolOutput` 替换原文：符合条件的原生 Shell 信封与纯文本槽返回字符串
-（在文本中保留同级输出流与非零退出码，文本槽可使用 TOON 且不把 Shell 包装序列化进输出；被中断、信号终止、图片、报错标记或多模态 Shell 结果保持透传），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型。
+（在文本中保留同级输出流与非零退出码，文本槽可使用 TOON 且不把 Shell 包装序列化进输出；被中断、信号终止、图片、报错标记或多模态 Shell 结果保持透传），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型（对于纯文本内容块数组及结果对象内的 `content` 数组，裸字符串省略提示会包装为 `{"type": "text", "text": "..."}`，前一块末尾无换行时补一个前导换行，且发生包装时还要求可见文本净减少）。千问办公 2.6.2 中观察到的两项宿主限制仅作文档说明：`flash-cli` 会在 `JSON.parse` 前于 64 KiB 处截断 Hook `stdout`（并静默回退为 `{}`），非插件模式的 `UserSettings` / `Profile` Hook 要求 `updatedToolOutput` 为字符串；由于 Hook 输入无法可靠区分这些模式与插件模式下的 `qoderclicn` / `qwencode`，Tokenless 不做全局 64 KiB 截断或无条件转字符串。
 文件内容受保护，不支持的内容原样返回。统计使用独立 Agent ID `qwenwork`。
+
+在 macOS 上，当原生 `Bash` 输出达到 16 KiB（UTF-8）或 2,000 行时，适配器会原样透传且不写入
+压缩记录。适配器合计 `stdout` 和 `stderr`，纯文本结果也适用相同限制。
+由于桌面端 `PostToolUse` 载荷不包含截断标记和完整输出
+文件路径，保留原文可避免丢失宿主显示的 `Full output saved to: …` 路径；较短的原生 `Bash`
+输出和工作区 Shell 结果仍按正常策略压缩。
 
 工作区 Shell 的结果恰好包含一个普通 MCP 文本块时，内容进入文本槽，支持 JSON 转 TOON。
 多个块、混合媒体或带注解的块数组保持透传，其他 MCP 工具保留已有结构化结果处理。
@@ -599,7 +617,12 @@ Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或
 时开启。当裸 `tokenless` 能从 Shell 的 `PATH` 解析时，Marker
 可以提示 Hermes 执行 `tokenless retrieve`；成功的恢复结果不会再次进入压缩。对于不带独立 `error`
 信封字段的失败 Shell 命令，Hermes 会转发 `exit_code`，由 Core 执行大体积
-错误日志压缩并保留关键诊断事实。
+错误日志压缩并保留关键诊断事实。`terminal` 命令退出码非零或超时时，即使 Hermes 标记为 `ok`，
+也按失败处理。
+
+其他 Hermes 工具返回的 JSON 会保持合法，并保留顶层字段，因为 Hermes 需要从中读取
+`bytes_written`、`success` 等值。这类结果不会转换成 TOON 或其他文本形式。Hermes 会用 `todo` 的结果
+恢复待办列表，因此其中的条目不会被省略。失败结果为 JSON 对象时，诊断信息会写入 `additional_context` 字段。
 
 卸载会禁用插件并移除安装时创建的 `plugin.yaml` 和 `__init__.py` 链接。插件目录里的其他文件会保留。
 如果其中一项已被替换，或失效链接指向另一个安装前缀，卸载会在禁用插件前停止。请检查提示中的路径，
@@ -608,6 +631,8 @@ Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或
 ### Qoder
 
 Qoder IDE 和 qodercli 可能缓存 Plugin 配置。启用或升级后应完全重启 IDE。若出现旧 Hook 路径错误，参阅[Qoder Plugin 缓存问题](troubleshooting.md#qoder-plugin-缓存问题)。
+
+对于懒加载 MCP 调用（`tool_name: "mcp_call"`），Qoder 适配器优先从 `mcp_context`（`server_name` 与 `tool_name`）解析真实工具名，缺失时回退到 `tool_input.toolName`（及可选 `serverName`/`server_name`），且对无 `server_name` 的裸工具名统一保留 `mcp__` 命名空间前缀以避免与内建文件/Shell 工具分类冲突、始终留在 `api_response` 路由；仅含遥测字段（`mcp_operation` 与 `mcp_invocation_path`）的 `mcp_list`、`mcp_get`、`mcp_call` 回调直接跳过。含多模态块的 MCP 结果原样透传；纯文本 MCP 内容块数组会将裸字符串省略提示包装为 `{"type": "text", "text": "..."}`（前一块末尾无换行时补一个前导换行），并在满足净收益时直接返回原始 JSON 数组而非转义字符串，其余通用结构化对象仍序列化为 JSON 字符串。
 
 ### Claude Code
 
@@ -702,9 +727,14 @@ Extension 在新的 Qwen Code 会话中加载。重启后执行一次工具调�
 
 ### QwenPaw
 
-该 Adapter 是一个 QwenPaw Plugin：`anolisa adapter enable tokenless qwenpaw` 和自带的安装脚本都会执行
-`qwenpaw plugin install <bundle> --force`，由 QwenPaw 把插件复制到 `<工作目录>/plugins/tokenless/`，
-并把其 `requirements.txt` 安装进 QwenPaw 自己的 Python 环境。该依赖是对应 GitHub Release 中的
+该 Adapter 是一个 QwenPaw Plugin。自带安装脚本及 `make qwenpaw-install` 会先让
+QwenPaw 在隔离的临时工作目录中准备插件，再将其发布到 `<工作目录>/plugins/tokenless/`。
+发布需要 Python 3 和文件系统支持不覆盖已有路径的重命名。独立的
+`anolisa adapter enable tokenless qwenpaw` 命令使用 ANOLISA 内置驱动。驱动会核验自己的
+归属凭据，升级受管插件时会备份原目录。驱动与脚本使用不同的归属标记，后续升级请沿用
+原来的安装方式。
+
+该依赖是对应 GitHub Release 中的
 `anolisa_tokenless` wheel，因此首次安装需要联网。QwenPaw 只在其解释器的包元数据里找不到 `anolisa_tokenless`
 时才运行 pip，所以离线主机可先用 `pip install` 把 wheel 装进 QwenPaw 的 Python 环境；同样的规则意味着已装过的旧版
 wheel 不会被 `plugin install` 升级。因此安装脚本会通过 `qwenpaw` 命令背后的解释器确认 `anolisa_tokenless`
@@ -720,6 +750,23 @@ SDK Wheel；0.7.14 或 0.8.0 等旧版 Wheel 不提供这些 API。工作目录�
 命令。工具分类与其他 Tokenless 宿主适配器一致：`execute_shell_command` 为命令输出（启用 PreTool RTK 改写；非零退出失败时会解析 QwenPaw 失败头并将 `exit_code` 透传进入 Core 的错误分支），显式的文件读取、媒体查看与上下文回溯内置工具（`read_file`、`migration_compat_read_file`、`recall_context`、`recall_history`、`recall_history_python`、`view_image`、`view_video`、`view_audio`）作为文件内容原样透传，`tokenless_retrieve` 跳过 PostTool 压缩，其余所有工具（其他内置工具、MCP 工具、Skill、自定义插件工具以及后续 QwenPaw 版本新增的工具）默认按 API 响应压缩且不启用 PreTool RTK 改写（纯文本与源码在 Core 中仍原样透传）。QwenPaw 自己的工具结果裁剪在 Tokenless 之后运行，且保留结果头部（最近两条工具结果 50000 字节，更早的 3000
 字节，溢出部分写入 `tool_results/`），因此压缩结果末尾的恢复指令只在结果未超出该预算时可见；被省略的内容仍可用
 `tokenless retrieve` 从 Stash 取回。统计记录默认按 QwenPaw 工作区写入 `<workspace>/.tokenless`。可在 QwenPaw 环境中设置绝对路径 `TOKENLESS_DATA_DIR` 覆盖此位置；相对路径会被拒绝。运行 `tokenless stats list --data-dir` 时指向实际使用的目录。
+
+新安装的插件带有 `.tokenless-owner` 归属标记。升级时，安装脚本会将整个旧目录保留在 `<工作目录>/plugins/.anolisa-tokenless-backup.<随机值>/tokenless` 并打印备份位置；用户添加的文件保留在备份中，不会自动复制到新插件。如果三个插件文件已经匹配，目录和额外文件保持不变，此时不会重新安装依赖。旧安装没有标记或目录属于其他插件时，如果文件不同，脚本会保持原目录不变；若明确要替换并保留备份，可在安装命令中设置 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1`。目标为符号链接或普通文件时始终拒绝安装。如果发布失败，脚本会尝试恢复旧目录；若目标路径已被占用而无法恢复，会报告备份位置。卸载前请保存需要的内容。
+
+从 0.9.10 或更早版本升级时，若旧目录没有标记且文件不同，`make setup` 会在安装
+QwenPaw 插件时停止，提示 `ownership is unverified`。请检查目录路径和内容，确认之前
+使用的是 Tokenless 自带脚本后，在 `src/tokenless` 目录下沿用原安装设置，单独重试
+这一步。使用默认安装设置时，执行一次以下命令即可。
+
+```bash
+ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install
+```
+
+记下备份路径，重启 QwenPaw 加载新插件。若之前使用 `anolisa adapter enable tokenless qwenpaw`
+安装，请继续用该命令升级。
+
+冻结打包的 QwenPaw 桌面版本尚未验证；若其把
+依赖安装在临时工作目录中，这些依赖可能随临时目录清理而丢失。
 
 卸载脚本会保留其他作者发布的同名插件。移除 ANOLISA 插件前，脚本会借助 Python 读取
 已安装插件的清单，即使 QwenPaw CLI 不可用也会执行这项检查。如果无法读取清单，脚本会

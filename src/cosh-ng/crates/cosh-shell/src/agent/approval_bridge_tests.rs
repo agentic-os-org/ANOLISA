@@ -2029,6 +2029,48 @@ fn late_allow_verdict_reconciles_the_provisional_staged_entry() {
 }
 
 #[test]
+fn native_shell_replay_keeps_same_numbered_staged_metadata() {
+    let mut state = InlineState {
+        approval_mode: CoshApprovalMode::Trust,
+        ..InlineState::default()
+    };
+    state.agent_run.active = Some(active_run_with_provider("cosh-core"));
+    let mut staged = shell_request(
+        ProviderShellRequestKind::ControlPermission,
+        Some("ctrl-other"),
+        Some("toolu-other"),
+    );
+    staged.redaction_status = Some("ref_only");
+    crate::approval::requests::record_staged_unresolved_request(&mut state, staged);
+    state
+        .control
+        .mark_provider_shell_transcript_seen("run-1", "toolu-staged");
+
+    render_trusted_tool(
+        &mut state,
+        &[streamed_bash_tool_call()],
+        None,
+        AgentRunOrigin::Standard,
+        &mut Vec::new(),
+        &AdapterInstance::QwenCli(QwenCliAdapter::default()),
+    )
+    .expect("render trusted tool");
+
+    let journal = &state.approvals.journal;
+    assert_eq!(journal.len(), 2);
+    assert_eq!(journal[0].id, journal[1].id);
+    assert_eq!(journal[0].execution_path, Some("staged_unresolved"));
+    assert_eq!(journal[0].redaction_status, Some("ref_only"));
+    assert_eq!(
+        journal[1].execution_path,
+        Some("provider_native_shell_tool_execution")
+    );
+    let stored = &state.approvals.requests[0];
+    assert_eq!(stored.execution_path, journal[1].execution_path);
+    assert_eq!(stored.redaction_status, journal[1].redaction_status);
+}
+
+#[test]
 fn executed_but_failed_result_still_journals_the_approval() {
     // A genuinely executed command that failed (nonzero exit) keeps the
     // completed-replay semantics: it was approved and did run. Only the

@@ -9,6 +9,29 @@
 
 ## [未发布]
 
+## [0.5.3] - 2026-12-23
+
+### 变更
+
+- 组件目录中的 agent-memory 更新至 `0.2.18`、AgentSight 更新至 `0.19.0`、
+  os-skills 更新至 `0.9.1`、SkillFS 更新至 `0.7.1`、Tokenless 更新至 `0.9.11`、
+  ws-ckpt 更新至 `0.8.1`。
+
+### 修复
+
+- 即使未检测到 RPM，`anolisa doctor <component>` 也会报告被隔离的记录。
+  `repair` 和 `forget` 优先匹配记录原名，再查找软件包别名。重试命令会保留
+  系统安装时自定义的 `--prefix`（[#14717](https://github.com/agentic-os-org/ANOLISA/pull/14717)）。
+- 仅缺少默认组件时，`anolisa update --check --motd` 不再显示登录提示。
+  有可用更新或需要校准 RPM 状态时，如果检查失败或缺少默认组件，登录提示会
+  引导用户查看完整报告（[#14716](https://github.com/agentic-os-org/ANOLISA/pull/14716)）。
+- `anolisa telemetry status` 和 `anolisa register status` 遵循 `--quiet`，
+  同时保留 JSON 输出。注册状态的 JSON 响应前不再夹杂服务状态信息
+  （[#14712](https://github.com/agentic-os-org/ANOLISA/pull/14712)）。
+- 在 Linux 上初始化遥测时，恢复非 root 组件对已有共享操作日志的写权限。
+  初始化会保留日志内容，并拒绝符号链接和具有多个硬链接的文件
+  （[#14713](https://github.com/agentic-os-org/ANOLISA/pull/14713)）。
+
 ## [0.5.2] - 2026-12-20
 
 ### 升级说明

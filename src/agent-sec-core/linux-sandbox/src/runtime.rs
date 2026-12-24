@@ -216,10 +216,7 @@ pub fn try_run() -> Option<i32> {
                 .launch
                 .validate()
                 .map_err(|e| unsupported(e.to_string()))?;
-            if launch.noexec.len() > 1024 {
-                return Err(unsupported("too many noexec paths"));
-            }
-            for path in launch.noexec.iter().chain(launch.mounts.keys()) {
+            for path in launch.mounts.keys() {
                 asc_sandbox_types::validate_os_path(path)
                     .map_err(|e| unsupported(e.to_string()))?;
             }
@@ -574,6 +571,10 @@ fn prepare(spec: &ExecutionSpec) -> Result<Prepared> {
                     .map(|mount| mount.path.clone()),
             );
         }
+        // One denied ancestor can expand into several visible mount targets.
+        if noexec.len() > 1024 {
+            return Err(unsupported("too many noexec paths"));
+        }
     }
     let program = open_object(&spec.launch.resolved_program, &spec.path_facts)?;
     let cwd = open_object(&spec.launch.cwd, &spec.path_facts)?;
@@ -835,6 +836,9 @@ fn run_outer(
         );
     }
     let layer = crate::landlock::select(landlock)?;
+    if !prepared.noexec.is_empty() {
+        stage_noexec(&prepared.noexec)?;
+    }
     let (mut command, preserved) =
         bwrap_command(spec, status, helper, prepared, bwrap, preflight, layer)?;
     let mut keep: BTreeSet<RawFd> = preserved.iter().map(AsRawFd::as_raw_fd).collect();
@@ -877,8 +881,6 @@ fn bwrap_command(
         "--cap-drop",
         "ALL",
         "--cap-add",
-        "CAP_SYS_ADMIN",
-        "--cap-add",
         "CAP_SETPCAP",
         "--tmpfs",
         "/",
@@ -910,7 +912,6 @@ fn bwrap_command(
         landlock,
         launch: spec.launch.clone(),
         network: spec.permissions.network.mode,
-        noexec: prepared.noexec.clone(),
         mounts: mount_checks(&prepared)?,
     };
     let mut preserved = Vec::new();
@@ -1039,7 +1040,6 @@ struct InnerLaunch {
     landlock: Option<crate::landlock::WriteLayer>,
     launch: asc_sandbox_types::LaunchSpec,
     network: NetworkMode,
-    noexec: Vec<String>,
     mounts: BTreeMap<String, MountCheck>,
 }
 
@@ -1050,6 +1050,7 @@ enum MountCheck {
         device: u64,
         inode: u64,
         readonly: bool,
+        noexec: bool,
     },
     Mask {
         mode: u32,
@@ -1059,10 +1060,18 @@ enum MountCheck {
 
 fn mount_checks(plan: &Prepared) -> Result<BTreeMap<String, MountCheck>> {
     let mut checks = BTreeMap::new();
-    if plan.search_dirs.is_empty() {
+    if plan.noexec.is_empty() && plan.search_dirs.is_empty() {
         return Ok(checks);
     }
     for mount in &plan.mounts {
+        // Bubblewrap can overlay a separate bind (including cwd) on a staged tree.
+        let noexec = plan
+            .noexec
+            .iter()
+            .any(|root| Path::new(&mount.path).starts_with(root));
+        if !noexec && plan.search_dirs.is_empty() {
+            continue;
+        }
         let source = mount.source.metadata()?;
         checks.insert(
             mount.path.clone(),
@@ -1070,8 +1079,12 @@ fn mount_checks(plan: &Prepared) -> Result<BTreeMap<String, MountCheck>> {
                 device: source.dev(),
                 inode: source.ino(),
                 readonly: !mount.write,
+                noexec,
             },
         );
+    }
+    if plan.search_dirs.is_empty() {
+        return Ok(checks);
     }
     for (path, directory) in &plan.hidden {
         checks.insert(
@@ -1120,16 +1133,20 @@ fn verify_installed_mounts(checks: &BTreeMap<String, MountCheck>) -> Result<()> 
         let stat = fs::statx(&file, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)
             .map_err(std::io::Error::from)?;
         let metadata = file.metadata()?;
-        let readonly = fs::fstatvfs(&file)
-            .map_err(std::io::Error::from)?
-            .f_flag
-            .contains(StatVfsMountFlags::RDONLY);
+        let flags = fs::fstatvfs(&file).map_err(std::io::Error::from)?.f_flag;
+        let readonly = flags.contains(StatVfsMountFlags::RDONLY);
         let matches = match check {
             MountCheck::Bind {
                 device,
                 inode,
                 readonly: required,
-            } => metadata.dev() == *device && metadata.ino() == *inode && (!required || readonly),
+                noexec,
+            } => {
+                metadata.dev() == *device
+                    && metadata.ino() == *inode
+                    && (!required || readonly)
+                    && (!noexec || flags.contains(StatVfsMountFlags::NOEXEC))
+            }
             MountCheck::Mask { mode, directory } => {
                 readonly
                     && metadata.mode() & 0o7777 == *mode
@@ -1174,17 +1191,6 @@ fn sealed_spec(spec: &InnerLaunch) -> Result<File> {
 fn run_inner(spec: &InnerLaunch, status: &mut File) -> Result<i32> {
     validate_stdio()?;
     set_cloexec(status.as_raw_fd(), true)?;
-    // Bubblewrap's devpts setup can enter a second user namespace. Clone the
-    // mount namespace so our retained CAP_SYS_ADMIN owns the noexec changes.
-    if !spec.noexec.is_empty() && unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-        return Err(unsupported(format!(
-            "cannot create noexec mount namespace: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    for path in &spec.noexec {
-        install_noexec(path)?;
-    }
     // Setup capabilities are removed before any target-controlled environment,
     // argument, dynamic loader, or executable can run.
     drop_capabilities()?;
@@ -1261,8 +1267,59 @@ struct MountAttr {
     userns_fd: u64,
 }
 
-fn install_noexec(path: &str) -> Result<()> {
-    let path = CString::new(path).map_err(|e| unsupported(e.to_string()))?;
+// AppArmor can deny CAP_SYS_ADMIN to every bubblewrap child. Stage recursive
+// noexec binds in our own private namespace before bubblewrap takes its view.
+fn stage_noexec(paths: &[String]) -> Result<()> {
+    use rustix::mount::{MountPropagationFlags, mount_change};
+
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+        return Err(unsupported(format!(
+            "cannot create noexec staging namespace: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // Preserve the caller's numeric identity for bubblewrap's own user mapping.
+    std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))
+        .map_err(|e| unsupported(format!("cannot map noexec namespace UID: {e}")))?;
+    std::fs::write("/proc/self/setgroups", "deny")
+        .map_err(|e| unsupported(format!("cannot disable setgroups in noexec namespace: {e}")))?;
+    std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))
+        .map_err(|e| unsupported(format!("cannot map noexec namespace GID: {e}")))?;
+    mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .map_err(std::io::Error::from)?;
+    for path in paths {
+        install_noexec(path)
+            .map_err(|e| unsupported(format!("cannot stage noexec at {path}: {e}")))?;
+    }
+    Ok(())
+}
+
+fn install_noexec(path: &str) -> std::io::Result<()> {
+    use rustix::fs::{self, Mode, OFlags, ResolveFlags};
+    use rustix::mount::{MoveMountFlags, OpenTreeFlags, move_mount, open_tree};
+
+    // Reopen in this namespace. Clone and cover the same pinned object so a
+    // rename cannot redirect the mount onto a different file or directory.
+    let target = fs::openat2(
+        fs::CWD,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let tree = open_tree(
+        &target,
+        "",
+        OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_EMPTY_PATH
+            | OpenTreeFlags::AT_RECURSIVE,
+    )?;
     let attr = MountAttr {
         set: MOUNT_ATTR_NOEXEC,
         clear: 0,
@@ -1272,19 +1329,23 @@ fn install_noexec(path: &str) -> Result<()> {
     let result = unsafe {
         libc::syscall(
             libc::SYS_mount_setattr,
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            AT_RECURSIVE,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            AT_RECURSIVE | libc::AT_EMPTY_PATH as libc::c_uint,
             &attr as *const MountAttr,
             std::mem::size_of::<MountAttr>(),
         )
     };
     if result != 0 {
-        return Err(unsupported(format!(
-            "cannot install recursive noexec: {}",
-            std::io::Error::last_os_error()
-        )));
+        return Err(std::io::Error::last_os_error());
     }
+    move_mount(
+        &tree,
+        "",
+        &target,
+        "",
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+    )?;
     Ok(())
 }
 
@@ -1741,6 +1802,34 @@ mod tests {
     }
 
     #[test]
+    fn noexec_is_verified_without_granting_sys_admin_to_the_inner_helper() {
+        let (dir, mut spec) = fixture();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        spec.path_facts.push(fact(&data));
+        spec.permissions
+            .execution
+            .deny_paths
+            .push(data.to_str().unwrap().into());
+        let (command, files) = bwrap_command(
+            &spec,
+            &tempfile::tempfile().unwrap(),
+            tempfile::tempfile().unwrap(),
+            prepare(&spec).unwrap(),
+            "bwrap",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!command.get_args().any(|arg| arg == "CAP_SYS_ADMIN"));
+        let inner: InnerLaunch = serde_json::from_reader(files.last().unwrap()).unwrap();
+        assert!(matches!(
+            inner.mounts.get(data.to_str().unwrap()),
+            Some(MountCheck::Bind { noexec: true, .. })
+        ));
+    }
+
+    #[test]
     fn preflight_uses_readonly_binds_even_for_a_writable_root() {
         let (_dir, mut spec) = fixture();
         spec.permissions.filesystem.rules.push(
@@ -1977,6 +2066,28 @@ mod tests {
             prepare(&spec).is_err(),
             "independent deny must still reject hardlink aliases"
         );
+    }
+
+    #[test]
+    fn noexec_limit_counts_restored_subtrees_before_staging() {
+        let (dir, mut spec) = fixture();
+        let parent = dir.path().join("sessions");
+        std::fs::create_dir(&parent).unwrap();
+        deny(&mut spec, &parent, "read");
+        let rule = spec.permissions.filesystem.rules.last_mut().unwrap();
+        for name in ["first", "second"] {
+            let child = parent.join(name);
+            std::fs::create_dir(&child).unwrap();
+            spec.path_facts.push(fact(&child));
+            rule.excluded_paths.push(child.to_str().unwrap().into());
+        }
+        let path = parent.to_str().unwrap().to_owned();
+        spec.permissions.execution.deny_paths = vec![path.clone(); 512];
+        assert_eq!(prepare(&spec).unwrap().noexec.len(), 1024);
+        spec.permissions.execution.deny_paths.push(path);
+        spec.validate().unwrap();
+        let error = prepare(&spec).unwrap_err();
+        assert!(error.to_string().contains("too many noexec paths"));
     }
 
     #[test]

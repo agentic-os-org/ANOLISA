@@ -3,14 +3,18 @@
 #[path = "support/daemon.rs"]
 mod support;
 
+#[path = "daemon_transport/recovery.rs"]
+mod recovery;
+#[path = "daemon_transport/wire.rs"]
+mod wire;
+
 use aw_provider::VERSION;
-use aw_provider_sec_core::{
-    daemon_client::{
-        build_request, decode_response, DaemonError, DaemonRequest, ErrorResponse, SuccessResponse,
-        COMPATIBILITY_VERSION_V1, TRACE_CARRIER_VERSION_V1,
-    },
-    run_with_transport, Transport,
+#[cfg(feature = "testing")]
+use aw_provider_sec_core::daemon_client::{
+    DaemonError, DaemonRequest, ErrorResponse, SuccessResponse, COMPATIBILITY_VERSION_V1,
+    TRACE_CARRIER_VERSION_V1,
 };
+use aw_provider_sec_core::{run_with_transport, Transport};
 use serde_json::{json, Value};
 #[cfg(feature = "testing")]
 use std::io::{BufRead, BufReader, Write};
@@ -34,63 +38,6 @@ use support::{
     scan_tool_output_pii_request, scan_user_pii_request,
 };
 use support::{scan_code_request, temp_dir};
-
-#[test]
-fn daemon_request_wire_contract_forbids_client_request_id_and_requires_v1_carriers() {
-    let trace_ctx = json!({
-        "agent_name": "qoder",
-        "session_id": "sess-1",
-        "run_id": "run-1",
-        "tool_call_id": "call-1",
-        "trace_id": "legacy-trace-1",
-        "invocation_label": "hook-1"
-    });
-    let req = build_request("action.code_scan", json!({"code": "print(1)"}), &trace_ctx)
-        .expect("build request");
-    let wire: Value = serde_json::to_value(&req).expect("serialize");
-    assert!(
-        wire.get("requestId").is_none(),
-        "DaemonRequest must not include client requestId"
-    );
-    assert_eq!(wire["method"], "action.code_scan");
-    assert_eq!(wire["traceContext"]["version"], TRACE_CARRIER_VERSION_V1);
-    assert!(wire["traceContext"]["baggage"]
-        .as_str()
-        .unwrap()
-        .contains("agentsec.agent.name=qoder"));
-    assert_eq!(wire["compatibility"]["version"], COMPATIBILITY_VERSION_V1);
-    assert_eq!(wire["compatibility"]["traceId"], "legacy-trace-1");
-
-    // Strict deserialization rejects client requestId or any unknown field.
-    let with_request_id = json!({
-        "requestId": "client-123",
-        "method": "action.code_scan",
-        "params": {}
-    });
-    assert!(
-        serde_json::from_value::<DaemonRequest>(with_request_id).is_err(),
-        "DaemonRequest must reject unknown field requestId"
-    );
-
-    // decode_response accepts any non-empty server-generated requestId.
-    let ok_bytes = serde_json::to_vec(&SuccessResponse {
-        request_id: "daemon-uuid-999".to_owned(),
-        result: json!({"ok": true, "verdict": "pass"}),
-    })
-    .unwrap();
-    let decoded = decode_response(&ok_bytes).expect("decode server response");
-    assert_eq!(decoded["verdict"], "pass");
-
-    let err_bytes = serde_json::to_vec(&ErrorResponse {
-        request_id: "daemon-uuid-err".to_owned(),
-        error: DaemonError {
-            code: "SCAN_FAILED".to_owned(),
-            message: "backend error".to_owned(),
-        },
-    })
-    .unwrap();
-    assert_eq!(decode_response(&err_bytes), Err("daemon_failed"));
-}
 
 #[test]
 fn daemon_only_describe_omits_check_skill_until_cli_is_supplied() {
@@ -293,6 +240,7 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         let stop = Arc::clone(&stop);
         let connections = Arc::clone(&connections);
         let recorded = Arc::clone(&recorded);
+        let socket = sock.clone();
         let mode = Arc::clone(&mode);
         move || {
             while !stop.load(Ordering::Acquire) {
@@ -375,10 +323,16 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                         }
                         "action.pii_scan" => {
                             let text = req.params["text"].as_str().unwrap();
-                            let risky = text.contains("SENSITIVE");
+                            let verdict = if text.contains("SENSITIVE") {
+                                "deny"
+                            } else if text.contains("EMAIL") {
+                                "warn"
+                            } else {
+                                "pass"
+                            };
                             let mut report = json!({
                                 "ok": true,
-                                "verdict": if risky { "deny" } else { "pass" },
+                                "verdict": verdict,
                                 "summary": {
                                     "source": req.params["source"],
                                     "ruleset_id": "fixture-v2",
@@ -387,8 +341,9 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                                 }
                             });
                             if redact {
-                                report["redacted_text"] =
-                                    json!(text.replace("SENSITIVE", "[MASKED]"));
+                                report["redacted_text"] = json!(text
+                                    .replace("SENSITIVE", "[MASKED]")
+                                    .replace("EMAIL", "[MASKED]"));
                                 if current_mode == "omitted" {
                                     report["summary"]["redacted_text_omitted"] = json!(true);
                                 }
@@ -409,7 +364,16 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                     })
                     .unwrap()
                 };
-                writeln!(stream, "{resp}").unwrap();
+                if current_mode == "restart-between-scans" {
+                    // Hide the listener before the reply can trigger the next scan.
+                    let hidden = socket.with_extension("offline");
+                    fs::rename(&socket, &hidden).unwrap();
+                    writeln!(stream, "{resp}").unwrap();
+                    thread::sleep(Duration::from_millis(120));
+                    fs::rename(hidden, &socket).unwrap();
+                } else {
+                    writeln!(stream, "{resp}").unwrap();
+                }
             }
         }
     });
@@ -507,6 +471,19 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         request["event"]["tool"]["result"] = json!(text);
         support::bind_req(request)
     };
+    for (text, expected) in [
+        ("EMAIL", json!({"type":"observe","reason_code":"pii_pass"})),
+        (
+            "EMAIL SENSITIVE",
+            json!({"type":"replace_result","reason_code":"pii_risk","text":"[MASKED] [MASKED]"}),
+        ),
+    ] {
+        let mut request = mask_request(text);
+        request.as_object_mut().unwrap().remove("input_digest");
+        request["config"]["pii"]["min_severity"] = json!("deny");
+        let reply = invoke_binary_daemon(&sock, &support::bind_req(request));
+        assert_eq!(reply["effects"][0], expected);
+    }
     recorded.lock().unwrap().clear();
     let pass = invoke_binary_daemon(&sock, &mask_request("public"));
     assert_eq!(
@@ -518,7 +495,17 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     assert_eq!(calls[0].params["redactOutput"], false);
 
     let mask = mask_request("contact SENSITIVE for delivery");
-    let result = invoke_binary_daemon(&sock, &mask);
+    // Publish the same listener after a short outage. The normal masking
+    // sequence below must still run exactly once without --wait-for-backend.
+    let hidden = dir.join("hidden.sock");
+    fs::rename(&sock, &hidden).unwrap();
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(60));
+            fs::rename(&hidden, &sock).unwrap();
+        });
+        invoke_binary_daemon(&sock, &mask)
+    });
     assert_eq!(
         result["effects"],
         json!([{"type":"replace_result","reason_code":"pii_risk",
@@ -555,7 +542,10 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         ("drop-redaction", "daemon_transport_error"),
     ] {
         *mode.lock().unwrap() = case.into();
+        let before = connections.load(Ordering::Relaxed);
         let reply = invoke_binary_daemon(&sock, &mask);
+        // Even on EOF after the request, send the redaction only once.
+        assert_eq!(connections.load(Ordering::Relaxed), before + 3);
         assert_eq!(reply["error_code"], error);
         assert!(reply.get("effects").is_none());
     }
@@ -586,64 +576,20 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         count_before_timeout + 1
     );
 
+    // Two 120 ms outages exhaust the shared 200 ms allowance. The value
+    // scan must not follow the serialized result and field name scans.
+    *mode.lock().unwrap() = "restart-between-scans".into();
+    recorded.lock().unwrap().clear();
+    let mut public = scan_tool_output_pii_request("public", 2000);
+    public.as_object_mut().unwrap().remove("input_digest");
+    public["event"]["tool"]["result"] = json!({"stdout":"public"});
+    let reply = invoke_binary_daemon(&sock, &support::bind_req(public));
+    assert_eq!(reply["error_code"], "daemon_transport_error", "{reply}");
+    let calls = std::mem::take(&mut *recorded.lock().unwrap());
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].params["text"], "stdout");
+
     stop.store(true, Ordering::Release);
     srv.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn daemon_client_enforces_independent_business_and_context_frame_budgets() {
-    use aw_provider_sec_core::daemon_client::{build_request, encode_bounded_request};
-
-    // Envelope overhead (`{"method":"action.code_scan","params":` + `}` + LF) pushes a
-    // 4 MiB - 20 byte params object over MAX_BUSINESS_BYTES (4 MiB) even though total
-    // length stays well below MAX_REQUEST_FRAME_BYTES (4 MiB + 32 KiB).
-    let max_business = 4 * 1024 * 1024;
-    let params = json!({"code": "a".repeat(max_business - 20)});
-    assert!(serde_json::to_vec(&params).unwrap().len() <= max_business);
-    let req = build_request("action.code_scan", params, &json!({})).unwrap();
-    assert_eq!(
-        encode_bounded_request(&req).unwrap_err(),
-        "daemon_frame_limit"
-    );
-
-    // Context budget (`traceContext` + `compatibility` <= 32 KiB) is checked together, not individually.
-    let max_ctx = 32 * 1024;
-    let big_trace = json!({
-        "traceparent": "x".repeat(max_ctx - 512),
-        "trace_id": "y".repeat(600),
-    });
-    let err = build_request("action.code_scan", json!({"code": "ok"}), &big_trace)
-        .and_then(|r| encode_bounded_request(&r))
-        .unwrap_err();
-    assert_eq!(err, "daemon_frame_limit");
-}
-
-#[test]
-fn daemon_client_rejects_unsupported_and_intent_methods() {
-    use aw_provider_sec_core::daemon_client::{
-        build_request, encode_bounded_request, DaemonRequest,
-    };
-
-    for method in [
-        "intent.propose",
-        "intent.propose_command",
-        "daemon.health",
-        "",
-    ] {
-        assert_eq!(
-            build_request(method, json!({"text": "x"}), &json!({})).unwrap_err(),
-            "invalid_daemon_request"
-        );
-        let crafted = DaemonRequest {
-            method: method.to_owned(),
-            params: json!({"text": "x"}),
-            trace_context: None,
-            compatibility: None,
-        };
-        assert_eq!(
-            encode_bounded_request(&crafted).unwrap_err(),
-            "invalid_daemon_request"
-        );
-    }
 }

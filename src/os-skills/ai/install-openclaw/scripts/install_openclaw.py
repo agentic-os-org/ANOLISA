@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -208,11 +209,20 @@ def validate_existing_extra_dirs(config: dict, source: str) -> None:
 
     ``extra_skill_dirs`` reads a malformed value as no directories, so a merge
     would drop the valid paths next to the bad entry. A null value holds no
-    paths. Parent sections of the wrong type are not checked here.
+    paths. Refuse to replace a non-object parent while appending paths.
     """
-    skills = config.get("skills")
-    load = skills.get("load") if isinstance(skills, dict) else None
-    directories = load.get("extraDirs") if isinstance(load, dict) else None
+    section = config
+    for key, field in (("skills", "skills"), ("load", "skills.load")):
+        section = section.get(key)
+        if section is None:
+            return
+        if not isinstance(section, dict):
+            raise SystemExit(
+                f'Invalid OpenClaw config in {source}: "{field}" must be a JSON '
+                f"object, found {describe_json_shape(section)}. "
+                "Fix the value, then rerun the installer."
+            )
+    directories = section.get("extraDirs")
     if directories is None:
         return
     if not isinstance(directories, list):
@@ -242,7 +252,7 @@ def find_dropped_provider_model_refs(existing, config, merged):
     A ref is reported only when its provider is configured in this run, the
     model was listed under that provider in the existing config, it is no
     longer listed in the merged config, and the ref is still present in
-    ``agents.defaults.models``. Malformed nested values are ignored.
+    the model catalog or default fallback list. Ignore malformed values.
     """
 
     def providers(value):
@@ -267,13 +277,18 @@ def find_dropped_provider_model_refs(existing, config, merged):
                 result.add(model_id)
         return result
 
-    agent_models = {}
+    agent_models = set()
     if isinstance(merged, dict):
         agents = merged.get("agents")
         defaults = agents.get("defaults") if isinstance(agents, dict) else None
         models = defaults.get("models") if isinstance(defaults, dict) else None
         if isinstance(models, dict):
-            agent_models = models
+            agent_models.update(models)
+        selection = defaults.get("model") if isinstance(defaults, dict) else None
+        if isinstance(selection, dict):
+            fallbacks = selection.get("fallbacks")
+            if isinstance(fallbacks, list):
+                agent_models.update(ref for ref in fallbacks if isinstance(ref, str))
 
     existing_providers = providers(existing)
     merged_providers = providers(merged)
@@ -467,6 +482,42 @@ def resolve_api_key(args, plan):
     )
 
 
+_FORBIDDEN_HOST_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
+
+
+def _is_invalid_ipv4_host(host):
+    """Tell whether Node's URL parser would reject a decoded host as a bad IPv4 address.
+
+    A host whose last label is a number is always read as IPv4 there. Short,
+    octal and hexadecimal forms such as 127.1 are valid.
+    """
+    labels = host.lower().split(".")
+    if len(labels) > 1 and not labels[-1]:
+        labels.pop()
+    if not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]):
+        return False
+    if len(labels) > 4:
+        return True
+    numbers = []
+    for label in labels:
+        # Leading zeros mean octal. Ten decimal digits already exceed any address.
+        match = re.fullmatch(r"0x([0-9a-f]*)|0([0-7]*)|([1-9][0-9]{0,9})", label)
+        if not match:
+            return True
+        hexadecimal, octal, decimal = match.groups()
+        if decimal:
+            numbers.append(int(decimal))
+        elif octal is not None:
+            numbers.append(int(octal or "0", 8))
+        else:
+            numbers.append(int(hexadecimal or "0", 16))
+    # The last number fills every byte that the earlier ones leave open.
+    return (
+        any(number > 255 for number in numbers[:-1])
+        or numbers[-1] >= 256 ** (5 - len(numbers))
+    )
+
+
 def validate_base_url(value, flag="--base-url"):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty http:// or https:// URL, got {value!r}.")
@@ -493,6 +544,11 @@ def validate_base_url(value, flag="--base-url"):
         raise SystemExit(
             f"Invalid value for {flag}: base URL {display_url!r} must use http:// or https:// with a non-empty host."
         )
+    if "\\" in parsed.netloc:
+        raise SystemExit(
+            f"Invalid value for {flag}: could not parse URL {display_url!r} (backslash in URL authority). "
+            "Pass a valid http:// or https:// endpoint URL."
+        )
     userinfo, _, hostport = parsed.netloc.rpartition("@")
     if "[" in userinfo or "]" in userinfo:
         raise SystemExit(
@@ -510,6 +566,11 @@ def validate_base_url(value, flag="--base-url"):
         if not bracket_host or "[" in bracket_host or "[" in rest or "]" in rest or (rest and not rest.startswith(":")):
             raise SystemExit(
                 f"Invalid value for {flag}: could not parse URL {display_url!r} (malformed bracketed host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            )
+        if "%" in bracket_host:
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (IPv6 zone identifier is not allowed). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
         try:
@@ -535,6 +596,25 @@ def validate_base_url(value, flag="--base-url"):
         raise SystemExit(
             f"Invalid value for {flag}: base URL {display_url!r} must use http:// or https:// with a non-empty host."
         )
+    if not hostport.startswith("["):
+        try:
+            decoded_host = urllib.parse.unquote(hostname, errors="strict")
+        except UnicodeDecodeError as exc:
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (invalid percent-encoding in host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            ) from exc
+        if _FORBIDDEN_HOST_CHAR.search(decoded_host):
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (forbidden character in host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            )
+        if _is_invalid_ipv4_host(decoded_host):
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {display_url!r} "
+                "(invalid IPv4 address in host; check each number, and put a colon before the port). "
+                "Pass a valid http:// or https:// endpoint URL."
+            )
     try:
         _ = parsed.port
     except ValueError as exc:
@@ -556,6 +636,47 @@ def resolve_base_url(args, plan, region):
             f"Supported regions: {supported}. Use --base-url to override if needed."
         )
     return base_urls[region]
+
+
+def harden_output_streams():
+    """Keep diagnostics printable when the caller's stdout/stderr is not UTF-8.
+
+    A non-UTF-8 stdout (PYTHONIOENCODING=ascii, or LC_ALL=C without
+    PYTHONUTF8 on older hosts) turned any non-ASCII path in the progress
+    output into an uncaught UnicodeEncodeError -- after the config had
+    already been merged and written. The sibling guide scripts degrade the
+    same way with backslashreplace.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            continue
+
+
+def validate_provider_api(value, flag="--provider-api"):
+    """Reject empty, whitespace-only, or control-character provider API values.
+
+    A typo such as "anthropic" silently disabled the model pre-flight check
+    while the empty value was written to models.providers.<id>.api.
+    """
+    if not isinstance(value, str):
+        raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
+    normalized = value.strip()
+    if not normalized:
+        raise SystemExit(
+            f"Invalid value for {flag}: provider API must not be empty or whitespace-only. "
+            f"Pass 'anthropic-messages' (default) or 'openai-completions'."
+        )
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+        raise SystemExit(
+            f"Invalid value for {flag}: provider API {normalized!r} must not contain "
+            "control characters."
+        )
+    return normalized
 
 
 def validate_api_key_for_billing(billing, api_key, plan):
@@ -611,20 +732,58 @@ def build_model(model_id, args):
     return model
 
 
+def validate_dingtalk_policy(value, flag):
+    """Reject empty, whitespace-only, or control-character DingTalk values.
+
+    These land verbatim in channels.dingtalk; an empty policy or a control
+    character in the message type is not something OpenClaw can interpret,
+    and an empty dm/group policy silently disables the channel's routing.
+    """
+    if not isinstance(value, str):
+        raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
+    normalized = value.strip()
+    if not normalized:
+        raise SystemExit(
+            f"Invalid value for {flag}: must not be empty or whitespace-only. "
+            "Pass a plain value such as 'open' (dm/group policy) or 'markdown' (message type)."
+        )
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+        raise SystemExit(
+            f"Invalid value for {flag}: {normalized!r} must not contain control characters."
+        )
+    return normalized
+
+
+def clean_dingtalk_credential(value, flag):
+    """Trim a DingTalk credential; reject whitespace-only or control-character input.
+
+    The value is never echoed, since it may be the client secret.
+    """
+    normalized = value.strip()
+    if not normalized:
+        raise SystemExit(f"Invalid value for {flag}: must not be empty or whitespace-only.")
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+        raise SystemExit(f"Invalid value for {flag}: must not contain control characters.")
+    return normalized
+
+
 def build_dingtalk_channel(args):
+    client_id = clean_dingtalk_credential(args.dingtalk_client_id, "--dingtalk-client-id")
+    robot_code = args.dingtalk_robot_code.strip()
     return {
         "enabled": True,
-        "clientId": args.dingtalk_client_id,
-        "clientSecret": args.dingtalk_client_secret,
-        "robotCode": args.dingtalk_robot_code or args.dingtalk_client_id,
-        "dmPolicy": args.dingtalk_dm_policy,
-        "groupPolicy": args.dingtalk_group_policy,
-        "messageType": args.dingtalk_message_type,
+        "clientId": client_id,
+        "clientSecret": clean_dingtalk_credential(args.dingtalk_client_secret, "--dingtalk-client-secret"),
+        "robotCode": clean_dingtalk_credential(robot_code, "--dingtalk-robot-code") if robot_code else client_id,
+        "dmPolicy": validate_dingtalk_policy(args.dingtalk_dm_policy, "--dingtalk-dm-policy"),
+        "groupPolicy": validate_dingtalk_policy(args.dingtalk_group_policy, "--dingtalk-group-policy"),
+        "messageType": validate_dingtalk_policy(args.dingtalk_message_type, "--dingtalk-message-type"),
     }
 
 
 def build_config(args):
     billing = normalize_billing(args.billing)
+    provider_api = validate_provider_api(args.provider_api)
     region = normalize_region(args.region)
     plan = BILLING_PLANS[billing]
     provider_id = validate_provider_id(plan["provider_id"] if args.provider_id is None or args.provider_id == "" else args.provider_id)
@@ -647,7 +806,7 @@ def build_config(args):
                 provider_id: {
                     "baseUrl": base_url,
                     "apiKey": api_key,
-                    "api": args.provider_api,
+                    "api": provider_api,
                     "models": [build_model(model, args) for model in model_refs],
                 },
             },
@@ -712,7 +871,7 @@ def build_config(args):
         "region": region,
         "provider_id": provider_id,
         "base_url": base_url,
-        "api": args.provider_api,
+        "api": provider_api,
         "primary_model": primary_ref,
         "model_id": model_id,
         "api_key": api_key,
@@ -1016,14 +1175,29 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
     existing = {}
     raw_existing = None
     try:
-        raw_existing = config_path.read_bytes()
+        config_stat = config_path.stat()
     except FileNotFoundError:
-        raw_existing = None
+        config_stat = None
     except OSError as exc:
         raise SystemExit(
             f"Cannot read OpenClaw config {config_path}: {exc}. "
             "Fix the path or permissions, then rerun the installer."
         ) from exc
+    if config_stat is not None and not stat.S_ISREG(config_stat.st_mode):
+        raise SystemExit(
+            f"Cannot read OpenClaw config {config_path}: not a regular file. "
+            "Fix the path or permissions, then rerun the installer."
+        )
+    if config_stat is not None:
+        try:
+            raw_existing = config_path.read_bytes()
+        except FileNotFoundError:
+            raw_existing = None
+        except OSError as exc:
+            raise SystemExit(
+                f"Cannot read OpenClaw config {config_path}: {exc}. "
+                "Fix the path or permissions, then rerun the installer."
+            ) from exc
 
     if raw_existing is not None:
         try:
@@ -1127,7 +1301,7 @@ def apply_config(config, config_path, *, dry_run=False):
         print(
             "  [WARN] Provider model definitions not listed in this run: "
             + ", ".join(dropped_refs)
-            + ". Their agents.defaults.models entries were left unchanged; "
+            + ". Their agent references were left unchanged; "
             "re-run with --extra-model <model-id> to list them again if "
             "still desired."
         )
@@ -1179,6 +1353,16 @@ def resolved_config_path(args):
     expanded = expand_config_path(validate_config_path(args.config))
     if "\x00" in os.fspath(expanded):
         raise SystemExit("Invalid --config path: expanded path must not contain NUL bytes.")
+    try:
+        config_stat = expanded.stat()
+    except OSError:
+        pass
+    else:
+        if not stat.S_ISREG(config_stat.st_mode):
+            raise SystemExit(
+                f"Cannot read OpenClaw config {expanded}: not a regular file. "
+                "Fix the path or permissions, then rerun the installer."
+            )
     return expanded
 
 
@@ -2259,13 +2443,25 @@ def print_summary(metadata, args):
     if config_path != default_path or (inherited_path and inherited_path != config_path):
         prefix = f"{CONFIG_ENV_VAR}={shlex.quote(config_path)} "
 
+    # The gateway was just installed on the selected port, so copied
+    # gateway checks must not inherit a stale endpoint from the shell:
+    # pin the port and drop any URL override, mirroring
+    # gateway_check_env(). With --skip-gateway the existing endpoint
+    # stays in charge, so leave those commands untouched.
+    gateway_prefix = prefix
+    if not args.skip_gateway:
+        gateway_prefix += (
+            f"env -u OPENCLAW_GATEWAY_URL "
+            f"OPENCLAW_GATEWAY_PORT={args.gateway_port} "
+        )
+
     print("\nUseful checks:")
     if prefix:
         print("  # POSIX shell examples using the selected config.")
     print(f"  {prefix}openclaw models list")
-    print(f'  {prefix}openclaw agent --message "hello" --agent main')
-    print(f"  {prefix}openclaw gateway health")
-    print(f"  {prefix}openclaw status")
+    print(f'  {gateway_prefix}openclaw agent --message "hello" --agent main')
+    print(f"  {gateway_prefix}openclaw gateway health")
+    print(f"  {gateway_prefix}openclaw status")
     print("  # If agent output says EMBEDDED FALLBACK, rerun the installer or fix gateway.")
     print("\nFirst real task tip:")
     print(f"  {prefix}openclaw onboard --skip-bootstrap")
@@ -2278,7 +2474,7 @@ def print_summary(metadata, args):
         "under the OpenClaw workspace."
     )
     if args.dingtalk_client_id and args.dingtalk_client_secret:
-        print(f"  {prefix}openclaw channels status --probe")
+        print(f"  {gateway_prefix}openclaw channels status --probe")
 
 
 def parse_args():
@@ -2417,6 +2613,7 @@ def parse_args():
 
 
 def main():
+    harden_output_streams()
     args = parse_args()
     config_path = resolved_config_path(args)
 

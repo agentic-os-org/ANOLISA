@@ -53,7 +53,7 @@ print(f'directory = "{dest}"')
 """
 
 
-def spec_with_third_provider(
+def spec_with_extra_provider(
     base_text: str,
     *,
     include_macro: bool = True,
@@ -129,6 +129,27 @@ class RpmSourceFixture(unittest.TestCase):
         path.chmod(mode)
         return path
 
+    def _write_provider(self, directory: str, role: str, version: str, toolchain: str) -> None:
+        files = {
+            "Cargo.toml": (
+                f'[package]\nname = "aw-provider-{role}"\nversion = "{version}"\nedition = "2021"\n'
+            ),
+            "Cargo.lock": (
+                f'version = 4\n\n[[package]]\nname = "aw-provider-{role}"\nversion = "{version}"\n'
+            ),
+            "rust-toolchain.toml": toolchain,
+            "Makefile": "include packaging/build.mk packaging/install.mk\n",
+            "packaging/build.mk": "build:\n\tcargo build --locked\n",
+            "packaging/install.mk": "install:\n",
+            "capabilities.json": json.dumps({"version": version}),
+            "examples/aw.yaml": "version: 1\n",
+            "README.md": "# Provider fixture\n",
+            "README_zh.md": "# Provider fixture\n",
+            "src/main.rs": "fn main() {}\n",
+        }
+        for name, content in files.items():
+            self._write(f"providers/{directory}/{name}", content)
+
     def _populate_repo(self, version: str, *, include_spec: bool = True) -> None:
         self._write("LICENSE", "Apache-2.0 fixture\n")
         self._write("NOTICE", "ANOLISA AW notice fixture\n")
@@ -149,16 +170,12 @@ class RpmSourceFixture(unittest.TestCase):
                 "src/aw/packaging/rpm/aw.spec.in",
                 SPEC_TEMPLATE.read_text(encoding="utf-8"),
             )
-        for directory, pkg_name in (
-            ("agent-sec-core", "aw-provider-sec-core"),
-            ("tokenless", "aw-provider-tokenless"),
+        for directory, role in (
+            ("agent-sec-core", "sec-core"),
+            ("tokenless", "tokenless"),
+            ("ws-ckpt", "ws-ckpt"),
         ):
-            self._write(f"providers/{directory}/rust-toolchain.toml", toolchain)
-            self._write(
-                f"providers/{directory}/Cargo.toml",
-                f'[package]\nname = "{pkg_name}"\nversion = "{version}"\nedition = "2021"\n',
-            )
-            self._write(f"providers/{directory}/examples/aw.yaml", "version: 1\n")
+            self._write_provider(directory, role, version, toolchain)
         for kind, component, directory in sdk_candidate.SDK_PACKAGES:
             if kind == "npm":
                 self._write(
@@ -215,6 +232,20 @@ class RpmSourceFixture(unittest.TestCase):
 
 
 class RpmSourceStagingTests(RpmSourceFixture):
+    def assert_ws_ckpt_source_members(self, archive: tarfile.TarFile) -> None:
+        prefix = "aw-0.2.4/providers/ws-ckpt"
+        required = {
+            f"{prefix}/{name}"
+            for name in (
+                "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile",
+                "packaging/build.mk", "packaging/install.mk", "capabilities.json",
+                "examples/aw.yaml", "README.md", "README_zh.md", "src/main.rs",
+            )
+        }
+        files = {member.name for member in archive.getmembers() if member.isfile()}
+        missing = required - files
+        self.assertFalse(missing, f"missing Source0 files: {sorted(missing)}")
+
     def test_tagged_release_records_tag_and_is_bit_reproducible(self) -> None:
         head = self._git("rev-parse", "HEAD")
         self._git("tag", "-a", "aw/v0.2.4", "-m", "AW 0.2.4")
@@ -251,6 +282,7 @@ class RpmSourceStagingTests(RpmSourceFixture):
             self.assertIn("aw-0.2.4/LICENSE", names)
             self.assertIn("aw-0.2.4/NOTICE", names)
             self.assertIn("aw-0.2.4/source.json", names)
+            self.assert_ws_ckpt_source_members(archive)
             self.assertIn("aw-0.2.4/sdk/sdk-candidate.json", names)
             self.assertFalse(any(name.startswith("aw-0.2.4/vendor") for name in names))
             self.assertFalse(any(name.startswith("aw-0.2.4/.cargo") for name in names))
@@ -273,19 +305,42 @@ class RpmSourceStagingTests(RpmSourceFixture):
         self.assertIn("Version:        0.2.4", rendered)
         self.assertNotIn("@VERSION@", rendered)
 
+    def test_source0_member_check_detects_missing_provider_install_makefile(self) -> None:
+        (self.repo / "providers/ws-ckpt/packaging/install.mk").unlink()
+        candidate = self._commit_all("omit ws-ckpt install makefile")
+        report = rpm_source.stage_rpm_inputs(
+            self.repo,
+            self.sources,
+            candidate=candidate,
+            cargo=str(self.cargo_bin),
+            sdk_builder=self._fake_sdk_builder(),
+        )
+        with tarfile.open(report["source_archive"], "r:gz") as archive:
+            with self.assertRaisesRegex(AssertionError, r"providers/ws-ckpt/packaging/install\.mk"):
+                self.assert_ws_ckpt_source_members(archive)
+
+    def test_staging_rejects_capability_only_version_drift(self) -> None:
+        manifest = "providers/ws-ckpt/capabilities.json"
+        capabilities = json.loads((self.repo / manifest).read_text("utf-8"))
+        capabilities["version"] = "999.0.0"
+        self._write(manifest, json.dumps(capabilities))
+        candidate = self._commit_all("mutate ws-ckpt capability version")
+        for version in (None, "0.2.4~nightly.1"):
+            with self.subTest(version=version), self.assertRaisesRegex(
+                ValueError, r"inconsistent AW release versions.*ws-ckpt/capabilities\.json.*999\.0\.0"
+            ):
+                rpm_source.stage_rpm_inputs(
+                    self.repo, self.sources, candidate=candidate, version=version
+                )
+
     def test_historical_candidate_ignores_newer_head_and_enforces_provider_bijection(self) -> None:
         v024_sha = self._git("rev-parse", "HEAD")
         self._git("tag", "-a", "aw/v0.2.4", "-m", "AW 0.2.4")
 
-        # Advance HEAD to 0.3.0 and admit a third bundled Provider across all 3 points.
+        # Advance HEAD to 0.3.0 and admit an extra bundled Provider.
         self._populate_repo(version="0.3.0")
-        self._write(
-            "providers/next-guard/rust-toolchain.toml",
-            '[toolchain]\nchannel = "1.97.1"\n',
-        )
-        self._write(
-            "providers/next-guard/Cargo.toml",
-            '[package]\nname = "aw-provider-next-guard"\nversion = "0.3.0"\nedition = "2021"\n',
+        self._write_provider(
+            "next-guard", "next-guard", "0.3.0", '[toolchain]\nchannel = "1.97.1"\n'
         )
         self._write(
             "distribution/packaging/aw/release_version.py",
@@ -299,9 +354,9 @@ class RpmSourceStagingTests(RpmSourceFixture):
         base_spec = SPEC_TEMPLATE.read_text(encoding="utf-8")
         self._write(
             "src/aw/packaging/rpm/aw.spec.in",
-            spec_with_third_provider(base_spec),
+            spec_with_extra_provider(base_spec),
         )
-        v030_sha = self._commit_all("advance HEAD to 0.3.0 with third provider", "1765200000")
+        v030_sha = self._commit_all("advance HEAD to 0.3.0 with extra provider", "1765200000")
 
         # Both 0.2.4 (historical candidate) and 0.3.0 (HEAD) stage cleanly from their own specs.
         spec_024 = self.specs / "aw-024.spec"
@@ -317,7 +372,7 @@ class RpmSourceStagingTests(RpmSourceFixture):
         self.assertEqual(report_024["tag"], "aw/v0.2.4")
         self.assertEqual(
             report_024["components"],
-            ["src/aw", "providers/agent-sec-core", "providers/tokenless"],
+            ["src/aw", "providers/agent-sec-core", "providers/tokenless", "providers/ws-ckpt"],
         )
         self.assertNotIn("provider-next-guard", spec_024.read_text(encoding="utf-8"))
 
@@ -333,28 +388,28 @@ class RpmSourceStagingTests(RpmSourceFixture):
 
         self.assertEqual(
             sdk_candidate.expected_rpm_packages(self.repo, v024_sha, Cancellation()),
-            {"aw", "aw-provider-sec-core", "aw-provider-tokenless"},
+            {"aw", "aw-provider-sec-core", "aw-provider-tokenless", "aw-provider-ws-ckpt"},
         )
         self.assertEqual(
             sdk_candidate.expected_rpm_packages(self.repo, v030_sha, Cancellation()),
-            {"aw", "aw-provider-next-guard", "aw-provider-sec-core", "aw-provider-tokenless"},
+            {"aw", "aw-provider-next-guard", "aw-provider-sec-core", "aw-provider-tokenless", "aw-provider-ws-ckpt"},
         )
 
         # Drift between BUNDLED_PROVIDER_DIRS, aw_bundled_providers, %package, and %files must fail.
         for bad_name, bad_spec, err_pattern in (
             (
                 "missing-macro",
-                spec_with_third_provider(base_spec, include_macro=False),
+                spec_with_extra_provider(base_spec, include_macro=False),
                 "aw_bundled_providers .* does not match staged Provider workspaces",
             ),
             (
                 "wrong-role",
-                spec_with_third_provider(base_spec, macro_role="wrong-role"),
+                spec_with_extra_provider(base_spec, macro_role="wrong-role"),
                 "aw_bundled_providers .* does not match staged Provider workspaces",
             ),
             (
                 "missing-files",
-                spec_with_third_provider(base_spec, include_files=False),
+                spec_with_extra_provider(base_spec, include_files=False),
                 r"%files sections .* do not match %package declarations",
             ),
         ):
@@ -381,10 +436,10 @@ class RpmSourceStagingTests(RpmSourceFixture):
         (self.repo / "src/aw/packaging/rpm/aw.spec.in").unlink()
         cand_without_spec = self._commit_all("remove spec in candidate", "1765160000")
 
-        # Restore a 4-package spec in HEAD so silent fallback would contaminate cand_without_spec.
+        # Restore a different spec in HEAD so silent fallback would contaminate cand_without_spec.
         self._write(
             "src/aw/packaging/rpm/aw.spec.in",
-            spec_with_third_provider(SPEC_TEMPLATE.read_text(encoding="utf-8")),
+            spec_with_extra_provider(SPEC_TEMPLATE.read_text(encoding="utf-8")),
         )
         self._commit_all("restore different spec in HEAD", "1765170000")
 
@@ -458,12 +513,16 @@ class RpmSourceStagingTests(RpmSourceFixture):
             )
         self.assertEqual(
             report["components"],
-            ["src/aw", "providers/agent-sec-core", "providers/tokenless"],
+            ["src/aw", "providers/agent-sec-core", "providers/tokenless", "providers/ws-ckpt"],
         )
         cargo_calls = self.cargo_log.read_text(encoding="utf-8")
         self.assertNotIn("independent", cargo_calls)
         self.assertNotIn("+1.97.1 vendor", cargo_calls)
 
+        self._write_provider(
+            "independent", "independent", "0.2.4", '[toolchain]\nchannel = "1.97.1"\n'
+        )
+        self._commit_all("align independent Provider version to test spec mismatch")
         with self.assertRaisesRegex(ValueError, "no matching %package in RPM spec"):
             rpm_source.stage_rpm_inputs(
                 self.repo,
@@ -473,6 +532,7 @@ class RpmSourceStagingTests(RpmSourceFixture):
                     "src/aw",
                     "providers/agent-sec-core",
                     "providers/tokenless",
+                    "providers/ws-ckpt",
                     "providers/independent",
                 ),
                 spec_template=SPEC_TEMPLATE,

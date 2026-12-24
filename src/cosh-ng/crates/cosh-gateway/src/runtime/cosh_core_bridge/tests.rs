@@ -290,9 +290,9 @@ done
 }
 
 #[cfg(unix)]
-#[test]
-fn cancellation_reaps_core_and_emits_one_cancelled_terminal() {
-    let workspace = tempfile::tempdir().unwrap();
+fn waiting_for_core(
+    workspace: &tempfile::TempDir,
+) -> (CoshCoreBridge, CoshCoreBridgeIdentity, TurnId) {
     let script = r#"
 IFS= read -r line
 printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"__INIT_REQUEST_ID__","response":{"subtype":"initialize","protocol_version":1,"capabilities":{}}}}'
@@ -300,7 +300,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"provider-session"
 IFS= read -r line
 while :; do sleep 1; done
 "#;
-    let (mut bridge, identity) = bridge(script, &workspace);
+    let (mut bridge, identity) = bridge(script, workspace);
     open(&mut bridge, &identity);
     bridge
         .next_event(Instant::now() + Duration::from_secs(1))
@@ -322,6 +322,60 @@ while :; do sleep 1; done
         .next_event(Instant::now() + Duration::from_secs(1))
         .unwrap();
 
+    (bridge, identity, turn_id)
+}
+
+#[cfg(unix)]
+#[test]
+fn prompt_deadline_during_read_emits_one_terminal_event() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (mut bridge, _, _) = waiting_for_core(&workspace);
+    let deadline = bridge.prompt_deadline.unwrap();
+
+    // A shorter poll must leave the same prompt available for the next read.
+    assert_eq!(
+        bridge.next_event(Instant::now() + Duration::from_millis(30)),
+        Err(AgentRuntimePortError::Deadline {
+            operation: "next_event"
+        })
+    );
+    let terminal = bridge.next_event(deadline).unwrap();
+    let AgentRuntimeEvent::TransportFailed { error } = terminal.event else {
+        panic!("expected prompt deadline")
+    };
+    assert_eq!(error.code.as_str(), "core_prompt_deadline");
+    assert_eq!(
+        bridge.next_event(Instant::now() + Duration::from_secs(1)),
+        Err(AgentRuntimePortError::Terminal)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn expired_caller_poll_does_not_settle_an_active_prompt() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (mut bridge, _, _) = waiting_for_core(&workspace);
+    let deadline = bridge.prompt_deadline.unwrap();
+    assert_eq!(
+        bridge.next_event(Instant::now()),
+        Err(AgentRuntimePortError::Deadline {
+            operation: "next_event"
+        })
+    );
+    let terminal = bridge
+        .next_event(deadline + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        terminal.event,
+        AgentRuntimeEvent::TransportFailed { error } if error.code.as_str() == "core_prompt_deadline"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_reaps_core_and_emits_one_cancelled_terminal() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (mut bridge, identity, turn_id) = waiting_for_core(&workspace);
     let started = Instant::now();
     bridge
         .dispatch(

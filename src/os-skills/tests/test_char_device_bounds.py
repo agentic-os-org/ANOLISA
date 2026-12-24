@@ -57,8 +57,22 @@ static inline int printk(const char *fmt, ...) { (void)fmt; return 0; }
     "linux/errno.h": r"""
 #ifndef _STUB_ERRNO_H
 #define _STUB_ERRNO_H
+#define EINTR 4
 #define EFAULT 14
 #define EINVAL 22
+#define ERESTARTSYS 512
+#endif
+""".lstrip(),
+    "linux/mutex.h": r"""
+#ifndef _STUB_MUTEX_H
+#define _STUB_MUTEX_H
+#include <linux/errno.h>
+#include <pthread.h>
+struct mutex { pthread_mutex_t lock; };
+#define DEFINE_MUTEX(name) struct mutex name = { PTHREAD_MUTEX_INITIALIZER }
+static int stub_mutex_interrupt = 0;
+static inline int mutex_lock_interruptible(struct mutex *m) { return stub_mutex_interrupt ? -EINTR : pthread_mutex_lock(&m->lock); }
+static inline void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->lock); }
 #endif
 """.lstrip(),
     "linux/string.h": r"""
@@ -416,6 +430,7 @@ class CharDeviceBoundsTests(unittest.TestCase):
                     "-Wextra",
                     "-Wno-unused-parameter",
                     "-Werror",
+                    "-pthread",
                     f"-I{inc_dir}",
                     str(harness),
                     "-o",

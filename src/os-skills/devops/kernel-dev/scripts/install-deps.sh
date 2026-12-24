@@ -37,20 +37,6 @@ is_valid_kernel_ver() {
     [[ "$ver" =~ ^[A-Za-z0-9._+-]+$ ]]
 }
 
-is_alinux_os_release() {
-    local file="$1" line trimmed
-    [ -f "$file" ] && [ -r "$file" ] || return 1
-    while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%$'\r'}"
-        trimmed="${line#"${line%%[![:space:]]*}"}"
-        case "$trimmed" in
-            ""|\#*) continue ;;
-            *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
-        esac
-    done < "$file"
-    return 1
-}
-
 echo "========================================"
 echo "  Installing Kernel Development Dependencies"
 echo "========================================"

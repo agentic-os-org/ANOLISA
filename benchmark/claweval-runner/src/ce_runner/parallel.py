@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import subprocess
@@ -28,7 +27,19 @@ import httpx
 
 from ._common import (_PYTHON, init_config_defaults, is_sandbox_task,
                        load_task_yaml, log)
-from .mcp_mock_services import _parse_command, _probe_health, _shift_url
+from .mcp_mock_services import (
+    _probe_health,
+    _resolve_task_env_path,
+    _shift_url,
+    _validate_optional_url,
+    _validate_port_offset,
+    _validate_ready_timeout,
+    _validate_service_command,
+    _validate_service_env,
+    _validate_service_name,
+    _validate_services_list,
+    _validate_shifted_port,
+)
 from .tool_injector import ToolInjector
 
 PORT_STRIDE = 50  # port gap between adjacent worker slots
@@ -77,56 +88,12 @@ def setup_parallel_workers(
     )
 
 
-def _validate_service_name(svc: dict) -> str:
-    name = svc.get("name")
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError(f"mock service requires a non-empty string 'name', got {name!r}")
-    return name
-
-
-def _validate_shifted_port(svc: dict, name: str, port_offset: int) -> int:
-    raw_port = svc.get("port")
-    if isinstance(raw_port, bool) or not isinstance(raw_port, int):
-        raise ValueError(f"mock service '{name}' requires an integer 'port', got {raw_port!r}")
-    port = raw_port + port_offset
-    if not 1 <= port <= 65535:
-        raise ValueError(f"mock service '{name}' shifted port {port} is outside 1..65535")
-    return port
-
-
-def _validate_ready_timeout(svc: dict, name: str) -> int | float:
-    timeout_s = svc.get("ready_timeout")
-    if timeout_s is None:
-        return 15
-    if (
-        isinstance(timeout_s, bool)
-        or not isinstance(timeout_s, (int, float))
-        or not math.isfinite(timeout_s)
-        or timeout_s < 0
-    ):
-        raise ValueError(
-            f"mock service '{name}' ready_timeout must be a non-negative finite number, got {timeout_s!r}"
-        )
-    return timeout_s
-
-
-def _resolve_task_env_path(project_root: str, raw_value: str, name: str, key: str) -> str:
-    tasks_root = os.path.realpath(os.path.join(project_root, "tasks"))
-    candidate = os.path.realpath(os.path.join(project_root, raw_value))
-    try:
-        inside = os.path.commonpath([tasks_root, candidate]) == tasks_root
-    except ValueError:
-        inside = False
-    if not inside:
-        raise ValueError(f"mock service '{name}' env '{key}' escapes tasks directory: {raw_value!r}")
-    return candidate
-
-
 def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int):
     """Start mock services for a task with the given port offset."""
+    port_offset = _validate_port_offset(port_offset)
     task = load_task_yaml(task_yaml) or {}
     project_root = os.path.abspath(os.path.join(task_dir, "..", ".."))
-    services = task.get("services") or []
+    services = _validate_services_list(task.get("services"))
     spawned: list = []
 
     try:
@@ -135,7 +102,10 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                 continue
             name = _validate_service_name(svc)
             port = _validate_shifted_port(svc, name, port_offset)
-            health_check = _shift_url(svc.get("health_check") or "", port_offset)
+            raw_health = _validate_optional_url(svc, name, "health_check")
+            raw_reset = _validate_optional_url(svc, name, "reset_endpoint")
+            health_check = _shift_url(raw_health, port_offset)
+            _shift_url(raw_reset, port_offset)
             health_method = str(svc.get("health_check_method") or "POST").upper()
 
             # Check if already running (only when a health_check URL is configured)
@@ -148,21 +118,9 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                     pass
 
             # Start service
-            raw_command = svc.get("command")
-            if not isinstance(raw_command, (str, list)) or not raw_command:
-                raise ValueError(f"mock service '{name}' requires a non-empty 'command'")
-            cmd = _parse_command(raw_command)
-            if not cmd:
-                raise ValueError(f"mock service '{name}' has an empty command")
-            raw_env = svc.get("env")
-            if raw_env is None:
-                raw_env = {}
-            if not isinstance(raw_env, dict):
-                raise ValueError(f"mock service '{name}' env must be a mapping, got {type(raw_env).__name__}")
+            cmd = _validate_service_command(svc, name)
+            raw_env = _validate_service_env(svc, name)
             env = os.environ.copy()
-            env["no_proxy"] = "localhost,127.0.0.1"
-            env["NO_PROXY"] = "localhost,127.0.0.1"
-            env["PORT"] = str(port)
             for k, v in raw_env.items():
                 if v is None:
                     continue
@@ -170,6 +128,12 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                 if v_str.startswith("tasks/"):
                     v_str = _resolve_task_env_path(project_root, v_str, name, str(k))
                 env[str(k)] = v_str
+            env["no_proxy"] = "localhost,127.0.0.1,::1"
+            env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+
+            # The child must bind the same shifted port used by this worker's
+            # health check, even when the task repeats the base PORT in env.
+            env["PORT"] = str(port)
 
             # Apply limits in a fresh interpreter. A preexec_fn can deadlock
             # between fork and exec when the batch runner has active threads.
@@ -231,16 +195,25 @@ def reset_services_with_offset(
     after_start: bool = False,
 ) -> None:
     """Require clean state for every batch trial and each probed single-task service."""
+    port_offset = _validate_port_offset(port_offset)
+    if port_offset < 0:
+        raise ValueError(f"port_offset must be non-negative, got {port_offset!r}")
     task = load_task_yaml(task_yaml) or {}
-    for svc in task.get("services") or []:
+    validated: list[tuple[str, str, bool]] = []
+    for svc in _validate_services_list(task.get("services")):
         if not isinstance(svc, dict):
             continue
         name = _validate_service_name(svc)
-        reset_ep = _shift_url(svc.get("reset_endpoint") or "", port_offset)
+        raw_reset_ep = _validate_optional_url(svc, name, "reset_endpoint")
+        raw_health = _validate_optional_url(svc, name, "health_check")
+        reset_ep = _shift_url(raw_reset_ep, port_offset)
         if not reset_ep:
             continue
         # A service without a health URL may still be starting.
-        required = require_success or (after_start and bool(svc.get("health_check")))
+        required = require_success or (after_start and bool(raw_health))
+        validated.append((name, reset_ep, required))
+
+    for name, reset_ep, required in validated:
         try:
             response = httpx.post(reset_ep, json={}, timeout=5, trust_env=False)
         except Exception as exc:

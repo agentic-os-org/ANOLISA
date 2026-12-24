@@ -40,6 +40,9 @@ class HermesDependencyRefreshTest(unittest.TestCase):
         # Both the shallow import and pip check still pass against old metadata.
         bin_dir = self.checkout / "venv/bin"
         bin_dir.mkdir(parents=True)
+        (self.checkout / "venv/pyvenv.cfg").write_text(
+            "home = /usr/bin\n", encoding="utf-8"
+        )
         (bin_dir / "hermes").touch(mode=0o755)
         python = bin_dir / "python"
         python.write_text(
@@ -114,6 +117,7 @@ install_deps
     def test_manifest_change_leaves_unrecognized_venv_untouched(self) -> None:
         occupied = self.checkout / "venv"
         (occupied / "bin/python").unlink()
+        (occupied / "pyvenv.cfg").unlink()
         notes = occupied / "notes"
         notes.write_text("keep me")
         self.publish("pyproject.toml", '[project]\ndependencies = ["example"]\n')
@@ -158,6 +162,42 @@ install_deps
         self.git("branch", "trial")
         self.assertEqual(self.rerun(branch="trial"), ["."])
         self.assertEqual(self.rerun(branch="trial"), [])
+
+    def test_update_rejects_symlinked_venv_without_executing_python(self) -> None:
+        for kind in ("venv", "pyvenv.cfg"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                executed = self.root / "untrusted-python-executed"
+                target = self.checkout / "venv"
+                external = self.root / "external-venv"
+                bin_dir = external / "bin"
+                bin_dir.mkdir(parents=True)
+                (external / "pyvenv.cfg").write_text(
+                    "home = /usr/bin\n", encoding="utf-8"
+                )
+                python = bin_dir / "python"
+                python.write_text(
+                    f"#!/bin/sh\necho called >> '{executed}'\nexit 0\n",
+                    encoding="utf-8",
+                )
+                python.chmod(0o755)
+                (bin_dir / "hermes").touch(mode=0o755)
+                if kind == "venv":
+                    shutil.rmtree(target)
+                    target.symlink_to(external, target_is_directory=True)
+                else:
+                    (target / "pyvenv.cfg").unlink()
+                    (target / "pyvenv.cfg").symlink_to(external / "pyvenv.cfg")
+                    (target / "bin/python").unlink()
+                    (target / "bin/python").symlink_to(python)
+                self.publish(
+                    "pyproject.toml", '[project]\ndependencies = ["example"]\n'
+                )
+
+                self.rerun(interrupted=True)
+
+                self.assertFalse(executed.exists(), "untrusted interpreter was executed")
+                self.assertFalse((target / ".hermes-deps-pending").exists())
 
     def test_termux_uses_its_constraints(self) -> None:
         self.publish("constraints-termux.txt", "example==1\n")

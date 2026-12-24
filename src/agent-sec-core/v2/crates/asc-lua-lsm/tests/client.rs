@@ -206,21 +206,23 @@ fn binding_for_pid(path: &Path, pid: u32) -> PreparedBinding {
     );
     binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":3},"text":text}})).unwrap();
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    binding.scope.process.pid = pid;
-    binding.scope.process.start_time = stat[stat.rfind(')').unwrap() + 1..]
+    binding.scope.instance.process_mut().unwrap().pid = pid;
+    binding.scope.instance.process_mut().unwrap().start_time = stat[stat.rfind(')').unwrap() + 1..]
         .split_whitespace()
         .nth(19)
         .unwrap()
         .parse()
         .unwrap();
-    binding.scope.process.boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .unwrap()
-        .trim()
-        .into();
-    binding.scope.process.pid_namespace = fs::read_link(format!("/proc/{pid}/ns/pid"))
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    binding.scope.instance.process_mut().unwrap().boot_id =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .into();
+    binding.scope.instance.process_mut().unwrap().pid_namespace =
+        fs::read_link(format!("/proc/{pid}/ns/pid"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
     binding.scope.selector = asc_policy_types::scope::ScopeSelector::Pid { pid };
     binding
 }

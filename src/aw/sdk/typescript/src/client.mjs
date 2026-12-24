@@ -4,6 +4,7 @@ import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./app
 export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { confirmToolOwners } from "./source-profile.mjs";
 import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, parseSdkDirective, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
 import { AwError, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
@@ -110,6 +111,7 @@ export class Instance {
             key,
             target: o.target,
             capabilities: o.capabilities,
+            ...(o.toolSources && { tool_sources: o.toolSources }),
             ...(o.profileDigests && { profile_digests: o.profileDigests }),
             cwd: this.cwd,
             environment: this.environment,
@@ -334,6 +336,13 @@ export class Instance {
   }
 }
 
+function rejectedToolSource(error) {
+  return error instanceof AwError && [
+    "sdk_tool_source_mismatch",
+    "sdk_tool_unassigned",
+  ].includes(error.code);
+}
+
 export class Task {
   constructor(instance, connection, signal, cwd, environment) {
     this.instance = instance;
@@ -403,6 +412,8 @@ export class Task {
       instance_id: binding.instance_id,
     });
     if (!routes && !this.fallback) throw new AwError("scope_policy_unavailable");
+    if (this.instance.options.toolSources)
+      this.toolOwners = confirmToolOwners(routes, this.instance.options.toolSources);
     if (routes) this.routes = routes;
     // Updates can change routes between tasks. Confirm the current snapshot.
     if (!this.fallback) {
@@ -439,11 +450,11 @@ export class Task {
     }
   }
   async abortEvent(hook, payload, cause) {
+    if (rejectedToolSource(cause)) return;
     try {
       await this.closeEvent(hook, payload, cause);
     } catch (error) {
-      // Normalization rejected this payload before the Service could open an event.
-      if (error instanceof AwError && error.code === "sdk_input_invalid") return;
+      if (rejectedToolSource(error) || (error instanceof AwError && error.code === "sdk_input_invalid")) return;
       // Uncertain cleanup affects only the Task that owns the event.
       this.connectionError = error;
     }
@@ -472,7 +483,7 @@ export class Task {
       if (cause instanceof AwError && cause.code === "invocation_input_mismatch" &&
           error instanceof AwError && error.code === "invocation_retired_or_unknown") return;
       if (error.code === "stale_service") this.instance.lost(this.connection, error);
-      else if (error.code !== "sdk_input_invalid") this.connectionError = error;
+      else if (error.code !== "sdk_input_invalid" && !rejectedToolSource(error)) this.connectionError = error;
       throw error;
     }
   }
@@ -554,6 +565,9 @@ export class Task {
       throw new AwError("semantic_profile_required");
     if (!Object.hasOwn(this.instance.options.capabilities.events, event))
       throw new AwError("semantic_event_unavailable");
+    const owners = this.toolOwners;
+    if (owners && Object.hasOwn(owners, event) && payload.aw_tool_source !== owners[event])
+      throw new AwError("sdk_tool_source_mismatch");
     const native = {
       ...structuredClone(payload),
       api_version: "aw-hook-source/v1",

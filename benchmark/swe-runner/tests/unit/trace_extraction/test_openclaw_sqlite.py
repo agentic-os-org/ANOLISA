@@ -27,7 +27,9 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from swe_runner.cli import app
 from swe_runner.trace_extraction import openclaw_sqlite
 from swe_runner.trace_extraction.openclaw_sqlite import (
     SqliteUsageError,
@@ -257,6 +259,55 @@ def test_read_profiles_usage_keys_instances_by_profile_directory_name(tmp_path: 
     assert usages["instance-b"].prompt_tokens == 220
 
 
+def test_token_report_rejects_one_store_under_two_profiles(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    usage = {"input": 35, "output": 4, "cacheRead": 65}
+    store = _write_store(_profile_store(profiles, "first"), turns=[usage], aggregate=usage)
+    report = tmp_path / "report.json"
+    args = ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(report)]
+    runner = CliRunner()
+    assert runner.invoke(app, args).exit_code == 0
+    original = report.read_bytes()
+    assert json.loads(original)["totals"]["prompt_tokens"] == 100
+    alias = _profile_store(profiles, "second")
+    alias.parent.mkdir(parents=True)
+    try:
+        alias.hardlink_to(store)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable: {exc}")
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert "first" in result.output and "second" in result.output and "same SQLite store" in result.output
+    assert report.read_bytes() == original
+    assert alias.samefile(store)
+
+
+def test_profile_link_cannot_bill_one_store_twice(tmp_path: Path) -> None:
+    usage = {"input": 10, "output": 1, "cacheRead": 100}
+    _write_store(_profile_store(tmp_path, "case"), turns=[usage], aggregate=usage)
+    try:
+        (tmp_path / "current").symlink_to(tmp_path / "case", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    with pytest.raises(SqliteUsageError, match="same SQLite store"):
+        build_usage_report(arm="a", profiles_root=tmp_path)
+
+
+def test_distinct_stores_with_identical_session_and_usage_are_counted(tmp_path: Path) -> None:
+    usage = {"input": 10, "output": 1, "cacheRead": 100}
+    for case in ("first", "second"):
+        _write_store(_profile_store(tmp_path, case), turns=[usage], aggregate=usage)
+
+    report = build_usage_report(arm="a", profiles_root=tmp_path)
+
+    assert report["totals"]["instances"] == 2
+    assert report["totals"]["requests"] == 2
+    assert report["totals"]["prompt_tokens"] == 220
+
+
 def test_read_profiles_usage_fails_when_the_profiles_root_is_absent(tmp_path: Path) -> None:
     with pytest.raises(SqliteUsageError, match="profiles root not found"):
         read_profiles_usage(tmp_path / "never-ran")
@@ -391,3 +442,35 @@ def test_non_assistant_usage_is_not_a_billed_turn(tmp_path: Path, role: str, ses
     assert usage.requests == 1
     assert usage.prompt_tokens == 13
     assert usage.aggregate_agrees is True
+
+
+@pytest.mark.parametrize("second_input", [10, 20])
+def test_token_report_rejects_duplicate_billed_sequence(tmp_path: Path, second_input: int) -> None:
+    store = _write_store(
+        _profile_store(tmp_path, "case"),
+        turns=[
+            {"input": 10, "output": 2, "cacheRead": 100},
+            {"input": second_input, "output": 2, "cacheRead": 100},
+        ],
+        aggregate=None,
+    )
+    # Same usage can represent separate requests. Gaps are valid as well.
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("UPDATE transcript_events SET seq=7 WHERE seq=2")
+    assert read_store_usage(store).requests == 2
+
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("UPDATE transcript_events SET seq=1 WHERE seq=7")
+    with pytest.raises(SqliteUsageError, match="duplicate billed sequence 1"):
+        build_usage_report(arm="baseline", profiles_root=tmp_path)
+
+
+@pytest.mark.parametrize("seq", [None, -1, "unrecorded"])
+def test_token_report_rejects_unusable_billed_sequence(tmp_path: Path, seq: object) -> None:
+    store = _write_store(
+        tmp_path / "store.sqlite", turns=[{"input": 7, "output": 2, "cacheRead": 1}], aggregate=None
+    )
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("UPDATE transcript_events SET seq=? WHERE seq=1", (seq,))
+    with pytest.raises(SqliteUsageError, match="invalid billed sequence"):
+        read_store_usage(store)

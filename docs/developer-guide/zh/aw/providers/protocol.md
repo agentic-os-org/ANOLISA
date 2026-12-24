@@ -91,11 +91,34 @@ Provider 定义 `config` 私有 Schema 并负责拒绝非法配置；AW 将校�
 | 层级 | 字段 |
 | --- | --- |
 | `configuration` | `config_revision`、预留 `deployment_id`（本地 Service 为 `null`） |
-| `instance` | `target`、根 `instance_id`、`startup_generation`、预留 `managed_target`（本地 Service 为 `null`） |
+| `instance` | `target`、根 `instance_id`、`startup_generation`、可选进程引用 `managed_target` |
 | `session` | 根 `instance_id`、`native_session_id`、`binding_generation` |
 | `invocation` | 任务 Scope `task_id`、`call_id`、标准化 `tool_name`、`input_sha256` |
 
-跨会话起止与工具回调关联时使用 `identity.instance.instance_id` 与 `identity.session.binding_generation`（`event.agent.instance_id` 标识当前任务 Scope，预约代次记于 `binding.task_version`）。`Protocol::bind_obligation` 复用既有 `identity` 与 `binding` 构造 `execute_obligation`。
+跨会话起止与工具回调关联时使用 `identity.instance.instance_id` 与 `identity.session.binding_generation`（`event.agent.instance_id` 标识当前任务 Scope，预约代次记于 `binding.task_version`）。AW 分别检查 `invoke` 和 `execute_obligation` 接收方的授权。
+
+#### 根进程身份
+
+在受信任的 `aw-provider/v1alpha2` 定义中，将 `include_process_identity: true` 与 `config` 放在同一层。私有配置和 Hook 数据无法授权。接收方支持 `identity.instance.managed_target` 的对象型引用后再启用。
+
+旧版 `aw-provider/v1alpha2` 协议 允许 `kind: linux_process` 使用字符串形式的 `reference`。现在该类型只接受包含 `pid`、`start_ticks`、`pid_namespace` 和 `boot_id` 的对象。如需保留不透明字符串，请在发送端和接收端使用双方约定的其他 `kind`。使用默认值 `managed_target: null` 的集成无需修改。
+
+Service 在每次向已授权的接收方发出请求前检查根进程。子任务沿用根实例的进程。引用指向受管 Agent（`platform_confirmed`）或已核验的应用实例所有者（`peer_verified`）。同一宿主进程可以承载多个会话。工具也可能在独立进程中执行。
+
+```json
+{
+  "kind": "linux_process",
+  "provenance": "peer_verified",
+  "reference": {
+    "pid": 42,
+    "start_ticks": 456,
+    "pid_namespace": "pid:[123]",
+    "boot_id": "12345678-1234-1234-1234-123456789abc"
+  }
+}
+```
+
+默认值 `null` 表示引用不可用。Service 无法核验引用时也返回 `null`。下发进程策略前，先确认调用方有权执行该操作，再使用与 Service 相同的 Linux procfs PID 视图，逐项核对目标进程的四个字段。读取 `/proc/<pid>/stat` 第 22 个字段获取启动时钟计数 `start_ticks`，读取 `/proc/<pid>/ns/pid` 链接获取 `pid_namespace`，读取 `/proc/sys/kernel/random/boot_id` 获取 `boot_id`。PID 可能复用，视图或身份不匹配时停止绑定。请求摘要覆盖进程引用，授权由接收方独立核验。
 
 ### 模型发送与上下文压缩
 

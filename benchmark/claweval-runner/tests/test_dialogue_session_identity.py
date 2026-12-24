@@ -215,3 +215,67 @@ def test_each_followup_needs_a_fresh_selected_transcript(
         assert agent.last_agent_error() == "session_file_missing"
         assert progress.rounds == 1 and not progress.done
         assert replies.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("missing", "limit", "calls"),
+    [("empty", 2, 0), ("initial", 2, 0), ("followup", 2, 1), ("followup", 1, 1)],
+)
+def test_unanswered_turn_cannot_complete_dialogue(
+    tmp_path, monkeypatch, missing, limit, calls
+):
+    monkeypatch.setattr(agent, "_tls", SimpleNamespace())
+    task = tmp_path / "task.yaml"
+    task.write_text(f"user_agent: {{enabled: true, max_rounds: {limit}}}\n")
+    path = tmp_path / "trial.jsonl"
+    path.touch()
+    if missing != "empty":
+        append_message(path, "user", "Estimate the sample size")
+    if missing == "followup":
+        append_message(path, "assistant", "Which baseline?")
+    replies = Mock(side_effect=["Use 5 percent.", None])
+    monkeypatch.setattr(agent, "run_agent", lambda *a, **kw: str(path))
+    monkeypatch.setattr(agent, "_call_user_agent_llm", replies)
+
+    def continue_run(session_id, message, *args, **kwargs):
+        # This write passes the session freshness check even without an answer.
+        append_message(path, "user", message)
+        return str(path)
+
+    monkeypatch.setattr(agent, "_run_agent_continue", continue_run)
+    progress = agent.DialogueProgress()
+    result = agent.run_agent_with_user_agent(
+        "trial", str(task), 10, {}, progress=progress
+    )
+    assert result == ""
+    assert agent.last_agent_error() == "dialogue_reply_missing"
+    assert replies.call_count == calls
+    assert not progress.done and progress.rounds == 0
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_dialogue_reply_follows_timestamp_order(tmp_path, monkeypatch, answered):
+    monkeypatch.setattr(agent, "_tls", SimpleNamespace())
+    task = tmp_path / "task.yaml"
+    task.write_text("user_agent: {enabled: true, max_rounds: 1}\n")
+    path = tmp_path / "trial.jsonl"
+    roles = ["assistant", "user"] if answered else ["user", "assistant"]
+    rows = [
+        {
+            "type": "message",
+            "timestamp": f"2026-01-01T00:00:0{second}Z",
+            "message": {"role": role, "content": "text"},
+        }
+        for role, second in zip(roles, [2, 1], strict=True)
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    monkeypatch.setattr(agent, "run_agent", lambda *a, **kw: str(path))
+    replies = Mock(return_value=None)
+    monkeypatch.setattr(agent, "_call_user_agent_llm", replies)
+    progress = agent.DialogueProgress()
+    result = agent.run_agent_with_user_agent(
+        "trial", str(task), 10, {}, progress=progress
+    )
+    assert result == (str(path) if answered else "")
+    assert replies.called is answered
+    assert progress.done is answered

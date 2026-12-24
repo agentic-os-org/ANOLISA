@@ -9,6 +9,22 @@ Tokenless 的所有重要变更都会记录在此文件中。
 
 ## [未发布]
 
+## [0.9.11] - 2026-12-23
+
+### 升级说明
+
+- **QwenPaw** 安装脚本升级受管插件时会备份整个旧目录。从 0.9.10 或更早版本升级时，若 `make setup` 提示 `ownership is unverified` 并停止，请先检查该目录。确认之前使用的是自带脚本后，在 `src/tokenless` 目录下沿用原安装设置，执行一次 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install`。个人文件保留在脚本打印的备份目录中。重启 QwenPaw 加载新插件。之前使用 `anolisa adapter enable tokenless qwenpaw` 的用户请继续用该命令升级（[#11364](https://github.com/agentic-os-org/ANOLISA/pull/11364)）。
+
+### 修复
+
+- pytest 详细日志保留跳过的测试及其原因。启用 Shell 恢复后，带有 `[ 1/30]` 等计数进度的通过记录可再次压缩（[#14473](https://github.com/agentic-os-org/ANOLISA/pull/14473)、[#15046](https://github.com/agentic-os-org/ANOLISA/pull/15046)）。
+- 启用 Stash 时，`tokenless compress-schema` 会保留规范化后不超过 256 个字符的函数描述和不超过 160 个字符的参数描述，避免过早截断和多余的 Stash 写入（[#14926](https://github.com/agentic-os-org/ANOLISA/pull/14926)）。
+- Hermes 根据退出码识别失败的终端命令，保持工具结果的 JSON 格式有效，并保留全部待办事项（[#14493](https://github.com/agentic-os-org/ANOLISA/pull/14493)）。
+- Claude Code、Qoder CLI 和 QwenWork 保留多模态 MCP 结果及压缩后的文本块结构，写入和编辑确认信息保持完整。Qoder CLI 保留 Bash 诊断信息，QwenWork 保留 macOS 上较长的 Bash 预览及指向完整输出的引用（[#14485](https://github.com/agentic-os-org/ANOLISA/pull/14485)、[#12232](https://github.com/agentic-os-org/ANOLISA/pull/12232)）。
+- npm 无法核实原生平台包版本完全匹配时，会在更新启动器或共享适配器前停止安装。重新安装时启用可选依赖即可获取匹配的二进制文件（[#15003](https://github.com/agentic-os-org/ANOLISA/pull/15003)）。
+- 较长的市场列表不再导致 Claude Code 重复注册或 Codex 漏掉已注册的市场。即使卸载助手缺失，卸载 RPM 也会保留本地 QwenPaw 文件（[#12820](https://github.com/agentic-os-org/ANOLISA/pull/12820)、[#12479](https://github.com/agentic-os-org/ANOLISA/pull/12479)）。
+- L4 解题率分析将评分出错或缺少评分结论的已提交补丁列为未评分。无效的结束时间不会单独导致待完成的运行被判为失败，报告也不再显示负耗时。工具结果提取脚本会将无效的 `--since` 值报告为参数错误（[#11366](https://github.com/agentic-os-org/ANOLISA/pull/11366)、[#12817](https://github.com/agentic-os-org/ANOLISA/pull/12817)、[#14369](https://github.com/agentic-os-org/ANOLISA/pull/14369)、[#14899](https://github.com/agentic-os-org/ANOLISA/pull/14899)）。
+
 ## [0.9.10] - 2026-12-19
 
 ### 新增

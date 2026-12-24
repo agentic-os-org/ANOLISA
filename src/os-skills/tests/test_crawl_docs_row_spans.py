@@ -149,6 +149,39 @@ class CrawlDocsRowSpanTests(unittest.TestCase):
         self.crawler._expand_row_spans(soup)
         self.assertEqual(str(soup), before)
 
+    def test_cell_pipes_stay_inside_their_cell(self) -> None:
+        # The Cosh usage page carries "/mode approval [recommend|auto|trust]".
+        # _rows() splits on every pipe, so count unescaped separators here.
+        content = self.convert(
+            "<table><tr><th>Cmd</th><th>Use</th></tr>"
+            "<tr><td><code>/mode</code></td>"
+            "<td><code>/mode approval [recommend|auto|trust]</code>、"
+            "<code>/mode analysis [smart|auto|manual]</code></td></tr>"
+            "</table>"
+        )
+        counts = [
+            len(re.split(r"(?<!\\)\|", line.strip())[1:-1])
+            for line in content.splitlines()
+            if line.startswith("| ")
+        ]
+        self.assertTrue(counts, content)
+        self.assertEqual(set(counts), {2}, content)
+        self.assertIn("recommend\\|auto\\|trust", content)
+        self.assertIn("smart\\|auto\\|manual", content)
+
+    def test_span_limits_apply_to_the_renderer_too(self) -> None:
+        for width in ("1001", "9" * 5000):
+            with self.subTest(length=len(width)):
+                text = self.convert(f'<table><tr><td colspan="{width}">value</td></tr></table>')
+                self.assertEqual(text.splitlines()[0].count("|"), 1001)
+
+    def test_whitespace_in_colspan_keeps_values_in_their_columns(self) -> None:
+        text = self.convert(
+            '<table><tr><th>A</th><th>B</th><th>C</th></tr>'
+            '<tr><td colspan=" 2 ">both</td><td>c</td></tr></table>'
+        )
+        self.assertEqual(_rows(text)[-1], ["both", "", "c"])
+
     def test_tables_without_spans_convert_as_before(self) -> None:
         markup = (
             "<p>Intro</p><table><tr><th>Key</th><th>Value</th></tr>"

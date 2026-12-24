@@ -154,6 +154,36 @@ def test_overall_errors_and_trial_error_counts_are_distinguished(tmp_path: Path)
     assert row["candidate_trials"] == row["candidate_error_trials"] == "1"
 
 
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+@pytest.mark.parametrize("bad", [False, 0, ["failed"], {"reason": "timeout"}])
+def test_invalid_trial_error_preserves_comparison(
+    tmp_path: Path, side: str, bad: object
+) -> None:
+    valid = [task("first", True)]
+    invalid = [*valid, task("last", True, trials=[{}, {"error": bad}])]
+    before, after = (invalid, valid) if side == "baseline" else (valid, invalid)
+    output = tmp_path / "comparison.csv"
+    output.write_bytes(b"previous comparison")
+
+    for args in ((), ("--output", str(output))):
+        result, _, _ = invoke(tmp_path, before, after, *args)
+        assert result.returncode == 1, result.stderr
+        assert f"{side}.json" in result.stderr
+        assert "last" in result.stderr and "trials[1].error" in result.stderr
+        assert result.stdout == ""
+        assert output.read_bytes() == b"previous comparison"
+
+
+def test_only_nonempty_trial_error_strings_count(tmp_path: Path) -> None:
+    trials = [{}, {"error": None}, {"error": ""}, {"error": "timeout"}]
+    result, _, _ = invoke(tmp_path, [], [task("t", True, trials=trials)])
+    assert result.returncode == 0, result.stderr
+    row = next(csv.DictReader(io.StringIO(result.stdout)))
+    assert row["candidate_trials"] == "4"
+    assert row["candidate_error_trials"] == "1"
+    assert row["candidate_status"] == "pass"
+
+
 @pytest.mark.parametrize("trial_error", [None, "new failure"])
 def test_summary_matches_comparison_on_task_errors_with_trials(
     tmp_path: Path, trial_error: str | None
@@ -420,6 +450,10 @@ def test_file_paths_with_dots_and_spaces_are_used_as_given(
     work.mkdir()
     for source in (" base.json", "cand..json"):
         (work / source).write_text(json.dumps([task("t", True, 0.8)]))
+    normalized = name.rstrip(" .")
+    ambiguous = os.name == "nt" and normalized != name
+    if ambiguous:
+        (work / normalized).write_bytes(b"previous report")
     before = tree(tmp_path)
     result = subprocess.run(
         [
@@ -438,6 +472,11 @@ def test_file_paths_with_dots_and_spaces_are_used_as_given(
         encoding="utf-8",
         check=False,
     )
+    if ambiguous:
+        assert result.returncode == 2
+        assert "trailing space or dot" in result.stderr
+        assert tree(tmp_path) == before
+        return
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     output = Path(os.path.normpath(work / name))
@@ -637,3 +676,16 @@ def test_rounded_scientific_delta_omits_insignificant_zeros(tmp_path: Path):
     result, _, _ = invoke(tmp_path, [task("t", True, 1e308)], [task("t", True, 5e-324)])
     assert result.returncode == 0, result.stderr
     assert next(csv.DictReader(io.StringIO(result.stdout)))["score_delta"] == "-1e+308"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+def test_csv_publish_does_not_replace_a_pipe(tmp_path: Path) -> None:
+    pipe = tmp_path / "stream.csv"
+    os.mkfifo(pipe)
+    original = pipe.stat()
+    result, _, _ = invoke(tmp_path, [], [], "-o", str(pipe))
+    assert result.returncode == 1
+    assert "not a regular file" in result.stderr
+    assert pipe.is_fifo()
+    assert os.path.samestat(original, pipe.stat())
+    assert not list(tmp_path.glob(".batch-comparison-*"))

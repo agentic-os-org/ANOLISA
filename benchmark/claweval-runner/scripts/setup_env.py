@@ -33,6 +33,8 @@ Environment variables:
     MODEL_API_KEY        API key shared by agent model, judge, and user-agent model.
 
   Optional:
+    MODEL_BASE_URL       Override base URL shared by all roles
+                         (default: https://dashscope.aliyuncs.com/compatible-mode/v1).
     MODEL_ID             Override agent model id (default: qwen3.6-plus).
     JUDGE_MODEL_ID       Override judge model id (default: qwen3.6-plus).
                          Use this together with MODEL_ID to evaluate one model
@@ -110,6 +112,15 @@ def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     if env_config:
         return _expand_path(env_config)
     return _safe_home() / ".openclaw" / "openclaw.json"
+
+
+def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
+    """Return a child environment pinned to the resolved OpenClaw config."""
+    resolved_config = resolve_openclaw_config_path(config_path)
+    env = os.environ.copy()
+    env["OPENCLAW_CONFIG"] = str(resolved_config)
+    env["OPENCLAW_CONFIG_PATH"] = str(resolved_config)
+    return env
 
 # claw-eval upstream repo and pinned revision. In the anolisa monorepo claw-eval
 # is not tracked as a git submodule, so the pin lives here explicitly to keep
@@ -194,12 +205,17 @@ def log_verbose(msg: str):
         print(f"[setup][DEBUG] {msg}")
 
 
-def run(cmd: list[str], check: bool = True, timeout: int = 300) -> subprocess.CompletedProcess:
+def run(
+    cmd: list[str],
+    check: bool = True,
+    timeout: int = 300,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     cmd_str = " ".join(cmd)
     log_verbose(f"$ {cmd_str}")
     t0 = time.time()
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         elapsed = time.time() - t0
         log(f"TIMEOUT after {elapsed:.1f}s (limit {timeout}s): {cmd_str}")
@@ -494,20 +510,22 @@ def _setup_claw_eval_venv(main_reqs: Path, sandbox_reqs: Path) -> None:
         run(claw_pip + ["-r", str(sandbox_reqs), "-q"])
 
 
-def _gateway_is_running() -> bool:
+def _gateway_is_running(config_path: str | Path | None = None) -> bool:
     """Check if openclaw gateway is currently running."""
     try:
-        status = run(["openclaw", "gateway", "status"], check=False)
+        status = run(["openclaw", "gateway", "status"], check=False, env=_gateway_env(config_path))
     except FileNotFoundError:
         return False
     combined = (status.stdout + "\n" + status.stderr).lower()
     return ("runtime: running" in combined) or ("runtime running" in combined)
 
 
-def _start_gateway() -> bool:
+def _start_gateway(config_path: str | Path | None = None) -> bool:
     """Attempt to install (if needed) and start the gateway. Returns True if running."""
+    resolved_config = resolve_openclaw_config_path(config_path)
+    env = _gateway_env(resolved_config)
     try:
-        status = run(["openclaw", "gateway", "status"], check=False)
+        status = run(["openclaw", "gateway", "status"], check=False, env=env)
     except FileNotFoundError:
         return False
 
@@ -520,21 +538,21 @@ def _start_gateway() -> bool:
     )
     if any(m in combined for m in install_markers):
         log("  Gateway service missing/disabled, running 'openclaw gateway install'...")
-        install = run(["openclaw", "gateway", "install"], check=False)
+        install = run(["openclaw", "gateway", "install"], check=False, env=env)
         if install.returncode != 0:
             return False
         log("  ✅ gateway service installed")
 
     # Already running?
-    if _gateway_is_running():
+    if _gateway_is_running(resolved_config):
         return True
 
     # Start
-    start = run(["openclaw", "gateway", "start"], check=False)
+    start = run(["openclaw", "gateway", "start"], check=False, env=env)
     if start.returncode != 0:
         return False
 
-    return _gateway_is_running()
+    return _gateway_is_running(resolved_config)
 
 
 def setup_openclaw_config(config_path: str | Path | None = None):
@@ -552,7 +570,7 @@ def setup_openclaw_config(config_path: str | Path | None = None):
 
     # Pre-config health check: gateway must be startable with current config
     log("Verifying gateway health before config changes...")
-    if not _start_gateway():
+    if not _start_gateway(resolved_config):
         log("ERROR: openclaw gateway cannot start with current (unmodified) config")
         log("  Fix your openclaw installation before running setup_env.")
         log("  Try: openclaw gateway status / openclaw gateway install")
@@ -570,9 +588,9 @@ def setup_openclaw_config(config_path: str | Path | None = None):
 
     # Post-config health check: restart gateway with new config
     log("Restarting gateway to verify new config...")
-    run(["openclaw", "gateway", "restart"], check=False)
+    run(["openclaw", "gateway", "restart"], check=False, env=_gateway_env(resolved_config))
 
-    if _gateway_is_running():
+    if _gateway_is_running(resolved_config):
         log("  ✅ gateway healthy (post-config)")
     else:
         log("ERROR: gateway failed to start after config changes")
@@ -582,14 +600,14 @@ def setup_openclaw_config(config_path: str | Path | None = None):
         sys.exit(1)
 
 
-def ensure_openclaw_gateway():
+def ensure_openclaw_gateway(config_path: str | Path | None = None):
     """Final gateway check — ensure it's running before proceeding."""
     log("Checking openclaw gateway status...")
-    if _gateway_is_running():
+    if _gateway_is_running(config_path):
         log("  ✅ openclaw gateway running")
         return
 
-    if _start_gateway():
+    if _start_gateway(config_path):
         log("  ✅ openclaw gateway started")
     else:
         log("ERROR: openclaw gateway cannot start")
@@ -599,7 +617,7 @@ def ensure_openclaw_gateway():
 
 def setup_model_config():
     """Configure model settings for claw-eval (non-interactive, uses env var)."""
-    api_key = os.environ.get("MODEL_API_KEY")
+    api_key = os.environ.get("MODEL_API_KEY", "").strip()
     if not api_key:
         print()
         log("╔" + "═" * 58 + "╗")
@@ -617,9 +635,11 @@ def setup_model_config():
         return
 
     cmd = [str(_venv_python()), str(configure_script), "--api-key", api_key]
-    if model_id := os.environ.get("MODEL_ID"):
+    if base_url := os.environ.get("MODEL_BASE_URL", "").strip():
+        cmd += ["--base-url", base_url]
+    if model_id := os.environ.get("MODEL_ID", "").strip():
         cmd += ["--model-id", model_id]
-    if judge_model_id := os.environ.get("JUDGE_MODEL_ID"):
+    if judge_model_id := os.environ.get("JUDGE_MODEL_ID", "").strip():
         cmd += ["--judge-model-id", judge_model_id]
 
     log("Configuring model settings...")
@@ -717,41 +737,12 @@ def _scan_missing_fixtures() -> dict[str, list[str]] | None:
         return {}
 
     scan_script = (
-        "import json, os, yaml\n"
+        "import json, sys\n"
         "from pathlib import Path\n"
-        "tasks_dir = Path({tasks!r})\n"
-        "missing = {{}}\n"
-        "for tyaml in tasks_dir.glob('*/task.yaml'):\n"
-        "    try:\n"
-        "        ty = yaml.safe_load(tyaml.read_text(encoding='utf-8'))\n"
-        "    except Exception:\n"
-        "        continue\n"
-        "    if not isinstance(ty, dict):\n"
-        "        continue\n"
-        "    raw_files = ty.get('sandbox_files')\n"
-        "    file_list = raw_files if isinstance(raw_files, list) else []\n"
-        "    if not file_list:\n"
-        "        env = ty.get('environment')\n"
-        "        if isinstance(env, dict):\n"
-        "            raw_fixtures = env.get('fixtures')\n"
-        "            if isinstance(raw_fixtures, list):\n"
-        "                file_list = raw_fixtures\n"
-        "    if not file_list:\n"
-        "        continue\n"
-        "    task_root = tyaml.parent\n"
-        "    not_found = []\n"
-        "    for rel in file_list:\n"
-        "        if not isinstance(rel, str) or not rel:\n"
-        "            continue\n"
-        "        if (task_root / rel).exists():\n"
-        "            continue\n"
-        "        if (tasks_dir.parent / rel).exists():\n"
-        "            continue\n"
-        "        not_found.append(rel)\n"
-        "    if not_found:\n"
-        "        missing[str(tyaml)] = not_found\n"
-        "print(json.dumps(missing))\n"
-    ).format(tasks=str(CLAW_EVAL_TASKS_DIR))
+        "sys.path.insert(0, {src!r})\n"
+        "from ce_runner.preflight import find_missing_fixtures_in_tasks_dir\n"
+        "print(json.dumps(find_missing_fixtures_in_tasks_dir(Path({tasks!r}))))\n"
+    ).format(src=str(REPO_ROOT / "src"), tasks=str(CLAW_EVAL_TASKS_DIR))
 
     venv_py = _venv_python()
     if not venv_py.exists():
@@ -811,10 +802,17 @@ def _download_fixtures_archive() -> bool:
     )
 
     env = os.environ.copy()
-    result = subprocess.run(
-        [str(venv_py), "-c", download_script],
-        text=True, timeout=7200, cwd=str(REPO_ROOT), env=env,
-    )
+    try:
+        result = subprocess.run(
+            [str(venv_py), "-c", download_script],
+            text=True, timeout=7200, cwd=str(REPO_ROOT), env=env,
+        )
+    except subprocess.TimeoutExpired:
+        log("  ?? fixture download timed out after 7200s; partial file kept for resume")
+        return False
+    except OSError as exc:
+        log(f"  ?? fixture download failed to start: {exc}")
+        return False
     return result.returncode == 0
 
 
@@ -830,48 +828,103 @@ hf_dataset = {hf_dataset!r}
 part = archive.with_suffix(archive.suffix + ".part")
 resume_from = part.stat().st_size if part.exists() else 0
 
-headers = {{}}
+base_headers = {{}}
 token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 if token:
-    headers["Authorization"] = f"Bearer {{token}}"
+    base_headers["Authorization"] = f"Bearer {{token}}"
+headers = dict(base_headers)
 if resume_from:
     headers["Range"] = f"bytes={{resume_from}}-"
     print(f"  Resuming download from {{resume_from / 1e6:.1f}} MB...", flush=True)
 else:
     print(f"  Downloading fixtures archive (~2.7 GB) from {{hf_dataset}}...", flush=True)
 
-mode = "ab" if resume_from else "wb"
-try:
-    with httpx.stream("GET", url, headers=headers,
-                      follow_redirects=True, timeout=60.0) as resp:
-        if resp.status_code == 416:
-            pass  # .part is already complete
-        elif resp.status_code not in (200, 206):
-            print(f"  \\u274c download failed: HTTP {{resp.status_code}}", flush=True)
-            print(f"     URL: {{url}}", flush=True)
-            if resp.status_code in (401, 403):
-                print("     Hint: the dataset may be gated \\u2014 set HF_TOKEN and "
-                      f"accept the terms at "
-                      f"https://huggingface.co/datasets/{{hf_dataset}}", flush=True)
-            sys.exit(1)
 
-        total = int(resp.headers.get("content-length", 0)) + resume_from
-        downloaded = resume_from
-        next_mark = 5
-        with open(part, mode) as f:
-            for chunk in resp.iter_bytes(chunk_size=1 << 20):
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    pct = downloaded * 100 // total
-                    if pct >= next_mark:
-                        print(f"    {{pct:3d}}%  ({{downloaded / 1e9:.2f}}/"
-                              f"{{total / 1e9:.2f}} GB)", flush=True)
-                        next_mark = pct - (pct % 5) + 5
-except httpx.HTTPError as e:
-    print(f"  \\u274c download error: {{e}}", flush=True)
-    print("     Partial file kept for resume; re-run to continue.", flush=True)
-    sys.exit(1)
+def content_length(resp):
+    raw = resp.headers.get("content-length", "")
+    return int(raw) if raw.isdigit() else 0
+
+
+def parse_range_start(value):
+    if not value.startswith("bytes "):
+        return None
+    spec = value[6:].split("/", 1)[0].strip()
+    start, sep, _end = spec.partition("-")
+    return int(start) if sep and start.isdigit() else None
+
+
+def parse_range_total(value):
+    if not value.startswith("bytes "):
+        return None
+    _spec, sep, total = value[6:].partition("/")
+    total = total.strip()
+    return int(total) if sep and total.isdigit() else None
+
+
+for attempt in range(2):
+    try:
+        with httpx.stream("GET", url, headers=headers,
+                          follow_redirects=True, timeout=60.0) as resp:
+            status = resp.status_code
+            if status == 416:
+                total_size = parse_range_total(resp.headers.get("content-range", ""))
+                if attempt == 0 and resume_from and total_size == resume_from:
+                    break
+                if attempt == 0 and resume_from:
+                    print("  Partial file does not match the remote archive; "
+                          "restarting from byte 0...", flush=True)
+                    part.unlink(missing_ok=True)
+                    resume_from = 0
+                    headers = dict(base_headers)
+                    continue
+                print(f"  \\u274c download failed: HTTP {{status}}", flush=True)
+                print(f"     URL: {{url}}", flush=True)
+                sys.exit(1)
+            if status not in (200, 206):
+                print(f"  \\u274c download failed: HTTP {{status}}", flush=True)
+                print(f"     URL: {{url}}", flush=True)
+                if status in (401, 403):
+                    print("     Hint: the dataset may be gated \\u2014 set HF_TOKEN and "
+                          f"accept the terms at "
+                          f"https://huggingface.co/datasets/{{hf_dataset}}", flush=True)
+                sys.exit(1)
+            if status == 206:
+                start = parse_range_start(resp.headers.get("content-range", ""))
+                if start != resume_from:
+                    if attempt == 0 and resume_from:
+                        print("  Server returned an unexpected byte range; "
+                              "restarting from byte 0...", flush=True)
+                        part.unlink(missing_ok=True)
+                        resume_from = 0
+                        headers = dict(base_headers)
+                        continue
+                    print(f"  \\u274c download failed: unexpected HTTP 206 range "
+                          f"({{resp.headers.get('content-range', '')!r}})", flush=True)
+                    sys.exit(1)
+                mode = "ab" if resume_from else "wb"
+                downloaded = resume_from
+                total = content_length(resp) + resume_from
+            else:
+                mode = "wb"
+                downloaded = 0
+                total = content_length(resp)
+
+            next_mark = 5
+            with open(part, mode) as f:
+                for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        pct = downloaded * 100 // total
+                        if pct >= next_mark:
+                            print(f"    {{pct:3d}}%  ({{downloaded / 1e9:.2f}}/"
+                                  f"{{total / 1e9:.2f}} GB)", flush=True)
+                            next_mark = pct - (pct % 5) + 5
+            break
+    except httpx.HTTPError as e:
+        print(f"  \\u274c download error: {{e}}", flush=True)
+        print("     Partial file kept for resume; re-run to continue.", flush=True)
+        sys.exit(1)
 
 part.replace(archive)
 print(f"  \\u2705 downloaded: {{archive}} "
@@ -912,15 +965,30 @@ def _extract_fixtures_archive() -> bool:
             safe_members = []
             for member in tar.getmembers():
                 name = member.name
-                if name.startswith("/") or ".." in Path(name).parts:
+                if not name or "\x00" in name:
+                    log("  ⚠️  skipping invalid archive member")
+                    continue
+                member_path = Path(name)
+                if (
+                    name.startswith(("/", "\\"))
+                    or member_path.is_absolute()
+                    or member_path.drive
+                    or ".." in member_path.parts
+                ):
                     log(f"  ⚠️  skipping unsafe archive member: {name}")
+                    continue
+                if not (member.isfile() or member.isdir()):
+                    log(f"  ⚠️  skipping non-regular archive member: {name}")
                     continue
                 dest = CLAW_EVAL_TASKS_DIR / name
                 if not _is_within_directory(CLAW_EVAL_TASKS_DIR, dest):
                     log(f"  ⚠️  skipping out-of-tree archive member: {name}")
                     continue
                 safe_members.append(member)
-            tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members)
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members, filter="data")
+            else:
+                tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members)
     except (tarfile.TarError, OSError) as e:
         log(f"  ❌ extraction failed: {e}")
         return False
@@ -1003,7 +1071,7 @@ def verify_installation(config_path: str | Path | None = None):
 
     # Check openclaw gateway
     try:
-        result = run(["openclaw", "gateway", "status"], check=False)
+        result = run(["openclaw", "gateway", "status"], check=False, env=_gateway_env(resolved_config))
         if "running" in result.stdout.lower():
             log("  ✅ openclaw gateway running")
         else:
@@ -1166,6 +1234,17 @@ def run_check_mode(config_path: str | Path | None = None):
                 gateway = gateway if isinstance(gateway, dict) else {}
                 if "port" not in gateway or gateway.get("port") is None:
                     cfg_errors.append("openclaw.json missing gateway.port")
+                else:
+                    port = gateway.get("port")
+                    if (
+                        isinstance(port, bool)
+                        or not isinstance(port, int)
+                        or not (1 <= port <= 65535)
+                    ):
+                        cfg_errors.append(
+                            "openclaw.json gateway.port must be an integer "
+                            "between 1 and 65535"
+                        )
                 auth = gateway.get("auth")
                 auth = auth if isinstance(auth, dict) else {}
                 if not auth.get("token"):
@@ -1248,13 +1327,17 @@ def run_check_mode(config_path: str | Path | None = None):
                 oc_config = json.load(f)
             gateway = oc_config.get("gateway") if isinstance(oc_config, dict) else None
             port = gateway.get("port") if isinstance(gateway, dict) else None
-            if port:
+            port_valid = (
+                isinstance(port, int)
+                and not isinstance(port, bool)
+                and 1 <= port <= 65535
+            )
+            if port_valid:
                 try:
                     import httpx
                 except ImportError:
                     log("  (skipped gateway health check — httpx not available)")
-                    port = None
-                if port:
+                else:
                     try:
                         r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=5)
                         if r.status_code == 200:
@@ -1505,7 +1588,7 @@ def main(config_path: str | Path | None = None):
     # Step 7: ensure openclaw gateway is running
     log("Step 7: Ensure openclaw gateway...")
     t0 = time.time()
-    ensure_openclaw_gateway()
+    ensure_openclaw_gateway(config_path=config_path)
     log(f"  ({time.time() - t0:.1f}s)")
     print()
 

@@ -213,12 +213,11 @@ esac
         if valid {
             assert!(result.is_ok(), "{result:?}");
         } else {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("missing successful installation-only handshake")
-            );
+            assert!(matches!(
+                result,
+                Err(PepError::Unsupported(message))
+                    if message.contains("missing successful installation-only handshake")
+            ));
         }
     }
 }
@@ -236,7 +235,7 @@ case "$1" in
   --capabilities) echo '{"strict_filesystem":true,"noexec":true,"network_off":true}' ;;
   --check-landlock) echo landlock-write-v1 ;;
   --preflight-landlock)
-    echo '{"stage":"failed","message":"Landlock layer limit reached"}' > "/proc/self/fd/$5"
+    echo '{"stage":"failed","message":"[Landlock] Sandbox startup blocked: ruleset layer limit reached."}' > "/proc/self/fd/$5"
     exit 125 ;;
   *) exit 1 ;;
 esac
@@ -247,17 +246,15 @@ esac
     let (request, decision) = runtime
         .authorize(&principal(), launch, &permissions, &client)
         .unwrap();
+    let expected = "[Landlock] Sandbox startup blocked: ruleset layer limit reached.";
+    assert!(matches!(
+        runtime.prepare_execution(&request, &decision),
+        Err(PepError::BackendStartup(message)) if message == expected
+    ));
     let outcome = runtime
         .apply(&request, decision, &client, Some(&mut Approval(true)))
         .unwrap();
-    assert!(
-        outcome
-            .result
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("Landlock layer limit reached")
-    );
+    assert_eq!(outcome.result.error.as_deref(), Some(expected));
     assert!(!outcome.result.started);
     assert_eq!(client.receipts.borrow()[0].approval, None);
 }

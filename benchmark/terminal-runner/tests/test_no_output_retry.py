@@ -247,6 +247,65 @@ def test_repeated_hangs_stop_after_exactly_one_retry(runner: Any) -> None:
     assert len(commands) == 2
 
 
+@pytest.mark.parametrize(
+    ("output", "diagnostic"),
+    [
+        ("", ""),
+        ('{"payloads": []}', ""),
+        ('{"payloads": [null, {}]}', ""),
+        ('{"meta":{"finalAssistantVisibleText":null,"toolCalls":[]}}', ""),
+        ('{"payloads": [', "truncated"),
+        ("", '{"level":"warn","meta":{"source":"cli"}}'),
+    ],
+)
+def test_missing_cli_reply_stops_without_reprompt(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, output: str, diagnostic: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "0")
+    result, calls = _run_loop(runner, [
+        (0, output, diagnostic),
+        _reply("```bash\nprintf unexpected\n```"),
+        _reply("TASK_COMPLETE"),
+    ])
+    assert len(calls) == 1
+    assert result["returncode"] != 0
+    assert result["stdout"] == output
+    assert result["stderr"].startswith(diagnostic)
+    assert "missing OpenClaw JSON reply" in result["stderr"]
+    assert result["harbor_executions"] == []
+
+
+@pytest.mark.parametrize("envelope", [{}, {"payloads": []}])
+def test_empty_payloads_preserve_explicit_failure(runner: Any, envelope: dict[str, Any]) -> None:
+    failure = {**envelope, "meta": {"stopReason": "error"}}
+    _, stale, _ = _reply("```bash\nprintf stale\n```")
+    result, calls = _run_loop(runner, [(0, json.dumps(failure), stale)])
+    assert len(calls) == 1
+    assert result["returncode"] != 0
+    assert result["parsed_json"] == failure
+
+
+def test_empty_envelope_does_not_shadow_stderr_reply(runner: Any) -> None:
+    _, reply, _ = _reply("```bash\nprintf ok\n```")
+    result, calls = _run_loop(runner, [
+        (0, '{"payloads":[]}', reply),
+        _reply("TASK_COMPLETE"),
+    ])
+    assert len(calls) == 2
+    assert result["returncode"] == 0
+
+
+def test_missing_cli_reply_on_retry_stops_after_second_call(runner: Any) -> None:
+    result, calls = _run_loop(runner, [
+        (-9, "", "no stdout for 1s (likely API hang)"),
+        (0, "", "no response"),
+        _reply("unexpected"),
+    ])
+    assert len(calls) == 2
+    assert result["returncode"] != 0
+    assert "missing OpenClaw JSON reply" in result["stderr"]
+
+
 def test_ordinary_failure_is_not_retried(runner: Any) -> None:
     result, commands = _run_loop(runner, [(2, "", "ordinary failure")])
     assert result["returncode"] == 2
@@ -308,6 +367,45 @@ def test_session_tokens_stay_in_the_literal_trial_directory(
     report = agent._collect_session_tokens(str(profile), "main", session_id)
     assert report is not None
     assert report["total_tokens"] == 6
+
+
+@pytest.mark.parametrize("last_text", ["Still working", "```bash\nprintf last\n```"])
+def test_iteration_budget_preserves_last_turn(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, last_text: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "2")
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "budget"
+    reply = {
+        "meta": {"agentMeta": {"sessionId": "fixture-session", "model": "fixture-model"}},
+        "payloads": [{"text": last_text}],
+    }
+    stdout = json.dumps(reply)
+    invoke = AsyncMock(side_effect=[
+        _reply("First turn"),
+        (0, stdout, "last diagnostic"),
+    ])
+    monkeypatch.setattr(agent, "_run_openclaw", invoke)
+    execute = AsyncMock(return_value=types.SimpleNamespace(return_code=0))
+    context = types.SimpleNamespace()
+
+    with pytest.raises(RuntimeError, match="Max iterations reached"):
+        asyncio.run(agent.run("task", types.SimpleNamespace(exec=execute), context))
+
+    assert invoke.await_count == 2
+    metadata = context.metadata
+    assert metadata["exit_code"] == 1
+    assert metadata["iterations"] == 2
+    assert metadata["stdout"] == stdout
+    assert metadata["stderr"] == "last diagnostic\nMax iterations reached"
+    assert metadata["openclaw"]["session_id"] == "fixture-session"
+    assert metadata["openclaw"]["model"] == "fixture-model"
+    assert metadata["final_message"] == last_text
+    if "printf last" in last_text:
+        execute.assert_awaited_once_with("printf last")
+        assert metadata["harbor_executions"][0]["command"] == "printf last"
+    else:
+        execute.assert_not_awaited()
 
 
 def test_failed_trial_uses_the_session_in_its_response(runner: Any) -> None:
@@ -504,6 +602,29 @@ def test_json_warning_on_retry_still_recovers_reply_and_session(runner: Any) -> 
     assert commands[2][commands[2].index("--session-id") + 1] == "fixture-session"
 
 
+@pytest.mark.parametrize("value", ["9" * 5000, "[" * 1500 + "]" * 1500])
+@pytest.mark.parametrize("same_stream", [True, False])
+def test_unreadable_log_does_not_discard_valid_reply(runner: Any, value: str, same_stream: bool) -> None:
+    _, reply, _ = _reply("```bash\nprintf ok\n```")
+    log = '{"level":"warn","data":' + value + '}'
+    turn = (0, log + "\n" + reply, "") if same_stream else (0, reply, log)
+    result, calls = _run_loop(runner, [turn, _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert len(calls) == 2
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
+
+
+@pytest.mark.parametrize("argument", ["9" * 5000, "[" * 5000 + "]" * 5000])
+def test_bad_encoded_arguments_do_not_drop_valid_calls(runner: Any, argument: str) -> None:
+    reply = {"meta": {"toolCalls": [
+        {"name": "exec", "arguments": argument},
+        {"name": "exec", "arguments": {"command": "printf valid"}},
+    ]}}
+    result, _ = _run_loop(runner, [(0, json.dumps(reply), ""), _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf valid"]
+
+
 def test_log_metadata_does_not_hide_commands_or_session(runner: Any) -> None:
     warning = '{"level":"warn","meta":{"retry":1},"message":"retrying"}'
     _, reply, _ = _reply("```bash\nprintf done\n```")
@@ -563,3 +684,56 @@ print('{{"meta":{{"aborted":true}}}}')
     assert [json.loads(line) for line in calls] == [expected, expected]
     assert os.environ["OPENCLAW_STATE_DIR"] == str(tmp_path / "host")
     assert agent._extra_env == overrides
+
+
+@pytest.mark.parametrize("diagnostic", ["TASK_COMPLETE", "```bash\nprintf stale\n```"])
+def test_error_payload_cannot_direct_trial(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, diagnostic: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "4")
+    error = {
+        "payloads": [{"isError": True, "text": diagnostic}],
+        "meta": {"finalAssistantVisibleText": diagnostic},
+    }
+    result, calls = _run_loop(runner, [
+        _reply("```bash\nprintf first\n```"),
+        (0, json.dumps(error), ""),
+        _reply("```bash\nprintf next\n```"),
+        _reply("TASK_COMPLETE"),
+    ])
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf first", "printf next"]
+    assert len(calls) == 4
+    assert result["returncode"] == 0
+
+
+def test_final_message_uses_only_the_successful_payload(runner: Any) -> None:
+    mixed = {
+        "payloads": [
+            {"isError": True, "text": "retry failed"},
+            {"text": "TASK_COMPLETE"},
+        ],
+        "meta": {"finalAssistantVisibleText": "retry failed"},
+    }
+    result, _ = _run_loop(runner, [
+        _reply("```bash\nprintf ok\n```"),
+        (0, json.dumps(mixed), ""),
+    ])
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+    assert result["returncode"] == 0
+    assert context.metadata["final_message"] == "TASK_COMPLETE"
+    assert json.loads(context.metadata["stdout"]) == mixed
+
+
+def test_error_payload_keeps_successful_sibling(runner: Any) -> None:
+    stale = {"type": "toolCall", "name": "exec", "arguments": {"command": "printf stale"}}
+    mixed = {
+        "payloads": [
+            {"isError": True, "content": [stale]},
+            {"isError": False, "text": "```bash\nprintf ok\n```"},
+        ],
+        "meta": {"toolCalls": [stale], "agentMeta": {"sessionId": "kept"}},
+    }
+    result, calls = _run_loop(runner, [(0, json.dumps(mixed), ""), _reply("TASK_COMPLETE")])
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
+    assert calls[1][calls[1].index("--session-id") + 1] == "kept"

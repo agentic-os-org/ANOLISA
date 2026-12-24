@@ -35,9 +35,13 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import math
 import os
+import re
 import stat
 import sys
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -59,13 +63,26 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class _TraceChanged(RuntimeError):
+    """The grader detected another writer before publishing its result."""
+
+    def __init__(self) -> None:
+        super().__init__("trace changed during grading; retry with the latest evidence")
+
+
+class _IncompleteTrace(RuntimeError):
+    """The writer may still have the trace open for appending."""
+
+
 def _trace_version(path: Path) -> tuple[int, int, int, int, int]:
     """Detect path replacement and in-place changes while the judge runs."""
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
+def _validate_single_trial(
+    events: list[dict[str, Any]], trace_id: str, *, require_trace_end: bool
+) -> None:
     """Check boundaries that load_trace loses when grouping events by type."""
     started = ended = False
     for index, event in enumerate(events, 1):
@@ -87,7 +104,71 @@ def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
         elif ended and kind != "grading_result":
             raise ValueError(f"Cannot grade trace: {kind} after trace_end")
         elif kind == "trace_end":
+            # The native loop writes trace_end even when it re-raises for retry.
+            if event.get("failure_modes"):
+                raise ValueError(
+                    "Cannot grade trace: trace_end.failure_modes records an "
+                    "execution failure. Rerun the trial before grading."
+                )
             ended = True
+
+    # TraceWriter flushes each event. A stable snapshot between writes does
+    # not mean it is safe to replace the file under its open append handle.
+    if require_trace_end and not ended:
+        raise _IncompleteTrace(
+            "missing trace_end: wait for the trial to finish before grading"
+        )
+
+
+def _bind_env_snapshot(events: list[dict], snapshot: dict | None) -> dict | None:
+    """Keep the runner's capture ID across regrades, outside task evidence."""
+    capture = None
+    if isinstance(snapshot, dict) and "env_snapshot_id" in snapshot:
+        snapshot = snapshot.copy()
+        capture = snapshot.pop("env_snapshot_id")
+        if not isinstance(capture, str) or not capture:
+            raise ValueError("Invalid capture ID in --env-snapshot")
+
+    # The pinned reader drops extra fields, so use the original trace header.
+    header = next(
+        (e for e in events if isinstance(e, dict) and e.get("type") == "trace_start"),
+        None,
+    )
+    if header is None:
+        return snapshot
+    if "env_snapshot_id" in header:
+        if header["env_snapshot_id"] != capture:
+            raise ValueError("Pass this trial's matching capture with --env-snapshot")
+    elif capture and not any(
+        isinstance(e, dict) and e.get("type") == "grading_result" for e in events
+    ):
+        # Do not infer provenance for an already graded legacy trace.
+        header["env_snapshot_id"] = capture
+    return snapshot
+
+
+def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> None:
+    """Check the trial inputs independently of the reported command outcomes."""
+    entries = snapshot if isinstance(snapshot, dict) else {}
+    for index, command in enumerate(task.env_snapshot_commands, start=1):
+        record = entries.get(f"cmd:{command}")
+        if not isinstance(record, dict) or not record:
+            raise ValueError(
+                f"Missing snapshot command {index} result for {task.task_id}. "
+                "Pass this trial's env_snapshot.json with --env-snapshot."
+            )
+
+    for index, path in enumerate(getattr(task, "env_snapshot_files", ()), start=1):
+        # The collector records each literal read, even for a missing file.
+        # Globs have one entry per match and may legitimately match nothing.
+        if "*" in path or "?" in path:
+            continue
+        record = entries.get(f"file:{path}")
+        if not isinstance(record, dict) or not record:
+            raise ValueError(
+                f"Missing snapshot file {index} result for {task.task_id}. "
+                "Pass this trial's env_snapshot.json with --env-snapshot."
+            )
 
 
 def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
@@ -115,9 +196,12 @@ def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
 class _TrialJudge:
     """Remember a failed evaluation even if the task grader catches it."""
 
-    def __init__(self, judge: LLMJudge) -> None:
+    def __init__(self, judge: LLMJudge, *, requires_reference: bool) -> None:
         self._judge = judge
+        self._requires_reference = requires_reference
         self.failed_method: str | None = None
+        self.in_evaluation = False
+        self.reply_error: str | None = None
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self._judge, name)
@@ -125,18 +209,165 @@ class _TrialJudge:
             return target
 
         def checked(*args: Any, **kwargs: Any) -> Any:
+            self.in_evaluation = True
+            self.reply_error = None
             try:
+                if name == "evaluate_visual" and self._requires_reference:
+                    refs = kwargs.get(
+                        "reference_images_b64", args[1] if len(args) > 1 else None
+                    )
+                    if not refs:
+                        raise RuntimeError(
+                            "Missing reference image for evaluate_visual. "
+                            "Restore the local grader file and regenerate the snapshot."
+                        )
                 result = target(*args, **kwargs)
             except Exception:
                 self.failed_method = name
                 raise
+            finally:
+                self.in_evaluation = False
             # The pinned judge falls through after its last retry. A real
             # zero score still has a result object and must be published.
-            if result is None:
+            if self.reply_error:
+                self.failed_method = f"{name} ({self.reply_error})"
+            elif result is None:
                 self.failed_method = name
             return result
 
         return checked
+
+
+def _prepare_judge_score(choice: Any) -> str | None:
+    """Keep the pinned judge's flat-object parser on the overall verdict."""
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", None)
+    if not isinstance(content, str):
+        return None
+
+    # All three evaluation methods select this first brace-free object.
+    selected = re.search(r"\{[^{}]*\}", content)
+    if not selected:
+        return None
+    start = content.index("{")
+    try:
+        pairs, end = json.JSONDecoder(object_pairs_hook=list).raw_decode(content, start)
+    except (ValueError, RecursionError):
+        # Keep the existing checks on flat replies embedded in malformed text.
+        try:
+            pairs = json.loads(selected.group(), object_pairs_hook=list)
+        except ValueError:
+            return None
+        start, end = selected.span()
+
+    flatten = selected.span() != (start, end)
+    scores = [value for key, value in pairs if key == "score"]
+    if not scores:
+        return "missing overall score" if flatten else None
+    if len(scores) > 1:
+        return "duplicate score"
+    score = scores[0]
+    if isinstance(score, bool):
+        return "boolean score"
+    try:
+        if not math.isfinite(float(score)):
+            return "non-finite score"
+    except OverflowError:
+        return "non-finite score"
+    except (TypeError, ValueError):
+        return "invalid overall score" if flatten else None
+
+    verdict = dict(pairs)
+    if flatten or "reasoning" not in verdict:
+        # Supply a missing reason to avoid the decimal-only fallback. Escape
+        # literal braces so the judge's regex sees one object and its JSON
+        # decoder restores the exact explanation for the call log.
+        reason = str(verdict.get("reasoning", ""))
+        raw = json.dumps({"score": score, "reasoning": reason})
+        body = raw[1:-1].replace("{", r"\u007b").replace("}", r"\u007d")
+        message.content = "{" + body + "}"
+    return None
+
+
+def _has_email_labels(choices: Any, expected: dict[str, Any]) -> bool:
+    """Check the same first flat object read by the pinned email graders."""
+    message = getattr(choices[0], "message", None) if choices else None
+    content = getattr(message, "content", None)
+    if not isinstance(content, str):
+        return False
+    match = re.search(r"\{[^{}]*\}", content)
+    if not match:
+        return False
+    try:
+        labels = json.loads(match.group())
+    except ValueError:
+        return False
+    # Even emails the assistant omitted get an explicit "unmentioned" label.
+    return all(
+        isinstance(labels.get(key), str) and labels[key].strip() for key in expected
+    )
+
+
+@contextmanager
+def _track_completions(judge: _TrialJudge | None, expected: dict[str, Any] | None):
+    # The pinned judge can parse a numeric score from truncated JSON and
+    # drops finish_reason. Some task graders also call the client directly.
+    client = getattr(judge, "client", None)
+    if judge is None or client is None:
+        yield
+        return
+
+    completions = client.chat.completions
+    create = completions.create
+    pending_direct = None
+
+    def remember_failure(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        nonlocal pending_direct
+        # Snapshot the request in case the caller reuses a mutable prompt.
+        try:
+            pending_direct = deepcopy((args, kwargs))
+        except (TypeError, ValueError, RecursionError):
+            judge.failed_method = "chat.completions.create"
+
+    def tracked(*args: Any, **kwargs: Any) -> Any:
+        nonlocal pending_direct
+        if pending_direct is not None:
+            # Only an immediate retry of this request can recover the outage.
+            if judge.in_evaluation or pending_direct != (args, kwargs):
+                judge.failed_method = "chat.completions.create"
+            pending_direct = None
+        try:
+            reply = create(*args, **kwargs)
+        except Exception:
+            if not judge.in_evaluation:
+                remember_failure(args, kwargs)
+            raise
+        choices = getattr(reply, "choices", None)
+        reason = getattr(choices[0], "finish_reason", None) if choices else None
+        incomplete = reason in ("length", "content_filter")
+        if judge.in_evaluation:
+            # Only the last attempt of this evaluation supplies its verdict.
+            judge.reply_error = None
+            if incomplete:
+                judge.reply_error = "incomplete reply"
+            elif choices:
+                judge.reply_error = _prepare_judge_score(choices[0])
+        elif incomplete:
+            # Direct client calls have no enclosing retry boundary.
+            judge.failed_method = "chat.completions.create"
+        elif expected and not _has_email_labels(choices, expected):
+            # Parse failures can be retried inside the task grader, which
+            # otherwise falls back to zero accuracy after the last attempt.
+            remember_failure(args, kwargs)
+        return reply
+
+    completions.create = tracked
+    try:
+        yield
+        if pending_direct is not None:
+            judge.failed_method = "chat.completions.create"
+    finally:
+        completions.create = create
 
 
 def _publish_graded_trace(
@@ -147,9 +378,7 @@ def _publish_graded_trace(
     try:
         original_mode = stat.S_IMODE(target.stat().st_mode)
     except FileNotFoundError as exc:
-        raise RuntimeError(
-            "trace changed during grading; retry with the latest evidence"
-        ) from exc
+        raise _TraceChanged() from exc
     temporary: Path | None = None
     try:
         with NamedTemporaryFile(
@@ -161,18 +390,22 @@ def _publish_graded_trace(
             delete=False,
         ) as output:
             temporary = Path(output.name)
-            for event in events:
-                output.write(json.dumps(event, ensure_ascii=False) + "\n")
+            for index, event in enumerate(events, 1):
+                try:
+                    line = json.dumps(event, ensure_ascii=False, allow_nan=False)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Cannot serialize graded trace event {index}: {exc}"
+                    ) from exc
+                output.write(line + "\n")
         temporary.chmod(original_mode)
         # Check as late as possible, including changes during serialization.
         try:
             current_version = _trace_version(trace_path)
         except FileNotFoundError as exc:
-            raise RuntimeError(
-                "trace changed during grading; retry with the latest evidence"
-            ) from exc
+            raise _TraceChanged() from exc
         if current_version != version:
-            raise RuntimeError("trace changed during grading; retry with the latest evidence")
+            raise _TraceChanged()
         os.replace(temporary, target)
     finally:
         if temporary is not None:
@@ -180,8 +413,9 @@ def _publish_graded_trace(
 
 
 def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None = None,
-                env_snapshot_data: dict | None = None) -> dict:
-    """Grade a trace file and return scores."""
+                env_snapshot_data: dict | None = None, *,
+                require_trace_end: bool = False) -> dict:
+    """Grade an offline archive. Require a terminal event for live inputs."""
     trace_path = Path(trace_path)
     task_yaml_path = Path(task_yaml_path)
 
@@ -205,6 +439,9 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
             f"task definition for {task.task_id!r}"
         )
 
+    # Regrading reads command results from a separate file, outside the trace.
+    _validate_snapshot_coverage(task, env_snapshot_data)
+
     # Snapshot raw trace events upfront so concurrent edits/deletes during
     # grading do not corrupt or fail post-grade publication reads.
     try:
@@ -219,20 +456,43 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
         if not changed:
             raise
     if changed:
-        raise RuntimeError("trace changed during grading; retry with the latest evidence")
+        raise _TraceChanged()
 
-    _validate_single_trial(_existing, start.trace_id)
+    _validate_single_trial(_existing, start.trace_id, require_trace_end=require_trace_end)
+    env_snapshot_data = _bind_env_snapshot(_existing, env_snapshot_data)
 
-    # A lost /exec response has no stdout for the task grader to inspect.
-    # A completed command can legitimately report a nonzero exit status.
+    # Standalone regrades need the same evidence as the original conversion.
+    for action in getattr(task, "expected_actions", ()):
+        if action.required and not isinstance(audit_data.get(action.service), dict):
+            raise ValueError(f"Missing required audit object for {action.service}")
+
+    # The sandbox returns -1 for a command timeout under HTTP 200.
+    # Other negative return codes indicate termination by a signal.
+    # Completed checks may legitimately return a positive exit status.
     if env_snapshot_data:
         for index, command in enumerate(task.env_snapshot_commands, start=1):
             entry = env_snapshot_data.get(f"cmd:{command}")
-            if isinstance(entry, dict) and entry.get("error") is not None:
+            if not isinstance(entry, dict):
+                continue
+            code = entry.get("exit_code")
+            if entry.get("error") is not None or (isinstance(code, int) and code < 0):
                 raise RuntimeError(
                     f"Sandbox snapshot command {index} failed for {task.task_id}. "
                     "See env_snapshot.json for details."
                 )
+
+        # File reads include individual matches of a declared glob. Only the
+        # collector can distinguish transport failures from missing outputs.
+        if any(
+            key.startswith("file:")
+            and isinstance(value, dict)
+            and value.get("capture_failed") is True
+            for key, value in env_snapshot_data.items()
+        ):
+            raise RuntimeError(
+                f"Sandbox snapshot file capture failed for {task.task_id}. "
+                "See env_snapshot.json for details."
+            )
 
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
@@ -255,7 +515,14 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
             )
         except Exception as exc:
             raise RuntimeError("Failed to initialize configured judge") from exc
-        judge = _TrialJudge(configured)
+        # The pinned reproduction graders use these two names for the
+        # reference. Other tasks can have unrelated local grader files.
+        local_files = getattr(task, "local_grader_files", ())
+        requires_reference = any(
+            getattr(grader, field, None) in local_files
+            for field in ("REFERENCE_IMAGE_PATH", "GT_FILE")
+        )
+        judge = _TrialJudge(configured, requires_reference=requires_reference)
 
     # Run grading
     params = inspect.signature(grader.grade).parameters
@@ -265,7 +532,9 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     if "env_snapshot" in params:
         kwargs["env_snapshot"] = env_snapshot_data
 
-    scores = grader.grade(messages, dispatches, task, **kwargs)
+    expected = getattr(grader, "EXPECTED_CLASSIFICATIONS", None)
+    with _track_completions(judge, expected):
+        scores = grader.grade(messages, dispatches, task, **kwargs)
     if judge is not None and judge.failed_method:
         raise RuntimeError(
             f"Judge {judge.failed_method} failed, cannot publish a partial score"
@@ -353,13 +622,22 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
 
 def main():
     parser = argparse.ArgumentParser(description="Run claw-eval grader on a trace")
+    parser.add_argument(
+        "--allow-missing-trace-end",
+        action="store_true",
+        help="Grade a closed legacy archive without trace_end. Never use on a live trace.",
+    )
     parser.add_argument("--trace", required=True, help="Path to trace JSONL")
     parser.add_argument("--task-yaml", required=True, help="Path to task.yaml")
     parser.add_argument("--judge-model", default=None, help="Judge model ID")
     parser.add_argument("--judge-base-url", default=None,
                         help="Judge API base URL")
     parser.add_argument("--judge-api-key", default=None, help="Judge API key")
-    parser.add_argument("--env-snapshot", default=None, help="Path to env_snapshot JSON file")
+    parser.add_argument(
+        "--env-snapshot",
+        default=None,
+        help="Trial env_snapshot.json (required for snapshot commands or literal files)",
+    )
     args = parser.parse_args()
 
     judge_config = _normalize_judge_config({
@@ -373,7 +651,14 @@ def main():
         with open(args.env_snapshot, encoding="utf-8-sig") as f:
             env_snapshot = json.load(f)
 
-    result = grade_trace(args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot)
+    try:
+        result = grade_trace(
+            args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot,
+            require_trace_end=not args.allow_missing_trace_end,
+        )
+    except (_TraceChanged, _IncompleteTrace) as exc:
+        # Distinguish a rejected publication from a post-write failure.
+        parser.exit(getattr(os, "EX_TEMPFAIL", 75), f"[grader] {exc}\n")
     print(json.dumps(result, indent=2))
 
 

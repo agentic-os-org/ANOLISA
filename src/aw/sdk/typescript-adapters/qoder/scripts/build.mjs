@@ -11,7 +11,7 @@ await copyFile(
   new URL("LICENSE", output),
 );
 
-for (const name of ["index.mjs", "bash.mjs", "bash-approval.mjs", "query.mjs"]) {
+for (const name of ["index.mjs", "session.mjs", "session-storage.mjs", "bash.mjs", "bash-approval.mjs", "query.mjs"]) {
   const source = (await readFile(new URL(`src/${name}`, root), "utf8"))
     .replaceAll(
       "../../../typescript/src/configuration.mjs",
@@ -35,3 +35,5 @@ await copyFile(
   new URL("../../../crates/aw-adapter/native/shared/tool-hooks.mjs", root),
   new URL("native/shared/tool-hooks.mjs", output),
 );
+
+await copyFile(new URL("src/session.d.ts", root), new URL("session.d.ts", output));

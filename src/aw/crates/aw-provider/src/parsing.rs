@@ -71,7 +71,11 @@ impl<'de> Visitor<'de> for Checked {
     }
 }
 
-pub(crate) fn parse(bytes: &[u8]) -> Result<Value, Error> {
+/// Decode one bounded JSON value without losing duplicate keys.
+///
+/// # Errors
+/// Rejects ambiguous, malformed or oversized external JSON.
+pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
     if bytes.len() > MAX_MESSAGE_BYTES {
         return Err(Error::Invalid("message size limit"));
     }

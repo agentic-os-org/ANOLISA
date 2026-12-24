@@ -111,6 +111,33 @@ struct EventStep {
     value: Value,
 }
 
+// The shared flag must never require a target that only has best-effort steps.
+// Projection still enforces each applicable step on mixed targets.
+fn required_for_all_targets(steps: &[EventStep], agents: &Value) -> Result<bool, Error> {
+    if !steps.iter().any(|step| step.order != Order::BestEffort) {
+        return Ok(false);
+    }
+    let event_tools = ["*".to_owned()];
+    'targets: for (target, agent) in agents.as_object().ok_or(Error::InvalidSchema)? {
+        let adapter = agent["adapter"].as_str().ok_or(Error::InvalidSchema)?;
+        let mut applies = false;
+        for step in steps {
+            if crate::requirements::matching_step_tools(&step.value, target, adapter, &event_tools)?
+                .is_some()
+            {
+                if step.order != Order::BestEffort {
+                    continue 'targets;
+                }
+                applies = true;
+            }
+        }
+        if applies {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn insert(
     events: &mut BTreeMap<String, Vec<EventStep>>,
     event: &str,
@@ -210,13 +237,16 @@ fn custom_step(
     if providers.contains_key(&provider) {
         return Err(deployment_error(id, "command Provider ID already exists"));
     }
-    providers.insert(
-        provider.clone(),
-        json!({
-            "transport": {"type":"stdio", "location":"agent", "argv":argv},
-            "timeout_ms":1000, "max_output_bytes":32,
-        }),
-    );
+    let mut command = json!({
+        "transport": {"type":"stdio", "location":"agent", "argv":argv},
+        "timeout_ms":row.get("timeout_ms").cloned().unwrap_or_else(|| json!(1000)),
+        "max_output_bytes":crate::MAX_BOOLEAN_BYTES,
+    });
+    if let Some(reply) = row.get("reply") {
+        command["reply"] = reply.clone();
+        command["max_output_bytes"] = json!(crate::MAX_DECISION_BYTES);
+    }
+    providers.insert(provider.clone(), command);
     let default_effect = if row["mode"] == "enforce" && event == "tool.before" {
         "block"
     } else {
@@ -399,7 +429,7 @@ pub(super) fn compile(
                 }
             }
         }
-        let required = steps.iter().any(|s| s.order != Order::BestEffort);
+        let required = required_for_all_targets(&steps, &effective["spec"]["agents"])?;
         effective["spec"]["events"][event] = json!({"enabled":true,"required":required,"steps":steps.into_iter().map(|s|s.value).collect::<Vec<_>>()});
     }
     Ok(())

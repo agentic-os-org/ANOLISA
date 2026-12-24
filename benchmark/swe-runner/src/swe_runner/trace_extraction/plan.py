@@ -68,6 +68,8 @@ class TraceCollectionPlan(BaseModel):
         should_collect = resolved_start_ns is not None or run_metadata_path is not None
         if not should_collect and end != "now":
             raise ExtractionError("--end requires --start or --run-metadata")
+        if not should_collect and openclaw_profiles_dir is not None:
+            raise ExtractionError("--openclaw-profiles-dir requires --start or --run-metadata")
 
         if not should_collect:
             return cls(should_collect=False)

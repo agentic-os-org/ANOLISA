@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use skillfs_core::startup_io::write_pid;
 use tracing::{info, warn};
 
 mod backing;
@@ -620,11 +621,6 @@ fn read_pid(path: &Path) -> Option<i32> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
-}
-
-fn write_pid(path: &Path, pid: u32) -> Result<(), Box<dyn Error>> {
-    std::fs::write(path, format!("{pid}\n"))?;
-    Ok(())
 }
 
 /// Observed state of a managed mountpoint.

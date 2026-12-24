@@ -85,8 +85,11 @@ pub(crate) fn bind_worker(
     {
         return Err("invalid Codex gateway target executable or provider selector".into());
     }
-    let required = document["spec"]["events"]["tool.before"]["required"] == true
-        && steps.iter().any(|step| step.event == "tool.before");
+    let event_required = document["spec"]["events"]["tool.before"]["required"] == true;
+    let required = steps.iter().any(|step| {
+        step.event == "tool.before"
+            && (event_required || step.assurance.as_deref() == Some("enforce"))
+    });
     routes.bind_native_launch(argv, required);
     Ok(())
 }

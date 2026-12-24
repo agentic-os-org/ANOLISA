@@ -46,12 +46,8 @@ fi
 log "skillfs version: $("$SKILLFS_BIN" --version 2>&1 | head -1)"
 log "uid=$(id -u) gid=$(id -g) source=${SOURCE_DIR:-<unset>} mountpoint=${MOUNTPOINT:-<unset>}"
 
-# Word splitting on SKILLFS_EXTRA_ARGS is intentional: the value is an argument
-# list, not a single argument.
-declare -a extra=()
-if [[ -n "$EXTRA_ARGS" ]]; then
-	read -r -a extra <<<"$EXTRA_ARGS"
-fi
+# Normalize whitespace because read stops at the first newline.
+read -r -a extra <<<"${EXTRA_ARGS//[[:space:]]/ }"
 
 # `--foreground` keeps SkillFS as a direct child that this container's PID 1
 # supervisor can stop, reap, and restart. The detached `--managed` mode and its

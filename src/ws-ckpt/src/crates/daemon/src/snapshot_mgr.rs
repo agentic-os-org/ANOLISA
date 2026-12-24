@@ -176,14 +176,34 @@ pub(crate) async fn persist_index_after_cleanup(
     arc: &Arc<RwLock<WorkspaceState>>,
     snap_dir: &Path,
     label: &str,
-) {
-    let ws = arc.read().await;
-    if let Err(e) = index_store::save(snap_dir, &ws.index).await {
-        tracing::warn!("{}: failed to save index: {:#}", label, e);
+) -> anyhow::Result<()> {
+    let index_result = {
+        let ws = arc.read().await;
+        index_store::save(snap_dir, &ws.index).await
+    };
+    {
+        let mut ws = arc.write().await;
+        ws.cleanup_index_pending_persist = index_result.is_err();
     }
-    drop(ws);
-    if let Err(e) = state.save_manifest().await {
+    let manifest_result = state.save_manifest().await;
+
+    let mut failures = Vec::new();
+    if let Err(e) = index_result {
+        tracing::warn!("{}: failed to save index: {:#}", label, e);
+        failures.push(format!(
+            "failed to save index {}: {:#}",
+            snap_dir.join(ws_ckpt_common::INDEX_FILE).display(),
+            e
+        ));
+    }
+    if let Err(e) = manifest_result {
         tracing::warn!("{}: save_manifest failed: {:#}", label, e);
+        failures.push(format!("save_manifest failed: {:#}", e));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(failures.join("; ")))
     }
 }
 
@@ -202,7 +222,7 @@ pub async fn ensure_index_dir(dir: &PathBuf, label: &str) -> bool {
     true
 }
 
-fn workspace_not_found(workspace: &str) -> Response {
+pub(crate) fn workspace_not_found(workspace: &str) -> Response {
     Response::Error {
         code: ErrorCode::WorkspaceNotFound,
         message: format!("workspace not found: {}", workspace),
@@ -1053,8 +1073,6 @@ pub async fn cleanup_snapshots(
     workspace: &str,
     keep: Option<u32>,
 ) -> anyhow::Result<Response> {
-    let keep = keep.unwrap_or(20) as usize;
-
     let arc = match state.resolve_workspace(workspace).await {
         Some(a) => a,
         None => return Ok(workspace_not_found(workspace)),
@@ -1076,26 +1094,11 @@ pub async fn cleanup_snapshots(
         let ws = arc.read().await;
         let snap_dir = state.index_dir(&ws_id);
 
-        // `missing` entries are skipped: their subvolume is already gone
-        // (flagged by reconcile or by a NotFound cleanup, #3053 review P2),
-        // re-selecting them would retry-and-warn on every pass forever.
-        let mut unpinned: Vec<(String, chrono::DateTime<chrono::Utc>)> = ws
-            .index
-            .snapshots
-            .iter()
-            .filter(|(_, meta)| !meta.pinned && !meta.missing)
-            .map(|(id, meta)| (id.clone(), meta.created_at))
+        let to_remove_ids: Vec<String> = crate::cleanup_plan::plan(&ws.index, keep)
+            .remove
+            .into_iter()
+            .map(|(_, id)| id.to_owned())
             .collect();
-        unpinned.sort_by_key(|(_, ts)| *ts);
-
-        let to_remove_ids: Vec<String> = if unpinned.len() > keep {
-            unpinned[..unpinned.len() - keep]
-                .iter()
-                .map(|(id, _)| id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         (to_remove_ids, snap_dir)
     };
@@ -1107,17 +1110,28 @@ pub async fn cleanup_snapshots(
         .with_context(|| format!("Failed to create index dir: {:?}", snap_dir))?;
 
     let outcome = delete_snapshots_locked(state, &arc, &ws_id, &to_remove_ids, "cleanup").await;
-    if outcome.index_changed {
-        persist_index_after_cleanup(state, &arc, &snap_dir, "cleanup").await;
-    }
-    if !outcome.failed.is_empty() {
-        // User-triggered → surface partial failure as Err so the CLI exits non-zero.
-        anyhow::bail!(
-            "cleanup_snapshots: deleted {}/{}, failed: {:?}",
+    let pending_persist = arc.read().await.cleanup_index_pending_persist;
+    let persist_result = if outcome.index_changed || pending_persist {
+        persist_index_after_cleanup(state, &arc, &snap_dir, "cleanup").await
+    } else {
+        Ok(())
+    };
+    if !outcome.failed.is_empty() || persist_result.is_err() {
+        // User-triggered → surface partial failure and persistence failures as
+        // Err so the CLI exits non-zero while still reporting what happened.
+        let mut message = format!(
+            "cleanup_snapshots: deleted {}/{} snapshot(s) (removed: {:?})",
             outcome.removed.len(),
             to_remove_ids.len(),
-            outcome.failed
+            outcome.removed
         );
+        if let Err(e) = persist_result {
+            message.push_str(&format!("; cleanup persistence failed: {:#}", e));
+        }
+        if !outcome.failed.is_empty() {
+            message.push_str(&format!("; failed: {:?}", outcome.failed));
+        }
+        anyhow::bail!(message);
     }
     Ok(Response::CleanupOk {
         removed: outcome.removed,
@@ -1542,6 +1556,10 @@ mod tests {
 
             let resp = cleanup_snapshots(&fx.state, &ws_ref, None).await.unwrap();
             assert_detach_error(resp, "cleanup_snapshots", expect_dir_note);
+
+            fx.state.mark_bootstrapped();
+            let resp = crate::cleanup_plan::preview(&fx.state, &ws_ref, None).await;
+            assert_detach_error(resp, "cleanup preview", expect_dir_note);
         }
     }
 
@@ -2862,6 +2880,339 @@ mod tests {
             list_snapshot_page(&state, Some("ws-partial"), 10, None, false, false).await.unwrap(),
             Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "snap-3")
+        ));
+    }
+
+    /// Every path below `root` with its type, mtime and file content.
+    fn tree(root: &std::path::Path) -> Vec<(PathBuf, std::fs::FileType, i64, i64, Vec<u8>)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let content = if meta.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            if meta.is_dir() {
+                pending.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            }
+            found.push((
+                path,
+                meta.file_type(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                content,
+            ));
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    #[tokio::test]
+    async fn cleanup_preview_matches_cleanup_and_writes_nothing() {
+        for keep in [Some(0), Some(2), Some(25), Some(30), None] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_root = tmp.path().join("data");
+            let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+            let state = Arc::new(DaemonState::new(
+                test_config(),
+                backend.clone(),
+                tmp.path().join("state"),
+            ));
+            state.mark_bootstrapped();
+            let subvol = data_root.join("ws-preview");
+            std::fs::create_dir_all(&subvol).unwrap();
+            let ws_path = tmp.path().join("ws-link");
+            std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+            // 25 eligible snapshots in groups of five with equal timestamps.
+            let now = Utc::now();
+            let mut idx = SnapshotIndex::new(ws_path.clone());
+            for i in 0..25 {
+                idx.snapshots.insert(
+                    format!("snap-{i:02}"),
+                    make_snapshot_meta_at(false, now + Duration::seconds(i / 5)),
+                );
+            }
+            idx.snapshots
+                .insert("pinned".into(), make_snapshot_meta_at(true, now));
+            let mut gone = make_snapshot_meta_at(false, now);
+            gone.missing = true;
+            idx.snapshots.insert("gone".into(), gone);
+            state
+                .register_workspace("ws-preview".into(), ws_path.clone(), idx)
+                .unwrap();
+            let arc = state.get_by_wsid("ws-preview").unwrap();
+            // A cleanup would retry this save, so a preview must leave it pending.
+            arc.write().await.cleanup_index_pending_persist = true;
+
+            let files = tree(tmp.path());
+            let index = serde_json::to_value(&arc.read().await.index).unwrap();
+            let ws_ref = ws_path.to_str().unwrap();
+            let Response::CleanupPreviewOk { preview } =
+                crate::cleanup_plan::preview(&state, ws_ref, keep).await
+            else {
+                panic!("expected a preview for keep {keep:?}");
+            };
+
+            assert_eq!(backend.call_count(), 0, "preview must not reach deletion");
+            assert_eq!(tree(tmp.path()), files, "preview must not write files");
+            assert_eq!(
+                serde_json::to_value(&arc.read().await.index).unwrap(),
+                index
+            );
+            assert!(arc.read().await.cleanup_index_pending_persist);
+            assert_eq!(preview.keep, keep.unwrap_or(20));
+            assert_eq!(preview.ws_id, "ws-preview");
+            assert_eq!((preview.pinned_count, preview.missing_count), (1, 1));
+            assert_eq!(preview.remove_count + preview.retain_count, 25);
+            assert_eq!(preview.remove.len() as u64, preview.remove_count.min(20));
+            assert_eq!(preview.oldest_retained.is_none(), keep == Some(0));
+
+            let Response::CleanupOk { mut removed } =
+                cleanup_snapshots(&state, ws_ref, keep).await.unwrap()
+            else {
+                panic!("expected cleanup to succeed for keep {keep:?}");
+            };
+            removed.sort();
+            assert_eq!(removed.len() as u64, preview.remove_count);
+            // IDs follow the creation order here, so the oldest ones come first.
+            let previewed: Vec<_> = preview.remove.into_iter().map(|snap| snap.id).collect();
+            assert_eq!(previewed, removed[..previewed.len()]);
+            if let Some(oldest) = preview.oldest_retained {
+                assert!(arc.read().await.index.snapshots.contains_key(&oldest.id));
+                assert!(removed.iter().all(|id| *id < oldest.id));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_preview_does_not_set_up_storage() {
+        let fx = GuardFixture::new("ws-cold");
+        fx.add_snapshot("snap-1").await;
+        let files = tree(fx._temp.path());
+
+        let resp =
+            crate::cleanup_plan::preview(&fx.state, fx.ws_link.to_str().unwrap(), Some(0)).await;
+
+        assert!(
+            matches!(
+                &resp,
+                Response::Error { code: ErrorCode::InternalError, message }
+                    if message.contains("snapshot storage is not ready")
+            ),
+            "{resp:?}"
+        );
+        assert!(!fx.state.is_bootstrapped());
+        assert_eq!(tree(fx._temp.path()), files);
+    }
+
+    #[tokio::test]
+    async fn cleanup_index_save_failure_returns_err_with_partial_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("cleanup-save-fail-data");
+        let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().to_path_buf(),
+        ));
+        let ws_id = "ws-cleanup-index-fail";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        let ws_path = tmp.path().join("ws-cleanup-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let idx = chain_index(&ws_path, ws_id, 3);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &idx).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), idx)
+            .unwrap();
+
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect_err("cleanup must return Err when index save fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("deleted 2/2"), "{message}");
+        assert!(
+            message.contains("snap-1") && message.contains("snap-2"),
+            "{message}"
+        );
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+        assert!(message.contains("index.json"), "{message}");
+        assert!(
+            message.contains("injected atomic rename failure"),
+            "{message}"
+        );
+
+        let arc = state
+            .get_by_wsid(ws_id)
+            .expect("workspace still registered");
+        assert_eq!(arc.read().await.index.snapshots.len(), 1);
+        assert!(arc.read().await.index.snapshots.contains_key("snap-3"));
+        let on_disk = index_store::load(&snap_dir).await.unwrap();
+        assert_eq!(on_disk.snapshots.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn cleanup_index_save_failure_keeps_backend_failure_visible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("cleanup-both-fail-data");
+        let backend = Arc::new(PartialFailBackend::new(
+            data_root.clone(),
+            ["snap-3".to_string()],
+        ));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().to_path_buf(),
+        ));
+        let ws_id = "ws-cleanup-both-fail";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        let ws_path = tmp.path().join("ws-cleanup-both-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let idx = chain_index(&ws_path, ws_id, 3);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &idx).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), idx)
+            .unwrap();
+
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(0))
+            .await
+            .expect_err("cleanup must return Err when index save and deletes fail");
+        let message = format!("{err:#}");
+        assert!(message.contains("deleted 2/3"), "{message}");
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+        assert!(message.contains("index.json"), "{message}");
+        assert!(
+            message.contains("simulated backend failure for snap-3"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_index_save_failure_retries_persistence_on_next_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("cleanup-retry-data");
+        let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().to_path_buf(),
+        ));
+        let ws_id = "ws-cleanup-retry";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        let ws_path = tmp.path().join("ws-cleanup-retry-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let idx = chain_index(&ws_path, ws_id, 3);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &idx).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), idx)
+            .unwrap();
+
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect_err("first cleanup must return Err when index save fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("deleted 2/2"), "{message}");
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+
+        // Retry while persistence is still failing: no snapshots are removed,
+        // but the stale on-disk index must still be surfaced as an error.
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect_err("retry must fail while index persistence still fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("deleted 0/0"), "{message}");
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+        assert_eq!(
+            index_store::load(&snap_dir).await.unwrap().snapshots.len(),
+            3
+        );
+
+        // Once persistence succeeds, the retry completes and flushes the index.
+        let response = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect("retry must succeed once index persistence succeeds");
+        assert!(matches!(
+            response,
+            Response::CleanupOk { ref removed } if removed.is_empty()
+        ));
+        let on_disk = index_store::load(&snap_dir).await.unwrap();
+        assert_eq!(on_disk.snapshots.len(), 1);
+        assert!(on_disk.snapshots.contains_key("snap-3"));
+
+        // A subsequent no-op cleanup stays successful without extra work.
+        let response = cleanup_snapshots(&state, ws_id, Some(1)).await.unwrap();
+        assert!(matches!(
+            response,
+            Response::CleanupOk { ref removed } if removed.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn cleanup_manifest_only_failure_uses_neutral_prefix_and_keeps_index_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("cleanup-manifest-fail-data");
+        let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().to_path_buf(),
+        ));
+        let ws_id = "ws-cleanup-manifest-fail";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        let ws_path = tmp.path().join("ws-cleanup-manifest-fail-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let idx = chain_index(&ws_path, ws_id, 3);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &idx).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), idx)
+            .unwrap();
+
+        let manifest_path = state.state_dir.join("state.json");
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(manifest_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect_err("cleanup must return Err when manifest save fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+        assert!(message.contains("save_manifest failed"), "{message}");
+        assert_eq!(
+            index_store::load(&snap_dir).await.unwrap().snapshots.len(),
+            1
+        );
+        let retry = cleanup_snapshots(&state, ws_id, Some(1)).await.unwrap();
+        assert!(matches!(
+            retry,
+            Response::CleanupOk { ref removed } if removed.is_empty()
         ));
     }
 

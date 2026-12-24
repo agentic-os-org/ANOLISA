@@ -7,10 +7,6 @@ MODULE_NAME := char_device
 MODULE_KO := $(MODULE_DIR)/$(MODULE_NAME).ko
 DEVICE_NAME := chardev
 
-ifeq ($(wildcard $(KERNEL_DIR)),)
-$(error Kernel build directory not found: $(KERNEL_DIR). Please run: sudo yum install kernel-devel-$(shell uname -r))
-endif
-
 all: check-deps modules
 
 check-deps:
@@ -22,10 +18,14 @@ check-deps:
 	@echo "✓ Kernel build directory: $(KERNEL_DIR)"
 
 modules:
-	make -C $(KERNEL_DIR) M=$(MODULE_DIR) modules
+	$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" modules
 
 clean:
-	make -C $(KERNEL_DIR) M=$(MODULE_DIR) clean
+	@if [ -d "$(KERNEL_DIR)" ]; then \
+		$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" clean; \
+	else \
+		echo "Kernel build directory not found: $(KERNEL_DIR); skipping clean"; \
+	fi
 
 rebuild: clean all
 
@@ -49,9 +49,10 @@ endif
 
 status status-after-unload:
 	@echo "=== Module Status ==="
-	@if lsmod | grep -q "^$(MODULE_NAME) "; then \
+	@lsmod_out=$$(lsmod) || { echo "Error: Failed to query loaded modules (lsmod exited $$?)" >&2; exit 1; }; \
+	if matched=$$(printf '%s\n' "$$lsmod_out" | grep -- "^$(MODULE_NAME)[[:space:]]"); then \
 		echo "Module is loaded"; \
-		lsmod | grep "^$(MODULE_NAME) "; \
+		printf '%s\n' "$$matched"; \
 	else \
 		echo "Module is not loaded"; \
 	fi
@@ -79,13 +80,13 @@ test: all install status
 	@echo ""
 	@echo "=== Testing Device Read ==="
 	@echo "Reading from /dev/$(DEVICE_NAME):"
-	@sudo cat /dev/$(DEVICE_NAME) || echo "Read test failed"
+	@sudo cat /dev/$(DEVICE_NAME) || { echo "Read test failed"; exit 1; }
 	@echo ""
 	@echo "=== Testing Device Write ==="
 	@echo "Writing to /dev/$(DEVICE_NAME):"
 	@echo "Test message from user" | sudo tee /dev/$(DEVICE_NAME) > /dev/null
 	@echo "Reading back:"
-	@sudo cat /dev/$(DEVICE_NAME) || echo "Read back failed"
+	@sudo cat /dev/$(DEVICE_NAME) || { echo "Read back failed"; exit 1; }
 	@echo ""
 	@$(MAKE) -f "$(MAKEFILE_PATH)" KERNEL_DIR="$(KERNEL_DIR)" status
 

@@ -344,7 +344,7 @@ install_uv() {
 
     # Install uv (scope pipefail to a subshell so curl failures are not masked by sh exiting 0 on EOF)
     log_info "Installing uv (fast Python package manager)..."
-    if (set -o pipefail; curl -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null); then
+    if (set -o pipefail; curl --proto '=https' --proto-redir '=https' -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null); then
         hash -r 2>/dev/null || true
         local post_path_uv="" saw_candidate=false
         post_path_uv="$(command -v uv 2>/dev/null || true)"
@@ -599,8 +599,18 @@ install_node() {
     if [ "$DISTRO" = "termux" ]; then
         log_info "Installing Node.js via pkg..."
         if pkg install -y nodejs >/dev/null; then
-            local installed_ver
-            if installed_ver=$(node --version 2>/dev/null); then
+            # pkg can leave a shim that exits 0 with no version, so trim the
+            # first line like the managed runtimes below and require a value.
+            local installed_ver=""
+            if installed_ver="$(node --version 2>/dev/null)"; then
+                installed_ver="${installed_ver%%$'\n'*}"
+                installed_ver="${installed_ver//$'\r'/}"
+                installed_ver="${installed_ver#"${installed_ver%%[![:space:]]*}"}"
+                installed_ver="${installed_ver%"${installed_ver##*[![:space:]]}"}"
+            else
+                installed_ver=""
+            fi
+            if [ -n "$installed_ver" ]; then
                 log_success "Node.js $installed_ver installed via pkg"
                 HAS_NODE=true
             else
@@ -975,10 +985,20 @@ show_manual_install_hint() {
 # Global flag: set to true when venv already has all deps satisfied
 VENV_DEPS_OK=false
 
+can_reuse_venv() {
+    # Never execute an interpreter through a symlinked venv component.
+    [ -d venv ] && [ ! -L venv ] &&
+        [ -d venv/bin ] && [ ! -L venv/bin ] &&
+        [ -f venv/pyvenv.cfg ] && [ ! -L venv/pyvenv.cfg ]
+}
+
 check_venv_deps_satisfied() {
     # Returns 0 (true) if the venv exists and all Python dependencies are intact.
     # Returns 1 (false) if anything is missing or broken.
     if [ "$USE_VENV" = false ]; then
+        return 1
+    fi
+    if ! can_reuse_venv; then
         return 1
     fi
 
@@ -1056,7 +1076,7 @@ clone_repo() {
                 fi
                 # A retry marker must not be the first write into an unrelated directory.
                 if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}" &&
-                    { can_rebuild_venv || check_venv_deps_satisfied; }; then
+                    can_rebuild_venv; then
                     mkdir -p venv/.hermes-deps-pending
                 fi
             fi
@@ -1156,7 +1176,7 @@ setup_venv() {
         return 0
     fi
 
-    if [ -d venv ] && check_venv_deps_satisfied; then
+    if can_reuse_venv && check_venv_deps_satisfied; then
         log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
         VENV_DEPS_OK=true
         return 0
@@ -1270,7 +1290,15 @@ install_python_packages() {
         done
         if [ "$need_build_tools" = true ]; then
             log_info "Some build tools may be needed for Python packages..."
-            if command -v sudo &> /dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                # Containers and CI often run as root without sudo installed.
+                if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq \
+                    && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; then
+                    log_success "Build tools installed"
+                else
+                    log_warn "Failed to install build tools (build-essential, python3-dev, libffi-dev)"
+                fi
+            elif command -v sudo &> /dev/null; then
                 if sudo -n true 2>/dev/null; then
                     if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; then
                         log_success "Build tools installed"
@@ -1288,6 +1316,9 @@ install_python_packages() {
                         fi
                     fi
                 fi
+            else
+                log_warn "Build tools are missing and neither root nor sudo is available."
+                log_info "Install build-essential, python3-dev and libffi-dev manually, then re-run."
             fi
         fi
     fi
@@ -1326,7 +1357,7 @@ install_python_packages() {
             log_warn "Install with extras failed, trying base install..."
             if ! "$PIP_PYTHON" -m pip install -e "." -i https://mirrors.aliyun.com/pypi/simple/; then
                 log_error "Package installation failed."
-                log_info "Check that build tools are installed: sudo apt install build-essential python3-dev"
+                log_info "Check that build tools are installed: apt-get install build-essential python3-dev libffi-dev (prefix with sudo when not root)"
                 log_info "Then re-run: cd $INSTALL_DIR && source venv/bin/activate && pip install -e '.' -i https://mirrors.aliyun.com/pypi/simple/"
                 exit 1
             fi
@@ -1405,7 +1436,7 @@ setup_path() {
     if [ "$HERMES_BIN" -ef "$command_link_dir/hermes" ]; then
         log_info "hermes is already available at $command_link_display_dir/hermes"
     else
-        ln -sf "$HERMES_BIN" "$command_link_dir/hermes"
+        ln -sfn "$HERMES_BIN" "$command_link_dir/hermes"
         log_success "Symlinked hermes → $command_link_display_dir/hermes"
     fi
 
@@ -1430,8 +1461,11 @@ setup_path() {
                 [ -f "$HOME/.zprofile" ] && SHELL_CONFIGS+=("$HOME/.zprofile")
                 # If neither exists, create ~/.zshrc (common on fresh macOS installs)
                 if [ ${#SHELL_CONFIGS[@]} -eq 0 ]; then
-                    touch "$HOME/.zshrc"
-                    SHELL_CONFIGS+=("$HOME/.zshrc")
+                    if touch "$HOME/.zshrc" 2>/dev/null; then
+                        SHELL_CONFIGS+=("$HOME/.zshrc")
+                    else
+                        log_warn "Could not create ~/.zshrc; add ~/.local/bin to PATH there if needed."
+                    fi
                 fi
                 ;;
             bash)
@@ -1456,8 +1490,8 @@ setup_path() {
                 # fish uses ~/.config/fish/config.fish and fish_add_path — not export PATH=
                 IS_FISH=true
                 FISH_CONFIG="$HOME/.config/fish/config.fish"
-                mkdir -p "$(dirname "$FISH_CONFIG")"
-                touch "$FISH_CONFIG"
+                mkdir -p "$(dirname "$FISH_CONFIG")" 2>/dev/null || true
+                touch "$FISH_CONFIG" 2>/dev/null || true
                 ;;
             *)
                 [ -f "$HOME/.bashrc" ] && SHELL_CONFIGS+=("$HOME/.bashrc")
@@ -1469,37 +1503,73 @@ setup_path() {
         [ "$IS_FISH" = "false" ] && [ -f "$HOME/.profile" ] && SHELL_CONFIGS+=("$HOME/.profile")
 
         PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
+        PATH_HANDLED=false
+
+        # Grouped so a failing redirect (read-only file, missing parent
+        # directory, full disk) only warns instead of aborting under set -e.
+        _append_path_entry() {
+            local config_file="$1"
+            if [ "$config_file" = "$bash_login_extra" ]; then
+                # An earlier sourced config may already have added this entry.
+                {
+                    echo "" >> "$config_file" \
+                        && echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$config_file" \
+                        && printf '%s\n' \
+                            'case ":$PATH:" in' \
+                            '    *":$HOME/.local/bin:"*) ;;' \
+                            "    *) $PATH_LINE ;;" \
+                            'esac' >> "$config_file"
+                } 2>/dev/null
+            else
+                {
+                    echo "" >> "$config_file" \
+                        && echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$config_file" \
+                        && echo "$PATH_LINE" >> "$config_file"
+                } 2>/dev/null
+            fi
+        }
 
         for SHELL_CONFIG in "${SHELL_CONFIGS[@]}"; do
             if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])PATH=[^#;&|]*/\.local/bin/?($|\\$|[:;"'\''[:space:]&#|)$])'; then
-                echo "" >> "$SHELL_CONFIG"
-                echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$SHELL_CONFIG"
-                if [ "$SHELL_CONFIG" = "$bash_login_extra" ]; then
-                    # An earlier sourced config may already have added this entry.
-                    printf '%s\n' \
-                        'case ":$PATH:" in' \
-                        '    *":$HOME/.local/bin:"*) ;;' \
-                        "    *) $PATH_LINE ;;" \
-                        'esac' >> "$SHELL_CONFIG"
-                else
-                    echo "$PATH_LINE" >> "$SHELL_CONFIG"
+                if [ -e "$SHELL_CONFIG" ] && [ ! -w "$SHELL_CONFIG" ]; then
+                    log_warn "Could not update $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
+                    continue
+                fi
+                if [ ! -e "$SHELL_CONFIG" ] && [ ! -w "$(dirname "$SHELL_CONFIG")" ]; then
+                    log_warn "Could not create $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
+                    continue
+                fi
+                if ! _append_path_entry "$SHELL_CONFIG"; then
+                    log_warn "Could not update $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
+                    continue
                 fi
                 log_success "Added ~/.local/bin to PATH in $SHELL_CONFIG"
             fi
+            PATH_HANDLED=true
         done
 
         # fish uses fish_add_path instead of export PATH=...
         if [ "$IS_FISH" = "true" ]; then
             if ! grep -v '^[[:space:]]*#' "$FISH_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])fish_add_path[[:space:]]+[^#;&|]*/\.local/bin/?($|\\$|["'\''[:space:];&#|)$])'; then
-                echo "" >> "$FISH_CONFIG"
-                echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$FISH_CONFIG"
-                echo 'fish_add_path "$HOME/.local/bin"' >> "$FISH_CONFIG"
-                log_success "Added ~/.local/bin to PATH in $FISH_CONFIG"
+                if [ ! -w "$FISH_CONFIG" ] || [ ! -w "$(dirname "$FISH_CONFIG")" ]; then
+                    log_warn "Could not update $FISH_CONFIG; add fish_add_path manually."
+                elif ! {
+                    echo "" >> "$FISH_CONFIG" \
+                        && echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$FISH_CONFIG" \
+                        && echo 'fish_add_path "$HOME/.local/bin"' >> "$FISH_CONFIG"
+                } 2>/dev/null; then
+                    log_warn "Could not update $FISH_CONFIG; add fish_add_path manually."
+                else
+                    log_success "Added ~/.local/bin to PATH in $FISH_CONFIG"
+                    PATH_HANDLED=true
+                fi
+            else
+                PATH_HANDLED=true
             fi
         fi
 
-        if [ "$IS_FISH" = "false" ] && [ ${#SHELL_CONFIGS[@]} -eq 0 ]; then
-            log_warn "Could not detect shell config file to add ~/.local/bin to PATH"
+        if [ "$PATH_HANDLED" != true ]; then
+            log_warn "Could not update any shell config to add ~/.local/bin to PATH"
             log_info "Add manually: $PATH_LINE"
         fi
     else
@@ -1691,13 +1761,23 @@ install_node_deps() {
 
         # Install WhatsApp Bridge dependencies if present.
         # NOTE: @whiskeysockets/baileys is fetched directly from GitHub (not npm registry),
-        # so --registry mirror does NOT help. We use a timeout to avoid hanging.
+        # so --registry mirror does NOT help. Use a timeout when available to avoid hanging.
         if [ -f "$INSTALL_DIR/scripts/whatsapp-bridge/package.json" ]; then
-            log_info "Installing WhatsApp Bridge dependencies (timeout 120s)..."
+            local -a bridge_timeout=()
+            if command -v timeout >/dev/null 2>&1; then
+                bridge_timeout=(timeout 120)
+            elif command -v gtimeout >/dev/null 2>&1; then
+                bridge_timeout=(gtimeout 120)
+            fi
+            if [ "${#bridge_timeout[@]}" -gt 0 ]; then
+                log_info "Installing WhatsApp Bridge dependencies (timeout 120s)..."
+            else
+                log_info "Installing WhatsApp Bridge dependencies (no timeout command available)..."
+            fi
             log_warn "Note: WhatsApp Bridge has a GitHub dependency (@whiskeysockets/baileys)."
             log_warn "This step may be slow or fail in environments with restricted GitHub access."
             cd "$INSTALL_DIR/scripts/whatsapp-bridge"
-            if timeout 60 npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null; then
+            if "${bridge_timeout[@]}" npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null; then
                 log_success "WhatsApp Bridge dependencies installed"
             else
                 log_warn "WhatsApp Bridge npm install timed out or failed (WhatsApp tools will not work)"
@@ -1999,6 +2079,48 @@ maybe_start_gateway() {
     fi
 
     if [ "$should_install_gateway" = true ]; then
+        # kill -0 also succeeds for an unreaped zombie, so a launcher that
+        # exited immediately (missing or unusable entry point) would still
+        # look alive.
+        # Existing gateway harnesses keep a short PATH. Prefer PATH tools, then
+        # the absolute locations those harnesses still allow, and do not abort
+        # when sleep, ps, or tr are absent.
+        gateway_pause() {
+            if command -v sleep >/dev/null 2>&1; then
+                sleep 2
+            elif [ -x /bin/sleep ]; then
+                /bin/sleep 2
+            elif [ -x /usr/bin/sleep ]; then
+                /usr/bin/sleep 2
+            fi
+        }
+        gateway_process_is_live() {
+            local pid="$1" stat_line="" state="" ps_bin=""
+            kill -0 "$pid" 2>/dev/null || return 1
+            if [ -r "/proc/$pid/stat" ]; then
+                IFS= read -r stat_line < "/proc/$pid/stat" || return 1
+                state="${stat_line##*) }"
+                state="${state%% *}"
+            else
+                if command -v ps >/dev/null 2>&1; then
+                    ps_bin="ps"
+                elif [ -x /bin/ps ]; then
+                    ps_bin="/bin/ps"
+                elif [ -x /usr/bin/ps ]; then
+                    ps_bin="/usr/bin/ps"
+                else
+                    return 0
+                fi
+                state="$("$ps_bin" -o stat= -p "$pid" 2>/dev/null || true)"
+                state="${state//[[:space:]]/}"
+                [ -n "$state" ] || return 1
+            fi
+            case "$state" in
+                Z*) return 1 ;;
+            esac
+            return 0
+        }
+
         HERMES_CMD="$(get_hermes_command_path)"
 
         if [ "$DISTRO" != "termux" ] && command -v systemctl &> /dev/null; then
@@ -2021,6 +2143,12 @@ maybe_start_gateway() {
             fi
             nohup "$HERMES_CMD" gateway > "$HERMES_HOME/logs/gateway.log" 2>&1 &
             GATEWAY_PID=$!
+            gateway_pause
+            if ! gateway_process_is_live "$GATEWAY_PID"; then
+                log_warn "Gateway did not start (PID $GATEWAY_PID). Check ~/.hermes/logs/gateway.log"
+                log_info "Start it later with: hermes gateway"
+                return 0
+            fi
             log_success "Gateway started (PID $GATEWAY_PID). Logs: ~/.hermes/logs/gateway.log"
             log_info "To stop: kill $GATEWAY_PID"
             log_info "To restart later: hermes gateway"

@@ -534,3 +534,220 @@ fn mount_file_validation_logs_actual_error_once() {
         "mount config sources must not be empty"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn mount_does_not_block_when_sls_ops_log_is_fifo() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    if skip_if_telemetry_disabled() {
+        return;
+    }
+
+    fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn run_bounded(program: &str, args: &[&std::ffi::OsStr], timeout: Duration) -> bool {
+        let Ok(mut cmd_child) = Command::new(program)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(status) = wait_for_exit(&mut cmd_child, timeout) {
+            return status.success();
+        }
+        let _ = cmd_child.kill();
+        if wait_for_exit(&mut cmd_child, Duration::from_secs(3)).is_none() {
+            std::thread::spawn(move || {
+                let _ = cmd_child.wait();
+            });
+        }
+        false
+    }
+
+    fn fuse_available() -> bool {
+        Path::new("/dev/fuse").exists()
+            && run_bounded(
+                "fusermount3",
+                &[std::ffi::OsStr::new("--version")],
+                Duration::from_secs(3),
+            )
+    }
+
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available (/dev/fuse or fusermount3 missing)");
+        return;
+    }
+
+    fn is_mounted(path: &Path) -> bool {
+        let Ok(mounts) = std::fs::read("/proc/mounts") else {
+            return false;
+        };
+        skillfs_fuse::proc_mounts::mounts_contain_target(&mounts, path.as_os_str().as_bytes())
+    }
+
+    fn cleanup_mount_bounded(path: &Path) {
+        if !is_mounted(path) {
+            return;
+        }
+        let raw = path.as_os_str();
+        let attempts: [&[&std::ffi::OsStr]; 3] = [
+            &[std::ffi::OsStr::new("-u"), raw],
+            &[std::ffi::OsStr::new("-u"), std::ffi::OsStr::new("-z"), raw],
+            &[std::ffi::OsStr::new("-l"), raw],
+        ];
+        let programs = ["fusermount3", "fusermount3", "umount"];
+        for (prog, args) in programs.iter().zip(attempts.iter()) {
+            let _ = run_bounded(prog, args, Duration::from_secs(3));
+            let settle = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < settle {
+                if !is_mounted(path) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    struct MountGuard {
+        child: Option<Child>,
+        mountpoint: std::path::PathBuf,
+    }
+
+    impl Drop for MountGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    if wait_for_exit(&mut child, Duration::from_secs(3)).is_none() {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
+                }
+            }
+            cleanup_mount_bounded(&self.mountpoint);
+        }
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+    let ops_log = dir.path().join("skillfs-ops.jsonl");
+    let c_ops_log = CString::new(ops_log.as_os_str().as_bytes()).expect("fifo CString");
+    let rc = unsafe { libc::mkfifo(c_ops_log.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "create FIFO ops log target");
+
+    let stderr_path = dir.path().join("mount.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr log");
+
+    let source = tempfile::tempdir_in("/tmp").expect("source tempdir");
+    create_skill_dir(source.path(), "good-skill", VALID_SKILL);
+    let mountpoint_dir = tempfile::tempdir_in("/tmp").expect("mountpoint tempdir");
+    let mountpoint = mountpoint_dir
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| mountpoint_dir.path().to_path_buf());
+    let runtime_dir = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+
+    // SKILLFS_SLS_OPS_PATH routes both SlsOpsWriter and RuntimeMetricsWriter
+    // (called synchronously via emit_view_pruned() before FUSE starts) to the
+    // FIFO. SessionStatsWriter::default_path() targets the fixed deployment
+    // path and is covered directly by session_stats_writer::tests.
+    let child = Command::new(bin_path())
+        .args(["mount", "--foreground"])
+        .arg(source.path().as_os_str())
+        .arg(mountpoint.as_os_str())
+        .env("SKILLFS_SLS_OPS_PATH", &ops_log)
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn skillfs mount --foreground");
+
+    let mut guard = MountGuard {
+        child: Some(child),
+        mountpoint: mountpoint.clone(),
+    };
+
+    let startup_deadline = Instant::now() + Duration::from_secs(15);
+    let mut early_exit = None;
+    let mut mounted = false;
+    while Instant::now() < startup_deadline {
+        if let Some(status) = guard
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+        {
+            early_exit = Some(status);
+            break;
+        }
+        if is_mounted(&mountpoint) {
+            mounted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let read_stderr = || std::fs::read_to_string(&stderr_path).unwrap_or_default();
+
+    if !mounted {
+        let stderr = read_stderr();
+        panic!(
+            "skillfs mount did not reach mounted state with FIFO SLS ops log (early_exit={early_exit:?}):\n{stderr}"
+        );
+    }
+
+    // Unmount via fusermount3 rather than SIGTERM so teardown does not race
+    // signal-handler registration in main.rs; the FUSE loop returns Ok(()),
+    // exercising emit_mount_end(), flush_session_stats(), and finish_sls().
+    let unmount_ok = run_bounded(
+        "fusermount3",
+        &[std::ffi::OsStr::new("-u"), mountpoint.as_os_str()],
+        Duration::from_secs(5),
+    );
+    let exit_status = guard
+        .child
+        .as_mut()
+        .and_then(|c| wait_for_exit(c, Duration::from_secs(15)));
+
+    let still_mounted = is_mounted(&mountpoint);
+    cleanup_mount_bounded(&mountpoint);
+    let stderr = read_stderr();
+
+    assert!(
+        unmount_ok,
+        "fusermount3 -u failed to unmount test mountpoint:\n{stderr}"
+    );
+    let status = exit_status.unwrap_or_else(|| {
+        panic!("skillfs mount blocked during unmount shutdown with FIFO SLS ops log:\n{stderr}")
+    });
+    assert!(
+        status.success(),
+        "skillfs mount must exit cleanly on unmount with FIFO SLS ops log, got {status}:\n{stderr}"
+    );
+    assert!(
+        !still_mounted,
+        "mountpoint must be unmounted after clean shutdown:\n{stderr}"
+    );
+
+    let meta = std::fs::symlink_metadata(&ops_log).expect("stat FIFO ops log");
+    assert!(
+        meta.file_type().is_fifo(),
+        "mount must leave the deployment FIFO target untouched"
+    );
+}

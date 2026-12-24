@@ -69,6 +69,11 @@ session.start:
 为 `session_id` 生成新的 `session_epoch`，随 `session.start` 发送并保留至 `session.end`。
 在工具体采纳 `tool.before` 后调用载体。保持 Task、会话和映射可用，直至所有归属子进程退出。
 
+若 [`ProfileSource`](../deployment/native-sdk.md#标记同步工具的执行线程) 已包装获准执行的 `call: "sync"` 工具，
+请将宿主持有的 `TidCarrier` 和派发时的会话代次传给 `probe()`。Python 使用 `thread_carrier` 和
+`session_epoch`，TypeScript 使用 `threadCarrier` 和 `sessionEpoch`。该工具可省略下例中手动调用载体的步骤。
+请让工具返回已完成的结果。原生回退、异步目标和迭代器目标均跳过标记发布。
+
 SDK 写入工作进程可见的进程 ID 和线程 ID。如果消费者比对宿主机 ID，请在宿主机 PID 命名空间中运行应用。
 如需在其他 PID 命名空间中运行，启动器必须为每个进程实例提供独立的全零映射。
 消费者必须按进程实例选择映射，并在工作进程的命名空间内比对 ID。不同工作进程或重启后的进程可能使用相同的 PID。
@@ -141,6 +146,11 @@ const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path
 
 ## 重叠后端与 Agent 启动
 
+使用 `--transport daemon` 时，`scan_tool_output` 在每次扫描首次发送请求前等待缺失的 socket。
+默认情况下，同一次调用中对工具结果的所有扫描共用最多 200 毫秒的等待时间，且受原截止时间限制。
+如果路径无法表示为 Unix socket 地址，Provider 立即返回 `daemon_transport_error`。
+指定 `--wait-for-backend` 后，等待可使用全部剩余预算。
+
 在 `transport.argv` 末尾追加 `--wait-for-backend`，允许 `agent-sec-core` 与 Agent 并行启动，同时保持受保护任务开始前的 AW 就绪要求：
 
 ```text
@@ -148,7 +158,10 @@ aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backe
 ```
 
 - 仅在 `--socket` 尚未出现时等待（共享调用预算；`describe`、`validate_config`、`observe_tool`、配置为 `observe` 的未映射工具、普通 Pi 文本和空 Prompt 均不等待）。
-- `--transport daemon` 下，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）仅在准入前返回 `scan_busy` 时在原预算内重试；`--transport cli` 不重试。
+- 使用 `--transport daemon` 时，只有守护进程返回 `scan_busy`，明确在扫描准入前拒绝请求，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）才会重试。
+  重试沿用原截止时间，跳过 socket 等待。
+  连接失败、响应丢失或执行状态未知时，Provider 不会重发请求。
+  使用 `--transport cli` 时，Provider 不会重试。
 
 ## 外部后台与显式健康诊断
 
@@ -203,6 +216,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `unmapped_tool` | 可选：`error`（默认 -> `tool_unmapped`）或 `observe`（-> `observe/tool_unmapped`） |
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
+| `pii.min_severity` | 可选。默认值 `warn` 处理 `warn` 和 `deny` 两档风险。设为 `deny` 时仅由 `deny` 触发处置。 |
 | `skill` | 可选布尔值（默认 `false`），启用 `check_skill` |
 | `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash_approval` 与 `sandbox_bash` |
 | `bash_sandbox_approval` | 可选布尔值（默认 `false`）；设为 `true` 时启用 `sandbox_bash_approval`，并让 `sandbox_bash` 消费其一次性批准。须同时配置 `bash_sandbox`；省略时 `sandbox_bash` 采用单步模式 |
@@ -275,6 +289,38 @@ input.submit:
 - 仅限普通 resident 模式（`--reloadable` 拒绝 `input.submit`）；每项检查只保留 AW 或原生其一，避免重复扫描。
 
 ## 工具 PII 策略
+
+### 选择输出能力
+
+使用 [`aw/v1alpha2` 短策略](../configuration.md) 时，在 `providers.sec-core` 下选择一项输出能力。
+例如，设置 `shell_output_mask: enforce` 可对已映射的 Shell 工具结果脱敏。
+其余工具（包括映射范围外的 MCP 工具）跳过此项检查。
+如果部署绑定中的清单缺少所选能力，请更新部署绑定。
+
+| 仅 Shell 工具 | 全部工具 | 处置方式 | 最低严重度 |
+| --- | --- | --- | --- |
+| `shell_output_observe` | `tool_output_observe` | 报告风险，保留原始结果 | `warn` |
+| `shell_output_mask` | `tool_output_mask` | 遮盖命中片段 | `warn` |
+| `shell_output_withhold` | `tool_output_withhold` | 用提示语替换整个文本槽 | `warn` |
+| `shell_secret_mask` | `tool_secret_mask` | 遮盖命中片段 | `deny` |
+
+仅观察时使用 `best_effort`。脱敏或扣留时，选择 `enforce` 可在检查失败时扣留结果，选择 `best_effort` 可在检查失败时保留原始结果。
+每个目标只允许一个步骤替换结果。需要在执行前检查命令时，可同时启用 `shell_scan`。
+
+### 设置 PII 阈值
+
+在 `aw/v1alpha1` 中，`config.pii.min_severity` 适用于用户输入、工具输入、工具输出和最终输出检查。
+例如，设置 `pii: {input_mode: block, output_mode: mask, min_severity: deny}` 后，仅命中 `warn` 时返回 `pii_pass` 并放行。
+严重度由后端规则决定。省略 `min_severity` 可恢复默认阈值。
+
+在 `mask` 模式下，命中 `deny` 时，V2 后端会遮盖全部命中片段，包括仅触发 `warn` 的片段。
+如果获准文本槽包含整个 JSON 结果，其他字段中的邮箱地址也会一并遮盖。
+如果脱敏改写了 `stderr` 等保留字段，即使该字段仅触发 `warn`，Provider 也会返回 `unsupported_pii_result`，不提供替换文本。
+即使只有解码后的文本触发 `deny`，单路径和双路径也都遵循这一规则。
+
+使用 `shell_secret_mask` 或 `tool_secret_mask` 时，`best_effort` 会报告此错误，保留含凭据的原始结果。
+如需阻止原文交付，请在支持扣留结果的入口使用 `enforce`。
+在 `aw/v1alpha1` 中，请为输出步骤设置 `on_error: withhold_result`，以获得相同的保护。
 
 参考 [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml)（输入用 `scan_tool_input` + `on_error: block`，输出用 `scan_tool_output` + `on_error: withhold_result`）。
 

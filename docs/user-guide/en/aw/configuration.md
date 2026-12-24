@@ -76,6 +76,11 @@ Keep `combined.deployment.json` private and regenerate it when target or Provide
 
 Additional short-policy capabilities:
 
+- **Choose one output capability per target.** Both `sec-core.tool_output_mask` and `tokenless.tool_output_compression` use `replace_result` to replace the tool result at `tool.after`.
+  Combine `shell_scan` with either `tool_output_mask` or `tool_output_compression`.
+  To use masking in the example, remove the `tokenless` entry and set `tool_output_mask: best_effort` under `sec-core`.
+  In step 3, `aw config show` lists `scan_tool_output` for masking and `post_tool` for compression.
+  If you enable masking and compression on the same target, `aw config validate` rejects the policy when it reads the deployment binding. It reports `multiple result replacement owners for one target`.
 - **Qoder SDK `qoder-public-hooks` output masking**: Set `providers.sec-core.tool_output_mask: best_effort`. AW masks supported success output and [foreground Bash errors](../../../developer-guide/en/aw/deployment/native-sdk.md#configuration-driven-qoder-integration) starting with `Exit code N`. If the Worker clips diagnostics or a check fails, `best_effort` can pass the original output. When masking is the only policy, the descriptor selects `native_fallback`; `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold failed results.
 - **Per-call shell approval with Ask**: After installing the [Ask Provider](../../../../providers/ask/README.md) and registering an approval callback, set `providers.ask.shell_approval: enforce`. Remove the `ask` entry to disable it and [apply the update between sessions](../../../developer-guide/en/aw/deployment/policy-updates.md).
 
@@ -127,6 +132,10 @@ Pass `--prefix` with the Provider installation prefix and supply backend paths, 
 
 4. Confirm that validation prints `configuration valid` and verify the rule with a real tool call.
 5. To roll back, exit the Agent, stop the service, restore `$AW_HOME/aw.yaml.bak` over `$AW_HOME/aw.yaml`, and relaunch.
+
+### Share the Agent process identity
+
+For a trusted Provider that supports [root process identity](../../../developer-guide/en/aw/providers/protocol.md#root-process-identity), set `include_process_identity: true` under `spec.providers.<name>` in the full configuration. The Provider can then receive the verified root PID, start time, PID namespace and boot ID. Remove this setting to stop sharing the reference.
 
 ## Select tools for a Hook step
 
@@ -225,7 +234,9 @@ One target accepts up to 16 builtin and custom profiles combined (all sharing on
 ## Custom rules and service deployment
 
 - If `aw config validate` reports a [daemon path error](../../../developer-guide/en/aw/configuration.md#document-fields), correct the indicated path or set it to `auto`.
-- Custom rules can read tool events and return a JSON boolean; see the [Hook tutorial](../../../developer-guide/en/aw/providers/hooks.md).
+- To check a Shell command before it runs, add a `command` entry to `hooks.tool.before` in your `aw/v1alpha2` policy. Use an absolute executable path, `tools: [shell]` and `mode: enforce`. Set `timeout_ms` to an integer from 1 to 55000 (default 1000).
+  By default, print a JSON boolean and exit with code 0. To pass silently or explain a denial, set `reply: decision` on the command entry. Then exit with code 0 and empty stdout to continue native checks. To block, print `{"decision":"block","reason":"Command denied"}` and exit with code 0, or leave stdout empty and exit with code 2. With exit code 2, AW shows the caller the reason from stderr.
+  A timeout or invalid reply blocks the call in `enforce` mode. With `best_effort`, AW reports the failure and leaves the native decision intact. See [command Hook replies](../../../developer-guide/en/aw/configuration.md#command-hook-replies).
 - For resident services, see [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md), [External process attachment](../../../developer-guide/en/aw/deployment/process-attach.md), and [Shutdown and concurrency](../../../developer-guide/en/aw/deployment/lifecycle.md).
 
 ## Record native configuration sources

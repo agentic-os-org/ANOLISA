@@ -104,8 +104,11 @@ def _discover_tasks(task_type: str | None) -> list[str]:
         sys.exit(1)
 
     all_tasks = sorted(
-        d.name for d in tasks_base.iterdir()
-        if d.is_dir() and (task_type is None or d.name.startswith(task_type)) and (d / "task.yaml").exists()
+        d.name
+        for d in tasks_base.iterdir()
+        if d.is_dir()
+        and (task_type is None or d.name.startswith(task_type))
+        and (d / "task.yaml").is_file()
     )
 
     type_label = task_type or "ALL"
@@ -273,22 +276,50 @@ def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
     return result.returncode == 0
 
 
-def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> bool:
+def _check_batch_artifacts(
+    run_dir: Path, task_ids: list[str], trials: int, *, native: bool = False
+) -> bool:
     """Check both required files even if one is missing or malformed."""
     ok = True
     results = run_dir / "batch_results.json"
+    task_count = None
     try:
         data = json.loads(results.read_text(encoding="utf-8"))
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
-        by_id = {row["task_id"]: row for row in data}
+        task_count = len(data)
+        requested = set(task_ids)
+        by_id = {}
+        for row in data:
+            task_id = row["task_id"]
+            if task_id in requested:
+                if task_id in by_id:
+                    raise ValueError(f"duplicate task {task_id}")
+                by_id[task_id] = row
         for task_id in task_ids:
             if task_id not in by_id:
                 raise ValueError(f"missing task {task_id}")
             entries = by_id[task_id].get("trials")
             if not isinstance(entries, list) or len(entries) != trials:
                 raise ValueError(f"{task_id}: expected {trials} trials")
+            # Native successes omit the number and native errors count from
+            # zero. ce-runner numbers from one. Keep legacy unnumbered rows.
+            numbers = set()
+            first = 0 if native else 1
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"{task_id}: expected a trial object")
+                if "trial" not in entry:
+                    continue
+                number = entry["trial"]
+                if type(number) is not int or not first <= number < first + trials:
+                    raise ValueError(f"{task_id}: invalid trial number {number!r}")
+                if number in numbers:
+                    raise ValueError(f"{task_id}: duplicate trial {number}")
+                numbers.add(number)
+            if not native and numbers and len(numbers) != trials:
+                raise ValueError(f"{task_id}: incomplete trial numbering")
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"   ❌ {results}: {error}")
@@ -300,6 +331,11 @@ def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> b
         key = f"pass_hat_{trials}"
         if not isinstance(data, dict) or key not in data:
             raise ValueError(f"expected a summary object containing {key}")
+        passed = data[key]
+        if type(passed) is not int or passed < 0:
+            raise ValueError(f"{key} must be a nonnegative task count")
+        if task_count is not None and passed > task_count:
+            raise ValueError(f"{key} exceeds the {task_count} recorded tasks")
         print(f"   ✅ {summary.name}: {key}")
     except (OSError, ValueError) as error:
         print(f"   ❌ {summary}: {error}")
@@ -425,6 +461,14 @@ def main():
         parser.error("--range 不能为空")
     if args.count < 0:
         parser.error("--count 必须为非负整数（0 表示全部）")
+    if args.parallel < 1:
+        parser.error("--parallel 必须为正整数")
+    if args.timeout < 1:
+        parser.error("--timeout 必须为正整数")
+    if args.trials < 1:
+        parser.error("--trials 必须为正整数")
+    if args.keep_traces < 0:
+        parser.error("--keep-traces 必须为非负整数")
 
     # When --range is used alone without --type explicitly set, auto-switch to all-types mode
     # argparse has no built-in way to detect "was this explicitly set", so check sys.argv
@@ -454,6 +498,8 @@ def main():
         if not requested:
             print("❌ --tasks-string 为空", file=sys.stderr)
             sys.exit(1)
+        if len(set(requested)) != len(requested):
+            parser.error("--tasks-string 包含重复任务，请使用 --trials 重复执行")
         all_tasks = set(_discover_tasks(None))
         missing = [t for t in requested if t not in all_tasks]
         if missing:
@@ -597,7 +643,7 @@ def main():
 
             run_dir = run_dirs.pop()
             print(f"\n📁 {mode} trace 目录: {run_dir.name}")
-            if not _check_batch_artifacts(run_dir, task_ids, args.trials):
+            if not _check_batch_artifacts(run_dir, task_ids, args.trials, native=mode == "native"):
                 phase2_ok = False
     else:
         print("\n⏭️  跳过产物检查 (--pytest-only)")

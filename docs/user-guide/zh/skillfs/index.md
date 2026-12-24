@@ -790,6 +790,10 @@ uv 可用时，启发式归一化保留 `pip install --user` 和 `pip3 install -
 Python 可以一次创建多个环境。由于 `uv venv` 只接受一个目标目录，SkillFS 会保留
 `python3 -m venv build test`。每条命令单独判断。例如
 `python -m venv --prompt 'CI job' .venv` 只有一个目录，仍可使用 uv。
+改写后的 `python -m venv` 和 `virtualenv` 使用 `uv venv --allow-existing`，重复执行
+安装步骤时与 Python 一样保留已有环境；直接用 `uv venv` 会按 uv 版本替换环境或报错。
+带 `--clear` 的调用保留 `uv venv --clear`，因为 0.8.0 之前的 uv 在带
+`--allow-existing` 时会忽略 `--clear`。
 
 启发式归一化选择 Yarn 时，仅把不带参数的 `npm install` 改写成 `yarn install`。
 带包名、选项或重定向的安装命令保持原样：Yarn 使用 `add` 添加依赖，并不支持所有 npm
@@ -798,6 +802,8 @@ Python 可以一次创建多个环境。由于 `uv venv` 只接受一个目标�
 `npm run` 和 `npm test` 使用 `--` 转发参数时，SkillFS 会保留 npm。例如，
 `npm run build -- --mode local` 会把 `--mode local` 传给构建脚本。
 换成 pnpm 或新版 Yarn 后，脚本可能多收到一个 `--`，导致选项解析器忽略指定的模式。
+脚本名后带选项时（如 `npm run lint --if-present`）也保留 npm：npm 把它当作自身设置，
+pnpm 和 Yarn 会把它传给脚本。
 同一行的其他命令仍会单独判断。
 
 两个 stage 都是可选的：可以两者都开、仅 directive（默认）、仅适配器（关闭
@@ -1193,6 +1199,10 @@ protocol events JSONL。这两个选项填写实际日志文件的路径。若�
 符号链接，日志写入器会拒绝打开，挂载启动失败。全局选项 `--log-file` 指定的
 进程日志也要求直接填写文件名。
 
+如果日志文件有多个硬链接，使用 `--audit-log`、`--activation-events-log` 或
+`--events-log` 时挂载启动失败。使用 `--log-file` 时，SkillFS 会报告错误并将
+进程日志写入 stderr。请为每种日志指定独立的新文件。
+
 请为 `--audit-log`、`--activation-events-log`、`--events-log`、`--log-file` 和
 `--pid-file` 使用普通文件。如果指定命名管道，即使已有读端连接，`skillfs mount`
 也会以状态码 1 退出。如果打开进程日志时发生其他错误，CLI 会报告错误并继续将日志写入 stderr。
@@ -1253,7 +1263,7 @@ mount-session summary 仍共享同一个文件。
 | `--trusted-writer-exe <PATH>` | 固定可信 mount-path writer |
 | `--ledger-backing-root <PATH>` | 提供 daemon 可见的 source view |
 | `--decision-command <CMD>` | 使用旧 external decision 模式。必须同时指定 `--security`。 |
-| `--pid-file <PATH>` | 写进程 pid file |
+| `--pid-file <PATH>` | 将进程 ID 写入普通文件。如果路径的最后一级是符号链接，挂载启动失败。 |
 | `--allow-other` | 允许其他用户访问 FUSE mount |
 | `--read-only` | FUSE 挂载以 `EROFS` 拒绝修改；独立的物理源目录仍可由其所有者写入 |
 | `--config <PATH>` | 加载 SkillFS TOML 配置 |

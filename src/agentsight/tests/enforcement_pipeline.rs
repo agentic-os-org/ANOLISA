@@ -661,6 +661,10 @@ fn handle_controlled_connection(
                 }
             }
         }
+        Command::Cgroup(_) => Err(RemoteError {
+            code: "unsupported_environment".into(),
+            message: "PID pipeline fixture does not implement cgroup enforcement".into(),
+        }),
         Command::SubscribeViolations { .. }
         | Command::SubscribeRequiredViolations { .. }
         | Command::SubscribeSecurityEvents => {

@@ -59,11 +59,13 @@ class NpmPrefixTests(unittest.TestCase):
     def test_unrelated_prefix_does_not_activate_stale_cli(self):
         self.assertEqual(self.run_install("other"), [])
 
-    def _run_system_prefix_case(self, system_prefix, install_rc):
+    def _run_system_prefix_case(self, system_prefix, install_rc, bashrc_content=None):
         with tempfile.TemporaryDirectory() as tmp:
             root, home, tools = Path(tmp), Path(tmp) / "home", Path(tmp) / "bin"
             for directory in (home, tools):
                 directory.mkdir()
+            if bashrc_content is not None:
+                (home / ".bashrc").write_text(bashrc_content, encoding="utf-8")
             for cmd in ("bash", "cut", "sed", "dirname", "env", "grep", "mkdir", "rmdir", "chmod"):
                 (tools / cmd).symlink_to(shutil.which(cmd))
             for tool, body in (("git", "exit 0"), ("tar", "exit 0"), ("gzip", "exit 0"), ("rpm", "exit 0"), ("curl", "exit 1"), ("node", "echo v22.0.0")):
@@ -79,10 +81,11 @@ class NpmPrefixTests(unittest.TestCase):
             )
             npm.chmod(0o755)
             res = subprocess.run([str(tools / "bash"), str(INSTALLER), "--skip-tokenless"], cwd=root, env={"HOME": str(home), "PATH": str(tools), "npm_config_prefix": "/usr"}, text=True, capture_output=True, timeout=15)
-            return res, (home / "npm.log").read_text(encoding="utf-8").splitlines(), (home / ".npmrc").exists(), (home / ".bashrc").exists(), (home / ".npm-global").exists()
+            bashrc_text = (home / ".bashrc").read_text(encoding="utf-8") if (home / ".bashrc").is_file() else None
+            return res, (home / "npm.log").read_text(encoding="utf-8").splitlines(), (home / ".npmrc").exists(), (home / ".bashrc").exists(), (home / ".npm-global").exists(), bashrc_text
 
     def test_system_prefix_persists_only_after_successful_install(self):
-        res, log, has_npmrc, has_bashrc, _ = self._run_system_prefix_case("/usr/local", 0)
+        res, log, has_npmrc, has_bashrc, _, _ = self._run_system_prefix_case("/usr/local", 0)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertTrue(has_npmrc and has_bashrc)
         install_idx = next(i for i, line in enumerate(log) if line.startswith("install -g "))
@@ -91,10 +94,19 @@ class NpmPrefixTests(unittest.TestCase):
         self.assertTrue(log[install_idx].endswith("|LOWER="))
 
     def test_failed_system_prefix_install_leaves_npmrc_and_bashrc_untouched(self):
-        res, log, has_npmrc, has_bashrc, has_dir = self._run_system_prefix_case("/usr", 1)
+        res, log, has_npmrc, has_bashrc, has_dir, _ = self._run_system_prefix_case("/usr", 1)
         self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertFalse(any(line.startswith("config set prefix ") for line in log))
         self.assertFalse(has_npmrc or has_bashrc or has_dir)
+
+    def test_system_prefix_appends_after_unterminated_bashrc(self):
+        res, log, has_npmrc, has_bashrc, _, bashrc_text = self._run_system_prefix_case(
+            "/usr", 0, bashrc_content="alias ll='ls -l'"
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(has_npmrc and has_bashrc)
+        self.assertTrue(bashrc_text.startswith("alias ll='ls -l'\nexport PATH="), bashrc_text)
+        self.assertEqual(bashrc_text.count("export PATH="), 1)
 
 
 if __name__ == "__main__":

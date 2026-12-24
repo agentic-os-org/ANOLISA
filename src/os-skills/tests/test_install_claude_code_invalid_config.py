@@ -370,6 +370,20 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
         self.assertEqual(list(self.settings.parent.glob("settings.json.bak*")), [])
 
+    def test_help_and_unknown_options_leave_settings_untouched(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        original = '{"env": {"KEEP_ME": "yes"}}\n'
+        self.settings.write_text(original, encoding="utf-8")
+        for args, expected_rc in (
+            (("--config", "--help"), 0),
+            (("--config", "--unknown-flag"), 2),
+        ):
+            with self.subTest(args=args):
+                res = self._run(*args)
+                self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
+                self.assertEqual(list(self.settings.parent.glob("settings.json.bak*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

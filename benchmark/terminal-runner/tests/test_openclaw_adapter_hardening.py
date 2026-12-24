@@ -299,12 +299,20 @@ def test_host_config_null_fields_bom_and_private_permissions(
         assert stat.S_IMODE(trial_models_path.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize("config", [
+    "{corrupt-json",
+    '{"ignored":' + "[" * 1500 + "]" * 1500 + "}",
+    '{"ignored":' + "9" * 5000 + "}",
+    '{"ignored":' + "[" * 600 + "]" * 600 + "}",
+], ids=["syntax", "nesting", "integer", "copy"])
+@pytest.mark.parametrize("relative", ["openclaw.json", "agents/main/agent/models.json"])
 def test_malformed_host_openclaw_json_falls_back_cleanly(
-    runner: Any, tmp_path: Path
+    runner: Any, tmp_path: Path, config: str, relative: str
 ) -> None:
     oc_dir = tmp_path / ".openclaw"
-    oc_dir.mkdir()
-    (oc_dir / "openclaw.json").write_text("{corrupt-json", encoding="utf-8")
+    source = oc_dir / relative
+    source.parent.mkdir(parents=True)
+    source.write_text(config, encoding="utf-8")
 
     agent = runner.OpenClawExternalAgent()
     agent._profile_name = "cfg-corrupt"
@@ -316,6 +324,7 @@ def test_malformed_host_openclaw_json_falls_back_cleanly(
     )
     result = asyncio.run(agent._run_agent_loop("task", object()))
     assert result["returncode"] == 0
+    assert source.read_text(encoding="utf-8") == config
 
 
 # ---------------------------------------------------------------------------
@@ -396,6 +405,18 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
     ("text", "expected"),
     [
         ("TASK_COMPLETE", True),
+        ("TASK_COMPLETE: false", False),
+        ("Status: task_complete = FALSE", False),
+        ('{"TASK_COMPLETE": false}', False),
+        ('{"TASK_COMPLETE": 0.01}', True),
+        ('{"TASK_COMPLETE": -0.1e-3}', True),
+        ('{"TASK_COMPLETE": 1e-999}', True),
+        ('{"TASK_COMPLETE": -0.00e-1}\nTASK_COMPLETE', True),
+        ('TASK_COMPLETE: "false"', False),
+        ("TASK_COMPLETE: true", True),
+        ("TASK_COMPLETE:\nfalse\nTASK_COMPLETE", True),
+        ("TASK_COMPLETE\nNo further work.", True),
+        ("TASK_COMPLETE: false. Checked again. TASK_COMPLETE", True),
         ("The expected marker is `TASK_COMPLETE`. Still testing.", False),
         ("> TASK_COMPLETE", False),
         ("The literal is ``echo `TASK_COMPLETE` ``.", False),
@@ -421,6 +442,18 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
 
 
 @pytest.mark.parametrize("intermediate", [
+    "TASK_COMPLETE: false",
+    "TASK_COMPLETE = FALSE",
+    '{"TASK_COMPLETE": 0}',
+    '{"TASK_COMPLETE": -0}',
+    '{"TASK_COMPLETE": 0.0}',
+    '{"TASK_COMPLETE": 0E+3}',
+    '{"TASK_COMPLETE": -0.00e-1}',
+    'TASK_COMPLETE: null',
+    '{"TASK_COMPLETE":\n  false}',
+    '{"TASK_COMPLETE"\r\n : null}',
+    'TASK_COMPLETE =\n  0',
+    'TASK_COMPLETE = no',
     "Do NOT say TASK_COMPLETE yet; I need to run step 2.",
     "The log contained `TASK_COMPLETE`. I still need to run step 2.",
     "The log contained `status:\nTASK_COMPLETE`. I still need to run step 2.",
@@ -484,6 +517,28 @@ def test_auto_skill_recognizes_all_heredoc_forms_without_leaking_body(
     assert "`echo finished`" in hint
 
 
+@pytest.mark.parametrize(
+    ("operator", "body", "end", "expected"),
+    [
+        ("<<", "\tEOF\n  EOF\nEOF \n\tdata", "EOF", "\tEOF\n  EOF\nEOF \n\tdata"),
+        ("<<-", "\t  EOF\n\tEOF \n\t\tdata", "\tEOF", "  EOF\nEOF \ndata"),
+    ],
+    ids=["plain", "strip-tabs"],
+)
+def test_auto_skill_respects_heredoc_whitespace(
+    runner: Any, tmp_path: Path, operator: str, body: str, end: str, expected: str
+) -> None:
+    solve_path = tmp_path / "solve.sh"
+    solve_path.write_text(
+        f"cat {operator}'EOF' > out.txt\n{body}\n{end}\necho done\n",
+        encoding="utf-8",
+    )
+
+    hint = runner.OpenClawExternalAgent._auto_skill_from_solve(str(solve_path))
+
+    assert f"1. Write out.txt with heredoc:\n{expected}\n2. `echo done`" in hint
+
+
 def test_herestring_is_not_mistaken_for_heredoc(runner: Any, tmp_path: Path) -> None:
     solve_path = tmp_path / "herestring-task" / "solution" / "solve.sh"
     solve_path.parent.mkdir(parents=True)
@@ -529,6 +584,31 @@ def test_sessionless_trial_uses_its_own_container(
         docker = AsyncMock(side_effect=[listing, inspected])
         monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
         assert asyncio.run(agent._detect_harbor_container(environment)) == expected
+
+
+@pytest.mark.parametrize("workdir", ["/workspace/project", None, ""])
+def test_initial_prompt_matches_harbor_workdir(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, workdir: str | None
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(
+        session_id="trial",
+        task_env_config=types.SimpleNamespace(workdir=workdir),
+    )
+    monkeypatch.setattr(agent, "_detect_harbor_container", AsyncMock(return_value="cid"))
+    monkeypatch.setattr(agent, "_validate_docker_container", AsyncMock())
+    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd, env, cancelled: (0, "", ""))
+    image, directory = [
+        types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(value, b"")))
+        for value in (b"fixture-image\n", b"/image-default\n")
+    ]
+    inspect = AsyncMock(side_effect=[image, directory])
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", inspect)
+
+    asyncio.run(agent.setup(env))
+
+    prompt = agent._build_initial_instruction("task", "cid")
+    assert f"Image: fixture-image | Workdir: {workdir or '/image-default'}\n" in prompt
 
 
 def test_detect_harbor_container_avoids_prefix_and_empty_session_hijack(
@@ -598,3 +678,84 @@ def test_session_selects_main_service(
     agent = runner.OpenClawExternalAgent()
     environment = types.SimpleNamespace(session_id="trial-1")
     assert asyncio.run(agent._detect_harbor_container(environment)) == expected
+
+
+@pytest.mark.parametrize(
+    ("session", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("-task", None),
+        (".trial", None),
+        ("x" * 65, None),
+        ("x" * 64, "x" * 64),
+        ("trial.1", "trial_1"),
+    ],
+)
+def test_setup_produces_valid_cli_profile(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, session: str | None, expected: str | None
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(environment_name="task__abc", session_id=session)
+    detect = AsyncMock(return_value="container")
+    monkeypatch.setattr(agent, "_detect_harbor_container", detect)
+    monkeypatch.setattr(agent, "_sync_run_openclaw", lambda cmd, env, cancelled: (0, "", ""))
+    monkeypatch.setattr(agent, "_validate_docker_container", AsyncMock())
+    monkeypatch.setattr(agent, "_setup_container_info", AsyncMock())
+
+    asyncio.run(agent.setup(env))
+
+    detect.assert_awaited_once_with(env)
+    assert env.session_id == session
+    if expected is None:
+        assert agent._profile_name.startswith("task_")
+        assert len(agent._profile_name) == 13
+    else:
+        assert agent._profile_name == expected
+
+
+@pytest.mark.parametrize(
+    ("session", "project"),
+    [
+        ("task__abc", "task__abc"),
+        ("task__AbC123x", "task__abc123x"),
+        ("Release.2__AbC", "release-2__abc"),
+        ("_Task__Ab", "0_task__ab"),
+    ],
+)
+def test_harbor_compose_project_selection(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, session: str, project: str
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(session_id=session)
+    rows = [
+        f"other prefix-{project}-main-1",
+        f"db {project}-db-1",
+        f"current /{project}-main-1",
+    ]
+    for names, expected in (
+        (rows, "current"),
+        (rows[::-1], "current"),
+        (rows + [f"duplicate {project}-main-2"], None),
+    ):
+        output = "\n".join(names).encode()
+        listing = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(output, b"")))
+        monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", AsyncMock(return_value=listing))
+        assert asyncio.run(agent._detect_harbor_container(env)) == expected
+
+
+@pytest.mark.parametrize("session", ["task__abc", None])
+def test_failed_docker_listing_cannot_select_a_partial_match(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, session: str | None
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(session_id=session, environment_name="task__abc")
+    listing = types.SimpleNamespace(
+        returncode=1,
+        communicate=AsyncMock(return_value=(b"first task__abc-main-1\n", b"listing failed")),
+    )
+    inspected = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+    docker = AsyncMock(side_effect=[listing, inspected])
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
+    assert asyncio.run(agent._detect_harbor_container(env)) is None
+    assert docker.await_count == 1

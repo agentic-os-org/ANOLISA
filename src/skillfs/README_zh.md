@@ -280,11 +280,14 @@ Linux 上直接检查 `PATH` 中的可执行文件，无需额外安装 `which`�
   独立调用使用保守的命令位置启发式判断；未结束的
   参数（包括续行和命令替换）保持原样。文件描述符重定向不会终止参数检查。
   列表或散文中的行内代码片段单独处理；命令后的括号说明不会阻止改写。
-- `python -m venv .venv` -> `uv venv .venv`。一次创建多个环境的命令保留 Python，
-  例如 `python3 -m venv build test`。
-- `npm install` -> `pnpm install` / `yarn install`
+- `python -m venv .venv` -> `uv venv --allow-existing .venv`，与 Python 一样复用已有环境。一次创建多个环境的命令保留 Python，
+  例如 `python3 -m venv build test`。带 `--clear` 的调用保留 `uv venv --clear`
+  （0.8.0 之前的 uv 在带 `--allow-existing` 时会忽略 `--clear`）。
+- `npm install` -> `pnpm install` / `yarn install`。全局安装（`npm install -g`、`--global`）在 pnpm 主机上保留 npm，
+  因为 pnpm 未执行 `pnpm setup` 前无法安装全局包。
 - `npm run` 和 `npm test` 使用 `--` 转发参数时保留 npm。例如，
   `npm run build -- --mode local` 仍将 `--mode local` 传给构建脚本。
+- 脚本名后带选项时（如 `npm run lint --if-present`）也保留 npm，因为 pnpm 和 Yarn 会把选项传给脚本。
 
 ## 读时转换流水线
 

@@ -175,3 +175,22 @@ echo 'ok installed'""",
                 )
                 (self.bin / manager).unlink()
                 (self.home / "log").unlink()
+
+    def test_help_and_unknown_options_skip_package_checks_and_sudo(self) -> None:
+        self.stub_debian()
+        (self.home / "missing").touch()
+        for args, expected_rc in ((["--help"], 0), (["--unknown-flag"], 2)):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    ["bash", str(SCRIPT), *args],
+                    env={"HOME": str(self.home), "PATH": str(self.bin)},
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+                self.assertFalse(
+                    (self.home / "log").exists(),
+                    "help or invalid CLI arguments must not invoke dpkg-query, apt-get, or sudo",
+                )

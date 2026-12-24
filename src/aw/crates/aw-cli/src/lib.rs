@@ -95,12 +95,9 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
     let required = |name: &str| args.required(name);
     match command {
         "serve" => {
-            let bytes = configuration::load(
-                std::path::Path::new(required("--config")?),
-                flags.get("--binding").map(std::path::Path::new),
-            )?
-            .bytes;
-            let server = Server::bind(bytes, PathBuf::from(required("--state-dir")?))?;
+            let state = PathBuf::from(required("--state-dir")?);
+            let bytes = cli::state_paths::serve(args, &state)?;
+            let server = Server::bind(bytes, state)?;
             install_stop_signals()?;
             eprintln!("AW service listening on {}", server.socket_path().display());
             eprintln!(

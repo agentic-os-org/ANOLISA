@@ -30,7 +30,7 @@ from typing import Any
 import httpx
 
 from ._common import (OPENCLAW_CONFIG, RESET_PATHS, _PYTHON,
-                       atomic_write_config, load_task_yaml, log)
+                       atomic_write_config, load_config_for_update, load_task_yaml, log)
 from .parallel import (reset_services_with_offset,
                        start_mock_services_with_offset)
 from .skill_generator import cleanup_task_skill
@@ -133,12 +133,38 @@ def _check_user_bus(env: dict) -> None:
         raise RuntimeError(msg)
 
 
+def _validate_gateway_port(port: object, field: str) -> None:
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError(f"{field} must be an integer between 1 and 65535")
+
+
+def _config_object(value: object, field: str) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    raise ValueError(f"OpenClaw {field} must be a JSON object")
+
+
+def _gateway_settings(config: object) -> dict[str, Any]:
+    """A restart can supply its own port, but explicit settings must be valid."""
+    root = _config_object(config, "config root")
+    gateway = _config_object(root.get("gateway", {}), "gateway")
+    if "port" in gateway:
+        _validate_gateway_port(gateway["port"], "gateway.port")
+    return gateway
+
+
 def check_gateway(config_path: str) -> int:
-    with open(config_path) as f:
-        config = json.load(f)
-    port = config["gateway"]["port"]
     try:
-        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=3)
+        with open(config_path, encoding="utf-8") as f:
+            gateway = _gateway_settings(json.load(f))
+        if "port" not in gateway:
+            raise ValueError("missing gateway.port")
+        port = gateway["port"]
+    except (OSError, ValueError, RecursionError) as exc:
+        log(f"[WARN] Cannot check gateway config {config_path}: {exc}")
+        return 0
+    try:
+        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=3, trust_env=False)
         if r.status_code == 200:
             return port
     except Exception as e:
@@ -160,20 +186,21 @@ def stop_gateway():
 
 def restart_gateway(config_path: str, gateway_port: int):
     """Restart openclaw gateway to pick up new config."""
-    env = _gateway_env()
-    _check_user_bus(env)
-
+    _validate_gateway_port(gateway_port, "gateway_port")
     config_path_str = os.path.expanduser(os.fspath(config_path))
     if not os.path.dirname(config_path_str):
         config_path_str = os.path.abspath(config_path_str)
     with open(config_path_str, encoding="utf-8") as f:
         config = json.load(f)
-    gateway = config.get("gateway")
-    if not isinstance(gateway, dict) or "mode" not in gateway:
-        if not isinstance(gateway, dict):
-            gateway = {}
-            config["gateway"] = gateway
+    gateway = _gateway_settings(config)
+    env = _gateway_env()
+    _check_user_bus(env)
+    if "mode" not in gateway:
+        # Only a rewrite needs exact numbers; a plain restart does not.
+        config = load_config_for_update(config_path_str)
+        gateway = _gateway_settings(config)
         gateway["mode"] = "local"
+        config["gateway"] = gateway
         atomic_write_config(config_path_str, config)
 
     # Use 'restart' instead of 'stop' + 'start' — stop removes agent config
@@ -191,7 +218,7 @@ def restart_gateway(config_path: str, gateway_port: int):
     last_err = None
     for _ in range(45):
         try:
-            r = httpx.get(health_url, timeout=3)
+            r = httpx.get(health_url, timeout=3, trust_env=False)
             if r.status_code == 200:
                 time.sleep(8)
                 return True
@@ -682,7 +709,9 @@ def reset_services(task_yaml: str | None = None, *, after_start: bool = False):
         return
     for port, path in RESET_PATHS.items():
         try:
-            httpx.post(f"http://localhost:{port}{path}", json={}, timeout=3)
+            httpx.post(
+                f"http://localhost:{port}{path}", json={}, timeout=3, trust_env=False
+            )
         except Exception:
             pass
 
@@ -759,8 +788,7 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
 
     # Fallback: clean all claweval- agents (batch mode)
     try:
-        with open(cleanup_path, encoding="utf-8") as f:
-            config = json.load(f)
+        config = load_config_for_update(cleanup_path)
 
         agents_list = config.get("agents", {}).get("list", [])
         removed_ids = [
@@ -812,5 +840,8 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
                         continue
                     if d.is_dir():
                         shutil.rmtree(d, ignore_errors=True)
+    except ValueError as exc:
+        # Cleanup stays best effort, but a refused config must not go unnoticed.
+        log(f"[cleanup] config cleanup failed: {exc}")
     except Exception:
         pass

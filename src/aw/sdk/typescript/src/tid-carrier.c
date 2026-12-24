@@ -26,6 +26,17 @@ _Static_assert(sizeof(struct session_entry) == 1024, "AW direct identity stride"
 _Static_assert(__atomic_always_lock_free(8, 0), "AW requires lock-free 64-bit atomics");
 _Static_assert(AW_TID_ABI_VERSION == 1, "unsupported AW TID ABI");
 
+/* The v3 digest table has a separate, sequence-first layout. */
+struct digest_entry {
+    uint64_t sequence;
+    uint64_t owner;
+    unsigned char digest[32];
+    uint32_t role;
+    uint32_t state;
+    uint64_t reserved;
+};
+_Static_assert(sizeof(struct digest_entry) == 64, "session digest stride");
+
 struct carrier {
     void *entries;
     size_t size;
@@ -99,26 +110,48 @@ static napi_value publish(napi_env env, struct carrier *carrier, napi_value valu
     size_t length;
     napi_valuetype type;
     pid_t tid = syscall(SYS_gettid);
-    struct session_entry *entry = (struct session_entry *)carrier->entries + AW_TID_INDEX(tid);
+    size_t index = AW_TID_INDEX(tid);
+    bool digest = carrier->size == AW_TID_SLOTS * sizeof(struct digest_entry);
+    struct digest_entry *row = digest ? (struct digest_entry *)carrier->entries + index : NULL;
+    struct session_entry *direct = digest ? NULL : (struct session_entry *)carrier->entries + index;
+    uint64_t *owner = digest ? &row->owner : &direct->owner;
+    uint64_t *sequence = digest ? &row->sequence : &direct->sequence;
+    size_t size = digest ? sizeof(row->digest) : sizeof(direct->identity);
+    unsigned char *payload = digest ? row->digest : direct->identity;
     if (napi_typeof(env, value, &type) != napi_ok ||
         (type != napi_null && (napi_get_buffer_info(env, value, &bytes, &length) != napi_ok ||
-                               length != sizeof(entry->identity))))
+                               length != size)))
         return fail(env, "tid_carrier_invalid_call");
-    uint64_t expected = 0;
-    if (!carrier->active && (!bytes || !__atomic_compare_exchange_n(
-            &entry->owner, &expected, AW_PID_TGID(carrier->pid, tid), false,
-            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)))
+    uint64_t expected = 0, local = AW_PID_TGID(carrier->pid, tid);
+    if (carrier->active) {
+        if (__atomic_load_n(owner, __ATOMIC_ACQUIRE) != local)
+            return fail(env, "tid_carrier_slot_collision");
+    } else if (!bytes || (digest && __atomic_load_n(&row->state, __ATOMIC_ACQUIRE)) ||
+               !__atomic_compare_exchange_n(owner, &expected, local, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return fail(env, "tid_carrier_slot_collision");
-
-    __atomic_fetch_add(&entry->sequence, 1, __ATOMIC_ACQ_REL);
+    }
+    /* Leave room for a clear. Never complete an interrupted publication. */
+    uint64_t seq = __atomic_load_n(sequence, __ATOMIC_ACQUIRE);
+    if (digest && (seq % 2 || seq > UINT64_MAX - (bytes ? 4 : 2))) {
+        if (!carrier->active)
+            __atomic_store_n(owner, 0, __ATOMIC_RELEASE);
+        return fail(env, "tid_carrier_invalid_sequence");
+    }
+    __atomic_fetch_add(sequence, 1, __ATOMIC_ACQ_REL);
     if (bytes)
-        memcpy(entry->identity, bytes, sizeof(entry->identity));
+        memcpy(payload, bytes, size);
     else
-        memset(entry->identity, 0, sizeof(entry->identity));
-    __atomic_fetch_add(&entry->sequence, 1, __ATOMIC_RELEASE);
+        memset(payload, 0, size);
+    if (digest) {
+        row->role = bytes ? AW_ROLE_AGENT_TOOL : 0;
+        row->reserved = 0;
+        __atomic_store_n(&row->state, bytes ? 1 : 0, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(sequence, 1, __ATOMIC_RELEASE);
     carrier->active = bytes != NULL;
     if (!bytes)
-        __atomic_store_n(&entry->owner, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(owner, 0, __ATOMIC_RELEASE);
     napi_value result;
     napi_get_boolean(env, true, &result);
     return result;
@@ -149,7 +182,7 @@ static napi_value run(napi_env env, napi_callback_info call) {
     if (carrier->fixture_fd >= 0 && !valid_fixture(carrier->fixture_fd, carrier->size))
         return fail(env, "tid_carrier_invalid_map");
 
-    if (carrier->size == AW_TID_SLOTS * sizeof(struct session_entry))
+    if (carrier->size != AW_TID_SLOTS * sizeof(struct aw_tid_entry))
         return argc == 1 ? publish(env, carrier, args[0]) : fail(env, "tid_carrier_invalid_call");
     if (argc != 2 || napi_get_value_uint32(env, args[0], &slot) != napi_ok || slot == 0 ||
         napi_typeof(env, args[1], &type) != napi_ok || type != napi_function)
@@ -178,14 +211,22 @@ static napi_value create(napi_env env, napi_callback_info call) {
     size_t argc = 2, len;
     napi_value args[2], fn;
     napi_valuetype type;
-    if (napi_get_cb_info(env, call, &argc, args, NULL, NULL) != napi_ok || argc != 2 ||
+    void *mode;
+    if (napi_get_cb_info(env, call, &argc, args, NULL, &mode) != napi_ok ||
+        argc != 2 ||
         napi_typeof(env, args[0], &type) != napi_ok)
         return fail(env, "tid_carrier_invalid_call");
 
     bool pinned, direct = false;
     int fd;
     if (type == napi_number) {
-        napi_get_value_bool(env, args[1], &direct);
+        bool test_file = false;
+        if (mode) {
+            if (napi_get_value_bool(env, args[1], &test_file) != napi_ok)
+                return fail(env, "tid_carrier_invalid_call");
+        } else {
+            napi_get_value_bool(env, args[1], &direct);
+        }
         double number;
         if (napi_get_value_double(env, args[0], &number) != napi_ok ||
             !(number >= 0 && number <= INT_MAX) || (int)number != number)
@@ -193,7 +234,13 @@ static napi_value create(napi_env env, napi_callback_info call) {
         fd = fcntl((int)number, F_DUPFD_CLOEXEC, 0);
         struct stat info;
         pinned = fd >= 0 && fstat(fd, &info) == 0 && !S_ISREG(info.st_mode);
+        if (fd >= 0 && mode && (pinned == test_file || (pinned && (info.st_mode & S_IFMT)))) {
+            close(fd);
+            return fail(env, "tid_carrier_invalid_map");
+        }
     } else {
+        if (mode)
+            return fail(env, "tid_carrier_invalid_fd");
         char path[PATH_MAX];
         if (napi_get_value_string_utf8(env, args[0], NULL, 0, &len) != napi_ok ||
             len >= sizeof(path) ||
@@ -217,8 +264,12 @@ static napi_value create(napi_env env, napi_callback_info call) {
     carrier->fixture_fd = pinned ? -1 : fd;
     carrier->entries = MAP_FAILED;
     size_t stride = direct ? sizeof(struct session_entry) : sizeof(struct aw_tid_entry);
+    if (mode)
+        stride = sizeof(struct digest_entry);
     carrier->size = AW_TID_SLOTS * stride;
-    if (pinned ? valid_map(fd, stride) : valid_fixture(fd, carrier->size))
+    /* The v3 launcher verifies the anonymous map before delegation. Its
+     * worker can lack both fdinfo and permission to issue bpf(2). */
+    if (pinned ? (mode || valid_map(fd, stride)) : valid_fixture(fd, carrier->size))
         carrier->entries = mmap(NULL, carrier->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (pinned)
         close(fd);
@@ -233,8 +284,11 @@ static napi_value create(napi_env env, napi_callback_info call) {
 
 NAPI_MODULE_INIT() {
     (void)exports;
-    napi_value fn;
-    if (napi_create_function(env, "create", NAPI_AUTO_LENGTH, create, NULL, &fn) != napi_ok)
+    static char digest_mode;
+    napi_value fn, digest;
+    if (napi_create_function(env, "create", NAPI_AUTO_LENGTH, create, NULL, &fn) != napi_ok ||
+        napi_create_function(env, "sightV3", NAPI_AUTO_LENGTH, create, &digest_mode, &digest) != napi_ok ||
+        napi_set_named_property(env, fn, "sightV3", digest) != napi_ok)
         return NULL;
     return fn;
 }

@@ -36,6 +36,7 @@ Usage:
 
 import argparse
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -52,12 +53,16 @@ def find_task_dir(task_id: str) -> Path | None:
     """Find task directory by task ID."""
     # Try exact match
     task_dir = TASKS_DIR / task_id
-    if task_dir.is_dir() and (task_dir / "task.yaml").exists():
+    if task_dir.is_dir() and (task_dir / "task.yaml").is_file():
         return task_dir
 
     # Try fuzzy match (case-insensitive)
     for d in TASKS_DIR.iterdir():
-        if d.is_dir() and d.name.lower() == task_id.lower():
+        if (
+            d.is_dir()
+            and d.name.lower() == task_id.lower()
+            and (d / "task.yaml").is_file()
+        ):
             return d
 
     return None
@@ -173,13 +178,15 @@ def _trace_snapshot(
 
 
 def _changed_traces(
-    task_ids: list[str], before: _TraceSnapshot, dir_pattern: str | None = None
+    task_ids: list[str], before: _TraceSnapshot | None, dir_pattern: str | None = None
 ) -> dict[str, Path | None]:
     """Select the latest changed trace per task, even with newer archived files."""
     after = _trace_snapshot(task_ids, dir_pattern)
     latest: dict[str, Path | None] = dict.fromkeys(task_ids)
     for path, stamp in after.items():
-        if before.get(path) == stamp:
+        # A successful process can leave an empty placeholder or truncate an
+        # old trace. Only require content when comparing against a run snapshot.
+        if before is not None and (before.get(path) == stamp or stamp[1] == 0):
             continue
         task_id = path.stem.rpartition("_")[0]
         prior = latest[task_id]
@@ -191,7 +198,7 @@ def _changed_traces(
 def _find_latest_trace(
     task_id: str, dir_pattern: str | None, before: _TraceSnapshot | None = None
 ) -> Path | None:
-    return _changed_traces([task_id], before or {}, dir_pattern)[task_id]
+    return _changed_traces([task_id], before, dir_pattern)[task_id]
 
 
 def _discover_task_dirs(task_ids: list[str]) -> list[Path]:
@@ -202,6 +209,27 @@ def _discover_task_dirs(task_ids: list[str]) -> list[Path]:
         if td:
             dirs.append(td)
     return dirs
+
+
+def _native_prefix_range(prefix: str, range_str: str | None) -> str:
+    """Translate the prefix slice into the pinned native CLI's 1-based range."""
+    # All matching names form a contiguous block in native discovery order.
+    names = sorted(
+        d.name for d in TASKS_DIR.iterdir()
+        if d.is_dir() and (d / "task.yaml").exists()
+    )
+    positions = [i for i, name in enumerate(names, 1) if name.startswith(prefix)]
+    if range_str:
+        match = re.fullmatch(r"(\d+)-(\d+)", range_str)
+        if not match:
+            raise ValueError("native --prefix requires a range of the form L-R")
+        lo, hi = map(int, match.groups())
+        if lo < 1 or hi < lo:
+            raise ValueError("native --range requires 1 <= L <= R")
+        positions = positions[lo - 1:hi]
+    if not positions:
+        raise ValueError(f"No tasks selected for prefix {prefix!r} and range {range_str!r}")
+    return f"{positions[0]}-{positions[-1]}"
 
 
 def run_native_batch(task_ids: list[str], config: str | None = None,
@@ -242,7 +270,7 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     elif tag:
         cmd.extend(["--tag", tag])
     elif prefix:
-        cmd.extend(["--prefix", prefix])
+        cmd.extend(["--range", _native_prefix_range(prefix, range_str)])
     elif range_str:
         cmd.extend(["--range", range_str])
     elif task_ids:
@@ -403,7 +431,7 @@ Batch mode:
         print(f"❌ Task not found: {args.task}", file=sys.stderr)
         print(f"\nAvailable tasks (first 20):")
         for i, d in enumerate(sorted(TASKS_DIR.iterdir())):
-            if d.is_dir() and (d / "task.yaml").exists():
+            if d.is_dir() and (d / "task.yaml").is_file():
                 print(f"  {d.name}")
                 if i >= 19:
                     print(f"  ...")
@@ -468,6 +496,12 @@ def _run_batch_mode(args) -> None:
               file=sys.stderr)
         sys.exit(1)
 
+    if args.mode != "ce-runner" and args.prefix and (
+        args.tag or args.filter_str or args.tasks_file or task_ids
+    ):
+        print("Combine native --prefix only with --range for task selection", file=sys.stderr)
+        sys.exit(1)
+
     print(f"\n{'='*60}")
     print(f"  Batch Comparison")
     print(f"{'='*60}")
@@ -502,6 +536,9 @@ def _run_batch_mode(args) -> None:
                 filter_str=args.filter_str,
                 tasks_file=args.tasks_file,
             )
+        except (OSError, ValueError) as error:
+            print(f"Cannot run {mode} batch: {error}", file=sys.stderr)
+            sys.exit(1)
         except subprocess.CalledProcessError:
             # The other backend should still run in comparison mode.
             failed = True

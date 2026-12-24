@@ -15,7 +15,7 @@ pub use runtime::{
 /// Enforcement backend selected by the deployment, independent of the PDP flow.
 ///
 /// Implementations must fail closed: a restriction they cannot install exactly
-/// is reported as [`PepError::Unsupported`], never approximated.
+/// is reported as [`PepError::Unsupported`] or [`PepError::BackendStartup`].
 pub trait SandboxBackend {
     /// Identifies the backend configuration that will preflight and execute this invocation.
     fn selection(&self) -> asc_sandbox_types::BackendSelection;
@@ -61,6 +61,9 @@ pub enum PepError {
     /// Backend or host lacks a mandatory capability.
     #[error("unsupported sandbox requirement: {0}")]
     Unsupported(String),
+    /// The backend blocked startup and supplied a user-facing diagnostic.
+    #[error("{0}")]
+    BackendStartup(String),
     /// Authorization or decision binding failed.
     #[error("sandbox authorization failed: {0}")]
     Authorization(String),

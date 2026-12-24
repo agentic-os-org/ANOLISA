@@ -22,9 +22,29 @@ import json
 import os
 import stat
 import sys
+import tempfile
 from collections.abc import Iterator
-from pathlib import Path
-from typing import Any
+from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
+from typing import Any, TextIO
+
+# Keep this standalone audit free of the runner's optional runtime imports.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
+try:
+    from session_order import InvalidBranch, active_entries
+finally:
+    sys.path.pop(0)
+
+
+class _DuplicateField(ValueError):
+    """A JSON object contains more than one value for the same key."""
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise _DuplicateField
+    return fields
 
 
 def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
@@ -40,8 +60,13 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
             if not line.strip():
                 continue
             try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
+                record = json.loads(line, object_pairs_hook=_unique_fields)
+            except _DuplicateField:
+                # Never certify a pair after silently discarding an earlier count.
+                print(f"{path}:{number}: duplicate JSON field", file=sys.stderr)
+                yield None
+                continue
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):
                 yield record
@@ -49,13 +74,14 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
 
 def _token_count(value: Any) -> int | None:
     """Keep explicit integer counts, including zero, separate from missing values."""
-    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
-        return None
-    try:
-        count = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return count if count >= 0 else None
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        try:
+            return int(value)
+        except ValueError:  # Exceeds Python's integer string conversion limit.
+            return None
+    return None
 
 
 def session_totals(path: Path) -> dict:
@@ -63,14 +89,34 @@ def session_totals(path: Path) -> dict:
     measured = 0
     in_sum = out_sum = total_sum = cache_r = cache_w = 0
     last_total = None
+    total_mismatch = False
     readable = True
-    for rec in _iter_jsonl_records(path):
-        if rec is None:
-            readable = False
-            continue
+
+    def records() -> Iterator[dict]:
+        nonlocal readable
+        for rec in _iter_jsonl_records(path):
+            if rec is None:
+                readable = False
+            else:
+                yield rec
+
+    def usage(rec: dict) -> dict | None:
         msg = rec.get("message")
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            continue
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            return {"usage": msg.get("usage")}
+        return None
+
+    def active_usage() -> Iterator[dict]:
+        nonlocal readable
+        try:
+            for msg in active_entries(records(), usage):
+                if msg is not None:
+                    yield msg
+        except InvalidBranch as exc:
+            print(f"{path}: {exc}", file=sys.stderr)
+            readable = False
+
+    for msg in active_usage():
         n_assist += 1
         u = msg.get("usage")
         if not isinstance(u, dict):
@@ -86,6 +132,13 @@ def session_totals(path: Path) -> dict:
             for count in (input_tokens, output_tokens, total_tokens, cache_read, cache_write)
         ):
             measured += 1
+            # Cached tokens can follow provider-specific conventions. For
+            # uncached turns check each explicit total before errors cancel.
+            if (
+                "totalTokens" in u and not cache_read and not cache_write
+                and total_tokens != input_tokens + output_tokens
+            ):
+                total_mismatch = True
         in_sum += input_tokens or 0
         out_sum += output_tokens or 0
         total_sum += total_tokens or 0
@@ -101,6 +154,7 @@ def session_totals(path: Path) -> dict:
         "cache_read": cache_r,
         "cache_write": cache_w,
         "last_total": last_total,
+        "total_mismatch": total_mismatch,
     }
 
 
@@ -108,7 +162,11 @@ def trace_totals(path: Path) -> dict:
     n_assist = 0
     measured = 0
     in_sum = out_sum = 0
-    end = None
+    end_counts: dict[str, list[int] | None] = {
+        "end_input": [],
+        "end_output": [],
+        "end_total": [],
+    }
     readable = True
     for rec in _iter_jsonl_records(path):
         if rec is None:
@@ -129,7 +187,25 @@ def trace_totals(path: Path) -> dict:
                 in_sum += input_tokens or 0
                 out_sum += output_tokens or 0
         elif t == "trace_end":
-            end = rec
+            # A later record or alias must not hide an earlier discrepancy.
+            # Two distinct counts suffice: at least one will disagree with
+            # the final sum. Still check later values for invalid counts.
+            for source, target in (
+                ("model_input_tokens", "end_input"),
+                ("input_tokens", "end_input"),
+                ("model_output_tokens", "end_output"),
+                ("output_tokens", "end_output"),
+                ("total_tokens", "end_total"),
+            ):
+                if source not in rec:
+                    continue
+                count = _token_count(rec[source])
+                counts = end_counts[target]
+                if count is None:
+                    end_counts[target] = None
+                    readable = False
+                elif counts is not None and len(counts) < 2 and count not in counts:
+                    counts.append(count)
     out = {
         "assistants": n_assist,
         "has_usage_evidence": readable and n_assist > 0 and measured == n_assist,
@@ -139,19 +215,14 @@ def trace_totals(path: Path) -> dict:
         "end_output": None,
         "end_total": None,
     }
-    if end:
-        # The converter writes both spellings. Validate every supplied count
-        # and surface a mismatch in the single CSV column for each direction.
-        for sources, target, expected in (
-            (("model_input_tokens", "input_tokens"), "end_input", in_sum),
-            (("model_output_tokens", "output_tokens"), "end_output", out_sum),
-            (("total_tokens",), "end_total", in_sum + out_sum),
-        ):
-            counts = [_token_count(end[key]) for key in sources if key in end]
-            if None in counts:
-                out["has_usage_evidence"] = False
-            elif counts:
-                out[target] = next((n for n in counts if n != expected), counts[0])
+    for target, expected in (
+        ("end_input", in_sum),
+        ("end_output", out_sum),
+        ("end_total", in_sum + out_sum),
+    ):
+        counts = end_counts[target]
+        if counts:
+            out[target] = next((n for n in counts if n != expected), counts[0])
     return out
 
 
@@ -160,6 +231,7 @@ def find_pairs(run_dir: Path):
     sessions = {
         path.name.removesuffix(".session.jsonl"): path
         for path in sess_dir.glob("*.session.jsonl")
+        if path.is_file()
     }
     pairs = []
     for stem, session in sessions.items():
@@ -181,6 +253,38 @@ def find_pairs(run_dir: Path):
     return pairs
 
 
+@contextmanager
+def _csv_output(name: str, sources: list[Path], ap: argparse.ArgumentParser) -> Iterator[TextIO]:
+    """Publish beside the resolved target so replacing it keeps the link intact."""
+    try:
+        target = Path(name).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            previous = target.stat()
+        except FileNotFoundError:
+            previous = None
+        if previous is not None:
+            if not stat.S_ISREG(previous.st_mode):
+                ap.error(f"--csv expected a regular file: {name}")
+            for source in sources:
+                if os.path.samestat(previous, source.stat()):
+                    ap.error(f"--csv would overwrite input file {source}")
+
+        fd, tmp = tempfile.mkstemp(dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as stream:
+                yield stream
+                stream.flush()
+                os.fsync(stream.fileno())
+            if previous is not None:
+                os.chmod(tmp, stat.S_IMODE(previous.st_mode))
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        ap.error(f"--csv {name}: {exc}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="claw-eval/traces", help="traces root dir")
@@ -189,20 +293,49 @@ def main():
     ap.add_argument("--csv", help="CSV path separate from session and trace inputs")
     args = ap.parse_args()
 
-    root = Path(args.root)
-    if not root.is_dir():
-        print(f"no such dir: {root}", file=sys.stderr)
-        sys.exit(1)
+    for option, value in (("--root", args.root), ("--run", args.run), ("--csv", args.csv)):
+        if value is not None and (not value.strip() or "\0" in value):
+            ap.error(f"{option} requires a non-blank path without NUL bytes")
+    # Path.resolve() would turn "report.csv/." into "report.csv".
+    if args.csv and (args.csv.endswith(("/", "\\")) or os.path.basename(args.csv) in (".", "..")):
+        ap.error("--csv must name a file")
+    try:
+        root = Path(args.root).resolve()
+        if not root.is_dir():
+            ap.error(f"--root: no such dir: {root}")
+        if args.run is None:
+            by_resolved: dict[Path, Path] = {}
+            for candidate in root.iterdir():
+                if not candidate.is_dir():
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if resolved.parent != root:
+                    continue
+                current = by_resolved.get(resolved)
+                if current is None or (current.is_symlink() and not candidate.is_symlink()):
+                    by_resolved[resolved] = candidate
+            runs = sorted(by_resolved.values(), key=lambda path: path.name)
+    except (OSError, RuntimeError, ValueError) as exc:
+        ap.error(f"--root: {exc}")
 
     if args.run is not None:
-        if not args.run or args.run in {".", ".."} or Path(args.run).name != args.run:
+        if (
+            args.run in {".", ".."} or "/" in args.run or "\\" in args.run
+            or PureWindowsPath(args.run).drive
+        ):
             ap.error("--run must name a direct child directory of --root")
         run_dir = root / args.run
-        if not run_dir.is_dir():
-            ap.error(f"no such run directory: {args.run}")
+        try:
+            if run_dir.resolve().parent != root:
+                ap.error("--run must stay directly under --root")
+            if not run_dir.is_dir():
+                ap.error(f"--run: no such run directory: {args.run}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            ap.error(f"--run: {exc}")
         runs = [run_dir]
-    else:
-        runs = sorted(p for p in root.iterdir() if p.is_dir())
 
     rows = []
     sources: list[Path] = []
@@ -216,6 +349,7 @@ def main():
         "output_mismatch": 0,
         "assistants_mismatch": 0,
         "trace_end_mismatch": 0,
+        "session_total_mismatch": 0,
         "cache_nonzero": 0,
     }
 
@@ -256,6 +390,9 @@ def main():
             if srow["output"] != trow["output"]:
                 issues.append("output")
                 summary["output_mismatch"] += 1
+            if srow["total_mismatch"]:
+                issues.append("session_total")
+                summary["session_total_mismatch"] += 1
             end_counts = (
                 (trow["end_input"], trow["input"]),
                 (trow["end_output"], trow["output"]),
@@ -307,14 +444,7 @@ def main():
     if args.csv:
         import csv
 
-        # Check the opened file before truncation, including links to an input.
-        with open(args.csv, "a", newline="", encoding="utf-8") as f:
-            destination = os.fstat(f.fileno())
-            if stat.S_ISREG(destination.st_mode):
-                for source in sources:
-                    if os.path.samestat(destination, source.stat()):
-                        ap.error(f"--csv would overwrite input file {source}")
-                f.truncate(0)
+        with _csv_output(args.csv, sources, ap) as f:
             w = csv.writer(f)
             w.writerow([
                 "run", "trial", "status",

@@ -78,6 +78,11 @@
 
 其他短策略能力：
 
+- **每个目标只选一种输出处理能力。** `sec-core.tool_output_mask` 和 `tokenless.tool_output_compression` 都使用 `replace_result` 在 `tool.after` 替换工具结果。
+  使用 `shell_scan` 时，可搭配 `tool_output_mask` 或 `tool_output_compression`。
+  要在上例中使用脱敏，请删除 `tokenless` 条目，并在 `sec-core` 下设置 `tool_output_mask: best_effort`。
+  在第 3 步中，启用脱敏时 `aw config show` 显示 `scan_tool_output`，启用压缩时显示 `post_tool`。
+  如果在同一目标上同时启用脱敏和压缩，`aw config validate` 读取部署绑定后会拒绝该策略，并报告 `multiple result replacement owners for one target`。
 - **Qoder SDK `qoder-public-hooks` 输出脱敏**：设置 `providers.sec-core.tool_output_mask: best_effort`。AW 可脱敏受支持的成功输出以及以 `Exit code N` 开头的[前台 Bash 失败结果](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)。若 Worker 截断诊断或检查失败，`best_effort` 可能交付原文。仅启用脱敏时，Descriptor 选择 `native_fallback`；由于该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
 - **使用 Ask 逐次审批 Shell 调用**：单独安装 [Ask Provider](../../../../providers/ask/README_zh.md) 并注册审批回调后，设置 `providers.ask.shell_approval: enforce`。删除 `ask` 条目即可关闭，变更需在[会话间隙应用](../../../developer-guide/zh/aw/deployment/policy-updates.md)。
 
@@ -129,6 +134,10 @@ Qoder 与 OpenClaw 的模板行为差异：
 
 4. 确认校验输出 `configuration valid`，并用一次实际工具调用验证规则生效。
 5. 如需回退，退出 Agent、停止服务，将 `$AW_HOME/aw.yaml.bak` 覆盖回 `$AW_HOME/aw.yaml` 后重启。
+
+### 共享 Agent 进程身份
+
+确认受信任的 Provider 支持[根进程身份](../../../developer-guide/zh/aw/providers/protocol.md#根进程身份)后，在完整配置的 `spec.providers.<name>` 下设置 `include_process_identity: true`。该 Provider 即可接收已核验的根进程 PID、启动时钟计数、PID 命名空间和系统启动 ID。删除该设置可停止共享进程引用。
 
 ## 为 Hook 步骤选择工具
 
@@ -227,7 +236,9 @@ Profile 内设置 `origin: custom`，并用 `code_sha256` 固定每个目标函�
 ## 自定义规则与服务部署
 
 - 如果 `aw config validate` 报告 [daemon 路径错误](../../../developer-guide/zh/aw/configuration.md#配置字段)，请修正提示中的路径或将该字段设为 `auto`。
-- 自定义规则可读取工具事件并返回 JSON 布尔值，见 [Hook 教程](../../../developer-guide/zh/aw/providers/hooks.md)。
+- 要在 Shell 命令执行前检查它，请在 `aw/v1alpha2` 策略的 `hooks.tool.before` 中添加 `command` 项。使用可执行文件的绝对路径，设置 `tools: [shell]` 和 `mode: enforce`。将 `timeout_ms` 设为 1 至 55000 的整数（默认 1000）。
+  默认情况下，命令须以退出码 0 输出 JSON 布尔值。若要静默通过或说明拒绝原因，请在命令项中设置 `reply: decision`。此时，以退出码 0 返回空 stdout 可继续原生检查。若要阻断，请以退出码 0 输出 `{"decision":"block","reason":"Command denied"}`，或保持 stdout 为空并以退出码 2 结束。退出码为 2 时，AW 会向调用方显示 stderr 中的原因。
+  超时或回复无效时，`enforce` 模式会阻断调用。`best_effort` 模式会报告故障并保留原生判断。参见[命令 Hook 回复](../../../developer-guide/zh/aw/configuration.md#命令-hook-回复)。
 - 常驻应用部署见[策略更新](../../../developer-guide/zh/aw/deployment/policy-updates.md)、[外部进程接入](../../../developer-guide/zh/aw/deployment/process-attach.md)与[退出和并发设置](../../../developer-guide/zh/aw/deployment/lifecycle.md)。
 
 ## 记录原生配置来源

@@ -60,13 +60,24 @@ is_valid_kernel_ver() {
 }
 
 is_alinux_os_release() {
-    local file="$1" line trimmed
+    local file="$1" line trimmed key
     [ -f "$file" ] && [ -r "$file" ] || return 1
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%$'\r'}"
         trimmed="${line#"${line%%[![:space:]]*}"}"
         case "$trimmed" in
             ""|\#*) continue ;;
+        esac
+        key="${trimmed%%=*}"
+        [ "$key" != "$trimmed" ] || continue
+        # Only the identity fields decide what the host is: a mirror URL or a
+        # VERSION such as "22.04 (alinux-derived)" must not make an Ubuntu
+        # host look like Alinux4.
+        case "$key" in
+            ID|ID_LIKE|NAME|PRETTY_NAME|VARIANT|VARIANT_ID|CPE_NAME) ;;
+            *) continue ;;
+        esac
+        case "${trimmed#*=}" in
             *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
         esac
     done < "$file"

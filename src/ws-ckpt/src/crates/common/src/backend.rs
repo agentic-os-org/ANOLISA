@@ -116,6 +116,12 @@ pub trait StorageBackend: Send + Sync {
     /// Return the snapshot storage root
     fn snapshots_root(&self) -> &std::path::Path;
 
+    /// Return a stable snapshot identity that changes when a name is reused.
+    /// A backend without this guarantee cannot establish fork provenance.
+    fn snapshot_uuid(&self, _ws_id: &str, _snapshot_id: &str) -> anyhow::Result<[u8; 16]> {
+        anyhow::bail!("storage backend does not support snapshot identity")
+    }
+
     /// Return the kernel-backed identity of the current writable workspace generation.
     ///
     /// Backends must override this only when they can bind the identity to the live

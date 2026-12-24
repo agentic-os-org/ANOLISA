@@ -243,6 +243,16 @@ mod tests {
     }
 
     #[test]
+    fn analysis_mode_spelling_reported_by_status_reaches_startup_config() {
+        let (_dir, path) = temp_config("[shell]\nanalysis_mode = \" Manual \"\n");
+        let status = analysis_mode_status_at(Some(path.clone()), Some("bogus"));
+        assert_eq!((status.effective.as_str(), status.source), ("manual", "config"));
+        let mut config = crate::config::CoshConfig::default();
+        crate::config::load::load_config_file_into(&path, &mut config);
+        assert_eq!(config.analysis_mode, "manual");
+    }
+
+    #[test]
     fn write_preserves_unrelated_keys() {
         let (_dir, path) = temp_config("[ui]\nlanguage = \"zh-CN\"\n");
         write_pref(

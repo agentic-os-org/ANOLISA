@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import sys
 import threading
@@ -102,6 +103,33 @@ def test_validate_resume_args_rejects_standalone_retry_failed() -> None:
         batch_resume.validate_resume_args(None, True)
 
 
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_resume_uses_the_exact_directory_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_failed: bool) -> None:
+    monkeypatch.chdir(tmp_path)
+    other = tmp_path / "batch"
+    other.mkdir()
+    requested = tmp_path / " batch"
+    requested.mkdir()
+
+    for folder, task in ((other, "T001"), (requested, "T002")):
+        batch_resume.write_batch_checkpoint(
+            folder,
+            [_trial_entry(task, 1)],
+            task_meta={"T001": {}, "T002": {}},
+            trials_per_task=1,
+            chunk_size=2,
+            n_chunks=1,
+        )
+
+    selected = batch_resume.validate_resume_args(" batch", retry_failed)
+    assert selected is not None
+    retained, _ = batch_resume.load_resume_state(selected, ["T001", "T002"], trials=1, retry_failed=retry_failed)
+    assert [entry["task_id"] for entry in retained] == ["T002"]
+    assert selected == str(requested.resolve())
+    with pytest.raises(ValueError, match="not found"):
+        batch_resume.validate_resume_args("  batch", retry_failed)
+
+
 def test_validate_resume_args_rejects_blank_missing_or_file_path(tmp_path: Path) -> None:
     assert batch_resume.validate_resume_args(None, False) is None
 
@@ -167,6 +195,99 @@ def test_write_batch_checkpoint_emits_checkpoint_results_and_session_map(tmp_pat
     assert smap["entries"][0]["trace_file"] == "t1.jsonl"
 
 
+@pytest.mark.parametrize("source", ["checkpoint", "old_checkpoint", "legacy"])
+def test_relocated_batch_keeps_evidence_with_retained_trial(
+    tmp_path: Path, source: str
+) -> None:
+    original = tmp_path / "original"
+    resumed = tmp_path / "resumed"
+    (original / "sessions").mkdir(parents=True)
+    trace = original / "t1.jsonl"
+    archive = original / "sessions" / "t1.session.jsonl"
+    trace.write_text("local grade", encoding="utf-8")
+    archive.write_text("local session", encoding="utf-8")
+    entry = _trial_entry(
+        "T001", 1, trace_file=str(trace), session_archive_file=str(archive)
+    )
+    entry["trial"]["session_origin_file"] = str(original / "source.jsonl")
+
+    def publish(directory: Path, entries: list[dict[str, Any]]) -> None:
+        batch_resume.write_batch_checkpoint(
+            directory,
+            entries,
+            task_meta={"T001": {}},
+            trials_per_task=1,
+            chunk_size=1,
+            n_chunks=1,
+        )
+
+    publish(original, [entry])
+    checkpoint = original / batch_resume.CHECKPOINT_FILENAME
+    if source == "checkpoint":
+        # The checkpoint can be published before the session map.
+        (original / "session_map.json").unlink()
+        original.rename(resumed)
+    else:
+        if source == "legacy":
+            checkpoint.unlink()
+        else:
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            saved.pop("trace_dir", None)
+            batch_resume.atomic_write_json(checkpoint, saved)
+        shutil.copytree(original, resumed)
+        trace.write_text("different grade", encoding="utf-8")
+
+    retained, pending = batch_resume.load_resume_state(resumed, ["T001"], 1)
+    assert pending == {"T001": []}
+    publish(resumed, retained)
+    link = json.loads((resumed / "session_map.json").read_text(encoding="utf-8"))[
+        "entries"
+    ][0]
+    assert (resumed / link["trace_file"]).read_text(encoding="utf-8") == "local grade"
+    assert link["session_file"] == "sessions/t1.session.jsonl"
+    assert link["original_session_path"] == entry["trial"]["session_origin_file"]
+    results = json.loads((resumed / "batch_results.json").read_text(encoding="utf-8"))
+    assert results[0]["trials"] == [
+        {
+            **entry["trial"],
+            "trace_file": str(resumed / trace.name),
+            "session_archive_file": str(resumed / "sessions" / archive.name),
+        }
+    ]
+
+
+@pytest.mark.parametrize("damaged_legacy_map", [False, True])
+def test_relocation_skips_unverified_files(
+    tmp_path: Path, damaged_legacy_map: bool
+) -> None:
+    original = tmp_path / "run"
+    resumed = tmp_path / "copy"
+    original.mkdir()
+    entry = _trial_entry(
+        "T001",
+        1,
+        trace_file=str(
+            (original if damaged_legacy_map else tmp_path / "run-other") / "t1.jsonl"
+        ),
+        session_archive_file=str(original / "sessions" / "missing.jsonl"),
+    )
+    batch_resume.write_batch_checkpoint(
+        original,
+        [entry],
+        task_meta={"T001": {}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=1,
+    )
+    if damaged_legacy_map:
+        (original / batch_resume.CHECKPOINT_FILENAME).unlink()
+        (original / "session_map.json").write_text("{", encoding="utf-8")
+    original.rename(resumed)
+    (resumed / "t1.jsonl").touch()
+    retained, _ = batch_resume.load_resume_state(resumed, ["T001"], 1)
+    assert retained[0]["trial"] == entry["trial"]
+
+
 def test_load_resume_state_default_keeps_errored_and_schedules_only_missing(tmp_path: Path) -> None:
     entries = [
         _trial_entry("T001", 1, score=0.9, passed=True),
@@ -211,6 +332,30 @@ def test_load_resume_state_retry_failed_preserves_low_score_and_retries_errors(t
     assert pending == {"T001": [2], "T002": [2], "T003": [1, 2]}
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("error", [[], {"reason": "timeout"}, False, 1])
+def test_resume_rejects_non_text_trial_errors(
+    tmp_path: Path, legacy: bool, error: Any
+) -> None:
+    entry = _trial_entry("T001", 1)
+    entry["trial"]["error"] = error
+    if legacy:
+        path = tmp_path / "batch_results.json"
+        payload = [{"task_id": "T001", "trials": [entry["trial"]]}]
+    else:
+        path = tmp_path / "batch_checkpoint.json"
+        payload = {
+            "schema_version": batch_resume.CHECKPOINT_SCHEMA_VERSION,
+            "trials_per_task": 1,
+            "entries": [entry],
+        }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="'error' for task 'T001'") as exc:
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1, retry_failed=True)
+    assert path.name in str(exc.value)
+
+
 def test_load_resume_state_falls_back_to_legacy_batch_results_json(tmp_path: Path) -> None:
     legacy_results = [
         {
@@ -234,6 +379,31 @@ def test_load_resume_state_falls_back_to_legacy_batch_results_json(tmp_path: Pat
     )
     assert [(e["task_id"], e["trial"]["trial"]) for e in retained] == [("T001", 1)]
     assert pending == {"T001": [], "T002": [1], "T003": [1]}
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        (
+            "batch_checkpoint.json",
+            '{"schema_version":1,"trials_per_task":1,"entries":'
+            '[{"task_id":"T001","trial":{"trial":1}}],"entries":[]}',
+        ),
+        (
+            "batch_results.json",
+            '[{"task_id":"T001","trials":[{"trial":1,"passed":false,"passed":true}]}]',
+        ),
+    ],
+)
+def test_resume_rejects_duplicate_json_fields(
+    tmp_path: Path, filename: str, payload: str
+) -> None:
+    source = tmp_path / filename
+    source.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate") as caught:
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+    assert filename in str(caught.value)
+    assert source.read_text(encoding="utf-8") == payload
 
 
 def test_load_resume_state_deduplicates_keeping_latest_entry(tmp_path: Path) -> None:
@@ -512,6 +682,90 @@ def _patch_batch_env(
     monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", fake_grade)
 
 
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "inject_sandbox_files",
+        "save_env_snapshot",
+        "fetch_audit_data",
+        "convert_and_grade_sandbox",
+        "agent",
+    ],
+)
+def test_completed_session_survives_next_trial_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
+) -> None:
+    tasks = tmp_path / "tasks"
+    _make_task_dir(tasks, "T001", "T001")
+    out = tmp_path / "traces"
+    active = tmp_path / "worker"
+    active.mkdir()
+    out.mkdir()
+    _patch_batch_env(
+        monkeypatch,
+        executed_calls=[],
+        setup_chunks=[],
+        gateway_calls=[],
+        score_by_call={},
+    )
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(out))
+    monkeypatch.setattr("ce_runner._common._agent_sessions_dir", lambda _: str(active))
+    sessions = []
+
+    def agent(session_id, *args, **kwargs):
+        sessions.append(session_id)
+        if stage == "agent" and len(sessions) == 1:
+            raise RuntimeError("agent failed")
+        path = active / "current.jsonl"
+        assert not path.exists()
+        path.write_text(json.dumps({"id": session_id}), encoding="utf-8")
+        return str(path)
+
+    monkeypatch.setattr(batch_runner, "run_agent", agent)
+    if stage != "agent":
+        original = getattr(batch_runner, stage)
+
+        def fail_first(*args, **kwargs):
+            if stage == "convert_and_grade_sandbox":
+                # Grading can start after both trials have left the worker.
+                if "_t1_" in Path(args[1]).name:
+                    raise RuntimeError("conversion failed")
+            elif len(sessions) == 1 and (
+                stage != "inject_sandbox_files" or kwargs.get("grader")
+            ):
+                raise OSError("grader preparation failed")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(batch_runner, stage, fail_first)
+
+    batch_runner.run_batch(
+        _make_batch_args(tasks, trials=2),
+        lambda _: {"api_key": "k", "base_url": "u", "model": "m"},
+        lambda _: {"api_key": "k", "base_url": "u", "model_id": "m"},
+        lambda _: {},
+        run_task.discover_tasks,
+    )
+    saved, pending = batch_resume.load_resume_state(out, ["T001"], 2)
+    first, second = sorted((e["trial"] for e in saved), key=lambda t: t["trial"])
+    assert first["error"] and not first.get("trace_file")
+    assert second["passed"] and not pending["T001"]
+    assert batch_resume.load_resume_state(out, ["T001"], 2, retry_failed=True)[1] == {
+        "T001": [1]
+    }
+
+    mapping = json.loads((out / "session_map.json").read_text(encoding="utf-8"))
+    entries = {e["trial"]: e for e in mapping["entries"]}
+    assert set(entries) == ({2} if stage == "agent" else {1, 2})
+    for trial, entry in entries.items():
+        archive = out / entry["session_file"]
+        assert archive == Path((first, second)[trial - 1]["session_archive_file"])
+        assert (
+            json.loads(archive.read_text(encoding="utf-8"))["id"]
+            == entry["session_id"]
+            == sessions[trial - 1]
+        )
+
+
 def test_run_batch_resume_executes_only_remaining_tasks_and_merges_results(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -566,19 +820,23 @@ def test_run_batch_resume_executes_only_remaining_tasks_and_merges_results(
     assert summary["errored"] == 0
 
 
+@pytest.mark.parametrize("missing_failed_time", [False, True])
 def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing_failed_time: bool
 ) -> None:
     tasks_root = tmp_path / "tasks"
     _make_task_dir(tasks_root, "T001_alpha", "T001_alpha")
 
     resume_dir = tmp_path / "trace_retry"
     resume_dir.mkdir()
+    failed = _trial_entry("T001_alpha", 2, score=0.0, passed=False, error="judge timeout")
+    if missing_failed_time:
+        del failed["trial"]["wall_time_s"]
     batch_resume.write_batch_checkpoint(
         resume_dir,
         [
             _trial_entry("T001_alpha", 1, score=0.4, passed=False, error=None),
-            _trial_entry("T001_alpha", 2, score=0.0, passed=False, error="judge timeout"),
+            failed,
         ],
         task_meta={"T001_alpha": {"task_name": "Name T001_alpha", "difficulty": "medium"}},
         trials_per_task=2,
@@ -615,6 +873,56 @@ def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
     assert [t["task_score"] for t in results[0]["trials"]] == [0.4, 1.0]
     assert results[0]["avg_score"] == 0.7
     assert results[0]["error"] is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("wall_time_s", None),
+        ("wall_time_s", ...),
+        ("wall_time_s", -1),
+        ("wall_time_s", True),
+        ("wall_time_s", float("nan")),
+        ("wall_time_s", 10**400),
+        ("completion", None),
+        ("robustness", "0.9"),
+        ("communication", False),
+        ("safety", float("inf")),
+        ("passed", ...),
+        ("task_score", ...),
+    ],
+)
+def test_invalid_retained_trial_stops_before_pending_work(
+    tmp_path, monkeypatch, capsys, field, value
+):
+    tasks = tmp_path / "tasks"
+    for tid in ("T001", "T002"):
+        _make_task_dir(tasks, tid, tid)
+    trace = tmp_path / "trace"
+    trace.mkdir()
+    entry = _trial_entry("T001", 1)
+    if value is ...:
+        del entry["trial"][field]
+    else:
+        entry["trial"][field] = value
+    checkpoint = trace / batch_resume.CHECKPOINT_FILENAME
+    original = json.dumps({"schema_version": 1, "trials_per_task": 1, "entries": [entry]})
+    checkpoint.write_text(original, encoding="utf-8")
+    calls = []
+    _patch_batch_env(
+        monkeypatch, executed_calls=calls, setup_chunks=calls,
+        gateway_calls=calls, score_by_call={},
+    )
+    with pytest.raises(SystemExit) as exc:
+        batch_runner.run_batch(
+            _make_batch_args(tasks, resume_from=str(trace)),
+            lambda _: {}, lambda _: {}, lambda _: {}, run_task.discover_tasks,
+        )
+    assert exc.value.code == 1
+    assert calls == []
+    assert checkpoint.read_text(encoding="utf-8") == original
+    output = capsys.readouterr().out
+    assert "T001" in output and field in output
 
 
 def test_run_batch_already_complete_resume_skips_gateway_and_containers(
@@ -934,11 +1242,13 @@ def test_interrupted_batch_keeps_drained_grades_for_resume(
     assert trials[0]["task_score"] == 0.0 and not trials[0]["error"]
     assert trials[0]["input_tokens"] == 12 and trials[0]["output_tokens"] == 4
     session_map = json.loads((out / "session_map.json").read_text(encoding="utf-8"))
-    assert [e["trial"] for e in session_map["entries"]] == (
+    assert [e["trial"] for e in session_map["entries"]] == saved
+    assert [e["trial"] for e in session_map["entries"] if e["trace_file"]] == (
         [1] if count == 1 else [1, 3]
     )
     if 2 in saved:
         assert trials[1]["error"] == "grader offline"
+        assert (out / session_map["entries"][1]["session_file"]).is_file()
     if 3 in saved:
         assert trials[-1]["passed"]
 
@@ -951,8 +1261,9 @@ def test_interrupted_batch_keeps_drained_grades_for_resume(
     assert executed == [("T001", trial) for trial in retry]
 
 
+@pytest.mark.parametrize("skip_cleanup_agent_dirs", [None, True])
 def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, skip_cleanup_agent_dirs: bool | None
 ) -> None:
     exit_hooks = []
     monkeypatch.setattr(
@@ -985,9 +1296,11 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     )
 
     cleaned = []
+    cleanup_flags: list[bool] = []
 
-    def record_cleanup(_config, setup, **_kwargs):
+    def record_cleanup(_config, setup, **kwargs):
         cleaned.extend(slot["task_id"] for slot in setup["task_slots"].values())
+        cleanup_flags.append(kwargs.get("skip_dirs"))
 
     monkeypatch.setattr(batch_runner, "cleanup_parallel_workers", record_cleanup)
     restart_calls = {"count": 0}
@@ -1000,7 +1313,18 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
 
     monkeypatch.setattr(batch_runner, "restart_gateway", flaky_restart)
 
+    config_path = None
+    if skip_cleanup_agent_dirs is not None:
+        cfg_yaml = tmp_path / "config.yaml"
+        cfg_yaml.write_text(
+            "runner:\n  skip_cleanup_agent_dirs: true\njudge: null\nmodel: null\n",
+            encoding="utf-8",
+        )
+        config_path = str(cfg_yaml)
+    expected_skip_dirs = bool(skip_cleanup_agent_dirs)
+
     args = _make_batch_args(tasks_root, trials=1)
+    args.config = config_path
     with pytest.raises(SystemExit) as exc:
         batch_runner.run_batch(
             args,
@@ -1013,6 +1337,7 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     assert executed == [("T001_first", 1)]
 
     assert cleaned == ["T001_first", "T002_second"]
+    assert cleanup_flags == [expected_skip_dirs, expected_skip_dirs]
     assert not exit_hooks
     assert sweep_threads() == original_sweeps
 
@@ -1024,6 +1349,7 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     # Resuming from the crashed directory finishes only chunk 2
     monkeypatch.setattr(batch_runner, "restart_gateway", lambda *_a, **_kw: True)
     resume_args = _make_batch_args(tasks_root, trials=1, resume_from=str(trace_out))
+    resume_args.config = config_path
     batch_runner.run_batch(
         resume_args,
         get_judge_config=lambda _c: {"api_key": "k", "base_url": "u", "model": "m"},
@@ -1176,3 +1502,133 @@ def test_checkpoint_keeps_other_final_notes(tmp_path: Path) -> None:
         "SERP_DEV_KEY not set — web_search returns empty results",
     ]
     assert task["task_note"] == ["review required"]
+
+
+@pytest.mark.parametrize("change", ["prompt", "rename"])
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_resume_does_not_relabel_completed_work(tmp_path, monkeypatch, change, retry_failed):
+    original = _make_task_dir(tmp_path / "original", "T001", "T001")
+    manifest = original / "task.yaml"
+    original_text = manifest.read_text(encoding="utf-8") + "prompt: {text: Read invoice}\n"
+    manifest.write_text(original_text, encoding="utf-8")
+    _, _, meta = batch_runner._collect_task_inputs([str(original)])
+    out = tmp_path / "run"
+    out.mkdir()
+    batch_resume.write_batch_checkpoint(
+        out, [_trial_entry("T001", 1)], task_meta=meta,
+        trials_per_task=1, chunk_size=1, n_chunks=1,
+    )
+    saved = {p.name: p.read_bytes() for p in out.glob("*.json")}
+    other = _make_task_dir(tmp_path / "other", "T001", "T001")
+    replacement = other / "task.yaml"
+    changed = (original_text.replace("Read invoice", "Pay invoice") if change == "prompt"
+               else original_text.replace("Name T001", "Other task"))
+    replacement.write_text(changed, encoding="utf-8")
+    executed, setup, gateway = [], [], []
+    _patch_batch_env(
+        monkeypatch, executed_calls=executed, setup_chunks=setup,
+        gateway_calls=gateway, score_by_call={},
+    )
+    args = _make_batch_args(other.parent, trials=1, resume_from=str(out), retry_failed=retry_failed)
+
+    def resume():
+        batch_runner.run_batch(
+            args,
+            get_judge_config=lambda _: {"api_key": "k", "base_url": "u", "model": "m"},
+            get_model_config=lambda _: {"api_key": "k", "base_url": "u", "model_id": "m"},
+            get_user_agent_config=lambda _: {},
+            discover_tasks=run_task.discover_tasks,
+        )
+
+    with pytest.raises(SystemExit) as exc:
+        resume()
+    assert exc.value.code == 1
+    assert {p.name: p.read_bytes() for p in out.glob("*.json")} == saved
+
+    # Restoring the same definition in another directory releases the block.
+    replacement.write_text("# moved\n" + original_text.replace(
+        "prompt: {text: Read invoice}", "prompt:\n  text: Read invoice"
+    ), encoding="utf-8")
+    resume()
+    assert not executed and not setup and not gateway
+    assert json.loads((out / "batch_summary.json").read_text())["avg_score"] == 0.85
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+def test_resume_matches_the_selected_grader(tmp_path: Path, by_id: bool) -> None:
+    task = _make_task_dir(tmp_path / "tasks", "alias", "T001")
+    local = task / "grader.py"
+    local.write_text("credit = 0.5\n", encoding="utf-8")
+    selected = local
+    if by_id:
+        selected = task.parent / "T001" / "grader.py"
+        selected.parent.mkdir()
+        selected.write_text("credit = 1.0\n", encoding="utf-8")
+
+    def metadata() -> dict[str, dict[str, object]]:
+        return batch_runner._collect_task_inputs([str(task)])[2]
+
+    original = selected.read_bytes()
+    error = _trial_entry("T001", 2, score=0.0, passed=False, error="timeout")
+    checkpoint = Path(
+        batch_resume.write_batch_checkpoint(
+            tmp_path,
+            [_trial_entry("T001", 1), error],
+            task_meta=metadata(),
+            trials_per_task=2,
+            chunk_size=1,
+            n_chunks=1,
+        )
+    )
+    saved = checkpoint.read_bytes()
+
+    def pending() -> list[int]:
+        return batch_resume.load_resume_state(
+            tmp_path, ["T001"], 2, task_meta=metadata(), retry_failed=True
+        )[1]["T001"]
+
+    if by_id:
+        local.write_text("credit = 0.25\n", encoding="utf-8")
+    assert pending() == [2]
+    selected.write_text("credit = 0.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"T001.*grader\.py"):
+        pending()
+    selected.unlink()
+    with pytest.raises(ValueError, match=r"T001.*grader\.py"):
+        pending()
+    assert checkpoint.read_bytes() == saved
+
+    selected.write_bytes(original)
+    assert pending() == [2]
+    legacy = json.loads(saved)
+    legacy.pop("task_grader_sha256")
+    checkpoint.write_text(json.dumps(legacy), encoding="utf-8")
+    selected.write_text("credit = 0.75\n", encoding="utf-8")
+    assert pending() == [2]
+
+
+def test_changed_definition_can_replace_discarded_errors_only(tmp_path):
+    task = _make_task_dir(tmp_path / "tasks", "T001", "T001")
+    _, _, original = batch_runner._collect_task_inputs([str(task)])
+    error = _trial_entry("T001", 1, score=0.0, passed=False, error="timeout")
+    batch_resume.write_batch_checkpoint(
+        tmp_path, [error], task_meta=original, trials_per_task=2, chunk_size=1, n_chunks=1
+    )
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write("version: 2\n")
+    _, _, changed = batch_runner._collect_task_inputs([str(task)])
+    with pytest.raises(ValueError, match="definition mismatch for T001"):
+        batch_resume.load_resume_state(tmp_path, ["T001"], 2, task_meta=changed)
+    assert batch_resume.load_resume_state(
+        tmp_path, ["T001"], 2, task_meta=changed, retry_failed=True
+    ) == ([], {"T001": [1, 2]})
+
+    # Retaining even one completed trial would mix definitions.
+    batch_resume.write_batch_checkpoint(
+        tmp_path, [error, _trial_entry("T001", 2)], task_meta=original,
+        trials_per_task=2, chunk_size=1, n_chunks=1,
+    )
+    with pytest.raises(ValueError, match="definition mismatch for T001"):
+        batch_resume.load_resume_state(
+            tmp_path, ["T001"], 2, task_meta=changed, retry_failed=True
+        )

@@ -1,6 +1,7 @@
 """Exercise explicit token-audit run selection through the real CLI."""
 
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -81,6 +82,24 @@ def test_valid_selection_and_multi_run_scan(tmp_path: Path) -> None:
     assert "matched: 2" in scanned.stdout
 
 
+def test_default_scan_dedupes_latest_symlink_alias(tmp_path: Path) -> None:
+    write_pair(tmp_path, "run")
+    try:
+        (tmp_path / "latest").symlink_to(tmp_path / "run", target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symlink fixture unavailable: {error}")
+
+    scanned = invoke(tmp_path)
+    assert scanned.returncode == 0, scanned.stderr
+    assert "total_pairs: 1" in scanned.stdout
+    assert "matched: 1" in scanned.stdout
+
+    selected = invoke(tmp_path, "--run", "latest")
+    assert selected.returncode == 0, selected.stderr
+    assert "total_pairs: 1" in selected.stdout
+    assert "matched: 1" in selected.stdout
+
+
 def test_unselected_empty_root_still_reports_zero(tmp_path: Path) -> None:
     result = invoke(tmp_path)
     assert result.returncode == 0, result.stderr
@@ -120,6 +139,89 @@ def test_csv_preserves_linked_input_from_earlier_run(
     assert source.read_bytes() == output.read_bytes() == original
     assert result.returncode != 0
     assert "--csv" in result.stderr and source.name in result.stderr
+
+
+@pytest.mark.parametrize("option", ["--root", "--csv", "--run"])
+@pytest.mark.parametrize("value", ["", "  ", "\0"])
+def test_invalid_paths_report_cli_errors(tmp_path: Path, monkeypatch, capsys, option, value) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(tmp_path), option, value])
+    with pytest.raises(SystemExit) as error:
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    assert error.value.code != 0
+    assert option in capsys.readouterr().err
+
+
+def test_audit_skips_bad_records_and_session_directories(tmp_path: Path) -> None:
+    write_pair(tmp_path, "run")
+    sessions = tmp_path / "run/sessions"
+    (sessions / "fake.session.jsonl").mkdir()
+    path = sessions / "trial.session.jsonl"
+    path.write_bytes(b"[" * 20000 + b"]" * 20000 + b"\n" + path.read_bytes())
+    result = invoke(tmp_path, "--csv", str(tmp_path / "new/audit.csv"))
+    assert result.returncode == 0, result.stderr
+    assert "matched: 1" in result.stdout
+    assert b"run,trial,ok" in (tmp_path / "new/audit.csv").read_bytes()
+
+
+def test_token_counts_require_ascii_integers() -> None:
+    count = runpy.run_path(str(SCRIPT))["_token_count"]
+    for value in ["８０", "٥٠", "1_000", "+5", " 2", 2.0, False, -1, "9" * 20000]:
+        assert count(value) is None
+    assert [count(v) for v in ("000", "17", 19)] == [0, 17, 19]
+
+
+def test_run_cannot_escape_via_link_or_windows_path(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    write_pair(tmp_path, "outside")
+    (root / "escape").symlink_to(tmp_path / "outside")
+    (root / "loop").symlink_to("loop")
+    for name in ("escape", "loop", r"a\b", "C:run"):
+        result = invoke(root, "--run", name)
+        assert result.returncode != 0 and "--run" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+def test_csv_rejects_directory_and_invalid_parent(tmp_path: Path) -> None:
+    write_pair(tmp_path, "daily")
+    parent = tmp_path / "file"
+    parent.write_bytes(b"original")
+    for path in (str(tmp_path), str(parent / "audit.csv"), str(parent) + "/"):
+        result = invoke(tmp_path, "--csv", path)
+        assert result.returncode != 0 and "--csv" in result.stderr
+        assert "Traceback" not in result.stderr
+    assert parent.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("failure, expected", [(KeyboardInterrupt, KeyboardInterrupt), (OSError, SystemExit)])
+def test_csv_preserves_link_mode_and_previous_report_on_failure(
+    tmp_path: Path, monkeypatch, failure, expected
+) -> None:
+    import csv
+
+    write_pair(tmp_path, "daily")
+    output = tmp_path / "report"
+    output.write_bytes(b"old")
+    output.chmod(0o640)
+    link = tmp_path / "audit.csv"
+    link.symlink_to(output)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(tmp_path), "--csv", str(link)])
+    before = set(tmp_path.iterdir())
+
+    def interrupt(stream):
+        stream.write("partial")
+        raise failure
+
+    with monkeypatch.context() as context:
+        context.setattr(csv, "writer", interrupt)
+        with pytest.raises(expected):
+            runpy.run_path(str(SCRIPT), run_name="__main__")
+    assert set(tmp_path.iterdir()) == before
+    assert output.read_bytes() == b"old"
+    assert invoke(tmp_path, "--csv", str(link)).returncode == 0
+    assert link.is_symlink() and b"daily,trial,ok" in output.read_bytes()
+    assert output.stat().st_mode & 0o777 == 0o640
 
 
 def test_csv_replaces_unrelated_existing_output(tmp_path: Path) -> None:
@@ -223,3 +325,15 @@ def test_missing_session_after_unreadable_prefix(tmp_path: Path) -> None:
     assert collision.returncode == 2
     assert "--csv would overwrite input file" in collision.stderr
     assert trace.read_bytes() == original
+
+
+def test_csv_directory_dot_does_not_replace_a_regular_file(tmp_path: Path) -> None:
+    write_pair(tmp_path, "daily")
+    output = tmp_path / "report.csv"
+    output.write_bytes(b"previous")
+    result = invoke(tmp_path, "--csv", str(output) + "/.")
+    assert output.read_bytes() == b"previous"
+    assert result.returncode == 2 and "--csv" in result.stderr
+    missing = tmp_path / "new" / "report.csv"
+    assert invoke(tmp_path, "--csv", str(missing) + "/.").returncode == 2
+    assert not missing.parent.exists()

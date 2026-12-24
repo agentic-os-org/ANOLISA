@@ -7,6 +7,8 @@ Usage:
   python3 validate_mcp.py --check PATH             # Check existing config
 """
 
+import errno
+import ipaddress
 import json
 import math
 import os
@@ -17,7 +19,7 @@ import sys
 import tempfile
 import time
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
@@ -211,10 +213,14 @@ def _reject_unfollowable_dots(config_path: str) -> None:
     for index, part in enumerate(parts):
         if part not in (".", "..") or index == 0:
             continue
-        # Like open(), "." and ".." need the path before them to be a directory.
-        # os.path.isdir() follows links, so a linked directory is fine.
+        # Like open(), "." and ".." need the path before them to be a directory
+        # this process can actually search. os.path.isdir() is stat()-based and
+        # stays True for a mode-000 directory, where open() then fails with
+        # EACCES; probing the directory entry itself catches that case.
         prefix = os.sep.join(parts[:index]) or os.sep
-        if not os.path.isdir(prefix):
+        try:
+            os.stat(os.path.join(prefix, os.curdir))
+        except OSError:
             print(
                 "ERROR: Config path goes through a missing directory or a file: "
                 f"{config_path}",
@@ -235,9 +241,9 @@ def merge(json_str, config_path):
     _reject_unfollowable_dots(config_path)
 
     try:
-        new = json.loads(
-            json_str.removeprefix("\ufeff"), **_JSON_DECODE_OPTIONS
-        )
+        if json_str.startswith("\ufeff"):
+            json_str = json_str[1:]
+        new = json.loads(json_str, **_JSON_DECODE_OPTIONS)
         _validate_unicode(new)
     except (
         json.JSONDecodeError,
@@ -302,7 +308,26 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     """Read the current settings only after the preceding writer has finished."""
     existing = {}
     backup_path = None
-    if os.path.exists(config_path):
+    try:
+        config_stat = os.stat(config_path)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            config_exists = False
+        else:
+            # exists() reports False for EACCES as well, which would make the
+            # merge treat an unreadable config as empty and replace it.
+            print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        if not stat.S_ISREG(config_stat.st_mode):
+            # open() blocks forever on a FIFO and raises on a directory.
+            print(
+                f"ERROR: Cannot read {config_path}: not a regular file",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        config_exists = True
+    if config_exists:
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
                 existing = json.load(f, **_JSON_DECODE_OPTIONS)
@@ -447,8 +472,19 @@ def check(config_path):
     _validate_config_path(config_path)
     _reject_trailing_separator(config_path)
     _reject_unfollowable_dots(config_path)
-    if not os.path.exists(config_path):
-        print(f"ERROR: File not found: {config_path}", file=sys.stderr)
+    try:
+        config_stat = os.stat(config_path)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            print(f"ERROR: File not found: {config_path}", file=sys.stderr)
+        else:
+            print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not stat.S_ISREG(config_stat.st_mode):
+        print(
+            f"ERROR: Cannot read {config_path}: not a regular file",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     try:
@@ -503,7 +539,8 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
                 file=sys.stderr,
             )
             ok = False
-        if not isinstance(value, str):
+        # The shared env/headers check reports these by position.
+        if not isinstance(value, str) or "\x00" in value:
             continue
         # A variable's name is not sent. Leave a stand-in, so that a line
         # break next to the variable still counts as inside the value.
@@ -511,7 +548,6 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
             r"\$(?:[0-9A-Za-z_]+|\{[^}\x00-\x1f\x7f]+\})", "x", value
         )
         # fetch() trims these at both ends. It accepts tabs and Latin-1 inside.
-        # NUL is left out: #13688 covers it for env and headers together.
         if re.search(
             r"[\x01-\x08\x0a-\x1f\x7f]|[^\x00-\xff]", literal.strip("\t\n\r ")
         ):
@@ -526,6 +562,36 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
 
 
 _RUNTIME_VARIABLE = r"\$(?:\w+|\{[^}]+\})"
+_FORBIDDEN_DOMAIN_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
+_BRACKETED_HOSTPORT = re.compile(r"\[([^\[\]%]+)\](?::([0-9]*))?")
+
+
+def _valid_remote_host(parts) -> bool:
+    """Reject host values that WHATWG URL parsers refuse to load."""
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    if hostport.startswith("["):
+        # Parse bracketed IPv6 directly from hostport because older Python
+        # urlsplit() truncates at the first "]" and allows signed ports.
+        match = _BRACKETED_HOSTPORT.fullmatch(hostport)
+        if not match:
+            return False
+        literal, port = match.groups()
+        try:
+            if port and not (0 <= int(port) <= 65535):
+                return False
+            ipaddress.IPv6Address(literal)
+        except ValueError:
+            return False
+        return True
+
+    host = parts.hostname
+    if not host:
+        return False
+    try:
+        decoded_host = unquote(host, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    return not _FORBIDDEN_DOMAIN_CHAR.search(decoded_host)
 
 
 def _valid_remote_address(value: str) -> bool:
@@ -551,8 +617,8 @@ def _valid_remote_address(value: str) -> bool:
         return False
     return (
         parts.scheme in ("http", "https")
-        and bool(parts.hostname)
         and not re.search(r"[\s\\]", parts.netloc)
+        and _valid_remote_host(parts)
     )
 
 
@@ -560,15 +626,20 @@ def _has_invalid_ipv4_host(value: str) -> bool:
     """Tell whether Node's URL parser would reject the host as a bad IPv4 address.
 
     A host whose last label is a number is always read as IPv4 there. Short,
-    octal and hexadecimal forms such as 127.1 are valid. Hosts that need a
-    runtime variable or decoding are left alone.
+    octal and hexadecimal forms such as 127.1 are valid. Hosts with runtime
+    variables or non-ASCII characters are left to the runtime.
     """
     try:
         parts = urlsplit(re.sub(_RUNTIME_VARIABLE, "$", value.strip()))
         host = parts.hostname or ""
     except ValueError:
         return False
-    if "[" in parts.netloc or not host.isascii() or re.search(r"[$%]", host):
+    if "[" in parts.netloc or "$" in host:
+        return False
+    # The URL parser decodes host bytes before interpreting IPv4 labels.
+    # _valid_remote_host has already checked the percent escapes.
+    host = unquote(host).lower()
+    if not host.isascii():
         return False
 
     labels = host.split(".")
@@ -601,6 +672,18 @@ def _has_invalid_ipv4_host(value: str) -> bool:
 def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        ):
+            print(
+                f"ERROR: [{name!r}] server name must be a non-empty string "
+                "without ASCII control characters",
+                file=sys.stderr,
+            )
+            ok = False
+            continue
         if not isinstance(cfg, dict):
             print(f"ERROR: [{name}] not a JSON object", file=sys.stderr)
             ok = False
@@ -680,13 +763,34 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 ok = False
 
         for field in ("env", "headers"):
-            if field in cfg and not isinstance(cfg[field], dict):
+            if field not in cfg:
+                continue
+            entries = cfg[field]
+            if not isinstance(entries, dict):
                 print(
                     f"ERROR: [{name}] {field} must be a JSON object "
-                    f"(got {type(cfg[field]).__name__})",
+                    f"(got {type(entries).__name__})",
                     file=sys.stderr,
                 )
                 ok = False
+                continue
+            stdio_env = field == "env" and has == ["command"]
+            for index, (key, value) in enumerate(entries.items(), 1):
+                # Child processes receive NUL-terminated NAME=VALUE strings.
+                if stdio_env and ("=" in key or "\x00" in key):
+                    print(
+                        f"ERROR: [{name}] env entry {index} has an invalid name. "
+                        "Variable names cannot contain '=' or NUL.",
+                        file=sys.stderr,
+                    )
+                    ok = False
+                elif not isinstance(value, str) or "\x00" in value:
+                    print(
+                        f"ERROR: [{name}] {field} entry {index} "
+                        "must be a string without NUL",
+                        file=sys.stderr,
+                    )
+                    ok = False
 
         if warn_unsupported:
             bad = FORBIDDEN_FIELDS & cfg.keys()

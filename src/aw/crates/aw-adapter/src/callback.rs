@@ -223,17 +223,7 @@ fn replacement_failure(
     match profile(adapter_id)?.result {
         ResultDelivery::Withheld => Some(withheld_result()),
         ResultDelivery::Codex => Some(codex_withheld()),
-        // Replace the whole envelope. Failure callbacks have no such native channel.
-        ResultDelivery::Qoder if native["hook_event_name"] == "PostToolUse" => Some(HookOutput {
-            exit: Exit::Code(0),
-            stdout: serde_json::json!({"hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "updatedToolOutput": "AW could not check the tool output. The tool already ran. Its result was withheld."
-            }})
-            .to_string()
-            .into_bytes(),
-            stderr: Vec::new(),
-        }),
+        ResultDelivery::Qoder => crate::projection::qoder_withheld(native),
         _ => None,
     }
 }

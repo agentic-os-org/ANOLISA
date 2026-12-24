@@ -276,7 +276,7 @@ async fn auto_cleanup(state: &DaemonState) {
         let outcome =
             delete_snapshots_locked(state, ws_arc, &ws_id, &to_remove, "auto-cleanup").await;
         if outcome.index_changed {
-            persist_index_after_cleanup(state, ws_arc, &index_dir, "auto-cleanup").await;
+            let _ = persist_index_after_cleanup(state, ws_arc, &index_dir, "auto-cleanup").await;
         }
         if !outcome.removed.is_empty() {
             info!(

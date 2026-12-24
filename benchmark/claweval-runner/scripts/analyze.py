@@ -41,31 +41,46 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
 from pathlib import Path
 
+from generate_trial_reports import _valid_classification
 from report_formatting import (
     build_table as build_summary_table,
     classification_error,
+    compatible_report,
     count_passed_tasks,
+    count_passed_trials,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
+    index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    unique_batch_fields,
+    validate_pass_flags,
 )
 
 from report_paths import find_latest_batch_dir
+from generate_trial_reports import (
+    build_failure_prompt,
+    infer_failure_reason,
+    write_report_atomically,
+)
 
 try:
     import yaml
     from report_evidence import (
+        ConflictingTraceId,
+        DuplicateTraceField,
         grading_error,
         index_report_tasks,
         load_grading_result,
         load_task_info,
+        resolve_task_id,
     )
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
@@ -82,19 +97,6 @@ REPO_DIR = SCRIPT_DIR.parent
 
 sys.path.insert(0, str(SCRIPT_DIR))
 from report_configuration import resolve_report_configuration  # noqa: E402
-
-FAILURE_CATEGORIES = [
-    "search_unavailable",
-    "tool_loop",
-    "tool_error",
-    "safety_violation",
-    "incomplete_response",
-    "incorrect_execution",
-    "timeout_exceeded",
-    "refusal_to_answer",
-    "other",
-]
-
 
 # ── Config loading ──────────────────────────────────────────────────────────
 
@@ -114,77 +116,9 @@ def load_config(config_path: str | None, cli_args: argparse.Namespace) -> dict:
 
 # ── Trial report generation ─────────────────────────────────────────────────
 
-def infer_failure_reason(grading: dict, scores: dict) -> list:
-    reasons = []
-    for jc in grading.get("judge_calls", []):
-        if jc.get("score", 1.0) < 0.5:
-            reasons.append({
-                "judge_rubric": jc.get("rubric_preview", "")[:80],
-                "score": jc.get("score"),
-                "reasoning": jc.get("reasoning", ""),
-            })
-    low_dims = {k: v for k, v in scores.items()
-                if isinstance(v, (int, float)) and v < 0.5
-                and k not in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s")}
-    if low_dims:
-        reasons.append({"low_dimension_scores": low_dims})
-    reasons.append({"task_score": grading.get("task_score", 0)})
-    return reasons
-
-
 def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
                          api_key: str, base_url: str, model_id: str) -> dict:
-    scores = grading.get("scores", {})
-    task_score = grading.get("task_score", 0)
-
-    judge_reasons = []
-    for jc in grading.get("judge_calls", []):
-        if jc.get("score", 1.0) < 0.5:
-            judge_reasons.append({
-                "rubric": jc.get("rubric_preview", "")[:100],
-                "score": jc.get("score"),
-                "reasoning": jc.get("reasoning", ""),
-            })
-
-    low_dims = {k: v for k, v in scores.items()
-                if isinstance(v, (int, float)) and v < 0.5
-                and k not in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s")}
-
-    wall_time = trace_end.get("wall_time_s", 0) if trace_end else 0
-    total_turns = trace_end.get("total_turns", 0) if trace_end else 0
-
-    prompt = f"""You are analyzing why an AI agent trial failed. Provide a failure classification and a one-sentence key reason.
-
-## Task Context
-- Task: {task_info.get('task_id', '')} ({task_info.get('task_name', '')})
-- Category: {task_info.get('category', '')}
-- Prompt: {task_info.get('prompt', '')[:200]}
-- Scoring rubric: {task_info.get('judge_rubric', '')[:200]}
-
-## Trial Results
-- Task score: {task_score}
-- Dimension scores: {json.dumps(scores, ensure_ascii=False)}
-- Total turns: {total_turns}
-- Wall time: {wall_time:.0f}s
-
-## Judge Reasoning for Low Scores
-{json.dumps(judge_reasons, ensure_ascii=False, indent=2)}
-
-## Low Dimension Scores
-{json.dumps(low_dims, ensure_ascii=False)}
-
-## Available Failure Categories
-{json.dumps(FAILURE_CATEGORIES)}
-
-## Instructions
-1. Pick the SINGLE most appropriate category from the list above.
-2. Write a ONE-sentence key failure reason in Chinese, concise and specific.
-3. Return ONLY a valid JSON object with exactly these two fields:
-   - "category": string (one of the categories above)
-   - "key_reason_zh": string (one sentence in Chinese)
-
-Do NOT include any other text or explanation. Only output the JSON."""
-
+    prompt = build_failure_prompt(task_info, grading, trace_end)
     try:
         client = OpenAI(api_key=api_key, base_url=base_url)
         resp = client.chat.completions.create(
@@ -201,16 +135,18 @@ Do NOT include any other text or explanation. Only output the JSON."""
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
 
 
-def resolve_task_id(trace_filename: str) -> str:
-    base = trace_filename.removesuffix(".jsonl")
-    parts = base.rsplit("_", 1)
-    return parts[0] if len(parts) == 2 else base
+def _trial_files(directory: Path):
+    """Match the standalone reporter, including for offline archives."""
+    return (
+        path for path in directory.glob("*.jsonl")
+        if not path.name.startswith(".") and path.is_file()
+    )
 
 
 def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                      judge_api_key: str, judge_base_url: str, judge_model_id: str):
     """Generate per-trial JSON reports. Returns count of processed files."""
-    trace_files = sorted(Path(trace_dir).glob("*.jsonl"))
+    trace_files = sorted(_trial_files(Path(trace_dir)))
     if not trace_files:
         print(f"No .jsonl trace files found in: {trace_dir}", file=sys.stderr)
         return 0
@@ -232,19 +168,30 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         trace_filename = os.path.basename(trace_path)
         task_id = resolve_task_id(trace_filename)
         task_info = load_task_info(task_id, tasks_dir, selected=task_info_by_id)
-        grading, trace_end = load_grading_result(trace_path)
-        error = grading_error(grading, task_id)
+        try:
+            grading, trace_end = load_grading_result(trace_path)
+        except (ConflictingTraceId, DuplicateTraceField) as exc:
+            grading = trace_end = None
+            error = str(exc)
+        else:
+            error = grading_error(grading, task_id)
 
         # Regrading rewrites a trace in place. Only the inputs used to build
         # this report, including the judge selection, authorize cache reuse.
         evidence = [task_info, grading, trace_end, judge_base_url, judge_model_id]
+        if not error and not grading["passed"] and task_info.get("primary_dimensions"):
+            # Older reports listed every low score as a possible cause.
+            evidence.append("primary-dimensions-v1")
         cache_key = hashlib.sha256(
             json.dumps(evidence, sort_keys=True).encode()
         ).hexdigest()
         out_path = Path(report_dir) / trace_path.with_suffix(".json").name
         if not error and out_path.is_file():
             try:
-                cached = json.loads(out_path.read_text(encoding="utf-8"))
+                cached = json.loads(
+                    out_path.read_text(encoding="utf-8-sig"),
+                    object_pairs_hook=unique_batch_fields,
+                )
             except (ValueError, UnicodeError):
                 cached = None
             if isinstance(cached, dict) and cached.get("trace_file") == trace_filename:
@@ -252,10 +199,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                 if (
                     cached.get("evidence_sha256") == cache_key
                     and cached.get("status") == ("succ" if grading["passed"] else "fail")
-                    and isinstance(classification, dict)
-                    and not str(classification.get("key_reason_zh", "")).startswith(
-                        "LLM error:"
-                    )
+                    and (grading["passed"] or _valid_classification(classification))
                 ):
                     record_outcome(i, cached["status"])
                     continue
@@ -282,7 +226,9 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             report["status"] = "error"
             report["failure_reason"] = [{"message": error}]
         elif not passed:
-            report["failure_reason"] = infer_failure_reason(grading, scores)
+            report["failure_reason"] = infer_failure_reason(
+                grading, scores, task_info.get("primary_dimensions")
+            )
             report["task_scoring_components"] = task_info.get("scoring_components", [])
             report["task_judge_rubric"] = task_info.get("judge_rubric", "")[:500]
             report["task_primary_dimensions"] = task_info.get("primary_dimensions", [])
@@ -295,8 +241,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             )
             report["failure_classification"] = classification
 
-        with out_path.open("w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
+        write_report_atomically(report, out_path)
 
         record_outcome(i, report["status"])
 
@@ -308,13 +253,14 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
 
 def load_reports(report_dir: str) -> dict:
     reports = {}
+    conflicts: set[str] = set()
     rd = Path(report_dir)
     if not rd.is_dir():
         return reports
     for rp in rd.glob("*.json"):
         try:
-            with open(rp, encoding="utf-8") as f:
-                report = json.load(f)
+            with open(rp, encoding="utf-8-sig") as f:
+                report = json.load(f, object_pairs_hook=unique_batch_fields)
             if not isinstance(report, dict):
                 continue
             if "trace_file" not in report:
@@ -323,22 +269,85 @@ def load_reports(report_dir: str) -> dict:
             if not isinstance(trace_file, str) or not trace_file.strip():
                 print(f"Skipping {rp}: invalid trace_file", file=sys.stderr)
                 continue
-            reports[trace_file] = report
-        except (OSError, UnicodeDecodeError) as error:
-            print(f"Skipping {rp}: {error}", file=sys.stderr)
-            continue
+            index_trial_report(reports, conflicts, trace_file, report)
         except (json.JSONDecodeError, KeyError):
+            continue
+        except (OSError, ValueError) as error:
+            print(f"Skipping {rp}: {error}", file=sys.stderr)
             continue
     return reports
 
 
-def checked_batch_summary(path: Path, data: list) -> bytes | None:
-    """Check only counters supported by the recorded trial evidence."""
+def _check_runner_means(summary: dict, groups: list, passes: list[int], k: int) -> None:
+    """Verify a complete runner batch even when a retry leaves counts unchanged."""
+    # Older and native archives can use different score denominators.
+    if "mean_pass_at_1" not in summary:
+        return
+    rate = summary["mean_pass_at_1"]
+    expected_rate = sum(passes) / (len(groups) * k)
+    if (
+        type(rate) not in (int, float)
+        or not 0 <= rate <= 1
+        or not math.isclose(rate, expected_rate)
+    ):
+        raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
+
+    if "avg_score" not in summary:
+        return
+    # Match batch_runner's sequential addition in result order. Using
+    # sum() across tasks can change the last digit after rounding.
+    score_sum = 0.0
+    finished_tasks = 0
+    for group in groups:
+        scores = [trial.get("task_score") for trial in group if not trial.get("error")]
+        if any(type(score) not in (int, float) for score in scores):
+            return  # A partial archive cannot establish the score.
+        if scores:
+            score_sum += sum(scores) / len(scores)
+            finished_tasks += 1
+    expected = round(score_sum / finished_tasks, 4) if finished_tasks else 0.0
+    average = summary["avg_score"]
+    if type(average) not in (int, float) or average != expected:
+        raise ValueError("avg_score disagrees with batch_results.json")
+
+
+def _check_runner_wall_time(summary: dict, groups: list) -> float | None:
+    """Return the verified runner total when all trial times are available."""
+    # Native archives without mean_pass_at_1 can store unrounded totals.
+    if "mean_pass_at_1" not in summary or "total_wall_time_s" not in summary:
+        return None
+    # Match batch_runner's addition order, including failed trials. Using
+    # sum() can change the last digit after rounding to two decimal places.
+    total = 0.0
+    for group in groups:
+        for trial in group:
+            if "wall_time_s" not in trial:
+                return None
+            seconds = trial["wall_time_s"]
+            if (
+                type(seconds) not in (int, float)
+                or not 0 <= seconds <= sys.float_info.max
+            ):
+                raise ValueError("invalid wall_time_s in batch_results.json")
+            total += seconds
+    expected = round(total, 2)
+    recorded = summary["total_wall_time_s"]
+    if (
+        type(recorded) not in (int, float)
+        or not math.isfinite(total)
+        or recorded != expected
+    ):
+        raise ValueError("total_wall_time_s disagrees with batch_results.json")
+    return expected
+
+
+def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float | None]:
+    """Return the checked summary bytes and the verified wall time, if known."""
     try:
         payload = path.read_bytes()
     except FileNotFoundError:
-        return None
-    summary = json.loads(payload)
+        return None, None
+    summary = json.loads(payload, object_pairs_hook=unique_batch_fields)
     if not isinstance(summary, dict):
         raise ValueError("expected a JSON object")
 
@@ -357,37 +366,75 @@ def checked_batch_summary(path: Path, data: list) -> bytes | None:
     errors = sum(any(t.get("error") for t in group) for group in groups)
     check("errored", errors, len(data) - len(groups))
 
+    verified_time = None
     k = summary.get("trials_per_task")
-    if type(k) is int and k > 0:
+    if "trials_per_task" in summary:
+        if type(k) is not int or k <= 0:
+            raise ValueError("trials_per_task must be a positive integer")
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
         passes = [
-            sum(t["passed"] for t in group)
+            count_passed_trials(group)
             for group in groups
             if all(isinstance(t.get("passed"), bool) for t in group)
         ]
         unknown = len(data) - len(passes)
         check(f"pass_at_{k}", sum(n > 0 for n in passes), unknown)
         check(f"pass_hat_{k}", passes.count(k), unknown)
-    return payload
+        if groups and not unknown:
+            _check_runner_means(summary, groups, passes, k)
+        if groups and len(groups) == len(data):
+            verified_time = _check_runner_wall_time(summary, groups)
+    return payload, verified_time
 
 
-def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
+def _trial_totals(data: list) -> tuple[int, int, float]:
+    """Sum reported values only. An unknown measurement stays null in the trial."""
+    counts = {"input_tokens": 0, "output_tokens": 0}
+    times = []
+    for i, task in enumerate(data):
+        for j, trial in enumerate(task.get("trials", [])):
+            field = f"task[{i}].trials[{j}]"
+            for key in counts:
+                value = trial.get(key)
+                if value is None:
+                    continue
+                if isinstance(value, float) and value.is_integer():
+                    value = int(value)
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise ValueError(f"{field}.{key} must be a nonnegative integer or null")
+                counts[key] += value
+            elapsed = trial.get("wall_time_s")
+            if elapsed is None:
+                continue
+            if type(elapsed) not in (float, int) or not 0 <= elapsed <= sys.float_info.max:
+                raise ValueError(f"{field}.wall_time_s must be a finite nonnegative number or null")
+            times.append(elapsed)
+    # Preserve native archive rounding. Runner summaries use their verified time.
+    try:
+        seconds = sum(times)
+        if not math.isfinite(seconds):
+            raise ValueError("wall_time_s must give a finite total")
+    except OverflowError as exc:
+        raise ValueError("wall_time_s total overflow") from exc
+    return counts["input_tokens"], counts["output_tokens"], seconds
+
+
+def build_structured_data(
+    data: list, reports: dict, trace_name: str, *, verified_time: float | None = None,
+    totals: tuple[int, int, float] | None = None,
+) -> dict:
     """Build structured JSON for AI consumption."""
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
     total_tasks = len(data)
     passed_tasks = count_passed_tasks(data)
     total_trials = sum(len(t.get("trials", [])) for t in data)
-    passed_trials = sum(
-        sum(1 for tr in t.get("trials", []) if tr.get("passed"))
-        for t in data
-    )
+    passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
 
-    # Aggregate token/time stats from batch data
-    total_input = sum(tr.get("input_tokens", 0) for t in data for tr in t.get("trials", []))
-    total_output = sum(tr.get("output_tokens", 0) for t in data for tr in t.get("trials", []))
-    total_time = sum(tr.get("wall_time_s", 0) for t in data for tr in t.get("trials", []))
+    total_input, total_output, total_time = totals if totals is not None else _trial_totals(data)
+    if verified_time is not None:
+        total_time = verified_time
 
     # Build task list
     tasks = []
@@ -412,7 +459,7 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
             trace_field = trial.get("trace", "")
             trace_basename = os.path.basename(trace_field)
             trial_hash = extract_trial_hash(trace_field)
-            report = reports.get(trace_basename) if reports else None
+            report = compatible_report(trial, reports.get(trace_basename)) if reports else None
 
             trial_entry = {
                 "trial_id": trial_hash,
@@ -509,6 +556,8 @@ Examples:
     parser.add_argument("--judge-api-key", default=None,
                         help="Override judge API key")
     args = parser.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
 
     settings = load_config(args.config, args)
 
@@ -539,7 +588,7 @@ Examples:
     if not trace_name:
         parser.error("a filesystem root cannot supply a trace directory name")
 
-    has_traces = any(trace_path.glob("*.jsonl"))
+    has_traces = any(_trial_files(trace_path))
     if has_traces:
         if not settings["judge_api_key"]:
             print(
@@ -560,18 +609,39 @@ Examples:
         sys.exit(1)
 
     print(f"Step 2: Reading {batch_results_path}", file=sys.stderr)
-    with open(batch_results_path) as f:
-        data = json.load(f)
+    try:
+        with open(batch_results_path, encoding="utf-8-sig") as f:
+            data = json.load(f, object_pairs_hook=unique_batch_fields)
+        validate_pass_flags(data)
+        totals = _trial_totals(data)
+    except ValueError as error:
+        sys.exit(f"Error: batch_results.json: {error}")
 
     batch_summary_src = Path(trace_dir) / "batch_summary.json"
     try:
-        summary_bytes = checked_batch_summary(batch_summary_src, data)
+        summary_bytes, verified_time = checked_batch_summary(batch_summary_src, data)
     except (OSError, ValueError) as error:
         sys.exit(f"Error: batch_summary.json: {error}. Check the batch before exporting.")
 
     # Setup output directory: use trace directory name under output_base
     output_base = args.output_dir or "results"
     output_dir = os.path.join(output_base, trace_name)
+
+    # Different archives can share a trace name. Without a source summary
+    # we can neither replace an existing one nor assume it belongs to us.
+    batch_summary_dst = Path(output_dir) / "batch_summary.json"
+    if summary_bytes is None:
+        try:
+            batch_summary_dst.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            sys.exit(f"Error: cannot check {batch_summary_dst}: {error}")
+        else:
+            sys.exit(
+                f"Error: no input batch_summary.json to replace {batch_summary_dst}. "
+                "Choose a fresh --output-dir."
+            )
 
     report_dir = Path(output_dir) / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -598,10 +668,7 @@ Examples:
     total_tasks = len(data)
     passed_tasks = count_passed_tasks(data)
     total_trials = sum(len(t.get("trials", [])) for t in data)
-    passed_trials = sum(
-        sum(1 for tr in t.get("trials", []) if tr.get("passed"))
-        for t in data
-    )
+    passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
     # 空/零试次批次（batch_results.json 为 [] 或 trials 全空）不得在报表
     # 生成后以 ZeroDivisionError 毁掉输出——守卫与 build_structured_data
     # 及 batch_runner 的既有写法一致
@@ -615,21 +682,22 @@ Examples:
     summary_csv = render_csv(rows)
 
     # Build structured JSON for AI consumption
-    structured = build_structured_data(data, reports, trace_name)
+    structured = build_structured_data(
+        data, reports, trace_name, verified_time=verified_time, totals=totals
+    )
 
     # Save all formats
     txt_path = os.path.join(output_dir, "summary.txt")
     csv_path = os.path.join(output_dir, "summary.csv")
     json_path = os.path.join(output_dir, "report.json")
-    with open(txt_path, "w") as f:
+    with open(txt_path, "w", encoding="utf-8") as f:
         f.write(summary_text)
-    with open(csv_path, "w", newline="") as f:
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
         f.write(summary_csv)
-    with open(json_path, "w") as f:
+    with open(json_path, "w", encoding="utf-8") as f:
         json.dump(structured, f, indent=2, ensure_ascii=False)
 
     # The output base can be the parent of the trace directory.
-    batch_summary_dst = Path(output_dir) / "batch_summary.json"
     if summary_bytes is not None and (
         not batch_summary_dst.exists()
         or not batch_summary_src.samefile(batch_summary_dst)

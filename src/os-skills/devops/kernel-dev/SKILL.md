@@ -26,6 +26,8 @@ lifecycle: production
 **重要约束：**
 - 🔒 需要 root 权限执行内核相关操作
 - 📦 仅Linux操作系统（`setup.sh` / `check-env.sh` / `verify-env.sh` 在缺失 `PRETTY_NAME` 的 Alinux `/etc/os-release` 上回退为 `Alinux4`，非 Alinux 无交互 EOF 时 `setup.sh` 会报错退出）
+- `verify-env.sh` 的 `is_alinux_os_release()` 只把 `ID`/`ID_LIKE`/`NAME`/`PRETTY_NAME`/`VARIANT`/`VARIANT_ID`/`CPE_NAME` 这些身份字段算作发行版依据：token 只出现在 `VERSION`、`HOME_URL` 等非身份字段时不再把 Ubuntu 主机误判为 Alinux4（避免整轮 false pass）
+- `setup.sh` 的 build 目录校验与 `check-env.sh`/`install-deps.sh` 对齐：目录不可搜索（缺 `-r`/`-x`）、Kbuild `Makefile` 不可读或软链断裂时输出明确诊断并以非 0 退出，不再打印 `Setup Complete`；与 `73c0ffaaf`（只修了 check-env.sh）的判定一致。`build-kernel.sh` 复用的内核源缓存同样要求目录可读可搜索、`Makefile` 可读，否则从已缓存 tarball 重新解压
 - ⚠️ 内核编译会消耗大量系统资源（建议至少 4GB 内存）
 - ⏱️ 编译时间：SRPM 方法 1-3 小时，Upstream 方法 30-60 分钟
 
@@ -47,6 +49,9 @@ sudo ./scripts/install-deps.sh
 `linux-headers-$(uname -r)` 或 `kernel-devel-$(uname -r)`，请先从内核提供方获取对应的开发包。
 
 ### 编译内核（可选）
+
+SRPM 编译会将指定的并行数传给 RPM 的 `_smp_build_ncpus` 和 `_smp_mflags` 宏。
+如果 spec 自行指定并行数，则以 spec 的设置为准。
 
 `build-kernel.sh` 会单独安装编译工具。软件包索引更新或依赖安装失败时，脚本退出并跳过编译。
 

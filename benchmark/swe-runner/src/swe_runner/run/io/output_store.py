@@ -22,6 +22,7 @@ import os
 import stat
 import tempfile
 import threading
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,33 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
         with suppress(OSError):
             os.unlink(raw_tmp)
         raise
+
+
+class ResultScanError(OSError):
+    """The resume scan could not establish which instances already ran."""
+
+
+def _result_files(root: Path) -> Iterator[Path]:
+    """Do not let a failed directory listing turn a saved case into a new one."""
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            try:
+                entries = os.scandir(directory)
+            except FileNotFoundError:
+                if directory == root:
+                    return  # First run, before the results directory exists.
+                raise
+            with entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif path.match("*.json"):
+                        yield path
+        except OSError as exc:
+            raise ResultScanError(f"Cannot scan saved results in {directory}: {exc}") from exc
 
 
 class RunOutputStore:
@@ -150,19 +178,20 @@ class RunOutputStore:
 
     def load_attempted_instance_ids(self, *, successful_only: bool = False) -> set[str]:
         """Load saved result IDs, optionally restricted to explicitly successful runs."""
-        if not self.results_dir.exists():
-            logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=0 output_dir=%s", self.output_dir)
-            return set()
-
         ids: set[str] = set()
-        for result_file in self.results_dir.glob("*.json"):
+        for result_file in _result_files(self.results_dir):
             try:
                 data = json.loads(result_file.read_text(encoding="utf-8"))
                 if successful_only and (not isinstance(data, dict) or data.get("success") is not True):
                     continue
                 instance_id = data.get("instance_id") if isinstance(data, dict) else None
-                if isinstance(instance_id, str) and instance_id:
-                    ids.add(instance_id)
+                if not isinstance(instance_id, str) or not instance_id:
+                    continue
+                # Namespaced IDs are written under their own subdirectories.
+                # Only count nested files at the exact path the writer uses.
+                if result_file.parent != self.results_dir and result_file != self.results_dir / f"{instance_id}.json":
+                    continue
+                ids.add(instance_id)
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 # UnicodeDecodeError keeps the read strict: a results/*.json
                 # file that is not valid UTF-8 is skipped (and left byte-for-

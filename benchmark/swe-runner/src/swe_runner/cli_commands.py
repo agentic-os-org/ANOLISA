@@ -23,9 +23,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from swe_runner.agents import agent_supports_run_option
+from pydantic import ValidationError
+
+from swe_runner.agents.registry import (
+    format_unknown_agent_error,
+    is_known_agent,
+    requested_agent_run_options,
+    validate_agent_run_options,
+)
 from swe_runner.common.logging_config import setup_logging
-from swe_runner.common.models import AgentConfig, DatasetConfig, OutputConfig, Settings
+from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
@@ -37,12 +44,23 @@ logger = logging.getLogger(__name__)
 RUN_OUTPUT_SUBDIR = "run"
 EVALUATE_OUTPUT_SUBDIR = "evaluate"
 ANALYZE_TRACES_OUTPUT_SUBDIR = "analyze-traces"
-TOKENLESS_RUN_OPTION = "tokenless"
-HEADROOM_RUN_OPTION = "headroom"
 
 
 class CommandUsageError(ValueError):
     """Raised when CLI arguments are valid Typer values but invalid together."""
+
+
+def _format_settings_validation_error(exc: ValidationError) -> str:
+    """Format the first Pydantic settings validation error using CLI flag names."""
+    errors = exc.errors(include_url=False)
+    if not errors:
+        return str(exc)
+    first = errors[0]
+    loc = first.get("loc", ())
+    field = str(loc[-1]) if loc else ""
+    option = "--agent" if field == "name" else (f"--{field.replace('_', '-')}" if field else "")
+    message = str(first.get("msg", exc))
+    return f"Invalid {option}: {message}" if option else message
 
 
 @dataclass(frozen=True)
@@ -54,22 +72,28 @@ class TraceAnalysisCommandResult:
     summary_csv: Path
     trace_metrics_csv: Path
 
+    @property
+    def model_summary_csv(self) -> Path:
+        """Model budget report alongside the per-instance summary."""
+        return self.summary_csv.with_name("trace_model_summary.csv")
+
 
 def command_output_dir(output_root: Path, command_name: str) -> Path:
     """Return the per-command output directory under an output root."""
-    return output_root / command_name
+    return output_root.expanduser() / command_name
 
 
 def _read_instance_list(path: Path) -> list[str]:
+    expanded_path = path.expanduser()
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        text = expanded_path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
-        raise CommandUsageError(f"Cannot read --instances-file {path}: {exc}") from exc
+        raise CommandUsageError(f"Cannot read --instances-file {expanded_path}: {exc}") from exc
     instance_ids = list(
         dict.fromkeys(value for line in text.splitlines() if (value := line.strip()) and not value.startswith("#"))
     )
     if not instance_ids:
-        raise CommandUsageError(f"--instances-file {path} contains no instance IDs")
+        raise CommandUsageError(f"--instances-file {expanded_path} contains no instance IDs")
     return instance_ids
 
 
@@ -155,14 +179,25 @@ def build_run_settings(
     seed: int | None = None,
 ) -> Settings:
     """Build validated run settings from CLI values."""
+    if not is_known_agent(agent):
+        raise CommandUsageError(format_unknown_agent_error(agent))
     if use_skill and per_case_prompt:
         raise CommandUsageError("--use-skill and --per-case-prompt are mutually exclusive")
     if tokenless and headroom:
         raise CommandUsageError("--tokenless and --headroom are mutually exclusive")
-    if tokenless and not agent_supports_run_option(agent, TOKENLESS_RUN_OPTION):
-        raise CommandUsageError(f"--tokenless is not supported by agent '{agent}'")
-    if headroom and not agent_supports_run_option(agent, HEADROOM_RUN_OPTION):
-        raise CommandUsageError(f"--headroom is not supported by agent '{agent}'")
+    try:
+        validate_agent_run_options(
+            agent,
+            requested_agent_run_options(
+                tokenless=tokenless,
+                headroom=headroom,
+                base_config=base_config,
+                temperature=temperature,
+                seed=seed,
+            ),
+        )
+    except ValueError as exc:
+        raise CommandUsageError(str(exc)) from exc
 
     if filter_regex:
         try:
@@ -179,32 +214,63 @@ def build_run_settings(
         instance_ids = [item.strip() for item in instance_id.split(",")]
         if not all(instance_ids):
             raise CommandUsageError("--instance-id cannot contain an empty ID")
-    return Settings(
-        agent=AgentConfig(
-            name=agent,
-            timeout=timeout,
-            step_limit=step_limit,
-            workers=workers,
-            docker_pull_registry=docker_pull_registry,
-            use_skill=use_skill,
-            skills_dir=skills_dir,
-            tokenless=tokenless,
-            headroom=headroom,
-            per_case_prompt=per_case_prompt,
-            prompts_dir=prompts_dir,
-            base_config=base_config,
-            temperature=temperature,
-            seed=seed,
-        ),
-        dataset=DatasetConfig(
-            subset=subset,
-            split=split,
-            filter_regex=filter_regex,
-            slice_range=slice_range,
-            instance_ids=instance_ids,
-        ),
-        output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
+    try:
+        return Settings(
+            agent=AgentConfig(
+                name=agent,
+                timeout=timeout,
+                step_limit=step_limit,
+                workers=workers,
+                docker_pull_registry=docker_pull_registry,
+                use_skill=use_skill,
+                skills_dir=skills_dir,
+                tokenless=tokenless,
+                headroom=headroom,
+                per_case_prompt=per_case_prompt,
+                prompts_dir=prompts_dir,
+                base_config=base_config,
+                temperature=temperature,
+                seed=seed,
+            ),
+            dataset=DatasetConfig(
+                subset=subset,
+                split=split,
+                filter_regex=filter_regex,
+                slice_range=slice_range,
+                instance_ids=instance_ids,
+            ),
+            output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
+        )
+    except ValidationError as exc:
+        raise CommandUsageError(_format_settings_validation_error(exc)) from exc
+
+
+def build_evaluation_config(
+    *,
+    subset: str,
+    split: str,
+    workers: int,
+    timeout: int,
+    run_id: str | None,
+    cache_level: str,
+) -> EvaluationConfig:
+    """Build validated evaluation options from CLI values."""
+    actual_run_id = (
+        run_id if run_id is not None else f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
     )
+    try:
+        return EvaluationConfig.model_validate(
+            {
+                "subset": subset,
+                "split": split,
+                "workers": workers,
+                "timeout": timeout,
+                "run_id": actual_run_id,
+                "cache_level": cache_level,
+            }
+        )
+    except ValidationError as exc:
+        raise CommandUsageError(_format_settings_validation_error(exc)) from exc
 
 
 def evaluate_patches_command(
@@ -221,33 +287,42 @@ def evaluate_patches_command(
     verbose: bool,
 ) -> None:
     """Evaluate generated patches with the SWE-bench evaluator."""
-    if not predictions.exists():
-        raise CommandUsageError(f"Predictions file not found: {predictions}")
+    config = build_evaluation_config(
+        subset=subset,
+        split=split,
+        workers=workers,
+        timeout=timeout,
+        run_id=run_id,
+        cache_level=cache_level,
+    )
+    expanded_predictions = predictions.expanduser()
+    if not expanded_predictions.exists():
+        raise CommandUsageError(f"Predictions file not found: {expanded_predictions}")
 
-    resolved_predictions = predictions.resolve()
-    actual_run_id = run_id or f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
-    evaluate_output = command_output_dir(output, EVALUATE_OUTPUT_SUBDIR)
+    resolved_predictions = expanded_predictions.resolve()
+    expanded_output = output.expanduser()
+    evaluate_output = command_output_dir(expanded_output, EVALUATE_OUTPUT_SUBDIR)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
     logger.info(
         "EVALUATE_START predictions=%s subset=%s split=%s output_root=%s output=%s workers=%s run_id=%s",
         resolved_predictions,
-        subset,
-        split,
-        output,
+        config.subset,
+        config.split,
+        expanded_output,
         evaluate_output,
-        workers,
-        actual_run_id,
+        config.workers,
+        config.run_id,
     )
     run_patch_evaluation(
         resolved_predictions,
         evaluate_output,
-        subset=subset,
-        split=split,
-        workers=workers,
-        timeout=timeout,
-        run_id=actual_run_id,
-        cache_level=cache_level,
+        subset=config.subset,
+        split=config.split,
+        workers=config.workers,
+        timeout=config.timeout,
+        run_id=config.run_id,
+        cache_level=config.cache_level,
         namespace=None if namespace.lower() == "none" else namespace,
     )
 
@@ -266,19 +341,23 @@ def analyze_traces_command(
     """Collect available traces and export analysis CSV files."""
     # Collection publishes numbered traces that a retry would count again.
     validate_trim_ratio(trim_ratio)
-    analyze_output = command_output_dir(output, ANALYZE_TRACES_OUTPUT_SUBDIR)
-    effective_trace_root = trace_root or analyze_output / "traces"
-    if not dry_run:
-        setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
+    expanded_output = output.expanduser()
+    expanded_trace_root = trace_root.expanduser() if trace_root is not None else None
+    expanded_profiles_dir = openclaw_profiles_dir.expanduser() if openclaw_profiles_dir is not None else None
+    expanded_run_metadata = run_metadata.expanduser() if run_metadata is not None else None
+    analyze_output = command_output_dir(expanded_output, ANALYZE_TRACES_OUTPUT_SUBDIR)
+    effective_trace_root = expanded_trace_root or analyze_output / "traces"
 
     plan = TraceCollectionPlan.resolve(
         start=start,
         end=end,
-        run_metadata_path=run_metadata,
-        openclaw_profiles_dir=openclaw_profiles_dir,
+        run_metadata_path=expanded_run_metadata,
+        openclaw_profiles_dir=expanded_profiles_dir,
     )
     if dry_run:
-        return build_trace_analysis_preview(trace_root=trace_root, output=output, plan=plan)
+        return build_trace_analysis_preview(trace_root=expanded_trace_root, output=expanded_output, plan=plan)
+
+    setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
 
     trace_files = plan.collect(effective_trace_root)
     detail_dir, summary_csv = write_trace_analysis_csvs(
@@ -307,7 +386,7 @@ def build_trace_analysis_preview(
     report paths without collecting traces, setting up logging, or writing files.
     """
     analyze_output = command_output_dir(output, ANALYZE_TRACES_OUTPUT_SUBDIR)
-    effective_trace_root = trace_root or analyze_output / "traces"
+    effective_trace_root = trace_root.expanduser() if trace_root is not None else analyze_output / "traces"
     return {
         "trace_root": str(effective_trace_root),
         "planned_report_paths": {

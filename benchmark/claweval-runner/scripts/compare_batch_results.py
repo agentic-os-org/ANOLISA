@@ -20,6 +20,7 @@ import csv
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -76,6 +77,12 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
+def _has_error(value: object, task_id: str, field: str = "error") -> bool:
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{field} must be a string or null: {task_id}")
+    return bool(value)
+
+
 def load_batch(path: Path) -> dict[str, Outcome]:
     """Validate and project recorded aggregates without recomputing grades."""
     try:
@@ -100,9 +107,7 @@ def load_batch(path: Path) -> dict[str, Outcome]:
             passed = item.get("avg_passed")
             if passed is not None and not isinstance(passed, bool):
                 raise ValueError(f"avg_passed must be a boolean or null: {task_id}")
-            error = item.get("error")
-            if error is not None and not isinstance(error, str):
-                raise ValueError(f"error must be a string or null: {task_id}")
+            error = _has_error(item.get("error"), task_id)
             status = (
                 "error"
                 if error
@@ -122,7 +127,10 @@ def load_batch(path: Path) -> dict[str, Outcome]:
                         f"trials must be an array of objects or null: {task_id}"
                     )
                 trials = len(trial_data)
-                error_trials = sum(bool(trial.get("error")) for trial in trial_data)
+                error_trials = sum(
+                    _has_error(trial.get("error"), task_id, f"trials[{index}].error")
+                    for index, trial in enumerate(trial_data)
+                )
             outcomes[task_id] = Outcome(
                 status, _score(item.get("avg_score")), trials, error_trials
             )
@@ -227,6 +235,15 @@ def write_comparison(
         ) from error
     if aliases_source:
         raise BatchComparisonError(f"Output aliases a batch input: {output}")
+    # Replacing a FIFO would disconnect its reader and leave an ordinary
+    # CSV at the pipe path. File output requires a regular destination.
+    try:
+        mode = output.stat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            raise BatchComparisonError(f"Output is not a regular file: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -255,9 +272,20 @@ def write_comparison(
 
 def _file_path(value: str) -> Path:
     # Path() drops a trailing "/" or "/.", so "report.csv/" would name the file.
-    if os.path.basename(value) in ("", ".", ".."):
+    name = os.path.basename(value)
+    if name in ("", ".", ".."):
         raise argparse.ArgumentTypeError(
             f"must name a file, not a directory: {value!r}"
+        )
+    # Win32 strips these characters before opening or replacing a file.
+    # Explicit extended-length paths preserve the caller's literal name.
+    if (
+        os.name == "nt"
+        and not value.startswith("\\\\?\\")
+        and name.endswith((" ", "."))
+    ):
+        raise argparse.ArgumentTypeError(
+            f"trailing space or dot in Windows file name: {value!r}"
         )
     return Path(value)
 

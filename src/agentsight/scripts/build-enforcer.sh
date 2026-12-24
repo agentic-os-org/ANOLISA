@@ -28,16 +28,22 @@ ACTPLANE_POST_0012_BPF_BUILD_BLOB="c3ba506d246d3139b8ee148d942db6ba4159b1b9"
 ACTPLANE_PATCHED_BPF_BUILD_BLOB="5afc700b0d50f7fb6e543ba2130b2208ffc1ecf0"
 ACTPLANE_BASE_BPF_MAKEFILE_BLOB="eddb4267ba5a10e7f94ad64f19323040368813c1"
 ACTPLANE_PATCHED_BPF_MAKEFILE_BLOB="b354320bf25dacc72af1a60419f81ea0a173eb1f"
-ACTPLANE_STAGED_BPF_LIB_BLOB="f4fd517aaa98a69dcf5b94319a541665bd16ffa2"
+ACTPLANE_STAGED_BPF_LIB_BLOB="8e5bb794cdcee2758e076454ee8719e58b452685"
+ACTPLANE_STAGED_PID_TREE_MEMBERSHIP_BLOB="a9899342aebe96e9ac42993741e830f1dcbdc329"
+ACTPLANE_STAGED_PID_TREE_POLICY_BLOB="f685061889ff6b1ba6cb1666161d60a97dd64566"
+ACTPLANE_STAGED_PROCESS_SOURCE_BLOB="85ac43454b5963c3517110164de05160ba1b9603"
+ACTPLANE_STAGED_X86_64_PID_TREE_BPF_BLOB="bfd89db1fd161b81c0aabb4382019fd4b537bd81"
+ACTPLANE_STAGED_AARCH64_PID_TREE_BPF_BLOB="e6e1f1d19df8f1bf5932ad8d36015223c70d7f48"
 ACTPLANE_STAGED_FILE_PROTECTION_GENERATION_BLOB="b92b9f26d9831f8d06676f71f8eb7e220fa782e5"
 ACTPLANE_STAGED_FILE_PROTECTION_GENERATION_TESTS_BLOB="3e3543dff9a498860029c680cbf6396f63144146"
 ACTPLANE_STAGED_FILE_PROTECTION_MAP_WRITER_BLOB="045357084756cfe0dd04e1be27aa4419efe6db5b"
 ACTPLANE_STAGED_FILE_PROTECTION_PINNED_MAPS_BLOB="ea7b633428af01a056f55436e77a85b3176f14f9"
 ACTPLANE_STAGED_PROCESS_ADOPTION_BLOB="7c58ff5beb88e0bd64ec4de22729c56ee0c1a4f4"
-ACTPLANE_STAGED_BPF_BUILD_BLOB="5afc700b0d50f7fb6e543ba2130b2208ffc1ecf0"
-ACTPLANE_STAGED_TARGET_IDENTITY_RUST_BLOB="9fc5e88912c9e57294a764c58b1bc9147eae3584"
+ACTPLANE_STAGED_BPF_BUILD_BLOB="06945a8cc5f4d4db3c6e882203671036169a4915"
+ACTPLANE_PATCHED_TARGET_IDENTITY_RUST_BLOB="9fc5e88912c9e57294a764c58b1bc9147eae3584"
+ACTPLANE_STAGED_TARGET_IDENTITY_RUST_BLOB="d138d1d79b102c2e2be0d5e52cb89c9af492be17"
 ACTPLANE_STAGED_TARGET_IDENTITY_C_BLOB="ff8025973dd72060d4dec1967c695717da3aa005"
-ACTPLANE_STAGED_FILE_READ_GUARD_BLOB="51f8658c720e5a3999e6252ff1cfccb8edbc8f31"
+ACTPLANE_STAGED_FILE_READ_GUARD_BLOB="98b5d2b10f2ff6a14afa41d6e5d34926502bde61"
 ACTPLANE_STAGED_X86_64_PREBUILT_BPF_BLOB="bd275d1ade38fb18ad00d1f6d5eea023c475b008"
 ACTPLANE_STAGED_X86_64_INODE_BPF_BLOB="33927070215f93c51ef0ce161057d8b729f678a2"
 ACTPLANE_STAGED_X86_64_TARGET_IDENTITY_BPF_BLOB="6676923b18e0e55574dcabd7a529c42f311ec1cf"
@@ -98,12 +104,14 @@ case "$BUILD_TARGET" in
         ACTPLANE_STAGED_PREBUILT_BPF_BLOB=$ACTPLANE_STAGED_X86_64_PREBUILT_BPF_BLOB
         ACTPLANE_STAGED_INODE_BPF_BLOB=$ACTPLANE_STAGED_X86_64_INODE_BPF_BLOB
         ACTPLANE_STAGED_TARGET_IDENTITY_BPF_BLOB=$ACTPLANE_STAGED_X86_64_TARGET_IDENTITY_BPF_BLOB
+        ACTPLANE_STAGED_PID_TREE_BPF_BLOB=$ACTPLANE_STAGED_X86_64_PID_TREE_BPF_BLOB
         ;;
     aarch64-unknown-linux-gnu)
         BPF_TARGET_ARCH=aarch64
         ACTPLANE_STAGED_PREBUILT_BPF_BLOB=$ACTPLANE_STAGED_AARCH64_PREBUILT_BPF_BLOB
         ACTPLANE_STAGED_INODE_BPF_BLOB=$ACTPLANE_STAGED_AARCH64_INODE_BPF_BLOB
         ACTPLANE_STAGED_TARGET_IDENTITY_BPF_BLOB=$ACTPLANE_STAGED_AARCH64_TARGET_IDENTITY_BPF_BLOB
+        ACTPLANE_STAGED_PID_TREE_BPF_BLOB=$ACTPLANE_STAGED_AARCH64_PID_TREE_BPF_BLOB
         ;;
     *) echo "unsupported enforcer target: $BUILD_TARGET" >&2; exit 1 ;;
 esac
@@ -129,6 +137,10 @@ fi
 
 if [ "${ACTPLANE_REBUILD_BPF+x}" = x ]; then
     echo "ACTPLANE_REBUILD_BPF is not allowed for the attested enforcer build" >&2
+    exit 1
+fi
+if [ "${ACTPLANE_PID_TREE_VALIDATION_OBJECT+x}" = x ]; then
+    echo "ACTPLANE_PID_TREE_VALIDATION_OBJECT is not allowed for the attested enforcer build" >&2
     exit 1
 fi
 if ! command -v flock >/dev/null 2>&1 || ! command -v realpath >/dev/null 2>&1; then
@@ -303,7 +315,7 @@ if [ "$ACTUAL_BPF_LIB_BLOB" != "$ACTPLANE_PATCHED_BPF_LIB_BLOB" ] \
     || [ "$ACTUAL_BPF_CARGO_BLOB" != "$ACTPLANE_PATCHED_BPF_CARGO_BLOB" ] \
     || [ "$ACTUAL_BPF_BUILD_BLOB" != "$ACTPLANE_PATCHED_BPF_BUILD_BLOB" ] \
     || [ "$ACTUAL_BPF_MAKEFILE_BLOB" != "$ACTPLANE_PATCHED_BPF_MAKEFILE_BLOB" ] \
-    || [ "$ACTUAL_TARGET_IDENTITY_RUST_BLOB" != "$ACTPLANE_STAGED_TARGET_IDENTITY_RUST_BLOB" ] \
+    || [ "$ACTUAL_TARGET_IDENTITY_RUST_BLOB" != "$ACTPLANE_PATCHED_TARGET_IDENTITY_RUST_BLOB" ] \
     || [ "$ACTUAL_TARGET_IDENTITY_C_BLOB" != "$ACTPLANE_STAGED_TARGET_IDENTITY_C_BLOB" ]; then
     echo "ActPlane compatibility patch result failed source attestation" >&2
     exit 1
@@ -319,6 +331,17 @@ fi
 VENDORED_ENGINE_DIR="$AGENTSIGHT_ROOT/crates/ebpf-ifc-engine"
 VENDORED_PREBUILT_DIR="$VENDORED_ENGINE_DIR/prebuilt/$BPF_TARGET_ARCH"
 STAGED_PREBUILT_DIR="$SOURCE_DIR/bpf/prebuilt/$BPF_TARGET_ARCH"
+verify_pid_tree_payload() {
+    local engine=$1 objects=$2
+    [ "$(git -C "$engine" hash-object process.bpf.c)" = "$ACTPLANE_STAGED_PROCESS_SOURCE_BLOB" ] &&
+    [ "$(git -C "$engine" hash-object pid_tree_membership.bpf.h)" = "$ACTPLANE_STAGED_PID_TREE_MEMBERSHIP_BLOB" ] &&
+    [ "$(git -C "$engine" hash-object src/pid_tree_policy.rs)" = "$ACTPLANE_STAGED_PID_TREE_POLICY_BLOB" ] &&
+    [ "$(git -C "$engine" hash-object "$objects/process-pid-tree.bpf.o")" = "$ACTPLANE_STAGED_PID_TREE_BPF_BLOB" ]
+}
+if ! verify_pid_tree_payload "$VENDORED_ENGINE_DIR" "$VENDORED_PREBUILT_DIR"; then
+    echo 'PID tree payload failed source attestation' >&2
+    exit 1
+fi
 STAGED_BPF_BUILD_BLOB=$(git -C "$AGENTSIGHT_ROOT" hash-object "$VENDORED_ENGINE_DIR/build.rs")
 STAGED_BPF_LIB_BLOB=$(git -C "$AGENTSIGHT_ROOT" hash-object "$VENDORED_ENGINE_DIR/src/lib.rs")
 STAGED_GENERATION_BLOB=$(git -C "$AGENTSIGHT_ROOT" hash-object "$VENDORED_ENGINE_DIR/src/file_protection_generation.rs")
@@ -348,10 +371,10 @@ if [ "$STAGED_BPF_BUILD_BLOB" != "$ACTPLANE_STAGED_BPF_BUILD_BLOB" ] \
     echo "vendored ebpf-ifc-engine sources or prebuilt objects failed source attestation" >&2
     exit 1
 fi
-for engine_file in process.bpf.c target_identity.bpf.c process.h file_read_guard.bpf.h taint.h taint_engine.bpf.h capability.bpf.h channel.bpf.h; do
+for engine_file in process.bpf.c target_identity.bpf.c process.h file_read_guard.bpf.h pid_tree_membership.bpf.h taint.h taint_engine.bpf.h capability.bpf.h channel.bpf.h; do
     cp "$VENDORED_ENGINE_DIR/$engine_file" "$SOURCE_DIR/bpf/$engine_file"
 done
-for engine_file in lib.rs target_identity.rs file_protection_generation.rs file_protection_generation_tests.rs file_protection_map_writer.rs file_protection_pinned_maps.rs process_adoption.rs; do
+for engine_file in lib.rs target_identity.rs file_protection_generation.rs file_protection_generation_tests.rs file_protection_map_writer.rs file_protection_pinned_maps.rs process_adoption.rs pid_tree_policy.rs; do
     cp "$VENDORED_ENGINE_DIR/src/$engine_file" "$SOURCE_DIR/bpf/src/$engine_file"
 done
 cp "$VENDORED_ENGINE_DIR/build.rs" "$SOURCE_DIR/bpf/build.rs"
@@ -361,6 +384,7 @@ cp "$VENDORED_PREBUILT_DIR/process-inode-only.bpf.o" \
     "$STAGED_PREBUILT_DIR/process-inode-only.bpf.o"
 cp "$VENDORED_PREBUILT_DIR/target_identity.bpf.o" \
     "$STAGED_PREBUILT_DIR/target_identity.bpf.o"
+cp "$VENDORED_PREBUILT_DIR/process-pid-tree.bpf.o" "$STAGED_PREBUILT_DIR/process-pid-tree.bpf.o"
 
 SOURCE_DIR=$(CDPATH= cd -- "$SOURCE_DIR" && pwd)
 mkdir -p "$TARGET_ROOT"
@@ -404,6 +428,11 @@ if [ "$ACTUAL_BPF_LIB_BLOB" != "$ACTPLANE_STAGED_BPF_LIB_BLOB" ] \
     exit 1
 fi
 
+if ! verify_pid_tree_payload "$SOURCE_DIR/bpf" "$STAGED_PREBUILT_DIR"; then
+    echo 'attested PID tree payload mutated during the build' >&2
+    exit 1
+fi
+
 # Artifact-level assertion: the objects embedded by the enforcer must still be
 # the pinned files after the build.
 STAGED_BLOB=$(git -C "$SOURCE_DIR" hash-object "$STAGED_PREBUILT_DIR/process.bpf.o")
@@ -420,7 +449,8 @@ ENFORCER_BIN="$PRIVATE_DIR/agentsight-enforcer"
 python3 - "$PRIVATE_TARGET/$BUILD_TARGET/release/agentsight-enforcer" "$ENFORCER_BIN" \
     "$STAGED_PREBUILT_DIR/process.bpf.o" \
     "$STAGED_PREBUILT_DIR/process-inode-only.bpf.o" \
-    "$STAGED_PREBUILT_DIR/target_identity.bpf.o" <<'PY'
+    "$STAGED_PREBUILT_DIR/target_identity.bpf.o" \
+    "$STAGED_PREBUILT_DIR/process-pid-tree.bpf.o" <<'PY'
 import hashlib
 import pathlib
 import sys

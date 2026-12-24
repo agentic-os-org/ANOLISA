@@ -45,7 +45,6 @@ logger = logging.getLogger(__name__)
 AGENT_STORE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
 
 _TURN_TABLE = "transcript_events"
-_AGGREGATE_TABLE = "trajectory_runtime_events"
 # Both events carry an identical session total; either alone is enough to
 # cross-check the per-turn sum, and reading both guards against one being absent
 # on an aborted run.
@@ -183,10 +182,16 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
             session_id = raw_session_id
         elif session_id != raw_session_id:
             raise SqliteUsageError(f"multiple billed sessions in OpenClaw agent store {store_path}")
+        # The query orders a single billed session by seq. Repeated usage
+        # amounts are fine, but the same turn must not be billed twice.
+        if type(seq) is not int or seq < 0:
+            raise SqliteUsageError(f"invalid billed sequence in OpenClaw agent store {store_path}")
+        if turns and turns[-1].seq == seq:
+            raise SqliteUsageError(f"duplicate billed sequence {seq} in OpenClaw agent store {store_path}")
         model = message.get("model")
         turns.append(
             TurnUsage(
-                seq=_as_int(seq),
+                seq=seq,
                 model=model if isinstance(model, str) else None,
                 input_tokens=_billing_int(usage, "input"),
                 output_tokens=_billing_int(usage, "output"),
@@ -197,11 +202,20 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
     return session_id if isinstance(session_id, str) else "", turns
 
 
-def _read_aggregate(connection: sqlite3.Connection, expected: dict[str, int]) -> dict[str, int] | None:
+def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: dict[str, int]) -> dict[str, int] | None:
     """Return a conflicting measurement if present, otherwise the first corroborating one."""
     first = None
-    query = f"SELECT event_json FROM {_AGGREGATE_TABLE} ORDER BY rowid"  # noqa: S608
-    for (event_json,) in connection.execute(query):
+    # Older stores lack session IDs. Without a billed turn, keep checking
+    # all aggregates so nonzero usage still contradicts an empty transcript.
+    columns = connection.execute("PRAGMA table_info(trajectory_runtime_events)")
+    if session_id and any(row[1] == "session_id" for row in columns):
+        events = connection.execute(
+            "SELECT event_json FROM trajectory_runtime_events WHERE session_id = ? ORDER BY rowid",
+            (session_id,),
+        )
+    else:
+        events = connection.execute("SELECT event_json FROM trajectory_runtime_events ORDER BY rowid")
+    for (event_json,) in events:
         try:
             event = json.loads(event_json)
         except (TypeError, ValueError):
@@ -245,7 +259,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
                 connection.execute("BEGIN")
             session_id, turns = _read_turns(connection, store_path)
             usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
-            usage.reported = _read_aggregate(connection, usage.billing_totals)
+            usage.reported = _read_aggregate(connection, session_id, usage.billing_totals)
     except sqlite3.Error as exc:
         raise SqliteUsageError(f"cannot read OpenClaw agent store {store_path}: {exc}") from exc
 
@@ -275,7 +289,7 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
 
     Raises:
         SqliteUsageError: The root is missing or contains no profiles, or a
-            profile does not contain exactly one agent store.
+            profile does not contain exactly one agent store of its own.
     """
     try:
         if not profiles_root.is_dir():
@@ -285,6 +299,7 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
         raise SqliteUsageError(f"cannot access profiles root {profiles_root}: {exc}") from exc
 
     usages: dict[str, SessionUsage] = {}
+    owners: dict[tuple[int, int] | Path, str] = {}
     for profile_dir in entries:
         try:
             stores = find_agent_stores(profile_dir)
@@ -296,7 +311,18 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
             raise SqliteUsageError(
                 f"profile {profile_dir} holds {len(stores)} agent stores; per-instance attribution needs exactly one"
             )
-        usages[profile_dir.name] = read_store_usage(stores[0])
+        store = stores[0]
+        # Distinct profile names need not mean distinct measurements. Follow
+        # symlinks and catch hard links without comparing session IDs or usage.
+        try:
+            info = store.stat()
+            identity = (info.st_dev, info.st_ino) if info.st_ino else store.resolve(strict=True)
+        except OSError as exc:
+            raise SqliteUsageError(f"cannot identify agent store {store}: {exc}") from exc
+        owner = owners.setdefault(identity, profile_dir.name)
+        if owner != profile_dir.name:
+            raise SqliteUsageError(f"profiles {owner!r} and {profile_dir.name!r} refer to the same SQLite store")
+        usages[profile_dir.name] = read_store_usage(store)
     if not usages:
         raise SqliteUsageError(f"no profiles under profiles root: {profiles_root}")
     return usages

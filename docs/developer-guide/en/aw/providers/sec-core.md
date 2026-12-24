@@ -71,6 +71,13 @@ the `session_id`. Keep that epoch through `session.end`. Call the carrier inside
 the tool body after `tool.before`. Keep the Task, session and map available
 until all attributed children finish.
 
+If [`ProfileSource`](../deployment/native-sdk.md#mark-synchronous-profile-tools)
+wraps the admitted `call: "sync"` tool, pass the host's `TidCarrier` and dispatch
+epoch to `probe()` as `thread_carrier` and `session_epoch` (Python) or
+`threadCarrier` and `sessionEpoch` (TypeScript). Omit the manual carrier call
+shown below for that tool. Return a completed result. Native fallback and
+asynchronous or iterator targets skip publication.
+
 The SDK writes the process and thread IDs visible to the worker. Use the host
 PID namespace for consumers that compare host IDs. To use a different PID
 namespace, the launcher must supply a separate, zeroed map for each process
@@ -158,6 +165,13 @@ request and retire the worker. A new worker needs its own binding.
 
 ## Overlap backend and Agent startup
 
+With `--transport daemon`, `scan_tool_output` waits for a missing socket
+before the first request of each scan. By default, all scans for one tool
+result share up to 200 ms of wait time within the original invocation
+deadline. If the path cannot fit in a Unix socket address, the Provider
+returns `daemon_transport_error` immediately. With `--wait-for-backend`,
+the wait can use the full remaining budget.
+
 Append `--wait-for-backend` to `transport.argv` to start `agent-sec-core` in parallel with the Agent while keeping AW readiness before protected work:
 
 ```text
@@ -165,7 +179,10 @@ aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backe
 ```
 
 - Waits only while `--socket` is absent (sharing the invoke budget; `describe`, `validate_config`, `observe_tool`, unmapped `observe` tools, plain Pi input, and empty prompts never wait).
-- In `--transport daemon`, PII operations (`scan_user_input`, `scan_tool_input`, `scan_tool_output`, `check_final_tool_output`) retry only on `scan_busy` before scan admission within the original deadline; `--transport cli` never retries.
+- With `--transport daemon`, the four PII operations (`scan_user_input`, `scan_tool_input`, `scan_tool_output`, `check_final_tool_output`) retry only if `scan_busy` confirms that the daemon rejected the request before scan admission.
+  The retry uses the original deadline and skips the socket wait.
+  The Provider does not retry after a connection failure, a lost reply or an unknown outcome.
+  With `--transport cli`, the Provider never retries.
 
 ## External backend and explicit health diagnostics
 
@@ -220,6 +237,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | `unmapped_tool` | Optional: `error` (default -> `tool_unmapped`) or `observe` (-> `observe/tool_unmapped`) |
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
+| `pii.min_severity` | Optional. Use `warn` (default) for both `warn` and `deny` findings. Use `deny` for `deny` findings only. |
 | `skill` | Optional boolean (default `false`); enables `check_skill` |
 | `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash_approval` and `sandbox_bash` |
 | `bash_sandbox_approval` | Optional boolean (default `false`); when `true`, enables `sandbox_bash_approval` and makes `sandbox_bash` consume its one-time approval. Requires `bash_sandbox`; when omitted or `false`, `sandbox_bash` runs single-step |
@@ -297,6 +315,38 @@ input.submit:
 - Ordinary resident mode only (`--reloadable` rejects `input.submit`). Choose one owner (AW or native) per check to avoid duplicate scans.
 
 ## Tool PII policy
+
+### Select an output capability
+
+For an [`aw/v1alpha2` short policy](../configuration.md), select one output capability under `providers.sec-core`.
+For example, set `shell_output_mask: enforce` to mask results from the mapped Shell tools.
+Other tools, including MCP tools outside that mapping, skip this check.
+Refresh the deployment binding if its manifest lacks the selected capability.
+
+| Shell tools only | All tools | Action | Minimum severity |
+| --- | --- | --- | --- |
+| `shell_output_observe` | `tool_output_observe` | Report risk and keep the result | `warn` |
+| `shell_output_mask` | `tool_output_mask` | Mask detected spans | `warn` |
+| `shell_output_withhold` | `tool_output_withhold` | Replace the entire text slot with a notice | `warn` |
+| `shell_secret_mask` | `tool_secret_mask` | Mask detected spans | `deny` |
+
+Use `best_effort` for observation. For masking or withholding, use `enforce` to withhold the result on failure or `best_effort` to keep the native result on failure.
+Only one step can replace results per target. You can also enable `shell_scan` to check commands before execution.
+
+### Set the PII threshold
+
+In `aw/v1alpha1`, set `config.pii.min_severity` for user input, tool input, tool output and final output checks.
+For example, `pii: {input_mode: block, output_mode: mask, min_severity: deny}` lets a warning pass with `pii_pass`.
+The backend rules determine the severity. Omit `min_severity` to restore the default threshold.
+
+In `mask` mode, a `deny` finding triggers V2 masking of all detected spans, including warnings.
+If the authorized slot contains the entire JSON result, this includes email addresses in other fields.
+If masking changes a retained field such as `stderr`, even for a warning, the Provider returns `unsupported_pii_result` without a replacement.
+This rule applies to single and paired text paths even when only the decoded text triggers `deny`.
+
+For `shell_secret_mask` and `tool_secret_mask`, `best_effort` reports this error and keeps the original result, including the credential.
+To prevent delivery of the original result, use `enforce` on an entrypoint that supports withholding.
+In `aw/v1alpha1`, set `on_error: withhold_result` on the output step for the same protection.
 
 Start from [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml) (`scan_tool_input` with `on_error: block`; `scan_tool_output` with `on_error: withhold_result`).
 

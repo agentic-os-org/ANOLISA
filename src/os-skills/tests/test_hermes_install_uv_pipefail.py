@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ai/install-hermes/scripts/install.sh"
-EXPECTED_CURL_ARGS = "-LsSf https://astral.sh/uv/install.sh"
+EXPECTED_CURL_ARGS = "--proto =https --proto-redir =https -LsSf https://astral.sh/uv/install.sh"
 MANUAL_INSTALL_URL = "https://docs.astral.sh/uv/getting-started/installation/"
 
 

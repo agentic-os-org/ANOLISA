@@ -12,10 +12,32 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+# Detect default parallel jobs without aborting when nproc is unavailable or invalid.
+detect_parallel_jobs() {
+    local detected=""
+    if command -v nproc &>/dev/null; then
+        if ! detected=$(LC_ALL=C nproc 2>/dev/null); then
+            detected=""
+        fi
+        detected="${detected%$'\r'}"
+    fi
+    if [[ ! "$detected" =~ ^[1-9][0-9]*$ ]] && command -v getconf &>/dev/null; then
+        if ! detected=$(LC_ALL=C getconf _NPROCESSORS_ONLN 2>/dev/null); then
+            detected=""
+        fi
+        detected="${detected%$'\r'}"
+    fi
+    if [[ "$detected" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "$detected"
+    else
+        printf '1\n'
+    fi
+}
+
 # Default options
 BUILD_METHOD="${1:-upstream}"
 KERNEL_VERSION="${2:-latest}"
-PARALLEL_JOBS="${3:-$(nproc)}"
+PARALLEL_JOBS="${3:-$(detect_parallel_jobs)}"
 CONFIG_TYPE="${4:-defconfig}"
 OUTPUT_DIR="/root/rpmbuild"
 WORK_DIR="/root/upstream-kernel"
@@ -90,6 +112,18 @@ validate_parallel_jobs() {
     fi
 }
 
+# Reject unsupported upstream configuration targets before touching build inputs.
+validate_config_type() {
+    local config_type="${1-$CONFIG_TYPE}"
+    case "$config_type" in
+        defconfig|tinyconfig|menuconfig|current) ;;
+        *)
+            error "Unknown config type: $config_type (expected defconfig|tinyconfig|menuconfig|current)" >&2
+            exit 1
+            ;;
+    esac
+}
+
 # Install build dependencies
 install_deps() {
     step "Installing Build Dependencies"
@@ -121,12 +155,10 @@ install_deps() {
 get_latest_kernel() {
     local version
     version=$(
-        curl -sL https://kernel.org/ 2>/dev/null \
+        curl -fsSL https://kernel.org/ 2>/dev/null \
             | grep -o 'linux-[0-9.]*\.tar\.xz' \
-            | head -1 \
-            | sed 's/linux-//;s/\.tar\.xz//' \
-            || true
-    )
+            | sed -n '1{s/linux-//;s/\.tar\.xz//;p;}'
+    ) || version=""
 
     if [ -z "$version" ]; then
         version="6.12.9"  # Fallback version
@@ -228,6 +260,8 @@ build_srpm() {
         set -o pipefail
         rpmbuild -bc kernel.spec \
             --define "_topdir $OUTPUT_DIR" \
+            --define "_smp_build_ncpus $PARALLEL_JOBS" \
+            --define "_smp_mflags -j$PARALLEL_JOBS" \
             --define "with_debug 0" \
             --define "with_doc 0" \
             --define "with_headers 1" \
@@ -263,7 +297,8 @@ prepare_upstream_source() (
     local tarball="$PWD/$name.tar.xz" src_dir="$PWD/$name"
     local stage
 
-    if [ -s "$tarball" ] && [ -d "$src_dir" ]; then
+    if [ -s "$tarball" ] && [ -d "$src_dir" ] && [ -r "$src_dir" ] && [ -x "$src_dir" ] \
+       && [ -f "$src_dir/Makefile" ] && [ -r "$src_dir/Makefile" ]; then
         success "Source directory exists: $src_dir"
         return 0
     fi
@@ -284,6 +319,12 @@ prepare_upstream_source() (
         success "Source tarball exists: $tarball"
     fi
 
+    if [ -d "$src_dir" ] && { [ ! -r "$src_dir" ] || [ ! -x "$src_dir" ] \
+       || [ ! -f "$src_dir/Makefile" ] || [ ! -r "$src_dir/Makefile" ]; }; then
+        warn "Incomplete source directory: $src_dir; re-extracting"
+        mv -T -- "$src_dir" "$stage/incomplete" || exit 1
+    fi
+
     if [ ! -d "$src_dir" ]; then
         info "Extracting source..."
         if ! tar -xf "$tarball" || [ ! -d "$name" ]; then
@@ -298,6 +339,7 @@ prepare_upstream_source() (
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
+    validate_config_type
     validate_log_file
     validate_parallel_jobs
     
@@ -352,8 +394,8 @@ build_upstream() {
             fi
             ;;
         *)
-            warn "Unknown config type: $CONFIG_TYPE, using defconfig"
-            make defconfig 2>&1 | tee -a "$LOG_FILE"
+            error "Unknown config type: $CONFIG_TYPE (expected defconfig|tinyconfig|menuconfig|current)" >&2
+            return 1
             ;;
     esac
     
@@ -395,7 +437,13 @@ install_kernel() {
         local had_nullglob=0
         shopt -q nullglob && had_nullglob=1
         shopt -s nullglob
-        local -a rpms=("$rpm_dir/"kernel-*.rpm)
+        local -a rpms=()
+        local package
+        for package in "$rpm_dir/"kernel-*.rpm; do
+            if [ -f "$package" ]; then
+                rpms+=("$package")
+            fi
+        done
         [ "$had_nullglob" -eq 1 ] || shopt -u nullglob
         if [ "${#rpms[@]}" -eq 0 ]; then
             error "No kernel RPM packages found in $rpm_dir/"
@@ -450,8 +498,8 @@ show_status() {
     step "Build Status"
     
     info "SRPM Build Log:"
-    if [ -f "/tmp/kernel-rpmbuild.log" ]; then
-        tail -10 /tmp/kernel-rpmbuild.log
+    if [ -f "$LOG_FILE" ]; then
+        tail -10 "$LOG_FILE"
     else
         warn "SRPM build log not found"
     fi
@@ -466,7 +514,7 @@ show_status() {
     
     echo ""
     info "Running Build Processes:"
-    ps aux | grep -E "make.*kernel|rpmbuild" | grep -v grep | head -5 || warn "No active builds found"
+    ps aux | grep -E "make.*kernel|rpmbuild" | grep -v grep | awk 'NR <= 5' || warn "No active builds found"
 }
 
 # Print usage
@@ -508,6 +556,10 @@ main() {
             exit 0
             ;;
     esac
+
+    if [ "$BUILD_METHOD" = upstream ]; then
+        validate_config_type
+    fi
 
     echo "========================================"
     echo "  Alinux4 Kernel Build Automation"

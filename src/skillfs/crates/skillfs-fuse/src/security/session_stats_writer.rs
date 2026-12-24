@@ -108,9 +108,10 @@ impl SessionStatsWriter {
     /// suppressed the write. On IO failure, logs a warning and returns the
     /// underlying error. Callers must treat failure as non-fatal.
     ///
-    /// The target is opened without following symlinks, so an entry planted
-    /// at the metrics path cannot redirect the append elsewhere; such an open
-    /// fails with `ELOOP` and is reported like any other IO failure.
+    /// The target is opened without following symlinks and in nonblocking mode,
+    /// so an entry planted at the metrics path cannot redirect the append
+    /// elsewhere (`ELOOP`) and a substituted FIFO without a reader fails
+    /// promptly (`ENXIO`) instead of blocking mount exit.
     pub fn write_summary_with_outcome(
         &self,
         summary: &SkillfsSessionSummary,
@@ -134,11 +135,10 @@ impl SessionStatsWriter {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // A legit SLS file is never a symlink; O_NOFOLLOW blocks a
-            // swap-to-symlink between the sentinel check and the open, the
-            // same guard the ops and runtime-metric writers apply to this
-            // shared deployment path.
-            opts.custom_flags(libc::O_NOFOLLOW);
+            // The deployment-owned log is a regular file. O_NOFOLLOW blocks
+            // a swap-to-symlink, while O_NONBLOCK prevents a substituted FIFO
+            // without a reader from hanging mount exit (fails with ENXIO).
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
 
         let result = opts
@@ -328,6 +328,48 @@ mod tests {
             std::fs::read_to_string(&victim).unwrap(),
             "untouched",
             "the symlink target must not receive the summary line"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_log_path_fails_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("skillfs.jsonl");
+        let c_path = CString::new(log_path.as_os_str().as_bytes()).unwrap();
+        // A FIFO without a reader would block a normal append-only open.
+        let result = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "create FIFO test target");
+
+        let write_path = log_path.clone();
+        let sentinel_dir = dir.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let writer = writer_enabled(&write_path, &sentinel_dir);
+            let stats = SkillfsSessionStats::new();
+            let summary = stats.build_summary("fifo-test", "agent");
+            let _ = tx.send(writer.write_summary(&summary));
+        });
+
+        let err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writing session stats to a FIFO target without a reader must fail promptly without blocking")
+            .expect_err("a readerless FIFO at the log path must fail instead of succeeding");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ENXIO),
+            "expected ENXIO from the nonblocking FIFO open, got {err:?}"
+        );
+        let meta = std::fs::symlink_metadata(&log_path).unwrap();
+        assert!(
+            meta.file_type().is_fifo(),
+            "the writer must leave the deployment FIFO target untouched"
         );
     }
 }

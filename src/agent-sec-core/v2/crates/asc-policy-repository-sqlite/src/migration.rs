@@ -13,6 +13,7 @@ const MIGRATIONS: &[Migration] = &[
     initialize_v1,
     add_policy_generation,
     crate::cedar_migration::upgrade,
+    add_container_identity,
 ];
 
 /// Stages all missing steps. The caller commits after validating the resulting database.
@@ -67,6 +68,34 @@ fn add_policy_generation(transaction: &Transaction<'_>) -> Result<(), Repository
     Ok(())
 }
 
+fn add_container_identity(tx: &Transaction<'_>) -> Result<(), RepositoryError> {
+    // Rebuilding a table also drops its triggers and indices. Reject schema drift
+    // before it can disappear, keeping the previous repository's strict-open contract.
+    let old = POLICY_TABLES
+        .iter()
+        .find(|t| t.name == "bindings")
+        .ok_or(StoreError::Incompatible)?;
+    let expected = old.create_table_sql().replacen(" IF NOT EXISTS", "", 1);
+    let actual: String = tx.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='bindings'",
+        [],
+        |r| r.get(0),
+    )?;
+    let dependent_sql = tx
+        .prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='bindings' AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY name")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected_indexes = old.indexes.iter().map(|index| {
+        old.create_index_sql(index)
+            .replacen(" IF NOT EXISTS", "", 1)
+    });
+    if actual != expected || dependent_sql.into_iter().ne(expected_indexes) {
+        return Err(StoreError::Incompatible.into());
+    }
+    tx.execute_batch(include_str!("container_identity.sql"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,6 +114,28 @@ mod tests {
     }
 
     #[test]
+    fn container_upgrade_preserves_an_unrecognized_v3_schema_for_inspection() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        apply_migrations(&mut connection, &MIGRATIONS[..3]).unwrap();
+        connection
+            .execute_batch(
+                "DROP INDEX bindings_by_scope;
+                 CREATE INDEX bindings_by_scope ON bindings(policy_id);",
+            )
+            .unwrap();
+        assert!(apply_migrations(&mut connection, MIGRATIONS).is_err());
+        assert_eq!(version(&connection), 3);
+        let column: String = connection
+            .query_row(
+                "SELECT name FROM pragma_index_info('bindings_by_scope')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(column, "policy_id");
+    }
+
+    #[test]
     fn current_database_is_not_initialized_again() {
         let mut connection = Connection::open_in_memory().unwrap();
         apply_migrations(&mut connection, &[initialize_v1]).unwrap();
@@ -93,7 +144,7 @@ mod tests {
             .execute("INSERT INTO policies VALUES ('kept',1,NULL)", [])
             .unwrap();
         apply_migrations(&mut connection, MIGRATIONS).unwrap();
-        assert_eq!(version(&connection), 3);
+        assert_eq!(version(&connection), 4);
         connection
             .execute("UPDATE policy_generation SET generation=7", [])
             .unwrap();
@@ -132,7 +183,7 @@ mod tests {
             "UPDATE bindings SET last_write_id='incomplete-receipt'",
             "INSERT INTO bindings SELECT 'duplicate', scope_id, policy_id, boot_id, pid_namespace,
                 pid, start_time, binding_revision, spec_json, phase, error_json, status_version,
-                deployments_json, last_write_id, last_write_digest, last_write_result_json FROM bindings",
+                deployments_json, last_write_id, last_write_digest, last_write_result_json, container_identity FROM bindings",
             "DELETE FROM scopes",
         ] {
             let error = connection.execute(sql, []).expect_err("constraint violation");
@@ -142,7 +193,7 @@ mod tests {
 
     #[test]
     fn unknown_versions_and_nonempty_unversioned_databases_remain_untouched() {
-        for original_version in [-1, 0, 4] {
+        for original_version in [-1, 0, 5] {
             let mut connection = Connection::open_in_memory().unwrap();
             connection
                 .execute_batch(

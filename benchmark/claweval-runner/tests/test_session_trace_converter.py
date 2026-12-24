@@ -405,7 +405,7 @@ class TestTokenConsistency:
         from ce_runner.session_trace_converter import convert_session_to_trace
 
         session_file = tmp_path / "session.jsonl"
-        session_file.write_text("".join(lines))
+        session_file.write_text("".join(lines), encoding="utf-8")
         task_yaml = tmp_path / "task.yaml"
         task_yaml.write_text("task_id: T001\nservices: []\ntools: []\n")
         task = load_task_yaml(str(task_yaml))
@@ -450,6 +450,13 @@ class TestTokenConsistency:
         assert trace_end["input_tokens"] == in_sum
         assert trace_end["output_tokens"] == out_sum
         assert trace_end["total_tokens"] == in_sum + out_sum
+
+    def test_first_assistant_usage_after_bom(self, tmp_path):
+        ts = "2024-01-15T10:00:00.000Z"
+        events = self._run(tmp_path, ["\ufeff" + self._assistant_msg(ts, 13, 7)])
+        end = events[-1]
+        assert end["final_text"] == f"reply@{ts}"
+        assert (end["model_input_tokens"], end["model_output_tokens"]) == (13, 7)
 
     def test_zero_token_session(self, tmp_path):
         """A session with no assistant turns yields zero totals (and no NaN)."""
@@ -672,17 +679,17 @@ class TestAuditSnapshotUrls:
 
     @pytest.mark.parametrize("preloaded", [False, True], ids=["live", "saved"])
     @pytest.mark.parametrize(
-        ("service_url", "worker_url"),
+        ("service_url", "worker_url", "trust_env"),
         [
-            ("http://localhost:9101", "http://localhost:9151"),
-            ("http://127.0.0.1:9101", "http://127.0.0.1:9151"),
-            ("http://[::1]:9101", "http://[::1]:9151"),
-            ("http://LOCALHOST:9101", "http://LOCALHOST:9151"),
-            ("http://example.org/localhost:9101", "http://example.org/localhost:9101"),
+            ("http://localhost:9101", "http://localhost:9151", False),
+            ("http://127.0.0.1:9101", "http://127.0.0.1:9151", False),
+            ("http://[::1]:9101", "http://[::1]:9151", False),
+            ("http://LOCALHOST:9101", "http://LOCALHOST:9151", False),
+            ("http://example.org/localhost:9101", "http://example.org/localhost:9101", True),
         ],
     )
     def test_audit_snapshot_applies_mock_port_offset(
-        self, tmp_path, service_url, worker_url, preloaded
+        self, tmp_path, service_url, worker_url, trust_env, preloaded
     ):
         """Fetch and record the same worker's audit URL without refetching saved data."""
         from ce_runner.session_trace_converter import convert_session_to_trace
@@ -711,7 +718,9 @@ class TestAuditSnapshotUrls:
         if preloaded:
             mock_get.assert_not_called()
         else:
-            mock_get.assert_called_once_with(audit_url, timeout=10)
+            mock_get.assert_called_once_with(
+                audit_url, timeout=10, trust_env=trust_env
+            )
 
         events = map(json.loads, output.read_text(encoding="utf-8").splitlines())
         (snapshot,) = [event for event in events if event["type"] == "audit_snapshot"]
@@ -738,7 +747,9 @@ class TestAuditSnapshotUrls:
         with patch("ce_runner.session_trace_converter.httpx.get", return_value=resp) as mock_get:
             convert_session_to_trace(str(session_file), task, str(output_file))
 
-        mock_get.assert_called_once_with("http://localhost:9101/gmail/audit", timeout=10)
+        mock_get.assert_called_once_with(
+            "http://localhost:9101/gmail/audit", timeout=10, trust_env=False
+        )
         snapshots = [
             json.loads(line)
             for line in output_file.read_text(encoding="utf-8").splitlines()
@@ -815,3 +826,145 @@ def test_trace_retains_sub_microsecond_ordering_precision_and_true_ties(tmp_path
     assert events[0]["timestamp"] == "2026-01-01T00:00:00.1234561+00:00"
     assert texts == ["earlier", "tie-first", "tie-second", "later"]
     assert events[-1]["final_text"] == "later"
+
+
+def test_tool_result_does_not_finish_an_assistant_turn(tmp_path: Path) -> None:
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+
+    def row(second: int, role: str, **fields: object) -> str:
+        return json.dumps(
+            {
+                "type": "message",
+                "timestamp": f"2026-01-01T00:00:0{second}Z",
+                "message": {"role": role, **fields},
+            }
+        )
+
+    draft = row(
+        1,
+        "assistant",
+        content=[
+            {"type": "text", "text": "draft report"},
+            {"type": "toolCall", "id": "last", "name": "read", "arguments": {}},
+        ],
+        stopReason="toolUse",
+    )
+    result = row(2, "toolResult", toolCallId="last", content="last email")
+    answer = row(3, "assistant", content="final report", stopReason="stop")
+
+    def convert(*events: str) -> None:
+        session.write_text("\n".join(events), encoding="utf-8")
+        convert_session_to_trace(str(session), {"task_id": "T093"}, str(trace))
+
+    convert(answer, draft, result)
+    saved = trace.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "final report"
+    for rows in [(draft,), (draft, result)]:
+        with pytest.raises(ValueError, match="toolUse"):
+            convert(*rows)
+        assert trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize(("reason", "text"), [("aborted", ""), ("error", "partial")])
+def test_terminal_assistant_failure_stops_conversion_but_allows_retries(
+    tmp_path, reason, text
+):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+
+    def reply(stamp, content, stop):
+        return json.dumps(
+            {
+                "type": "message",
+                "timestamp": stamp,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "stopReason": stop,
+                },
+            }
+        )
+
+    def convert(*lines):
+        session.write_text("\n".join(lines))
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+
+    previous = reply("2026-01-01T00:00:00Z", "previous", "stop")
+    failed = reply("2026-01-01T08:00:01+08:00", text, reason)
+    retry = reply("2026-01-01T00:00:02Z", "recovered", "stop")
+    convert(retry, failed)
+    saved = output.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "recovered"
+
+    tie = reply("2026-01-01T00:00:01Z", "same instant", "stop")
+    for rows in ((failed, previous), (tie, failed)):
+        with pytest.raises(ValueError, match=reason):
+            convert(*rows)
+        assert output.read_bytes() == saved
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["last", "middle"])
+def test_incomplete_session_object_preserves_trace(tmp_path, later):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+    draft = '{"type":"message","message":{"role":"assistant","content":"draft"}}'
+    final = draft.replace("draft", "final")
+    prefix = f"diagnostic\n{draft}\n\n  "
+
+    def convert(text):
+        session.write_text(text, encoding="utf-8-sig")
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+
+    # A complete object needs no trailing newline.
+    convert(prefix + final)
+    saved = output.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "final"
+
+    broken = final.replace("final", "private message")[:-1]
+    with pytest.raises(ValueError, match="line 4") as exc:
+        convert(prefix + broken + ("\n" + final if later else ""))
+    assert "private message" not in str(exc.value)
+    assert output.read_bytes() == saved
+
+
+@pytest.mark.parametrize("second_id", ["b", "a"], ids=["different", "reused"])
+def test_session_headers_keep_tool_evidence_and_answers_in_one_trial(
+    tmp_path, second_id
+):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    header = {"type": "session", "version": 3, "id": "a"}
+    call = {"type": "toolCall", "name": "read", "id": "m1", "arguments": {}}
+    request = {"type": "message", "message": {"role": "assistant", "content": [call]}}
+    result = {
+        "type": "message",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": "m1",
+            "toolName": "read",
+            "content": "ok",
+        },
+    }
+    answer = {"type": "message", "message": {"role": "assistant", "content": "Report"}}
+
+    def convert(*events):
+        session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8-sig")
+        return convert_session_to_trace(str(session), {"task_id": "T001"}, str(trace))
+
+    for prefix in ([], [header, {"type": "session_info", "name": "inbox"}]):
+        assert convert(*prefix, request, result, answer)["tool_dispatches"] == 1
+        assert json.loads(trace.read_bytes().splitlines()[-1])["final_text"] == "Report"
+
+    saved = trace.read_bytes()
+    with pytest.raises(ValueError, match="session header at line 4"):
+        convert(header, request, result, {**header, "id": second_id}, answer)
+    assert trace.read_bytes() == saved

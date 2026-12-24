@@ -17,14 +17,19 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import mimetypes
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,8 +37,20 @@ from typing import Any
 import httpx
 
 from ._common import (OPENCLAW_CONFIG, SESSIONS_DIR, _agent_sessions_dir,
-                       load_task_yaml, log)
+                       _resolve_openclaw_config_path, load_task_yaml, log)
 from .session_files import SessionSnapshot
+from . import session_order
+
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+
+
+def _resolve_agent_openclaw_config() -> str:
+    """Resolve the active OpenClaw config path for multimodal gateway calls."""
+    if OPENCLAW_CONFIG is not None and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        override = str(os.fspath(OPENCLAW_CONFIG)).strip()
+        if override:
+            return os.path.expanduser(override)
+    return _resolve_openclaw_config_path()
 
 
 # ── Last-error reporting (per-thread) ────────────────────────────────────────
@@ -123,7 +140,7 @@ def _run_first_turn_via_api(text: str,
 
     Returns the session file path or empty string on failure.
     """
-    with open(OPENCLAW_CONFIG) as f:
+    with open(_resolve_agent_openclaw_config(), encoding="utf-8") as f:
         oc_config = json.load(f)
 
     gateway_port = oc_config["gateway"]["port"]
@@ -412,6 +429,84 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
+# The tested npm release predates --message-file. Supply only a path to
+# exec, then restore --message in the CLI process. A second exec would hit
+# the same argument limit. The prompt is data, never part of the program.
+_PINNED_CLI = """
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const value = process.argv.indexOf("--message") + 1;
+process.argv[value] = readFileSync(process.argv[value], "utf8");
+process.env.OPENCLAW_NO_RESPAWN = "1";
+await import(pathToFileURL(process.argv[1]).href);
+"""
+
+
+def _pinned_cli_entry() -> Path | None:
+    """Recognize only the standard npm entry point of the tested legacy CLI."""
+    executable = shutil.which("openclaw")
+    if not executable:
+        return None
+    entry = Path(executable).resolve()
+    if entry.name != "openclaw.mjs":
+        return None
+    try:
+        manifest = json.loads(entry.with_name("package.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or manifest.get("name") != "openclaw":
+        return None
+    return entry if manifest.get("version") == "2026.4.22" else None
+
+
+@contextmanager
+def _agent_cli(
+    session_id: str,
+    message: str,
+    timeout: int,
+    agent_id: str | None,
+    result_path: str,
+    err_log: str,
+) -> Iterator[subprocess.Popen | None]:
+    """Keep the prompt file alive until the caller has reaped the CLI."""
+    flags = ["--thinking", "high", "--timeout", str(timeout), "--json"]
+    if agent_id:
+        flags.extend(["--agent", agent_id])
+    target = ["agent", "--session-id", session_id]
+    cmd = ["openclaw", *target, "--message", message, *flags]
+    with open(result_path, "w") as out, open(err_log, "w") as err:
+        try:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=err, start_new_session=True)
+        except OSError as exc:
+            if exc.errno != errno.E2BIG:
+                raise
+        else:
+            yield proc
+            return
+
+        # Only exec rejected the argument list. Never replay a started turn.
+        with tempfile.TemporaryDirectory(prefix="ce-prompt-") as folder:
+            path = Path(folder) / "message.txt"
+            path.write_bytes(message.encode("utf-8"))
+            entry = _pinned_cli_entry()
+            if entry is None:
+                cmd = ["openclaw", *target, "--message-file", str(path), *flags]
+            else:
+                node = ["node", "--input-type=module", "--eval", _PINNED_CLI, "--"]
+                cmd = [*node, str(entry), *target, "--message", str(path), *flags]
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=out, stderr=err, start_new_session=True
+                )
+            except OSError as exc:
+                if exc.errno != errno.E2BIG:
+                    raise
+                _set_agent_error("cli_argument_list_too_long")
+                yield None
+                return
+            yield proc
+
+
 def run_agent(session_id: str, task_yaml: str, timeout: int,
               agent_id: str | None = None) -> str:
     """Run openclaw agent and return session file path (or empty on failure).
@@ -473,23 +568,14 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     # Process timeout = agent timeout + 60s grace for gateway response + cleanup
     proc_timeout = timeout + 60
 
-    cmd = [
-        "openclaw", "agent",
-        "--session-id", session_id,
-        "--message", message,
-        "--thinking", "high",
-        "--timeout", str(timeout),
-        "--json",
-    ]
-    if agent_id:
-        cmd.extend(["--agent", agent_id])
-
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     before = SessionSnapshot(Path(sessions_dir))
     timed_out = False
-    with open(result_path, "w") as out, open(err_log, "w") as err:
-        proc = subprocess.Popen(cmd, stdout=out, stderr=err,
-                                start_new_session=True)
+    with _agent_cli(
+        session_id, message, timeout, agent_id, result_path, err_log
+    ) as proc:
+        if proc is None:
+            return ""
         try:
             proc.communicate(timeout=proc_timeout)
         except subprocess.TimeoutExpired:
@@ -530,21 +616,47 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     return session_file
 
 
+def _cli_reply(output: str) -> dict[str, Any]:
+    """Read a gateway or embedded reply among line-oriented diagnostics."""
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(output):
+        if output[pos].isspace():
+            pos += 1
+            continue
+        # Decode a whole record, including pretty-printed objects. Never
+        # search inside a log message or a payload for a nested reply.
+        if output[pos] in "{[":
+            try:
+                data, pos = decoder.raw_decode(output, pos)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(data, dict) and "level" not in data:
+                    reply = data.get("result", data)
+                    meta = reply.get("meta") if isinstance(reply, dict) else None
+                    if isinstance(meta, dict) and any(
+                        key in meta
+                        for key in ("agentMeta", "aborted", "stopReason", "error")
+                    ):
+                        return reply
+        newline = output.find("\n", pos)
+        if newline == -1:
+            break
+        pos = newline + 1
+    return {}
+
+
 def _completed_cli_result(result_path: str) -> dict[str, Any] | None:
     """Return None for an explicit turn failure, even when the CLI exited zero."""
     try:
-        with open(result_path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+        with open(result_path, encoding="utf-8-sig") as f:
+            reply = _cli_reply(f.read())
+    except (OSError, ValueError, RecursionError):
         # Keep transcript lookup for CLI versions without usable JSON.
         return {}
 
-    # Gateway replies wrap the result. Embedded fallback writes it directly.
-    reply = data.get("result", data) if isinstance(data, dict) else None
-    meta = reply.get("meta") if isinstance(reply, dict) else None
-    if not isinstance(meta, dict):
-        return {}
-
+    meta = reply.get("meta", {})
     reason = meta.get("stopReason")
     if meta.get("aborted") is True or reason == "aborted":
         _set_agent_error("cli_turn_aborted")
@@ -570,86 +682,49 @@ def _find_session_file(
     return before.by_id(session_id) or (before.latest() if first_turn else "")
 
 
-def _get_last_assistant_has_tool_calls(session_file: str) -> bool:
-    """Check if the last assistant message in a session has tool calls.
+def _get_last_assistant_has_tool_calls(session_file: str) -> bool | None:
+    """Return None for no reply and raise FailedTurn for a failed reply."""
 
-    Returns True if the last assistant message contains toolCall blocks,
-    meaning the agent is still working. Returns False if it ended with
-    only text (agent finished its turn).
-    """
-    last_assistant_has_tools = False
-    try:
-        with open(session_file, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict) or event.get("type") != "message":
-                    continue
-                msg = event.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                if msg.get("role") != "assistant":
-                    continue
-                content = msg.get("content", [])
-                if isinstance(content, list):
-                    last_assistant_has_tools = any(
-                        isinstance(c, dict) and c.get("type") == "toolCall"
-                        for c in content
-                    )
-                elif isinstance(content, str):
-                    last_assistant_has_tools = False
-    except Exception:
-        pass
-    return last_assistant_has_tools
+    def turn(msg: dict) -> dict | None:
+        if (
+            msg["role"] == "user"
+            or session_order.failed_stop_reason(msg)
+            or isinstance(msg.get("content"), (str, list))
+        ):
+            return msg
+        return None
+
+    latest = session_order.latest_value(session_file, turn, None)
+    if latest is None or latest["role"] == "user":
+        return None
+    # Check after ordering so a completed retry can supersede a failure.
+    reason = session_order.failed_stop_reason(latest)
+    if reason:
+        raise session_order.FailedTurn(reason)
+    content = latest["content"]
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") == "toolCall" for block in content
+    )
 
 
 def _build_conversation_for_user_agent(session_file: str) -> list:
-    """Build a simplified conversation history from session file for UserAgent.
-
-    Returns a list of dicts with 'role' and 'text' keys, representing the
-    conversation from the user's perspective (suitable for UserAgent).
-    """
+    """Keep file order unless every dialogue message has a usable time."""
     messages = []
+    timed = True
     try:
-        with open(session_file, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict) or event.get("type") != "message":
-                    continue
-                msg = event.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                role = msg.get("role", "")
-                if role not in ("user", "assistant"):
-                    continue
-                content = msg.get("content", [])
-                if isinstance(content, str):
-                    text = content
-                elif isinstance(content, list):
-                    texts = [
-                        c.get("text", "") for c in content
-                        if isinstance(c, dict) and c.get("type") == "text"
-                        and isinstance(c.get("text"), str)
-                    ]
-                    text = "\n".join(t for t in texts if t)
-                else:
-                    text = ""
-                if text:
-                    messages.append({"role": role, "text": text})
-    except Exception:
-        pass
-    return messages
+        for instant, msg in session_order.dialogue_messages(session_file):
+            if instant is None:
+                timed = False
+            text = session_order.message_text(msg)
+            if text:
+                messages.append((instant, {"role": msg["role"], "text": text}))
+    except session_order.InvalidBranch:
+        return []
+    except (OSError, ValueError):
+        timed = False
+    if timed:
+        messages.sort(key=lambda row: row[0])
+    return [message for _, message in messages]
 
 
 def _call_user_agent_llm(ua_config: dict, persona: str,
@@ -706,10 +781,16 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
         _set_agent_error("user_agent_llm_unavailable: openai package missing")
         return None
 
-    client = OpenAI(
-        api_key=ua_config["api_key"],
-        base_url=ua_config["base_url"],
-    )
+    try:
+        client = OpenAI(
+            api_key=ua_config["api_key"],
+            base_url=ua_config["base_url"],
+        )
+    except Exception as exc:
+        detail = type(exc).__name__
+        log(f"[WARNING] UserAgent OpenAI client initialization failed: {detail}")
+        _set_agent_error(f"user_agent_llm_init_failed: {detail}")
+        return None
 
     max_retries = 10
     last_exc: Exception | None = None
@@ -724,7 +805,14 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
                 temperature=0.7,
                 max_tokens=65536,
             )
-            text = (resp.choices[0].message.content or "").strip()
+            choice = resp.choices[0]
+            # Even a partial reply can contain [DONE]. Check the provider's
+            # termination reason before interpreting or forwarding any text.
+            reason = getattr(choice, "finish_reason", None)
+            if reason in ("length", "content_filter"):
+                _set_agent_error(f"user_agent_llm_incomplete: {reason}")
+                return None
+            text = (choice.message.content or "").strip()
             if "[DONE]" in text:
                 return None
             if text:
@@ -756,26 +844,17 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     target_id = transcript_id or session_id
     proc_timeout = timeout + 60
 
-    cmd = [
-        "openclaw", "agent",
-        "--session-id", target_id,
-        "--message", message,
-        "--thinking", "high",
-        "--timeout", str(timeout),
-        "--json",
-    ]
-    if agent_id:
-        cmd.extend(["--agent", agent_id])
-
     _clear_agent_error()
     # A previous round already created the target. The gateway may also
     # return a different ID, so take the snapshot before each continuation.
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     before = SessionSnapshot(Path(sessions_dir))
     timed_out = False
-    with open(result_path, "w") as out, open(err_log, "w") as err:
-        proc = subprocess.Popen(cmd, stdout=out, stderr=err,
-                                start_new_session=True)
+    with _agent_cli(
+        target_id, message, timeout, agent_id, result_path, err_log
+    ) as proc:
+        if proc is None:
+            return ""
         try:
             proc.communicate(timeout=proc_timeout)
         except subprocess.TimeoutExpired:
@@ -893,12 +972,26 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
     ua_replies: list[str] = []
     repetition_count = 0
 
-    for round_num in range(1, max_rounds + 1):
-        # Check if agent's last message has tool calls (still working)
-        if _get_last_assistant_has_tool_calls(session_file):
+    # Check the initial turn and every continuation, including the last
+    # permitted one. A fresh transcript can end at the user's question.
+    for completed in range(max_rounds + 1):
+        try:
+            pending_tools = _get_last_assistant_has_tool_calls(session_file)
+        except session_order.FailedTurn as exc:
+            _set_agent_error(f"dialogue_turn_{exc}")
+            return ""
+        if pending_tools is None:
+            _set_agent_error("dialogue_reply_missing")
+            return ""
+        if progress is not None:
+            progress.rounds = completed
+        if completed == max_rounds:
+            break
+        if pending_tools:
             log(f"  [user-agent] Agent still has tool calls, unexpected end")
             break
 
+        round_num = completed + 1
         # Build conversation and call UserAgent
         conversation = _build_conversation_for_user_agent(session_file)
         log(f"  [user-agent] Round {round_num}/{max_rounds}: calling UserAgent LLM...")
@@ -938,7 +1031,5 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
         if not session_file:
             log(f"  [user-agent] Failed to continue session at round {round_num}")
             break
-        if progress is not None:
-            progress.rounds += 1
 
     return session_file

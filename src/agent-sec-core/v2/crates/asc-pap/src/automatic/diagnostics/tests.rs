@@ -46,7 +46,7 @@ fn wildcard_gateway_diagnostics_reuse_membership_and_return_each_scopes_outcome(
         &[asc_gateway_plan::selection::SELECTOR],
     )
     .unwrap();
-    let plan = derive(policies.clone(), Ok(&mappings), views).unwrap();
+    let plan = derive(policies.clone(), Ok(&mappings), views, None).unwrap();
     let mut outcomes = Vec::new();
     let mut expected = BTreeMap::new();
     for (id, candidate) in &plan.scopes {
@@ -88,7 +88,7 @@ fn wildcard_gateway_diagnostics_reuse_membership_and_return_each_scopes_outcome(
         8
     );
     let p = &policies[1];
-    let rows = cache.for_policy(&p.policy_id, p.revision);
+    let rows = cache.for_policy(&p.policy_id, p.revision, |_| unreachable!());
     assert_eq!(rows.len(), 8);
     for row in rows {
         let (ids, state, reason) = expected.remove(row.scope_id.as_ref().unwrap()).unwrap();
@@ -104,7 +104,8 @@ fn wildcard_gateway_diagnostics_reuse_membership_and_return_each_scopes_outcome(
         cache
             .for_policy(
                 &p.policy_id,
-                asc_foundation_types::Revision::new(2).unwrap()
+                asc_foundation_types::Revision::new(2).unwrap(),
+                |_| unreachable!()
             )
             .is_empty()
     );

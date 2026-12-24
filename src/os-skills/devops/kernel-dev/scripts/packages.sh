@@ -53,3 +53,27 @@ install_packages() {
         $SUDO_CMD "$PKG_MGR" install -y "$@"
     fi
 }
+
+# Only os-release identity fields decide the host OS; comments or metadata
+# fields such as VERSION or HOME_URL must not misclassify non-Alinux hosts.
+is_alinux_os_release() {
+    local file="$1" line trimmed key
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        case "$trimmed" in
+            ""|\#*) continue ;;
+        esac
+        key="${trimmed%%=*}"
+        [ "$key" != "$trimmed" ] || continue
+        case "$key" in
+            ID|ID_LIKE|NAME|PRETTY_NAME|VARIANT|VARIANT_ID|CPE_NAME) ;;
+            *) continue ;;
+        esac
+        case "${trimmed#*=}" in
+            *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
+        esac
+    done < "$file"
+    return 1
+}

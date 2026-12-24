@@ -39,6 +39,8 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 from . import batch_runner
 from .sandbox import (_atomic_write_json, execute_task_sandbox,
                       convert_and_grade_sandbox)
@@ -50,9 +52,11 @@ _CLAW_EVAL_SRC = Path(__file__).resolve().parent.parent.parent / "claw-eval" / "
 if _CLAW_EVAL_SRC.is_dir():
     sys.path.insert(0, str(_CLAW_EVAL_SRC))
 
-from ._common import (DEFAULT_AGENT_TIMEOUT_S, load_config,
-                       load_task_yaml, log, make_trace_dir,
-                       require_valid_config)
+from ._common import (DEFAULT_AGENT_TIMEOUT_S, first_nonblank_config,
+                       load_config, load_task_yaml, log, make_trace_dir,
+                       require_valid_config, resolve_cli_path,
+                       resolve_config_file_path, resolve_task_paths_within_root,
+                       validate_trace_prefix)
 
 from . import __version__ as VERSION  # single source of truth
 
@@ -70,9 +74,9 @@ def get_judge_config(config: dict) -> dict:
     cfg = config if isinstance(config, dict) else {}
     raw_judge = cfg.get("judge")
     judge = raw_judge if isinstance(raw_judge, dict) else {}
-    api_key = judge.get("api_key") or os.environ.get("JUDGE_API_KEY", "")
-    base_url = judge.get("base_url") or os.environ.get("JUDGE_BASE_URL", "")
-    model = judge.get("model_id") or os.environ.get("JUDGE_MODEL_ID", "")
+    api_key = first_nonblank_config(judge.get("api_key"), os.environ.get("JUDGE_API_KEY"))
+    base_url = first_nonblank_config(judge.get("base_url"), os.environ.get("JUDGE_BASE_URL"))
+    model = first_nonblank_config(judge.get("model_id"), os.environ.get("JUDGE_MODEL_ID"))
     return {"api_key": api_key, "base_url": base_url, "model": model}
 
 
@@ -86,9 +90,9 @@ def get_model_config(config: dict) -> dict:
     cfg = config if isinstance(config, dict) else {}
     raw_model = cfg.get("model")
     model = raw_model if isinstance(raw_model, dict) else {}
-    api_key = model.get("api_key") or os.environ.get("MODEL_API_KEY", "")
-    base_url = model.get("base_url") or os.environ.get("MODEL_BASE_URL", "")
-    model_id = model.get("model_id") or os.environ.get("MODEL_ID", "")
+    api_key = first_nonblank_config(model.get("api_key"), os.environ.get("MODEL_API_KEY"))
+    base_url = first_nonblank_config(model.get("base_url"), os.environ.get("MODEL_BASE_URL"))
+    model_id = first_nonblank_config(model.get("model_id"), os.environ.get("MODEL_ID"))
     return {"api_key": api_key, "base_url": base_url, "model_id": model_id}
 
 
@@ -102,9 +106,15 @@ def get_user_agent_config(config: dict) -> dict:
     ua = raw_ua if isinstance(raw_ua, dict) else {}
     raw_judge = cfg.get("judge")
     judge = raw_judge if isinstance(raw_judge, dict) else {}
-    api_key = ua.get("api_key") or judge.get("api_key") or os.environ.get("JUDGE_API_KEY", "")
-    base_url = ua.get("base_url") or judge.get("base_url") or os.environ.get("JUDGE_BASE_URL", "")
-    model_id = ua.get("model_id") or judge.get("model_id") or os.environ.get("JUDGE_MODEL_ID", "")
+    api_key = first_nonblank_config(
+        ua.get("api_key"), judge.get("api_key"), os.environ.get("JUDGE_API_KEY")
+    )
+    base_url = first_nonblank_config(
+        ua.get("base_url"), judge.get("base_url"), os.environ.get("JUDGE_BASE_URL")
+    )
+    model_id = first_nonblank_config(
+        ua.get("model_id"), judge.get("model_id"), os.environ.get("JUDGE_MODEL_ID")
+    )
     return {"api_key": api_key, "base_url": base_url, "model_id": model_id}
 
 
@@ -129,16 +139,26 @@ def resolve_task(task_path: str) -> tuple[str, str]:
 def discover_tasks(tasks_dir: str, tag: str = None, range_str: str = None,
                    filter_str: str = None, prefix: str = None) -> list[str]:
     """Discover and filter task directories (matches claw-eval logic)."""
-    p = Path(tasks_dir)
+    try:
+        resolved_tasks_dir = resolve_cli_path(tasks_dir, label="--tasks-dir")
+    except ValueError as exc:
+        log(f"[ERROR] Invalid --tasks-dir: {exc}")
+        sys.exit(1)
+    assert resolved_tasks_dir is not None
+    p = Path(resolved_tasks_dir)
     if not p.is_dir():
-        log(f"Error: tasks directory not found: {tasks_dir}")
+        log(f"Error: tasks directory not found: {resolved_tasks_dir}")
         sys.exit(1)
 
-    # Step 1: discover all task dirs
-    task_dirs = sorted(
-        str(d) for d in p.iterdir()
-        if d.is_dir() and (d / "task.yaml").exists()
-    )
+    # Step 1: discover all task dirs staying within tasks_dir
+    task_dirs = []
+    for d in p.iterdir():
+        try:
+            resolve_task_paths_within_root(p, d)
+        except (FileNotFoundError, ValueError):
+            continue
+        task_dirs.append(str(d))
+    task_dirs.sort()
 
     # Step 2: --prefix exact prefix match on directory name
     if prefix:
@@ -186,15 +206,25 @@ def run_single(args):
     """Run a single task through the full pipeline."""
     task_path = args.task
     timeout = args.timeout
-    config_path = getattr(args, "config", None)
+    raw_config_path = getattr(args, "config", None)
     sandbox_image = getattr(args, "sandbox_image", None)
+    try:
+        trace_prefix = validate_trace_prefix(getattr(args, "trace_prefix", "openclaw"))
+    except ValueError as exc:
+        log(f"[ERROR] {exc}")
+        sys.exit(1)
 
     if getattr(args, "sandbox", False):
         log("[WARNING] --sandbox is deprecated: always-sandbox mode is now the default")
     if getattr(args, "sandbox_tools", False):
         log("[WARNING] --sandbox-tools is deprecated: always-sandbox mode is now the default")
 
-    raw_cfg = load_config(config_path) if config_path else {}
+    try:
+        config_path = resolve_config_file_path(raw_config_path)
+        raw_cfg = load_config(config_path) if config_path is not None else {}
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        log(f"[ERROR] Invalid --config file {raw_config_path!r}: {exc}")
+        sys.exit(1)
     cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     judge_config = get_judge_config(cfg)
     model_config = get_model_config(cfg)
@@ -212,7 +242,7 @@ def run_single(args):
     log(f" Mode: sandbox")
     log("=" * 42)
 
-    trace_dir = make_trace_dir(args.trace_prefix)
+    trace_dir = make_trace_dir(trace_prefix)
 
     wall_start = time.time()
 
@@ -234,6 +264,13 @@ def run_single(args):
     import atexit
     _cleanup_done = {"done": False}
 
+    cleanup_options = {"config_path": openclaw_config_path}
+
+    def preserve_session(path: str) -> None:
+        # If injector cleanup cannot unregister the agent, the outer cleanup
+        # can still find its directory on error or during interpreter exit.
+        cleanup_options["preserve_session_file"] = path
+
     def _emergency_cleanup():
         if _cleanup_done["done"]:
             return
@@ -249,7 +286,7 @@ def run_single(args):
         except Exception as e:
             log(f"[atexit-cleanup] kill_mcp_bridges failed: {e}")
         try:
-            cleanup_config(config_path=openclaw_config_path, skip_dirs=False)
+            cleanup_config(**cleanup_options, skip_dirs=skip_cleanup_dirs)
             log("[atexit-cleanup] cleanup_config succeeded")
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_config failed: {e}")
@@ -266,13 +303,11 @@ def run_single(args):
         ua_config=ua_config,
         config_path=openclaw_config_path,
         skip_cleanup_dirs=skip_cleanup_dirs,
+        on_unarchived_session=preserve_session,
     )
     if exec_result.get("error"):
         log(f"[ERROR] {exec_result['error']}")
-        cleanup_config(
-            config_path=openclaw_config_path,
-            skip_dirs=skip_cleanup_dirs,
-        )
+        cleanup_config(**cleanup_options, skip_dirs=skip_cleanup_dirs)
         _cleanup_done["done"] = True
         atexit.unregister(_emergency_cleanup)
         sys.exit(1)
@@ -350,6 +385,43 @@ def run_single(args):
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
+def _nonblank_selector(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be blank")
+    return value
+
+
+def _config_path_arg(value: str) -> str:
+    """Parse a non-blank --config file path, trimming whitespace and expanding ~."""
+    try:
+        resolved = resolve_config_file_path(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    assert resolved is not None
+    return resolved
+
+
+def _cli_path_arg(label: str):
+    """Build an argparse type that trims, expands ``~``, and rejects blank/NUL paths."""
+    def _parse(value: str) -> str:
+        try:
+            resolved = resolve_cli_path(value, label=label)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+        assert resolved is not None
+        return resolved
+
+    return _parse
+
+
+def _trace_prefix_arg(value: str) -> str:
+    """Parse a single-segment trace directory prefix."""
+    try:
+        return validate_trace_prefix(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _positive_int(value: str) -> int:
     """Parse an execution limit that must be at least one."""
     parsed = int(value)
@@ -383,7 +455,7 @@ def main():
               "For T/M tasks this is the total wall (single CLI subprocess or HTTP "
               "request). For C tasks each round gets its own budget, so the worst-case "
               "total wall is approximately this x max_rounds (configured in task.yaml)."))
-    p_run.add_argument("--config", default=None, help="Path to config.yaml")
+    p_run.add_argument("--config", type=_config_path_arg, default=None, help="Path to config.yaml")
     p_run.add_argument("--sandbox", action="store_true", default=False,
                        help="(deprecated) Always-sandbox mode is now the default")
     p_run.add_argument("--sandbox-tools", action="store_true", default=False,
@@ -392,7 +464,7 @@ def main():
                        help="(deprecated) MCP server mode is now the default")
     p_run.add_argument("--sandbox-image", default=None,
                        help="Docker image for sandbox (default: claw-eval-agent:latest)")
-    p_run.add_argument("--trace-prefix", default="openclaw",
+    p_run.add_argument("--trace-prefix", type=_trace_prefix_arg, default="openclaw",
                        help="Prefix for trace directory name (default: openclaw)")
 
     # batch subcommand
@@ -439,21 +511,22 @@ Task filtering examples:
     Without --prefix, it slices the full sorted task list.
 """,
     )
-    p_batch.add_argument("--tasks-dir", default=None, help="Tasks directory (default: claw-eval/tasks)")
-    p_batch.add_argument("--tasks-file", default=None,
+    p_batch.add_argument("--tasks-dir", type=_cli_path_arg("--tasks-dir"), default=None,
+                         help="Tasks directory (default: claw-eval/tasks)")
+    p_batch.add_argument("--tasks-file", type=_cli_path_arg("--tasks-file"), default=None,
                          help="File with one exact task name per line (e.g. T001zh_email_triage)")
-    p_batch.add_argument("--tasks-string", default=None,
+    p_batch.add_argument("--tasks-string", type=_nonblank_selector, default=None,
                          help="Comma-separated exact task names "
                               "(e.g. 'T091_pinbench_humanize_blog,T096_pinbench_business_metrics_summary'). "
                               "Mutually exclusive with --tasks-file/--prefix/--filter/--tag/--range")
-    p_batch.add_argument("--prefix", default=None,
+    p_batch.add_argument("--prefix", type=_nonblank_selector, default=None,
                          help="Only run tasks whose directory name starts with this prefix "
                               "(e.g. 'C', 'M', 'T'). Use with --range to slice a specific prefix")
-    p_batch.add_argument("--filter", default=None,
+    p_batch.add_argument("--filter", type=_nonblank_selector, default=None,
                          help="Only run tasks matching this substring (e.g. 'en_' or 'T01')")
-    p_batch.add_argument("--tag", default=None,
+    p_batch.add_argument("--tag", type=_nonblank_selector, default=None,
                          help="Only run tasks with this tag (e.g. 'multimodal', 'general')")
-    p_batch.add_argument("--range", default=None,
+    p_batch.add_argument("--range", type=_nonblank_selector, default=None,
                          help="Positional range with optional step (e.g. '1-10' or '1-10:2'). "
                               "Slices the sorted task list by position; step defaults to 1. "
                               "Use --prefix to scope to T/C/M tasks")
@@ -465,7 +538,7 @@ Task filtering examples:
                          help="Number of tasks to setup/execute/cleanup per chunk. "
                               "Controls peak memory usage by limiting concurrent MCP/mock "
                               "processes. Auto-raised to --parallel if smaller (default: 4)")
-    p_batch.add_argument("--config", default=None, help="Path to config.yaml")
+    p_batch.add_argument("--config", type=_config_path_arg, default=None, help="Path to config.yaml")
     p_batch.add_argument(
         "--timeout", type=_positive_int, default=DEFAULT_AGENT_TIMEOUT_S,
         help=(f"Per-call agent timeout in seconds (default: {DEFAULT_AGENT_TIMEOUT_S}). "
@@ -481,7 +554,7 @@ Task filtering examples:
                          help="(deprecated) Always-sandbox mode is now the default")
     p_batch.add_argument("--mcp-server", action="store_true", default=False,
                          help="(deprecated) MCP server mode is now the default")
-    p_batch.add_argument("--trace-prefix", default="openclaw",
+    p_batch.add_argument("--trace-prefix", type=_trace_prefix_arg, default="openclaw",
                          help="Prefix for trace directory name (default: openclaw)")
     p_batch.add_argument("--skip-preflight", action="store_true", default=False,
                          help="Skip openclaw plugins + docker pre-flight checks")

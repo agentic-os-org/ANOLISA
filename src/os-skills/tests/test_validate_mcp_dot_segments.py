@@ -91,6 +91,25 @@ class DotSegmentPathTests(unittest.TestCase):
                 before = self.snapshot()
                 self.assert_rejected(_run(self.root, "--check", name), message, name, before)
 
+    @unittest.skipIf(
+        os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "Requires non-root POSIX permissions",
+    )
+    def test_symlink_to_unsearchable_directory_before_dot_is_rejected(self) -> None:
+        blocked = self.root / "blocked"
+        blocked.mkdir()
+        self.addCleanup(lambda: blocked.chmod(0o755))
+        blocked.chmod(0o000)
+        (self.root / "link").symlink_to(blocked, target_is_directory=True)
+        name = os.path.join("link", ".", "settings.json")
+        result = _run(self.root, PAYLOAD, "--merge", name)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(NOT_A_DIRECTORY + name, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.config.read_bytes(), EXISTING)
+        self.assertEqual((self.root / "settings.json.bak").read_bytes(), b"older backup")
+
     def test_paths_the_os_can_follow_still_merge(self) -> None:
         sep = os.sep
         for name in (

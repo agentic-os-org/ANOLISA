@@ -28,9 +28,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import sys
+from urllib.parse import urlsplit
 
 from mcp.types import ImageContent, TextContent
 
@@ -124,6 +126,15 @@ _MAX_RETRIES = 2
 _BACKOFF_SECONDS = (1, 2)
 
 
+def _is_loopback_url(url: str) -> bool:
+    """Return True when *url* targets a loopback host."""
+    try:
+        host = urlsplit(url).hostname or ""
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     """Call the container HTTP API and return JSON response.
 
@@ -139,11 +150,12 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     endpoint = f"{sandbox_url.rstrip('/')}{path}"
     payload = _translate_payload(tool_name, params)
     http_timeout = _request_timeout_seconds(tool_name, payload)
+    trust_env = not _is_loopback_url(endpoint)
 
     last_error: Exception | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            with httpx.Client(timeout=http_timeout) as client:
+            with httpx.Client(timeout=http_timeout, trust_env=trust_env) as client:
                 resp = client.post(endpoint, json=payload)
                 try:
                     body = resp.json()

@@ -54,9 +54,7 @@ _TOKENLESS_RUNTIME_BIN_DIR = f"{_RUNNER_SUPPORT_DIR}/tokenless/bin"
 _TOKENLESS_BINARY_NAMES = ("tokenless",)
 _TOKENLESS_PLUGIN_ID = "tokenless"
 _HEADROOM_PLUGIN_ID = "headroom"
-# OpenClaw allows one plugin at a time in this slot. A profile that inherits a
-# stale claim from the copied base config would silently run a context engine the
-# caller never asked for, so every arm asserts the slot rather than assuming it.
+# OpenClaw allows one plugin at a time in this slot.
 _CONTEXT_ENGINE_SLOT = "contextEngine"
 _DEFAULT_PATH_SUFFIX = f"{_TESTBED_ENV_BIN}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _PYTEST_CACHE_DIR = "/tmp/swe-runner-pytest-cache"
@@ -321,12 +319,7 @@ def _resolve_host_plugin_extension(plugin_id: str, cli_flag: str) -> Path:
 
 
 def _expose_plugin_extension(profile_dir: Path, plugin_id: str, cli_flag: str) -> None:
-    """Link a host-installed OpenClaw plugin into one per-instance profile.
-
-    Globally installed plugins are not visible to a profile, so the extension has
-    to be linked in explicitly. That is also what keeps the arms isolated: a
-    profile without the link cannot load the plugin regardless of config leftovers.
-    """
+    """Link a requested host extension into the per-instance profile."""
     source = _safe_resolve(_resolve_host_plugin_extension(plugin_id, cli_flag))
     if source is None:
         raise RuntimeError(f"OpenClaw {plugin_id} extension path could not be resolved")
@@ -414,6 +407,14 @@ def _plugins_section(config: dict[str, object]) -> dict[str, object]:
     return plugins
 
 
+def _plugin_list(section: dict[str, object], key: str) -> list[str]:
+    values = section.get(key, [])
+    if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+        field = "load.paths" if key == "paths" else key
+        raise RuntimeError(f"Invalid OpenClaw config: plugins.{field} must be an array of strings")
+    return values
+
+
 def _enable_plugin(config: dict[str, object], plugin_id: str) -> dict[str, object]:
     plugins = _plugins_section(config)
 
@@ -425,18 +426,11 @@ def _enable_plugin(config: dict[str, object], plugin_id: str) -> dict[str, objec
         raise RuntimeError(f"Invalid OpenClaw config: plugins.entries.{plugin_id} must be an object")
     entry["enabled"] = True
 
-    if "allow" in plugins:
-        allowed_plugins = plugins["allow"]
-        if not isinstance(allowed_plugins, list):
-            raise RuntimeError("Invalid OpenClaw config: plugins.allow must be an array")
-        if plugin_id not in allowed_plugins:
-            allowed_plugins.append(plugin_id)
-
-    if "deny" in plugins:
-        denied_plugins = plugins["deny"]
-        if not isinstance(denied_plugins, list):
-            raise RuntimeError("Invalid OpenClaw config: plugins.deny must be an array")
-        denied_plugins[:] = [item for item in denied_plugins if item != plugin_id]
+    allowed = _plugin_list(plugins, "allow")
+    if "allow" in plugins and plugin_id not in allowed:
+        allowed.append(plugin_id)
+    denied = _plugin_list(plugins, "deny")
+    denied[:] = [item for item in denied if item != plugin_id]
     return entry
 
 
@@ -453,34 +447,80 @@ def _request_verbose_markers(entry: dict[str, object]) -> None:
     plugin_config["verbose"] = True
 
 
-def _claim_context_engine_slot(config: dict[str, object], plugin_id: str) -> None:
+def _load_path_plugin_id(raw: str) -> str:
+    """Recognize a direct plugin path or a checkout with a different directory name."""
+    path = Path(raw)
+    if path.name in (_TOKENLESS_PLUGIN_ID, _HEADROOM_PLUGIN_ID):
+        return path.name
+    # Preserve unrelated paths even if their manifests are unreadable.
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        path = path.expanduser()
+        if not _safe_is_dir(path):
+            return path.stem
+        manifest = path / "openclaw.plugin.json"
+        if _safe_is_file(manifest):
+            data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and isinstance(plugin_id := data.get("id"), str):
+                return plugin_id
+    return path.name
+
+
+def _configure_arm_plugins(config: dict[str, object], *, tokenless: bool, headroom: bool) -> None:
+    """Apply the same plugin selection during staged validation and profile setup."""
+    if "plugins" not in config and not tokenless and not headroom:
+        return
     plugins = _plugins_section(config)
-    slots = plugins.setdefault("slots", {})
+    entries = plugins.get("entries", {})
+    if not isinstance(entries, dict):
+        raise RuntimeError("Invalid OpenClaw config: plugins.entries must be an object")
+    load = plugins.get("load", {})
+    if not isinstance(load, dict):
+        raise RuntimeError("Invalid OpenClaw config: plugins.load must be an object")
+    paths = _plugin_list(load, "paths")
+    allowed = _plugin_list(plugins, "allow")
+    denied = _plugin_list(plugins, "deny")
+    slots = plugins.get("slots", {})
+    if slots is None and not headroom:
+        slots = {}
     if not isinstance(slots, dict):
         raise RuntimeError("Invalid OpenClaw config: plugins.slots must be an object")
-    slots[_CONTEXT_ENGINE_SLOT] = plugin_id
 
+    # Omitting the extension symlink alone cannot prevent loading from a host path.
+    requested = {_TOKENLESS_PLUGIN_ID: tokenless, _HEADROOM_PLUGIN_ID: headroom}
+    path_ids = {path: _load_path_plugin_id(path) for path in paths} if not all(requested.values()) else {}
+    inherited = set(entries).union(allowed, denied, path_ids.values())
 
-def _release_context_engine_slot(config: dict[str, object]) -> None:
-    """Drop an inherited context-engine claim so an unrequested engine cannot load.
+    # Headroom replaces the host engine. Other arms must not inherit any engine.
+    if headroom:
+        released = slots.get(_CONTEXT_ENGINE_SLOT)
+    else:
+        released = slots.pop(_CONTEXT_ENGINE_SLOT, None)
+        if released is not None:
+            logger.info("OPENCLAW_CONTEXT_ENGINE_SLOT_RELEASED inherited=%s", released)
+    if isinstance(released, str) and released in requested:
+        inherited.add(released)
 
-    The per-instance config is copied from the host config, which records whichever
-    plugin last claimed the slot globally. Leaving that in place would let a
-    baseline or tokenless run inherit a context engine and invalidate the comparison.
-    """
-    plugins = config.get("plugins")
-    if plugins is None:
-        return
-    if not isinstance(plugins, dict):
-        raise RuntimeError("Invalid OpenClaw config: plugins must be an object")
-    slots = plugins.get("slots")
-    if slots is None:
-        return
-    if not isinstance(slots, dict):
-        raise RuntimeError("Invalid OpenClaw config: plugins.slots must be an object")
-    released = slots.pop(_CONTEXT_ENGINE_SLOT, None)
-    if released is not None:
-        logger.info("OPENCLAW_CONTEXT_ENGINE_SLOT_RELEASED inherited=%s", released)
+    for plugin_id, enabled in requested.items():
+        if enabled or plugin_id not in inherited:
+            continue
+        if plugin_id in entries:
+            entry = entries[plugin_id]
+            if not isinstance(entry, dict):
+                raise RuntimeError(f"Invalid OpenClaw config: plugins.entries.{plugin_id} must be an object")
+            entry["enabled"] = False
+        allowed[:] = [item for item in allowed if item != plugin_id]
+        paths[:] = [path for path in paths if path_ids[path] != plugin_id]
+        # Block auto-discovery even when filtering leaves the allowlist empty.
+        denied[:] = [item for item in denied if item != plugin_id]
+        denied.append(plugin_id)
+        plugins["deny"] = denied
+
+    if tokenless:
+        _request_verbose_markers(_enable_plugin(config, _TOKENLESS_PLUGIN_ID))
+    if headroom:
+        _enable_plugin(config, _HEADROOM_PLUGIN_ID)
+        slots[_CONTEXT_ENGINE_SLOT] = _HEADROOM_PLUGIN_ID
+        plugins["slots"] = slots
 
 
 def _validate_sandbox_spec(spec: OpenClawSandboxSpec) -> None:
@@ -523,13 +563,7 @@ def validate_staged_openclaw_profile(
     config = copy.deepcopy(load_openclaw_config(staged_dir / "openclaw.json"))
     _ensure_agent_list(config)
     _apply_openclaw_stability_defaults(config, temperature=temperature, seed=seed)
-    if tokenless:
-        _request_verbose_markers(_enable_plugin(config, _TOKENLESS_PLUGIN_ID))
-    if headroom:
-        _enable_plugin(config, _HEADROOM_PLUGIN_ID)
-        _claim_context_engine_slot(config, _HEADROOM_PLUGIN_ID)
-    else:
-        _release_context_engine_slot(config)
+    _configure_arm_plugins(config, tokenless=tokenless, headroom=headroom)
     _serialize_strict_json(config, context="OpenClaw config")
 
     if tokenless:
@@ -586,13 +620,7 @@ class OpenClawSandboxManager:
         config = copy.deepcopy(load_openclaw_config(self._config_path))
         agent_list = self._ensure_agent_list(config)
         _apply_openclaw_stability_defaults(config, temperature=self._temperature, seed=self._seed)
-        if self._tokenless:
-            _request_verbose_markers(_enable_plugin(config, _TOKENLESS_PLUGIN_ID))
-        if self._headroom:
-            _enable_plugin(config, _HEADROOM_PLUGIN_ID)
-            _claim_context_engine_slot(config, _HEADROOM_PLUGIN_ID)
-        else:
-            _release_context_engine_slot(config)
+        _configure_arm_plugins(config, tokenless=self._tokenless, headroom=self._headroom)
         _serialize_strict_json(config, context="OpenClaw config")
 
         # Pre-validate all host prerequisites before mutating the workspace or profile.

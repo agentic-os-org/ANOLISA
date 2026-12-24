@@ -162,6 +162,7 @@ class TestSetupEnvSubprocessResilience(unittest.TestCase):
             "PIP_INDEX_URL": "https://mirror.example.internal/simple", "PYTHONHOME": "/nonexistent/pythonhome",
             "PYTHONPATH": str(self.root / "shadow_modules"), "PIP_USER": "1", "PIP_TARGET": str(self.root / "pip_target"),
             "PIP_PREFIX": str(self.root / "pip_prefix"), "PIP_ROOT": str(self.root / "pip_root"), "PIP_DRY_RUN": "1", "PIP_NO_DEPS": "1",
+            "PYTHONWARNINGS": "error", "PYTHONINSPECT": "1",
         }
         with mock.patch.dict(os.environ, polluted_env, clear=True), mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(setup_env.subprocess, "run", return_value=ok) as run_mock:
             self.assertTrue(setup_env.check_venv())
@@ -169,12 +170,14 @@ class TestSetupEnvSubprocessResilience(unittest.TestCase):
             self.assertEqual(check_kwargs["cwd"], str(self.venv_dir))
             self.assertNotIn("PYTHONHOME", check_kwargs["env"])
             self.assertNotIn("PYTHONPATH", check_kwargs["env"])
+            self.assertNotIn("PYTHONWARNINGS", check_kwargs["env"])
+            self.assertNotIn("PYTHONINSPECT", check_kwargs["env"])
             self.assertEqual(check_kwargs["env"]["HTTPS_PROXY"], polluted_env["HTTPS_PROXY"])
 
             self.assertTrue(setup_env.install_dependencies())
             install_kwargs = run_mock.call_args.kwargs
             self.assertEqual(install_kwargs["cwd"], str(self.venv_dir))
-            for key in ("PYTHONHOME", "PYTHONPATH", "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS"):
+            for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT", "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS"):
                 self.assertNotIn(key, install_kwargs["env"])
             self.assertEqual(install_kwargs["env"]["HTTPS_PROXY"], polluted_env["HTTPS_PROXY"])
             self.assertEqual(install_kwargs["env"]["PIP_INDEX_URL"], polluted_env["PIP_INDEX_URL"])

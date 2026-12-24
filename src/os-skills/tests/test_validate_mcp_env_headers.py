@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check that validate_mcp.py rejects non-object env and headers fields."""
+"""Check that validate_mcp.py requires string maps for env and headers."""
 
 from __future__ import annotations
 
@@ -33,6 +33,30 @@ INVALID_VALUES = [
     ("bool_headers", "headers", False, "headers must be a JSON object (got bool)"),
 ]
 
+for label, key in (
+    ("env_name_equals", "DEMO=secret-sentinel"),
+    ("env_name_nul", "DEMO\x00secret-sentinel"),
+):
+    INVALID_VALUES.append(
+        (
+            label,
+            "env",
+            {"OK": "1", key: "secret-sentinel-value"},
+            "env entry 2 has an invalid name",
+        )
+    )
+
+for field in ("env", "headers"):
+    for value in (123, 1.5, False, None, ["secret-sentinel"], {}, "secret-sentinel\x00x"):
+        INVALID_VALUES.append(
+            (
+                f"{field}_entry_{type(value).__name__}",
+                field,
+                {"OK": "1", "secret-sentinel": value},
+                f"{field} entry 2 must be a string without NUL",
+            )
+        )
+
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -46,7 +70,7 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 class EnvAndHeadersShapeTests(unittest.TestCase):
-    def test_merge_rejects_non_object_env_and_headers_without_writing(self) -> None:
+    def test_merge_rejects_invalid_env_and_headers_without_writing(self) -> None:
         original = b'{"theme":"day","mcpServers":{"old":{"command":"working"}}}\n'
         for label, field, bad_value, message in INVALID_VALUES:
             server = (
@@ -70,8 +94,9 @@ class EnvAndHeadersShapeTests(unittest.TestCase):
                 self.assertNotIn("[good]", result.stderr)
                 self.assertNotIn("secret-sentinel", result.stderr)
                 self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(Path(f"{path}.bak").exists())
 
-    def test_check_rejects_non_object_env_and_headers_without_modifying_file(self) -> None:
+    def test_check_rejects_invalid_env_and_headers_without_modifying_file(self) -> None:
         for label, field, bad_value, message in INVALID_VALUES:
             server = (
                 {"command": "npx", field: bad_value}
@@ -102,10 +127,19 @@ class EnvAndHeadersShapeTests(unittest.TestCase):
             path = Path(tmp) / "settings.json"
             payload = {
                 "mcpServers": {
-                    "stdio": {"command": "npx", "env": {"API_KEY": "ok"}},
+                    "stdio": {
+                        "command": "npx",
+                        "env": {"API_KEY": "ok", "EMPTY": "", "TOOL-OPTION": "x=y"},
+                    },
                     "empty_env": {"command": "npx", "env": {}},
-                    "remote": {"url": "https://example.com/mcp", "headers": {"X-Api-Key": "ok"}},
-                    "empty_headers": {"httpUrl": "https://example.com/mcp2", "headers": {}},
+                    "remote": {
+                        "url": "https://example.com/mcp",
+                        "headers": {"X-Api-Key": "${TOKEN}", "X-Empty": ""},
+                    },
+                    "empty_headers": {
+                        "httpUrl": "https://example.com/mcp2",
+                        "headers": {},
+                    },
                 }
             }
             merged = _run_cli(json.dumps(payload), "--merge", str(path))

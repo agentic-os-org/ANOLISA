@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -123,6 +123,7 @@ class AgentConfig(BaseModel):
         default=None,
         ge=0.0,
         le=2.0,
+        allow_inf_nan=False,
         description="Sampling temperature override; None keeps the agent harness default",
     )
     seed: int | None = Field(
@@ -140,7 +141,7 @@ class AgentConfig(BaseModel):
             raise ValueError("tokenless and headroom are mutually exclusive")
         return self
 
-    @field_validator("skills_dir", "prompts_dir")
+    @field_validator("skills_dir", "prompts_dir", "base_config")
     @classmethod
     def expand_guidance_home(cls, value: Path | None) -> Path | None:
         return value.expanduser() if value is not None else None
@@ -193,6 +194,40 @@ class OutputConfig(BaseModel):
     @classmethod
     def expand_output_home(cls, value: Path) -> Path:
         return value.expanduser()
+
+
+class EvaluationConfig(BaseModel):
+    """Evaluation command and harness option configuration."""
+
+    subset: str = Field(default="lite", description="Dataset alias, custom dataset ID, or dataset path")
+    split: str = Field(default="test", description="Dataset split")
+    workers: int = Field(default=4, ge=1, description="Number of parallel evaluation workers")
+    timeout: int = Field(default=1800, gt=0, description="Evaluation timeout in seconds per instance")
+    run_id: str = Field(default="eval", description="Single-component evaluation run identifier")
+    cache_level: Literal["none", "base", "env", "instance"] = Field(default="env", description="Docker image cache level")
+
+    @field_validator("subset", "split")
+    @classmethod
+    def validate_nonblank_text(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("must be a non-empty string without NUL bytes")
+        return value
+
+    @field_validator("run_id")
+    @classmethod
+    def validate_run_id(cls, value: str) -> str:
+        invalid = (
+            not value
+            or value != value.strip()
+            or "\x00" in value
+            or value in (".", "..")
+            or "/" in value
+            or "\\" in value
+        )
+        candidate = Path(value) if not invalid else None
+        if invalid or candidate is None or candidate.is_absolute() or candidate.name != value or len(candidate.parts) != 1:
+            raise ValueError("must be a single path component without separators or surrounding whitespace")
+        return value
 
 
 class Settings(BaseModel):

@@ -46,6 +46,7 @@ pub(crate) enum EnvKind {
         default: &'static str,
         max: Option<i64>,
         require_positive: bool,
+        clamp_positive_overflow: bool,
     },
     /// Fractional seconds, clamped to `max` when present.
     FloatTimeout {
@@ -132,6 +133,19 @@ const fn int_timeout(name: &'static str, default: &'static str) -> EnvSpec {
             default,
             max: None,
             require_positive: false,
+            clamp_positive_overflow: false,
+        },
+    }
+}
+
+const fn bounded_int_timeout(name: &'static str, default: &'static str, max: i64) -> EnvSpec {
+    EnvSpec {
+        name,
+        kind: EnvKind::IntTimeout {
+            default,
+            max: Some(max),
+            require_positive: true,
+            clamp_positive_overflow: true,
         },
     }
 }
@@ -151,6 +165,7 @@ const OBSERVABILITY_ENV: &[EnvSpec] = &[
             default: "5",
             max: Some(5),
             require_positive: true,
+            clamp_positive_overflow: false,
         },
     },
 ];
@@ -203,6 +218,13 @@ const CODEX_CODE: &[EnvSpec] = &[
     mode("CODE_SCANNER_MODE", "observe", CODE_MODES_BLOCK_ONLY),
     int_timeout("CODE_SCANNER_TIMEOUT", "10"),
 ];
+const CODEX_PROMPT: &[EnvSpec] = &[
+    hook_enabled("PROMPT_SCANNER_HOOK_ENABLED"),
+    plain_mode("PROMPT_SCANNER_MODE", "observe", PROMPT_MODES),
+    PROMPT_SCAN_MODE,
+    L2_MODEL,
+    bounded_int_timeout("PROMPT_SCANNER_TIMEOUT", "10", 300),
+];
 const CODEX_PII: &[EnvSpec] = &[
     hook_enabled("PII_CHECKER_HOOK_ENABLED"),
     mode("PII_CHECKER_MODE", "observe", HOOK_POLICIES),
@@ -211,7 +233,7 @@ const CODEX_PII: &[EnvSpec] = &[
 const CODEX_LEDGER: &[EnvSpec] = &[
     hook_enabled("SKILL_LEDGER_HOOK_ENABLED"),
     mode("SKILL_LEDGER_MODE", "ask", HOOK_POLICIES),
-    int_timeout("SKILL_LEDGER_TIMEOUT", "5"),
+    bounded_int_timeout("SKILL_LEDGER_TIMEOUT", "5", 300),
 ];
 
 const COSH_CODE: &[EnvSpec] = &[
@@ -304,7 +326,8 @@ pub(crate) fn supports(agent: &str, capability: &str) -> bool {
 pub(crate) fn spec(agent: &str, capability: &str) -> CapabilitySpec {
     let (env, default_mode) = match (agent, capability) {
         ("qoder" | "qwen", "code-scan") => (QODER_CODE, "observe"),
-        ("qoder" | "qwen" | "codex", "prompt-scan") => (QODER_PROMPT, "observe"),
+        ("qoder" | "qwen", "prompt-scan") => (QODER_PROMPT, "observe"),
+        ("codex", "prompt-scan") => (CODEX_PROMPT, "observe"),
         ("qoder", "pii-check") => (QODER_PII, "observe"),
         ("qoder", "skill-ledger") => (QODER_LEDGER, "ask"),
         ("qwen", "pii-check") => (QWEN_PII, "observe"),

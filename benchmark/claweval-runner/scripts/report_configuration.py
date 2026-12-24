@@ -61,7 +61,7 @@ def resolve_report_configuration(
 
     if config_path:
         config_file = Path(config_path)
-        with config_file.open() as handle:
+        with config_file.open(encoding="utf-8") as handle:
             config = yaml.safe_load(handle)
         if config is None:
             config = {}
@@ -72,9 +72,18 @@ def resolve_report_configuration(
             )
         judge = _mapping_section(config, "judge", config_file)
         defaults = _mapping_section(config, "defaults", config_file)
-        result["judge_api_key"] = judge.get("api_key") or ""
-        result["judge_base_url"] = judge.get("base_url") or ""
-        result["judge_model_id"] = judge.get("model_id") or ""
+        for judge_key, result_key in (
+            ("api_key", "judge_api_key"),
+            ("base_url", "judge_base_url"),
+            ("model_id", "judge_model_id"),
+        ):
+            value = judge.get(judge_key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(
+                    f"Report configuration {config_file}: judge.{judge_key} must be a "
+                    f"string or null, got {type(value).__name__}"
+                )
+            result[result_key] = value or ""
         for key, fallback in (("trace_dir", "traces"), ("tasks_dir", "tasks")):
             value = defaults.get(key)
             if value is not None and not isinstance(value, str):
@@ -82,7 +91,8 @@ def resolve_report_configuration(
                     f"Report configuration {config_file}: defaults.{key} must be a "
                     f"string or null, got {type(value).__name__}"
                 )
-            result[key] = str(config_file.parent / (value or fallback))
+            normalized = value.strip() if isinstance(value, str) else ""
+            result[key] = str(config_file.parent / (normalized or fallback))
         if include_output_dir:
             result["output_dir"] = str(config_file.parent / "reports")
 
@@ -95,7 +105,13 @@ def resolve_report_configuration(
     }
     if include_output_dir:
         overrides["output_dir"] = output_dir
-    result.update({key: value for key, value in overrides.items() if value})
+    result.update(
+        {
+            key: value
+            for key, value in overrides.items()
+            if value and (not isinstance(value, str) or value.strip())
+        }
+    )
 
     for key, directory in (
         ("trace_dir", "traces"),

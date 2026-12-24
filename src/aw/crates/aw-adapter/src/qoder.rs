@@ -58,8 +58,18 @@ impl Adapter for Qoder {
                 input.document["spec"]["agents"][&input.target]["qoder"]["sequential"] == true,
             )?;
         }
-        let version =
-            adapter::Probe(cancelled).version_output(&input.command, &["--version".into()])?;
+        let probe = adapter::Probe(cancelled);
+        let args = ["--version".into()];
+        // A cold CLI can take more than five seconds alongside the starting worker.
+        let version = if self.startup {
+            probe.version_output_with_timeout(
+                &input.command,
+                &args,
+                std::time::Duration::from_secs(10),
+            )?
+        } else {
+            probe.version_output(&input.command, &args)?
+        };
         if version.is_empty() || version.len() > 128 {
             return Err("Qoder CLI version probe output must contain 1..128 bytes".into());
         }

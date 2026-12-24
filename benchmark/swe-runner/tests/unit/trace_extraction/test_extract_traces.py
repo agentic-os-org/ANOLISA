@@ -113,6 +113,31 @@ class TestSanitizePathComponent:
 
 
 class TestRecordOpenClawJsonlTracesInWindow:
+
+    def test_bom_session_header_survives_explicit_selection(self, tmp_path: Path) -> None:
+        profiles = tmp_path / "profiles"
+        sessions = profiles / "profile" / "agents" / "main" / "sessions"
+        sessions.mkdir(parents=True)
+        path = sessions / "renamed.jsonl"
+        entries = [
+            {"type": "session", "id": "original"},
+            {"role": "user", "content": "Issue ID: demo__case-1"},
+            {"role": "assistant", "content": "answer\ufefftext", "usage": {"input": 10, "output": 3}},
+        ]
+        payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in entries).encode("utf-8-sig")
+        path.write_bytes(payload)
+
+        recorded = record_openclaw_jsonl_traces_in_window(
+            0, 1, profiles_root=profiles, trace_root=tmp_path / "traces", session_ids={"original"}
+        )
+
+        assert len(recorded) == 1
+        trace = json.loads(recorded[0].read_text(encoding="utf-8"))
+        assert trace["session_id"] == "original"
+        assert trace["steps"][0]["assistant_output"][0]["content"] == "answer\ufefftext"
+        assert trace["total_input_tokens"] == 10
+        assert path.read_bytes() == payload
+
     @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
     @pytest.mark.parametrize("damage", [b"\xe4\xb8", b'{"text":"\xff"}'])
     @pytest.mark.parametrize("position", ["middle", "tail"])
@@ -1037,6 +1062,40 @@ def test_usage_skips_invalid_numbers_before_valid_aliases(invalid):
     assert usage == {"input_tokens": 17, "cost": 0.25}
 
 
+@pytest.mark.parametrize(
+    ("envelope", "expected"),
+    [({}, (31, 12)), (None, (31, 12)), ({"input": 0}, (0, 0)), ({"input": 5, "output": 7}, (5, 7))],
+)
+def test_openclaw_message_usage_beneath_envelope(tmp_path: Path, envelope, expected) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "session.jsonl"
+    message = {"role": "assistant", "usage": {"input": 31, "output": 12}}
+    event = {"type": "message", "message": message, "usage": envelope}
+    path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["llm_turn_count"] == 1
+    assert (trace["total_input_tokens"], trace["total_output_tokens"]) == expected
+
+
+def test_empty_usage_preserves_cost_and_ignores_non_model_messages(tmp_path: Path) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "session.jsonl"
+    usage = {"input": 7, "cost": 0.25, "model": "m", "provider": "p"}
+    events = [{"usage": {}, "message": {"role": role, "usage": usage}} for role in ("user", "assistant")]
+    events.append({"role": "assistant", "usage": {"input": 3, "cost": 0.5}})
+    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["llm_turn_count"] == 2
+    assert trace["total_input_tokens"] == 10
+    assert trace["total_cost"] == 0.75
+    assert trace["models"] == ["m"]
+    assert trace["providers"] == ["p"]
+
+
 def test_usage_overflow_does_not_break_trace_export():
     from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
 
@@ -1049,6 +1108,35 @@ def test_unrepresentable_integer_cost_uses_valid_estimate():
     from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
 
     assert _normalize_usage({"cost": 10**400, "estimated_cost": 0.0}) == {"cost": 0.0}
+
+
+@pytest.mark.parametrize(
+    ("status", "exit_code", "flag", "expected"),
+    [
+        ("failed", None, False, 1),
+        ("error", None, False, 1),
+        ("failed", 1, True, 1),
+        ("completed", 2, False, 1),
+        ("completed", 0, False, 0),
+        ("running", None, False, 0),
+        ([], None, False, 0),
+    ],
+)
+def test_failure_evidence_counts_once_per_tool_result(tmp_path, status, exit_code, flag, expected):
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    details = {"status": status}
+    if exit_code is not None:
+        details["exitCode"] = exit_code
+    result = {"role": "toolResult", "toolName": "exec", "isError": flag, "details": details}
+    next_turn = {"role": "assistant", "usage": {"input": 2}}
+    path = tmp_path / "case.jsonl"
+    path.write_text(json.dumps(result) + "\n" + json.dumps(next_turn), encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["tool_result_count"] == 1
+    assert trace["failed_tool_result_count"] == expected
+    assert trace["steps"][0]["failed_tool_response_count"] == expected
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
@@ -1068,3 +1156,54 @@ def test_blank_issue_id_uses_agent_instead_of_next_prompt_field(tmp_path, newlin
     assert trace is not None
     assert trace["issue_id"] == "django__django-12345"
     assert extract_issue_id(prompt) is None
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('echo "run pytest here"', (0, 0, 0)),
+        ("printf '%s' 'example git diff now'", (0, 0, 0)),
+        ('echo "use rg foo"', (0, 0, 0)),
+        ('echo "example ; pytest -q" && git diff', (0, 1, 0)),
+        ("python -m pytest -q || printf 'try grep next'", (1, 0, 0)),
+        ("printf 'try git diff first'\nrg -n error", (0, 0, 1)),
+        ("printf '%s' <( git diff --stat )", (0, 1, 0)),
+        ("printf '%s' <(git diff)", (0, 1, 0)),
+        ("echo >(pytest -q) <(rg -n needle)", (1, 0, 1)),
+        ("printf '%s' '<( git diff --stat )'", (0, 0, 0)),
+        ('echo "example >( pytest -q )"', (0, 0, 0)),
+        ("printf '%s' <(echo 'try pytest'; git diff) 'try rg later'", (0, 1, 0)),
+        ("printf '%s' <(git diff) && grep needle", (0, 1, 1)),
+        ("cat <(git diff)", (0, 1, 0)),
+        ('cat <(pwd) "git diff"', (0, 0, 0)),
+        ("printf %s <(git diff)", (0, 1, 0)),
+        ("cat <(pwd) 'git diff --stat'", (0, 0, 0)),
+        ('cat <(pwd) "pytest -q" "rg file"', (0, 0, 0)),
+        ('cat <(pwd) "run git diff now" && pytest', (1, 0, 0)),
+        ('cat <(pwd) "git diff" && git diff', (0, 1, 0)),
+        ('cat <(pwd) "git" "diff"', (0, 0, 0)),
+        ('cat <(pwd) ";" "rg" foo', (0, 0, 0)),
+        ('cat <(pwd) "example ; grep needle" && printf %s <(git diff)', (0, 1, 0)),
+        (r"cat <(pwd) git\ diff", (0, 0, 0)),
+        ("cat <(sh -c 'pwd; git diff --stat')", (0, 1, 0)),
+        ('echo <(bash -lc "cd repo && pytest -q")', (1, 0, 0)),
+        ("cat >( /bin/sh -c 'pwd; grep needle' )", (0, 0, 1)),
+        ("cat <(sh -c 'git diff') <(bash -c 'pytest -q')", (1, 1, 0)),
+        ("cat <(bash -c 'echo example git diff now')", (0, 0, 0)),
+        ("cat <(pwd) 'sh -c git diff --stat'", (0, 0, 0)),
+        ("cat <(pwd) && sh -c 'pwd' 'example git diff now'", (0, 0, 0)),
+        ("cat <(pwd) && sh -c 'rg file' && printf 'try pytest'", (0, 0, 1)),
+        ("echo 'partial", (0, 0, 0)),
+    ],
+)
+def test_exec_metrics_exclude_printed_examples(tmp_path: Path, command: str, expected: tuple[int, ...]) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "case.jsonl"
+    call = {"type": "toolCall", "name": "exec", "arguments": {"command": command}}
+    message = {"role": "assistant", "content": [call], "usage": {"input": 1}}
+    path.write_text(json.dumps({"type": "message", "message": message}), encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["exec_command_count"] == 1
+    assert (trace["pytest_command_count"], trace["git_diff_command_count"], trace["search_command_count"]) == expected

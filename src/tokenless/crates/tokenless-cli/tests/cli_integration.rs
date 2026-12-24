@@ -638,6 +638,65 @@ fn compress_schema_batch_mode() {
 }
 
 #[test]
+fn compress_schema_batch_respects_description_limits_with_and_without_stash() {
+    let fixture = TempDataDir::new().expect("create isolated data directory");
+    let schemas: Vec<_> = [(175, 79), (176, 80), (256, 160), (3000, 1000)]
+        .into_iter()
+        .map(|(func_len, param_len)| {
+            serde_json::json!({
+                "function": {
+                    "name": format!("lookup_{func_len}"),
+                    "description": "A".repeat(func_len),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string", "description": "B".repeat(param_len)}}
+                    }
+                }
+            })
+        })
+        .collect();
+    let input = serde_json::to_string(&schemas).unwrap();
+    let compress = |args: &[&str]| -> Vec<serde_json::Value> {
+        let output = run_stdin_command(&fixture, "1", args, &input);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let stash_db = fixture.data_dir.join("stash.db");
+    let without_stash = compress(&["compress-schema", "--batch", "--no-stash"]);
+    assert!(!stash_db.exists());
+    let with_stash = compress(&["compress-schema", "--batch"]);
+    for output in [&without_stash, &with_stash] {
+        assert_eq!(output.len(), schemas.len());
+        assert_eq!(output[..3], schemas[..3]);
+    }
+
+    let store = SqliteStore::new(stash_db).unwrap();
+    assert_eq!(store.len(), 2);
+    for (path, limit) in [
+        ("/function/description", 256),
+        ("/function/parameters/properties/query/description", 160),
+    ] {
+        let lossy = without_stash[3].pointer(path).unwrap().as_str().unwrap();
+        assert!(lossy.chars().count() <= limit, "{path}");
+        assert!(extract_hash(lossy).is_none(), "{path}");
+
+        let reversible = with_stash[3].pointer(path).unwrap().as_str().unwrap();
+        assert!(reversible.chars().count() <= limit, "{path}");
+        let hash = extract_hash(reversible).expect("expected shell recovery instruction");
+        assert_eq!(
+            store.retrieve(hash).unwrap().as_deref(),
+            schemas[3].pointer(path).and_then(serde_json::Value::as_str),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn compress_schema_batch_gemini_function_declarations() {
     // copilot-shell BeforeModel hooks pass Gemini SDK tool entries
     // ({"functionDeclarations": [...]}). The batch path must compress the

@@ -1,4 +1,4 @@
-//! Linux procfs adapter and Scope-owned discovery workers.
+//! Scope-owned process and cgroup discovery workers.
 
 #[cfg(test)]
 include!(concat!(
@@ -29,6 +29,16 @@ use asc_policy_types::scope::PreparedScope;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_DISCOVERY_JOBS: usize = 32;
+
+pub(super) fn resolve_cgroup(
+    expected: &asc_policy_types::binding::CgroupIdentity,
+) -> io::Result<Option<asc_agentsight_client::CgroupRegistration>> {
+    use asc_policy_types::binding::CgroupAttributes;
+    match &expected.attributes {
+        CgroupAttributes::Host {} => crate::host_cgroup::resolve_current(expected),
+        CgroupAttributes::Kubernetes { .. } => crate::kubernetes::resolve_current(expected),
+    }
+}
 
 /// Bounded owner of discovery jobs created through Scope admission.
 pub struct ScopeDiscoveryRegistry {
@@ -67,6 +77,9 @@ impl ScopeDiscoveryRegistry {
 }
 
 impl asc_pap::ScopeDiscovery for ScopeDiscoveryRegistry {
+    fn configured_container(&self) -> Result<asc_policy_types::scope::ScopeSelector, PapError> {
+        crate::kubernetes::configured_container().map_err(|_| PapError::Unavailable)
+    }
     fn start(&self, scope: &asc_pap::ScopeDiscoverySeed) -> Result<(), PapError> {
         let mut guard = self.jobs.lock().map_err(|_| PapError::Unavailable)?;
         let jobs = guard.as_mut().ok_or(PapError::Unavailable)?;
@@ -107,12 +120,45 @@ impl asc_pap::ScopeDiscovery for ScopeDiscoveryRegistry {
 pub struct ScopeDiscoveryJob {
     scope_id: ResourceId,
     stop: Arc<AtomicBool>,
-    state: Arc<Mutex<ScopeDiscoveryState>>,
+    state: Option<Arc<Mutex<ScopeDiscoveryState>>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl ScopeDiscoveryJob {
     fn spawn(
+        seed: ScopeDiscoverySeed,
+        root: PathBuf,
+        interval: Duration,
+        sink: Arc<dyn asc_pap::ScopeBindingSink>,
+    ) -> Result<Self, PapError> {
+        use asc_policy_types::scope::ScopeSelector;
+        let invalid_selector = |error: io::Error| {
+            PapError::InvalidScope(asc_policy_types::ValidationError::new(
+                "selector",
+                error.to_string(),
+            ))
+        };
+        match seed.selector {
+            ScopeSelector::Pid { .. } | ScopeSelector::Process { .. } => {
+                Self::spawn_process(seed, root, interval, sink)
+            }
+            ScopeSelector::CgroupId { cgroup_id } => {
+                crate::host_cgroup::check_environment().map_err(invalid_selector)?;
+                Self::spawn_cgroup(seed.scope.scope_id, move |scope, stop| {
+                    crate::host_cgroup::run(cgroup_id, scope, sink.as_ref(), stop, interval);
+                })
+            }
+            ScopeSelector::KubernetesContainerCgroup { .. } => {
+                let source = crate::kubernetes::source(&seed.selector).map_err(invalid_selector)?;
+                let recheck = seed.cgroup.is_some();
+                Self::spawn_cgroup(seed.scope.scope_id, move |scope, stop| {
+                    source.run(scope, sink.as_ref(), stop, interval, recheck);
+                })
+            }
+        }
+    }
+
+    fn spawn_process(
         mut seed: ScopeDiscoverySeed,
         root: PathBuf,
         interval: Duration,
@@ -215,7 +261,26 @@ impl ScopeDiscoveryJob {
         Ok(Self {
             scope_id,
             stop,
-            state,
+            state: Some(state),
+            worker: Some(worker),
+        })
+    }
+
+    fn spawn_cgroup(
+        scope_id: ResourceId,
+        run: impl FnOnce(&ResourceId, &AtomicBool) + Send + 'static,
+    ) -> Result<Self, PapError> {
+        let key = scope_id.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let worker = thread::Builder::new()
+            .name("cgroup-discovery".into())
+            .spawn(move || run(&key, &cancel))
+            .map_err(|_| PapError::Unavailable)?;
+        Ok(Self {
+            scope_id,
+            stop,
+            state: None,
             worker: Some(worker),
         })
     }
@@ -225,8 +290,10 @@ impl ScopeDiscoveryJob {
     /// # Errors
     /// Returns an error if a worker panicked while holding its state lock.
     pub fn instances(&self) -> io::Result<Vec<ProcessIdentity>> {
-        let state = self
-            .state
+        let Some(state) = &self.state else {
+            return Ok(Vec::new());
+        };
+        let state = state
             .lock()
             .map_err(|_| io::Error::other("scope discovery state poisoned"))?;
         Ok(state.instances().cloned().collect())
@@ -527,6 +594,35 @@ mod tests {
     }
 
     #[test]
+    fn host_cgroup_dispatch_checks_the_host_environment_without_a_process_scan() {
+        let seed = ScopeDiscoverySeed {
+            scope: PreparedScope {
+                scope_id: ResourceId::new("host-cgroup").unwrap(),
+                selector: ScopeSelector::CgroupId { cgroup_id: 42 },
+                policy_snapshots: vec![],
+                owner_uid: None,
+                status: ScopeStatus::Active,
+            },
+            cgroup: None,
+            pinned_process: None,
+            instances: vec![],
+        };
+        let job = ScopeDiscoveryJob::spawn(
+            seed,
+            PathBuf::from("/missing-proc"),
+            SCAN_INTERVAL,
+            Arc::new(TestSink),
+        );
+        if crate::host_cgroup::check_environment().is_err() {
+            assert!(matches!(job, Err(PapError::InvalidScope(_))));
+        } else {
+            let mut job = job.unwrap();
+            assert!(job.state.is_none());
+            job.shutdown().unwrap();
+        }
+    }
+
+    #[test]
     fn recovery_retires_previous_boot_bindings_and_preserves_same_boot_instances_and_pid_pins() {
         for (reboot, pinned, boot_id, phase) in [
             (false, false, "boot-one", BindingStatus::PendingApply),
@@ -593,7 +689,7 @@ mod tests {
             if pinned {
                 mock_process(&root);
                 let observation = observe(&root, boot_id, previous.pid, FACTS).unwrap();
-                let mut state = job.state.lock().unwrap();
+                let mut state = job.state.as_ref().unwrap().lock().unwrap();
                 state.reconcile(vec![observation], &BTreeSet::from([previous.pid]), true);
                 assert!(state.instances().next().is_none());
                 continue;
@@ -626,7 +722,10 @@ mod tests {
                 .find(|binding| binding.status.phase == BindingStatus::PendingApply)
                 .unwrap();
             assert_ne!(active.spec.binding_id, id);
-            assert_eq!(active.spec.scope.process.boot_id, boot_id);
+            assert_eq!(
+                active.spec.scope.instance.process().unwrap().boot_id,
+                boot_id
+            );
         }
     }
 
@@ -685,7 +784,7 @@ mod tests {
                         .iter()
                         .filter(|binding| {
                             binding.spec.scope.scope_id == assignment.scope_id
-                                && &binding.spec.scope.process == instance
+                                && binding.spec.scope.instance.process().unwrap() == instance
                         })
                         .map(|binding| binding.spec.policy.clone())
                         .collect::<Vec<_>>();
@@ -808,6 +907,7 @@ mod tests {
         let mut job = ScopeDiscoveryJob::spawn(
             ScopeDiscoverySeed {
                 scope,
+                cgroup: None,
                 pinned_process: None,
                 instances: Vec::new(),
             },
@@ -912,6 +1012,7 @@ mod tests {
         let mut job = ScopeDiscoveryJob::spawn(
             ScopeDiscoverySeed {
                 scope,
+                cgroup: None,
                 pinned_process: None,
                 instances: Vec::new(),
             },

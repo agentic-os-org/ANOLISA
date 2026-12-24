@@ -201,5 +201,85 @@ class CrawlDocsOutputDirArgValidationTests(unittest.TestCase):
                 self.assertEqual(list(workdir.iterdir()), [], f"{label}: must not create --output-dir before helpers load")
 
 
+def _blocked_crawl_libs(root):
+    """Create stub packages that fail to import, as on a host without the crawl libraries."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ("markdownify", "requests", "bs4"):
+        package = root / name
+        package.mkdir(exist_ok=True)
+        (package / "__init__.py").write_text(
+            "raise ImportError('blocked %s')\n" % name, encoding="utf-8"
+        )
+    return root
+
+
+class CrawlDocsHelpWithoutDependenciesTests(unittest.TestCase):
+    """--help and argument errors must not need requests, bs4, or markdownify."""
+
+    def _cli(self, args, root):
+        import subprocess
+
+        blocked = _blocked_crawl_libs(Path(root) / "blocked-libs")
+        env = {**os.environ, "PYTHONPATH": str(blocked), "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), *args],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_help_prints_usage_when_crawl_libraries_are_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for flag in ("--help", "-h"):
+                with self.subTest(flag=flag):
+                    proc = self._cli([flag], Path(td).resolve())
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("--output-dir", proc.stdout)
+                    self.assertNotIn("Traceback", proc.stderr)
+
+    def test_unknown_option_is_a_usage_error_when_crawl_libraries_are_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc = self._cli(["--no-such-option"], Path(td).resolve())
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("usage:", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_invalid_output_dir_is_reported_before_missing_libraries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            proc = self._cli(["--output-dir", "   "], root)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("--output-dir", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_real_crawl_without_libraries_reports_missing_dependency_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            out = root / "crawl-out"
+            proc = self._cli(["--output-dir", str(out)], root)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("缺少爬取依赖", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertFalse(out.exists())
+
+    def test_module_import_succeeds_when_crawl_libraries_are_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            blocked = _blocked_crawl_libs(root / "blocked-libs")
+            import subprocess
+
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "import runpy, sys; runpy.run_path(sys.argv[1], run_name='crawl_import_probe')",
+                 str(SCRIPT)],
+                env={**os.environ, "PYTHONPATH": str(blocked)},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

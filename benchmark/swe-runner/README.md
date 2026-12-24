@@ -135,12 +135,13 @@ swe-runner
 
 `run` is the main workflow command. It:
 
-1. Checks Docker, disk space, and the selected agent executable.
-2. Loads the dataset and applies filters.
-3. Prepares one workspace per instance.
-4. Invokes the selected agent adapter.
-5. Extracts git diff from the workspace as `model_patch`.
-6. Writes per-instance results, `preds.json`, input manifests, and run metadata.
+1. Validates the selected `--agent` name and CLI options before creating logs or running environment checks.
+2. Checks Docker, disk space, and the selected agent executable.
+3. Loads the dataset and applies filters.
+4. Prepares one workspace per instance.
+5. Invokes the selected agent adapter.
+6. Extracts git diff from the workspace as `model_patch`.
+7. Writes per-instance results, `preds.json`, input manifests, and run metadata.
 
 ### Datasets
 
@@ -212,6 +213,10 @@ run before execution. The file is read once into the run settings. Matching
 instances retain dataset order, then `--filter` and `--slice` apply as usual;
 IDs absent from the selected dataset do not match any instance.
 
+The Git diff kept after patch filtering must be valid UTF-8. If it contains
+undecodable bytes, the instance fails with a post-processing error instead
+of submitting a prediction with altered bytes or only part of the edit.
+
 ### Resume and Rerun
 
 By default, runner checks `<output>/run/results/*.json` and skips instances that
@@ -224,6 +229,12 @@ swe-runner run --agent cosh --subset lite --redo
 When a rerun fails to produce a prediction, its previous entry is removed from
 `run/preds.json` so evaluation reflects the latest saved attempt. Predictions
 for other instances are retained.
+
+If a batch aborts after saving results, the runner still reports the error.
+It tries to include completed attempts in `run/run_metadata.json` before
+exiting so a resume can skip them without losing their trace bindings.
+Queued cases that never started do not count as attempts. A hard process
+kill or an unwritable metadata file can still leave the record incomplete.
 
 ### Docker Registry
 
@@ -244,10 +255,14 @@ swe-runner run \
 their resources from user-specified directories.
 
 Run settings expand home prefixes such as `~/` in `output.output_dir`,
-`agent.skills_dir`, and `agent.prompts_dir`. The `run` command also accepts
-quoted home paths for `--output`, `--skills-dir`, and `--prompts-dir`; profiles,
-logs, results, and guidance use the same expanded paths. Relative paths retain
-their working-directory meaning, and tilde characters inside names stay literal.
+`agent.skills_dir`, `agent.prompts_dir`, and `agent.base_config`. All CLI path
+options (`run` `--output`, `--skills-dir`, `--prompts-dir`, `--base-config`,
+`--instances-file`; `evaluate` `--predictions`, `--output`; `analyze-traces`
+`--output`, `--trace-root`, `--openclaw-profiles-dir`, `--run-metadata`; and
+`token-report` `--profiles-dir`, `--output`) accept quoted home paths so
+profiles, logs, results, and reports use the same expanded paths. Relative paths
+retain their working-directory meaning, and tilde characters inside names stay
+literal.
 
 #### Skill
 
@@ -331,7 +346,7 @@ injected files are written; source permissions are preserved when copied.
 
 | Option | Default | Description |
 |---|---:|---|
-| `--agent, -a` | required | Agent name: `cosh` or `openclaw` |
+| `--agent, -a` | required | Registered agent name: `cosh` or `openclaw`; unknown names fail before log setup or environment checks |
 | `--subset, -s` | `lite` | Dataset alias or HuggingFace dataset path |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; run artifacts go under `run/` |
@@ -348,9 +363,18 @@ injected files are written; source permissions are preserved when copied.
 | `--per-case-prompt` | `false` | Load per-instance prompt files from `--prompts-dir` |
 | `--prompts-dir` | none | Per-instance prompt resource root directory |
 | `--tokenless` | `false` | Enable tokenless/rtk injection; currently supported by `openclaw` |
+| `--headroom` | `false` | Enable the Headroom context engine; mutually exclusive with `--tokenless`, currently supported by `openclaw` |
+| `--base-config` | none | Agent base config copied into per-instance profiles; currently supported by `openclaw` |
+| `--temperature` | none | Sampling temperature override (`0.0` to `2.0`); currently supported by `openclaw` |
+| `--seed` | none | Sampling seed override (takes effect above temperature `0`); currently supported by `openclaw` |
 | `--redo` | `false` | Rerun instances that already have result files |
 | `--retry-failed` | `false` | Retry unsuccessful saved runs and run new instances; keep saved successes |
 | `--verbose, -v` | `false` | Write DEBUG logs |
+
+Agent-specific options (`--tokenless`, `--headroom`, `--base-config`,
+`--temperature`, `--seed`) are checked against the selected agent's declared
+capabilities before creating logs or running environment checks. Passing an
+unsupported option fails fast instead of silently ignoring it.
 
 Selected batches must have unique `instance_id` values. Duplicate IDs are
 reported before agent preparation because cases share workspace and output
@@ -361,6 +385,11 @@ By default, resume skips every instance with a readable result file.
 agent failures, and missing success values are retried. A successful run means
 the agent completed and produced a patch; it does not mean the evaluator accepted
 that patch. `--retry-failed` and `--redo` are mutually exclusive.
+
+If the runner cannot list the results directory or one of its subdirectories,
+resume stops before preparing the agent. Restore access and retry rather than
+rerunning a saved success. A missing results directory is normal on the first
+run. Individual unreadable or malformed result files are still skipped.
 
 ## Agent Adapters
 
@@ -399,6 +428,12 @@ Main behavior:
 - Cleans profile symlinks, temporary workspaces, and sandbox containers after
   execution.
 
+For baseline and single-treatment runs, the runner disables any inherited
+`tokenless` or `headroom` plugin the run did not request. It removes the plugin
+from `plugins.allow` and its paths from `plugins.load.paths`, then adds it to
+`plugins.deny` to prevent rediscovery. Requested plugins are removed from
+`plugins.deny` in the per-instance profile.
+
 Base OpenClaw config resolution order:
 
 1. Adapter-provided config path
@@ -413,6 +448,12 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+Use one `model_name_or_path` per evaluation. SWE-bench names the combined
+report after the first model. To avoid attributing other models' results to
+it, the runner rejects missing, blank, non-string or differing model names
+on submitted patches. Split mixed predictions by model and evaluate each
+file separately. Skipped empty patches do not affect this check.
+
 When `--subset` points to a local dataset, a relative path is resolved from
 the directory where you invoke the command, including when `--output` is elsewhere.
 
@@ -421,6 +462,20 @@ SHA-256 of the current normalized predictions. If the file has changed,
 `evaluate` stops before grading and preserves both the snapshot and the last
 published `predictions.normalized.json`. Use a fresh `--output` directory to
 continue while you inspect the old snapshot.
+
+Keep the same dataset and split when reusing `--run-id`. If SWE-bench saved
+`run.json`, the runner checks the resolved dataset and split before publishing
+predictions. Use a fresh ID for a different grading source or unreadable
+metadata. Older runs without `run.json` still use the per-instance checks.
+
+For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
+records its SHA-256 in `local-dataset.sha256` in the run log directory.
+Changing the file, even at the same path, requires a fresh `--run-id`.
+Keep the file unchanged while grading. This check does not cover Hub datasets,
+directories or older runs without a digest.
+
+A saved `report.json` with duplicate fields cannot establish a unique verdict.
+Use a fresh run ID to regrade it.
 
 When reusing `--run-id`, keep the same patch for each completed instance.
 SWE-bench skips instances with a saved `report.json`. Before publishing new
@@ -454,6 +509,12 @@ Blank and null `model_patch` values are skipped.
 If no usable patch remains, `evaluate` reports an input error before calling
 the SWE-bench harness.
 
+`evaluate` also validates `--workers` (`>= 1`), `--timeout` (`> 0`),
+`--cache-level` (`none`, `base`, `env`, `instance`), non-empty `--subset` and
+`--split`, and single-component `--run-id` values (no path separators, `..`,
+or surrounding whitespace) before creating evaluation logs or prediction
+snapshots.
+
 To build evaluation images locally:
 
 ```bash
@@ -468,9 +529,9 @@ swe-runner evaluate --namespace none
 | `--subset, -s` | `lite` | Built-in alias, custom dataset ID, or dataset path |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; evaluation artifacts go under `evaluate/` |
-| `--workers, -w` | `4` | SWE-bench evaluation workers |
-| `--timeout` | `1800` | Evaluation timeout per instance, in seconds |
-| `--run-id` | auto-generated | SWE-bench evaluation run ID |
+| `--workers, -w` | `4` | Positive number of SWE-bench evaluation workers (`>= 1`) |
+| `--timeout` | `1800` | Positive evaluation timeout per instance, in seconds (`> 0`) |
+| `--run-id` | auto-generated | Single-component SWE-bench evaluation run ID |
 | `--cache-level` | `env` | Docker cache level: `none`, `base`, `env`, `instance` |
 | `--namespace` | `swebench` | Evaluation image namespace; `none` builds locally |
 | `--verbose, -v` | `false` | Write DEBUG logs |
@@ -482,6 +543,26 @@ per-case summaries, and detailed metric CSVs. It can also use `run_metadata.json
 and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
+Files named `<id>.trajectory.jsonl` are trajectory sidecars, not session
+transcripts. They neither contribute usage nor make a SQLite-only profile
+readable by the JSONL collector.
+
+An unused profile need not have a sessions directory. If the collector
+cannot inspect or list an existing profile, agents or sessions directory,
+it reports the path and stops before replacing prior traces or CSVs.
+
+If multiple paths point to the same OpenClaw profile directory, collection
+reads it once per invocation. Distinct profile directories still count
+separately even when they contain matching session IDs.
+
+The JSONL reader accepts content blocks in both `message.content` and
+top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
+collection and includes tool calls and responses in the trace metrics.
+
+When neither `models` nor `model` provides a name, the exporter uses distinct
+nonblank model names from the `steps` array in first-seen order. If `steps`
+is missing or is not an array, the model cell stays empty and analysis
+continues with the other metrics.
 
 If an OpenClaw JSONL record exceeds Python's integer conversion or JSON
 nesting limit, the reader logs the file and record number, skips that record,
@@ -493,13 +574,49 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+OpenClaw JSONL traces can share a directory when their original instance IDs
+map to the same directory name. Analysis uses the recorded `issue_id` when it
+maps back to that directory. Older traces without this information and traces
+moved to a differently named directory keep the directory name as their ID.
+
+`trace_model_summary.csv` groups executions by the reported model and includes distinct
+case counts, execution counts, total input/output tokens, and mean tokens/steps per execution.
+Counts show each model's case coverage; means weight executions equally. A session using
+multiple models stays in its reported model-combination group and is counted once. Traces
+without a recorded model use a blank model group.
+
+Case and model summaries count every execution. When a trace JSON file
+contains a negative or unreadable count, the detail CSV keeps the value
+for diagnosis and the summaries exclude it from the affected statistics.
+For example, if the input count is negative, a valid output count still
+contributes to the output average. Combined totals and averages require both counts
+to be valid in the same execution. Missing and blank counts still default
+to zero.
+
 Each instance has a CSV under `trace_details/`. If instance IDs map to the
 same filename, the exporter gives the unchanged ID priority and adds a
-numbered suffix such as `~2` to resolve collisions. Use the instance ID in
+short hash of the original ID to disambiguate other names. Use the instance ID in
 the first column to match a file to its summary row.
+
+When scanning existing traces, the command stops if it cannot list the root
+or inspect a case directory. Previous CSVs stay in place. Restore access to
+the reported path and rerun the command. An empty directory is still valid.
+
+The exporter finishes writing all CSVs before replacing the previous report.
+Close any program locking a report file before rerunning. If publication fails,
+the exporter tries to restore the previous CSVs. If a file cannot be restored,
+look in `.trace-csv-backup-*` under the analysis output directory. Do not run
+concurrent exports into the same directory.
 
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
+
+Trace files must contain UTF-8 JSON objects. Unreadable files, invalid JSON,
+and non-object roots are reported as analysis errors with the affected path.
+
+Malformed timestamps in session entries emit a warning and use another supported
+timestamp field when available. Messages and token usage are retained even when
+an entry has no usable timestamp; explicit analysis time bounds remain validated.
 
 Analyze existing traces:
 
@@ -525,6 +642,15 @@ swe-runner analyze-traces \
   --openclaw-profiles-dir ./output/run/openclaw-profiles
 ```
 
+When `--openclaw-profiles-dir` is passed with `--run-metadata`, trace collection
+scans that directory instead of the `openclaw_profile_dirs` paths recorded in
+`run_metadata.json`, while keeping the recorded `session_ids` and instance
+bindings.
+
+`--openclaw-profiles-dir` and `--end` require `--start` or `--run-metadata`.
+Both normal and `--dry-run` invocations reject invalid collection options before
+creating output directories, writing logs, or analyzing existing traces.
+
 ### Analyze Options
 
 | Option | Default | Description |
@@ -532,10 +658,21 @@ swe-runner analyze-traces \
 | `--trace-root` | `<output>/analyze-traces/traces` | Trace JSON root directory |
 | `--output, -o` | `./output` | Output root |
 | `--trim-ratio` | `0.1` | Tail trim ratio in `[0, 0.5)`. Both normal and dry runs reject invalid values before writing logs or collecting traces. |
-| `--openclaw-profiles-dir` | inferred from `--run-metadata` | OpenClaw local profiles directory |
+| `--openclaw-profiles-dir` | inferred from `--run-metadata` | OpenClaw local profiles directory (requires `--start` or `--run-metadata`) |
 | `--start` | none | Trace collection window start, ISO-8601 or epoch |
-| `--end` | `now` | Trace collection window end |
+| `--end` | `now` | Trace collection window end (requires `--start` or `--run-metadata`) |
 | `--run-metadata` | none | `run_metadata.json` produced by `run` |
+
+## `swe-runner token-report`
+
+When the runtime events table has a `session_id` column, only aggregates
+from the billed session can confirm or contradict its turn totals.
+If only other sessions have aggregates, the instance appears in
+`instances_without_aggregate`. A disagreement within the billed session
+still produces a report and a nonzero exit. Stores without that column
+retain the store-wide check. This check also applies when there are no
+billed turns, so missing turns cannot hide nonzero usage. Multiple billed
+sessions remain an error.
 
 ## Output Layout
 
@@ -571,7 +708,8 @@ output/
     │   └── <instance_id>.csv
     ├── trace_metrics/
     │   └── trace_metrics.csv
-    └── trace_summary.csv
+    ├── trace_summary.csv
+    └── trace_model_summary.csv
 ```
 
 Important files:
@@ -597,6 +735,7 @@ directories are removed automatically.
 | `evaluate/predictions.normalized.json` | Latest published normalized predictions, for compatibility |
 | `analyze-traces/trace_details/*.csv` | Per-trace basic metrics |
 | `analyze-traces/trace_summary.csv` | Per-instance summary metrics |
+| `analyze-traces/trace_model_summary.csv` | Token budgets and case coverage grouped by model |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | Detailed trace, tool-call, and token metrics |
 
 ## Project Structure

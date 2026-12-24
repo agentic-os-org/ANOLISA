@@ -63,8 +63,18 @@ def load_config_workspaces(
                 if sources is not None:
                     sources.remember(config_file, f.fileno())
                 config = json.load(f)
+            if not isinstance(config, dict):
+                print(f"Warning: Ignoring non-object config {config_file}")
+                return workspaces
             agents = config.get("agents", {})
-            for agent in agents.get("list", []):
+            if not isinstance(agents, dict):
+                print(f"Warning: Ignoring invalid agents section in {config_file}")
+                return workspaces
+            agent_list = agents.get("list", [])
+            if not isinstance(agent_list, list):
+                print(f"Warning: Ignoring invalid agents.list in {config_file}")
+                return workspaces
+            for agent in agent_list:
                 if not isinstance(agent, dict):
                     continue
                 agent_id = agent.get("id", "")
@@ -83,16 +93,19 @@ def get_workspace_from_session(
 ) -> str | None:
     """Read cwd from the first event of a session file."""
     try:
-        # Binary readline keeps decoding confined to the header itself.
+        # Binary line reading keeps decoding confined to the first non-empty header.
         with open(session_file, "rb") as f:
             if sources is not None:
                 sources.remember(session_file, f.fileno())
-            first_line = f.readline()
-            if first_line.strip():
+            for first_line in f:
+                if not first_line.strip():
+                    continue
                 data = json.loads(first_line.decode("utf-8"))
-                cwd = data.get("cwd", "")
-                if isinstance(cwd, str) and cwd:
-                    return cwd
+                if isinstance(data, dict):
+                    cwd = data.get("cwd", "")
+                    if isinstance(cwd, str) and cwd.strip():
+                        return cwd
+                break
     except Exception:
         pass
     return None
@@ -228,19 +241,35 @@ def _references_path(command: str, skill_path: str) -> bool:
         start = idx + 1
 
 
-def find_skill_in_command(command: str,
-                          skill_paths: dict | None = None) -> str | None:
-    """Identify which skill (if any) is referenced by a shell command."""
-    if not command:
-        return None
-
+def _sorted_skill_paths(skill_paths: dict | None) -> list[tuple[str, str]]:
     # Longest (most specific) path first. With the boundary check above a
     # command that references exactly one skill matches it no matter the
     # dict order; when a command genuinely references several skills, the
     # most specific path wins so the attribution stays deterministic
     # across readdir orders.
-    for skill_name, skill_path in sorted(
+    return sorted(
         (skill_paths or {}).items(), key=lambda item: (-len(item[1]), item[0])
+    )
+
+
+def find_skill_in_command(
+    command: str,
+    skill_paths: dict | None = None,
+    sorted_skill_paths: list[tuple[str, str]] | None = None,
+) -> str | None:
+    """Identify which skill (if any) is referenced by a shell command."""
+    if not command:
+        return None
+    # Every discovered skill directory lives under a skills/ segment; when
+    # the command has no such segment neither the path scan nor the fallback
+    # patterns can match, so avoid walking the whole catalog.
+    if "skills/" not in command and "skills\\" not in command:
+        return None
+
+    for skill_name, skill_path in (
+        sorted_skill_paths
+        if sorted_skill_paths is not None
+        else _sorted_skill_paths(skill_paths)
     ):
         if _references_path(command, skill_path):
             return skill_name
@@ -257,7 +286,11 @@ def extract_skill_from_command_direct(command: str,
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 
-def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
+def _skill_from_tool_call(
+    item: dict,
+    skill_paths: dict | None,
+    sorted_skill_paths: list[tuple[str, str]] | None = None,
+) -> str | None:
     args = item.get("arguments")
     if not isinstance(args, dict):
         return None
@@ -265,7 +298,11 @@ def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
     if item.get("name") == "read":
         # A native read names one literal file, not a shell command. Only
         # the entry file is evidence of loading a skill from this path.
-        path = args.get("path", args.get("file_path"))
+        raw_path = args.get("path")
+        if raw_path is None or (isinstance(raw_path, str) and not raw_path.strip()):
+            path = args.get("file_path")
+        else:
+            path = raw_path
         if not isinstance(path, str) or "\0" in path:
             return None
         parts = path.rsplit("/", 3)
@@ -279,7 +316,7 @@ def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
     command = args.get("command")
     if not isinstance(command, str):
         return None
-    skill = find_skill_in_command(command, skill_paths)
+    skill = find_skill_in_command(command, skill_paths, sorted_skill_paths)
     return skill or extract_skill_from_command_direct(command, skill_paths)
 
 
@@ -319,6 +356,7 @@ def analyze_session_file(
         except (OSError, RuntimeError, ValueError):
             # A stale or malformed workspace must not discard the rest of a session.
             skill_paths = None
+    sorted_skill_paths = _sorted_skill_paths(skill_paths)
 
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
@@ -343,7 +381,9 @@ def analyze_session_file(
                 ts = data.get("timestamp", "")
                 # Unix timestamp zero is a date, even though it is falsy; ignore booleans.
                 if not isinstance(ts, bool) and (ts or ts == 0):
-                    session_date = parse_timestamp(ts)
+                    parsed_date = parse_timestamp(ts)
+                    if parsed_date != "unknown":
+                        session_date = parsed_date
 
                 message = data.get("message", {})
                 if not isinstance(message, dict):
@@ -355,7 +395,9 @@ def analyze_session_file(
                         if not isinstance(item, dict):
                             continue
                         if item.get("type") == "toolCall":
-                            skill_name = _skill_from_tool_call(item, skill_paths)
+                            skill_name = _skill_from_tool_call(
+                                item, skill_paths, sorted_skill_paths
+                            )
                             if skill_name:
                                 by_skill[skill_name] += 1
                                 by_date[session_date][skill_name] += 1
@@ -451,7 +493,9 @@ def print_report(results: dict, mode: str = "summary"):
             if not agent_stats:
                 continue
             print(f"\n  Agent: {agent_id}")
-            for skill_name in sorted(agent_stats.keys(), key=lambda x: agent_stats[x], reverse=True):
+            for skill_name in sorted(
+                agent_stats.keys(), key=lambda x: (-agent_stats[x], x)
+            ):
                 count = agent_stats[skill_name]
                 print(f"    {skill_name}: {count}")
 
@@ -463,18 +507,25 @@ def print_report(results: dict, mode: str = "summary"):
             if not date_stats:
                 continue
             print(f"\n  {date}")
-            for skill_name in sorted(date_stats.keys(), key=lambda x: date_stats[x], reverse=True):
+            for skill_name in sorted(
+                date_stats.keys(), key=lambda x: (-date_stats[x], x)
+            ):
                 count = date_stats[skill_name]
                 print(f"    {skill_name}: {count}")
 
     if mode in ("session", "all"):
         print("\nBy session:")
         print("-" * 40)
-        for session in sorted(results["by_session"], key=lambda x: x["calls"], reverse=True):
+        for session in sorted(
+            results["by_session"],
+            key=lambda x: (-x["calls"], x["agent"], x["session"]),
+        ):
             print(f"\n  {session['agent']}/{session['session']}")
             print(f"    Workspace: {session['workspace']}")
             print(f"    Calls: {session['calls']}")
-            for skill_name, count in sorted(session["skills"].items(), key=lambda x: x[1], reverse=True):
+            for skill_name, count in sorted(
+                session["skills"].items(), key=lambda x: (-x[1], x[0])
+            ):
                 print(f"      {skill_name}: {count}")
 
     total_calls = sum(

@@ -91,6 +91,34 @@ def test_only_assistant_and_legacy_usage_count(
     assert _collect(runner, tmp_path / "only", other) is None
 
 
+def test_replayed_event_id_counted_once_but_distinct_and_legacy_rows_remain(
+    runner: Any, tmp_path: Path
+) -> None:
+    def event(event_id: str, **usage: object) -> bytes:
+        payload = {
+            "id": event_id,
+            "type": "message",
+            "message": {"role": "assistant", "usage": usage},
+        }
+        return json.dumps(payload).encode()
+
+    report = _collect(
+        runner,
+        tmp_path,
+        event("a", input=7, output=3, totalTokens=10),
+        event("b", input=7, output=3, totalTokens=10),
+        event("a", input=7, output=3, totalTokens=10),
+        _message(input=7, output=3, totalTokens=10),
+        _message(input=7, output=3, totalTokens=10),
+    )
+    assert report is not None
+    assert report["num_rounds"] == 4
+    assert report["total_input"] == 28
+    assert report["total_output"] == 12
+    assert report["total_tokens"] == 40
+    assert [r["round"] for r in report["rounds"]] == [1, 2, 3, 4]
+
+
 def test_keep_existing_counter_defaults_and_total_gate(
     runner: Any, tmp_path: Path
 ) -> None:

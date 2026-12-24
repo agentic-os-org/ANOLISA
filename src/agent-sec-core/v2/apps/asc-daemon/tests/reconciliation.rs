@@ -116,7 +116,7 @@ fn configured_composition_delivers_pap_intent_and_joins_its_workers() {
     asc_pap::ScopeBindingSink::sync_instances(
         &pap,
         &scope.scope_id,
-        std::slice::from_ref(&spec.scope.process),
+        std::slice::from_ref(spec.scope.instance.process().unwrap()),
     )
     .unwrap();
     let accepted = pap.list_bindings(10, 0).unwrap().items.remove(0);
@@ -282,12 +282,15 @@ where
     for binding in &bindings {
         assert_eq!(binding.spec.policy, policy);
         assert_eq!(binding.spec.scope.scope_id, scope.scope_id);
-        assert!([first.0.id(), second.0.id()].contains(&binding.spec.scope.process.pid));
+        assert!(
+            [first.0.id(), second.0.id()]
+                .contains(&binding.spec.scope.instance.process().unwrap().pid)
+        );
     }
     assert_ne!(bindings[0].spec.binding_id, bindings[1].spec.binding_id);
     assert_ne!(
-        bindings[0].spec.scope.process,
-        bindings[1].spec.scope.process
+        bindings[0].spec.scope.instance.process().unwrap(),
+        bindings[1].spec.scope.instance.process().unwrap()
     );
     drop(first);
     wait(|| ready(1));

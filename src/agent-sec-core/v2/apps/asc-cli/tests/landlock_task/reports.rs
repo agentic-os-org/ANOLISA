@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use serde_json::Value;
 
-use super::{CLI, EXEC, Fixture, PYTHON, READ, READ_WRITE, file, launch, statement, tree};
+use super::{CLI, EXEC, Fixture, PYTHON, READ, READ_WRITE, WRITE, file, launch, statement, tree};
 
 fn kernel_tests_enabled() -> bool {
     std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_some()
@@ -51,10 +51,11 @@ fn inline_cedar_and_envelopes_match_policy_files() {
         }
         assert_eq!(check(Path::new(&input)), report);
     }
-    assert_eq!(
-        check(Path::new("permit(broken);"))["error"]["stage"],
-        "policy"
-    );
+    let bad = check(Path::new("// private comment\npermit(broken);"));
+    let message = bad["error"]["message"].as_str().unwrap();
+    assert_eq!(bad["error"]["stage"], "policy");
+    assert!(message.contains("[Landlock] Cannot apply inline Cedar policy"));
+    assert!(!message.contains("private comment"));
     assert_eq!(
         check(&tmp.path().join("missing.cedar"))["error"]["stage"],
         "policy"
@@ -347,6 +348,96 @@ fn unprojectable_execution_statements_cannot_enable_ambient_execution() {
 }
 
 #[test]
+fn symlink_alias_execution_restriction_withholds_execution_grants() {
+    let fixture = Fixture::new();
+    let granted = fixture.root.join("granted");
+    let payload = granted.join("payload.sh");
+    let alias = fixture.root.join("alias.sh");
+    let marker = fixture.root.join("marker");
+    fs::create_dir(&granted).unwrap();
+    fs::write(
+        &payload,
+        format!("#!/bin/sh\nprintf ran > \"{}\"\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&payload, &alias).unwrap();
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    let mut policy = statement("permit", READ, "when", &tree(Path::new("/")))
+        + &statement("permit", WRITE, "when", &tree(&fixture.root))
+        + &statement("permit", EXEC, "when", &tree(&granted))
+        + &statement("permit", EXEC, "when", &tree(shell.parent().unwrap()));
+    for runtime in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+        if let Ok(runtime) = fs::canonicalize(runtime) {
+            policy.push_str(&statement("permit", EXEC, "when", &tree(&runtime)));
+        }
+    }
+    policy.push_str("@id(\"alias-exec\")\n@message(\"alias blocked\")\n");
+    policy.push_str(&statement("forbid", EXEC, "when", &file(&alias)));
+    fs::write(&fixture.policy, policy).unwrap();
+
+    let check = |args: &[&str]| {
+        let output = launch(&fixture.policy)
+            .arg("--check")
+            .args(args)
+            .arg("--")
+            .arg(&alias)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status, report)
+    };
+    let assert_execution_report = |report: &Value| {
+        let diagnostic = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["statement_id"] == "alias-exec" && item["kind"] == "unenforced")
+            .expect("the alias execution restriction is reported");
+        assert!(
+            diagnostic["reason"]
+                .as_str()
+                .unwrap()
+                .contains("withholding all execution grants"),
+            "{diagnostic}"
+        );
+        assert!(report["projected"].as_array().unwrap().iter().all(|rule| {
+            !rule["access"]
+                .as_array()
+                .unwrap()
+                .contains(&"execute".into())
+        }));
+    };
+    let (status, strict) = check(&[]);
+    assert_eq!(status.code(), Some(1), "{strict}");
+    assert_eq!(strict["error"]["stage"], "policy");
+    assert_eq!(strict["installation"], "not_attempted");
+    assert_execution_report(&strict);
+
+    if kernel_tests_enabled() {
+        let (status, best_effort) = check(&["--best-effort"]);
+        assert!(status.success(), "{best_effort}");
+        assert_eq!(best_effort["decision"], "allow");
+        assert_eq!(best_effort["installation"], "installed");
+        assert_execution_report(&best_effort);
+        let launch_output = launch(&fixture.policy)
+            .arg("--best-effort")
+            .arg("--")
+            .arg(&alias)
+            .output()
+            .unwrap();
+        assert!(!launch_output.status.success());
+        assert!(launch_output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&launch_output.stderr).contains("Permission denied"),
+            "{}",
+            String::from_utf8_lossy(&launch_output.stderr)
+        );
+        assert!(!marker.exists(), "the forbidden payload ran");
+    }
+}
+
+#[test]
 fn read_write_only_policy_retains_ambient_execution() {
     if !kernel_tests_enabled() {
         return;
@@ -607,6 +698,76 @@ with subprocess.Popen(
 ";
 
 #[test]
+fn missing_target_identifies_the_program_without_echoing_arguments() {
+    let output = launch(Path::new("unused"))
+        .args(["--", "/missing/asc-not-installed", "private-argument"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("[Landlock] Cannot start /missing/asc-not-installed"));
+    assert!(!stderr.contains("private-argument"));
+}
+
+#[test]
+fn exec_hint_only_names_a_forbid_that_matches_the_target() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let target = fs::canonicalize("/bin/true").unwrap();
+    let excluded = statement("forbid", EXEC, "unless", &file(&target));
+    let unrelated = format!("@message(\"Other programs only.\")\n{excluded}");
+    for (policy, expected) in [
+        (unrelated.clone(), "No effective file.exec grant"),
+        (
+            unrelated + &statement("forbid", EXEC, "when", &tree(target.parent().unwrap())),
+            "Cedar explicitly forbids file.exec.",
+        ),
+    ] {
+        fs::write(&fixture.policy, policy).unwrap();
+        let output = with_status_pipe(&fixture.policy)
+            .arg("--")
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let report: Value = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .last()
+            .unwrap()
+            .unwrap();
+        let message = report["error"]["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("Other programs only."));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
+}
+
+#[test]
+fn permitted_script_does_not_blame_a_denied_interpreter_on_the_script() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let script = fixture.root.join("script");
+    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = statement("permit", READ, "when", &tree(Path::new("/")))
+        + &statement("permit", EXEC, "when", &file(&script));
+    fs::write(&fixture.policy, policy).unwrap();
+    let output = launch(&fixture.policy)
+        .arg("--")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("interpreter"), "{stderr}");
+    assert!(!stderr.contains("file.exec"), "{stderr}");
+}
+
+#[test]
 fn status_pipe_distinguishes_exec_failure_after_installation() {
     if !kernel_tests_enabled() {
         return;
@@ -633,6 +794,11 @@ fn status_pipe_distinguishes_exec_failure_after_installation() {
     assert_eq!(reports[0]["decision"], "allow");
     assert_eq!(reports[1]["decision"], "reject");
     assert_eq!(reports[1]["error"]["stage"], "exec");
+    let message = reports[1]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("exec-error"));
+    assert!(message.contains("interpreter"));
+    assert!(!message.contains("forbids"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(message));
     assert_eq!(reports[1]["installation"], "installed");
 }
 

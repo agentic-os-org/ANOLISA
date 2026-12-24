@@ -1,5 +1,6 @@
 //! Shared CLI and daemon PII scanning for user and tool boundaries.
 
+use crate::config::Severity;
 use aw_exec::{CommandSpec, Limits};
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,7 +37,7 @@ impl Source {
 pub enum Verdict {
     /// No configured PII risk was detected.
     Pass,
-    /// The backend reported warn or deny.
+    /// The backend verdict meets the configured severity threshold.
     Risk,
 }
 
@@ -76,15 +77,25 @@ struct ScanResult {
 }
 
 pub(super) struct ScannedText {
-    pub(super) verdict: Verdict,
+    severity: Option<Severity>,
     pub(super) ruleset_id: Option<String>,
     redacted_text: Option<String>,
     redacted_text_omitted: bool,
 }
 
 impl ScannedText {
+    pub(super) fn verdict(&self, minimum: Severity) -> Verdict {
+        if self.severity.is_some_and(|level| level >= minimum) {
+            Verdict::Risk
+        } else {
+            Verdict::Pass
+        }
+    }
+
+    // A single deny can trigger masking of every finding in a JSON slot.
+    // Keep warning redactions for verification of individual decoded strings.
     pub(super) fn redaction(self) -> Option<String> {
-        if self.verdict == Verdict::Risk && !self.redacted_text_omitted {
+        if self.severity.is_some() && !self.redacted_text_omitted {
             self.redacted_text
         } else {
             None
@@ -113,7 +124,7 @@ pub fn call(
     trace_context: &Value,
     timeout: Duration,
 ) -> Result<Verdict, Error> {
-    Ok(scan_cli(cli, socket, text, source, trace_context, timeout, false)?.verdict)
+    Ok(scan_cli(cli, socket, text, source, trace_context, timeout, false)?.verdict(Severity::Warn))
 }
 
 pub(super) fn scan_cli(
@@ -194,7 +205,7 @@ pub fn call_daemon(
     trace_context: &Value,
     timeout: Duration,
 ) -> Result<Verdict, Error> {
-    Ok(scan_daemon(socket, text, source, trace_context, timeout, false)?.verdict)
+    Ok(scan_daemon(socket, text, source, trace_context, timeout, false)?.verdict(Severity::Warn))
 }
 
 pub(super) fn scan_daemon(
@@ -268,13 +279,14 @@ fn parse_result(
     if Instant::now() >= deadline {
         return Err("deadline_exceeded".into());
     }
-    let verdict = match result.verdict.as_str() {
-        "pass" => Verdict::Pass,
-        "warn" | "deny" => Verdict::Risk,
+    let severity = match result.verdict.as_str() {
+        "pass" => None,
+        "warn" => Some(Severity::Warn),
+        "deny" => Some(Severity::Deny),
         _ => return Err("invalid_scan_result".into()),
     };
     Ok(ScannedText {
-        verdict,
+        severity,
         ruleset_id: match summary.get("ruleset_id") {
             None => None,
             Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),

@@ -363,6 +363,133 @@ fn sdk_application_admits_the_selected_mcp_tool_policy() {
 }
 
 #[test]
+fn sdk_language_sources_cannot_dispatch_best_effort_native_steps() {
+    use aw_core::{instrumentation, resolver::CoverageGapReason::UnsupportedNativeStep};
+
+    for profile in ["mcp.client.python", "mcp.client.ts"] {
+        let mut doc = base_document();
+        let agent = &mut doc["spec"]["agents"]["sdk"];
+        agent["sdk"] = json!({"profiles": [profile]});
+        let profiles = aw_config::instrumentation::profiles("sdk", agent).unwrap();
+        let source = instrumentation::source(&profiles, "sdk").unwrap().unwrap();
+        let caps = instrumentation::capabilities(&source);
+        assert!(caps.events.contains_key("tool.before"));
+        doc["spec"]["events"] = json!({});
+        for required in [true, false] {
+            enable_event(
+                &mut doc,
+                "tool.before",
+                required,
+                json!([{
+                    "id":"local","provider":"native","native":{},
+                    "assurance":"best_effort","on_error":"report"
+                }]),
+            );
+            let config = parse_config(&doc);
+            let plan = resolve_configuration(&config, "sdk", &[]);
+            if required {
+                assert!(matches!(
+                    plan,
+                    Err(ResolveError::UnsatisfiedRequired {
+                        reason: UnsupportedNativeStep,
+                        ..
+                    })
+                ));
+            } else {
+                let plan = plan.unwrap();
+                assert!(plan.hook("tool.before").is_none());
+                assert_eq!(plan.coverage().gaps[0].reason, UnsupportedNativeStep);
+            }
+            let expected = "native hook step is required";
+            assert_eq!(
+                reason(preflight(&config, "sdk", &caps).unwrap_err()),
+                expected
+            );
+            assert_eq!(
+                reason(resolve_shadow_preflight(&config, "sdk", &caps).unwrap_err()),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn optional_native_step_keeps_the_sdk_owner_of_an_enforced_step() {
+    let mut doc = base_document();
+    doc["spec"]["events"] = json!({});
+    let mut observer = step("inspect", "policy", &["observe"], "report");
+    observer["assurance"] = json!("enforce");
+    let native = json!({
+        "id":"optional-native","provider":"native","native":{},
+        "assurance":"best_effort","on_error":"report"
+    });
+    enable_event(&mut doc, "tool.before", true, json!([observer, native]));
+
+    for profile in ["mcp.client.python", "mcp.client.ts"] {
+        doc["spec"]["agents"]["sdk"]["sdk"] = json!({"profiles": [profile]});
+        let plan = resolve_configuration(&parse_config(&doc), "sdk", &[]).unwrap();
+        let hook = plan.hook("tool.before").unwrap();
+        assert!(hook.required);
+        assert_eq!(hook.steps.len(), 1);
+        assert_eq!(hook.steps[0].step_id, "inspect");
+        assert_eq!(hook.steps[0].dispatch_owner, profile);
+        assert_eq!(
+            plan.coverage().satisfied[0].unavailable_optional_steps,
+            ["optional-native"]
+        );
+    }
+}
+
+#[test]
+fn required_event_keeps_its_owner_when_optional_effects_are_unavailable() {
+    let mut doc = base_document();
+    doc["spec"]["events"] = json!({});
+    let mut replacement = step("replace", "policy", &["replace_result"], "report");
+    replacement["assurance"] = json!("best_effort");
+    enable_event(&mut doc, "tool.after", true, json!([replacement]));
+    let config = parse_config(&doc);
+    let mut caps = catalog_capabilities("qoder");
+    let active = preflight(&config, "qoder", &caps).unwrap();
+    let (plan, shadow) = resolve_shadow_preflight(&config, "qoder", &caps).unwrap();
+    assert_eq!(active, shadow);
+    assert_eq!(active.len(), 1);
+    assert_eq!(plan.hook("tool.after").unwrap().steps[0].step_id, "replace");
+
+    caps.events
+        .insert("tool.after".into(), vec!["observe".into()]);
+    let active = preflight(&config, "qoder", &caps).unwrap();
+    let (plan, shadow) = resolve_shadow_preflight(&config, "qoder", &caps).unwrap();
+    assert_eq!(active, shadow);
+    assert!(active.is_empty());
+    let hook = plan.hook("tool.after").unwrap();
+    assert!(hook.required);
+    assert_eq!(hook.dispatch_owner().unwrap().source_id, "qoder");
+    assert!(hook.steps.is_empty());
+    assert_eq!(
+        plan.coverage().satisfied[0].unavailable_optional_steps,
+        ["replace"]
+    );
+
+    doc["spec"]["events"]["tool.after"]["required"] = json!(false);
+    let (optional, _) = resolve_shadow_preflight(&parse_config(&doc), "qoder", &caps).unwrap();
+    assert_eq!(
+        optional.coverage().gaps[0].status,
+        super::CoverageGapStatus::Degraded
+    );
+
+    caps.events.remove("tool.after");
+    let missing = "Adapter evidence lacks an enabled event";
+    assert_eq!(
+        reason(preflight(&config, "qoder", &caps).unwrap_err()),
+        missing
+    );
+    assert_eq!(
+        reason(resolve_shadow_preflight(&config, "qoder", &caps).unwrap_err()),
+        missing
+    );
+}
+
+#[test]
 fn optional_replacement_does_not_displace_an_admitted_observer() {
     let mut document = base_document();
     let mut observer = super::step("inspect", "policy", &["observe"], "withhold_result");

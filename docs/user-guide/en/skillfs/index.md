@@ -903,6 +903,11 @@ Python can create several environments in one invocation. SkillFS keeps
 `python3 -m venv build test` unchanged because `uv venv` accepts one target
 directory. Each invocation is checked separately. For example,
 `python -m venv --prompt 'CI job' .venv` has one directory and can still use uv.
+Rewritten `python -m venv` and `virtualenv` calls use `uv venv --allow-existing`,
+so running a setup step again keeps the existing environment as Python does;
+plain `uv venv` replaces it or fails, depending on the uv version. Calls that
+carry `--clear` keep plain `uv venv --clear`, because uv before 0.8.0 ignores
+`--clear` when `--allow-existing` is present.
 
 When heuristic normalization selects Yarn, only a bare `npm install` is rewritten
 to `yarn install`. Install commands with package names, flags, or redirections
@@ -914,6 +919,9 @@ SkillFS keeps `npm run` and `npm test` when the command uses `--` to forward
 arguments. For example, `npm run build -- --mode local` passes `--mode local`
 to the script. Replacing npm with pnpm or modern Yarn can pass an extra `--`
 to the script and cause its option parser to ignore the requested mode.
+SkillFS also keeps npm when an option follows the script name, such as
+`npm run lint --if-present`: npm reads it as its own setting, while pnpm and
+Yarn pass it to the script.
 Other commands on the same line are checked separately.
 
 Both stages are optional: you can run both, directive-only (the default),
@@ -1375,6 +1383,10 @@ file. If the final name is a symbolic link, the writer refuses to open it and
 mount startup fails. The global `--log-file` option applies the same filename
 rule to process logs.
 
+If a log file has multiple hard links, mount startup fails for `--audit-log`,
+`--activation-events-log`, and `--events-log`. For `--log-file`, SkillFS reports
+the error and writes process logs to stderr. Use a new file for each log.
+
 Use regular files for `--audit-log`, `--activation-events-log`, `--events-log`,
 `--log-file`, and `--pid-file`. A named pipe causes `skillfs mount` to exit
 with status 1, even when a reader is connected. For other errors opening
@@ -1440,7 +1452,7 @@ shares the same file for compatibility.
 | `--trusted-writer-exe <PATH>` | Pin a trusted mount-path writer |
 | `--ledger-backing-root <PATH>` | Provide a daemon-visible source view |
 | `--decision-command <CMD>` | Use legacy external decision mode. Requires `--security`. |
-| `--pid-file <PATH>` | Write a process pid file |
+| `--pid-file <PATH>` | Write the process ID to a regular file. Mount startup fails if the final path component is a symbolic link. |
 | `--allow-other` | Allow other users to access the FUSE mount |
 | `--read-only` | Reject mutations through the FUSE mount with `EROFS`; the separate physical source remains writable by its owner |
 | `--config <PATH>` | Load SkillFS TOML configuration |

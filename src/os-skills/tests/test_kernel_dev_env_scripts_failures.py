@@ -243,6 +243,19 @@ class TestVerifyEnvFailures(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("Not Alinux4 system", proc.stdout)
             self.assertNotIn("OS: Ubuntu", proc.stdout)
+        for label, content in (
+            ("token_in_version", 'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04 LTS"\nVERSION="22.04 (alinux-derived)"\n'),
+            ("token_in_url", 'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04 LTS"\nHOME_URL="https://example.org/alinux/mirror"\n'),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                proc = run_verify(Path(tmp).resolve(), self.bash, os_release=content)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("Not Alinux4 system", proc.stdout)
+                self.assertNotIn("OS: Ubuntu", proc.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_verify(Path(tmp).resolve(), self.bash, os_release='ID_LIKE="alinux"\nPRETTY_NAME="Alinux 4"\n')
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("OS: Alinux 4", proc.stdout)
 
     def test_uname_failure_and_unsafe_kernel_release_fail_cleanly(self) -> None:
         for label, stub in (

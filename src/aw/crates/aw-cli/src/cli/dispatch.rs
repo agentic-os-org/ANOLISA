@@ -156,12 +156,19 @@ pub(super) fn invoke_bound(
         lifecycle(LifecyclePhase::ToolStart)?;
     }
     let result = (|| {
+        // Plan lookup is a transport operation. An unresponsive optional
+        // service must not consume Qoder's entire native callback window.
+        let lookup = if binding.native_fallback() {
+            transport_deadline.min(Instant::now() + super::hook::TRANSPORT_ALLOWANCE)
+        } else {
+            transport_deadline
+        };
         let route = client.call(
             Operation::HookPlan {
                 instance_id: id.clone(),
                 event: event.into(),
             },
-            transport_deadline,
+            lookup,
         )?;
         let plan: Plan = serde_json::from_value(route["plan"].clone())?;
         let selected = |step: &Step| {
@@ -378,6 +385,9 @@ pub(super) fn invoke_bound(
     let delivery_failed = result
         .as_ref()
         .is_err_and(|error| error.is::<DeliveryError>());
+    // An optional dispatch error allows the tool to run. Keep it admitted
+    // until Qoder reports completion.
+    let stop_before_tool = denied || (result.is_err() && !binding.native_fallback());
     let cleanup = if event == "input.submit" {
         client.call(
             Operation::CloseInputEvent {
@@ -393,7 +403,7 @@ pub(super) fn invoke_bound(
     } else if session_hook {
         session_lease(true)
     } else if binding.adapter == "qoder"
-        && (event == "tool.after" || (event == "tool.before" && (denied || result.is_err())))
+        && (event == "tool.after" || (event == "tool.before" && stop_before_tool))
     {
         lifecycle(LifecyclePhase::ToolEnd)
     } else {

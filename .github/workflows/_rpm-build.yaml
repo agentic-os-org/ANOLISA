@@ -84,7 +84,7 @@ jobs:
               dnf_install glibc-static clang llvm openssl-devel libseccomp-devel bubblewrap python3-pip systemd-rpm-macros
               ;;
             agentsight)
-              dnf_install rust cargo make gcc nodejs npm perl perl-IPC-Cmd perl-core perl-FindBin \
+              dnf_install git rust cargo make gcc nodejs npm perl perl-IPC-Cmd perl-core perl-FindBin \
                 clang clang-devel llvm libbpf-devel elfutils-libelf-devel \
                 zlib-devel openssl-devel pkgconf-pkg-config systemd-rpm-macros
               ;;

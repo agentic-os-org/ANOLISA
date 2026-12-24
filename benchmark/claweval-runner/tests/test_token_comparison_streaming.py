@@ -82,7 +82,7 @@ def test_counter_golden_values_and_tolerant_lines(
     result = getattr(MODULE, reader)(path)
     expected = {"assistants": 2, "has_usage_evidence": True, "input": 6, "output": 4}
     if reader == "session_totals":
-        expected.update(total=10, cache_read=2, cache_write=4, last_total=5)
+        expected.update(total=10, cache_read=2, cache_write=4, last_total=5, total_mismatch=False)
     else:
         expected.update(end_input=6, end_output=4, end_total=10)
     assert result == expected
@@ -124,6 +124,41 @@ def test_unicode_separators_inside_content_keep_one_record(
 
 
 @pytest.mark.parametrize(
+    ("totals", "status"),
+    [
+        ([None, "5"], "ok"),
+        ([5, 5], "ok"),
+        ([5, 45], "session_total"),
+        ([4, 6], "session_total"),  # Opposite errors cancel in the sum.
+    ],
+)
+def test_uncached_session_totals_are_checked_per_turn(
+    tmp_path, monkeypatch, capsys, totals, status
+):
+    run = tmp_path / "run"
+    (run / "sessions").mkdir(parents=True)
+    turns = []
+    for total in totals:
+        usage = {"input": 3, "output": 2}
+        if total is not None:
+            usage["totalTokens"] = total
+        turns.append({"message": {"role": "assistant", "usage": usage}})
+    (run / "sessions/a.session.jsonl").write_text(
+        "\n".join(map(json.dumps, turns)), encoding="utf-8"
+    )
+    (run / "a.jsonl").write_text(
+        (json.dumps(_record("trace_totals")) + "\n") * len(turns), encoding="utf-8"
+    )
+    output = tmp_path / "audit.csv"
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(tmp_path), "--csv", str(output)])
+    MODULE.main()
+    summary = capsys.readouterr().out.splitlines()
+    assert f"  matched: {int(status == 'ok')}" in summary
+    with output.open(encoding="utf-8", newline="") as source:
+        assert [row["status"] for row in csv.DictReader(source)] == [status]
+
+
+@pytest.mark.parametrize(
     ("end_counts", "status"),
     [
         ({"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 5}, "ok"),
@@ -135,6 +170,17 @@ def test_unicode_separators_inside_content_keep_one_record(
         ({"output_tokens": 99}, "trace_end"),
         ({"input_tokens": -1}, "insufficient_evidence"),
         ({"model_input_tokens": 99, "input_tokens": 3}, "trace_end"),
+        ([{"total_tokens": -1}, {"total_tokens": 5}], "insufficient_evidence"),
+        ([{"total_tokens": 5}, {"total_tokens": -1}], "insufficient_evidence"),
+        ([{"total_tokens": 25}, {"total_tokens": 5}], "trace_end"),
+        ([{"total_tokens": 5}, {"total_tokens": 25}], "trace_end"),
+        ([{"total_tokens": 5}, {"total_tokens": 5}], "ok"),
+        ([{"model_input_tokens": 99}, {"input_tokens": 3}], "trace_end"),
+        ([{"output_tokens": 9}, {"total_tokens": 5}], "trace_end"),
+        (
+            [{"output_tokens": 2}, {"output_tokens": 9}, {"model_output_tokens": -1}],
+            "insufficient_evidence",
+        ),
         (
             {
                 "model_input_tokens": 3,
@@ -160,7 +206,7 @@ def test_offline_comparison_csv_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    end_counts: dict[str, int],
+    end_counts: dict[str, int] | list[dict[str, int]],
     status: str,
 ) -> None:
     run = tmp_path / "run-one"
@@ -175,11 +221,11 @@ def test_offline_comparison_csv_contract(
     (sessions / "case-1.session.jsonl").write_text(
         json.dumps(session) + "\n", encoding="utf-8"
     )
+    endings = [end_counts] if isinstance(end_counts, dict) else end_counts
+    events = [_record("trace_totals")]
+    events.extend({"type": "trace_end", **counts} for counts in endings)
     (run / "case-1.jsonl").write_text(
-        json.dumps(_record("trace_totals"))
-        + "\n"
-        + json.dumps({"type": "trace_end", **end_counts}),
-        encoding="utf-8",
+        "\n".join(map(json.dumps, events)), encoding="utf-8"
     )
     output = tmp_path / "comparison.csv"
     monkeypatch.setattr(
@@ -410,3 +456,35 @@ def test_bom_and_invalid_bytes(
     assert (result["input"], result["output"]) == (6, 4)
     assert not result["has_usage_evidence"]
     assert f"{path}:2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("reader", "ambiguous"),
+    [
+        (
+            "session_totals",
+            '{"message":{"role":"assistant","usage":{"input":99,"input":3,"output":2}}}',
+        ),
+        (
+            "trace_totals",
+            (
+                '{"type":"message","message":{"role":"assistant"},'
+                '"usage":{"input_tokens":99,"input_tokens":3,"output_tokens":2}}'
+            ),
+        ),
+        (
+            "trace_totals",
+            '{"type":"trace_end","total_tokens":99,"total_tokens":5}',
+        ),
+    ],
+)
+def test_duplicate_fields_cannot_hide_token_mismatches(
+    tmp_path: Path, reader: str, ambiguous: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    valid = json.dumps(_record(reader))
+    path.write_text(ambiguous + "\n" + valid + "\n", encoding="utf-8")
+    result = getattr(MODULE, reader)(path)
+    assert not result["has_usage_evidence"]
+    assert (result["assistants"], result["input"], result["output"]) == (1, 3, 2)
+    assert f"{path}:1" in capsys.readouterr().err

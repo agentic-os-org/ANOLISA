@@ -63,6 +63,7 @@ from typing import Any
 
 from ._common import (OPENCLAW_CONFIG, _PYTHON, _agent_sessions_dir,
                        atomic_write_config, init_config_defaults,
+                       load_config_for_update,
                        load_task_yaml, log,
                        mock_mcp_name, sandbox_mcp_name, task_agent_id)
 from .skill_generator import cleanup_task_skill
@@ -143,8 +144,7 @@ def _coerce_max_concurrent(raw: object, floor: int, default_existing: int = 4) -
 def _load_openclaw_config(config_path: str) -> dict[str, Any]:
     if not os.path.exists(config_path):
         return {}
-    with open(config_path, encoding="utf-8") as f:
-        loaded = json.load(f)
+    loaded = load_config_for_update(config_path)
     if not isinstance(loaded, dict):
         raise ValueError(
             f"Expected JSON object in OpenClaw config {config_path}, got {type(loaded).__name__}"
@@ -314,6 +314,9 @@ class ToolInjector:
         mcp_name = mock_mcp_name(task_id)
         sandbox_mcp = None
 
+        # Refuse an unusable config before the CLI creates anything.
+        _load_openclaw_config(self.config_path)
+
         # Step 1: Create agent via CLI (best-effort; config is written directly below)
         workspace = self._state_dir() / f"workspace-{agent_id.lower()}"
         try:
@@ -326,7 +329,7 @@ class ToolInjector:
             log(f"[tool-injector] openclaw agents add {agent_id} skipped: {exc}")
 
         # Step 2: Collect MCP server configs
-        init_config_defaults()
+        init_config_defaults(self.config_path)
         mcp_servers: dict[str, dict] = {}
         mcp_servers[mcp_name] = {
             "command": _PYTHON,
@@ -482,8 +485,8 @@ class ToolInjector:
         if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1:
             raise ValueError(f"parallel must be a positive integer, got {parallel!r}")
 
-        init_config_defaults()
-        config = _load_openclaw_config(self.config_path)
+        # Refuse an unusable config before loading tasks or running configure_openclaw.py.
+        _load_openclaw_config(self.config_path)
 
         task_slots = {}
         contexts = {}
@@ -572,7 +575,11 @@ class ToolInjector:
 
             task_slots[task_yaml] = slot_info
 
-        # Single atomic config write: MCP servers + agents together
+        # Apply defaults after validating config and task YAMLs, then reload before
+        # merging MCP servers and agents into a single atomic config write.
+        init_config_defaults(self.config_path)
+        config = _load_openclaw_config(self.config_path)
+
         mcp_section = _ensure_dict(config, "mcp")
         servers = _ensure_dict(mcp_section, "servers")
         servers.update(mcp_servers)
@@ -733,22 +740,28 @@ class ToolInjector:
 
         # Fallback sweep: remove any orphan claweval artifacts that earlier
         # runs may have left behind (e.g. crashes, SIGKILL, partial cleanup).
-        if not skip_dirs and not state_dir.is_symlink():
-            try:
-                openclaw_dir = state_dir
-                for d in openclaw_dir.glob("workspace-claweval-*"):
-                    try:
-                        _remove_owned_dir_or_link(d, openclaw_dir)
-                    except Exception as exc:
-                        log(f"[cleanup] orphan sweep: failed to remove {d}: {exc}")
-                agents_dir = openclaw_dir / "agents"
-                if agents_dir.is_dir() and not agents_dir.is_symlink():
-                    for d in agents_dir.glob("claweval-*"):
+        # Agent/workspace directories follow skip_dirs retention, while stale
+        # mcporter task configs are always swept.
+        if not state_dir.is_symlink():
+            if not skip_dirs:
+                try:
+                    openclaw_dir = state_dir
+                    for d in openclaw_dir.glob("workspace-claweval-*"):
                         try:
-                            _remove_owned_dir_or_link(d, agents_dir)
+                            _remove_owned_dir_or_link(d, openclaw_dir)
                         except Exception as exc:
                             log(f"[cleanup] orphan sweep: failed to remove {d}: {exc}")
-                mcporter_dir = openclaw_dir / "mcporter"
+                    agents_dir = openclaw_dir / "agents"
+                    if agents_dir.is_dir() and not agents_dir.is_symlink():
+                        for d in agents_dir.glob("claweval-*"):
+                            try:
+                                _remove_owned_dir_or_link(d, agents_dir)
+                            except Exception as exc:
+                                log(f"[cleanup] orphan sweep: failed to remove {d}: {exc}")
+                except Exception as exc:
+                    log(f"[cleanup] orphan sweep failed: {exc}")
+            try:
+                mcporter_dir = state_dir / "mcporter"
                 if mcporter_dir.is_dir() and not mcporter_dir.is_symlink():
                     for f in mcporter_dir.glob("claw-eval-*.json"):
                         try:
@@ -757,7 +770,7 @@ class ToolInjector:
                         except Exception:
                             pass
             except Exception as exc:
-                log(f"[cleanup] orphan sweep failed: {exc}")
+                log(f"[cleanup] mcporter orphan sweep failed: {exc}")
 
     @staticmethod
     def _extract_mock_tool_names(task: dict) -> list[str]:

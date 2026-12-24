@@ -12,7 +12,7 @@ SQLite 与 JSONL writer 均要求显式传入可信 `uid: u32`。写入侧将 re
 下文首批采集验收是历史基线，
 本次查询扩展证据单列在该设计文档，不能将历史 PASS 等同于当前安装态验收。
 
-## 1. CLI 兼容接口 [PRESERVE V1]
+## 1. CLI 兼容接口 [PRESERVE V1，时间戳类型见下文]
 
 ```bash
 agent-sec-cli observability record --format json --stdin <<'JSON'
@@ -32,10 +32,11 @@ Clap 层未知选项等 usage error 仍退出 2。输入在解析前限制为 4 
 
 CLI 复用 `ObservabilityRecord` 的 Hook/metrics/metadata 校验及序列化：未知顶层字段、
 metadata 额外字段和未知 metrics 被忽略；没有任何已知 metric 时拒绝。
-本批以六种 Hook 和 24 个日期转换/拒绝样例的 V1 frozen fixtures 验证兼容性。
-CLI 接受带时区的时间字符串，也兼容 V1 的秒/毫秒数值时间戳与十进制时间戳字符串，
-统一转换为带时区的字符串发送给 daemon。日期 fixtures 包含 V1 对负浮点数与负数
-字符串不同的转换行为；这些是有界差分证据，不宣称穷尽 Pydantic 的所有隐式转换。
+[TARGET V2，#14553] `observedAt` 必须为带时区的日期时间字符串，与公开 schema 的
+`string / date-time` 一致。CLI 和 daemon 共用 `timestamp::parse_iso_with_offset`，
+保留时区偏移、微秒精度及原有 ISO 变体。CLI 在发送前拒绝数字和纯数字字符串，
+提示字段与时区要求并退出 1。直接调用 `obs.record` 时同类输入返回 `invalid_argument`，
+不写入 JSONL 或 SQLite。
 
 [TARGET V2] `observedAt` 另接受已发布闰秒日的 `:60[.ffffff]` 及等价时区偏移；
 普通日期以 `:60` 结尾仍拒绝。写入时保留原始文本（含偏移）为权威时间，并把闰秒
@@ -125,7 +126,7 @@ SQLite 将 UID 与新记录同次 INSERT，客户端不能指定或覆盖归属�
 
 | ID | 验收 | executable evidence | 本次结果 |
 |---|---|---|---|
-| OBS-001 | V1 六种 Hook 输入、日期转换与持久化投影兼容 | `v2/fixtures/observability/v1-records.json`；`v1-timestamps.json` / `timestamp_coercions_match_v1_oracle`；CLI `v1_records_become_business_params_and_native_baggage`；E2E `test_v1_cli_records_persist_and_survive_restart` | PASS |
+| OBS-001 | V1 六种 Hook 输入、带时区日期转换与持久化投影兼容 | `v2/fixtures/observability/v1-records.json`；`v1-timestamps.json` / `v2_rejects_epoch_coercions_and_preserves_v1_iso_results`；CLI `v1_records_become_business_params_and_native_baggage`；E2E `test_v1_cli_records_persist_and_survive_restart` | PASS |
 | OBS-002 | 元数据经 Baggage 传递，清除继承可选字段，保留 Unicode/空格和兼容标签 | 同一 CLI fixture test；同一 restart E2E（unsampled carrier） | PASS |
 | OBS-003 | raw UDS 非法参数/缺少 metadata 无写入 | E2E `test_daemon_rejects_invalid_params_and_missing_metadata_without_writes` | PASS |
 | OBS-004 | 并发隔离、无 carrier 不继承其他请求 | E2E `test_concurrent_ingestion_isolates_baggage_and_no_carrier_does_not_inherit` | PASS |
@@ -178,3 +179,20 @@ CLI/daemon 重建通过；`test_observability_record_e2e.py` 7 项通过（允�
 断言替换为“本次采集前后安全事件 JSONL 内容和 SQLite 行数不变”。其余业务断言保留。
 源码 CLI/daemon 重建后，该文件全部 9 项通过（其中移植场景 2 项）；这是本地源码
 二进制回归证据，不代表 RPM/systemd 验收或完整 V1/V2 等价。
+
+### [TARGET V2] #14553 停止推断 `observedAt` 的单位
+
+[HISTORICAL] V1 和原 V2 CLI 接受 Unix 秒、毫秒及十进制字符串。相同的值写成
+`20000000000.1` 和 `"20000000000.1"` 会分别落在 2603 年和 1970 年。
+V2 采集改为按公开类型校验。历史日期仍可用带时区字符串导入，不根据当前时间过滤。
+
+| 验收 | 证据 | 本地结果 |
+|---|---|---|
+| V1 冻结样例与 V2 差异 | `v1-timestamps.json`、`cli_only_forwards_timezone_aware_timestamp_strings` 和 OBS-001 | 4 条 ISO 保持原输出，5 条继续拒绝，9 个数字和 6 个数字串改为拒绝 |
+| CLI 与 RPC 拒绝数字及数字串且无写入 | `test_numeric_observed_at_is_rejected_without_writes` | 4 项通过 |
+
+OpenClaw、Codex、Qoder 和 Hermes 默认生成带时区的日期时间。cosh 和 Qwen 扩展透传
+非空的 `timestamp` 字符串，若上游发送数字串，需先按已知单位转换。
+升级时先迁移生产者，再更新 CLI 和 daemon。旧 CLI 会在发往 daemon 前将数字转换为
+日期时间字符串，单独更新 daemon 无法识别这类输入。回滚可恢复原 CLI 和 daemon，
+无需迁移数据。历史记录及查询时间边界不变。

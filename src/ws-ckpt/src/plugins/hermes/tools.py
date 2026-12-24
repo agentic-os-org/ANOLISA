@@ -75,7 +75,9 @@ def _reject_if_cwd_inside_workspace(workspace: str) -> Optional[str]:
     return None
 
 
-def _resolve_and_check_workspace_cwd(workspace: str) -> Tuple[str, Optional[str]]:
+def _resolve_and_check_workspace_cwd(
+    workspace: str, *, require_absolute_path_or_id: bool = False
+) -> Tuple[str, Optional[str]]:
     """Resolve a workspace selector and refuse when cwd is inside it.
 
     Bare workspace IDs must be resolved through the daemon before checking
@@ -84,7 +86,9 @@ def _resolve_and_check_workspace_cwd(workspace: str) -> Tuple[str, Optional[str]
     bypass the guard.
     """
     try:
-        registration_path = resolve_workspace_path(workspace)
+        registration_path = resolve_workspace_path(
+            workspace, require_absolute_path_or_id=require_absolute_path_or_id
+        )
     except ValueError as error:
         return "", _err(str(error))
     rejection = _reject_if_cwd_inside_workspace(registration_path)
@@ -235,7 +239,8 @@ WS_CKPT_CONFIG_SCHEMA: Dict[str, Any] = {
         "View or update ws-ckpt configuration. "
         "Configurable keys: "
         "autoCheckpoint (whether to auto-snapshot at the end of each conversation turn), "
-        "workspace (default workspace absolute path; used by every command without -w. "
+        "workspace (default workspace absolute path or registered ID; "
+        "used by every command without -w. "
         "If the path is a symlink, use the link itself — do NOT replace it with the "
         "resolved real path; the daemon registers and matches by the exact string you pass), "
         "cronSchedules (scheduled cron snapshots using standard 5-field cron expressions; "
@@ -266,7 +271,7 @@ WS_CKPT_CONFIG_SCHEMA: Dict[str, Any] = {
                 "description": (
                     "New value as a string. Formats: "
                     "autoCheckpoint = \"true\"/\"false\"; "
-                    "workspace = absolute path; "
+                    "workspace = absolute path or registered ID; "
                     "cronSchedules = 'add \"CRON_EXPR\"' / 'remove \"CRON_EXPR\"' / 'set [\"CRON_EXPR\"]'; "
                     "maxSnapshotsNum = positive integer (or \"unset\" to restore inherit-global); "
                     "maxSnapshotsDuration = e.g. \"7d\"/\"24h\" (or \"unset\" to restore inherit-global)."
@@ -491,7 +496,10 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
     introduced explicit scope flags (`-g` global / `-w` per-ws); this plugin
     always uses `-w`.
     """
-    action = (args.get("action") or "view").strip().lower()
+    action = args.get("action", "")
+    if not isinstance(action, str):
+        return _err("'action' must be a string")
+    action = (action or "view").strip().lower()
 
     if action == "view":
         ws, ws_err = _require_workspace()
@@ -527,7 +535,9 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             ["ws-ckpt", "config", *cli_option_args("-w", ws), "--format", "json"]
         )
         if not success:
-            lines.append(f"(failed to query daemon: {output or 'no output'})")
+            lines.append(
+                f"(failed to query daemon: {map_error_to_message(output or 'no output')})"
+            )
             return _ok("\n".join(lines))
         lines.extend(_render_workspace_policy(output, ws))
         return _ok("\n".join(lines))
@@ -563,13 +573,20 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
                 ["ws-ckpt", "config", *cli_option_args("-w", ws), "--reset"]
             )
             if not success:
-                return _err(f"Failed to reset workspace policy for {ws}: {output}")
+                return _err(
+                    f"Failed to reset workspace policy for {ws}: {map_error_to_message(output)}"
+                )
             return _ok(
                 f"Cleared: {key} unset — workspace {ws} now inherits global auto-cleanup."
             )
 
         if key == "maxSnapshotsNum":
             try:
+                # int() also accepts underscore separators and Unicode decimal
+                # digits. Tool input is a decimal integer string, not a Python
+                # literal, so validate the complete spelling before conversion.
+                if not re.fullmatch(r"\+?[0-9]+", value):
+                    raise ValueError
                 num = int(value)
                 if num < 1:
                     raise ValueError
@@ -595,7 +612,9 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             ]
         )
         if not success:
-            return _err(f"Failed to configure workspace {ws}: {output}")
+            return _err(
+                f"Failed to configure workspace {ws}: {map_error_to_message(output)}"
+            )
         return _ok(
             f"Updated workspace policy for {ws}: {key} = {keep} "
             f"(auto-cleanup enabled, keep {keep})"
@@ -654,7 +673,9 @@ def _update_plugin_config(key: str, value: Any) -> str:
         # session would then be refused by the same guard — switching the
         # config now would silently point the plugin at a workspace it
         # cannot operate on. Mirrors the autoCheckpoint branch above.
-        _, rejection = _resolve_and_check_workspace_cwd(new_path)
+        _, rejection = _resolve_and_check_workspace_cwd(
+            new_path, require_absolute_path_or_id=True
+        )
         if rejection:
             return rejection
         mgr = get_manager()
@@ -756,7 +777,10 @@ def _persist_plugin_yaml(**fields: Any) -> str:
 
 def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     """Resolve workspace from args (explicit override) or config (fallback)."""
-    explicit = (args.get("workspace") or "").strip()
+    explicit = args.get("workspace", "")
+    if not isinstance(explicit, str):
+        return "", _err("'workspace' must be a string")
+    explicit = explicit.strip()
     if explicit:
         return explicit, None
     return _require_workspace()
@@ -764,7 +788,10 @@ def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
 
 def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-checkpoint tool call."""
-    snapshot_id = (args.get("id") or "").strip()
+    snapshot_id = args.get("id", "")
+    if not isinstance(snapshot_id, str):
+        return _err("'id' must be a string")
+    snapshot_id = snapshot_id.strip()
     if not snapshot_id:
         return _err("'id' is required")
 
@@ -785,7 +812,7 @@ def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
         *checkpoint_message_args(message),
     ]
     success, output = _run_ws_ckpt_cmd(cmd)
-    return _ok(output) if success else _err(output)
+    return _ok(output) if success else _err(map_error_to_message(output))
 
 
 def handle_ws_ckpt_rollback(
@@ -892,7 +919,7 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
         cmd.extend(cli_option_args("--cursor", args["cursor"]))
     success, output = _run_ws_ckpt_cmd(cmd)
     if not success:
-        return _err(output)
+        return _err(map_error_to_message(output))
     if not paged:
         return _ok(output)
 
@@ -954,7 +981,7 @@ def handle_ws_ckpt_delete(args: Dict[str, Any], **_kwargs) -> str:
         "--force",
     ]
     success, output = _run_ws_ckpt_cmd(cmd)
-    return _ok(output) if success else _err(output)
+    return _ok(output) if success else _err(map_error_to_message(output))
 
 
 def handle_ws_ckpt_status(args: Dict[str, Any], **_kwargs) -> str:
@@ -964,7 +991,7 @@ def handle_ws_ckpt_status(args: Dict[str, Any], **_kwargs) -> str:
         return ws_err
     cmd = ["ws-ckpt", "status", *cli_option_args("-w", workspace), "--format", "table"]
     success, output = _run_ws_ckpt_cmd(cmd)
-    return _ok(output) if success else _err(output)
+    return _ok(output) if success else _err(map_error_to_message(output))
 
 
 # ---------------------------------------------------------------------------

@@ -30,6 +30,7 @@ Exit codes:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -40,7 +41,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 _DEFAULT_OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
 
@@ -208,8 +211,52 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
 _MOCK_PROC_RE = re.compile(r"mock_services[/\\][\w-]+[/\\]server\.py")
 
 
-def _load_config(resolved_config: Path) -> tuple[dict | None, str | None]:
-    """Load openclaw.json as a dict; returns ``(None, None)`` if absent or ``(None, err)`` if invalid."""
+def _load_json_noting_numbers(stream: Any, number_problems: list[str]) -> Any:
+    """Parse JSON, noting each number that would change when written back.
+
+    A read-only check does not need exact numbers, so they never fail the load.
+    The rule is the one in ``configure_openclaw.py``; both scripts run
+    standalone. The notes do not repeat the number.
+    """
+
+    def parse_float(token: str) -> float:
+        value = float(token)
+        try:
+            # Compare values, not text: 1.10 and 1e2 may be reformatted safely.
+            exact = math.isfinite(value) and Decimal(token) == Decimal(json.dumps(value))
+        except InvalidOperation:
+            exact = False
+        if not exact:
+            number_problems.append(
+                "it contains a number that cannot be rewritten without changing its value"
+            )
+        return value
+
+    def parse_int(token: str) -> int | float:
+        try:
+            return int(token)
+        except ValueError:  # beyond Python's limit on integer digits
+            number_problems.append("it contains an integer that is too long to rewrite")
+            return float(token)
+
+    def parse_constant(token: str) -> float:
+        number_problems.append(
+            "it contains NaN or Infinity, which standard JSON does not allow"
+        )
+        return float(token)
+
+    return json.load(
+        stream, parse_float=parse_float, parse_int=parse_int, parse_constant=parse_constant
+    )
+
+
+def _load_config(
+    resolved_config: Path, number_problems: list[str] | None = None
+) -> tuple[dict | None, str | None]:
+    """Load openclaw.json as a dict; returns ``(None, None)`` if absent or ``(None, err)`` if invalid.
+
+    Numbers that a rewrite would change are added to *number_problems*.
+    """
     try:
         is_symlink, exists = resolved_config.is_symlink(), resolved_config.exists()
     except OSError as exc:
@@ -222,7 +269,9 @@ def _load_config(resolved_config: Path) -> tuple[dict | None, str | None]:
         return None, f"config path is a directory: {resolved_config}"
     try:
         with open(resolved_config, encoding="utf-8") as f:
-            config = json.load(f)
+            config = _load_json_noting_numbers(
+                f, [] if number_problems is None else number_problems
+            )
     except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
         kind = (
             "not valid UTF-8" if isinstance(exc, UnicodeDecodeError)
@@ -370,7 +419,9 @@ def check_docker_containers() -> list[str]:
         return [f"docker container ls failed: {exc}"]
 
     if result.returncode != 0:
-        return []
+        detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+        detail = detail.splitlines()[-1][:300] if detail else f"exit code {result.returncode}"
+        return [f"docker container ls failed (status {result.returncode}): {detail}"]
 
     containers = []
     for line in (result.stdout or "").strip().splitlines():
@@ -546,7 +597,12 @@ def _fix_docker_containers() -> list[str]:
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return removed
 
-    if result.returncode != 0 or not (result.stdout or "").strip():
+    if result.returncode != 0:
+        detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+        detail = detail.splitlines()[-1][:300] if detail else f"exit code {result.returncode}"
+        print(f"  ⚠️  docker container ls failed (status {result.returncode}): {detail}")
+        return removed
+    if not (result.stdout or "").strip():
         return removed
 
     seen: set[str] = set()
@@ -690,31 +746,25 @@ def fix_env(config_path: str | Path | None = None) -> bool:
     actions: list[str] = []
     resolved_config = resolve_openclaw_config_path(config_path)
 
-    config, config_error = _load_config(resolved_config)
+    number_problems: list[str] = []
+    config, config_error = _load_config(resolved_config, number_problems)
     if config_error is not None:
         print(f"  ⚠️  {config_error}, skipping config cleanup")
     elif config is None:
         print(f"  Config not found: {resolved_config}, skipping config cleanup")
     else:
-        # Remove claweval- agents from config (in-place mutation)
-        removed_agents = _fix_agents(config)
-        for aid in removed_agents:
-            actions.append(f"deleted agent: {aid}")
-
-        # Remove claw-eval- MCP servers from config
-        removed_servers = _fix_mcp_servers(config)
-        for key in removed_servers:
-            actions.append(f"removed mcp.server: {key}")
-
-        # Fix tools config
-        fixed_tools = _fix_tools(config)
-        for fix in fixed_tools:
-            actions.append(f"fixed {fix}")
+        # These change only the loaded copy until the config is written.
+        config_actions = [f"deleted agent: {aid}" for aid in _fix_agents(config)]
+        config_actions += [f"removed mcp.server: {key}" for key in _fix_mcp_servers(config)]
+        config_actions += [f"fixed {fix}" for fix in _fix_tools(config)]
 
         # Write back if config changed
-        if removed_agents or removed_servers or fixed_tools:
+        if config_actions:
             try:
+                if number_problems:
+                    raise ValueError(number_problems[0])
                 atomic_write_config(resolved_config, config)
+                actions += config_actions
                 actions.append(f"wrote updated config: {resolved_config}")
             except (OSError, ValueError) as exc:
                 print(f"  ⚠️  Failed to write config {resolved_config}: {exc}")

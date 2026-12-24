@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import tempfile
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,7 +36,38 @@ TIMEOUT = 420  # 爬取超时时间（秒）；必须大于 crawl_docs 自身最
 # （13 页 × (30 秒请求超时 + 0.5 秒间隔) ≈ 396 秒），否则慢网络下每轮都被杀掉
 
 # 目录常量
-USER_CACHE_DIR = Path(os.path.abspath(Path.home())) / ".cache" / "anolisa"
+def _resolve_user_home() -> Path:
+    """Anchor HOME once so the parent and its cwd-shifted children agree.
+
+    An empty HOME resolved against the parent's working directory while the
+    child (spawned with cwd=SCRIPT_DIR) resolved it against the script
+    directory; the passwd entry keeps both processes on one cache root.
+    """
+    raw = os.environ.get("HOME", "")
+    if raw and os.path.isabs(raw):
+        return Path(raw)
+    if raw:
+        # Relative HOME: anchor it once here and pass the absolute value on.
+        return Path(os.path.abspath(raw))
+    try:
+        import pwd
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError, OSError):
+        pw_dir = ""
+    if isinstance(pw_dir, str) and os.path.isabs(pw_dir) and pw_dir.strip(os.sep):
+        return Path(pw_dir)
+    try:
+        expanded = os.path.expanduser("~")
+    except OSError:
+        expanded = ""
+    if os.path.isabs(expanded) and expanded.strip(os.sep):
+        return Path(expanded)
+    # No usable home to anchor to: never fall back to the caller's cwd.
+    uid = getattr(os, "getuid", lambda: 0)()
+    return Path(tempfile.gettempdir()) / f"anolisa-guide-{uid}"
+
+
+USER_CACHE_DIR = _resolve_user_home() / ".cache" / "anolisa"
 CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
 VENV_DIR = USER_CACHE_DIR / ".venv"
 
@@ -45,15 +77,13 @@ def _abspath_path(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
 
 
-ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
+ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT")
 
 
 def _build_subprocess_env() -> Dict[str, str]:
-    """Copy os.environ while anchoring relative HOME and stripping Python path overrides."""
+    """Copy os.environ while anchoring relative HOME and isolating Python startup settings."""
     env = os.environ.copy()
-    raw_home = env.get("HOME")
-    if raw_home and not os.path.isabs(raw_home):
-        env["HOME"] = os.path.abspath(raw_home)
+    env["HOME"] = os.fspath(_resolve_user_home())
     for key in ISOLATED_PYTHON_ENV_VARS:
         env.pop(key, None)
     return env
@@ -86,11 +116,20 @@ def get_crawl_time(filepath: Path) -> datetime | None:
     try:
         header_lines: list[str] = []
         with filepath.open("r", encoding="utf-8") as handle:
-            for _ in range(10):
+            for line_index in range(10):
                 line = handle.readline(4096)
                 if not line:
                     break
                 header_lines.append(line.rstrip("\r\n"))
+                # Discard any remainder of an overlong line so the next
+                # iteration starts on the next physical line without
+                # buffering arbitrarily large lines in memory.
+                if line_index < 9:
+                    chunk = line
+                    while not chunk.endswith("\n"):
+                        chunk = handle.readline(4096)
+                        if not chunk:
+                            break
         if header_lines:
             header_lines[0] = header_lines[0].lstrip("\ufeff")
         for line in header_lines:
@@ -130,6 +169,15 @@ def _format_crawl_time(stamp: datetime, fmt: str) -> str:
         return stamp.strftime(fmt) + " UTC"
 
 
+def _list_markdown(directory: Path) -> tuple[list[Path], Optional[OSError]]:
+    """List *.md entries; pathlib.glob() silently swallows PermissionError."""
+    try:
+        with os.scandir(directory) as scan:
+            return [Path(entry.path) for entry in scan if entry.name.endswith(".md")], None
+    except OSError as exc:
+        return [], exc
+
+
 def check_freshness(directory: Path) -> tuple[bool | None, str]:
     """检查目录中文档的时效性"""
     try:
@@ -140,7 +188,11 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
         if not directory.is_dir():
             return None, "路径不是目录"
 
-        entries = list(directory.glob("*.md"))
+        entries, list_err = _list_markdown(directory)
+        if list_err is not None:
+            # glob() swallows PermissionError, which made an unreadable cache
+            # look like an empty one and started a venv build instead.
+            return None, f"无法访问目录（{list_err}）"
         if any(entry.is_symlink() for entry in entries):
             return None, "存在符号链接文档"
 
@@ -155,7 +207,15 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
 
     newest_time = None
     valid_count = 0
+    unreadable_files: list[str] = []
     for md_file in md_files:
+        try:
+            with md_file.open("r", encoding="utf-8") as handle:
+                while handle.read(65536):
+                    pass
+        except (OSError, UnicodeDecodeError):
+            unreadable_files.append(md_file.name)
+            continue
         crawl_time = get_crawl_time(md_file)
         if crawl_time is None:
             continue
@@ -166,11 +226,19 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
         if newest_time is None or crawl_time > newest_time:
             newest_time = crawl_time
 
-    if newest_time is None:
-        return None, "无法解析时间戳"
-
     if valid_count < 13:
+        if unreadable_files:
+            names = ", ".join(sorted(unreadable_files))
+            if newest_time is None:
+                return None, f"无法读取或解码文档：{names}（有效时间戳 {valid_count}/13）"
+            return None, f"文档不完整（有效时间戳 {valid_count}/13；无法读取：{names}）"
+        if newest_time is None:
+            return None, "无法解析时间戳"
         return None, f"文档不完整（有效时间戳 {valid_count}/13）"
+
+    if unreadable_files:
+        names = ", ".join(sorted(unreadable_files))
+        return None, f"文档无法读取或非 UTF-8（{names}）"
 
     if newest_time < threshold:
         days_old = (now - newest_time).days
@@ -386,6 +454,16 @@ def run_crawl(output_dir: Path) -> bool:
         if lock_fd is None:
             print(f"[跳过] 文档缓存正被其他进程更新，等待超时: {output_dir}")
             return False
+        if 0 <= lock_fd <= 2:
+            # A closed stdio descriptor lets os.open() hand out fd 0/1/2. The
+            # crawler would then get a directory as stdin, or capture_output()
+            # would replace the lock fd with a pipe so the child could not see
+            # the inherited lock and would block on it until timeout.
+            import fcntl
+
+            new_fd = fcntl.fcntl(lock_fd, fcntl.F_DUPFD, 3)
+            os.close(lock_fd)
+            lock_fd = new_fd
         if waited:
             fresh, msg = check_freshness(output_dir)
             if fresh:
@@ -517,17 +595,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif has_non_dir:
         print(f"[失败] 缓存路径不是目录: {CACHE_DIR}")
     elif cache_is_dir:
-        fresh, msg = check_freshness(CACHE_DIR)
-        
-        if fresh:
-            # 缓存文档新鲜，使用缓存
-            print(f"[使用缓存] {msg}")
-            print(CACHE_DIR)
-            return 0
-        
-        # 缓存过期，更新缓存
-        print(f"[缓存过期] {msg}")
-        cache_ready = True
+        _, cache_read_err = _list_markdown(CACHE_DIR)
+        if cache_read_err is not None:
+            # A directory this process cannot list is not an empty cache:
+            # report it and fall back instead of rebuilding the venv first.
+            print(f"[警告] 无法读取缓存目录: {CACHE_DIR} ({cache_read_err})")
+        else:
+            fresh, msg = check_freshness(CACHE_DIR)
+
+            if fresh:
+                # 缓存文档新鲜，使用缓存
+                print(f"[使用缓存] {msg}")
+                print(CACHE_DIR)
+                return 0
+
+            # 缓存过期，更新缓存
+            print(f"[缓存过期] {msg}")
+            cache_ready = True
     else:
         # 3. 需要创建缓存并更新
         print("[创建缓存] 正在准备文档...")

@@ -33,6 +33,7 @@ from swe_runner.cli_commands import (
 )
 from swe_runner.evaluation import PredictionInputError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
+from swe_runner.run.io.output_store import ResultScanError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
 
 app = typer.Typer(
@@ -159,6 +160,9 @@ def run(
             retry_failed=retry_failed,
             verbose=verbose,
         )
+    except ResultScanError as e:
+        console.print(f"Error: {e}", style="red", markup=False)
+        raise typer.Exit(code=1) from None
     except (CommandUsageError, DuplicateInstanceError) as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
@@ -278,12 +282,13 @@ def analyze_traces(
     console.print(f"[green]Per-trace CSV dir:[/green] {result.detail_dir}")
     console.print(f"[green]Per-case summary CSV:[/green] {result.summary_csv}")
     console.print(f"[green]Trace metrics CSV:[/green] {result.trace_metrics_csv}")
+    console.print(f"[green]Per-model summary CSV:[/green] {result.model_summary_csv}")
 
 
 def _write_token_report(output: Path, report: dict[str, Any]) -> None:
     """Publish a complete report without replacing any input transcript."""
     # Follow an existing report symlink just as the original writer did.
-    destination = output.resolve()
+    destination = output.expanduser().resolve()
     previous_mode = None
     if destination.exists():
         if not destination.is_file():
@@ -323,19 +328,22 @@ def token_report(
     Exits non-zero when an instance's per-turn sum disagrees with the aggregate the
     agent recorded for the same session: the numbers stay in the report so the
     disagreement can be inspected, but they must not pass as corroborated.
-    If a store contains billed turns from multiple sessions, the command exits
-    non-zero before writing a report. Output must be a regular file distinct
-    from every input store. Failed writes leave the previous report intact.
+    If a store contains billed turns from multiple sessions or two profiles
+    refer to the same SQLite store, the command exits non-zero before writing
+    a report. Output must be a regular file distinct from every input store.
+    Failed writes leave the previous report intact.
     """
+    expanded_profiles_dir = profiles_dir.expanduser()
+    expanded_output = output.expanduser()
     try:
-        report = build_usage_report(arm=arm, profiles_root=profiles_dir)
-        _write_token_report(output, report)
+        report = build_usage_report(arm=arm, profiles_root=expanded_profiles_dir)
+        _write_token_report(expanded_output, report)
     except (SqliteUsageError, OSError) as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
 
     totals = report["totals"]
-    console.print(f"[green]Token report:[/green] {output}")
+    console.print(f"[green]Token report:[/green] {expanded_output}")
     console.print(
         f"instances={totals['instances']} requests={totals['requests']} prompt_tokens={totals['prompt_tokens']}"
     )

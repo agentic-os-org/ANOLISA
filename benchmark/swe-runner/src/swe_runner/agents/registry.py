@@ -94,6 +94,20 @@ _ADAPTER_MODULES: dict[str, str] = {
 
 _LOADED_AGENT_MODULES: set[str] = set()
 
+TOKENLESS_RUN_OPTION = "tokenless"
+HEADROOM_RUN_OPTION = "headroom"
+BASE_CONFIG_RUN_OPTION = "base_config"
+TEMPERATURE_RUN_OPTION = "temperature"
+SEED_RUN_OPTION = "seed"
+
+AGENT_RUN_OPTION_FLAGS: dict[str, str] = {
+    TOKENLESS_RUN_OPTION: "--tokenless",
+    HEADROOM_RUN_OPTION: "--headroom",
+    BASE_CONFIG_RUN_OPTION: "--base-config",
+    TEMPERATURE_RUN_OPTION: "--temperature",
+    SEED_RUN_OPTION: "--seed",
+}
+
 
 def register_agent_descriptor(descriptor: AgentDescriptor) -> None:
     """Register all declared capabilities for one agent."""
@@ -118,6 +132,17 @@ def register_agent(name: str, adapter_cls: type[AgentAdapter]) -> None:
     )
 
 
+def is_known_agent(name: str) -> bool:
+    """Return whether *name* identifies a built-in or registered runnable agent."""
+    return name in ADAPTER_REGISTRY or name in _ADAPTER_MODULES
+
+
+def format_unknown_agent_error(name: str) -> str:
+    """Format a consistent error message for an unrecognized agent name."""
+    available = ", ".join(sorted({*_ADAPTER_MODULES.keys(), *ADAPTER_REGISTRY.keys()})) or "(none)"
+    return f"Unknown agent '{name}'. Available agents: {available}"
+
+
 def get_agent(name: str, **kwargs: Any) -> AgentAdapter:
     """Get an external agent adapter instance by CLI name."""
     if name not in ADAPTER_REGISTRY:
@@ -129,8 +154,7 @@ def get_agent(name: str, **kwargs: Any) -> AgentAdapter:
         _sync_adapter_registry_from_descriptor(name)
 
     if name not in ADAPTER_REGISTRY:
-        available = ", ".join(sorted({*_ADAPTER_MODULES.keys(), *ADAPTER_REGISTRY.keys()})) or "(none)"
-        raise KeyError(f"Unknown agent '{name}'. Available agents: {available}")
+        raise KeyError(format_unknown_agent_error(name))
     return ADAPTER_REGISTRY[name](**kwargs)
 
 
@@ -149,6 +173,53 @@ def agent_supports_run_option(agent_name: str, option_name: str) -> bool:
     """Return whether an agent declares support for a named run option."""
     descriptor = get_agent_descriptor(agent_name)
     return descriptor is not None and option_name in descriptor.supported_run_options
+
+
+def requested_agent_run_options(
+    *,
+    tokenless: bool = False,
+    headroom: bool = False,
+    base_config: object | None = None,
+    temperature: object | None = None,
+    seed: object | None = None,
+) -> tuple[str, ...]:
+    """Return agent-specific run option names explicitly requested by a caller."""
+    requested: list[str] = []
+    if tokenless:
+        requested.append(TOKENLESS_RUN_OPTION)
+    if headroom:
+        requested.append(HEADROOM_RUN_OPTION)
+    if base_config is not None:
+        requested.append(BASE_CONFIG_RUN_OPTION)
+    if temperature is not None:
+        requested.append(TEMPERATURE_RUN_OPTION)
+    if seed is not None:
+        requested.append(SEED_RUN_OPTION)
+    return tuple(requested)
+
+
+def format_unsupported_run_option_error(agent_name: str, option_name: str) -> str:
+    """Format a consistent error message for an unsupported agent run option."""
+    flag = AGENT_RUN_OPTION_FLAGS.get(option_name, f"--{option_name.replace('_', '-')}")
+    return f"{flag} is not supported by agent '{agent_name}'"
+
+
+def validate_agent_run_options(agent_name: str, requested_options: Iterable[str]) -> None:
+    """Validate that *agent_name* is known and declares support for every requested run option.
+
+    Raises:
+        KeyError: if *agent_name* is not a known runnable agent.
+        ValueError: if *agent_name* does not declare support for a requested run option.
+    """
+    descriptor = get_agent_descriptor(agent_name)
+    _sync_adapter_registry_from_descriptor(agent_name)
+    if not is_known_agent(agent_name):
+        raise KeyError(format_unknown_agent_error(agent_name))
+
+    supported_options = descriptor.supported_run_options if descriptor is not None else ()
+    for option_name in _dedupe(requested_options):
+        if option_name not in supported_options:
+            raise ValueError(format_unsupported_run_option_error(agent_name, option_name))
 
 
 def iter_required_binaries(agent_name: str) -> tuple[str, ...]:

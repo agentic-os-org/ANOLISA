@@ -186,7 +186,7 @@ async fn run(
     let mapping_path = std::path::Path::new("/etc/agent-sec/agent-types.json");
     let agent_types = agent_types::load(mapping_path).map_err(|error| {
         let reason = format!(
-            "automatic deployment paused: {}: {error}",
+            "automatic process policy deployment paused: {}: {error}",
             mapping_path.display()
         );
         telemetry.report(&reason);
@@ -358,7 +358,11 @@ async fn run(
             let queue = policy_runtime.enqueuer();
             move || queue.request_scope_cleanup()
         });
-    if let Err(error) = pap.recover_scopes() {
+    let initializing = pap.clone();
+    let recovered = tokio::task::spawn_blocking(move || initializing.recover_scopes())
+        .await
+        .unwrap_or(Err(asc_pap::PapError::Unavailable));
+    if let Err(error) = recovered {
         report_error(telemetry, &error);
         let stop = tokio::time::Instant::now() + RUNTIME_DRAIN_BUDGET;
         drain_runtimes(skill_worker, discovery_registry, policy_runtime, stop).await;
@@ -849,7 +853,10 @@ mod tests {
             })
             .unwrap();
         let receipt = repository
-            .sync_scope_instances(&binding.scope.scope_id, &[binding.scope.process])
+            .sync_scope_instances(
+                &binding.scope.scope_id,
+                &[binding.scope.instance.process().unwrap().clone()],
+            )
             .unwrap()
             .remove(0);
         repository

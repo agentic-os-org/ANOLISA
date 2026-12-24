@@ -77,6 +77,15 @@ def _load_yaml_simple(path: Path) -> dict:
                 if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
                     if value[0] == "'":
                         value = value[1:-1].replace("''", "'")
+                    elif "\\" in value and key in ("task_id", "task_name", "difficulty", "category"):
+                        # Decode JSON-compatible YAML escapes without requiring PyYAML.
+                        try:
+                            decoded = json.loads(value)
+                            decoded.encode("utf-8")
+                        except (json.JSONDecodeError, UnicodeEncodeError):
+                            value = value[1:-1]
+                        else:
+                            value = decoded
                     else:
                         value = value[1:-1]
                 result[key] = value
@@ -125,7 +134,7 @@ def scan_tasks(prefix_filter: str | None = None,
         if not d.is_dir():
             continue
         task_yaml = d / "task.yaml"
-        if not task_yaml.exists():
+        if not task_yaml.is_file():
             continue
 
         meta = _load_yaml_simple(task_yaml)
@@ -225,6 +234,12 @@ def main() -> None:
         print(json.dumps(tasks, ensure_ascii=False, indent=2))
         return
     if args.format == "names":
+        # Batch reads one stripped name per line. Validate the entire selection
+        # before emitting anything that could select a different set of tasks.
+        for task in tasks:
+            name = task["directory_name"]
+            if name != name.strip() or "\r" in name or "\n" in name:
+                parser.error(f"cannot represent directory {name!r} in --tasks-file")
         for task in tasks:
             print(task["directory_name"])
         return

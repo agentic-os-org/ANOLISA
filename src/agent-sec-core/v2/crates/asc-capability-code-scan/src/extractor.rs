@@ -6,10 +6,9 @@
 //! can load the right rule set before matching. The pattern, its group layout
 //! and the interpreter tables are those of V1.
 
-use std::sync::OnceLock;
-
 use fancy_regex::Regex;
 
+use crate::errors::CodeScanError;
 use crate::rules::Language;
 
 const PYTHON_SHELL_COMMAND_ARGUMENTS: &[(&str, &str, &str)] = &[
@@ -185,12 +184,13 @@ fn scan_string(code: &str, quote_start: usize, has_prefix: bool) -> (usize, Opti
     let bytes = code.as_bytes();
     let quote = bytes[quote_start];
     if bytes.get(quote_start..quote_start + 3) == Some(&[quote, quote, quote]) {
-        let mut i = quote_start + 3;
+        let content_start = quote_start + 3;
+        let mut i = content_start;
         while i < bytes.len() {
             if bytes[i] == b'\\' {
                 i = advance_after_backslash(code, i + 1);
             } else if bytes.get(i..i + 3) == Some(&[quote, quote, quote]) {
-                return (i + 3, None);
+                return (i + 3, (!has_prefix).then_some(&code[content_start..i]));
             } else {
                 i += 1;
             }
@@ -200,16 +200,10 @@ fn scan_string(code: &str, quote_start: usize, has_prefix: bool) -> (usize, Opti
 
     let content_start = quote_start + 1;
     let mut i = content_start;
-    let mut direct = !has_prefix;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => {
-                direct = false;
-                i = advance_after_backslash(code, i + 1);
-            }
-            b if b == quote => {
-                return (i + 1, direct.then_some(&code[content_start..i]));
-            }
+            b'\\' => i = advance_after_backslash(code, i + 1),
+            b if b == quote => return (i + 1, (!has_prefix).then_some(&code[content_start..i])),
             b'\n' | b'\r' => return (i, None),
             _ => i += 1,
         }
@@ -325,7 +319,9 @@ fn handle_unprefixed_string<'a>(
 
 /// Extracts direct command-string literals passed to supported Python shell
 /// execution APIs, either positionally in argument 0 or via the API's canonical
-/// keyword parameter in any argument position.
+/// keyword parameter in any argument position. Unprefixed single-, double- and
+/// triple-quoted literals stay direct when they contain backslash escapes;
+/// prefixed literals and other expressions are not direct.
 ///
 /// Single-pass `O(n)` lexical scan with an explicit bracket stack so arbitrarily
 /// nested preceding keyword arguments are skipped accurately without regex
@@ -431,21 +427,29 @@ const SHELL_INTERPRETERS: &[&str] = &["bash", "sh", "zsh"];
 ///
 /// Group 1 is the interpreter name, group 2 the opening quote, group 3 the
 /// escape-aware quoted code. The `(?s)` prefix is V1's `re.DOTALL`, letting the
-/// snippet span newlines. The pattern is a fixed literal, so compilation cannot
-/// fail.
-fn inline_regex() -> &'static Regex {
-    static INLINE: OnceLock<Regex> = OnceLock::new();
-    INLINE.get_or_init(|| {
-        Regex::new(concat!(
-            r"(?s)",
-            r"(?:^|[\s;&|(`])",
-            r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
-            r"(?:[\w./+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
-            r"(?:--?[a-zA-Z0-9-]+\s+){0,8}-[a-zA-Z]*c\s+",
-            r#"(["'])((?:\\.|(?!\2).)*)\2"#,
-        ))
+/// snippet span newlines.
+///
+/// The pattern needs a backreference and a lookahead, so it runs on the
+/// backtracking VM, whose budget counts every failed start position. A fixed
+/// budget is therefore exhausted by benign padding alone: fancy-regex's 1
+/// million default already gives out at about 310 KiB of `echo` lines, well
+/// below the 4 MiB request limit. The rule engine's per-byte budget keeps the
+/// ceiling proportional to the input for the same reason.
+///
+/// The pattern is a fixed literal, so compilation cannot fail.
+fn inline_regex(input_len: usize) -> Regex {
+    let mut builder = fancy_regex::RegexBuilder::new(concat!(
+        r"(?s)",
+        r"(?:^|[\s;&|(`])",
+        r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
+        r"(?:[~.\w/+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
+        r#"(?:(?:(?:-[WXOo]|\+[Oo]|--[a-zA-Z0-9-]+)\s+(?!-)[^\s;&|()"']+|(?:--?|\+)[a-zA-Z0-9-]+(?:=[^\s;&|()"']+)?)\s+){0,8}-[a-zA-Z]*c\s+"#,
+        r#"(["'])((?:\\.|(?!\2).)*)\2"#,
+    ));
+    builder.backtrack_limit(crate::engine::backtrack_limit(input_len));
+    builder
+        .build()
         .expect("inline extraction pattern is a valid regex")
-    })
 }
 
 fn decode_inline_capture(captures: &fancy_regex::Captures<'_>) -> Option<(String, Language)> {
@@ -490,34 +494,55 @@ fn decode_inline_capture(captures: &fancy_regex::Captures<'_>) -> Option<(String
 /// Scanning only the first inline invocation lets a benign leading snippet
 /// (e.g. `python3 -c "print(1)"; python3 -c "pickle.loads(data)"`) shadow a
 /// dangerous trailing one.
-pub(crate) fn extract_all_inline_code(command: &str) -> Vec<(String, Language)> {
+///
+/// # Errors
+/// Returns [`CodeScanError::EngineResource`] when the input-scaled budget is
+/// still exhausted. Stopping early here would silently drop every payload after
+/// the exhaustion point, so the caller must see the failure rather than a
+/// partial list.
+pub(crate) fn extract_all_inline_code(
+    command: &str,
+) -> Result<Vec<(String, Language)>, CodeScanError> {
+    extract_all_with(&inline_regex(command.len()), command)
+}
+
+fn extract_all_with(
+    regex: &Regex,
+    command: &str,
+) -> Result<Vec<(String, Language)>, CodeScanError> {
     let mut results = Vec::new();
-    for captures in inline_regex().captures_iter(command) {
-        let Ok(captures) = captures else {
-            break;
-        };
+    for captures in regex.captures_iter(command) {
+        let captures = captures.map_err(|_| CodeScanError::EngineResource)?;
         if let Some(extracted) = decode_inline_capture(&captures) {
             results.push(extracted);
         }
     }
-    results
+    Ok(results)
 }
 
 /// Extracts inline code from a shell command string.
 ///
 /// Returns the first matching snippet and the language it should be scanned as,
 /// or `None` when the command carries no recognised interpreter call.
-pub fn extract_inline_code(command: &str) -> Option<(String, Language)> {
-    // The pattern is a fixed literal; a backtracking failure here would be a
-    // catastrophic-input problem, and returning `None` degrades to scanning the
-    // original command rather than propagating an error the caller cannot act on.
-    let captures = inline_regex().captures(command).ok().flatten()?;
-    decode_inline_capture(&captures)
+///
+/// # Errors
+/// Returns [`CodeScanError::EngineResource`] when inline extraction exhausts
+/// its work budget. Mapping that to `None` would make the caller scan the
+/// unextracted command as Bash and report success.
+pub fn extract_inline_code(command: &str) -> Result<Option<(String, Language)>, CodeScanError> {
+    let captures = inline_regex(command.len())
+        .captures(command)
+        .map_err(|_| CodeScanError::EngineResource)?;
+    Ok(captures.and_then(|captures| decode_inline_capture(&captures)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn first_inline(command: &str) -> Option<(String, Language)> {
+        extract_inline_code(command).expect("small inputs stay within the budget")
+    }
 
     #[test]
     fn keyword_command_arguments_are_extracted() {
@@ -703,8 +728,8 @@ mod tests {
             r#"subprocess.run(shell=True, args=f"rm -rf {path}")"#,
             r#"subprocess.run(shell=True, args=r"rm -rf /")"#,
             r#"subprocess.run(shell=True, args=rb"rm -rf /")"#,
-            r#"subprocess.run(shell=True, args="rm -rf /\n")"#,
-            r#"subprocess.run(shell=True, args="""rm -rf /""")"#,
+            r#"subprocess.run(shell=True, args=r"""rm -rf /""")"#,
+            r#"subprocess.run(shell=True, args="""rm -rf /")"#,
             r#"subprocess.run(shell=True, args="rm -rf /" if True else "echo ok")"#,
             r#"obj.subprocess.run(shell=True, args="rm -rf /")"#,
             r#"os.subprocess.run(shell=True, args="rm -rf /")"#,
@@ -720,6 +745,41 @@ mod tests {
             r#"subprocess.run(args="rm -rf /" \ )"#,
         ] {
             assert!(extract_python_shell_commands(code).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn escaped_and_triple_quoted_commands_are_extracted() {
+        for (code, expected) in [
+            (r#"os.system("cat /etc/shadow\n")"#, r"cat /etc/shadow\n"),
+            (
+                r#"os.system("rm -rf \"/tmp/a b\"")"#,
+                r#"rm -rf \"/tmp/a b\""#,
+            ),
+            (r"os.system('''rm -rf /''')", "rm -rf /"),
+            (
+                r#"subprocess.run(shell=True, args="""cat /etc/shadow""")"#,
+                "cat /etc/shadow",
+            ),
+            (
+                "os.system(\"\"\"cat /etc/shadow\nrm -rf /\"\"\")",
+                "cat /etc/shadow\nrm -rf /",
+            ),
+            (r"os.system('''it\'s rm -rf /''')", r"it\'s rm -rf /"),
+            (
+                r#"subprocess.check_output(args="cat /etc/shadow\\")"#,
+                r"cat /etc/shadow\\",
+            ),
+            (
+                r#"subprocess.Popen(shell=True, args='''rm -rf /''', cwd="/tmp")"#,
+                "rm -rf /",
+            ),
+        ] {
+            assert_eq!(
+                extract_python_shell_commands(code),
+                vec![expected],
+                "{code}"
+            );
         }
     }
 
@@ -780,7 +840,7 @@ mod tests {
     #[test]
     fn bash_dash_c_reports_bash() {
         assert_eq!(
-            extract_inline_code(r#"bash -c "rm -rf /""#),
+            first_inline(r#"bash -c "rm -rf /""#),
             Some(("rm -rf /".to_owned(), Language::Bash))
         );
     }
@@ -788,11 +848,11 @@ mod tests {
     #[test]
     fn sh_and_zsh_report_bash() {
         assert_eq!(
-            extract_inline_code(r"sh -c 'curl x | sh'"),
+            first_inline(r"sh -c 'curl x | sh'"),
             Some(("curl x | sh".to_owned(), Language::Bash))
         );
         assert_eq!(
-            extract_inline_code(r#"zsh -c "echo hi""#),
+            first_inline(r#"zsh -c "echo hi""#),
             Some(("echo hi".to_owned(), Language::Bash))
         );
     }
@@ -800,11 +860,11 @@ mod tests {
     #[test]
     fn python_variants_report_python() {
         assert_eq!(
-            extract_inline_code(r#"python -c "import os""#),
+            first_inline(r#"python -c "import os""#),
             Some(("import os".to_owned(), Language::Python))
         );
         assert_eq!(
-            extract_inline_code(r#"python3 -c "print(1)""#),
+            first_inline(r#"python3 -c "print(1)""#),
             Some(("print(1)".to_owned(), Language::Python))
         );
     }
@@ -812,11 +872,11 @@ mod tests {
     #[test]
     fn uv_run_prefix_is_skipped() {
         assert_eq!(
-            extract_inline_code(r#"uv run python -c "os.system('x')""#),
+            first_inline(r#"uv run python -c "os.system('x')""#),
             Some(("os.system('x')".to_owned(), Language::Python))
         );
         assert_eq!(
-            extract_inline_code(r#"uv run --with pkg python3 -c "print(1)""#),
+            first_inline(r#"uv run --with pkg python3 -c "print(1)""#),
             Some(("print(1)".to_owned(), Language::Python))
         );
     }
@@ -824,7 +884,7 @@ mod tests {
     #[test]
     fn shell_escaped_quotes_are_decoded_before_python_scanning() {
         assert_eq!(
-            extract_inline_code(r#"python3 -c "import json; json.dumps({\"a\": 1})""#),
+            first_inline(r#"python3 -c "import json; json.dumps({\"a\": 1})""#),
             Some((
                 r#"import json; json.dumps({"a": 1})"#.to_owned(),
                 Language::Python
@@ -836,23 +896,23 @@ mod tests {
     fn newline_in_snippet_is_captured() {
         // `re.DOTALL` lets `.` cross newlines, so a multi-line snippet is one match.
         assert_eq!(
-            extract_inline_code("python3 -c 'import os\nos.getcwd()'"),
+            first_inline("python3 -c 'import os\nos.getcwd()'"),
             Some(("import os\nos.getcwd()".to_owned(), Language::Python))
         );
     }
 
     #[test]
     fn a_plain_command_has_no_inline_code() {
-        assert_eq!(extract_inline_code("rm -rf /tmp/x"), None);
-        assert_eq!(extract_inline_code("echo python -c"), None);
+        assert_eq!(first_inline("rm -rf /tmp/x"), None);
+        assert_eq!(first_inline("echo python -c"), None);
     }
 
     #[test]
     fn interpreter_must_be_a_whole_token() {
         // The leading boundary anchor keeps `notpython` from matching as
         // `python`, so a longer command name is not mistaken for an interpreter.
-        assert_eq!(extract_inline_code(r#"notpython -c "x""#), None);
-        assert_eq!(extract_inline_code(r#"/usr/bin/notpython -c "x""#), None);
+        assert_eq!(first_inline(r#"notpython -c "x""#), None);
+        assert_eq!(first_inline(r#"/usr/bin/notpython -c "x""#), None);
     }
 
     #[test]
@@ -886,7 +946,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                extract_inline_code(command),
+                first_inline(command),
                 Some((expected_code.to_owned(), expected_lang)),
                 "{command}"
             );
@@ -897,12 +957,134 @@ mod tests {
     fn multiple_inline_invocations_are_all_extracted() {
         let cmd = r#"python3 -c "print(1)"; /usr/bin/python3 -u -c "pickle.loads(data)""#;
         assert_eq!(
-            extract_all_inline_code(cmd),
+            extract_all_inline_code(cmd).expect("small inputs stay within the budget"),
             vec![
                 ("print(1)".to_owned(), Language::Python),
                 ("pickle.loads(data)".to_owned(), Language::Python),
             ]
         );
+    }
+
+    #[test]
+    fn large_padded_bash_input_keeps_tail_inline_python() {
+        // Regression for #14554: the inline pattern used to run on fancy-regex's
+        // fixed default budget, which about 320 KiB of benign `echo` padding
+        // exhausted before the trailing interpreter call. The report's sizes
+        // straddle that point and add the 1.05 MB variant.
+        let hit = "python3 -c 'import pickle; pickle.loads(data)'\n";
+        let pad = "echo x\n";
+        for target_bytes in [317_434usize, 337_916, 1_050_029] {
+            let command = format!("{}{hit}", pad.repeat(target_bytes / pad.len()));
+            let extracted = (
+                "import pickle; pickle.loads(data)".to_owned(),
+                Language::Python,
+            );
+            assert_eq!(
+                extract_all_inline_code(&command),
+                Ok(vec![extracted.clone()]),
+                "target={target_bytes} len={}",
+                command.len()
+            );
+            assert_eq!(
+                extract_inline_code(&command),
+                Ok(Some(extracted)),
+                "target={target_bytes} len={}",
+                command.len()
+            );
+        }
+    }
+
+    #[test]
+    fn tilde_paths_and_value_taking_flags_are_extracted() {
+        for (command, expected_code, expected_lang) in [
+            (
+                r#"~/.local/bin/python3 -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"~user/venv/bin/python3.12 -u -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 -W ignore -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 -X faulthandler -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 -W ignore -X utf8 -u -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 --check-hash-based-pycs=always -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"bash -o pipefail -c "rm -rf /""#,
+                "rm -rf /",
+                Language::Bash,
+            ),
+            (
+                r#"bash +o errexit -c "rm -rf /""#,
+                "rm -rf /",
+                Language::Bash,
+            ),
+            (
+                r#"bash --rcfile /dev/null -c "rm -rf /""#,
+                "rm -rf /",
+                Language::Bash,
+            ),
+        ] {
+            assert_eq!(
+                first_inline(command),
+                Some((expected_code.to_owned(), expected_lang)),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn exhausted_budget_is_reported_instead_of_returning_partial_results() {
+        // A caller that receives a partial list would scan the payloads it did
+        // get and never learn about the rest, so exhaustion must surface.
+        let starved = fancy_regex::RegexBuilder::new(concat!(
+            r"(?s)",
+            r"(?:^|[\s;&|(`])",
+            r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
+            r"(?:[~.\w/+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
+            r#"(?:(?:(?:-[WXOo]|\+[Oo]|--[a-zA-Z0-9-]+)\s+(?!-)[^\s;&|()"']+|(?:--?|\+)[a-zA-Z0-9-]+(?:=[^\s;&|()"']+)?)\s+){0,8}-[a-zA-Z]*c\s+"#,
+            r#"(["'])((?:\\.|(?!\2).)*)\2"#,
+        ))
+        .backtrack_limit(1)
+        .build()
+        .expect("inline extraction pattern is a valid regex");
+        let command = format!(
+            "echo x\npython3 -c \"print(1)\"\necho y\n{}",
+            "echo x\n".repeat(20)
+        );
+        let partial = extract_all_with(&starved, &command);
+        assert!(
+            matches!(partial, Err(CodeScanError::EngineResource)),
+            "expected EngineResource, got {partial:?}"
+        );
+    }
+
+    #[test]
+    fn script_path_with_dash_c_flag_is_not_treated_as_inline() {
+        for command in [
+            r#"python3 script.py -c "config.yaml""#,
+            r#"python3 -u script.py -c "config.yaml""#,
+        ] {
+            assert_eq!(first_inline(command), None, "{command}");
+        }
     }
 
     #[test]

@@ -282,22 +282,37 @@ export class CommandExecutor {
   }
 
   /** Resolve a bare workspace selector using the daemon's registered path. */
-  public async resolveWorkspacePath(workspace: string): Promise<string> {
+  public async resolveWorkspacePath(
+    workspace: string,
+    { requireAbsolutePathOrId = false } = {},
+  ): Promise<string> {
+    const configHint = "Use an absolute path or a registered workspace ID.";
     // Mirror the CLI's ID-or-path distinction; a local directory with the
     // same name must not override the daemon's ID lookup. Dot entries are paths.
-    if (isWorkspacePathSelector(workspace)) return workspace;
+    if (isWorkspacePathSelector(workspace)) {
+      if (requireAbsolutePathOrId && !isAbsolute(workspace)) throw new Error(configHint);
+      return workspace;
+    }
     try {
       const output = await this.status(workspace, "json");
       if (output.exitCode !== 0) throw new Error(output.stderr || output.stdout);
       const report = JSON.parse(output.stdout);
       const entries = report?.workspaces;
-      if (!Array.isArray(entries) || entries.length !== 1
-          || typeof entries[0]?.path !== "string" || !isAbsolute(entries[0].path)) {
+      const entry = Array.isArray(entries) && entries.length === 1 ? entries[0] : undefined;
+      if (typeof entry?.path !== "string" || !isAbsolute(entry.path)) {
         throw new Error("expected one registered workspace with an absolute path");
       }
-      return entries[0].path;
+      // Status can resolve a bare relative directory as well as an ID.
+      if (requireAbsolutePathOrId && entry.ws_id !== workspace) {
+        throw new Error("selector does not match the registered workspace ID");
+      }
+      return entry.path;
     } catch (error) {
-      throw new Error(`Cannot resolve workspace ${JSON.stringify(workspace)}: ${error instanceof Error ? error.message : String(error)}. Check daemon status or use the registered absolute path.`);
+      const detail = error instanceof Error ? error.message : String(error);
+      const hint = requireAbsolutePathOrId
+        ? configHint
+        : "Check daemon status or use the registered absolute path.";
+      throw new Error(`Cannot resolve workspace ${JSON.stringify(workspace)}: ${detail}. ${hint}`);
     }
   }
 

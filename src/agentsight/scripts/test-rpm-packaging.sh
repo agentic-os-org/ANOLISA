@@ -104,13 +104,17 @@ for relative, key in (("build.rs", "BPF_BUILD"), ("src/lib.rs", "BPF_LIB"),
                       ("src/process_adoption.rs", "PROCESS_ADOPTION"),
                       ("src/target_identity.rs", "TARGET_IDENTITY_RUST"),
                       ("target_identity.bpf.c", "TARGET_IDENTITY_C"),
-                      ("file_read_guard.bpf.h", "FILE_READ_GUARD")):
+                      ("file_read_guard.bpf.h", "FILE_READ_GUARD"),
+                      ("process.bpf.c", "PROCESS_SOURCE"),
+                      ("pid_tree_membership.bpf.h", "PID_TREE_MEMBERSHIP"),
+                      ("src/pid_tree_policy.rs", "PID_TREE_POLICY")):
     assert git_blob((engine / relative).read_bytes()) == constants[f"ACTPLANE_STAGED_{key}_BLOB"], \
         f"stale source inventory: {relative}"
 for arch, opposite in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
     for name, variant in (("process.bpf.o", "PREBUILT_BPF"),
                           ("process-inode-only.bpf.o", "INODE_BPF"),
-                          ("target_identity.bpf.o", "TARGET_IDENTITY_BPF")):
+                          ("target_identity.bpf.o", "TARGET_IDENTITY_BPF"),
+                          ("process-pid-tree.bpf.o", "PID_TREE_BPF")):
         path = engine / "prebuilt" / arch / name
         data = path.read_bytes()
         assert git_blob(data) == constants[f"ACTPLANE_STAGED_{arch.upper()}_{variant}_BLOB"], \
@@ -153,7 +157,7 @@ for arch in ("x86_64", "aarch64", "riscv64"):
         assert not list(out.iterdir())
     else:
         assert result.returncode == 0, result.stderr
-        for name in ("process.bpf.o", "process-inode-only.bpf.o", "target_identity.bpf.o"):
+        for name in ("process.bpf.o", "process-inode-only.bpf.o", "target_identity.bpf.o", "process-pid-tree.bpf.o"):
             assert (out / name).read_bytes() == (engine / "prebuilt" / arch / name).read_bytes()
 
 fixture = tmp / "rebuild-engine"
@@ -172,7 +176,7 @@ assert output + "/process.bpf.o" in args and "process-inode-only" in args
 assert output + "/target_identity.bpf.o" in args
 root = pathlib.Path(args[args.index("-C") + 1])
 (root / output).mkdir(parents=True, exist_ok=True)
-for name in ("process.bpf.o", "process-inode-only.bpf.o", "target_identity.bpf.o"):
+for name in ("process.bpf.o", "process-inode-only.bpf.o", "target_identity.bpf.o", "process-pid-tree.bpf.o"):
     (root / output / name).write_text(arch + name)
 ''')
 (tools / "make").chmod(0o755)
@@ -187,7 +191,7 @@ for arch, bpf_arch in (("x86_64", "x86"), ("aarch64", "arm64")):
     assert result.returncode != 0 and b"copy " in result.stderr, "missing object triggered make"
     env["ACTPLANE_REBUILD_BPF"] = "1"
     subprocess.run([str(tmp / "engine-build")], env=env, check=True, capture_output=True)
-    for name in ("process.bpf.o", "process-inode-only.bpf.o", "target_identity.bpf.o"):
+    for name in ("process.bpf.o", "process-inode-only.bpf.o", "target_identity.bpf.o", "process-pid-tree.bpf.o"):
         assert (pathlib.Path(env["OUT_DIR"]) / name).read_text() == bpf_arch + name
 PY
 
@@ -277,14 +281,14 @@ constants = dict(re.findall(r'^(ACTPLANE_\w+)="([^"]+)"',
 engine = root / "crates/ebpf-ifc-engine"
 (engine / "prebuilt").mkdir(parents=True)
 for name in ("process.bpf.c", "target_identity.bpf.c", "process.h", "file_read_guard.bpf.h",
-             "taint.h", "taint_engine.bpf.h", "capability.bpf.h", "channel.bpf.h"):
+             "pid_tree_membership.bpf.h", "taint.h", "taint_engine.bpf.h", "capability.bpf.h", "channel.bpf.h"):
     (engine / name).write_text(name)
 (engine / "build.rs").write_bytes(b"staged-build")
 (engine / "src").mkdir()
 (source / "bpf/src").mkdir()
 for name in ("lib.rs", "target_identity.rs", "file_protection_generation.rs",
              "file_protection_generation_tests.rs", "file_protection_map_writer.rs",
-             "file_protection_pinned_maps.rs", "process_adoption.rs"):
+             "file_protection_pinned_maps.rs", "process_adoption.rs", "pid_tree_policy.rs"):
     (engine / "src" / name).write_bytes(f"staged-{name}".encode())
 for arch in ("x86_64", "aarch64"):
     (engine / "prebuilt" / arch).mkdir()
@@ -293,6 +297,7 @@ for arch in ("x86_64", "aarch64"):
         f"{arch}-inode-object".encode())
     (engine / "prebuilt" / arch / "target_identity.bpf.o").write_bytes(
         f"{arch}-target-identity-object".encode())
+    (engine / "prebuilt" / arch / "process-pid-tree.bpf.o").write_bytes(f"{arch}-pid-tree-object".encode())
 (source / "bpf/Cargo.toml").write_bytes(b"patched-cargo")
 (source / "bpf/target_identity.bpf.c").write_bytes(b"target_identity.bpf.c")
 (source / "bpf/src/target_identity.rs").write_bytes(b"staged-target_identity.rs")
@@ -310,7 +315,7 @@ elif command == "checkout":
     (pathlib.Path(source) / "bpf/build.rs").write_bytes(b"patched-build")
     (pathlib.Path(source) / "bpf/src/lib.rs").write_bytes(b"patched-lib")
     (pathlib.Path(source) / "bpf/target_identity.bpf.c").write_bytes(b"target_identity.bpf.c")
-    (pathlib.Path(source) / "bpf/src/target_identity.rs").write_bytes(b"staged-target_identity.rs")
+    (pathlib.Path(source) / "bpf/src/target_identity.rs").write_bytes(b"patched-target_identity.rs")
     print("fixture Git diagnostic")
 elif command == "hash-object":
     path = pathlib.Path(source) / args[0]
@@ -321,10 +326,16 @@ elif command == "hash-object":
         key = "STAGED_FILE_READ_GUARD"
     if path.name == "target_identity.bpf.c" and path.read_bytes() == b"target_identity.bpf.c":
         key = "STAGED_TARGET_IDENTITY_C"
+    for filename, source_key in (("process.bpf.c", "PROCESS_SOURCE"),
+                                 ("pid_tree_membership.bpf.h", "PID_TREE_MEMBERSHIP")):
+        if path.name == filename and path.read_bytes() == filename.encode():
+            key = "STAGED_" + source_key
     if path.suffix == ".rs" and path.name != "build.rs":
         data = path.read_bytes()
         if path.name == "lib.rs":
             key = {b"patched-lib": "PATCHED_BPF_LIB", b"staged-lib.rs": "STAGED_BPF_LIB"}.get(data)
+        elif path.name == "target_identity.rs" and data == b"patched-target_identity.rs":
+            key = "PATCHED_TARGET_IDENTITY_RUST"
         elif data == f"staged-{path.name}".encode():
             key = "STAGED_TARGET_IDENTITY_RUST" if path.name == "target_identity.rs" \
                 else "STAGED_" + path.stem.upper()
@@ -336,7 +347,7 @@ elif command == "hash-object":
         key = "PREBUILT_BPF" if data == b"upstream-object" else None
         for arch in ("x86_64", "aarch64"):
             for variant, suffix in (("full", "PREBUILT_BPF"), ("inode", "INODE_BPF"),
-                                    ("target-identity", "TARGET_IDENTITY_BPF")):
+                                    ("target-identity", "TARGET_IDENTITY_BPF"), ("pid-tree", "PID_TREE_BPF")):
                 if data == f"{arch}-{variant}-object".encode():
                     key = f"STAGED_{arch.upper()}_{suffix}"
     print(constants["ACTPLANE_" + key + "_BLOB"] if key else "0" * 40)
@@ -362,7 +373,7 @@ source = pathlib.Path(patch_config.split('path="')[1].rstrip('"'))
 assert (source / "build.rs").read_bytes() == b"staged-build"
 for name in ("lib.rs", "target_identity.rs", "file_protection_generation.rs",
              "file_protection_generation_tests.rs", "file_protection_map_writer.rs",
-             "file_protection_pinned_maps.rs", "process_adoption.rs"):
+             "file_protection_pinned_maps.rs", "process_adoption.rs", "pid_tree_policy.rs"):
     path = source / "src" / name
     assert path.read_bytes() == f"staged-{name}".encode()
     if os.environ.get("FIXTURE_MUTATE_SOURCE") == name:
@@ -376,11 +387,12 @@ objects = source / "prebuilt" / arch
 assert (objects / "process.bpf.o").read_bytes() == f"{arch}-full-object".encode()
 assert (objects / "process-inode-only.bpf.o").read_bytes() == f"{arch}-inode-object".encode()
 assert (objects / "target_identity.bpf.o").read_bytes() == f"{arch}-target-identity-object".encode()
+assert (objects / "process-pid-tree.bpf.o").read_bytes() == f"{arch}-pid-tree-object".encode()
 if os.environ.get("FIXTURE_WRONG_PAIR"):
     arch = "aarch64" if arch == "x86_64" else "x86_64"
 output.write_bytes(
     str(target).encode()
-    + f"{arch}-full-object {arch}-inode-object {arch}-target-identity-object".encode()
+    + f"{arch}-full-object {arch}-inode-object {arch}-target-identity-object {arch}-pid-tree-object".encode()
 )
 if os.environ.get("FIXTURE_BAD_OBJECT"):
     output.write_bytes(b"missing embedded objects")

@@ -69,6 +69,11 @@ def _validate_http_proxy_url(raw_url: object) -> tuple[str | None, str | None]:
     try:
         parsed = urllib.parse.urlsplit(cleaned)
         hostname = parsed.hostname
+        # Older Python 3.12 releases accept trailing text after an IPv6 literal.
+        if parsed.netloc.startswith("["):
+            suffix = parsed.netloc.partition("]")[2]
+            if suffix and not suffix.startswith(":"):
+                return None, "proxy_url is not a valid URL"
     except ValueError:
         return None, "proxy_url is not a valid URL"
     if parsed.scheme.lower() not in {"http", "https"}:
@@ -77,7 +82,7 @@ def _validate_http_proxy_url(raw_url: object) -> tuple[str | None, str | None]:
         return None, "proxy_url must include a host"
     if parsed.username is not None or parsed.password is not None:
         return None, "proxy_url must not include embedded credentials"
-    if parsed.query or parsed.fragment:
+    if "?" in cleaned or "#" in cleaned or parsed.query or parsed.fragment:
         return None, "proxy_url must not include query parameters or fragments"
     try:
         port = parsed.port
@@ -89,12 +94,60 @@ def _validate_http_proxy_url(raw_url: object) -> tuple[str | None, str | None]:
 
 
 def _is_loopback_host(hostname: str) -> bool:
-    if hostname.lower() == "localhost":
+    lowered = hostname.lower().removesuffix(".")
+    if lowered == "localhost":
         return True
     try:
-        return ipaddress.ip_address(hostname).is_loopback
+        addr = ipaddress.ip_address(hostname)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+def _canonicalize_proxy_url(raw_url: object) -> str | None:
+    """Return a canonical identity string for an HTTP(S) proxy base URL."""
+    normalized, _ = _validate_http_proxy_url(raw_url)
+    if normalized is None:
+        return None
+    parsed = urllib.parse.urlsplit(normalized)
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if hostname is None:
+        return None
+    host_part, sep, zone_part = hostname.partition("%")
+    raw_host = f"{host_part.lower()}{sep}{zone_part}"
+    try:
+        addr = ipaddress.ip_address(raw_host)
+    except ValueError:
+        if sep:
+            return None
+        host = raw_host.removesuffix(".")
+        if not host or host.endswith("."):
+            return None
+        if host != raw_host:
+            if host.rsplit(".", 1)[-1].isdigit():
+                return None
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                return None
+        # RFC 6761 reserves `localhost` / `localhost.` as the same loopback host,
+        # whereas ordinary DNS names depend on search domains unless rooted with
+        # a trailing `.`. Keep the absolute-name marker distinct in attribution.
+        canonical_host = "localhost" if host == "localhost" else raw_host
+    else:
+        canonical_host = f"[{addr.compressed}]" if isinstance(addr, ipaddress.IPv6Address) else str(addr)
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{canonical_host}:{effective_port}{path}"
 
 
 def resolve_proxy_url(config_path: Path) -> str | None:
@@ -219,6 +272,15 @@ def proxy_compression_delta(
         return summary
     if before.get("reachable") is not True or after.get("reachable") is not True:
         return summary
+
+    # Reject snapshots collected from different (or invalid/asymmetric) proxy
+    # endpoints so counters from two separate proxies never produce a fake delta.
+    # Legacy callers that omit proxy_url from both snapshots remain supported.
+    if "proxy_url" in before or "proxy_url" in after:
+        before_canonical = _canonicalize_proxy_url(before.get("proxy_url"))
+        after_canonical = _canonicalize_proxy_url(after.get("proxy_url"))
+        if before_canonical is None or after_canonical is None or before_canonical != after_canonical:
+            return summary
 
     for key in ("requests_total", "requests_compressed", "tokens_removed", "tokens_before"):
         summary[key] = _delta(before, after, key)

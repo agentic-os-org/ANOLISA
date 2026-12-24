@@ -166,10 +166,12 @@ class ResponseHookContract(unittest.TestCase):
             value_key, value = "updatedToolOutput", output_text
         else:
             value_key, value = "updatedToolOutput", json.loads(output_text)
-        return {
-            "suppressOutput": True,
+        envelope: dict = {
             "hookSpecificOutput": {"hookEventName": "PostToolUse", value_key: value},
         }
+        if agent not in {"qoder-cli", "qwenwork"}:
+            envelope["suppressOutput"] = True
+        return envelope
 
     def test_replacement(self):
         for agent in self.REPLACEMENT_AGENTS:
@@ -192,9 +194,13 @@ class ResponseHookContract(unittest.TestCase):
         )
         for agent in self.REPLACEMENT_AGENTS:
             with self.subTest(agent=agent):
+                agent_payload = dict(payload)
+                if agent == "qwenwork":
+                    # QwenWork skips streamless shell dicts before spawning Core.
+                    agent_payload["tool_response"] = {"stdout": self.content, "stderr": ""}
                 result = contract_runner.run_case(
                     corpus.RESPONSE_HOOK,
-                    json.dumps(payload),
+                    json.dumps(agent_payload),
                     RESPONSE_AGENTS[agent],
                     "applied",
                 )
@@ -300,7 +306,7 @@ class ResponseHookContract(unittest.TestCase):
                 self.assertTrue(request["input"]["capabilities"]["replace_output"])
 
     def test_qwenwork_preserves_file_content(self):
-        for tool in ("Read", "Glob", "Grep"):
+        for tool in ("Read", "Glob", "Grep", "Write", "Edit"):
             with self.subTest(tool=tool):
                 payload = json.loads(self.fixture)
                 payload.update(tool_name=tool, tool_input={})
@@ -313,6 +319,23 @@ class ResponseHookContract(unittest.TestCase):
                 self.assertEqual(result.envelope, {})
                 if result.requests:
                     self.assertEqual(result.requests[0]["input"]["content_origin"], "file_content")
+
+    def test_qwenwork_skips_streamless_managed_shell_without_spawning(self):
+        payload = {
+            "session_id": "session-1",
+            "tool_use_id": "call-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+            "tool_response": {"kind": "completed", "exitCode": 0},
+        }
+        result = contract_runner.run_case(
+            corpus.RESPONSE_HOOK,
+            json.dumps(payload),
+            RESPONSE_AGENTS["qwenwork"],
+            "applied",
+        )
+        self.assertEqual(result.envelope, {})
+        self.assertEqual(result.spawns, [])
 
     def test_timeout_kills_the_subprocess_and_passes_through(self):
         for agent in ("claude-code", "qwenwork"):

@@ -508,3 +508,160 @@ def test_cli_reads_utf8_trace_under_ascii_locale(tmp_path, entry, conversation):
     assert result.returncode == 0, result.stderr
     report = json.loads((report_dir / f"{name}.json").read_text(encoding="utf-8"))
     assert (report["status"], report["task_score"]) == ("succ", 1)
+
+
+@pytest.mark.parametrize("passed", [True, False])
+@pytest.mark.parametrize(
+    ("field", "matching", "foreign"),
+    [("trace_id", "B", "A"), ("task_id", "calendar", "notes")],
+)
+def test_conflicting_trial_ids_do_not_reuse_scores_or_call_judge(
+    reporter: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    passed: bool,
+    field: str,
+    matching: str,
+    foreign: str,
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    reports = tmp_path / "reports"
+    trace = traces / "calendar_ab12.jsonl"
+    grade = {
+        "type": "grading_result", "task_id": "calendar", "trace_id": "B",
+        "passed": passed, "task_score": 0.75, "scores": {"accuracy": 1},
+    }
+
+    def write_trial(header_id: str) -> None:
+        events = [
+            {"type": "trace_start", field: header_id},
+            {"type": "trace_end", "total_turns": 2},
+            grade,
+        ]
+        trace.write_text("".join(json.dumps(event) + "\n" for event in events))
+
+    def report() -> dict:
+        if hasattr(reporter, "process_one_trace"):
+            settings = {
+                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
+                "judge_base_url": "", "judge_model_id": "fixture",
+            }
+            return reporter.process_one_trace(str(trace), settings)[1]
+        reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
+        return json.loads((reports / "calendar_ab12.json").read_text())
+
+    def unexpected_call(*args: object) -> None:
+        pytest.fail("Conflicting trial evidence must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    if passed:
+        # Prime the analysis cache. Only the header changes, not the grade or end.
+        write_trial(matching)
+        assert report()["status"] == "succ"
+
+    write_trial(foreign)
+    original = trace.read_bytes()
+    result = report()
+    assert result["status"] == "error"
+    assert result["task_score"] == 0 and result["scores"] == {}
+    assert field in result["failure_reason"][0]["message"]
+    assert trace.read_bytes() == original
+
+    if passed:
+        write_trial(matching)
+        assert report()["task_score"] == 0.75
+
+
+def test_legacy_grade_cannot_pass_under_another_task_name(
+    reporter: ModuleType, tmp_path: Path
+) -> None:
+    trace = tmp_path / "calendar_week_ab12.jsonl"
+    trace.write_text(
+        '{"type":"trace_start","task_id":"calendar"}\n'
+        '{"type":"grading_result","passed":true}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="task_id at line 1"):
+        reporter.load_grading_result(str(trace))
+
+
+def test_matching_regrade_cannot_hide_a_foreign_trace_end(reporter, tmp_path):
+    trace = tmp_path / "trial.jsonl"
+    events = [
+        {"type": "message", "trace_id": "A"},
+        {"type": "trace_end", "trace_id": "B"},
+        {"type": "grading_result", "trace_id": "A", "passed": True},
+    ]
+    trace.write_text("".join(json.dumps(event) + "\n" for event in events))
+    with pytest.raises(ValueError, match="trace_id at line 2"):
+        reporter.load_grading_result(str(trace))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"type":"grading_result","passed":false,"passed":true,"task_score":0}',
+        '{"type":"grading_result","passed":true,"passed":false,"task_score":1}',
+    ],
+)
+def test_duplicate_fields_in_one_trace_event_are_rejected(reporter, tmp_path, raw):
+    trace = tmp_path / "trial.jsonl"
+    trace.write_text(raw + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"duplicate field 'passed'.*line 1"):
+        reporter.load_grading_result(str(trace))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"type":"grading_result","task_id":"calendar","passed":false,"passed":true,"task_score":0}',
+        '{"type":"grading_result","task_id":"calendar","passed":true,"passed":false,"task_score":1}',
+    ],
+)
+def test_contradictory_verdict_in_one_event_is_a_trial_error(
+    reporter, tmp_path, monkeypatch, raw
+):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    reports = tmp_path / "reports"
+    trace = traces / "calendar_ab12.jsonl"
+
+    def report():
+        if hasattr(reporter, "process_one_trace"):
+            settings = {
+                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
+                "judge_base_url": "", "judge_model_id": "fixture",
+            }
+            return reporter.process_one_trace(str(trace), settings)[1]
+        reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
+        return json.loads((reports / "calendar_ab12.json").read_text())
+
+    def unexpected_call(*args):
+        pytest.fail("An ambiguous grading event must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    valid = {"type": "grading_result", "task_id": "calendar",
+             "passed": True, "task_score": 0.75}
+    trace.write_text(json.dumps(valid) + "\n", encoding="utf-8")
+    assert report()["status"] == "succ"
+    trace.write_text(raw + "\n", encoding="utf-8")
+
+    result = report()
+
+    assert result["status"] == "error"
+    assert result["task_score"] == 0 and result["scores"] == {}
+    assert "duplicate field 'passed'" in result["failure_reason"][0]["message"]
+
+
+def test_separate_grading_events_still_use_the_last_verdict(reporter, tmp_path):
+    trace = tmp_path / "trial.jsonl"
+    trace.write_text(
+        "\n".join([
+            json.dumps({"type": "grading_result", "passed": False}),
+            json.dumps({"type": "grading_result", "passed": True}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    grading, _ = reporter.load_grading_result(str(trace))
+    assert grading["passed"] is True

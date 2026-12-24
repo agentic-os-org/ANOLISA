@@ -87,6 +87,10 @@ struct RegistrationState {
     /// the idle "already quiet => Safe" shortcut stays disabled until this
     /// instant.
     settle_until: Mutex<Option<Instant>>,
+    /// The barrier worker and the gate run on different threads. Pausing
+    /// Tokio's timer alone cannot keep their shared settle window open.
+    #[cfg(test)]
+    frozen_settle_time: OnceLock<Instant>,
     /// Test-only: hold the barrier worker before it records its reply, so a
     /// test can force the "reply lands between sampling and the readiness
     /// check" interleaving.
@@ -153,20 +157,28 @@ impl RegistrationState {
         }
     }
 
+    fn settle_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(&now) = self.frozen_settle_time.get() {
+            return now;
+        }
+        Instant::now()
+    }
+
     /// A registration walk just finished; queued events need time to drain
     /// before a stale watermark may be trusted again.
     fn settle(&self) {
         *self
             .settle_until
             .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some(Instant::now() + REGISTRATION_SETTLE);
+            .unwrap_or_else(|err| err.into_inner()) = Some(self.settle_now() + REGISTRATION_SETTLE);
     }
 
     fn settling(&self) -> bool {
         self.settle_until
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .is_some_and(|until| Instant::now() < until)
+            .is_some_and(|until| self.settle_now() < until)
     }
 
     fn busy(&self) -> bool {
@@ -516,6 +528,14 @@ impl SharedWatcher {
     /// between must still keep the idle shortcut off (#9777 review).
     pub(crate) fn delivery_settling(&self) -> bool {
         self.registration_settling()
+    }
+
+    /// Freeze only this watcher's registration clock across a barrier reply.
+    #[cfg(test)]
+    pub(crate) fn freeze_settle_clock_for_test(&self) {
+        self.registration
+            .frozen_settle_time
+            .get_or_init(Instant::now);
     }
 
     /// Test-only: hold the barrier worker before it records its reply.

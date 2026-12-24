@@ -139,6 +139,89 @@ class TestMapErrorToMessage:
         msg = map_error_to_message("binary not found on path, snapshot not found")
         assert "CLI not found" in msg
 
+    def test_workspace_not_found_path_keywords_take_priority(self):
+        for keyword in (
+            "snapshot",
+            "timeout",
+            "already exists",
+            "active write",
+            "insufficient",
+            "cwd scan failed",
+            "have cwd inside workspace",
+            "daemon is not running",
+        ):
+            stderr = f"Error [WorkspaceNotFound]: workspace not found: /tmp/{keyword}-ws"
+            msg = map_error_to_message(stderr)
+            assert msg == "Workspace not found."
+            assert "Snapshot" not in msg
+            assert "timed out" not in msg.lower()
+
+    def test_structured_workspace_not_found_variants(self):
+        for stderr in (
+            "Error [WorkspaceNotFound]: not found",
+            "workspace not found: /tmp/snapshot",
+            "list failed [WorkspaceNotFound]: workspace not found: /tmp/timeout",
+        ):
+            msg = map_error_to_message(stderr, {"id": "ws1"})
+            assert msg.startswith("Workspace not found.")
+            assert "ws1" in msg
+
+    def test_snapshot_not_found_in_workspace_form_keeps_id(self):
+        for stderr, expected in (
+            ("snapshot not found in ws1: snap1", "Snapshot 'snap1' not found."),
+            (
+                "Error [SnapshotNotFound]: snapshot not found in ws1: timeout-snap",
+                "Snapshot 'timeout-snap' not found.",
+            ),
+        ):
+            msg = map_error_to_message(stderr)
+            assert msg == expected
+            assert "timed out" not in msg.lower()
+
+    def test_default_error_strips_ansi_without_prefix(self):
+        for stderr, expected in (
+            ("\x1b[31mred error\x1b[0m", "red error"),
+            ("some random error", "some random error"),
+        ):
+            assert map_error_to_message(stderr) == expected
+
+    def test_typed_snapshot_not_found_variants_keep_actionable_diagnostic(self):
+        for detail in (
+            "ambiguous snapshot prefix 'snap': 2 matches",
+            "Snapshot 'snap1' is unavailable: subvolume is missing",
+            "snapshot 'snap1' matches in multiple workspaces, please specify --workspace/-w",
+            "snapshot subvolume is missing: snap1; record removed",
+            "no head set — no lineage available, use --snapshot instead",
+            "lineage chain broken at depth 2 (parent_id is None)",
+            "parent snapshot 'snap1' not found in index",
+            "lineage cycle detected at snapshot 'snap1'",
+        ):
+            stderr = f"Error [SnapshotNotFound]: {detail}"
+            msg = map_error_to_message(stderr, {"id": "ancestors=5"})
+            assert detail in msg
+            assert "Snapshot 'ancestors=5' not found." not in msg
+            assert "Snapshot not found." not in msg
+
+    def test_typed_snapshot_not_found_variants_strip_ansi(self):
+        msg = map_error_to_message(
+            "\x1b[31mError [SnapshotNotFound]: ambiguous snapshot prefix 'snap': 2 matches\x1b[0m"
+        )
+        assert "ambiguous snapshot prefix 'snap': 2 matches" in msg
+        assert "\x1b" not in msg
+
+    def test_typed_workspace_not_found_wins_over_snapshot_pattern_in_path(self):
+        msg = map_error_to_message(
+            "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot not found: ws"
+        )
+        assert msg == "Workspace not found."
+        assert "Snapshot" not in msg
+
+    def test_ansi_colored_timeout_still_maps(self):
+        msg = map_error_to_message(
+            "\x1b[31mTimed out reading frame payload after 30s\x1b[0m"
+        )
+        assert msg == "Command timed out."
+
 
 # ---------------------------------------------------------------------------
 # Dataclasses

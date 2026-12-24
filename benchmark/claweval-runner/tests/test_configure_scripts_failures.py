@@ -192,7 +192,13 @@ def test_configure_model_cli_strips_whitespace_overrides_and_handles_utf8_under_
         "--base-url", "   ",
         "--model-id", "\t ",
         "--judge-model-id", "  ",
-        env_overrides={"LC_ALL": "C", "LANG": "C", "JUDGE_MODEL_ID": "   "},
+        env_overrides={
+            "LC_ALL": "C",
+            "LANG": "C",
+            "MODEL_BASE_URL": "   ",
+            "MODEL_ID": "\t ",
+            "JUDGE_MODEL_ID": "   ",
+        },
     )
     assert res.returncode == 0, res.stderr
     saved = yaml.safe_load(cfg.read_text(encoding="utf-8"))

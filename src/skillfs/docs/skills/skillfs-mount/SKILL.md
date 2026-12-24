@@ -106,59 +106,95 @@ skills = ["weather", "notion", ...]
 
 ### STEP 3：挂载
 
-```bash
-# 原地挂载（推荐）：Agent 访问同一路径，FUSE 透明过滤内容
-skillfs mount ~/.openclaw/skills ~/.openclaw/skills \
-  --pid-file /tmp/skillfs.pid \
-  --log-file /tmp/skillfs-{pid}.log &
-sleep 1
+以下两种方式都在原目录挂载。请选择其中一种。
 
-# 确认挂载成功
-ls ~/.openclaw/skills/    # 应只显示主视图 skill + skill-discover
+**前台模式**下，`&` 让 Shell 在后台运行命令。进程退出后，挂载服务随之停止。启动后记录进程 PID 与启动时间，供后续日志查看与卸载归属核验使用：
+
+```bash
+skillfs mount ~/.openclaw/skills ~/.openclaw/skills --foreground \
+  --log-file ~/.openclaw/skillfs-{pid}.log &
+skillfs_pid=$!
+skillfs_start=$(ps -p "$skillfs_pid" -o lstart=)
 ```
 
-挂载时将未分配到任何视图的新 skill 纳入内存中的默认视图，不改写 `skillfs-views.toml`。需要持久化分配时显式编辑配置，修改后重挂载生效。
-
-需要长期保持挂载时改用 managed 模式：它启动一个 detached supervisor，worker 意外退出后
-会自动重挂，不需要自己管理 pid file。
+如需在挂载进程意外退出后自动重挂，选择**托管模式**。
 
 ```bash
 skillfs mount ~/.openclaw/skills ~/.openclaw/skills --managed
 ```
 
+挂载时将未分配到任何视图的新 skill 纳入内存中的默认视图，不改写 `skillfs-views.toml`。需要持久化分配时显式编辑配置，修改后重挂载生效。
+
 ---
 
 ### STEP 4：验证挂载状态
 
-```bash
-# 检查进程是否存活
-kill -0 $(cat /tmp/skillfs.pid) 2>/dev/null && echo "mounted" || echo "not mounted"
+使用 `mountpoint`（util-linux）确认目录已挂载，再检查主视图中的 skill 和 `skill-discover` 是否可见。
+使用 `&` 启动后，若挂载尚未就绪，请稍后重试。若仍未挂载，请检查日志。
 
-# 查看实时日志
-tail -f /tmp/skillfs-$(cat /tmp/skillfs.pid).log
+```bash
+mountpoint ~/.openclaw/skills && ls ~/.openclaw/skills/
+```
+
+前台模式下，同时记录当前挂载记录的挂载 ID（期望输出恰好 1 行，且 `FSTYPE` 为 `fuse`、`SOURCE` 为 `/dev/fuse`），并在启动命令所在的 Shell 中查看日志（按 `Ctrl+C` 退出 `tail`）：
+
+```bash
+findmnt -rn -o ID,FSTYPE,SOURCE,TARGET -M ~/.openclaw/skills
+skillfs_mount_id=$(findmnt -rn -o ID -M ~/.openclaw/skills)
+tail -f "$HOME/.openclaw/skillfs-${skillfs_pid}.log"
 ```
 
 ---
 
 ### STEP 5：卸载
 
+按 STEP 3 的启动方式选择卸载命令。
+
+**前台模式（进程仍存活，优先使用 `SIGTERM`）**：
+
+如果进程在当前终端前台运行，直接按 `Ctrl+C`。如果是 STEP 3 通过 `&` 启动的后台任务，先核实 `$skillfs_pid` 的用户、启动时间（与 `$skillfs_start` 一致）和命令行仍为本次 `skillfs mount ... --foreground`，再发送 `SIGTERM` 让 worker 走自身卸载路径：
+
 ```bash
-# managed 挂载：用 stop 停止 supervisor 并卸载
-# 非 managed 或残留挂载：stop 也会直接卸载，可作为通用兜底
-skillfs stop ~/.openclaw/skills
+ps -ww -p "$skillfs_pid" -o pid=,user=,lstart=,args=
+kill -TERM "$skillfs_pid"
+```
 
-# 前台挂载也可以直接向进程发信号
-kill -TERM $(cat /tmp/skillfs.pid)
-sleep 1
+**前台模式（仅用于已核实的残留断开挂载）**：
 
-# 卸载后目录恢复完整内容
-ls ~/.openclaw/skills/
+不要仅凭目录当前是挂载点就执行 `fusermount3 -u`。仅当仍在同一会话与原挂载命名空间、保有 STEP 3–4 的 `$skillfs_pid` / `$skillfs_start` / `$skillfs_mount_id`，且以下核验**全部通过**时，才可清理前台进程异常退出留下的残留挂载：
 
-# 若进程意外退出，手动清理残留挂载：
+```bash
+# 1. 确认原前台进程已退出（不再匹配原启动时间的 skillfs mount）
+ps -ww -p "$skillfs_pid" -o pid=,user=,lstart=,args= || true
+
+# 2. 确认挂载表中恰好 1 行，且 ID 等于 $skillfs_mount_id、FSTYPE=fuse、SOURCE=/dev/fuse
+findmnt -rn -o ID,FSTYPE,SOURCE,TARGET -M ~/.openclaw/skills
+
+# 3. 确认挂载端点确实已断开（预期报错：Transport endpoint is not connected）
+LC_ALL=C stat ~/.openclaw/skills
+```
+
+确认以上全部满足后，再执行卸载：
+
+```bash
 fusermount3 -u ~/.openclaw/skills
 ```
 
-PID 文件在卸载成功后自动删除。
+> **无法可靠确认归属时必须停止自动操作（fail-closed）**：若跨会话丢失 `$skillfs_pid` / `$skillfs_mount_id`，或 `ps` 不匹配原启动记录，或 `findmnt` 行数不为 1、`ID` 不一致、`SOURCE` 不是 `/dev/fuse`（例如显示 `skillfs-*` 说明已由托管实例接管），或 `stat` 仍可正常访问（说明目标路径已由其他活跃挂载服务），**切勿执行 `fusermount3 -u`**。请停止自动卸载，将 `findmnt` 与进程核查输出报告给用户，由用户在原挂载命名空间人工处理。
+
+**托管模式**下，使用启动时的用户、挂载命名空间和运行时目录执行以下命令，停止监督进程并卸载。
+
+```bash
+skillfs stop ~/.openclaw/skills
+```
+
+`skillfs stop` 只管理 `--managed` 启动的挂载。如果出现 `cannot establish ownership`，先在原挂载命名空间核实挂载归属，避免误卸载其他文件系统。
+
+卸载后运行以下命令。预期命令返回非零状态码，并明确提示该目录已不再是挂载点。
+
+```bash
+mountpoint ~/.openclaw/skills
+```
 
 ---
 
@@ -178,7 +214,7 @@ PID 文件在卸载成功后自动删除。
 | 错误 | 解决方案 |
 |------|----------|
 | `Package fuse3 was not found` | `yum install -y fuse3 fuse3-devel` |
-| `Transport endpoint is not connected` | `fusermount3 -u <mountpoint>` 后重新挂载 |
+| `Transport endpoint is not connected` | 托管模式先等待自动重挂。前台模式按 STEP 5 核验残留挂载归属后再清理并重启；无法确认归属时停止自动操作，交由用户人工处理。 |
 | skill 消失于列表 | 统一 skill 目录名与 views.toml 字符串（不是 SKILL.md 的 `name:`） |
 | skill-discover 不完整 | 重新运行 `skillfs classify` 或手动编辑 views.toml |
 | 原地挂载后无法写 views.toml | 先卸载，编辑，再重新挂载 |

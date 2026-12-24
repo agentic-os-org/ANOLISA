@@ -238,6 +238,19 @@ class TestBuildKernelScript(unittest.TestCase):
                 self.assertIn("Invalid kernel version", proc.stdout + proc.stderr)
                 self.assertEqual(call_log.read_text(encoding="utf-8"), "")
 
+    def test_status_reads_srpm_log_from_configured_log_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            log_path = root / "kernel-build.log"
+            log_path.write_text("srpm build line 1\nsrpm build complete\n", encoding="utf-8")
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            proc = subprocess.run(["bash", str(patched), "status"], capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            srpm_section = proc.stdout.split("Upstream Build Log:")[0]
+            self.assertIn("srpm build complete", srpm_section)
+            self.assertNotIn("SRPM build log not found", srpm_section)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

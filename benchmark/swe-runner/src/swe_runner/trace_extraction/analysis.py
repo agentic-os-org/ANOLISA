@@ -16,6 +16,8 @@
 
 import json
 import logging
+import os
+import stat
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -27,6 +29,7 @@ from swe_runner.trace_extraction.helpers import (
     _mean,
     _safe_int,
     _trimmed_mean,
+    sanitize_path_component,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,19 +66,21 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
     if isinstance(models, list):
         names = [name for name in models if isinstance(name, str) and name.strip()]
         if names:
-            return ";".join(names)
+            return ";".join(dict.fromkeys(names))
 
     single_model = trace_data.get("model")
     if isinstance(single_model, str) and single_model.strip():
         return single_model
 
-    steps = trace_data.get("steps") or []
+    steps = trace_data.get("steps")
+    if not isinstance(steps, list):
+        return ""
     step_models: list[str] = []
     for step in steps:
         if not isinstance(step, dict):
             continue
         model = step.get("model")
-        if isinstance(model, str) and model and model not in step_models:
+        if isinstance(model, str) and model.strip() and model not in step_models:
             step_models.append(model)
     return ";".join(step_models)
 
@@ -83,11 +88,25 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
 def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
     """Yield trace JSON files under <trace_root>/<instance_id>/trace*.json."""
     root = Path(trace_root)
-    if not root.exists():
-        raise ExtractionError(f"Trace directory not found: {root}")
+    try:
+        children = sorted(root.iterdir())
+    except FileNotFoundError as exc:
+        raise ExtractionError(f"Trace directory not found: {root}") from exc
+    except NotADirectoryError as exc:
+        raise ExtractionError(f"Trace path must be a directory: {root}") from exc
+    except OSError as exc:
+        raise ExtractionError(f"Cannot scan trace directory {root}: {exc}") from exc
 
-    for instance_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-        for trace_file in sorted(instance_dir.glob("trace*.json")):
+    for instance_dir in children:
+        # glob can hide scan errors. An unreadable case would look empty,
+        # causing the exporter to retire its previous detail CSV.
+        try:
+            if not stat.S_ISDIR(instance_dir.stat().st_mode):
+                continue
+            traces = sorted(path for path in instance_dir.iterdir() if path.match("trace*.json"))
+        except OSError as exc:
+            raise ExtractionError(f"Cannot scan trace directory {instance_dir}: {exc}") from exc
+        for trace_file in traces:
             yield instance_dir.name, trace_file
 
 
@@ -103,6 +122,43 @@ def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, P
         yield instance_id, trace_file
 
 
+def _trace_instance_id(directory: str, trace: dict[str, Any], directory_path: Path | None = None) -> str:
+    # The recorder can put distinct cases in the same sanitized directory.
+    # Keep directory grouping for imported traces and manually renamed cases.
+    issue_id = trace.get("issue_id")
+    if (
+        trace.get("source") == "openclaw-jsonl"
+        and isinstance(issue_id, str)
+        and issue_id.isprintable()
+        and issue_id.strip(" .")
+    ):
+        sanitized = sanitize_path_component(issue_id)
+        if sanitized == directory:
+            return issue_id
+        # On a case-insensitive filesystem two case variants can be the same
+        # recorded directory.  Compare filesystem identity rather than the
+        # spelling, so a genuinely renamed directory on a case-sensitive
+        # filesystem still wins.
+        if directory_path is not None:
+            try:
+                if os.path.samefile(directory_path.parent / sanitized, directory_path):
+                    return issue_id
+            except OSError:
+                pass
+    return directory
+
+
+def _read_trace_object(trace_file: Path) -> dict[str, Any]:
+    """Read a trace JSON object with input failures attributed to its path."""
+    try:
+        trace_data = json.loads(trace_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ExtractionError(f"Failed to read trace file {trace_file}: {exc}") from exc
+    if not isinstance(trace_data, dict):
+        raise ExtractionError(f"Trace file {trace_file} must contain a JSON object")
+    return trace_data
+
+
 def _json_counter_value(value: Any) -> str:
     if not isinstance(value, dict):
         return "{}"
@@ -114,7 +170,12 @@ def _counter_from_mapping(value: Any) -> Counter[str]:
         return Counter()
     counter: Counter[str] = Counter()
     for raw_key, raw_value in value.items():
-        if isinstance(raw_key, str) and isinstance(raw_value, int):
+        if (
+            isinstance(raw_key, str)
+            and isinstance(raw_value, int)
+            and not isinstance(raw_value, bool)
+            and raw_value >= 0
+        ):
             counter[raw_key] += raw_value
     return counter
 
@@ -135,6 +196,19 @@ def validate_trim_ratio(trim_ratio: float) -> None:
         raise ExtractionError(f"trim_ratio must be in [0, 0.5), got {trim_ratio}")
 
 
+def _usage_samples(rows: list[dict[str, str | int]]) -> tuple[list[int], list[int], list[int], list[int]]:
+    """Exclude diagnostic strings per field and only sum tokens from the same execution."""
+    step_counts = [row["total_steps"] for row in rows if isinstance(row["total_steps"], int)]
+    input_tokens_list = [row["total_input_tokens"] for row in rows if isinstance(row["total_input_tokens"], int)]
+    output_tokens_list = [row["total_output_tokens"] for row in rows if isinstance(row["total_output_tokens"], int)]
+    total_tokens_list = [
+        row["total_input_tokens"] + row["total_output_tokens"]
+        for row in rows
+        if isinstance(row["total_input_tokens"], int) and isinstance(row["total_output_tokens"], int)
+    ]
+    return step_counts, input_tokens_list, output_tokens_list, total_tokens_list
+
+
 def analyze_trace_files(
     trace_root: str | Path,
     trim_ratio: float = 0.1,
@@ -150,12 +224,10 @@ def analyze_trace_files(
 
     file_iter = _iter_selected_trace_files(trace_files) if trace_files is not None else _iter_trace_files(trace_root)
 
-    for instance_id, trace_file in file_iter:
-        try:
-            trace_data = json.loads(trace_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise ExtractionError(f"Failed to parse trace file {trace_file}: {exc}") from exc
+    for directory, trace_file in file_iter:
+        trace_data = _read_trace_object(trace_file)
 
+        instance_id = _trace_instance_id(directory, trace_data, trace_file.parent)
         task_id = trace_data.get("session_id") or trace_file.stem
         model_value = _extract_model_value(trace_data)
         input_tokens = _safe_int(trace_data.get("total_input_tokens"))
@@ -193,16 +265,7 @@ def analyze_trace_files(
     per_instance_rows: list[dict[str, str | int]] = []
     for instance_id in sorted(grouped_rows):
         rows = grouped_rows[instance_id]
-        # 无效测量（row 值非 int，保留为原始字符串）排除出对应统计，
-        # 不得与测得的 0 混同：{"n/a", "30"} 的均值应为 30 而非 15。
-        step_counts = [row["total_steps"] for row in rows if isinstance(row["total_steps"], int)]
-        input_tokens_list = [row["total_input_tokens"] for row in rows if isinstance(row["total_input_tokens"], int)]
-        output_tokens_list = [row["total_output_tokens"] for row in rows if isinstance(row["total_output_tokens"], int)]
-        total_tokens_list = [
-            row["total_input_tokens"] + row["total_output_tokens"]
-            for row in rows
-            if isinstance(row["total_input_tokens"], int) and isinstance(row["total_output_tokens"], int)
-        ]
+        step_counts, input_tokens_list, output_tokens_list, total_tokens_list = _usage_samples(rows)
         summary_row: dict[str, str | int] = {
             "instance_id": instance_id,
             "execution_count": len(rows),

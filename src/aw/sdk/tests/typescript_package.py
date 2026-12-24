@@ -64,6 +64,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
     expected = {"package/" + path for path in """
         README.md package.json examples/application.mjs examples/custom-profile.mjs examples/language-source.mjs
         examples/file-worker.mjs examples/session-tool/prepare.mjs
+        examples/libuv/attach.h examples/libuv/session.bpf.c examples/libuv/session.h examples/libuv/smoke.c
         dist/LICENSE dist/native/shared/scope.mjs dist/native/shared/transport.mjs dist/native/shared/tool-hooks.mjs
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}
@@ -71,7 +72,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
                  "profile-source", "qoder", "sources", "task-scope", "tid-carrier"):
         expected.update(f"package/dist/{stem}.{ext}" for ext in ("mjs", "d.ts"))
     expected.update("package/dist/" + filename for filename in """
-        admission.mjs approval.mjs client.mjs codex-worker-approval.mjs codex-worker-lifecycle.py codex-worker-rpc.mjs
+        admission.mjs approval.mjs async-publication.mjs client.mjs codex-worker-approval.mjs codex-worker-lifecycle.py codex-worker-rpc.mjs
         control.mjs deployment.mjs execution-context.mjs index.d.ts profile-call.mjs profile-callable.mjs
         profile-connection.mjs profile-eval.mjs profile-loader.mjs profile-patch.mjs
         profile-set.mjs profile-worker.mjs source-helpers.mjs source-mutation.mjs
@@ -162,7 +163,12 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path, Path] | None = Non
         missing_check.write_text(
             """import assert from 'node:assert/strict';
 import { Instance } from '@anolisa/aw-sdk';
-import { TidCarrier } from '@anolisa/aw-sdk/tid-carrier';
+import { AsyncSessionCarrier, TidCarrier } from '@anolisa/aw-sdk/tid-carrier';
+const carrier = new AsyncSessionCarrier(() => true);
+assert.throws(() => carrier.bindCallback(assert.fail),
+              { code: 'tid_carrier_session_unacknowledged' });
+await assert.rejects(carrier.runTool({}, 'test-key', assert.fail),
+                     { code: 'tid_carrier_session_unacknowledged' });
 assert.throws(() => TidCarrier.fromBpfPin('/map', '/registry'),
               { code: 'tid_carrier_native_unavailable' });
 import { startCodexWorker } from '@anolisa/aw-sdk/codex-worker';

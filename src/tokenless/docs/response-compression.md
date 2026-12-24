@@ -370,7 +370,7 @@ PostTool 事件时遗留的状态会在后续 PreTool 调用中按 24 小时 TTL
 Adapter 按宿主信封选择交给 Core 的文本。结构化 Shell 包装中的 `stdout` 或 `stderr` 字符串达到长度
 下限（通常 200 字符，Cosh-NG 旧结构化信封为 2000）后才进入文本路由。以下文本槽不受该下限约束，短输出
 同样交给 Core：Claude Code Bash 在 `stderr` 为空字符串且 `stdout` 非空时选择 `stdout`，两者都为空时仍按
-信封路由；Qoder 原生 Bash 只选择字符串 `stdout`，包括空值（见路径 4）；Cosh-NG 的 Shell 文本带宿主框架
+信封路由；Qoder 原生 Bash 只在干净 completed 且 `stderr` 为空、无辅助/失败字段时选择字符串 `stdout`（包括空值，见路径 4）；Cosh-NG 的 Shell 文本带宿主框架
 （捕获不完整时的状态行、`[stderr]` 段、输出截断提示，以及截断提示后的保留或未保留输出行）时按框架拆分，
 只把主流交给 Core，并在替换值中原样恢复框架。行尾 `[exit code: N]` 只在 `run_command` 中属于框架；`shell`
 仅在捕获不完整时打印退出状态行。`[stderr]` 段从最后一个 `\n[stderr]\n` 标记开始：stdout 自己打印该标记时，主流在
@@ -409,7 +409,7 @@ Hermes Adapter 不再持有 200 字符门禁、JSON 检测、截断阈值、TOON
 
 Qoder 通过原生插件目录 `hooks/hooks.json` 加载 hook，并在运行时展开 `${QODER_PLUGIN_ROOT}`。插件内的 `hooks/run-hook.sh` 再从 ANOLISA adapter 目录定位共享的 `compress_response_hook.py`，无需改写 `~/.qoder/settings.json` 或将机器相关绝对路径写入插件缓存。
 
-Qoder CLI 支持对任意工具使用 `hookSpecificOutput.updatedToolOutput`，因此压缩结果会**替换**原始工具输出，`additionalContext` 仅在显式提供时传递追加上下文（环境错误归因已下线）。原生 Bash 只允许替换字符串 `stdout`，包括较短或为空的值；压缩后回填到原对象，`stderr` 和其他字段保持不变。`stdout` 缺失或不是字符串时不替换原结果。其他可替换的结构化结果沿用 JSON 字符串返回。Bash 对象的其他字段保持原值，由 Qoder 决定其模型可见的渲染方式；字符串响应可使用更小的 TOON 文本。Marker 中的 `tokenless retrieve` 命令可以通过已有 Shell Tool 执行，成功结果原样旁路。其他不支持输出替换的 agent 才使用 `additionalContext` 回退。
+Qoder CLI 支持对任意工具使用 `hookSpecificOutput.updatedToolOutput`，因此压缩结果会**替换**原始工具输出，`additionalContext` 仅在显式提供时传递追加上下文（环境错误归因已下线），且响应不再携带 `suppressOutput`（避免 `qodercli` / `qoderclicn` 将 `returnDisplay` 覆盖为 `[Output suppressed by hook]`）。原生 Bash 仅选择字符串 `stdout`（包括较短或为空的值），并仅在 `kind` 缺失或为 `"completed"`、`stderr` 为空且不存在 `returnCodeInterpretation`、`staleReadFileStateHint`、`persistedOutput`、`persistedOutputPath`、`persistedOutputSize`、`backgroundTaskId`、`errorMessage`、`signal`、`error`、`interrupted`、`timedOut`、`isError`、`isImage` 或多模态内容块时回填原对象，因为 `qodercli` 对对象形式的 `updatedToolOutput` 只提取 `stdout`，而 CodeMode 要求 `toolUseResult` 保持 completed 对象；不满足条件时保持透传。`PowerShell` 将符合条件的输出渲染为纯文本（`stdout:`、`stderr:` 与可选 `returnCodeInterpretation`），对非零退出码（与 `result_utils.extract_exit_code` 同源）、`errorMessage`、`staleReadFileStateHint`、后台任务或已落盘/异常状态保持透传。懒加载 `mcp_call` 优先通过 `mcp_context`（其次 `tool_input.toolName`）解析真实工具名并统一保留 `mcp__` 命名空间前缀以维持 `api_response` 路由，仅含遥测字段的 `mcp_list`/`mcp_get`/`mcp_call` 回调直接跳过；含多模态块的 MCP 结果原样透传，纯文本 MCP 内容块数组在将裸字符串省略提示包装为文本块后直接返回原始 JSON 数组，其余通用结构化对象仍序列化为 JSON 字符串。字符串响应可使用更小的 TOON 文本。Marker 中的 `tokenless retrieve` 命令可以通过已有 Shell Tool 执行，成功结果原样旁路。其他不支持输出替换的 agent 才使用 `additionalContext` 回退。
 
 这也意味着原生 Bash 对象中的独立 `stderr` 字段不再压缩或生成检索标记；Hook 返回 `{}`
 表示不替换工具结果，不表示给模型返回空文本。Qoder 1.1.78 的真实 Bash 探针中，进程的

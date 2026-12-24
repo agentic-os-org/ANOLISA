@@ -208,10 +208,15 @@ explicitly.
 
 In system mode, `doctor <component>` reports an RPM installed outside ANOLISA
 as `observed`, from the same rpmdb fact and package resolver `status` uses.
-Such a component is installed, so it is not reported as missing and `install`
-is not suggested; run `adopt` to record it. A quarantined state record for the
-same name is still reported as a finding with `repair`/`forget` guidance, and
-the `adopt` hint only appears when the observation has no findings.
+If the check finds no problems, `doctor` suggests `adopt` to record the package.
+
+If a legacy record is quarantined, `doctor <component>` reports
+`component_quarantined` even when the system has no matching RPM.
+Use `repair` to rebuild a component record from the installed package or
+its recorded files. If recovery fails, review the diagnostic before using
+`forget` to drop the record. If quarantined records share a name, `doctor`
+suggests `repair` first when one of them is a component. For legacy types
+that `repair` cannot rebuild, `doctor` suggests only `forget`.
 
 For raw installations, `status` and `doctor` allow content edits to files
 declared as `type = "config"`. Missing files, unsafe paths, unexpected symlinks,
@@ -263,9 +268,11 @@ sudo anolisa --install-mode system forget <component>
 
 `adopt` records an existing system RPM as delegated-adopted without claiming
 native removal authority. `repair` reconciles a scoped record with rpmdb or an
-interrupted journal. `forget` removes only the record in the selected scope and
-never performs package or owned-file removal; a user-scoped forget cannot
-delete a visible system record.
+interrupted journal. `repair` and `forget` match exact record names before
+package aliases. `forget` removes all records with the selected name in the
+selected scope. It leaves installed packages and files in place. A user-scoped
+`forget` cannot delete a visible system record. If you select a custom system
+root with `--prefix`, the retry command in the permission error retains it.
 
 If an operation is pending, `forget` directs you to `repair`, even when an
 install failed before creating an installation record. Repair reconciles the
@@ -531,8 +538,9 @@ inspection.
 | `--version` | Show the CLI version |
 | `--help` | Show command help |
 
-For `anolisa env`, `--quiet` suppresses human output. When combined with
-`--json`, the command still emits its JSON envelope.
+For `anolisa env`, `anolisa telemetry status`, and `anolisa register status`,
+`--quiet` suppresses human-readable output. If you also specify `--json`,
+each command still prints its JSON response.
 
 ---
 

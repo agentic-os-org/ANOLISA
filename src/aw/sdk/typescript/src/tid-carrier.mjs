@@ -1,9 +1,12 @@
 /** Attribute a trusted, synchronous Linux tool operation to its AW session. */
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { AwError, Task } from "./client.mjs";
+import { AsyncPublication } from "./async-publication.mjs";
+import { takeWorkerBinding } from "./profile-call.mjs";
 
 function parseRegistry(fd) {
   let registry;
@@ -49,20 +52,38 @@ function eager(result) {
   return result;
 }
 
-function identity(task, sessionId, sessionEpoch) {
+function taskBinding(task) {
   if (!(task instanceof Task) || !task._activeScope())
     throw new AwError("tid_carrier_session_unacknowledged");
   task.signal?.throwIfAborted();
-  const expected = {
+  return {
     cwd: task.cwd,
     adapter: task.instance.options.capabilities.adapter,
     binding_id: task.instance.options.target,
     instance_id: task.connection.handle.binding.instance_id,
-    session_epoch: sessionEpoch,
   };
+}
+
+function identity(task, sessionId, sessionEpoch) {
+  const binding = takeWorkerBinding(task) ?? taskBinding(task);
+  const expected = { ...binding, session_epoch: sessionEpoch };
   if ([sessionId, ...Object.values(expected)].some((v) => typeof v !== "string" || !v.trim()))
     throw new AwError("tid_carrier_binding_mismatch");
   return expected;
+}
+
+function checkSessionKey(key) {
+  if (typeof key !== "string" || !/\P{White_Space}/u.test(key) ||
+      /\p{Cc}/u.test(key) || !key.isWellFormed() || Buffer.byteLength(key) > 256)
+    throw new AwError("tid_carrier_binding_mismatch");
+}
+
+function keyIdentity(task, sessionKey) {
+  const binding = taskBinding(task);
+  if (Object.values(binding).some((v) => typeof v !== "string" || !v.trim()))
+    throw new AwError("tid_carrier_binding_mismatch");
+  checkSessionKey(sessionKey);
+  return Object.freeze({ instanceId: binding.instance_id, sessionKey });
 }
 
 function addon() {
@@ -170,14 +191,90 @@ export class TidCarrier {
     for (const [key, value] of Object.entries(expected))
       if (row[key] !== value) throw new AwError("tid_carrier_binding_mismatch");
     this.#run ??= this.#open();
-    return this.#run(row.slot, () => {
-      return eager(fn());
+    return eager(this.#run(row.slot, fn));
+  }
+}
+
+function checkOperation(operation, arity, expected) {
+  if (arity !== expected || typeof operation !== "function" ||
+      types.isProxy(operation) || types.isGeneratorFunction(operation))
+    throw new AwError("tid_carrier_unsupported_tool");
+}
+
+/** One writer per event loop. Dispatch again at every native worker entry. */
+export class AsyncSessionCarrier {
+  #publication;
+
+  constructor(publish) {
+    if (typeof publish !== "function" || types.isProxy(publish) || deferred(publish))
+      throw new AwError("tid_carrier_invalid_writer");
+    this.#publication = new AsyncPublication(publish);
+  }
+
+  /** Bind a listener to the active dispatch until its operation settles. */
+  bindCallback(callback) {
+    checkOperation(callback, arguments.length, 1);
+    return this.#publication.bind(callback);
+  }
+
+  /** Close stops new calls. Operations already in progress keep their original Task. */
+  bindSession(task, sessionKey) {
+    if (arguments.length !== 2) throw new AwError("tid_carrier_binding_mismatch");
+    let dispatch = this.#capture(task, sessionKey);
+    return Object.freeze({
+      async run(operation) {
+        if (!dispatch) throw new AwError("tid_carrier_closed");
+        checkOperation(operation, arguments.length, 1);
+        return dispatch(operation);
+      },
+      close() { dispatch = undefined; },
     });
+  }
+
+  async runTool(task, sessionKey, operation) {
+    checkOperation(operation, arguments.length, 3);
+    return this.#capture(task, sessionKey)(operation);
+  }
+
+  #capture(task, sessionKey) {
+    const marker = keyIdentity(task, sessionKey);
+    const { instance, binding, connection, signal } = task;
+    const scopeId = binding.instance_id;
+    const { handle } = connection;
+    const root = handle.binding;
+    // A replacement must never renew a retained dispatch, even with the same IDs.
+    let valid = true;
+    const live = () => valid &&= task.instance === instance && task.signal === signal &&
+      !signal?.aborted && task.connection === connection && task.binding === binding &&
+      binding.instance_id === scopeId && connection.handle === handle && handle.binding === root &&
+      root.instance_id === marker.instanceId && task._activeScope();
+    return async operation => {
+      try {
+        return await this.#publication.run(marker, live, operation);
+      } catch (error) {
+        if (error?.code === "tid_carrier_session_unacknowledged") signal?.throwIfAborted();
+        throw error;
+      }
+    };
   }
 }
 
 /** Publish the dispatch identity on the calling thread for a synchronous tool. */
 export class SessionCarrier {
+  #sync;
+
+  constructor(publish) {
+    this.#sync = new SyncPublication(publish);
+  }
+
+  runToolSync(task, sessionId, sessionEpoch, fn) {
+    this.#sync.check(fn);
+    const { instance_id: instanceId } = identity(task, sessionId, sessionEpoch);
+    return this.#sync.run(Object.freeze({ instanceId, sessionId, sessionEpoch }), fn);
+  }
+}
+
+class SyncPublication {
   #publish;
   #current = null;
   #failed = false;
@@ -196,26 +293,75 @@ export class SessionCarrier {
     }
   }
 
-  runToolSync(task, sessionId, sessionEpoch, fn) {
-    if (typeof fn !== "function" || types.isProxy(fn) ||
-        deferred(fn))
+  check(fn) {
+    if (typeof fn !== "function" || types.isProxy(fn) || deferred(fn))
       throw new AwError("tid_carrier_unsupported_tool");
     if (this.#failed) throw new AwError("tid_carrier_publication_failed");
-    const { instance_id: instanceId } = identity(task, sessionId, sessionEpoch);
-    const marker = Object.freeze({ instanceId, sessionId, sessionEpoch });
+  }
+
+  run(marker, fn) {
     const previous = this.#current;
     this.#write(marker);
     this.#current = marker;
+    let result;
     try {
-      return eager(fn());
+      result = fn();
     } finally {
       this.#current = previous;
       try {
         this.#write(previous);
       } catch (error) {
         this.#failed = true;
+        discardPromise(result);
         throw error;
       }
     }
+    return eager(result);
   }
+}
+
+/** Borrow the launcher-verified AgentSight v3 table for this runtime. */
+export function createSightSessionWriter(fd, handoff, binding) {
+  if (process.arch !== "x64" || process.platform !== "linux")
+    throw new AwError("tid_carrier_bpf_architecture");
+  if (!Array.isArray(handoff) || handoff.length !== 4 ||
+      handoff[0] !== 3 || handoff[1] !== 1024 || handoff[2] !== 64 ||
+      handoff[3]?.carrier_abi !== 3)
+    throw new AwError("tid_carrier_invalid_abi");
+  const { instanceId, awInstanceId } = binding ?? {};
+  if (typeof instanceId !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(instanceId) ||
+      instanceId === "00000000-0000-0000-0000-000000000000" ||
+      handoff[3].instance_id !== instanceId ||
+      typeof awInstanceId !== "string" || !awInstanceId.trim())
+    throw new AwError("tid_carrier_binding_mismatch");
+  const { sightV3 } = addon();
+  if (!sightV3) throw new AwError("tid_carrier_native_unavailable");
+  const write = sightV3(fd, binding.testFile === true);
+  // A host-managed mark and runToolSync have separate restore stacks.
+  let syncOwner;
+  function update(identity, sync) {
+    if (syncOwner !== undefined && syncOwner !== sync)
+      throw new AwError("tid_carrier_slot_collision");
+    let digest = null;
+    if (identity !== null) {
+      if (identity?.instanceId !== awInstanceId) throw new AwError("tid_carrier_binding_mismatch");
+      const { sessionKey } = identity;
+      checkSessionKey(sessionKey);
+      digest = createHash("sha256").update("agentsight/session-carrier/v3\0")
+        .update(sessionKey, "utf8").digest();
+    }
+    const result = write(digest);
+    if (result === true) syncOwner = identity === null ? undefined : sync;
+    return result;
+  }
+  const publish = (identity) => update(identity, false);
+  const sync = new SyncPublication((marker) => update(marker, true));
+  publish.runToolSync = function (task, sessionKey, fn) {
+    if (arguments.length !== 3) throw new AwError("tid_carrier_unsupported_tool");
+    sync.check(fn);
+    return sync.run(keyIdentity(task, sessionKey), fn);
+  };
+  publish.close = () => write();
+  return publish;
 }

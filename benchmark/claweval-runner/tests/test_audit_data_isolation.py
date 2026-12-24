@@ -226,3 +226,42 @@ class TestPhaseConvertAuditDataPath:
 
         with patch("ce_runner.pipeline.subprocess.run", side_effect=mock_run):
             phase_convert(str(session_file), str(task_yaml), str(output_file))
+
+
+@pytest.mark.parametrize("calendar", [None, [], "missing"])
+def test_saved_required_service_must_have_an_audit_object(tmp_path, calendar):
+    from ce_runner.session_trace_converter import (
+        RequiredAuditError,
+        convert_session_to_trace,
+    )
+
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        json.dumps({"type": "message", "message": {"role": "user", "content": []}})
+    )
+    task = {
+        "task_id": "T086",
+        "expected_actions": [
+            {"service": "mail", "required": True},
+            {"service": "calendar", "required": False},
+            {"service": "calendar"},
+            {"service": "notes", "required": False},
+        ],
+    }
+    trace = tmp_path / "trace.jsonl"
+    audits = {"mail": {}, "calendar": {"created_events": []}}
+    with patch("ce_runner.session_trace_converter.fetch_audit_data") as fetch:
+        convert_session_to_trace(
+            str(session), task, str(trace), preloaded_audit_data=audits
+        )
+        saved = trace.read_bytes()
+        if calendar == "missing":
+            del audits["calendar"]
+        else:
+            audits["calendar"] = calendar
+        with pytest.raises(RequiredAuditError, match="calendar"):
+            convert_session_to_trace(
+                str(session), task, str(trace), preloaded_audit_data=audits
+            )
+        fetch.assert_not_called()
+    assert trace.read_bytes() == saved

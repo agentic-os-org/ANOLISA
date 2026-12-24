@@ -91,6 +91,7 @@ import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -114,6 +115,11 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
+_FALSE_TASK_COMPLETE_RE = re.compile(
+    r"""\bTASK_COMPLETE\b["']?[ \t\r\n]*[:=][ \t\r\n]*["']?"""
+    r"(?:false\b|null\b|no\b|-?0(?:\.0+)?(?:e[+-]?[0-9]+)?(?![\w.]))",
+    re.IGNORECASE,
+)
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 _SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell"})
@@ -276,13 +282,14 @@ def _load_json_dict(path: str) -> dict[str, Any]:
     try:
         with open(path, encoding="utf-8-sig") as handle:
             data = json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            # A valid JSON tree can exceed the recursion limit during copying.
+            if isinstance(data, dict):
+                return copy.deepcopy(data)
+    except (OSError, ValueError, RecursionError) as exc:
         _log.warning("%s: failed to load JSON config %s: %s", _LOG_PREFIX, path, exc)
         return {}
-    if not isinstance(data, dict):
-        _log.warning("%s: ignoring non-object JSON config %s", _LOG_PREFIX, path)
-        return {}
-    return copy.deepcopy(data)
+    _log.warning("%s: ignoring non-object JSON config %s", _LOG_PREFIX, path)
+    return {}
 
 
 def _write_private_json(path: str, payload: dict[str, Any]) -> None:
@@ -354,7 +361,9 @@ def _has_affirmative_task_complete(text: str) -> bool:
         # Code spans may wrap within prose. Blank lines and quoted examples
         # end the paragraph so unmatched backticks cannot hide a later signal.
         for paragraph in re.split(r"(?m)^[ \t]*(?:>.*)?$", segment.content):
-            for line in _INLINE_CODE_RE.sub(" ", paragraph).splitlines():
+            # JSON permits a newline before or after the field separator.
+            prose = _INLINE_CODE_RE.sub(" ", paragraph)
+            for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
                     continue
                 if _NEGATED_TASK_COMPLETE_RE.search(line):
@@ -378,7 +387,7 @@ def _command_from_tool_entry(entry: Any) -> str | None:
     if isinstance(raw_args, str):
         try:
             raw_args = json.loads(raw_args)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return None
     if not isinstance(raw_args, dict):
         return None
@@ -430,11 +439,11 @@ def _strip_trailing_shell_comment(line: str) -> str:
     return line
 
 
-def _find_unquoted_heredoc(line: str) -> tuple[str, str, str] | None:
+def _find_unquoted_heredoc(line: str) -> tuple[str, str, str, bool] | None:
     """Locate the first <<MARK / <<'MARK' / <<"MARK" / <<-MARK operator outside quotes.
 
-    Returns (marker, before, after) — the text before and after the
-    operator — or None when the line has no unquoted heredoc operator. An
+    Returns (marker, before, after, strip_tabs) or None when the line
+    has no unquoted heredoc operator. Only <<- strips leading tabs. An
     operator inside a quoted string (echo "<<'EOF'") is data, not a
     heredoc: matching it would swallow the following commands as body.
     """
@@ -453,7 +462,7 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str] | None:
                     quote = None
         if quote is None:
             marker = m.group(2) or m.group(3) or m.group(4)
-            return marker, line[: m.start()], line[m.end():]
+            return marker, line[: m.start()], line[m.end() :], m.group(1) == "-"
     return None
 
 
@@ -473,6 +482,27 @@ def _no_output_timeout(stdout: str, stderr: str) -> bool:
     ) is not None
 
 
+def _has_reply_fields(reply: dict[str, Any] | None) -> bool:
+    """Distinguish a reply envelope from standalone JSON log records."""
+    if not reply:
+        return False
+    meta = _dict_or_empty(reply.get("meta"))
+    payloads = reply.get("payloads")
+    if isinstance(payloads, list) and (
+        _turn_failed(reply) or any(isinstance(item, dict) and item for item in payloads)
+    ):
+        return True
+    for key in ("finalAssistantVisibleText", "finalAssistantRawText"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return True
+    for key in ("toolCalls", "tool_calls"):
+        calls = meta.get(key)
+        if isinstance(calls, list) and any(isinstance(call, dict) and call for call in calls):
+            return True
+    return False
+
+
 def _turn_failed(reply: dict[str, Any] | None) -> bool:
     """The local CLI can exit zero even when the agent reports a failed turn."""
     meta = _dict_or_empty((reply or {}).get("meta"))
@@ -484,6 +514,21 @@ def _turn_failed(reply: dict[str, Any] | None) -> bool:
     )
 
 
+def _routing_reply(reply: dict[str, Any] | None) -> dict[str, Any]:
+    """Route only successful payloads when a turn includes diagnostics."""
+    if not reply:
+        return {}
+    payloads = reply.get("payloads")
+    if not isinstance(payloads, list):
+        return reply
+    usable = [item for item in payloads if _dict_or_empty(item).get("isError") is not True]
+    if len(usable) == len(payloads):
+        return reply
+    # Aggregate metadata can mirror failed text or tool calls without
+    # carrying their per-payload error flag.
+    return {"payloads": usable}
+
+
 def _token_count(value: object) -> int | None:
     """Accept whole JSON numbers, excluding booleans and negative counts."""
     if isinstance(value, float) and value.is_integer():
@@ -493,7 +538,33 @@ def _token_count(value: object) -> int | None:
     return value
 
 
-def _session_usage(line: bytes) -> tuple[int, int] | None:
+def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None:
+    """Select one transcript before inspecting usage, even for empty trials."""
+    expected = f"{session_id}.jsonl" if session_id else None
+    newest: str | None = None
+    newest_ns = 0
+    for path in sorted(glob.glob(os.path.join(glob.escape(sessions_dir), "*.jsonl"))):
+        name = os.path.basename(path)
+        if expected and name != expected:
+            continue
+        # OpenClaw can finish writing a trajectory after the last reply.
+        if name.endswith(".trajectory.jsonl"):
+            continue
+        try:
+            info = os.stat(path)
+        except OSError:
+            # Files can disappear between discovery and metadata collection.
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if expected:
+            return path
+        if newest is None or info.st_mtime_ns > newest_ns:
+            newest, newest_ns = path, info.st_mtime_ns
+    return newest
+
+
+def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     """Validate a whole round before either running total can change."""
     try:
         event = json.loads(line.decode("utf-8-sig"))
@@ -512,7 +583,10 @@ def _session_usage(line: bytes) -> tuple[int, int] | None:
     out = _token_count(usage.get("output", 0))
     if inp is None or out is None:
         return None
-    return inp, out
+    event_id = event.get("id")
+    if not isinstance(event_id, str) or not event_id:
+        event_id = None
+    return inp, out, event_id
 
 
 class OpenClawExternalAgent(BaseAgent):
@@ -542,6 +616,8 @@ class OpenClawExternalAgent(BaseAgent):
     _MAX_EXEC_STDERR_CHARS: int = 1000
     _MAX_CMD_OUTPUT_CHARS: int = 2000
     _MAX_ERROR_OUTPUT_CHARS: int = 500
+    # One Linux argv string on 4 KiB pages, excluding the terminating NUL.
+    _MAX_FOLLOWUP_BYTES: int = 128 * 1024 - 1
     _DEBUG_OUTPUT_CHARS: int = 500
     _DEBUG_TEXT_CHARS: int = 300
 
@@ -607,18 +683,29 @@ class OpenClawExternalAgent(BaseAgent):
         return os.environ.get("OPENCLAW_VERSION", "2026.4.14")
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        # Extract task name (e.g. "crack-7z-hash__abc123" -> "crack-7z-hash")
+        # Harbor supplies the task short name separately from the trial ID.
+        # A double underscore can be part of that short name. Older callers
+        # put the trial name itself in environment_name.
         env_name = getattr(environment, "environment_name", "")
-        self._task_name = env_name.split("__")[0] if "__" in env_name else env_name
+        session = getattr(environment, "session_id", None)
+        self._task_name = env_name
+        if (
+            not isinstance(session, str)
+            or not session.strip()
+            or session == env_name
+            or env_name.endswith(f"__{session}")
+        ):
+            self._task_name = env_name.rsplit("__", 1)[0]
 
         self._skill_hint = self._load_skill_hint()
 
-        if hasattr(environment, "session_id"):
-            self._profile_name = re.sub(
-                r"[^a-zA-Z0-9_-]", "_", environment.session_id
-            )
-        else:
-            self._profile_name = f"task_{uuid.uuid4().hex[:8]}"
+        # OpenClaw requires an alphanumeric first character and at most
+        # 64 characters. Keep the original session ID for Docker lookup.
+        profile = re.sub(r"[^a-zA-Z0-9_-]", "_", session) if isinstance(session, str) else ""
+        self._profile_name = (
+            profile if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile)
+            else f"task_{uuid.uuid4().hex[:8]}"
+        )
 
         container_id = await self._detect_harbor_container(environment)
         if not container_id:
@@ -628,9 +715,7 @@ class OpenClawExternalAgent(BaseAgent):
 
         self._harbor_container_id = container_id
 
-        returncode, stdout, stderr = await asyncio.get_event_loop().run_in_executor(
-            None, self._sync_run_openclaw, ["openclaw", "--version"]
-        )
+        returncode, stdout, stderr = await self._run_openclaw(["openclaw", "--version"], {})
         if returncode != 0:
             raise RuntimeError(
                 "openclaw not available on host\n"
@@ -639,6 +724,11 @@ class OpenClawExternalAgent(BaseAgent):
 
         await self._validate_docker_container(container_id)
         await self._setup_container_info(container_id)
+        # Harbor exec() uses the task workdir when no explicit cwd is
+        # supplied. It can differ from the image's Config.WorkingDir.
+        workdir = getattr(getattr(environment, "task_env_config", None), "workdir", None)
+        if isinstance(workdir, str) and workdir:
+            self._harbor_workdir = workdir
 
     async def run(
         self,
@@ -843,6 +933,8 @@ class OpenClawExternalAgent(BaseAgent):
         current_instruction = self._build_initial_instruction(instruction, container_id)
         iteration = 0
         oc_session_id: str | None = None
+        stdout_text = stderr_text = ""
+        parsed: dict[str, Any] | None = None
 
         while not max_iterations or iteration < max_iterations:
             iteration += 1
@@ -903,6 +995,13 @@ class OpenClawExternalAgent(BaseAgent):
                 if returncode == 0 and _no_output_timeout(stdout_text, stderr_text):
                     returncode = -1
 
+            # A clean exit without a JSON reply is a protocol failure.
+            # Re-prompting here can repeat indefinitely with the default
+            # unlimited iteration budget. Check after the one allowed retry.
+            if returncode == 0 and not _turn_failed(parsed) and not _has_reply_fields(parsed):
+                returncode = 1
+                stderr_text += f"\n{_LOG_PREFIX}: missing OpenClaw JSON reply\n"
+
             # Even an unsuccessful response can identify the trial transcript.
             if not oc_session_id and isinstance(parsed, dict):
                 meta = parsed.get("meta")
@@ -928,10 +1027,12 @@ class OpenClawExternalAgent(BaseAgent):
                 )
                 break
 
-            # Extract commands from parsed response.
-            commands = self._extract_commands(parsed)
-            extracted_text = self._extract_final_text(parsed) or ""
-            tool_cmds = self._extract_toolcall_commands(parsed) if parsed else []
+            # Error payloads may quote commands or completion markers. Keep
+            # the original envelope for diagnostics and session accounting.
+            routing = _routing_reply(parsed)
+            commands = self._extract_commands(routing)
+            extracted_text = self._extract_final_text(routing) or ""
+            tool_cmds = self._extract_toolcall_commands(routing)
             bash_cmds = (
                 self._extract_commands_from_text(extracted_text)
                 if extracted_text else []
@@ -949,7 +1050,6 @@ class OpenClawExternalAgent(BaseAgent):
                 )
 
             if commands:
-                cmd_outputs: list[str] = []
                 for i, cmd_str in enumerate(commands):
                     self.logger.info(
                         "%s: exec[%d] %s", _LOG_PREFIX, i, cmd_str[:200],
@@ -969,21 +1069,15 @@ class OpenClawExternalAgent(BaseAgent):
                         "stdout": result_stdout[:self._MAX_EXEC_STDOUT_CHARS],
                         "stderr": result_stderr[:self._MAX_EXEC_STDERR_CHARS],
                     })
-                    cmd_outputs.append(
-                        f"Command: {cmd_str}\n"
-                        f"Exit code: {result_code}\n"
-                        f"Output:\n{result_stdout[:self._MAX_CMD_OUTPUT_CHARS]}\n"
-                        f"Errors:\n{result_stderr[:self._MAX_ERROR_OUTPUT_CHARS]}"
-                    )
 
                 current_instruction = self._build_followup_instruction(
-                    cmd_outputs, instruction,
+                    all_executions[-len(commands):],
+                    echo_budget=self._echo_budget(parsed, stdout_text, stderr_text),
                 )
                 continue
 
             # No commands extracted – check if task is complete.
-            oc_text = self._extract_final_text(parsed) or ""
-            is_complete = _has_affirmative_task_complete(oc_text)
+            is_complete = _has_affirmative_task_complete(extracted_text)
             if is_complete and all_executions:
                 self.logger.info(
                     "%s: iteration %d | TASK_COMPLETE received",
@@ -1020,17 +1114,13 @@ class OpenClawExternalAgent(BaseAgent):
                 "say TASK_COMPLETE if the task is truly finished."
             )
 
-        if not final_result:
-            final_result = {
-                "mode": "hybrid-docker",
-                "returncode": 1,
-                "stdout": "",
-                "stderr": "Max iterations reached",
-                "parsed_json": None,
-                "container_id": container_id,
-                "iterations": iteration,
-                "harbor_executions": all_executions,
-            }
+        if final_result is None:
+            # Reaching the budget fails the trial, not the last CLI call.
+            reason = "Max iterations reached"
+            final_result = self._build_result(
+                1, stdout_text, f"{stderr_text}\n{reason}" if stderr_text else reason,
+                parsed, container_id, iteration, all_executions,
+            )
 
         # Collect per-round token usage from OpenClaw session JSONL.
         session_token_report = self._collect_session_tokens(
@@ -1053,27 +1143,15 @@ class OpenClawExternalAgent(BaseAgent):
     ) -> dict[str, Any] | None:
         """Read OpenClaw session JSONL and extract per-round token usage."""
         sessions_dir = os.path.join(profile_dir, "agents", agent_id, "sessions")
-        jsonl_files = sorted(
-            glob.glob(os.path.join(glob.escape(sessions_dir), "*.jsonl"))
-        )
-        if not jsonl_files:
+        jsonl_path = _session_transcript(sessions_dir, session_id)
+        if jsonl_path is None:
             return None
-
-        if session_id:
-            session_filename = f"{session_id}.jsonl"
-            jsonl_path = next(
-                (path for path in jsonl_files if os.path.basename(path) == session_filename),
-                None,
-            )
-            if jsonl_path is None:
-                return None
-        else:
-            jsonl_path = max(jsonl_files, key=os.path.getmtime)
 
         rounds: list[dict[str, Any]] = []
         total_input = 0
         total_output = 0
         prev_input = 0
+        seen_event_ids: set[str] = set()
 
         try:
             with open(jsonl_path, "rb") as f:
@@ -1081,7 +1159,11 @@ class OpenClawExternalAgent(BaseAgent):
                     counts = _session_usage(line)
                     if counts is None:
                         continue
-                    inp, out = counts
+                    inp, out, event_id = counts
+                    if event_id is not None:
+                        if event_id in seen_event_ids:
+                            continue
+                        seen_event_ids.add(event_id)
                     delta = inp - prev_input
                     total_input += inp
                     total_output += out
@@ -1147,14 +1229,112 @@ class OpenClawExternalAgent(BaseAgent):
         )
         return "".join(parts)
 
+    def _echo_budget(
+        self, reply: dict[str, Any] | None, stdout: str, stderr: str,
+    ) -> int | None:
+        """Budget for a prompt echo and a potentially larger next reply."""
+        meta = reply.get("meta") if reply else None
+        prompt = meta.get("finalPromptText") if isinstance(meta, dict) else None
+        if not isinstance(prompt, str):
+            return None
+        # Some CLI releases write the JSON reply to stderr, even on success.
+        encoded = json.dumps(prompt, ensure_ascii=False)
+        for stream, data in (("STDOUT", stdout), ("STDERR", stderr)):
+            if '"finalPromptText"' in data and encoded in data:
+                cap = _parse_env_int(
+                    f"OPENCLAW_MAX_{stream}_BYTES",
+                    self._DEFAULT_MAX_STDOUT_BYTES,
+                    extra_env=self._extra_env,
+                )
+                overhead = len(data.encode()) - len(encoded.encode()) + 2
+                # A longer command batch and its metadata can grow together.
+                # Keep an eighth of the remaining space for that growth.
+                available = max(0, cap - overhead)
+                return available * 7 // 8
+        return None
+
     def _build_followup_instruction(
-        self, cmd_outputs: list[str], original_task: str,
+        self,
+        results: list[dict[str, Any]],
+        *,
+        echo_budget: int | None = None,
     ) -> str:
-        return (
-            f"Results of your commands:\n\n{chr(10).join(cmd_outputs)}\n\n"
-            "Continue with more bash commands in ```bash``` code blocks, "
+        prefix = "Results of your commands:\n\n"
+        suffix = (
+            "\n\nContinue with more bash commands in ```bash``` code blocks, "
             "or say TASK_COMPLETE if done."
         )
+        marker = "\n[truncated]\n"
+
+        def size(text: str) -> int:
+            if echo_budget is not None:
+                # JSON.stringify escapes newlines, quotes and control characters.
+                return len(json.dumps(text, ensure_ascii=False).encode()) - 2
+            return len(text.encode())
+
+        # One Linux argument must fit even if the CLI never echoes prompts.
+        ceiling = self._MAX_FOLLOWUP_BYTES
+        if echo_budget is not None:
+            ceiling = min(ceiling, echo_budget)
+
+        # A tiny configured cap may not even fit the next reply. Keep the
+        # instructions and room for one escaped character at each end.
+        minimum = size(marker) + 12
+        budget = max(minimum, ceiling - size(prefix + suffix))
+        template = "Command: {}\nExit code: {}\nOutput:\n{}\nErrors:\n{}"
+        rows = [
+            (
+                r["command"],
+                r["returncode"],
+                r["stdout"][:self._MAX_CMD_OUTPUT_CHARS],
+                r["stderr"][:self._MAX_ERROR_OUTPUT_CHARS],
+            )
+            for r in results
+        ]
+
+        # Reserve labels, exit codes and separators before sharing the
+        # remaining space. Short fields leave more room for longer ones.
+        available = budget - max(0, len(rows) - 1) * size("\n")
+        sizes = []
+        for command, code, out, err in rows:
+            available -= size(template.format("", code, "", ""))
+            sizes.extend((size(command), size(out), size(err)))
+        limit = budget
+        if sum(sizes) > available:
+            for i, length in enumerate(sorted(sizes)):
+                limit = available // (len(sizes) - i)
+                if length > limit:
+                    break
+                available -= length
+
+        def clipped(text: str, limit: int) -> str:
+            if size(text) <= limit:
+                return text
+            # Cut at character boundaries, accounting for UTF-8 and JSON
+            # escapes without serializing a partial character or escape.
+            room = limit - size(marker)
+
+            def end(space: int, tail: bool) -> str:
+                low, high = 1, min(len(text), space)
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    if size(text[-mid:] if tail else text[:mid]) <= space:
+                        low = mid
+                    else:
+                        high = mid - 1
+                return text[-low:] if tail else text[:low]
+
+            return end(room // 2, False) + marker + end(room - room // 2, True)
+
+        # With too many commands even the labels can exceed the budget.
+        if limit < minimum:
+            body = "\n".join(template.format(*row) for row in rows)
+            return prefix + clipped(body, budget) + suffix
+        body = "\n".join(
+            template.format(clipped(cmd, limit), code, clipped(out, limit), clipped(err, limit))
+            for cmd, code, out, err in rows
+        )
+        return prefix + body + suffix
 
     # ==================================================================
     # Skill hint loading (per-task hints for the agent)
@@ -1171,7 +1351,12 @@ class OpenClawExternalAgent(BaseAgent):
         if not self._task_name:
             return ""
 
-        dataset_dir = os.environ.get("DATASET_DIR", self._DEFAULT_DATASET_DIR)
+        # Resolve hints before launching the CLI, using the same trial
+        # overrides. An explicit opt-out must win over the host setting.
+        extra = self._extra_env or {}
+        dataset_dir = extra.get(
+            "DATASET_DIR", os.environ.get("DATASET_DIR", self._DEFAULT_DATASET_DIR)
+        )
         task_dir = os.path.join(dataset_dir, self._task_name)
 
         # 1. Try manual skill.md first.
@@ -1202,7 +1387,7 @@ class OpenClawExternalAgent(BaseAgent):
                 pass
 
         # 2. Auto-generate from solution/solve.sh (opt-in via SKILL_FROM_SOLUTION=1).
-        if os.environ.get("SKILL_FROM_SOLUTION", "0") != "1":
+        if extra.get("SKILL_FROM_SOLUTION", os.environ.get("SKILL_FROM_SOLUTION")) != "1":
             return ""
 
         solve_path = os.path.join(task_dir, "solution", "solve.sh")
@@ -1261,12 +1446,11 @@ class OpenClawExternalAgent(BaseAgent):
             # captured the target file as literally ">", and the other
             # forms let every body line leak into the steps as a
             # standalone command.
-            marker: str | None = None
             target_file: str | None = None
             cmd_text: str | None = None
             heredoc = _find_unquoted_heredoc(line)
             if heredoc:
-                marker, before, after = heredoc
+                marker, before, after, strip_tabs = heredoc
                 m = re.match(r"\s*(>>?)\s*(\S+)\s*$", after)
                 if m:
                     # "<cmd> <<'MARK' > file" / ">> file"  (redirect after)
@@ -1302,7 +1486,6 @@ class OpenClawExternalAgent(BaseAgent):
                             if args:
                                 target_file = args[-1]
 
-            if marker:
                 if target_file:
                     label = f"Write {target_file} with heredoc:"
                 else:
@@ -1313,11 +1496,12 @@ class OpenClawExternalAgent(BaseAgent):
                 i += 1
                 body_lines: list[str] = []
                 while i < len(lines):
-                    if lines[i].strip() == marker:
-                        i += 1
-                        break
-                    body_lines.append(lines[i])
+                    # Spaces and trailing tabs are significant even with <<-.
+                    body_line = lines[i].lstrip("\t") if strip_tabs else lines[i]
                     i += 1
+                    if body_line == marker:
+                        break
+                    body_lines.append(body_line)
                 body = "\n".join(body_lines)
                 if len(body) > OpenClawExternalAgent._MAX_HEREDOC_BODY_CHARS:
                     body = (
@@ -1669,6 +1853,10 @@ class OpenClawExternalAgent(BaseAgent):
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await proc.communicate()
+            # Partial output cannot establish that a match is unique.
+            if proc.returncode != 0:
+                self.logger.warning("%s: docker ps exited with %s", _LOG_PREFIX, proc.returncode)
+                return None
             rows = [
                 parts
                 for line in stdout.decode(errors="replace").splitlines()
@@ -1676,6 +1864,17 @@ class OpenClawExternalAgent(BaseAgent):
             ]
 
             if session_id:
+                # Harbor passes a normalized project name to Docker Compose.
+                # Prefer that exact project over legacy token matches.
+                project = session_id.lower()
+                if not re.match(r"[a-z0-9]", project):
+                    project = "0" + project
+                project = re.sub(r"[^a-z0-9_-]", "-", project)
+                main = re.compile(rf"{re.escape(project)}(?:-main-|_main_)[0-9]+")
+                exact = [cid for cid, name in rows if main.fullmatch(name.lstrip("/"))]
+                if exact:
+                    return exact[0] if len(exact) == 1 else None
+
                 matches = [
                     cid for cid, name in rows if _container_matches_session(name, session_id)
                 ]
@@ -1901,13 +2100,9 @@ class OpenClawExternalAgent(BaseAgent):
     def _select_reply(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Prefer reply fields over generic log metadata on either stream."""
         for data in candidates:
-            meta = _dict_or_empty(data.get("meta"))
-            if isinstance(data.get("payloads"), list) or any(
-                key in meta for key in (
-                    "finalAssistantVisibleText", "finalAssistantRawText",
-                    "toolCalls", "tool_calls",
-                )
-            ):
+            # An aborted CLI turn may omit payloads altogether. Preserve
+            # its explicit failure ahead of a stale reply on stderr.
+            if _turn_failed(data) or _has_reply_fields(data):
                 return data
         for data in candidates:
             if "agentMeta" in _dict_or_empty(data.get("meta")):
@@ -1938,6 +2133,14 @@ class OpenClawExternalAgent(BaseAgent):
                 parsed, end = decoder.raw_decode(cleaned, brace)
             except json.JSONDecodeError:
                 pos = brace + 1
+                continue
+            except (ValueError, RecursionError):
+                # Decoder limits (integer digits or nesting) can reject a
+                # whole log record. Do not promote its nested objects.
+                newline = cleaned.find("\n", brace)
+                if newline == -1:
+                    break
+                pos = newline + 1
                 continue
             if isinstance(parsed, dict):
                 results.append(parsed)
@@ -2029,7 +2232,10 @@ class OpenClawExternalAgent(BaseAgent):
                 "workspace_dir": prompt_report.get("workspaceDir"),
             }
 
-            final_message = self._extract_final_text(parsed)
+            # Successful turns must report the same text used for routing.
+            # Keep failure diagnostics and the original streams intact.
+            message = _routing_reply(parsed) if execution.get("returncode") == 0 else parsed
+            final_message = self._extract_final_text(message)
             if final_message:
                 metadata["final_message"] = final_message
 

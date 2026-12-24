@@ -20,15 +20,19 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from swe_runner.agents.cosh.adapter import CoshAdapter
 from swe_runner.agents.lifecycle import PreparedAgentRun
 from swe_runner.agents.openclaw.adapter import OpenClawAdapter
-from swe_runner.common.models import AgentConfig, AgentResult, Settings, SWEInstance
+from swe_runner.common.models import AgentConfig, AgentResult, InstanceResult, Settings, SWEInstance
 from swe_runner.run.execution.orchestrator import Orchestrator
 
 SAMPLE_DIFF = "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n@@ -1 +1 @@\n-old\n+new\n"
@@ -601,3 +605,82 @@ def test_run_batch_openclaw_cleans_local_sandbox_on_failure(tmp_path: Path) -> N
     sandbox_manager = mock_sandbox_manager_cls.return_value
     sandbox_manager.configure.assert_called_once()
     sandbox_manager.remove_agent_containers.assert_called_once_with("instance-openclaw")
+
+
+def _ok_result(instance: SWEInstance) -> InstanceResult:
+    agent_result = AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=0.1)
+    return InstanceResult(instance=instance, prediction=None, agent_result=agent_result, success=True)
+
+
+def _tracking_executor(shutdown_calls: list[tuple[bool, bool]], release: threading.Event) -> type[ThreadPoolExecutor]:
+    class TrackingExecutor(ThreadPoolExecutor):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_calls.append((wait, cancel_futures))
+            release.set()
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    return TrackingExecutor
+
+
+def test_run_batch_cancels_queued_instances_on_interrupt(tmp_path: Path) -> None:
+    started: list[str] = []
+    shutdown_calls: list[tuple[bool, bool]] = []
+    first_started, release_first, first_finished = threading.Event(), threading.Event(), threading.Event()
+    agent = FakeAdapter(output=SAMPLE_DIFF)
+    orchestrator = Orchestrator(agent, Settings(agent=AgentConfig(name="fake", workers=1)))
+
+    def blocking_single(instance: SWEInstance, _output_dir: Path) -> InstanceResult:
+        started.append(instance.instance_id)
+        first_started.set()
+        assert release_first.wait(timeout=5)
+        first_finished.set()
+        return _ok_result(instance)
+
+    def interrupt_wait(_futures: list[object]) -> object:
+        assert first_started.wait(timeout=5)
+        raise KeyboardInterrupt
+
+    exec_cls = _tracking_executor(shutdown_calls, release_first)
+    with (
+        patch.object(agent, "post_batch") as mock_post,
+        patch.object(orchestrator, "run_single", side_effect=blocking_single),
+        patch("swe_runner.run.execution.orchestrator.ThreadPoolExecutor", exec_cls),
+        patch("swe_runner.run.execution.orchestrator.as_completed", side_effect=interrupt_wait),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        orchestrator.run_batch([make_instance(f"inst-{i}") for i in range(3)], tmp_path)
+
+    assert shutdown_calls == [(True, True)] and first_finished.is_set() and started == ["inst-0"]
+    mock_post.assert_called_once_with()
+
+
+def test_run_batch_concurrent_worker_error_skips_unstarted_instances(tmp_path: Path) -> None:
+    started: list[str] = []
+    shutdown_calls: list[tuple[bool, bool]] = []
+    lock, both_running, release_second = threading.Lock(), threading.Barrier(2, timeout=5), threading.Event()
+    agent = FakeAdapter(output=SAMPLE_DIFF)
+    completed: list[InstanceResult] = []
+    orchestrator = Orchestrator(agent, Settings(agent=AgentConfig(name="fake", workers=2)), on_result=completed.append)
+
+    def fake_run_single(instance: SWEInstance, _output_dir: Path) -> InstanceResult:
+        with lock:
+            started.append(instance.instance_id)
+        if instance.instance_id in {"inst-0", "inst-1"}:
+            both_running.wait()
+        if instance.instance_id == "inst-0":
+            raise RuntimeError("storage write failed")
+        assert release_second.wait(timeout=5)
+        return _ok_result(instance)
+
+    exec_cls = _tracking_executor(shutdown_calls, release_second)
+    with (
+        patch.object(agent, "post_batch") as mock_post,
+        patch.object(orchestrator, "run_single", side_effect=fake_run_single),
+        patch("swe_runner.run.execution.orchestrator.ThreadPoolExecutor", exec_cls),
+        pytest.raises(RuntimeError, match="storage write failed"),
+    ):
+        orchestrator.run_batch([make_instance(f"inst-{i}") for i in range(4)], tmp_path)
+
+    assert shutdown_calls == [(True, True)] and set(started) == {"inst-0", "inst-1"}
+    assert [result.instance.instance_id for result in completed] == ["inst-1"]
+    mock_post.assert_called_once_with()

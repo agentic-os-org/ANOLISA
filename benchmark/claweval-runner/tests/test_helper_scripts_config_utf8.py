@@ -267,7 +267,7 @@ class TestSetupEnvIsolationEncodingAndMalformedConfigs:
 
         recorded_cmds: list[list[str]] = []
 
-        def fake_run(cmd: list[str], check: bool = True, timeout: int = 300):
+        def fake_run(cmd: list[str], check: bool = True, timeout: int = 300, env=None):
             recorded_cmds.append(cmd)
             out = "runtime: running" if cmd[:2] == ["openclaw", "gateway"] else ""
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")

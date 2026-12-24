@@ -962,6 +962,7 @@ PAP evaluates placement separately for each statement.
 |---|---|
 | File restriction with a bare `principal` and no subject predicate | Add an exact Agent type to deploy this rule to processes. |
 | Supported file rule with `principal has agentType && principal.agentType == "qoder"` | ActPlane automatically targets matching Qoder processes. An exact `ownerUid` narrows the target. Sandbox evaluates the original predicate on requests. |
+| File rule with `principal is SecCore::Cgroup` (preview) | Select a local cgroup ID or the Kubernetes container authorized by the deployment. Only AgentSight receives this rule. |
 | HTTP credential grant | Automatic Gateway placement requires an exact agent type and non-root owner UID on that grant. |
 | `process.spawn` or whole-network `network.use` | Sandbox evaluates the rule at request time. |
 
@@ -973,6 +974,24 @@ File `forbid` statements can carry a nonempty `@id("label")`. The label stays in
 the source and has no effect on file protection.
 
 A mixed Policy can target both file protection and Gateway. Each ActPlane enforcer supports one active Binding at a time.
+
+**Container file protection preview.** Submit this rule with `policy create` to restrict reads by the `agent` container and its descendant cgroups in this Pod.
+
+```cedar
+forbid(principal is SecCore::Cgroup,
+       action == SecCore::Action::"file.read", resource is SecCore::File)
+when { principal has kubernetes && principal.kubernetes.containerName == "agent"
+       && resource.path == "/workspace/secret" };
+```
+
+The container name must match the deployment. The deployment supplies the Pod UID.
+To restrict the rule to a specific Pod, add
+`principal.kubernetes has podUid && principal.kubernetes.podUid == "<pod-uuid>"`.
+A standalone host uses `principal has cgroupId && principal.cgroupId == "5690"` in place of the container predicate.
+Host enforcement needs a compatible provider. Only Kubernetes enforcement has been verified with the current mountless Sight preview.
+Policies for one container share a Scope and keep separate Bindings. Each registration currently allows one active Binding.
+After creating the Policy, check for `READY` on the Binding for the current container and revision.
+See [deployment requirements and limits](../../../../src/agent-sec-core/v2/README.md#cgroup-file-policies).
 
 Automatic file Policies with the same process target share a Scope. The daemon checks
 each Policy ID separately. When a committed replacement fails to compile, the daemon
@@ -1041,9 +1060,11 @@ process under the same UID can match. Use a dedicated non-root UID for
 credential workloads that require isolation from other user processes. A
 missing category appears in policy diagnostics and can be configured after
 the Policy is saved. If the file is missing, the daemon uses its built-in
-mappings. An invalid or unreadable file suspends automatic deployment. New
-root processes receive no automatic file Binding and automatic credential
-routes stay offline. Fix the file and restart. Sandbox requests remain available.
+mappings. An invalid or unreadable file pauses automatic deployment to processes.
+New root processes receive no automatic file Binding and automatic credential
+routes stay offline. Fix the file and restart the daemon. File policies targeting
+a Kubernetes container or `cgroupId` continue to deploy independently. Sandbox
+requests remain available.
 
 When `policy get` has automatic assignment results, it returns `automaticDiagnostics`
 with the source revision, status, reason and available `scopeId`. Use the Scope ID
@@ -1052,6 +1073,12 @@ A subject condition that process discovery cannot verify reports the affected st
 After a credential Policy update, use `gateway status` to confirm the serving
 revision. If the updated Policy cannot be admitted, Gateway withdraws routes for
 Scopes that depended on its previous revision. They resume after a current plan is admitted.
+
+For a Kubernetes container, `unassigned` indicates a selector outside the configured Pod
+or container. `waitingForCgroup` means the instance is pending. Discovery errors report
+`failed` with a `reason` until discovery succeeds. For an unchanged assignment, an
+inconclusive observation preserves existing Bindings. A verified replacement gets an
+independent Binding while the old one retires. Check the new Binding for `READY`.
 
 A JSON source envelope names the schema inside the file and is imported with
 `--language json`:
@@ -1083,9 +1110,9 @@ rules. Credential administration requires root. Before downgrading to a version 
 mixed Policies and confirm that their deployments have been withdrawn before restoring
 older policies and assignments.
 
-Policy creation success does not establish target PEP support. The current PEP
-Translator supports a Cedar `forbid` subset for deletion, ordinary-write
-restrictions and file read denial. With `file.read`, exact-file targets require
+Policy creation success does not establish target PEP support. For PID tree bindings,
+the AgentSight translator supports a Cedar `forbid` subset for deletion, ordinary writes
+and file reads. With `file.read`, exact-file targets require
 AgentSight's `file_read_protection`, and directory-tree targets require
 `directory_tree_read_protection`. See [AgentSight's read-protection
 boundaries](../agentsight/integrations.md#deny-reads-below-a-directory-tree).
@@ -1182,7 +1209,7 @@ agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 Binding and route `error.code` values contain 1–96 uppercase ASCII letters, digits,
 or underscores. A malformed code appears as `RECONCILE_INTERNAL_ERROR` with its original `error.kind`.
 
-When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. The first start upgrades the policy database to version 3. Retain a consistent pre-upgrade database backup for rollback.
+When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. Back up the policy database before the first start, which upgrades it to SQLite schema version 4. To roll back to a daemon that supports only version 3, restore the consistent pre-upgrade backup before starting it.
 
 Application progresses from `PENDING_APPLY` through `APPLYING` to `READY`.
 Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with

@@ -77,6 +77,11 @@ Cosh 将 `COSH_HOOK_EMPTY_OUTPUT_POLICY` 设置为当次调用实际使用的 `b
 默认超时为 60 秒；需要快速完成的检查可以设置更短的 `timeout`。
 同一事件的多个 Hook 需要按顺序运行时，设置 `sequential = true`。
 
+如果 `PreToolUse` Hook 通过 `hookSpecificOutput.tool_input` 修改工具参数，
+`cosh-core` 会按策略重新检查合并后的参数。修改可能触发审批或阻止调用，
+但不能撤销已有的拒绝或审批要求，包括 Hook 的 `ask`。审批提示和执行审计记录
+反映最终参数，`tool.requested` 事件保留原始参数的哈希值。
+
 Hook 返回 `ask` 时，可以附带可选的 `approvalReason`：
 
 ```json

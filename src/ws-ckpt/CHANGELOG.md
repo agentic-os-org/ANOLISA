@@ -2,6 +2,33 @@
 
 [中文版](CHANGELOG_zh.md)
 
+## 0.8.1
+
+### Added
+- Added `reverse: true` to Hermes `ws-ckpt-list` to show newest snapshots first. Keep the same direction when paging; the default order is unchanged (#13841)
+
+### Changed
+- **Changes to user access permissions:** Non-root users can perform write operations, view diffs, preview rollbacks, and read guarded receipts and workspace policies only for workspaces they own. Reloading daemon configuration requires root; `list`, `status`, and global configuration reads are unaffected (#11692)
+- Daemon startup normalizes legacy workspace paths when it can verify them. It leaves unexpected workspace paths untouched and explains how to repair them (#13130)
+- The daemon rejects symlinks and non-regular files as lockfiles or operations logs. Shutdown no longer removes a successor daemon's lockfile, and guarded V2 rollbacks are recorded in the operations audit log (#13130, #13725, #14612)
+- Daemon shutdown waits for cleanup and metadata writes, so slow storage can delay exit. An unregister already in progress can finish after the client times out, and cleanup sees committed policy changes even if the client times out before receiving a reply. Local connections have concurrency limits and I/O timeouts (#12803, #13235)
+
+### Fixed
+- `init` now takes directory paths, leaves healthy registrations intact on retry, and preserves recovery guidance for detached registrations. Hermes takes a session-start snapshot only for a confirmed live registration (#13477)
+- The CLI treats directory names such as `ws-project` as paths, not workspace IDs. Both plugins resolve these relative paths when syncing scheduled checkpoints. Guarded checkpoint and rollback `--check` resolve relative paths correctly (#14724, #14802)
+- Both plugins require an absolute path or a registered workspace ID when changing the default workspace (#14923)
+- Manual `cleanup` exits non-zero and reports the actual deletion count if saving the index or manifest fails. `reload` applies valid settings and reports failures with a non-zero exit; workspace config views warn when showing a retained policy (#14786, #14533)
+- Btrfs diffs and rollback previews show real file paths, including moves into new directories, and omit temporary paths from overwrite renames (#14503)
+- `status` no longer panics when the output pipe closes early. `daemon --log-level` rejects unsupported values before startup (#14386, #14873)
+- OpenClaw discovers ws-ckpt tools on hosts that require tool declarations. CLI warnings no longer corrupt JSON configuration reads during plugin installation or uninstallation (#14378, #14722)
+- OpenClaw passes option values starting with `-` correctly, enforces workspace working-directory checks through nested symlinks, and reports invalid tool argument types (#13129)
+- OpenClaw trims retention settings before validation, accepts padded `unset`, and reports that no workspace is configured instead of saying the daemon is unreachable (#13794, #14833)
+- OpenClaw snapshot lists keep newest-first order across overlapping queries, show missing and pinned states, and ask for a retry if a deletion overlaps the query (#13900, #12378, #12382)
+- Hermes handles UTF-8 CLI output in ASCII locales and option values starting with `-`. It reports invalid tool argument types and rejects non-decimal retention counts (#13586, #14384, #14924, #14985)
+- Hermes rejects control characters in workspace settings and selectors. It reports the missing snapshot ID even if it contains `timeout` (#13522, #14758)
+- Both plugins deduplicate schedules, remove all copies of a deleted schedule, and warn on invalid settings, including newline-padded expressions. Concurrent Hermes edits keep additions and do not reinstate removed jobs on session startup (#14368, #12363, #13561)
+- Hermes syncs cron entries for UTF-8 workspace paths in ASCII locales without altering unrelated non-UTF-8 records or records containing carriage returns. Both plugins report cron lock obstructions accurately and quote paths in recovery commands (#14136, #14755)
+
 ## 0.8.0
 
 ### Added

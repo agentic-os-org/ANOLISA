@@ -288,3 +288,31 @@ test("presenter retries poll failures and retains the active request", { timeout
     await peer.close();
   }
 });
+
+test("rpc rejects invalid UTF-8 and leading BOM replies without fallback", async () => {
+  const prefix = Buffer.from(
+    `{"api_version":${JSON.stringify(contract.service_protocol)},"identity":${JSON.stringify(identity)},"error":null,"result":{"text":"`,
+  );
+  const suffix = Buffer.from('"}}');
+  let body;
+  const peer = await server((_op, _reply, socket) => {
+    const size = Buffer.alloc(4);
+    size.writeUInt32BE(body.length);
+    socket.end(Buffer.concat([size, body]));
+  });
+  const request = () => rpc(peer.endpoint, identity, { method: "status" }, 1000);
+  const invalid = { code: "invalid_response", unavailable: false };
+  try {
+    for (const hex of ["ff", "e4b8", "80", "c0af", "eda080"]) {
+      body = Buffer.concat([prefix, Buffer.from(hex, "hex"), suffix]);
+      await assert.rejects(request(), invalid);
+    }
+    const valid = "中文\u{1f680}\ufffd";
+    body = Buffer.concat([prefix, Buffer.from(valid), suffix]);
+    assert.equal((await request()).result.text, valid);
+    body = Buffer.concat([Buffer.from("efbbbf", "hex"), body]);
+    await assert.rejects(request(), invalid);
+  } finally {
+    await peer.close();
+  }
+});

@@ -29,9 +29,7 @@ use asc_daemon_protocol::{
 use asc_security_events::query::{
     EventFilters, GroupCounts, QueryError, QueryScope, SecurityEventQueries, VALID_GROUP_FIELDS,
 };
-use asc_security_events::timestamp::{
-    NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch_and_rank,
-};
+use asc_security_events::timestamp::{NaivePolicy, iso_to_epoch_and_rank};
 use asc_security_events::{SecurityEvent, extract_verdict};
 use serde_json::{Map, Value, json};
 
@@ -382,13 +380,13 @@ fn index_of_nanos(nanos: u64) -> (f64, i64) {
     )
 }
 
-/// Normalizes one ISO-8601 bound to an index point, v1 semantics.
+/// Maps one ISO-8601 bound to an index point, v1 semantics.
 ///
 /// Both failure shapes — an unparsable value and a missing timezone — are the
-/// caller's fault and land as the same `invalid_argument` rejection.
+/// caller's fault and land as the same `invalid_argument` rejection. The bound
+/// keeps its nanoseconds so a sub-microsecond rank rounds up like `start_ns`.
 fn iso_to_index(raw: &str, field: &str) -> Result<(f64, i64), ()> {
-    let normalized = normalize_iso_to_utc_iso(raw, field, NaivePolicy::Local).map_err(|_| ())?;
-    utc_iso_to_epoch_and_rank(&normalized, field).map_err(|_| ())
+    iso_to_epoch_and_rank(raw, field, NaivePolicy::Local).map_err(|_| ())
 }
 
 /// Validates one optional positive-integer parameter against v1's bounds.
@@ -1208,6 +1206,13 @@ mod tests {
             ),
             (
                 method::SEC_EVENTS_LIST,
+                json!({
+                    "since": "2030-01-01T00:00:00.123456001Z",
+                    "until": "2030-01-01T00:00:00.123456Z",
+                }),
+            ),
+            (
+                method::SEC_EVENTS_LIST,
                 json!({"since": "2026-01-01T00:00:00+00:00", "start_ns": 1}),
             ),
             (method::SEC_SUMMARY, json!({"latest_limit": 51})),
@@ -1337,6 +1342,86 @@ mod tests {
             (stored_epoch, stored_rank) < (epoch, rank),
             "an exclusive end keeps the earlier stored microsecond"
         );
+
+        let iso = iso_to_index("2030-01-01T00:00:00.123456900Z", "since").unwrap();
+        let iso_stored = iso_to_index("2030-01-01T00:00:00.123456Z", "since").unwrap();
+        assert_eq!(iso, (epoch, rank), "ISO and nanoseconds agree");
+        assert_eq!(iso_stored, (stored_epoch, stored_rank));
+        assert!(iso_stored < iso);
+
+        let inverted_since = iso_to_index("2030-01-01T00:00:00.123456001Z", "since").unwrap();
+        let inverted_until = iso_to_index("2030-01-01T00:00:00.123456Z", "until").unwrap();
+        assert!(
+            inverted_since > inverted_until,
+            "a 1ns inversion stays observable"
+        );
+    }
+
+    #[test]
+    fn sub_microsecond_iso_bounds_match_the_nanosecond_bound_at_storage() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("events.db");
+        let writer = SqliteEventWriter::new(&path).expect("writer");
+        let mut event = SecurityEvent::new("sandbox_prehook", "exec", Map::new());
+        event.event_id = "submicro".to_owned();
+        event.uid = 1000;
+        event
+            .set_timestamp("2030-01-01T00:00:00.123456Z")
+            .expect("valid timestamp");
+        writer.write(&event);
+        writer.close_at(1000.0);
+        let handler = QueryHandler::default()
+            .with_security_queries(SqliteEventQuerySource::new(&path).expect("source"));
+        let total = |params: Value| {
+            success_data(handle(&handler, 1000, method::SEC_EVENTS_LIST, params))["total"].clone()
+        };
+
+        assert_eq!(
+            total(json!({"since": "2030-01-01T00:00:00.123456001Z"})),
+            json!(0),
+            "a start 1ns after the stored instant excludes it"
+        );
+        assert_eq!(
+            total(json!({"until": "2030-01-01T00:00:00.123456001Z"})),
+            json!(1),
+            "an end 1ns after the stored instant includes it"
+        );
+        assert_eq!(
+            total(json!({"start_ns": 1_893_456_000_123_456_900_u64})),
+            json!(0),
+            "the absolute start bound keeps the same semantics"
+        );
+        assert_eq!(
+            total(json!({"end_ns": 1_893_456_000_123_456_900_u64})),
+            json!(1),
+            "the absolute end bound keeps the same semantics"
+        );
+        assert_eq!(
+            total(json!({
+                "since": "2030-01-01T00:00:00.123456Z",
+                "until": "2030-01-01T00:00:00.123457Z",
+            })),
+            json!(1),
+            "exact microsecond bounds are unchanged"
+        );
+        assert_eq!(
+            total(json!({
+                "since": "2030-01-01T00:00:00.123456Z",
+                "until": "2030-01-01T00:00:00.123456Z",
+            })),
+            json!(0),
+            "an empty exact interval stays empty"
+        );
+        let response = handle(
+            &handler,
+            1000,
+            method::SEC_EVENTS_LIST,
+            json!({
+                "since": "2030-01-01T00:00:00.123456001Z",
+                "until": "2030-01-01T00:00:00.123456Z",
+            }),
+        );
+        assert_eq!(error_code_of(response), "invalid_argument");
     }
 
     #[test]

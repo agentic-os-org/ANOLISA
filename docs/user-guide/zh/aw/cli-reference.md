@@ -54,6 +54,7 @@ aw config init --help
 | `aw commands` | 枚举公开命令及可选机器可读元数据 |
 | `aw completion` | 打印 Shell 补全脚本 |
 | `aw instance setup` | 在指定私有目录安装启动组件 |
+| `aw instance exec` | 在同一进程中用配置指定的 SDK 应用替换 AW |
 | `aw instance prepare` | 准备调用方应用的原生工厂与实例登记 |
 | `aw instance release` | 释放 owner 的登记与临时资产 |
 | `aw instance list` | 发现已安装协作式 SDK 监听的应用 |
@@ -99,7 +100,13 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder -- -p 'Read the current directo
 
 AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。详见[服务与策略更新](#服务与策略更新)、[Agent 集成指南](../../../developer-guide/zh/aw/native-agents.md)与[策略更新](../../../developer-guide/zh/aw/deployment/policy-updates.md)。
 
+将配置文件和部署绑定文件放在服务状态目录外。也可以在该目录中使用 `settings.yaml` 和 `settings.deployment.json` 等普通文件名。
+AW 保留 `aw.sock`、`io.sock`、`.aw.tmp`、`.io.tmp`、`service.log`、`service.lock`、`launch.lock`、`journal` 及其内容，以及 `config-<revision>.yaml`（64 位小写十六进制数）。
+如果任一输入路径经过保留项，AW 会在启动前以退出码 `1` 退出。AW 会检查路径中的每个符号链接和最终目标。通过绑定挂载访问同一状态目录时，此规则仍然适用。请移动文件并更新路径。`aw config validate` 仍可在原位置校验文件。
+
 ### `aw connect`
+
+注册原生 Hook、挂接原生进程或使用 `--sdk-pid` 且未指定 `--socket` 时，AW 会在更改连接前检查[输入路径](#aw-run)。
 
 | 参数 | 必填 / 默认值 | 含义 |
 | --- | --- | --- |
@@ -147,6 +154,11 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | `-- CHECK_ARGS...` | `--provider command` 可选 | 传给 `--check` 的字面参数 |
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
+将 `--config` 放在 `--state-dir` 内时，可使用 `settings.yaml` 等文件名。
+AW 服务在 `--state-dir` 的第一层保留 `aw.sock`、`io.sock`、`.aw.tmp`、`.io.tmp`、`service.log`、`service.lock`、`launch.lock`、`journal` 和 `config-<hash>.yaml`。
+其中 `<hash>` 由 64 位小写十六进制数字组成。
+完整模式和 `--short` 模式都会拒绝这些路径及其所有子路径。通过绑定挂载访问同一状态目录时，此规则仍然适用。
+
 生成器支持 Qoder 与 OpenClaw；其他 Agent 按[集成指南](../../../developer-guide/zh/aw/native-agents.md)编写。模板说明见[配置与启动](configuration.md)。
 
 ### `aw config validate`
@@ -154,8 +166,8 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | 参数 | 必填 / 默认值 | 含义 |
 | --- | --- | --- |
 | `--config FILE` | 必填 | 待校验配置（支持相对路径） |
-| `--against BASELINE_FILE` | 可选 | 校验变更是否属于允许的纯策略更新范围 |
-| `--binding FILE` | 可选（默认同目录 `.deployment.json`） | `aw/v1alpha2` 展开用绑定文件 |
+| `--against BASELINE_FILE` | 可选 | 校验策略更新范围。`aw/v1alpha2` 基线使用自身同目录下的 `<stem>.deployment.json`。也可使用已展开的 `aw/v1alpha1` 基线。 |
+| `--binding FILE` | 可选（默认同目录 `<stem>.deployment.json`） | 仅为 `aw/v1alpha2` 候选配置（`--config`）指定部署绑定。`--config`、`--against` 和所有部署绑定均须使用普通文件或指向普通文件的符号链接。 |
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
 每个目标在全部已启用事件中最多选择 **64 个已启用步骤**（已禁用的事件/步骤及被工具选择器排除的步骤不计入）。
@@ -265,6 +277,8 @@ aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require
 
 ### `aw service serve`
 
+AW 会在创建 socket 前检查 `--state-dir` 下的[保留路径](#aw-run)。按需启动时，AW 使用该目录中经过校验的只读配置快照。
+
 必填 `--config FILE --state-dir ABS_DIR`。在前台运行本地 AW 服务直至停止（不安装 systemd 单元）。日常启动推荐使用 `aw run` 按需拉起。
 
 ### `aw service status` 与 `aw service stop`
@@ -354,7 +368,40 @@ root 身份不会自动切换 `--scope`。数据库路径与恢复流程见 [Pro
 
 隐藏内部命令（`aw hook`、`aw bridge`、`aw scope`）仅由 Adapter 配合同版本私有 binding 调用，不出现在 `aw commands` 与补全中。切勿手工拼接调用或跨 worker 复制 binding；应用集成请使用 [Agent 指南](../../../developer-guide/zh/aw/native-agents.md)中的托管工厂。
 
+## `aw instance exec`
+
+AW 会在创建启动文件前检查[输入路径](#aw-run)。
+
+```text
+aw instance exec [--config FILE] [--binding FILE] --agent TARGET --directory ABS_DIR [-- ARGS...]
+```
+
+选择已配置插桩 Profile 的 SDK 目标。默认配置文件为 `./aw.yaml`。
+使用 Python Profile 时，请在 `argv` 中指定 `python`、`python3` 或带版本号的解释器（如 `python3.12`）。
+可以指定解释器路径，也可以在解释器前加 `env`，例如 `[/usr/bin/env, python3, app.py]`。
+AW 会拒绝其他启动器、`env` 选项和变量赋值。
+预加载模块通过 `PYTHONPATH` 加载 `sitecustomize.py`。AW 会拒绝解释器选项 `-I`、`-E` 和 `-S`。
+这些值出现在脚本、模块或命令之后时，AW 会将它们原样传给应用。
+使用 `aw/v1alpha2` 短策略时，可用 `--binding` 指定部署绑定文件。
+每次启动时，指定一个归当前用户所有、权限为 `0700` 的新目录。
+目录不存在时，AW 会创建它。应用退出后，手动删除该目录及其中的文件。
+
+应用替换 AW，保留原 PID 和当前工作目录。
+AW 将 `--` 后的参数原样追加到配置中的 `argv`。
+SDK 预加载模块直接连接服务。启动器不会驻留，也不会检查就绪回执或 `.closed` 清理回执。
+
+请在同一 PID 命名空间内，以同一用户身份运行服务和应用。
+要按需启动 `on_demand` 服务，请让 init 进程作为 PID 1 回收孤儿进程，并在它之下运行 `aw instance exec`。
+当 `aw instance exec` 作为 PID 1 运行时，该命名空间内没有能回收孤儿进程的祖先进程，因此 AW 无法使用服务。
+当 `aw instance exec` 是子进程回收器（`PR_SET_CHILD_SUBREAPER`）时，只能复用其进程子树之外的服务。
+此时，无论使用 `on_demand` 还是 `external` 模式，都请用 `aw service serve` 单独启动配置匹配的服务。
+AW 会拒绝直接子进程和间接后代进程。
+当 AW 无法使用服务时，强制策略（`required`）会在 `exec` 前终止启动。
+如果策略允许 `native_fallback`，应用会跳过 Profile 预加载，按原生方式启动。
+
 ## `aw instance setup`、`prepare` 与 `release`
+
+安装和准备时，AW 会检查[输入路径](#aw-run)。即使文件占用保留路径，仍可用 `aw instance setup --remove` 移除已有安装。
 
 一次接入后保留应用原生启动方式（`setup` 用于 Qoder TUI/print、OpenClaw Gateway、Hermes 本机 chat 与 QwenPaw App；`prepare`/`release` 用于 SDK 应用启停）。未准备的运行中进程须完成准备并重启后才能报告 Ready。
 

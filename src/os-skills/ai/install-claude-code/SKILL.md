@@ -82,6 +82,8 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
+安装脚本追加 `export PATH=...` 前会补齐 `~/.bashrc` 末尾缺失的换行（避免把导出语句粘到上一条命令上），只把非注释且精确包含该目录的 `PATH=` 赋值视为已存在（忽略同名后缀变量、近似路径、行尾注释或同行其他命令），并在 `~/.bashrc` 不可写时给出警告而不中断安装。
+
 **Method B: npm Global Install (Fallback)**
 
 Requires Node.js 18+. Alinux 4 默认源的 Node.js 版本可能较低，建议先确认版本：
@@ -123,7 +125,7 @@ Or use the automated script (auto-fallback all 3 methods):
 bash scripts/install-claude-code.sh
 ```
 
-Pass `--skip-tokenless` to skip the tokenless Claude Code plugin auto-installation.
+Pass `--skip-tokenless` to skip the tokenless Claude Code plugin auto-installation, `--config` to configure DashScope/Qwen in `~/.claude/settings.json`, or `-h` / `--help` to print usage and exit without installing. Unknown options or unexpected arguments exit with status 2 before modifying the system.
 
 ### Step 3: Verify Installation
 
@@ -195,6 +197,7 @@ If using a third-party API, verify the model responds correctly. If you see auth
 | `model not found` | Verify `ANTHROPIC_MODEL` value matches the provider's model name exactly |
 | Timeout errors | Add `"API_TIMEOUT_MS": "600000"` to the env block in `settings.json` |
 | `--config` reports `cannot read ~/.claude/settings.json` and leaves it untouched | Fix what the message names (a syntax error, a duplicate key, a non-finite number such as `NaN` or `1e400`, a number that would be rounded or become zero such as `1e-400`, or an unpaired Unicode surrogate such as `\ud800`), then rerun with `--config` |
+| `--config` reports `~/.claude could not be created (not a usable directory)` | `~/.claude` exists as a regular file or `$HOME` is not writable; the configuration is skipped, the rest of the installation still runs, and the script exits 1. Move the conflicting path aside and rerun `--config` |
 | `--config` reports `env in ~/.claude/settings.json is not a JSON object` and leaves the file untouched | `env` holds an array, string, number, or boolean. Ask the user which settings to keep, rewrite `env` as an object of variable names and string values such as `{"API_TIMEOUT_MS": "600000"}` (or remove it if nothing in it is needed), then rerun with `--config`. A missing or `null` `env` is filled in automatically |
 | `--config` reports `~/.claude/settings.json exists and is not a regular file` | Remove or replace the directory, symlink to directory, or special file at `~/.claude/settings.json` with a regular JSON file, then rerun with `--config` |
 | `GLIBC_xxx not found` | Check the runtime versions available for your distribution. Update `libc6` and `libstdc++6` on Debian or Ubuntu, or `glibc` and `libstdc++` on RPM-based systems. |

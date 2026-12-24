@@ -91,7 +91,10 @@ def test_declared_healthy_services_are_reused(
             MockServiceManager(path, port_offset=50).start_all()
 
     popen.assert_not_called()
-    post.assert_called_once_with(expected, json={}, timeout=3)
+    expected_trust_env = not expected.startswith("http://localhost:")
+    post.assert_called_once_with(
+        expected, json={}, timeout=3, trust_env=expected_trust_env
+    )
 
 
 @pytest.mark.parametrize("launcher", ["parallel", "mcp"])
@@ -161,7 +164,8 @@ def test_reuse_services_with_required_post_fields(
     path = _task(tmp_path, f"http://{host}:9103{route}")
     with TestClient(app) as client:
 
-        def probe(url, *, timeout, **kwargs):
+        def probe(url, *, timeout, trust_env=True, **kwargs):
+            assert trust_env is False
             return client.post(route, **kwargs)
 
         with (

@@ -16,9 +16,34 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
 
-import markdownify
-import requests
-from bs4 import BeautifulSoup
+markdownify = None
+requests = None
+BeautifulSoup = None
+
+
+def _load_crawl_dependencies():
+    """Import crawl libraries only when a crawl or conversion actually runs."""
+    global markdownify, requests, BeautifulSoup
+    if markdownify is not None and requests is not None and BeautifulSoup is not None:
+        return
+    try:
+        import markdownify as markdownify_mod
+        import requests as requests_mod
+        from bs4 import BeautifulSoup as soup_cls
+    except ImportError as exc:
+        raise ImportError(
+            "缺少爬取依赖 requests、beautifulsoup4 或 markdownify: %s" % exc
+        )
+    markdownify = markdownify_mod
+    requests = requests_mod
+    BeautifulSoup = soup_cls
+
+
+try:
+    _load_crawl_dependencies()
+except ImportError:
+    # --help and argument errors must still work before the crawl libraries exist.
+    pass
 
 BASE_URL = "https://help.aliyun.com"
 
@@ -41,6 +66,7 @@ DOC_URLS = [
 
 def get_page_content(url, final_urls=None):
     """获取页面 HTML 内容，并在 final_urls 中记录跟随重定向后的地址"""
+    _load_crawl_dependencies()
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -95,8 +121,10 @@ def _separate_cell_paragraphs(body):
 
 
 def _cell_span(cell, attribute, limit):
-    """Return a span as markdownify reads colspan: ASCII digits, else 1."""
+    """Read a bounded span from an HTML attribute, defaulting to one."""
     value = cell.get(attribute)
+    if isinstance(value, str):
+        value = value.strip(" \t\n\r\f")
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
         return 1
     # Clamp the text first: int() rejects very long digit strings.
@@ -152,6 +180,10 @@ def _expand_row_spans(body):
                 for cell in _child_tags(row, ("td", "th")):
                     fill(cell)
                     width = max(1, _cell_span(cell, "colspan", 1000))
+                    # Hand the renderer the same bounded width used for
+                    # layout. It would parse the original attribute again.
+                    if cell.get("colspan") is not None:
+                        cell["colspan"] = str(width)
                     # As in HTML, a span ends with its row group, and
                     # rowspan="0" reaches that end.
                     span = _cell_span(cell, "rowspan", 65534)
@@ -192,6 +224,7 @@ def _link_base(soup, page_url):
 
 def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
+    _load_crawl_dependencies()
     if not isinstance(html, str) or not html.strip():
         print("  ❌ 页面内容为空")
         return None
@@ -203,14 +236,18 @@ def extract_markdown(html, url, final_url=None):
 
     # 提取标题
     title_tag = soup.find('h1')
-    if not title_tag:
+    if title_tag:
+        # <h1> is the authored heading: keep spaced hyphens and the spaces
+        # around inline elements such as <code>.
+        title = re.sub(r'\s+', ' ', title_tag.get_text()).strip()
+    else:
         title_tag = soup.find('title')
-    title = title_tag.get_text(strip=True) if title_tag else "未知标题"
-    # 清理标题中的网页后缀
-    if ' - ' in title:
-        title = title.split(' - ')[0]
-    if 'Alibaba Cloud Linux' in title:
-        title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
+        title = title_tag.get_text(strip=True) if title_tag else "未知标题"
+        # 清理标题中的网页后缀
+        if ' - ' in title:
+            title = title.split(' - ')[0]
+        if 'Alibaba Cloud Linux' in title:
+            title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
 
     # 提取 meta 信息
     meta_modified = soup.find('meta', {'name': 'last-modified'})
@@ -280,14 +317,65 @@ def extract_markdown(html, url, final_url=None):
     }
 
 
+def _escape_label(text: str) -> str:
+    """Quote literal label delimiters and backslashes outside code spans."""
+    return re.sub(r"([\\\[\]`])", r"\\\1", text)
+
+
+def _fence_language(pre: Any) -> str:
+    """Prefer the code's language, falling back to the guide's pre class."""
+    # Table cells flatten newlines, so a fence label would become literal code.
+    if pre.find_parent(["td", "th"]):
+        return ""
+    for tag in (pre.find("code"), pre):
+        if tag is None:
+            continue
+        for name in tag.get("class", []):
+            if re.fullmatch(r"language-[\w.+#-]+", name):
+                return name[len("language-"):]
+    return ""
+
+
 def _convert_guide(html: str) -> str:
     """Preserve table markup and choose code fences before HTML boundaries are lost."""
-    options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
-    table_markup = "<table" in html and ("<img" in html or "<br" in html)
-    if "<pre" not in html and not table_markup:
+    _load_crawl_dependencies()
+    options = dict(
+        heading_style="ATX", bullets="-", strip=["script", "style"],
+        table_infer_header=True, code_language_callback=_fence_language,
+    )
+    table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
+    has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
+    if "<pre" not in html and "<code" not in html and not has_labels and not table_markup:
         return markdownify.markdownify(html, **options)
 
     class GuideConverter(markdownify.MarkdownConverter):
+
+        def process_text(self, el: Any, parent_tags: Any = None) -> str:
+            # Quoted arguments can contain significant repeated spaces.
+            if parent_tags and "code" in parent_tags and "pre" not in parent_tags:
+                parent_tags = parent_tags | {"pre"}
+            return super().process_text(el, parent_tags)
+
+        def convert_hN(self, n: int, el: Any, text: str, parent_tags: Any) -> str:
+            if "_inline" in parent_tags or el.find("code") is None:
+                return super().convert_hN(n, el, text, parent_tags)
+            # markdownify collapses whitespace again across the whole heading.
+            # Keep ATX headings on one line and let _normalize_heading clean prose.
+            hashes = "#" * max(1, min(6, n))
+            title = text.strip().replace("\n", " ")
+            return f"\n\n{hashes} {title}\n\n"
+
+        def escape(self, text: str, parent_tags: Any) -> str:
+            escape = super().escape
+            if "a" in parent_tags:
+                # Link-like text here is part of the label. Only code is verbatim.
+                return _transform_inline_prose(
+                    text,
+                    lambda part: escape(_escape_label(part), parent_tags),
+                    protect_targets=False,
+                )
+            return escape(text, parent_tags)
+
         def convert_br(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             # A physical newline would split the row. Use the same inline
             # break as adjacent cell paragraphs, except in literal code.
@@ -301,16 +389,16 @@ def _convert_guide(html: str) -> str:
             if "```" not in text:
                 return super().convert_pre(el, text, *args, **kwargs)
             fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
-            language = ""
-            code = el.find("code")
-            for name in code.get("class", []) if code else []:
-                if re.fullmatch(r"language-[\w.+#-]+", name):
-                    language = name[len("language-"):]
-                    break
+            language = _fence_language(el)
             body = text.strip("\n")
             return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
 
         def convert_img(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            # Image descriptions come from attributes, bypassing escape().
+            if el.get("alt"):
+                el["alt"] = _transform_inline_prose(
+                    el["alt"], _escape_label, protect_targets=False
+                )
             # Inline mode keeps only alt text, losing image-only links as well.
             # A link or paragraph may separate the image from the table cell.
             if el.get("src") and el.find_parent(["td", "th"]):
@@ -319,7 +407,30 @@ def _convert_guide(html: str) -> str:
                 return image.replace("|", r"\|")
             return super().convert_img(el, text, *args, **kwargs)
 
+        def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            return super().convert_td(el, _escape_cell_pipes(text), *args, **kwargs)
+
+        def convert_th(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            return super().convert_th(el, _escape_cell_pipes(text), *args, **kwargs)
+
     return GuideConverter(**options).convert(html)
+
+
+def _escape_cell_pipes(text: str) -> str:
+    """Escape bare pipes inside a table cell so GFM does not split the row.
+
+    GFM treats "|" as a cell separator even inside a code span, so text such
+    as `/mode approval [recommend|auto|trust]` added extra cells and shifted
+    the whole table. A pipe that is already escaped (an odd number of
+    preceding backslashes, as convert_img produces) is left untouched.
+    """
+    pieces = []
+    for index, character in enumerate(text):
+        if character == "|" and _trailing_backslashes(text, index) % 2 == 0:
+            pieces.append("\\|")
+        else:
+            pieces.append(character)
+    return "".join(pieces)
 
 
 def _trailing_backslashes(text: str, end: int) -> int:
@@ -390,8 +501,10 @@ def _is_inline_code_boundary(text: str, newline_pos: int) -> bool:
     return False
 
 
-def _protected_inline_spans(text: str) -> Iterator[Tuple[int, int]]:
-    """Protect inline code and link targets from prose cleanup."""
+def _protected_inline_spans(
+    text: str, *, protect_targets: bool = True
+) -> Iterator[Tuple[int, int]]:
+    """Protect inline code and, for assembled Markdown, link targets."""
     runs = list(re.finditer(r'`+|\n', text))
     next_run = {}
     code_ends = {}
@@ -435,7 +548,7 @@ def _protected_inline_spans(text: str) -> Iterator[Tuple[int, int]]:
                 cursor = code_ends[start]
                 yield start, cursor
             continue
-        if character == '[':
+        if protect_targets and character == "[":
             label_depth += 1
         elif character == ']' and label_depth:
             label_depth -= 1
@@ -481,11 +594,13 @@ def _link_target_end(text: str, start: int) -> Optional[int]:
     return None
 
 
-def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
-    """Apply cleanup only to text outside inline code and link targets."""
+def _transform_inline_prose(
+    text: str, transform: Callable[[str], str], *, protect_targets: bool = True
+) -> str:
+    """Apply cleanup only to text outside protected spans."""
     parts = []
     cursor = 0
-    for start, end in _protected_inline_spans(text):
+    for start, end in _protected_inline_spans(text, protect_targets=protect_targets):
         parts.append(transform(text[cursor:start]))
         parts.append(text[start:end])
         cursor = end
@@ -500,6 +615,58 @@ def _normalize_heading(title: str) -> str:
     ).strip()
 
 
+def _opening_fence(line: str) -> Optional[Tuple[str, str, list]]:
+    """Return fence marker, info string, and container prefixes for an opener."""
+    view = line
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    prefixes = []
+    while True:
+        blockquote = re.match(r' {0,3}> ?', view)
+        if blockquote:
+            prefixes.append(None)
+            view = view[blockquote.end():]
+            continue
+        list_marker = re.match(r' {0,3}((?:[-*+]|\d+[.)]) +)', view)
+        if list_marker:
+            prefixes.append(len(list_marker.group(1)))
+            view = view[list_marker.end():]
+            continue
+        break
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    match = re.match(r'^(`{3,}|~{3,})', view)
+    if not match:
+        return None
+    return match.group(1), view[match.end():], prefixes
+
+
+def _closing_fence(line: str, prefixes: list) -> Optional[Tuple[str, str]]:
+    """Return marker and trailing text when line closes a fence with prefixes."""
+    view = line
+    for prefix in prefixes:
+        if prefix is None:
+            blockquote = re.match(r' {0,3}> ?', view)
+            if not blockquote:
+                return None
+            view = view[blockquote.end():]
+        else:
+            spaces = len(view) - len(view.lstrip(' '))
+            view = view[min(spaces, prefix):]
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    match = re.match(r'^(`{3,}|~{3,})', view)
+    if not match:
+        return None
+    return match.group(1), view[match.end():]
+
+
 def post_process_markdown(content):
     """Markdown 后处理：优化格式（跳过围栏代码块内部）"""
 
@@ -510,30 +677,16 @@ def post_process_markdown(content):
     in_fence = False
     fence_char = ''
     fence_len = 0
+    fence_prefixes = []
 
     for line in lines:
-        leading_spaces = len(line) - len(line.lstrip(' '))
-        stripped = line[leading_spaces:]
-        fence_match = re.match(r'^(`{3,}|~{3,})', stripped) if leading_spaces <= 3 else None
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                # A backtick fence cannot have backticks in its info string.
-                if marker[0] == "`" and "`" in stripped[len(marker):]:
-                    prose_buf.append(line)
-                    continue
-                if prose_buf:
-                    segments.append((False, '\n'.join(prose_buf)))
-                    prose_buf = []
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-                fence_buf.append(line)
-                continue
+        if in_fence:
+            closing = _closing_fence(line, fence_prefixes)
             if (
-                marker[0] == fence_char
-                and len(marker) >= fence_len
-                and not stripped[len(marker):].strip()
+                closing is not None
+                and closing[0][0] == fence_char
+                and len(closing[0]) >= fence_len
+                and not closing[1].strip()
             ):
                 fence_buf.append(line)
                 segments.append((True, '\n'.join(fence_buf)))
@@ -541,8 +694,25 @@ def post_process_markdown(content):
                 in_fence = False
                 fence_char = ''
                 fence_len = 0
+                fence_prefixes = []
                 continue
-        if in_fence:
+            fence_buf.append(line)
+            continue
+
+        opening = _opening_fence(line)
+        if opening is not None:
+            marker, info, prefixes = opening
+            # A backtick fence cannot have backticks in its info string.
+            if marker[0] == "`" and "`" in info:
+                prose_buf.append(line)
+                continue
+            if prose_buf:
+                segments.append((False, '\n'.join(prose_buf)))
+                prose_buf = []
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+            fence_prefixes = prefixes
             fence_buf.append(line)
             continue
 
@@ -824,12 +994,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='ANOLISA 文档爬取脚本')
     parser.add_argument('--output-dir', type=str, help='指定输出目录（默认使用用户缓存目录）')
     args = parser.parse_args(argv)
-    
+
     # 确定输出目录
     if args.output_dir is not None:
         if not args.output_dir.strip() or "\x00" in args.output_dir:
             print("错误: --output-dir 不能为空、纯空白或包含 NUL 字符", file=sys.stderr)
             return 1
+    try:
+        _load_crawl_dependencies()
+    except ImportError as exc:
+        print("错误: %s" % exc, file=sys.stderr)
+        return 1
+    if args.output_dir is not None:
         # 用户指定输出目录
         reference_dir = Path(args.output_dir)
     else:

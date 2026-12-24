@@ -105,7 +105,7 @@ def _run_cli(tmp_path, monkeypatch, mode, produce, *, tasks="T001", trials=1):
 
 def _write_batch(run, results, summary, task_id="T001"):
     run.mkdir(parents=True)
-    (run / f"{task_id}_12345678.jsonl").touch()
+    (run / f"{task_id}_12345678.jsonl").write_bytes(b"{}\n")
     for filename, value in [("batch_results.json", results), ("batch_summary.json", summary)]:
         if value is not None:
             (run / filename).write_text(json.dumps(value), encoding="utf-8")
@@ -115,6 +115,14 @@ def _write_batch(run, results, summary, task_id="T001"):
     ("results", "summary", "trials", "exit_code"),
     [
         ([{"task_id": "T001", "trials": [{}]}], {"pass_hat_1": 1}, 1, 0),
+        ([{"task_id": "T001", "trials": []}, {"task_id": "T001", "trials": [{}]}],
+         {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [None]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": True}]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 0}]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 1}, {"trial": 1}]}], {"pass_hat_2": 1}, 2, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 1}, {}]}], {"pass_hat_2": 1}, 2, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 2}, {"trial": 1}]}], {"pass_hat_2": 1}, 2, 0),
         (None, {"pass_hat_1": 1}, 1, 1),
         ([{"task_id": "T001", "trials": [{}]}], None, 1, 1),
         (None, None, 1, 1),
@@ -135,6 +143,31 @@ def test_integration_exit_for_batch_artifacts(tmp_path, monkeypatch, results, su
     assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=trials) == exit_code
 
 
+@pytest.mark.parametrize("value", [None, True, "1", 0.5, -1, 2])
+def test_summary_rejects_impossible_pass_counts(tmp_path, monkeypatch, value):
+    def produce(command):
+        rows = [{"task_id": "T001", "trials": [{}, {}]}]
+        _write_batch(tmp_path / "traces" / "run", rows, {"pass_hat_2": value})
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=2) == 1
+
+
+def test_summary_count_includes_extra_native_tasks(tmp_path, monkeypatch):
+    def produce(command):
+        rows = [{"task_id": task, "trials": [{}]} for task in ("T001", "T001_extra")]
+        _write_batch(tmp_path / "traces" / "run", rows, {"pass_hat_1": 2})
+
+    assert _run_cli(tmp_path, monkeypatch, "native", produce) == 0
+
+
+def test_native_batch_accepts_unnumbered_success_and_zero_based_error(tmp_path, monkeypatch):
+    def produce(command):
+        rows = [{"task_id": "T001", "trials": [{"trial": 0, "error": "timeout"}, {}]}]
+        _write_batch(tmp_path / "traces" / "native", rows, {"pass_hat_2": 0})
+
+    assert _run_cli(tmp_path, monkeypatch, "native", produce, trials=2) == 0
+
+
 RESULTS = [{"task_id": "T001", "trials": [{}]}]
 SUMMARY = {"pass_hat_1": 1}
 
@@ -146,6 +179,15 @@ def test_no_new_trace_rejects_complete_prior_batch(tmp_path, monkeypatch, capsys
     # Phase 1 already fails here. Phase 2 must not report the old batch as valid.
     lines = capsys.readouterr().out.splitlines()
     assert any("Phase 2 (" in line and "失败" in line for line in lines)
+
+
+def test_empty_trace_cannot_validate_complete_batch(tmp_path, monkeypatch):
+    def produce(command):
+        current = tmp_path / "traces" / "openclaw_current"
+        _write_batch(current, RESULTS, SUMMARY)
+        (current / "T001_12345678.jsonl").write_bytes(b"")
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce) == 1
 
 
 @pytest.mark.parametrize(("complete", "exit_code"), [(True, 0), (False, 1)])
@@ -200,6 +242,11 @@ def test_reject_mixed_batch_directories(tmp_path, monkeypatch):
         ["--tasks-string", " , "],
         ["--range", ""],
         ["--count", "-1"],
+        ["--parallel", "0"],
+        ["--timeout", "-1"],
+        ["--trials", "0"],
+        ["--keep-traces", "-1"],
+        ["--tasks-string", "T001, T002, T001 "],
     ],
 )
 def test_invalid_selection_stops_before_cleanup_or_execution(
@@ -236,6 +283,7 @@ def test_invalid_selection_stops_before_cleanup_or_execution(
         (["--count", "0"], [1, 2, 3, 4, 5, 6]),
         (["--range", "2-3"], [2, 3]),
         (["--tasks-string", "T002"], [2]),
+        (["--tasks-string", "T002", "--trials", "2", "--keep-traces", "0"], [2]),
     ],
 )
 def test_integration_preserves_explicit_and_default_selection(
