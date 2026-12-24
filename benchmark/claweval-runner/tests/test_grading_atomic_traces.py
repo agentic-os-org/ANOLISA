@@ -17,6 +17,7 @@
 import importlib.util
 import json
 import os
+import py_compile
 import stat
 import sys
 from pathlib import Path
@@ -494,3 +495,46 @@ def test_cli_legacy_archive_still_checks_failed_end(
     with pytest.raises(ValueError, match="failure_modes"):
         grader_module.main()
     assert trace.read_bytes() == original
+
+
+@pytest.mark.parametrize("replacement", ["score = 0.2", "score = ???"])
+@pytest.mark.parametrize("redirected", [False, True])
+def test_cli_loads_current_grader_source(
+    grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch,
+    replacement: str, redirected: bool,
+) -> None:
+    prefix = str(trace.parent / "cache") if redirected else None
+    monkeypatch.setattr(sys, "pycache_prefix", prefix)
+    source = trace.parent / "grader.py"
+    source.write_text("score = 0.9", encoding="utf-8")
+    stamp = source.stat().st_mtime_ns
+    cache = Path(py_compile.compile(
+        str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+    ))
+    cached = cache.read_bytes()
+    source.write_text(replacement, encoding="utf-8")
+    os.utime(source, ns=(stamp, stamp))
+    original = trace.read_bytes()
+    registry = grader_module.get_grader
+
+    def load(*args: Any, **kwargs: Any) -> Any:
+        spec = importlib.util.spec_from_file_location("test_task_grader", source)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.score == 0.2
+        return registry(*args, **kwargs)
+
+    monkeypatch.setattr(grader_module, "get_grader", load)
+    monkeypatch.setattr(sys, "argv", [
+        "grader", "--trace", str(trace), "--task-yaml", str(trace.parent / "task.yaml"),
+    ])
+    if "???" in replacement:
+        with pytest.raises(SyntaxError):
+            grader_module.main()
+        assert trace.read_bytes() == original
+    else:
+        grader_module.main()
+        assert trace.read_bytes() != original
+    assert sys.pycache_prefix == prefix
+    assert cache.read_bytes() == cached
