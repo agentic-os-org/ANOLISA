@@ -434,11 +434,20 @@ Main behavior:
 - Prepares the SWE-bench repository in a temporary workspace.
 - Mounts the repository into the OpenClaw sandbox at `/testbed`.
 - Uses a separate OpenClaw workspace mounted at `/workspace`.
-- Writes per-instance profiles under `<output>/run/openclaw-profiles/<instance_id>/`.
+- Writes per-instance profiles under `<output>/run/openclaw-profiles/<profile_dir>/`.
 - Copies the base OpenClaw config and mutates only the per-instance profile.
 - Runs through `openclaw --profile <profile> agent --local --json ...`.
 - Cleans profile symlinks, temporary workspaces, and sandbox containers after
   execution.
+
+When IDs map to the same directory name, the runner gives each a separate
+profile. It adds a suffix if a file, symlink, or directory without matching
+ownership already occupies the path. Only an exact instance ID match allows
+`--redo` to replace a profile. Find the actual paths in `openclaw_profile_dirs`
+in `run_metadata.json`. Before workspace setup, the adapter requires at least
+one letter or digit in each ID and rejects control characters and standalone
+`.` or `..` segments separated by either slash or backslash. IDs such as
+`org/repo__1` and `.v1-test` remain valid.
 
 For baseline and single-treatment runs, the runner disables any inherited
 `tokenless` or `headroom` plugin the run did not request. It removes the plugin
@@ -697,6 +706,12 @@ creating output directories, writing logs, or analyzing existing traces.
 
 ## `swe-runner token-report`
 
+The report counts one active SQLite store per original instance ID. After
+`--redo`, a marked profile supersedes an unmarked directory with the same
+normalized name, unless `run_metadata.json` identifies another owner for
+that directory. Other legacy profiles keep their directory names. Distinct
+marked IDs remain separate even when their normalized names match.
+
 When the runtime events table has a `session_id` column, only aggregates
 from the billed session can confirm or contradict its turn totals.
 If only other sessions have aggregates, the instance appears in
@@ -860,7 +875,7 @@ Check:
 - `which openclaw`
 - `OPENCLAW_CONFIG_PATH`
 - `~/.openclaw/openclaw.json`
-- `output/run/openclaw-profiles/<instance_id>/openclaw.json`
+- `output/run/openclaw-profiles/<profile_dir>/openclaw.json`
 - `output/run/openclaw-errors/<instance_id>.log`
 
 The OpenClaw adapter does not mutate the base config file. It copies the base

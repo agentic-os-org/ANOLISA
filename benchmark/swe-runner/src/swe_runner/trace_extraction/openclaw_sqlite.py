@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote_from_bytes
 
+from swe_runner.agents.openclaw.profile import active_profile_dirs
+
 logger = logging.getLogger(__name__)
 
 # Layout observed under a runner-managed profile:
@@ -283,9 +285,7 @@ def find_agent_stores(profile_dir: Path) -> list[Path]:
 
 
 def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
-    """Map instance id to session usage for every profile under a run's profiles root.
-
-    The profile directory name is the instance id, as written by the runner.
+    """Map original instance IDs to usage from their active profiles.
 
     Raises:
         SqliteUsageError: The root is missing or contains no profiles, or a
@@ -294,13 +294,13 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
     try:
         if not profiles_root.is_dir():
             raise SqliteUsageError(f"profiles root not found: {profiles_root}")
-        entries = sorted(path for path in profiles_root.iterdir() if path.is_dir())
-    except OSError as exc:
+        entries = active_profile_dirs(profiles_root)
+    except (OSError, ValueError) as exc:
         raise SqliteUsageError(f"cannot access profiles root {profiles_root}: {exc}") from exc
 
     usages: dict[str, SessionUsage] = {}
     owners: dict[tuple[int, int] | Path, str] = {}
-    for profile_dir in entries:
+    for instance_id, profile_dir in entries.items():
         try:
             stores = find_agent_stores(profile_dir)
         except OSError as exc:
@@ -319,10 +319,10 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
             identity = (info.st_dev, info.st_ino) if info.st_ino else store.resolve(strict=True)
         except OSError as exc:
             raise SqliteUsageError(f"cannot identify agent store {store}: {exc}") from exc
-        owner = owners.setdefault(identity, profile_dir.name)
-        if owner != profile_dir.name:
-            raise SqliteUsageError(f"profiles {owner!r} and {profile_dir.name!r} refer to the same SQLite store")
-        usages[profile_dir.name] = read_store_usage(store)
+        owner = owners.setdefault(identity, instance_id)
+        if owner != instance_id:
+            raise SqliteUsageError(f"profiles {owner!r} and {instance_id!r} refer to the same SQLite store")
+        usages[instance_id] = read_store_usage(store)
     if not usages:
         raise SqliteUsageError(f"no profiles under profiles root: {profiles_root}")
     return usages
