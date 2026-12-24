@@ -876,6 +876,10 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
 分数和各次试验结果保持不变。
 
+重新评分后，请使用与 `batch_results.json` 同一次运行生成的报告。即使两次评分都未通过，
+只要任务总分或双方都有记录的任一维度分数不同，两个汇总工具都会略去旧报告的失败原因，
+并保留当前的分数和判定结果。旧报告缺少的分数不参与比较。
+
 在表格和 CSV 汇总中，如果同一任务的每次试验都有唯一的正整数编号，Trial 列会沿用这些编号。
 例如，使用 `--retry-failed` 时，如果第 1 次试验仍在等待重试，首行可能显示为 #2。
 如果编号不满足上述条件，两个脚本都会按文件中的行序从 #1 开始为该任务编号。

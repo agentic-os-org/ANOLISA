@@ -1042,6 +1042,12 @@ show `ERROR` in the Overall column and exclude the task from the pass count,
 even if it retains successful trials. In `report.json`, `overall_passed` is
 `null` for that task. Scores and individual trial results stay unchanged.
 
+After regrading, use reports from the same run as `batch_results.json`.
+Both summary tools omit a saved failure reason if the task score or any
+shared dimension score differs, even when both grades failed. The trial
+keeps its current scores and verdict. Missing scores in older reports do
+not count as mismatches.
+
 In table and CSV summaries, the Trial column uses the recorded trial numbers
 when each trial in a task has a distinct positive integer number. With
 `--retry-failed`, a task can therefore start at #2 while trial 1 is pending.

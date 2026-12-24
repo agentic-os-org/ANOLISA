@@ -540,3 +540,69 @@ def test_archived_failure_requires_compatible_trial_verdict(monkeypatch):
     assert [row[-1] for row in rows[1:]] == [
         "N/A", "timeout", "tool_error | late", "tool_error | late", "N/A",
     ]
+
+
+@pytest.mark.parametrize(
+    ("trial_scores", "saved_scores", "compatible"),
+    [
+        ({"task_score": 0.65}, {"task_score": 0}, False),
+        (
+            {"task_score": 0.4, "completion": 0.25, "robustness": 1},
+            {"task_score": 0.4, "scores": {"completion": 0.5, "robustness": 0}},
+            False,
+        ),
+        ({"robustness": 1}, {"scores": {"robustness": 0}}, False),
+        ({"communication": 0}, {"scores": {"communication": 1}}, False),
+        ({"safety": 1}, {"scores": {"safety": 0}}, False),
+        ({"task_score": 0.4}, {"task_score": 0.4}, True),
+        ({"completion": 0.25}, {"scores": {"robustness": 1}}, True),
+        ({"safety": 1.0}, {"scores": {"safety": 1}}, True),
+        ({"completion": 0.25}, {"scores": None}, True),
+        ({"task_score": None}, {"task_score": 0.4}, True),
+    ],
+)
+def test_archived_diagnosis_matches_recorded_scores(
+    monkeypatch, trial_scores, saved_scores, compatible
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+    import summarize_results
+
+    trace = "notes_a.jsonl"
+    trial = {"trace": trace, "passed": False, **trial_scores}
+    data = [{"task_id": "notes", "trials": [trial]}]
+    reports = {
+        trace: {
+            "status": "fail",
+            "failure_classification": {
+                "category": "tool_error",
+                "key_reason_zh": "late",
+            },
+            **saved_scores,
+        }
+    }
+
+    doc = analyze.build_structured_data(data, reports, "archive")
+    result = doc["tasks"][0]["trials"][0]
+    assert doc["failure_distribution"] == ({"tool_error": 1} if compatible else {})
+    assert ("failure_reason" in result) is compatible
+    assert result["passed"] is False
+    assert all(result[key] == value for key, value in trial_scores.items())
+    rows = summarize_results.build_table(data, reports)
+    assert rows[1][-1] == ("tool_error | late" if compatible else "N/A")
+
+
+def test_report_errors_keep_their_diagnostic_despite_placeholder_score(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import summarize_results
+
+    trial = {"trace": "notes_a.jsonl", "passed": False, "task_score": 0.4}
+    report = {
+        "status": "error",
+        "task_score": 0,
+        "failure_reason": [{"message": "Conflicting trace_id at line 2"}],
+    }
+    rows = summarize_results.build_table(
+        [{"task_id": "notes", "trials": [trial]}], {"notes_a.jsonl": report}
+    )
+    assert rows[1][-1] == "Conflicting trace_id at line 2"

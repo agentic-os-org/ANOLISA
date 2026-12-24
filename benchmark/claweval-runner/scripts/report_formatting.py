@@ -38,8 +38,17 @@ def index_trial_report(
     reports[trace_file] = report
 
 
+def _scores_disagree(current: object, saved: object) -> bool:
+    # Only compare recorded JSON numbers. Older archives can omit either side.
+    return (
+        type(current) in (int, float)
+        and type(saved) in (int, float)
+        and current != saved
+    )
+
+
 def compatible_report(task_id: str, trial: dict, report: dict | None) -> dict | None:
-    """Keep trial diagnoses consistent with the current task and verdict."""
+    """Match saved diagnoses to the task, verdict and recorded scores."""
     if not report or trial.get("error"):
         return None
     # Older reports may omit task_id. Do not attach an explicit mismatch.
@@ -49,6 +58,16 @@ def compatible_report(task_id: str, trial: dict, report: dict | None) -> dict | 
     status = report.get("status")
     if (passed is True and status == "fail") or (passed is False and status == "succ"):
         return None
+    # A regrade can change the reason for a failure without changing the
+    # verdict or even the total. Error reports carry a placeholder score.
+    if status not in ("succ", "error"):
+        if _scores_disagree(trial.get("task_score"), report.get("task_score")):
+            return None
+        scores = report.get("scores")
+        if isinstance(scores, dict):
+            for key in ("completion", "robustness", "communication", "safety"):
+                if _scores_disagree(trial.get(key), scores.get(key)):
+                    return None
     return report
 
 
