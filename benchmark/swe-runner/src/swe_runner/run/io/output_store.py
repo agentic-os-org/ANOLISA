@@ -22,13 +22,14 @@ import os
 import stat
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from swe_runner.common.models import InstanceResult, Prediction
+from swe_runner.common.models import InstanceResult, Prediction, SWEInstance
 from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
+from swe_runner.run.io.input_manifest import dataset_row_digest, is_current_manifest
 from swe_runner.run.io.instance_result_summary import build_instance_result_summary
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot, merge_run_metadata
 
@@ -179,6 +180,8 @@ class RunOutputStore:
         """Write a per-instance result summary under ``results/<instance_id>.json``."""
         self.results_dir.mkdir(parents=True, exist_ok=True)
         summary = build_instance_result_summary(result)
+        # A later attempt can overwrite the manifest before publishing its result.
+        summary["row_sha256"] = dataset_row_digest(result.instance)
         result_file = self.results_dir / f"{result.instance.instance_id}.json"
         _write_json_atomic(result_file, summary)
 
@@ -190,16 +193,18 @@ class RunOutputStore:
             result_file,
         )
 
-    def check_resume(self, agent_name: str, *, successful_only: bool = False) -> set[str]:
-        """Check the entire run for conflicting agents and return the IDs to skip."""
+    def check_resume(
+        self, agent_name: str, *, successful_only: bool = False, candidates: Sequence[SWEInstance] = ()
+    ) -> set[str]:
+        """Check the agent across the run and the dataset rows selected for reuse."""
         try:
-            return self._check_resume(agent_name, successful_only=successful_only)
+            return self._check_resume(agent_name, successful_only=successful_only, candidates=candidates)
         except ResultScanError:
             raise
         except OSError as exc:
             raise RunResumeError(f"Cannot check saved run in {self.output_dir}: {exc}") from exc
 
-    def _check_resume(self, agent_name: str, *, successful_only: bool) -> set[str]:
+    def _check_resume(self, agent_name: str, *, successful_only: bool, candidates: Sequence[SWEInstance]) -> set[str]:
         metadata = self._load_existing_run_metadata() or {}
         _check_agent(metadata.get("agent_name"), agent_name, self.run_metadata_path)
         history = metadata.get("agent_names")
@@ -211,6 +216,8 @@ class RunOutputStore:
         for prediction in self._load_predictions().values():
             if isinstance(prediction, dict):
                 _check_agent(prediction.get("model_name_or_path"), agent_name, self.predictions_path)
+        selected = {case.instance_id: case for case in candidates}
+        manifests: dict[str, dict[str, Any]] = {}
         for path in self.output_dir.glob("input-manifests/*/input_manifest.json"):
             try:
                 manifest = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -219,12 +226,47 @@ class RunOutputStore:
                 continue
             if isinstance(manifest, dict):
                 _check_agent(manifest.get("agent_name"), agent_name, path)
+                instance_id = manifest.get("instance_id")
+                dataset = manifest.get("dataset")
+                if (
+                    isinstance(instance_id, str)
+                    and instance_id in selected
+                    and isinstance(dataset, dict)
+                    and is_current_manifest(self.output_dir, path, instance_id)
+                ):
+                    manifests[instance_id] = dataset
 
-        return self.load_attempted_instance_ids(successful_only=successful_only, agent_name=agent_name)
+        attempted: set[str] = set()
+        for instance_id, result in self._attempted_results(successful_only, agent_name):
+            if instance_id in selected:
+                self._check_row(selected[instance_id], result, manifests.get(instance_id, {}))
+            attempted.add(instance_id)
+        return attempted
+
+    @staticmethod
+    def _check_row(instance: SWEInstance, result: dict[str, Any], dataset: dict[str, Any]) -> None:
+        digest = dataset_row_digest(instance)
+        saved = dataset.get("row_sha256")
+        if "row_sha256" not in result and dataset.get("result_requires_row_sha256") is True:
+            reason = "the result lacks the row hash required by the current input manifest"
+        elif "row_sha256" in result and result["row_sha256"] != digest:
+            reason = "the dataset row differs from the saved result"
+        elif isinstance(saved, str) and saved and saved != digest:
+            reason = "the dataset row differs from the saved input manifest"
+        else:
+            return
+        raise RunResumeError(
+            f"Cannot reuse {instance.instance_id!r}: {reason}. "
+            "Use a separate --output directory or --redo to rerun the selected cases."
+        )
 
     def load_attempted_instance_ids(self, *, successful_only: bool = False, agent_name: str | None = None) -> set[str]:
         """Load saved result IDs, optionally restricted to explicitly successful runs."""
-        ids: set[str] = set()
+        ids = {instance_id for instance_id, _ in self._attempted_results(successful_only, agent_name)}
+        logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=%s results_dir=%s", len(ids), self.results_dir)
+        return ids
+
+    def _attempted_results(self, successful_only: bool, agent_name: str | None) -> Iterator[tuple[str, dict[str, Any]]]:
         for result_file in _result_files(self.results_dir):
             try:
                 data = json.loads(result_file.read_text(encoding="utf-8-sig"))
@@ -241,16 +283,13 @@ class RunOutputStore:
                     _check_agent(data.get("agent_name"), agent_name, result_file)
                 if successful_only and data.get("success") is not True:
                     continue
-                ids.add(instance_id)
+                yield instance_id, data
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 # UnicodeDecodeError keeps the read strict: a results/*.json
                 # file that is not valid UTF-8 is skipped (and left byte-for-
                 # byte unchanged) like any other unreadable file, instead of
                 # aborting the whole batch resume.
                 logger.warning("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file=%s", result_file)
-
-        logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=%s results_dir=%s", len(ids), self.results_dir)
-        return ids
 
     def save_instance_result(self, result: InstanceResult) -> None:
         """Persist one instance result and its prediction when present."""
