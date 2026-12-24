@@ -221,7 +221,9 @@ def _read_sqlite_session_events(
         raw_event = record[0]
         try:
             if isinstance(raw_event, (bytes, bytearray, memoryview)):
-                raw_event = bytes(raw_event).decode("utf-8")
+                raw_event = bytes(raw_event).decode("utf-8-sig")
+            elif isinstance(raw_event, str):
+                raw_event = raw_event.removeprefix("\ufeff")
             item = json.loads(raw_event)
         except (ValueError, TypeError, RecursionError):
             partial = True
