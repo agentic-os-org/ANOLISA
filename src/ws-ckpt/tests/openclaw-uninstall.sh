@@ -546,7 +546,9 @@ mkdir -p "$STATE_DIR/extensions/ws-ckpt" "$STATE_DIR/skills/ws-ckpt"
 env ANOLISA_DRY_RUN=1 HOME="$PATH_HOME" PATH="$MIN_PATH" OPENCLAW_BIN="openclaw" \
     OPENCLAW_STATE_DIR="$STATE_DIR" ARGV_LOG="$ARGV_LOG" \
     "$UNINSTALL_SCRIPT" >"$TMPDIR_TEST/dry-stdout.log" 2>"$STDERR_LOG"
-[ ! -s "$ARGV_LOG" ] && [ -d "$STATE_DIR/extensions/ws-ckpt" ] && [ -d "$STATE_DIR/skills/ws-ckpt" ]
+[ ! -s "$ARGV_LOG" ]
+[ -d "$STATE_DIR/extensions/ws-ckpt" ]
+[ -d "$STATE_DIR/skills/ws-ckpt" ]
 grep -Fq "DRY-RUN:" "$TMPDIR_TEST/dry-stdout.log"
 
 setup_config simple
