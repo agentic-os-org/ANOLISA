@@ -200,6 +200,86 @@ fn revert_unknown_path_errors() {
 }
 
 #[test]
+fn concurrent_revert_preserves_auto_committed_writes() {
+    assert_revert_history(Change::EditAndAppend);
+}
+
+#[test]
+fn concurrent_revert_preserves_overwrites() {
+    assert_revert_history(Change::Overwrite);
+}
+
+#[test]
+fn concurrent_revert_preserves_deletions() {
+    assert_revert_history(Change::RemoveAndRecreate);
+}
+
+enum Change {
+    EditAndAppend,
+    Overwrite,
+    RemoveAndRecreate,
+}
+
+fn assert_revert_history(change: Change) {
+    const ROUNDS: usize = 12;
+    let remove = matches!(change, Change::RemoveAndRecreate);
+    let (_tmp, svc) = setup(true, true);
+    let path = "doc.md";
+    svc.write(path, "seed", false).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let mut expected = std::collections::HashSet::new();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..64 {
+                // Between a committed deletion and its replacement HEAD has no file.
+                match svc.mem_revert(path) {
+                    Ok(_) => {}
+                    Err(MemoryError::NotFound(_)) if remove => {}
+                    Err(e) => panic!("unexpected revert error: {e}"),
+                }
+            }
+        });
+        start.wait();
+        for i in 0..ROUNDS {
+            if remove {
+                svc.remove(path, false).unwrap();
+            }
+            let draft = format!("draft-{i}");
+            svc.write(path, &draft, true).unwrap();
+            if matches!(change, Change::EditAndAppend) {
+                let edited = format!("edited-{i}");
+                svc.edit(path, &draft, &edited).unwrap();
+                svc.append(path, "!").unwrap();
+                expected.insert(format!("{edited}!"));
+                expected.insert(edited);
+            }
+            expected.insert(draft);
+        }
+    });
+
+    // A later overwrite can hide a lost update in the final worktree.
+    // Check the contents of every reachable revision of the file.
+    let repo = git2::Repository::open(&svc.mount.root).unwrap();
+    let mut walk = repo.revwalk().unwrap();
+    walk.push_head().unwrap();
+    let mut deletions = 0;
+    for oid in walk {
+        let commit = repo.find_commit(oid.unwrap()).unwrap();
+        let tree = commit.tree().unwrap();
+        if let Some(entry) = tree.get_name(path) {
+            let blob = repo.find_blob(entry.id()).unwrap();
+            expected.remove(std::str::from_utf8(blob.content()).unwrap());
+        } else if commit.parent_count() > 0 {
+            deletions += 1;
+        }
+    }
+    assert_eq!(deletions, if remove { ROUNDS } else { 0 });
+    assert!(expected.is_empty(), "missing revisions: {expected:?}");
+}
+
+#[test]
 fn concurrent_writes_serialize_into_history() {
     // Regression: two write tools called from concurrent tokio tasks both
     // try to drive `commit_all`, racing on git index.lock. Pre-fix the

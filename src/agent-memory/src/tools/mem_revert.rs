@@ -28,9 +28,13 @@ pub fn mem_revert(svc: &MemoryService, path: &str) -> Result<String> {
     // `git2::Tree::get_path` (rejected) but also to `root.join(path)`
     // for the write-back, where `Path::join` happily produces an
     // outside-the-root path.
+    // A concurrent remove can otherwise unlink the file between the
+    // resolver's existence check and canonicalization.
+    let worktree = git.lock_worktree();
     let resolved = match resolve_for_create(&svc.mount, path) {
         Ok(p) => p,
         Err(e) => {
+            drop(worktree);
             svc.audit_log(
                 AuditEntry::new(TOOL)
                     .path(path.to_string())
@@ -41,7 +45,7 @@ pub fn mem_revert(svc: &MemoryService, path: &str) -> Result<String> {
     };
     let rel = relative_to_mount(&svc.mount, &resolved);
 
-    match git.revert(svc.mount.root_fd.as_fd(), &rel) {
+    match git.revert_with_worktree(svc.mount.root_fd.as_fd(), &rel, worktree) {
         Ok(hash) => {
             svc.audit_log(AuditEntry::new(TOOL).path(rel).bytes(hash.len() as u64));
             Ok(hash)

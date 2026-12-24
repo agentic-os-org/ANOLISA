@@ -310,6 +310,9 @@ pub fn revert(root: &Path, root_fd: BorrowedFd<'_>, path: &str) -> Result<String
 /// every operation re-opens the repo. That's fine: git2 is fast enough,
 /// and avoids long-lived open handles across tokio tasks.
 ///
+/// When auto-commit is enabled, take `worktree_mutex` before `commit_mutex`
+/// and never in reverse order. This keeps revert out of the interval between
+/// a file change and its commit without making commit_mutex reentrant.
 /// The `commit_mutex` serializes every entry point that opens the repo
 /// for writing (auto_commit_for, revert). Without it, concurrent MCP
 /// tool calls race on git's index.lock file: the loser used to be
@@ -317,6 +320,7 @@ pub fn revert(root: &Path, root_fd: BorrowedFd<'_>, path: &str) -> Result<String
 pub struct GitHandle {
     pub config: GitConfig,
     pub root: std::path::PathBuf,
+    worktree_mutex: std::sync::Mutex<()>,
     commit_mutex: std::sync::Mutex<()>,
 }
 
@@ -329,8 +333,21 @@ impl GitHandle {
         Ok(Some(Arc::new(Self {
             config,
             root: root.to_path_buf(),
+            worktree_mutex: std::sync::Mutex::new(()),
             commit_mutex: std::sync::Mutex::new(()),
         })))
+    }
+
+    /// Hold from the file operation through its audit-driven auto-commit.
+    /// Revert must not restore the old HEAD in between. Always take this
+    /// before commit_mutex, which auto_commit_for acquires during audit.
+    #[must_use = "hold the worktree lock through the audit-driven auto-commit"]
+    pub(crate) fn lock_worktree(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.config.auto_commit.then(|| {
+            self.worktree_mutex
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        })
     }
 
     /// Best-effort auto-commit driven by an AuditEntry. Errors surface at
@@ -384,6 +401,17 @@ impl GitHandle {
     /// with automatic commits. `root_fd` is the mount's O_PATH dirfd used
     /// to route the blob write through `safe_fs`.
     pub fn revert(&self, root_fd: BorrowedFd<'_>, path: &str) -> Result<String> {
+        self.revert_with_worktree(root_fd, path, self.lock_worktree())
+    }
+
+    /// The tool acquires the guard before resolving its target. Reuse that
+    /// guard here without trying to acquire the same mutex a second time.
+    pub(crate) fn revert_with_worktree(
+        &self,
+        root_fd: BorrowedFd<'_>,
+        path: &str,
+        _worktree: Option<std::sync::MutexGuard<'_, ()>>,
+    ) -> Result<String> {
         let _g = self.commit_mutex.lock().unwrap_or_else(|p| p.into_inner());
         revert(&self.root, root_fd, path)
     }

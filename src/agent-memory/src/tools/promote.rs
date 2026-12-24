@@ -19,6 +19,7 @@ pub fn promote(svc: &MemoryService, session_path: &str, store_path: &str) -> Res
         }
     };
 
+    let worktree = svc.git.as_ref().and_then(|git| git.lock_worktree());
     match session.promote(
         session_path,
         store_path,
@@ -26,7 +27,8 @@ pub fn promote(svc: &MemoryService, session_path: &str, store_path: &str) -> Res
         svc.config.memory.max_read_bytes,
     ) {
         Ok(bytes) => {
-            svc.audit_log(
+            svc.audit_with_worktree(
+                worktree,
                 AuditEntry::new(TOOL)
                     .path(format!("{session_path} -> {store_path}"))
                     .bytes(bytes),
@@ -34,7 +36,8 @@ pub fn promote(svc: &MemoryService, session_path: &str, store_path: &str) -> Res
             Ok(bytes)
         }
         Err(e) => {
-            svc.audit_log(
+            svc.audit_with_worktree(
+                worktree,
                 AuditEntry::new(TOOL)
                     .path(format!("{session_path} -> {store_path}"))
                     .error(e.to_string()),
