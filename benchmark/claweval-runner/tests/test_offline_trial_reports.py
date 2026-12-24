@@ -28,7 +28,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "generate_trial_repor
 
 
 @pytest.fixture
-def reporter() -> ModuleType:
+def reporter(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     spec = importlib.util.spec_from_file_location("offline_reporter", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -164,6 +165,42 @@ def test_blank_yaml_judge_settings_fail_before_writing_reports(
     assert error.value.code == 1
     assert "judge api_key is not configured" in capsys.readouterr().err
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_invalid_trace_directory_stops_before_output(
+    tmp_path: Path, reporter: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], kind: str,
+) -> None:
+    traces = tmp_path / "traces"
+    if kind == "file":
+        traces.touch()
+    destination = tmp_path / "reports"
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--no-llm", "--trace-dir", str(traces),
+        "--output-dir", str(destination),
+    ])
+    with pytest.raises(SystemExit) as error:
+        reporter.main()
+    assert error.value.code == 2
+    assert str(traces) in capsys.readouterr().err
+    assert not destination.exists()
+
+
+def test_empty_trace_directory_is_valid(
+    tmp_path: Path, reporter: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    destination = tmp_path / "reports"
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--no-llm", "--trace-dir", str(traces),
+        "--output-dir", str(destination),
+    ])
+    reporter.main()
+    assert "Found 0 trace files" in capsys.readouterr().out
+    assert destination.is_dir()
 
 
 def test_offline_flag_preserves_shared_config(

@@ -423,6 +423,9 @@ def main():
         print("Error: judge model_id is not configured. Set it via --config YAML or --judge-model.", file=sys.stderr)
         sys.exit(1)
 
+    if not Path(trace_dir).is_dir():
+        parser.error(f"--trace-dir is not a directory: {trace_dir}")
+
     os.makedirs(output_dir, exist_ok=True)
 
     print(f"Found {len(trace_files)} trace files")
