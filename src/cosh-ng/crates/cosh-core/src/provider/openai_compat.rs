@@ -199,6 +199,16 @@ impl OpenAICompatProvider {
             "stream": true,
         });
 
+        // A history recorded with DeepSeek may be sent elsewhere after a
+        // provider switch, and other endpoints may reject the unknown field.
+        if !self.profile.replays_reasoning() {
+            if let Some(history) = body["messages"].as_array_mut() {
+                for message in history.iter_mut().filter_map(Value::as_object_mut) {
+                    message.remove("reasoning_content");
+                }
+            }
+        }
+
         if let Some(temp) = config.temperature {
             body["temperature"] = serde_json::json!(temp);
         }
@@ -258,6 +268,10 @@ impl OpenAICompatProvider {
 
 #[async_trait]
 impl ContentGenerator for OpenAICompatProvider {
+    fn replays_reasoning(&self) -> bool {
+        self.profile.replays_reasoning()
+    }
+
     async fn generate(
         &self,
         messages: &[Message],

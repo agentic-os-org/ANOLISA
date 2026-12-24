@@ -973,6 +973,8 @@ impl CoshCore {
             };
 
             let mut text_buf = String::new();
+            let mut thinking_buf = String::new();
+            let replays_reasoning = self.provider.replays_reasoning();
             let mut streamed_text_bytes = 0;
             let mut tool_calls: Vec<PendingToolCall> = Vec::new();
             let mut usage_info: Option<(u32, u32, u32)> = None;
@@ -1019,6 +1021,9 @@ impl CoshCore {
                 match event {
                     GenerateEvent::RequestAccepted => {}
                     GenerateEvent::ThinkingDelta(delta) => {
+                        if replays_reasoning {
+                            thinking_buf.push_str(&delta);
+                        }
                         if !thinking_block_started {
                             self.emit(writer, &OutputMessage::stream_thinking_start(block_index));
                             thinking_block_started = true;
@@ -1333,7 +1338,8 @@ impl CoshCore {
                                 result,
                                 interrupted,
                             } = self.handle_ask_user(&synthetic, None, reader, writer).await;
-                            self.messages.push(Message::assistant(&text_buf));
+                            self.messages
+                                .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
                             if result.is_error {
                                 let (status, reason) = if interrupted {
                                     (AuditOutcomeStatus::Cancelled, "interrupted")
@@ -1369,7 +1375,8 @@ impl CoshCore {
                                 text_bytes = text_buf.len(),
                                 "rejected in-band COSH_QUESTION payload"
                             );
-                            self.messages.push(Message::assistant(&text_buf));
+                            self.messages
+                                .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
                             self.audit.record_turn_terminal(
                                 turn_scope,
                                 AuditOutcomeStatus::Failed,
@@ -1394,7 +1401,8 @@ impl CoshCore {
                     hook_decision_name(&stop_result.decision),
                 );
                 if let HookDecision::Block(reason) = &stop_result.decision {
-                    self.messages.push(Message::assistant(&text_buf));
+                    self.messages
+                        .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
                     self.messages.push(Message::user(&format!(
                         "[Hook rejected response] {reason}. Please revise your answer."
                     )));
@@ -1406,7 +1414,8 @@ impl CoshCore {
                     continue;
                 }
 
-                self.messages.push(Message::assistant(&text_buf));
+                self.messages
+                    .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
                 self.audit
                     .record_turn_terminal(turn_scope, AuditOutcomeStatus::Success, None);
                 return Ok(AgentTurnOutcome::Completed);
@@ -1443,8 +1452,10 @@ impl CoshCore {
                     "Provider emitted an incomplete tool call without a function name".to_string(),
                 );
             }
-            self.messages
-                .push(Message::assistant_with_tool_calls(&text_buf, tc_infos));
+            self.messages.push(
+                Message::assistant_with_tool_calls(&text_buf, tc_infos)
+                    .with_reasoning(&thinking_buf),
+            );
 
             let ctx = ToolContext::with_runtime(
                 self.cwd(),
