@@ -830,6 +830,11 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 `--output-dir`。分析命令会在写入任何报告前停止，避免把其他批次的统计数据
 和本次结果放在一起。
 
+仍可将报告导出到原批次目录。已有的 `summary.txt`、`summary.csv` 和
+`report.json` 必须是没有其他硬链接的普通文件。如果其中任何一个路径是
+符号链接或目录，分析命令也会在写入报告前停止。请改用新的
+`--output-dir`，以保留原有链接和文件内容。
+
 当汇总中的 `trials_per_task` 为 N 时，脚本会根据已有试验结果，核对 `pass_at_N`、
 `pass_hat_N` 和 `mean_pass_at_1` 是否在可能的范围内。通过标记缺失或为 `null`
 时，该次试验的结果仍未知。例如，两次试验中一次通过、一次未知，该任务就计入

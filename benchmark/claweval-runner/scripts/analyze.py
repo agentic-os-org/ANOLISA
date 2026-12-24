@@ -43,6 +43,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -655,6 +656,24 @@ Examples:
                 "Choose a fresh --output-dir."
             )
 
+    # These three files are opened in place. Check all of them before
+    # generating trial reports or truncating any part of a previous export.
+    txt_path = Path(output_dir) / "summary.txt"
+    csv_path = Path(output_dir) / "summary.csv"
+    json_path = Path(output_dir) / "report.json"
+    for target in (txt_path, csv_path, json_path):
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            sys.exit(f"Error: cannot check {target}: {error}")
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            sys.exit(
+                f"Error: expected a regular file without links at {target}. "
+                "Choose a fresh --output-dir."
+            )
+
     report_dir = Path(output_dir) / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
     if has_traces:
@@ -699,9 +718,6 @@ Examples:
     )
 
     # Save all formats
-    txt_path = os.path.join(output_dir, "summary.txt")
-    csv_path = os.path.join(output_dir, "summary.csv")
-    json_path = os.path.join(output_dir, "report.json")
     with open(txt_path, "w", encoding="utf-8") as f:
         f.write(summary_text)
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
