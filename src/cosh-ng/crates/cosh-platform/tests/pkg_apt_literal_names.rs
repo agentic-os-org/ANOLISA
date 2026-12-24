@@ -61,4 +61,24 @@ fn apt_only_receives_exact_package_names() {
     assert!(calls.contains("install -y -- g++\n"), "{calls}");
     assert!(calls.contains("remove -y -- python3.10\n"), "{calls}");
     assert_eq!(calls.lines().count(), 8, "{calls}");
+
+    // A failed lookup is a backend error, not a missing package.
+    write_stub(
+        &temp.path().join("apt-cache"),
+        "echo 'E: lists are unreadable' >&2\nexit 100\n",
+    );
+    for dry_run in [false, true] {
+        let install = pkg_install(&distro, "g++", dry_run).expect_err("install");
+        let remove = pkg_remove(&distro, "g++", dry_run).expect_err("remove");
+        for error in [install, remove] {
+            assert_eq!(error.code, ErrorCode::PkgBackendError, "{}", error.message);
+            assert!(
+                error.message.contains("lists are unreadable"),
+                "{}",
+                error.message
+            );
+            assert!(error.recoverable);
+        }
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap(), calls, "apt-get ran");
 }
