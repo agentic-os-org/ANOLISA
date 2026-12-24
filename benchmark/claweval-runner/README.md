@@ -699,10 +699,11 @@ must wait for service readiness. Services with a health URL retain health-based 
 Both launchers send a bodyless POST to the local `/calendar/events` health URL
 and a probe query to `/contacts/search` and `/kb/search`. These checks use the
 pinned services' request formats and still require HTTP 200 for readiness.
-Because the services log successful probes, `ce-runner run` now resets them
-after startup and before invoking the agent. If a service with a health URL
-returns a non-2xx response or fails to answer its declared reset request,
-the task stops before grading.
+Because the services log successful probes, `ce-runner run`, `scripts/debug_task.py`,
+and `scripts/prompt_task.py` reset them after startup (`after_start=True`) and before
+invoking the agent. If a service with a health URL returns a non-2xx response or fails
+to answer its declared reset request, the run stops before grading (or before restarting
+the gateway in the helper scripts) and cleans up acquired resources.
 
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
 
@@ -845,9 +846,12 @@ mock services, and restarts the gateway before sending the prompt.
 uv run python scripts/prompt_task.py T001zh_email_triage --prompt "List the available emails."
 ```
 
-`prompt_task.py` returns only a newly created or changed regular session JSONL
+`prompt_task.py` sends its loopback gateway request with ambient HTTP proxies
+bypassed (`trust_env=False`), returns only a newly created or changed regular session JSONL
 after a successful prompt, using before/after file identity, size and timestamp
-snapshots in the selected agent's directory. Unchanged historical files and
+snapshots in the selected agent's directory. On exit or startup failure, it terminates
+task MCP bridges before cleaning up OpenClaw config and only stops mock services when
+mock-service startup was reached. Unchanged historical files and
 trajectory files cannot become the response; absent/unreadable fresh evidence
 produces a clear diagnostic. The HTTP request still runs when observation is
 unavailable. This checks file freshness; concurrent writers sharing an agent
