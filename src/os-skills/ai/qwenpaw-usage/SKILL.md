@@ -20,8 +20,8 @@ tags: ["qwenpaw"]
 
 **1. 编写 HEARTBEAT.md**
 
-文件位于工作目录下，默认路径：`~/.qwenpaw/HEARTBEAT.md`。
-可通过环境变量 `QWENPAW_HEARTBEAT_FILE` 更改文件名。
+文件位于智能体工作区下，默认路径：`~/.qwenpaw/workspaces/<agent_id>/HEARTBEAT.md`（`<agent_id>` 默认为 `default`）。
+可通过环境变量 `QWENPAW_HEARTBEAT_FILE` 更改文件名（仍位于该智能体工作区根目录）。
 
 直接用文本编辑器或 `cat` / `echo` 写入即可，内容是每次心跳要问 QwenPaw 的问题：
 
@@ -38,41 +38,43 @@ tags: ["qwenpaw"]
 
 **2. 配置心跳参数**
 
-心跳参数有两层配置：
-
-- **全局默认**：`~/.qwenpaw/config.json` → `agents.defaults.heartbeat`（对所有智能体生效）
-- **智能体独立**：`~/.qwenpaw/workspaces/{agent_id}/agent.json` → `heartbeat`（覆盖全局默认）
+心跳参数按智能体配置，写在 `~/.qwenpaw/workspaces/{agent_id}/agent.json` 的 `heartbeat` 字段中。
+旧版写在 `~/.qwenpaw/config.json` 的 `agents.defaults.heartbeat` 只会在迁移时合并进默认智能体的 `agent.json`，新配置请直接写 `agent.json`。
 
 可用字段：
 
 | 字段                  | 类型        | 默认值      | 说明                                                        |
 | --------------------- | ----------- | ----------- | ----------------------------------------------------------- |
-| `every`             | string      | `"30m"`   | 间隔，支持 `Nh`、`Nm`、`Ns` 组合（如 `"1h30m"`）    |
-| `target`            | string      | `"main"`  | `"main"` 仅执行不投递；`"last"` 发到上次对话的频道/用户 |
+| `enabled`           | bool        | `false`   | 是否开启心跳；只有为 `true` 时才会按计划执行                |
+| `every`             | string      | `"6h"`    | 间隔，支持 `Nh`、`Nm`、`Ns` 组合（如 `"1h30m"`），或五段 Cron（如 `"0 9 * * *"`） |
+| `target`            | string      | `"main"`  | `"main"` 仅执行不投递；`"last"` 发到上次对话的频道/用户；`"inbox"` 发送到收件箱 |
+| `timeoutSeconds`    | int         | `300`     | 单次心跳执行的最长秒数，范围 1–3600                         |
 | `activeHours`       | object/null | `null`    | 可选活跃时段限制                                            |
 | `activeHours.start` | string      | `"08:00"` | 开始时间（HH:MM）                                           |
 | `activeHours.end`   | string      | `"22:00"` | 结束时间（HH:MM）                                           |
 
-配置示例（每 30 分钟自检，不发到频道，写在 config.json 中）：
+配置示例（开启心跳，每 30 分钟自检，不发到频道，写在 `agent.json` 中）：
 
 ```json
-"agents": {
-  "defaults": {
-    "heartbeat": {
-      "every": "30m",
-      "target": "main"
-    }
+{
+  "heartbeat": {
+    "enabled": true,
+    "every": "30m",
+    "target": "main"
   }
 }
 ```
 
-配置示例（每 1 小时，发到上次频道，限 08:00-22:00，写在 agent.json 中）：
+配置示例（开启心跳，每 1 小时，发到上次频道，限 08:00-22:00，写在 `agent.json` 中）：
 
 ```json
-"heartbeat": {
-  "every": "1h",
-  "target": "last",
-  "activeHours": { "start": "08:00", "end": "22:00" }
+{
+  "heartbeat": {
+    "enabled": true,
+    "every": "1h",
+    "target": "last",
+    "activeHours": { "start": "08:00", "end": "22:00" }
+  }
 }
 ```
 
@@ -84,6 +86,12 @@ tags: ["qwenpaw"]
 qwenpaw daemon reload-config
 ```
 
+可用 `scripts/check_heartbeat.py` 只读检查配置是否会生效：
+
+```bash
+python3 scripts/check_heartbeat.py --working-dir ~/.qwenpaw --agent-id default
+```
+
 > 注意：频道和 MCP 配置的变更需要在对话中执行 `/daemon restart` 或重启进程后才能生效。
 
 ### 心跳 vs 定时任务
@@ -91,8 +99,8 @@ qwenpaw daemon reload-config
 |      | 心跳                                       | 定时任务 (cron)              |
 | ---- | ------------------------------------------ | ---------------------------- |
 | 数量 | 每个智能体只有一份 HEARTBEAT.md            | 可创建多个                   |
-| 间隔 | 一个全局间隔                               | 每个任务独立 cron 表达式     |
-| 投递 | 仅 `main`（不发）或 `last`（上次频道） | 每个任务独立指定频道和用户   |
+| 间隔 | 每个智能体一个间隔                         | 每个任务独立 cron 表达式     |
+| 投递 | `main`（不发）、`last`（上次频道）或 `inbox`（收件箱） | 每个任务独立指定频道和用户   |
 | 适用 | 固定的一套自检/摘要                        | 多条不同时间、不同内容的任务 |
 
 > 如果用户需要的是「每天 9 点发早安到钉钉」「每 2 小时检查待办发到飞书」这类多条独立任务，应引导使用 `qwenpaw cron create`（参见下方定时任务部分），而非心跳。
@@ -105,7 +113,7 @@ qwenpaw daemon reload-config
 
 ```bash
 # 1. 写入心跳内容
-cat > ~/.qwenpaw/HEARTBEAT.md << 'EOF'
+cat > ~/.qwenpaw/workspaces/default/HEARTBEAT.md << 'EOF'
 # 心跳任务
 
 - 检查收件箱是否有新邮件
@@ -113,9 +121,10 @@ cat > ~/.qwenpaw/HEARTBEAT.md << 'EOF'
 - 如果有紧急邮件，标注提醒
 EOF
 
-# 2. 编辑 agent.json 中的 heartbeat 配置
+# 2. 编辑 ~/.qwenpaw/workspaces/default/agent.json 中的 heartbeat 配置
 # 将 heartbeat 设为：
 # {
+#   "enabled": true,
 #   "every": "1h",
 #   "target": "last",
 #   "activeHours": { "start": "08:00", "end": "22:00" }
@@ -123,6 +132,9 @@ EOF
 
 # 3. 重载配置
 qwenpaw daemon reload-config
+
+# 4. 检查配置是否会生效
+python3 scripts/check_heartbeat.py --working-dir ~/.qwenpaw --agent-id default
 ```
 
 ---
@@ -217,10 +229,13 @@ volumes:
     name: qwenpaw-data
   qwenpaw-secrets:
     name: qwenpaw-secrets
+  qwenpaw-backups:
+    name: qwenpaw-backups
 
 services:
   qwenpaw:
     image: agentscope/qwenpaw:latest
+    init: true
     container_name: qwenpaw
     restart: always
     ports:
@@ -228,6 +243,7 @@ services:
     volumes:
       - qwenpaw-data:/app/working
       - qwenpaw-secrets:/app/working.secret
+      - qwenpaw-backups:/app/working.backups
     environment:
       # 按需传入 API Key
       - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY}
@@ -252,17 +268,28 @@ MOUNT_PATH=$(docker volume inspect qwenpaw-data --format '{{ .Mountpoint }}')
 # 将备份解压到数据卷
 sudo tar xzf qwenpaw-workspace.tar.gz -C "$MOUNT_PATH"
 
+# 如需迁移密钥（providers.json/envs.json），先确认卷存在并导入
+docker volume inspect qwenpaw-secrets >/dev/null
+rm -f qwenpaw-secrets.tar.gz
+(umask 077; set -C; sudo tar czf - -C ~ .qwenpaw.secret > qwenpaw-secrets.tar.gz)
+docker run --rm -i -v qwenpaw-secrets:/dst:rw alpine sh -c 'tar xzf - -C /dst --strip-components=1' < qwenpaw-secrets.tar.gz
+rm -f qwenpaw-secrets.tar.gz
+
 # 重启使配置生效
 docker compose restart
 ```
 
-或在控制台中使用「上传工作区」功能恢复 `.zip` 文件（最大 100 MB）。
+模型提供商配置（`providers.json`）与 API Key（`envs.json`）位于 `~/.qwenpaw.secret/`，不在工作区压缩包内；上面的密钥导入步骤会在重启前写入 `qwenpaw-secrets` 卷。归档含明文凭据，已用 `umask 077` 创建并在导入后删除，请勿留在共享目录。
+
+或在控制台中使用「上传工作区」功能恢复 `.zip` 文件（默认不限制大小，可通过 `QWENPAW_UPLOAD_MAX_SIZE_MB` 设置上限）。
 
 **步骤 4：验证服务**
 
 ```bash
-curl -s http://localhost:8088/api/agent/status | head -20
+curl -s http://localhost:8088/api/healthz | head -20
 ```
+
+返回 `{"status":"ok",...}` 表示服务已就绪；`/api/version` 可查看版本号。
 
 ### 方案 B：docker-compose 全新部署
 
@@ -297,7 +324,7 @@ FROM agentscope/qwenpaw:latest
 RUN pip install --no-cache-dir some-package another-package
 
 # 复制自定义技能
-COPY my_skills/ /app/working/customized_skills/
+COPY my_skills/ /app/working/workspaces/default/skills/
 
 # 复制自定义配置（可选）
 # COPY config.json /app/working/config.json
@@ -317,6 +344,7 @@ docker run -d \
   -p 127.0.0.1:8088:8088 \
   -v qwenpaw-data:/app/working \
   -v qwenpaw-secrets:/app/working.secret \
+  -v qwenpaw-backups:/app/working.backups \
   -e DASHSCOPE_API_KEY="your-key" \
   my-qwenpaw
 ```
@@ -327,8 +355,10 @@ docker run -d \
 | -------------------------- | ----------------------------------------------- | ------------------ |
 | `QWENPAW_WORKING_DIR`      | `/app/working`                                | 工作目录（容器内） |
 | `QWENPAW_SECRET_DIR`       | `/app/working.secret`                         | 敏感数据目录       |
+| `QWENPAW_BACKUP_DIR`       | `/app/working.backups`                        | 备份目录           |
 | `QWENPAW_PORT`             | `8088`                                        | 服务端口           |
-| `QWENPAW_ENABLED_CHANNELS` | `discord,telegram,dingtalk,feishu,qq,console` | 启用的频道         |
+| `QWENPAW_ENABLED_CHANNELS` | 空（不启用白名单）                              | 启用的频道白名单（逗号分隔）；设置后只启用列出的频道 |
+| `QWENPAW_DISABLED_CHANNELS` | `imessage`（镜像默认）                         | 禁用的频道黑名单（逗号分隔）；`QWENPAW_ENABLED_CHANNELS` 优先 |
 
 ### Docker 中连接本机模型服务
 
