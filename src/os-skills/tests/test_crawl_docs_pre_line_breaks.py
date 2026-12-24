@@ -75,6 +75,18 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             self.crawl_docs.save_markdown_file(page, path)
             return path.read_text(encoding="utf-8")
 
+    def test_adjacent_command_fragments_share_one_delimiter_pair(self):
+        saved = self._saved(
+            "<p>Set <code>--mode=</code><code>fast</code> now.</p>"
+            "<p>Use <code>--</code><code>count</code><code>=3</code>.</p>"
+            "<p>Keep <code>foo</code> <code>bar</code> separate.</p>"
+            "<pre><code>first</code><code>second</code></pre>"
+        )
+        self.assertIn("Set `--mode=fast` now.", saved)
+        self.assertIn("Use `--count=3`.", saved)
+        self.assertIn("Keep `foo` `bar` separate.", saved)
+        self.assertIn("firstsecond", saved)
+
     def test_inline_command_preserves_spaces_in_quoted_arguments(self):
         saved = self._saved('<p>Run <code>printf "a  b"</code> now.</p>')
         self.assertIn('printf "a  b"', saved)
