@@ -24,7 +24,7 @@ VERIFY_ENV_SH = (
 )
 
 KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
-REAL_TOOLS = ("grep", "cut", "head", "readlink", "ls", "wc", "mktemp", "cat", "rm")
+REAL_TOOLS = ("grep", "cut", "head", "readlink", "ls", "wc", "mktemp", "cat", "rm", "dirname")
 
 
 def build_env(root: Path, *, build_dir_mode: str) -> Path:
@@ -143,6 +143,7 @@ def run_verify_env(
     script = root / "verify-env-under-test.sh"
     script.write_text(source, encoding="utf-8")
     script.chmod(0o755)
+    shutil.copy(VERIFY_ENV_SH.with_name("packages.sh"), root)
 
     env = {
         "PATH": str(bindir),
