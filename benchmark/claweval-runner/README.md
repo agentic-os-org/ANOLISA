@@ -901,6 +901,20 @@ For `scripts/compare_session_trace_tokens.py --csv`, choose a separate output
 file. If the destination is a selected session or trace, even through a hard
 link or symlink, the command exits with an error and preserves the input.
 
+Use the offline token comparison's `--check` option in automation:
+
+```bash
+python scripts/compare_session_trace_tokens.py --root claw-eval/traces --check --csv token-audit.csv
+```
+
+Check mode reports all selected trials and writes the requested CSV before
+returning exit 1 for any existing discrepancy or an empty inventory; fully matched
+evidence returns 0. `--run` restricts the checked run. Existing diagnostics include
+missing traces, input/output/assistant-count/trace-end differences and nonzero
+session cache counters. Counter semantics are unchanged, and check-mode text is
+UTF-8. Without `--check`, discrepancy and empty-inventory reports remain
+informational and return 0.
+
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
