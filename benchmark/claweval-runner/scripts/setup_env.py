@@ -102,10 +102,29 @@ OPENCLAW_CONFIG = _INITIAL_OPENCLAW_CONFIG
 VENV_DIR = REPO_ROOT / ".venv"
 
 
+def _validate_explicit_config_path(config_path: str | Path) -> str:
+    """Validate an explicit --config / config_path value without stripping valid paths."""
+    raw = os.fspath(config_path)
+    if not isinstance(raw, str):
+        raw = os.fsdecode(raw)
+    if not raw.strip():
+        raise ValueError("--config must not be empty")
+    if "\x00" in raw:
+        raise ValueError("--config must not contain NUL bytes")
+    return raw
+
+
+def _nonblank_config_arg(value: str) -> str:
+    try:
+        return _validate_explicit_config_path(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > patched global > env > default."""
-    if config_path:
-        return _expand_path(config_path)
+    if config_path is not None:
+        return _expand_path(_validate_explicit_config_path(config_path))
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
         return _expand_path(OPENCLAW_CONFIG)
     env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
@@ -175,6 +194,7 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
         "--config",
         "-c",
         default=None,
+        type=_nonblank_config_arg,
         help="path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
     )
     parser.add_argument(
@@ -1120,7 +1140,9 @@ def run_check_mode(config_path: str | Path | None = None):
     resolved_config = resolve_openclaw_config_path(config_path)
     openclaw_dir = resolved_config.parent
     config_suffix = (
-        f" --config {shlex.quote(str(resolved_config))}" if config_path else ""
+        f" --config {shlex.quote(str(resolved_config))}"
+        if config_path is not None
+        else ""
     )
 
     print("=" * 60)

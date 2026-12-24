@@ -74,6 +74,11 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
 只读取配置，接受这样的文件。
 
+当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
+`--config` / `-c` 参数时，会直接以状态码 2 报错退出，不再静默回退到
+`$OPENCLAW_CONFIG` 或 `~/.openclaw/openclaw.json`。省略 `--config` 时仍按环境变量或
+默认路径解析。
+
 ### 不启动网关，单独运行单元测试
 
 在 `benchmark/claweval-runner` 目录中，下面的任务清单测试只读取临时任务文件，不需要 Docker、模型或 OpenClaw 网关：

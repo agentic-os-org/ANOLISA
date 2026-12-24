@@ -79,6 +79,11 @@ it would have to rewrite such a config. It still cleans up leftover processes,
 containers and directories, then exits with 2. Without `--fix`, the script only
 reads the config and accepts such a file.
 
+Both `scripts/setup_env.py` and `scripts/check_openclaw_env.py` reject a blank
+or whitespace-only `--config` / `-c` value with exit status 2 instead of falling
+back to `$OPENCLAW_CONFIG` or `~/.openclaw/openclaw.json`. Omit `--config` to
+use the environment variable or default path.
+
 ### Running a unit test without a gateway
 
 From `benchmark/claweval-runner`, this task-inventory test uses temporary task
