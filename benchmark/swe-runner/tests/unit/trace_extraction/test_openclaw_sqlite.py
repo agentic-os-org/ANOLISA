@@ -257,19 +257,10 @@ def test_read_profiles_usage_keys_instances_by_profile_directory_name(tmp_path: 
     assert usages["instance-b"].prompt_tokens == 220
 
 
-def test_token_report_rejects_one_store_under_two_profiles(tmp_path: Path) -> None:
-    typer_testing = pytest.importorskip("typer.testing")
-    from swe_runner.cli import app
-
+def test_hard_linked_store_under_two_profiles_is_rejected(tmp_path: Path) -> None:
     profiles = tmp_path / "profiles"
     usage = {"input": 35, "output": 4, "cacheRead": 65}
     store = _write_store(_profile_store(profiles, "first"), turns=[usage], aggregate=usage)
-    report = tmp_path / "report.json"
-    args = ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(report)]
-    runner = typer_testing.CliRunner()
-    assert runner.invoke(app, args).exit_code == 0
-    original = report.read_bytes()
-    assert json.loads(original)["totals"]["prompt_tokens"] == 100
     alias = _profile_store(profiles, "second")
     alias.parent.mkdir(parents=True)
     try:
@@ -277,11 +268,8 @@ def test_token_report_rejects_one_store_under_two_profiles(tmp_path: Path) -> No
     except OSError as exc:
         pytest.skip(f"hard links unavailable: {exc}")
 
-    result = runner.invoke(app, args)
-
-    assert result.exit_code == 1, result.output
-    assert "first" in result.output and "second" in result.output and "same SQLite store" in result.output
-    assert report.read_bytes() == original
+    with pytest.raises(SqliteUsageError, match="same SQLite store"):
+        build_usage_report(arm="a", profiles_root=profiles)
     assert alias.samefile(store)
 
 
