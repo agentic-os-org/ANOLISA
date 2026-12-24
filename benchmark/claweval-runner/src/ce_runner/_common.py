@@ -237,19 +237,119 @@ def load_task_yaml(task_yaml: str) -> dict:
     return _load_yaml_mapping(task_yaml)
 
 
-def resolve_config_file_path(config_path: str | Path | None) -> str | None:
-    """Trim whitespace and expand ``~`` for an optional ``--config`` path."""
-    if config_path is None:
+def resolve_cli_path(
+    path: str | Path | None, *, label: str = "path"
+) -> str | None:
+    """Trim whitespace and expand ``~`` for an optional CLI path argument."""
+    if path is None:
         return None
-    if not isinstance(config_path, (str, os.PathLike)):
-        raise ValueError("config path must be a non-empty file path")
-    raw = os.fsdecode(os.fspath(config_path))
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError(f"{label} must be a non-empty path")
+    raw = os.fsdecode(os.fspath(path))
     if "\x00" in raw:
-        raise ValueError("config path must not contain NUL bytes")
+        raise ValueError(f"{label} must not contain NUL bytes")
     cleaned = raw.strip()
     if not cleaned:
-        raise ValueError("config path must not be blank")
+        raise ValueError(f"{label} must not be blank")
     return os.path.expanduser(cleaned)
+
+
+def resolve_config_file_path(config_path: str | Path | None) -> str | None:
+    """Trim whitespace and expand ``~`` for an optional ``--config`` path."""
+    return resolve_cli_path(config_path, label="config path")
+
+
+def validate_task_dir_name(name: object) -> str:
+    """Validate a single-segment task directory name under ``--tasks-dir``."""
+    if not isinstance(name, str):
+        raise ValueError("task name must be a non-empty string")
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("task name must not be blank")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"Invalid task name {name!r}: control characters are not allowed")
+    if "/" in cleaned or "\\" in cleaned:
+        raise ValueError(f"Invalid task name {name!r}: path separators are not allowed")
+    win_path, posix_path = PureWindowsPath(cleaned), PurePosixPath(cleaned)
+    if (
+        cleaned in (".", "..")
+        or win_path.drive
+        or win_path.root
+        or win_path.is_absolute()
+        or posix_path.root
+        or posix_path.is_absolute()
+        or len(posix_path.parts) != 1
+        or len(win_path.parts) != 1
+    ):
+        raise ValueError(f"Invalid task name {name!r}: must be a single directory name")
+    return cleaned
+
+
+def _resolve_path_within_root(
+    resolved_root: Path, candidate: Path, *, label: str
+) -> Path:
+    """Resolve *candidate* and verify it stays strictly within *resolved_root*."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        try:
+            fallback = candidate.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(
+                f"{label} cannot be resolved: {candidate}: {exc}"
+            ) from exc
+        if fallback == resolved_root or not fallback.is_relative_to(resolved_root):
+            raise ValueError(
+                f"{label} escapes tasks root {resolved_root}: {candidate}"
+            ) from None
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"{label} cannot be resolved: {candidate}: {exc}"
+        ) from exc
+
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+        raise ValueError(
+            f"{label} escapes tasks root {resolved_root}: {candidate}"
+        )
+    return resolved
+
+
+def resolve_task_paths_within_root(
+    tasks_root: str | Path, task_dir: str | Path
+) -> tuple[Path, Path]:
+    """Validate that resolved *task_dir* and ``task.yaml`` stay under *tasks_root*.
+
+    Returns ``(resolved_task_dir, resolved_task_yaml)``. Raises :class:`ValueError`
+    when *tasks_root* cannot be resolved or when *task_dir* or ``task.yaml``
+    cannot be resolved or escapes *tasks_root* (including symlink escapes or
+    resolving to *tasks_root* itself). Raises :class:`FileNotFoundError` when an
+    in-root task directory or ``task.yaml`` is missing or has the wrong file type.
+    """
+    try:
+        resolved_root = Path(tasks_root).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Tasks directory cannot be resolved: {tasks_root}: {exc}"
+        ) from exc
+    if not resolved_root.is_dir():
+        raise ValueError(f"Tasks directory is not a directory: {tasks_root}")
+
+    task_dir_path = Path(task_dir)
+    resolved_task_dir = _resolve_path_within_root(
+        resolved_root, task_dir_path, label="Task directory"
+    )
+    if not resolved_task_dir.is_dir():
+        raise FileNotFoundError(f"Task directory not found: {task_dir}")
+
+    task_yaml_path = task_dir_path / "task.yaml"
+    resolved_task_yaml = _resolve_path_within_root(
+        resolved_root, task_yaml_path, label="Task YAML"
+    )
+    if not resolved_task_yaml.is_file():
+        raise FileNotFoundError(f"Task YAML not found: {task_yaml_path}")
+
+    return resolved_task_dir, resolved_task_yaml
 
 
 def load_config(config_path: str | Path | None) -> dict:

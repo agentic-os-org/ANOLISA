@@ -240,8 +240,8 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--trials N` | 1 | Trials per task (for pass@k) |
 | `--timeout N` | 600 | Agent timeout in seconds |
 | `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox |
-| `--tasks-file` | — | File with exact task directory names (one per line) |
-| `--tasks-string` | — | Comma-separated exact task names (mutually exclusive with --tasks-file) |
+| `--tasks-file` | — | UTF-8 file (optional BOM) with exact task directory names (one per line; path is trimmed, `~`-expanded, and must be a file) |
+| `--tasks-string` | — | Comma-separated exact single-segment task directory names under `--tasks-dir` (mutually exclusive with `--tasks-file`) |
 | `--filter` | — | Case-insensitive substring match on task directory name; parent paths are ignored |
 | `--grade-parallel` | min(parallel,2) | Parallel workers for LLM judge grading |
 | `--chunk-size` | 4 | Tasks per chunk (controls peak memory; auto-raised to --parallel) |
@@ -251,12 +251,16 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
 | `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
 
-Omit all selectors to run the full batch. If supplied, `--tasks-file`,
+Omit all selectors to run the full batch. If supplied, `--tasks-dir`, `--tasks-file`,
 `--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` must contain
 at least one non-whitespace character, including in dry runs.
 For `--tasks-file` and `--tasks-string`, every named directory must contain
 `task.yaml`. If any are missing, the command lists the missing names and
 exits before setup instead of running or previewing a smaller batch.
+`--tasks-dir` and `--tasks-file` trim whitespace and expand `~`; `--tasks-file`
+reads UTF-8 (with optional BOM) and rejects directories, and exact names must
+be single directory names whose resolved task directory and `task.yaml` stay
+within `--tasks-dir` (no path separators, `.`/`..`, or symlink escapes).
 
 Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
 must be positive integers. `--grade-parallel` accepts zero for automatic worker

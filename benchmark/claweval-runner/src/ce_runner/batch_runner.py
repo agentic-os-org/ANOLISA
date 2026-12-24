@@ -39,8 +39,9 @@ import yaml
 from ._common import (OPENCLAW_CONFIG, _REPO_DIR, _resolve_openclaw_config_path,
                        attach_log_file, clean_config_value, detach_log_file,
                        is_sandbox_task, load_config, load_task_yaml, log,
-                       make_trace_dir, require_valid_config,
-                       resolve_config_file_path, task_agent_id,
+                       make_trace_dir, require_valid_config, resolve_cli_path,
+                       resolve_config_file_path, resolve_task_paths_within_root,
+                       task_agent_id, validate_task_dir_name,
                        validate_trace_prefix)
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
@@ -106,7 +107,10 @@ class _GradeTimer:
 
 
 def _collect_task_inputs(
-    task_dirs: list[str], *, include_graders: bool = True
+    task_dirs: list[str],
+    *,
+    include_graders: bool = True,
+    tasks_root: str | Path | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, dict[str, object]]]:
     """Validate identities before a batch allocates runtime or output state."""
     task_yamls: list[str] = []
@@ -114,15 +118,21 @@ def _collect_task_inputs(
     metadata: dict[str, dict[str, object]] = {}
     seen_paths: dict[Path, str] = {}
     seen_ids: dict[str, str] = {}
+    validated_entries: list[tuple[str, str]] = []
     for directory in task_dirs:
         task_yaml = os.path.join(directory, "task.yaml")
-        canonical = Path(task_yaml).resolve()
+        if tasks_root is not None:
+            _, canonical = resolve_task_paths_within_root(tasks_root, directory)
+        else:
+            canonical = Path(task_yaml).resolve()
         if canonical in seen_paths:
             raise ValueError(
                 f"Duplicate task selection: {seen_paths[canonical]} and {task_yaml}; "
                 "use --trials for repeated executions"
             )
         seen_paths[canonical] = task_yaml
+        validated_entries.append((directory, task_yaml))
+    for directory, task_yaml in validated_entries:
         task = load_task_yaml(task_yaml)
         if not isinstance(task, dict):
             raise ValueError(f"{task_yaml}: expected task YAML mapping")
@@ -270,7 +280,16 @@ def _run_batch(
         log(f"[ERROR] {error}")
         sys.exit(1)
 
-    tasks_dir = args.tasks_dir or os.path.join(_REPO_DIR, "claw-eval", "tasks")
+    raw_tasks_dir = getattr(args, "tasks_dir", None)
+    if raw_tasks_dir is None:
+        tasks_dir = os.path.join(_REPO_DIR, "claw-eval", "tasks")
+    else:
+        try:
+            tasks_dir = resolve_cli_path(raw_tasks_dir, label="--tasks-dir")
+        except ValueError as error:
+            log(f"[ERROR] Invalid --tasks-dir: {error}")
+            sys.exit(1)
+        assert tasks_dir is not None
     tag = args.tag
     range_str = getattr(args, "range", None)
     filter_str = getattr(args, "filter", None)
@@ -291,25 +310,43 @@ def _run_batch(
         chunk_size = parallel
 
     # Discover tasks
-    tasks_file = getattr(args, "tasks_file", None)
-    tasks_string = getattr(args, "tasks_string", None)
+    raw_tasks_file = getattr(args, "tasks_file", None)
+    raw_tasks_string = getattr(args, "tasks_string", None)
     has_filters = any(v is not None for v in (tag, range_str, filter_str, prefix))
-    selectors_used = sum(bool(x) for x in (tasks_file, tasks_string, has_filters))
+    selectors_used = sum(
+        (raw_tasks_file is not None, raw_tasks_string is not None, has_filters)
+    )
     if selectors_used > 1:
         log("[ERROR] --tasks-file, --tasks-string and filter options "
             "(--prefix/--filter/--tag/--range) are mutually exclusive.")
         sys.exit(1)
 
-    if tasks_file:
+    if raw_tasks_file is not None:
         # Read exact task names from file (one per line)
+        try:
+            tasks_file = resolve_cli_path(raw_tasks_file, label="--tasks-file")
+        except ValueError as error:
+            log(f"[ERROR] Invalid --tasks-file: {error}")
+            sys.exit(1)
+        assert tasks_file is not None
         if not os.path.exists(tasks_file):
             log(f"[ERROR] Tasks file not found: {tasks_file}")
             sys.exit(1)
-        with open(tasks_file) as f:
-            task_names = [line.strip() for line in f if line.strip()]
+        if not os.path.isfile(tasks_file):
+            log(f"[ERROR] Tasks path is not a file: {tasks_file}")
+            sys.exit(1)
+        try:
+            with open(tasks_file, encoding="utf-8-sig") as f:
+                task_names = [line.strip() for line in f if line.strip()]
+        except (OSError, UnicodeDecodeError) as error:
+            log(f"[ERROR] Cannot read --tasks-file {tasks_file}: {error}")
+            sys.exit(1)
         source_desc = f"file {tasks_file}"
-    elif tasks_string:
-        task_names = [n.strip() for n in tasks_string.split(",") if n.strip()]
+    elif raw_tasks_string is not None:
+        if not isinstance(raw_tasks_string, str):
+            log("[ERROR] --tasks-string must be a comma-separated string of task names.")
+            sys.exit(1)
+        task_names = [n.strip() for n in raw_tasks_string.split(",") if n.strip()]
         if not task_names:
             log("[ERROR] --tasks-string is empty.")
             sys.exit(1)
@@ -319,13 +356,26 @@ def _run_batch(
         source_desc = None
 
     if task_names is not None:
+        if not os.path.isdir(tasks_dir):
+            log(f"[ERROR] Tasks directory not found: {tasks_dir}")
+            sys.exit(1)
         task_dirs = []
         for name in task_names:
-            task_path = os.path.join(tasks_dir, name)
-            if os.path.isdir(task_path) and os.path.isfile(os.path.join(task_path, "task.yaml")):
-                task_dirs.append(task_path)
-            else:
-                log(f"[ERROR] Task not found: {name}")
+            try:
+                safe_name = validate_task_dir_name(name)
+            except ValueError as error:
+                log(f"[ERROR] {error}")
+                continue
+            task_path = os.path.join(tasks_dir, safe_name)
+            try:
+                resolve_task_paths_within_root(tasks_dir, task_path)
+            except FileNotFoundError:
+                log(f"[ERROR] Task not found: {safe_name}")
+                continue
+            except ValueError as error:
+                log(f"[ERROR] {error}")
+                continue
+            task_dirs.append(task_path)
         if not task_dirs:
             log(f"No valid tasks found from {source_desc}.")
             sys.exit(1)
@@ -343,7 +393,7 @@ def _run_batch(
     dry_run = getattr(args, "dry_run", False)
     try:
         task_yamls_unique, task_yaml_map, task_meta = _collect_task_inputs(
-            task_dirs, include_graders=not dry_run
+            task_dirs, include_graders=not dry_run, tasks_root=tasks_dir
         )
     except (OSError, ValueError, yaml.YAMLError) as error:
         log(f"[ERROR] Invalid batch task inputs: {error}")

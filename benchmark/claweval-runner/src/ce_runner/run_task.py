@@ -54,7 +54,8 @@ if _CLAW_EVAL_SRC.is_dir():
 
 from ._common import (DEFAULT_AGENT_TIMEOUT_S, first_nonblank_config,
                        load_config, load_task_yaml, log, make_trace_dir,
-                       require_valid_config, resolve_config_file_path,
+                       require_valid_config, resolve_cli_path,
+                       resolve_config_file_path, resolve_task_paths_within_root,
                        validate_trace_prefix)
 
 from . import __version__ as VERSION  # single source of truth
@@ -138,15 +139,26 @@ def resolve_task(task_path: str) -> tuple[str, str]:
 def discover_tasks(tasks_dir: str, tag: str = None, range_str: str = None,
                    filter_str: str = None, prefix: str = None) -> list[str]:
     """Discover and filter task directories (matches claw-eval logic)."""
-    p = Path(tasks_dir)
+    try:
+        resolved_tasks_dir = resolve_cli_path(tasks_dir, label="--tasks-dir")
+    except ValueError as exc:
+        log(f"[ERROR] Invalid --tasks-dir: {exc}")
+        sys.exit(1)
+    assert resolved_tasks_dir is not None
+    p = Path(resolved_tasks_dir)
     if not p.is_dir():
-        log(f"Error: tasks directory not found: {tasks_dir}")
+        log(f"Error: tasks directory not found: {resolved_tasks_dir}")
         sys.exit(1)
 
-    # Step 1: discover all task dirs
-    task_dirs = sorted(
-        str(d) for d in p.iterdir() if d.is_dir() and (d / "task.yaml").is_file()
-    )
+    # Step 1: discover all task dirs staying within tasks_dir
+    task_dirs = []
+    for d in p.iterdir():
+        try:
+            resolve_task_paths_within_root(p, d)
+        except (FileNotFoundError, ValueError):
+            continue
+        task_dirs.append(str(d))
+    task_dirs.sort()
 
     # Step 2: --prefix exact prefix match on directory name
     if prefix:
@@ -389,6 +401,19 @@ def _config_path_arg(value: str) -> str:
     return resolved
 
 
+def _cli_path_arg(label: str):
+    """Build an argparse type that trims, expands ``~``, and rejects blank/NUL paths."""
+    def _parse(value: str) -> str:
+        try:
+            resolved = resolve_cli_path(value, label=label)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+        assert resolved is not None
+        return resolved
+
+    return _parse
+
+
 def _trace_prefix_arg(value: str) -> str:
     """Parse a single-segment trace directory prefix."""
     try:
@@ -486,8 +511,9 @@ Task filtering examples:
     Without --prefix, it slices the full sorted task list.
 """,
     )
-    p_batch.add_argument("--tasks-dir", default=None, help="Tasks directory (default: claw-eval/tasks)")
-    p_batch.add_argument("--tasks-file", type=_nonblank_selector, default=None,
+    p_batch.add_argument("--tasks-dir", type=_cli_path_arg("--tasks-dir"), default=None,
+                         help="Tasks directory (default: claw-eval/tasks)")
+    p_batch.add_argument("--tasks-file", type=_cli_path_arg("--tasks-file"), default=None,
                          help="File with one exact task name per line (e.g. T001zh_email_triage)")
     p_batch.add_argument("--tasks-string", type=_nonblank_selector, default=None,
                          help="Comma-separated exact task names "
