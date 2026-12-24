@@ -845,7 +845,18 @@ and preserves its metadata/grouping/order.
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports |
 | `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
 | `scripts/check_api_key.py` | Test API key connectivity |
+| `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
+
+In `scripts/check_api_key.py`, passing any of `--api-key`, `--base-url`, or
+`--model-id` enters direct-credential mode and requires all three to be
+non-blank (exiting with status 2 instead of falling back to
+`claw-eval/config.yaml`); explicit `--config` expands `~` and rejects blank or
+NUL-byte values with status 2. In `scripts/check_judge_multimodal.py`, explicit
+`--config`, `--model`, `--base-url`, and `--api-key` flags reject blank values
+(and NUL bytes in `--config`) with status 1 instead of falling back to config
+files, `JUDGE_*` environment variables, or the default base URL, and `--config`
+expands `~`.
 
 For example, from `benchmark/claweval-runner`, the following runs a turn against
 the configured model. Use a dedicated evaluation gateway: the helper requires a

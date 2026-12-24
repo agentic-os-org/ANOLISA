@@ -34,6 +34,7 @@ import argparse
 import os
 import re
 import sys
+from pathlib import Path
 
 # Phrases emitted by text-only models or image-stripping proxies that refuse
 # vision inputs without echoing the exact ``NO_IMAGE`` token.
@@ -147,27 +148,62 @@ def _clean_yaml_str(field: str, value: object) -> str:
     return value.strip()
 
 
-def _load_config_yaml(config_path: str) -> dict:
+def _expand_config_path(config_path: str | Path) -> Path:
+    """Validate and expand a config path without stripping valid paths with spaces."""
+    raw = os.fspath(config_path)
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    if not raw.strip():
+        raise ValueError("--config must not be empty.")
+    if "\x00" in raw:
+        raise ValueError("--config must not contain NUL bytes.")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:] if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        return Path(raw)
+
+
+def _validate_optional_cli_value(flag: str, value: str | None) -> str | None:
+    """Return trimmed *value* when explicitly passed, or exit 1 if blank."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        print(f"[ERROR] {flag} must not be empty.")
+        sys.exit(1)
+    return cleaned
+
+
+def _load_config_yaml(config_path: str | Path) -> dict:
     """Load judge config from a claw-eval config YAML file."""
     try:
         import yaml
     except ImportError:
         print("[ERROR] pyyaml required; install with: pip install pyyaml")
         sys.exit(1)
-    if os.path.isdir(config_path):
-        print(f"[ERROR] Config path is a directory: {config_path}")
+    try:
+        resolved = _expand_config_path(config_path)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}")
         sys.exit(1)
     try:
-        with open(config_path, encoding="utf-8") as f:
+        if resolved.is_dir():
+            print(f"[ERROR] Config path is a directory: {resolved}")
+            sys.exit(1)
+        with open(resolved, encoding="utf-8") as f:
             data = yaml.safe_load(f)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        print(f"[ERROR] Failed to load config {config_path}: {exc}")
+        print(f"[ERROR] Failed to load config {resolved}: {exc}")
         sys.exit(1)
     if data is None:
         data = {}
     if not isinstance(data, dict):
         print(
-            f"[ERROR] Invalid config {config_path}: root must be a YAML mapping"
+            f"[ERROR] Invalid config {resolved}: root must be a YAML mapping"
         )
         sys.exit(1)
     judge = data.get("judge")
@@ -175,7 +211,7 @@ def _load_config_yaml(config_path: str) -> dict:
         judge = {}
     if not isinstance(judge, dict):
         print(
-            f"[ERROR] Invalid 'judge' section in {config_path}: expected a YAML mapping"
+            f"[ERROR] Invalid 'judge' section in {resolved}: expected a YAML mapping"
         )
         sys.exit(1)
     return {
@@ -197,19 +233,38 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--api-key", help="Judge API key")
     args = parser.parse_args(argv)
 
-    if args.config is not None and not str(args.config).strip():
-        print("[ERROR] --config must not be empty.")
-        sys.exit(1)
+    if args.config is not None:
+        try:
+            _expand_config_path(args.config)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}")
+            sys.exit(1)
 
-    if args.config:
+    cli_model = _validate_optional_cli_value("--model", args.model)
+    cli_base_url = _validate_optional_cli_value("--base-url", args.base_url)
+    cli_api_key = _validate_optional_cli_value("--api-key", args.api_key)
+
+    if args.config is not None:
         cfg = _load_config_yaml(args.config)
-        model = (args.model or "").strip() or cfg["model"]
-        base_url = (args.base_url or "").strip() or cfg["base_url"]
-        api_key = (args.api_key or "").strip() or cfg["api_key"]
+        model = cli_model if cli_model is not None else cfg["model"]
+        base_url = cli_base_url if cli_base_url is not None else cfg["base_url"]
+        api_key = cli_api_key if cli_api_key is not None else cfg["api_key"]
     else:
-        model = (args.model or "").strip() or os.environ.get("JUDGE_MODEL_ID", "").strip()
-        base_url = (args.base_url or "").strip() or os.environ.get("JUDGE_BASE_URL", "").strip()
-        api_key = (args.api_key or "").strip() or os.environ.get("JUDGE_API_KEY", "").strip()
+        model = (
+            cli_model
+            if cli_model is not None
+            else os.environ.get("JUDGE_MODEL_ID", "").strip()
+        )
+        base_url = (
+            cli_base_url
+            if cli_base_url is not None
+            else os.environ.get("JUDGE_BASE_URL", "").strip()
+        )
+        api_key = (
+            cli_api_key
+            if cli_api_key is not None
+            else os.environ.get("JUDGE_API_KEY", "").strip()
+        )
 
     if not model:
         print("[ERROR] Judge model not specified.")

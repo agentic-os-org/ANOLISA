@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -94,13 +95,33 @@ def _clean_credential_field(role: str, field: str, value: object) -> str:
     return value.strip()
 
 
-def collect_targets_from_config(path: Path) -> list[dict]:
+def _expand_path(path: str | Path) -> Path:
+    """Validate and expand a config path without stripping valid paths with spaces."""
+    raw = os.fspath(path)
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    if not raw.strip():
+        raise ValueError("--config must not be empty")
+    if "\x00" in raw:
+        raise ValueError("--config must not contain NUL bytes")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:] if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        return Path(raw)
+
+
+def collect_targets_from_config(path: Path | str) -> list[dict]:
     """Return one entry per role in the yaml that has all required fields."""
-    if not path.exists():
-        raise FileNotFoundError(path)
-    if path.is_dir():
-        raise IsADirectoryError(f"config path is a directory: {path}")
-    with open(path, encoding="utf-8") as f:
+    resolved = _expand_path(path)
+    if not resolved.exists():
+        raise FileNotFoundError(resolved)
+    if resolved.is_dir():
+        raise IsADirectoryError(f"config path is a directory: {resolved}")
+    with open(resolved, encoding="utf-8") as f:
         data = yaml.safe_load(f)
     if data is None:
         data = {}
@@ -256,7 +277,7 @@ Examples:
   %(prog)s --api-key sk-xxx --base-url https://api.example.com/v1 --model-id qwen3.6-plus
         """,
     )
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG),
+    parser.add_argument("--config", default=None,
                         help=f"YAML config to read (default: {DEFAULT_CONFIG})")
     parser.add_argument("--api-key", help="Test this key directly (skips YAML).")
     parser.add_argument("--base-url", help="Base URL when using --api-key.")
@@ -277,12 +298,26 @@ Examples:
         print("Error: --max-tokens must be a positive integer", file=sys.stderr)
         return 2
 
-    if args.api_key is not None:
-        api_key = args.api_key.strip()
+    explicit_config: Path | None = None
+    if args.config is not None:
+        try:
+            explicit_config = _expand_path(args.config)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if any(flag is not None for flag in (args.api_key, args.base_url, args.model_id)):
+        api_key = (args.api_key or "").strip()
         base_url = (args.base_url or "").strip()
         model_id = (args.model_id or "").strip()
         if not api_key:
-            print("Error: --api-key must not be empty", file=sys.stderr)
+            if args.api_key is None:
+                print(
+                    "Error: --api-key is required with --base-url or --model-id",
+                    file=sys.stderr,
+                )
+            else:
+                print("Error: --api-key must not be empty", file=sys.stderr)
             return 2
         if not (base_url and model_id):
             print("Error: --base-url and --model-id are required with --api-key",
@@ -295,8 +330,9 @@ Examples:
             "model_id": model_id,
         }]
     else:
+        config_path = explicit_config if explicit_config is not None else DEFAULT_CONFIG
         try:
-            targets = collect_targets_from_config(Path(args.config))
+            targets = collect_targets_from_config(config_path)
         except FileNotFoundError as exc:
             print(f"Error: config not found: {exc}", file=sys.stderr)
             return 2
@@ -304,7 +340,7 @@ Examples:
             print(f"Error: invalid config: {exc}", file=sys.stderr)
             return 2
         if not targets:
-            print(f"Error: no model/judge/user_agent_model entries in {args.config}",
+            print(f"Error: no model/judge/user_agent_model entries in {config_path}",
                   file=sys.stderr)
             return 2
         if not args.no_dedupe:
