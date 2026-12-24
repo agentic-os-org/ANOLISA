@@ -65,7 +65,11 @@ from report_formatting import (
 )
 
 from report_paths import find_latest_batch_dir
-from generate_trial_reports import build_failure_prompt, infer_failure_reason
+from generate_trial_reports import (
+    build_failure_prompt,
+    infer_failure_reason,
+    write_report_atomically,
+)
 
 try:
     import yaml
@@ -234,8 +238,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             )
             report["failure_classification"] = classification
 
-        with out_path.open("w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
+        write_report_atomically(report, out_path)
 
         record_outcome(i, report["status"])
 

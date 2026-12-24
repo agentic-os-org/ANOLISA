@@ -102,6 +102,29 @@ def _run_report(
     return json.loads((output / "fixture-task_trial.json").read_text(encoding="utf-8"))
 
 
+def test_analyzer_preserves_report_on_interrupted_write(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    prior = reports / "T001_a.json"
+    prior.write_bytes(b'{"status":"fail"}')
+    (tmp_path / "T001_a.jsonl").write_text(
+        json.dumps({"type": "grading_result", "passed": True}), encoding="utf-8"
+    )
+
+    def interrupted(obj, stream, **kwargs):
+        stream.write("{")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(json, "dump", interrupted)
+    with pytest.raises(OSError, match="disk full"):
+        analyze.generate_reports(tmp_path, tmp_path, reports, "", "", "offline")
+    assert prior.read_bytes() == b'{"status":"fail"}'
+    assert list(reports.iterdir()) == [prior]
+
+
 def test_trace_discovery_skips_directories_and_hidden_files(reports, monkeypatch, tmp_path):
     (tmp_path / "traces/ignored.jsonl").mkdir(parents=True)
     (tmp_path / "traces/.hidden.jsonl").touch()
