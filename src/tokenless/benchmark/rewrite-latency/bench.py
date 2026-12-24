@@ -24,6 +24,7 @@ from contextlib import suppress
 from pathlib import Path
 
 PARENT_ATTEMPTS = 8
+_SHA256_CHUNK_SIZE = 128 * 1024
 
 CASES = {
     "git": ("git status", "replace_arguments"),
@@ -170,6 +171,18 @@ def run_process(
     return elapsed, result
 
 
+def _update_sha256(digest, path: Path) -> None:
+    with path.open("rb") as handle:
+        while chunk := handle.read(_SHA256_CHUNK_SIZE):
+            digest.update(chunk)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    _update_sha256(digest, path)
+    return digest.hexdigest()
+
+
 def fingerprint(plugin: Path) -> dict:
     binary = plugin / "bin/tokenless"
     files = sorted(
@@ -181,12 +194,11 @@ def fingerprint(plugin: Path) -> dict:
     )
     digest = hashlib.sha256()
     for path in files:
-        digest.update(
-            str(path.relative_to(plugin)).encode() + b"\0" + path.read_bytes()
-        )
+        digest.update(str(path.relative_to(plugin)).encode() + b"\0")
+        _update_sha256(digest, path)
     result = {
         "plugin": str(plugin),
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "binary_sha256": _sha256_file(binary),
         "adapter_sha256": digest.hexdigest(),
     }
     build = plugin / "build.json"
@@ -249,9 +261,7 @@ def benchmark(
                 )
             metadata["rtk_version"] = result.stdout.strip()
             metadata["rtk_command"] = rtk
-            metadata["rtk_binary_sha256"] = hashlib.sha256(
-                Path(rtk[0]).read_bytes()
-            ).hexdigest()
+            metadata["rtk_binary_sha256"] = _sha256_file(Path(rtk[0]))
             metadata["expected_actions"] = actions
             metadata["normalized_commands"] = {}
             contexts[label] = (plugin, state, env, rtk, actions)
