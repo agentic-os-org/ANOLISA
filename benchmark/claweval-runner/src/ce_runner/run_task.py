@@ -569,10 +569,10 @@ Task filtering examples:
     p_batch.add_argument("--retry-failed", action="store_true", default=False,
                          help="With --resume-from, re-run trials that recorded an error alongside unattempted trials")
 
-    # A bare task path is the legacy spelling of "run <task>". Normalize it
-    # before argparse checks subcommand choices so both forms share one parser.
+    # Legacy single-task options can precede the task. Keep root help and
+    # version flags with the top-level parser and let run validate its options.
     argv = sys.argv[1:]
-    if argv and not argv[0].startswith("-") and argv[0] not in subparsers.choices:
+    if argv and argv[0] not in subparsers.choices and argv[0] not in {"-h", "--help", "-v", "--version"}:
         argv.insert(0, "run")
     args = parser.parse_args(argv)
 

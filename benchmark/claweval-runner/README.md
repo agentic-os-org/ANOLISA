@@ -284,6 +284,9 @@ characters, or a leading dot so trace outputs stay under `claw-eval/traces/`.
 Invalid limits or trace prefixes fail before evaluation setup.
 Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
 the same `--timeout` values and use the same default.
+Single-task options can precede the task path even when you omit `run`,
+for example `ce-runner --timeout 300 --config config.yaml T001`.
+The `batch` subcommand and root help and version flags keep their existing behavior.
 
 Runtime environment overrides `CE_RUNNER_HTTP_INACTIVITY_S` (default `120`,
 finite positive seconds up to `1000000`), `CE_RUNNER_HTTP_MAX_RETRIES` (default

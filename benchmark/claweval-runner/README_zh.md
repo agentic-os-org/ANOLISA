@@ -249,6 +249,9 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 无效的限制参数或目录前缀会在评测环境初始化前报错。
 `ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
 `--timeout` 取值范围和默认值相同。
+省略 `run` 时，单任务选项也可以放在任务路径之前，例如
+`ce-runner --timeout 300 --config config.yaml T001`。
+`batch` 子命令及根级帮助、版本选项保持原有行为。
 
 运行时环境变量 `CE_RUNNER_HTTP_INACTIVITY_S`（默认 `120`，有限正数秒，上限
 `1000000`）、`CE_RUNNER_HTTP_MAX_RETRIES`（默认 `5`，非负整数）和
