@@ -684,6 +684,65 @@ class AgentScopeV1Test(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "ToolContract"):
             self.toolkit.register_tool_function(unknown)
 
+    async def test_builtin_agentscope_tools_register_without_explicit_contracts(self) -> None:
+        integration = api.TokenlessAgentScope(api.TokenlessConfig(rtk_enabled=False))
+        toolkit = integration.create_toolkit()
+        agent = _Agent(toolkit)
+        integration.install(agent, session_id="session-builtins")
+
+        expected_contracts = {
+            "execute_shell_command": api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT, "command"),
+            "execute_python_code": api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT),
+            "view_text_file": api.ToolContract(core.ContentOrigin.FILE_CONTENT),
+            "write_text_file": api.ToolContract(core.ContentOrigin.FILE_CONTENT),
+            "insert_text_file": api.ToolContract(core.ContentOrigin.FILE_CONTENT),
+            "Write": api.ToolContract(core.ContentOrigin.FILE_CONTENT),
+            "Edit": api.ToolContract(core.ContentOrigin.FILE_CONTENT),
+        }
+        for name, expected in expected_contracts.items():
+            async def tool_fn():
+                return _Response([])
+
+            tool_fn.__name__ = name
+            toolkit.register_tool_function(tool_fn)
+            self.assertIn(name, toolkit.tools)
+            self.assertEqual(integration.contract_for(name), expected)
+
+        integration.config = replace(integration.config, rtk_enabled=True)
+        pre_calls = []
+
+        async def pre_tool(request):
+            pre_calls.append(request)
+            return core.PreToolResponse(
+                arguments={**request.arguments, "command": "rtk git status"},
+                action=core.PreToolAction.REPLACE_ARGUMENTS,
+                output_optimization=core.OutputOptimization.RTK,
+            )
+
+        integration.sdk.pre_tool = pre_tool
+        hook = agent.hooks[("pre_acting", "tokenless")]
+
+        py_result = await hook(
+            agent,
+            {"tool_call": {"name": "execute_python_code", "id": "call-py", "input": {"code": "1+1"}}},
+        )
+        self.assertEqual(py_result["tool_call"]["input"], {"code": "1+1"})
+        self.assertEqual(pre_calls, [])
+
+        sh_result = await hook(
+            agent,
+            {
+                "tool_call": {
+                    "name": "execute_shell_command",
+                    "id": "call-sh",
+                    "input": {"command": "git status"},
+                }
+            },
+        )
+        self.assertEqual(len(pre_calls), 1)
+        self.assertEqual(pre_calls[0].tool_name, "execute_shell_command")
+        self.assertEqual(sh_result["tool_call"]["input"]["command"], "rtk git status")
+
     def test_retrieve_name_collision_is_rejected(self) -> None:
         original = self.toolkit.tools["tokenless_retrieve"].original_func
 
