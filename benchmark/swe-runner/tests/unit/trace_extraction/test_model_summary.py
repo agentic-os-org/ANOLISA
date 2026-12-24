@@ -35,6 +35,25 @@ def _model_rows(root: Path, output: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(source))
 
 
+def test_repeated_model_names_share_one_summary_with_step_metadata(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case-1", 1, models=["a", "a"], total_input_tokens=10, total_output_tokens=5)
+    _trace(root, "case-2", 1, steps=[{"model": "a"}, {"model": "a"}], total_input_tokens=30, total_output_tokens=15)
+    rows = _model_rows(root, tmp_path / "report")
+    assert [row["模型"] for row in rows] == ["a"]
+    assert rows[0]["用例数"] == "2"
+    assert rows[0]["执行次数"] == "2"
+    assert rows[0]["总Token数"] == "60"
+
+
+def test_repeated_models_preserve_first_seen_order_and_distinct_case(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case-1", 1, models=["b", "a", "b", "A"], model="unused")
+    rows = _model_rows(root, tmp_path / "report")
+    assert [row["模型"] for row in rows] == ["b;a;A"]
+    assert rows[0]["执行次数"] == "1"
+
+
 def test_models_are_separated_within_a_case_and_combined_across_cases(tmp_path: Path) -> None:
     root = tmp_path / "traces"
     _trace(root, "case-1", 1, model="model-a", total_input_tokens=10, total_output_tokens=5, total_steps=1)

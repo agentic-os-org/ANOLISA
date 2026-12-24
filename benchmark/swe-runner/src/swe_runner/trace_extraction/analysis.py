@@ -66,7 +66,7 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
     if isinstance(models, list):
         names = [name for name in models if isinstance(name, str) and name.strip()]
         if names:
-            return ";".join(names)
+            return ";".join(dict.fromkeys(names))
 
     single_model = trace_data.get("model")
     if isinstance(single_model, str) and single_model.strip():
