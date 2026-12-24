@@ -570,10 +570,22 @@ def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None
     return newest
 
 
+_DUPLICATE_FIELD = object()
+
+
+def _session_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Mark repeated fields so usage validation rejects ambiguous measurements
+    # without discarding a round for duplicates in unrelated tool metadata.
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        fields[key] = _DUPLICATE_FIELD if key in fields else value
+    return fields
+
+
 def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     """Validate a whole round before either running total can change."""
     try:
-        event = json.loads(line.decode("utf-8-sig"))
+        event = json.loads(line.decode("utf-8-sig"), object_pairs_hook=_session_object)
     except (ValueError, RecursionError):
         # A damaged JSONL record must not discard neighboring measurements.
         return None
@@ -590,6 +602,8 @@ def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     if inp is None or out is None:
         return None
     event_id = event.get("id")
+    if event_id is _DUPLICATE_FIELD:
+        return None
     if not isinstance(event_id, str) or not event_id:
         event_id = None
     return inp, out, event_id
