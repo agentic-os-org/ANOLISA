@@ -59,9 +59,12 @@ After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`,
 `scripts/configure_openclaw.py` exits with an error and leaves `openclaw.json`
 unchanged if the file contains `NaN`, `Infinity` or a number that would change
 when rewritten, such as `1e400` or a decimal with too many digits. Correct that
-number and run the script again.
+number and run the script again. The same applies if one object contains the same
+key twice, for example two top-level `agents` sections, because a rewrite would
+keep only the last one. Merge the entries or remove the one you do not need. The
+error does not name the key; many editors highlight duplicate JSON keys.
 
-`ce-runner` follows the same rule when it registers or removes task tools. It
+`ce-runner` follows the same rules when it registers or removes task tools. It
 does not start a task with such a config, and cleanup logs an error and keeps
 `openclaw.json`, `openclaw.json.last-good` and `openclaw.json.bak` as they are.
 It also runs the script against the active OpenClaw config path before each
@@ -74,7 +77,7 @@ back to `~/.openclaw/openclaw.json` when the variable is blank.
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,
 containers and directories, then exits with 2. Without `--fix`, the script only
-reads the config and accepts any number.
+reads the config and accepts such a file.
 
 ### Running a unit test without a gateway
 

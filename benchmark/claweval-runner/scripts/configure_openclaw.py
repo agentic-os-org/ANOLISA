@@ -156,6 +156,18 @@ def _parse_exact_float(token: str) -> float:
     return value
 
 
+def _reject_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
+    """Refuse an object that would lose all but the last value of a key."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        # Do not name the key: errors may end up in shared logs.
+        raise ValueError(
+            "it contains an object with a repeated key, "
+            "and rewriting it would keep only the last value"
+        )
+    return fields
+
+
 def write_config_atomically(config: dict, config_path: Path | str) -> None:
     """Publish a complete config without truncating the current file first."""
     expanded = _expand_path(config_path)
@@ -209,7 +221,10 @@ def main(argv: list[str] | None = None) -> None:
     try:
         with open(config_path, encoding="utf-8") as f:
             config = json.load(
-                f, parse_float=_parse_exact_float, parse_constant=_reject_constant
+                f,
+                object_pairs_hook=_reject_repeated_keys,
+                parse_float=_parse_exact_float,
+                parse_constant=_reject_constant,
             )
     except (OSError, ValueError) as exc:
         # ValueError also covers bad UTF-8, bad JSON and oversized integers.
