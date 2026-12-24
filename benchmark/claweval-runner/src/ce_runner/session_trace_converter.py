@@ -66,10 +66,22 @@ except ImportError:
 
 if __package__:
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
-    from .session_order import _event_sort_key, _event_time, _session_timestamp, normalize_timestamp
+    from .session_order import (
+        _event_sort_key,
+        _event_time,
+        _session_timestamp,
+        active_entries,
+        normalize_timestamp,
+    )
 else:  # Also support running session_trace_converter.py directly.
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
-    from session_order import _event_sort_key, _event_time, _session_timestamp, normalize_timestamp
+    from session_order import (
+        _event_sort_key,
+        _event_time,
+        _session_timestamp,
+        active_entries,
+        normalize_timestamp,
+    )
 
 
 def now_iso() -> str:
@@ -502,6 +514,8 @@ def convert_session_to_trace(
                     text = message["content"]
                     message["content"] = [{"type": "text", "text": text}] if text else []
                 session_events.append(event)
+
+    session_events = list(active_entries(session_events, lambda event: event))
 
     # 1. Use the same time bounds for trace_start and elapsed time.
     first_ts = now_iso()

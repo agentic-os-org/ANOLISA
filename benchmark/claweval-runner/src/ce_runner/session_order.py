@@ -16,7 +16,7 @@
 
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import TypeVar
@@ -95,19 +95,81 @@ def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
     return (0, instant[0], instant[1])
 
 
-def dialogue_messages(path: str) -> Iterator[tuple[tuple[datetime, Decimal] | None, dict]]:
-    """Yield user and assistant messages without retaining tool results."""
+T = TypeVar("T")
+
+
+class InvalidBranch(ValueError):
+    """A linked transcript cannot establish its active history."""
+
+
+def active_entries(
+    records: Iterable[dict], project: Callable[[dict], T]
+) -> Iterator[T]:
+    """Follow OpenClaw's last entry back to the root before ordering by time.
+
+    A transcript rewrite appends a replacement suffix with new entry IDs.
+    Keep only the fields each reader needs. Flat logs still stream directly.
+    """
+    linked = None
+    entries: dict[str, tuple[str | None, T]] = {}
+    leaf = None
+    for event in records:
+        if event.get("type") == "session":
+            yield project(event)
+            continue
+        if linked is None:
+            linked = "parentId" in event
+        if linked != ("parentId" in event):
+            raise InvalidBranch("Mixed linked and unlinked session entries")
+        if not linked:
+            yield project(event)
+            continue
+
+        key, parent = event.get("id"), event["parentId"]
+        if not isinstance(key, str) or not key or key in entries:
+            raise InvalidBranch("Missing or duplicate session entry ID")
+        # OpenClaw appends parents before children. This also rules out cycles.
+        if parent is not None and (
+            not isinstance(parent, str) or parent not in entries
+        ):
+            raise InvalidBranch("Invalid session parent ID")
+        entries[key] = parent, project(event)
+        leaf = key
+
+    branch = []
+    while leaf is not None:
+        leaf, value = entries[leaf]
+        branch.append(value)
+    yield from reversed(branch)
+
+
+def _dialogue_records(path: str) -> Iterator[dict]:
     with open(path, encoding="utf-8-sig") as stream:
         for line in stream:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(event, dict) or event.get("type") != "message":
-                continue
-            msg = event.get("message")
-            if isinstance(msg, dict) and msg.get("role") in ("user", "assistant"):
-                yield _event_time(_session_timestamp(event)), msg
+            if isinstance(event, dict):
+                yield event
+
+
+def dialogue_messages(path: str) -> Iterator[tuple[tuple[datetime, Decimal] | None, dict]]:
+    """Keep links through tool and metadata entries without retaining their bodies."""
+
+    def dialogue(event: dict) -> dict | None:
+        msg = event.get("message")
+        if (
+            event.get("type") == "message"
+            and isinstance(msg, dict)
+            and msg.get("role") in ("user", "assistant")
+        ):
+            return event
+        return None
+
+    for event in active_entries(_dialogue_records(path), dialogue):
+        if event is not None:
+            yield _event_time(_session_timestamp(event)), event["message"]
 
 
 class FailedTurn(ValueError):
@@ -132,9 +194,6 @@ def message_text(msg: dict) -> str | None:
             and isinstance(block.get("text"), str) and block["text"]
         ) or None
     return None
-
-
-T = TypeVar("T")
 
 
 def latest_value(
@@ -163,5 +222,5 @@ def latest_value(
     except (OSError, ValueError) as exc:
         if on_error is not None:
             on_error(exc)
-        return last
+        return default if isinstance(exc, InvalidBranch) else last
     return latest if timed else last

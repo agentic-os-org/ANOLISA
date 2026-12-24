@@ -185,6 +185,15 @@ If the simulated user's response ends with `finish_reason` set to
 and skips grading. It neither forwards the partial reply nor accepts a
 `[DONE]` marker in that reply. Use `--retry-failed` when resuming the batch.
 
+OpenClaw can shorten a tool result by appending a replacement branch to the
+session file. ClawEval follows `parentId` from the last entry back to the
+root before reading the dialogue, grading tool calls or comparing token
+counts. A copied reply counts once. A retry on the active branch still counts
+separately. These totals describe the active transcript, not provider billing.
+Flat sessions without parent links keep their previous behavior. If links
+are broken or entry IDs repeat, conversion stops before replacing the trace.
+Use the original complete session file to retry.
+
 For C tasks and `scripts/prompt_task.py`, ClawEval compares user and assistant
 timestamps before selecting a reply, checking for pending tool calls or
 building the simulated user's history. Equal timestamps keep file order.
