@@ -552,6 +552,39 @@ Compare `pid`, `start_ticks`, and `mount_id` together to distinguish generations
 Renaming the mountpoint's parent can leave the mount serving files while a
 query at its new path returns `unavailable`.
 
+#### Compare configuration with the running mount
+
+The bundled `skillfs-mount` skill includes a read-only standard-library helper
+that runs both `explain` queries for one exact skill name, uses the mountpoint
+reported by the configuration query, and compares the version 1 JSON reports.
+It never mounts, stops, restarts, or modifies files.
+
+```bash
+python3 <skill_dir>/scripts/compare_skill_sources.py \
+  --config /path/to/skillfs-mount.toml --skill demo
+python3 <skill_dir>/scripts/compare_skill_sources.py \
+  --config /path/to/skillfs-mount.toml --skill demo --format json
+```
+
+Pass `--skillfs /path/to/skillfs` when the binary is not on `PATH`. `--skill`
+must match the skill directory name exactly. The output shows each side's
+selected copy (source, package ID and version when present, and `SKILL.md`
+path), whether it is listed in the default `/skills` directory, and next steps.
+
+| Verdict | Meaning and next check |
+| --- | --- |
+| `match` | Both sides selected the same copy and agree on default listing. This says nothing about file contents or whether an agent loaded the skill; read the mounted `SKILL.md` to verify content. |
+| `visibility_only` | Selected copy matches; only default listing visibility differs. Check the first source's `skillfs-views.toml` and default view. Views are read at mount startup, so a changed views file requires stopping and mounting again. |
+| `selection_changed` | Configured and worker selections differ, including a source order, package ID, or package version change. Check current `mount.toml` settings; if the current configuration is intended, stop the managed mount and mount again. |
+| `unknown` | The configuration report is incomplete or failed, the runtime report is `unavailable`, the entry is generated (`virtual`, such as `skill-discover`), or a report is incompatible or unreadable. No match or mismatch verdict is given. |
+
+Exit codes: `0` for `match`, `visibility_only`, or `selection_changed`; `1` for
+`unknown` (including failed or unverifiable queries); `2` for command-line
+usage errors. A stopped mount returns `unavailable` and is `unknown`, not an
+empty selection. Two successful reports both reporting `not_discovered` mean
+that neither side selected a copy. The helper is read-only and does not
+automatically restart the mount.
+
 ### validate
 
 ```bash

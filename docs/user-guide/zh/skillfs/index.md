@@ -486,6 +486,35 @@ JSON 报告包含 `schema_version: 1`、`target: "runtime"`、`mountpoint`、
 `status: "unavailable"`、原因和退出码 1。工作进程切换完成后可以重试。
 对于旧版挂载，使用 `explain --help` 中包含此选项的二进制重新挂载，即可启用运行诊断。
 
+#### 比较当前配置与运行中的挂载
+
+随 `skillfs-mount` skill 提供的只读标准库脚本会按精确 skill 名执行两次
+`explain` 查询，使用配置查询报告的挂载点发起运行查询，并比较两份 schema
+version 1 JSON 报告。脚本不会挂载、停止、重挂载或修改文件。
+
+```bash
+python3 <skill_dir>/scripts/compare_skill_sources.py \
+  --config /path/to/skillfs-mount.toml --skill demo
+python3 <skill_dir>/scripts/compare_skill_sources.py \
+  --config /path/to/skillfs-mount.toml --skill demo --format json
+```
+
+`skillfs` 不在 `PATH` 时用 `--skillfs /path/to/skillfs` 指定。`--skill` 必须精确匹配
+skill 目录名。输出会列出两侧选中的副本（来源、包 ID 与声明的版本（如有）、
+`SKILL.md` 路径）、是否出现在默认 `/skills` 目录，以及建议的下一步。
+
+| 结论 | 含义与下一步 |
+| --- | --- |
+| `match` | 两侧选中的副本和默认列表可见性一致。这不代表文件内容相同或 agent 已加载该 skill；需读取挂载内的 `SKILL.md` 验证内容。 |
+| `visibility_only` | 选中的副本一致，仅默认列表可见性不同。检查首个来源的 `skillfs-views.toml` 和默认视图。views 在挂载启动时读取，修改后需要停止并重新挂载。 |
+| `selection_changed` | 当前配置与 worker 选中的副本不同，包括来源顺序、包 ID 或包版本变化。核对当前 `mount.toml`；如果当前配置是预期状态，停止托管挂载后重新挂载。 |
+| `unknown` | 配置报告不完整或失败、运行报告为 `unavailable`、条目为生成的 `virtual`（如 `skill-discover`），或报告版本不兼容/无法读取。此时不给出匹配或不匹配结论。 |
+
+退出码：`0` 表示 `match`、`visibility_only` 或 `selection_changed`；`1` 表示
+`unknown`（包括查询失败或无法验证）；`2` 表示命令行用法错误。挂载停止后运行报告为
+`unavailable`，属于 `unknown`，不能当作空选择；两份成功报告均为 `not_discovered`
+时，才表示两侧都没有选中副本。脚本只读，不会自动重启挂载。
+
 ### validate
 
 ```bash
