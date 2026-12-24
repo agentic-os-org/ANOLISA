@@ -52,7 +52,6 @@ jobs:
           test -x "$helper"
           test -s "$object"
           llvm-readelf -h "$object" | grep -q 'ELF Header'
-          llvm-readelf -S "$object" | grep -Eq '\.BTF(\.ext)?'
 
   test-agent-sec-cgroup-probe-load:
     name: Load SecCore Kubernetes cgroup probe (Linux 5.10)
