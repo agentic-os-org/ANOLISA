@@ -11,8 +11,8 @@ ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 # including a directory symlink followed by "..". If it cannot be resolved,
 # keep the original value so the later source check reports it.
 if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
-    resolved_adapter_dir="$(CDPATH='' cd -P -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || resolved_adapter_dir=""
-    [ -z "$resolved_adapter_dir" ] || ADAPTER_DIR="$resolved_adapter_dir"
+    RESOLVED_ADAPTER_DIR="$(CDPATH='' cd -P -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || RESOLVED_ADAPTER_DIR=""
+    [ -z "$RESOLVED_ADAPTER_DIR" ] || ADAPTER_DIR="$RESOLVED_ADAPTER_DIR"
 fi
 PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 
@@ -47,6 +47,8 @@ if [ -z "$CONFIG_HOME" ]; then
     exit 1
 fi
 PLUGIN_LINK="$CONFIG_HOME/plugins/tokenless.js"
+# Ready means OpenCode can load the plugin, so only a link that resolves counts.
+# A dangling link that install or uninstall still owns is reported as not installed.
 if [ -L "$PLUGIN_LINK" ] && [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ]; then
     echo "[${COMPONENT}] ${AGENT}: ready (${VERSION})"
     exit 0
