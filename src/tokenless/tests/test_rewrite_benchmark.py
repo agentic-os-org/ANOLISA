@@ -842,5 +842,80 @@ class BenchmarkVariantRootTest(unittest.TestCase):
                 self.assertTrue(self.report.is_file())
 
 
+class BoundedFingerprintTest(unittest.TestCase):
+    def test_fingerprint_hashes_stream_without_whole_file_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            plugin = Path(temp) / "plugin"
+            (plugin / "bin").mkdir(parents=True)
+            (plugin / "hooks").mkdir()
+            binary = plugin / "bin/tokenless"
+            binary.write_bytes(b"tokenless-binary" * 20000)
+            (plugin / "hooks/hook.py").write_text("print('ok')\n", encoding="utf-8")
+
+            expected_adapter = hashlib.sha256()
+            for path in sorted(
+                path
+                for path in plugin.rglob("*")
+                if path.is_file()
+                and path.suffix in {".py", ".sh", ".json"}
+                and "__pycache__" not in path.parts
+            ):
+                expected_adapter.update(str(path.relative_to(plugin)).encode() + b"\0")
+                expected_adapter.update(path.read_bytes())
+
+            with patch.object(
+                Path, "read_bytes", side_effect=AssertionError("whole-file read")
+            ):
+                result = bench.fingerprint(plugin)
+
+            self.assertEqual(
+                result["binary_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest()
+            )
+            self.assertEqual(result["adapter_sha256"], expected_adapter.hexdigest())
+
+    def test_benchmark_hashes_legacy_rtk_from_its_own_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            plugin = root / "plugin"
+            (plugin / "bin").mkdir(parents=True)
+            tokenless = plugin / "bin/tokenless"
+            rtk = plugin / "bin/rtk"
+            tokenless.write_bytes(b"tokenless-binary" * 20000)
+            rtk.write_bytes(b"r" * (bench._SHA256_CHUNK_SIZE + 1))
+
+            def respond(args, data, env, cwd):
+                output = "rtk 0.9.1\n" if args[0] == str(rtk) else "tokenless 0.9.1\n"
+                return 0.0, subprocess.CompletedProcess(args, 0, output, "")
+
+            with (
+                patch.object(
+                    Path, "read_bytes", side_effect=AssertionError("whole-file read")
+                ),
+                patch.object(bench, "CASES", {}),
+                patch.object(
+                    bench,
+                    "version_contract",
+                    return_value=([str(rtk)], {}),
+                ),
+                patch.object(bench, "run_process", side_effect=respond),
+            ):
+                report = bench.benchmark(
+                    {"legacy": plugin}, root, samples=1, warmup=0, seed=1
+                )
+
+            metadata = report["variants"]["legacy"]
+            self.assertEqual(
+                metadata["binary_sha256"],
+                hashlib.sha256(tokenless.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                metadata["rtk_binary_sha256"],
+                hashlib.sha256(rtk.read_bytes()).hexdigest(),
+            )
+            self.assertNotEqual(
+                metadata["binary_sha256"], metadata["rtk_binary_sha256"]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
