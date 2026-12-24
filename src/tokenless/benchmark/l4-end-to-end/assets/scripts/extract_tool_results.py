@@ -41,6 +41,42 @@ INSTANCE = re.compile(
     r"([A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+?-\d+)(?:-[0-9a-f]{8})?(?![0-9])"
 )
 CALL_ID = re.compile(r'"(?:toolCallId|tool_call_id|toolUseId|id)"\s*:\s*"([^"]{6,})"')
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+_RFC3339_RE = re.compile(
+    r"^([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.([0-9]+))?"
+    r"([Zz]|[+-][0-9]{2}:[0-9]{2})?$"
+)
+
+
+def _parse_iso_ns(value: object) -> int | None:
+    """Parse an ISO-8601 / RFC3339 timestamp into exact UTC integer nanoseconds."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    match = _RFC3339_RE.fullmatch(text)
+    if match is None:
+        try:
+            dt = datetime.datetime.fromisoformat(
+                text.replace("Z", "+00:00").replace("z", "+00:00")
+            )
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        delta = dt.astimezone(datetime.timezone.utc) - _EPOCH
+        return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+    base, frac, tz = match.groups()
+    tz_norm = "+00:00" if tz in (None, "Z", "z") else tz
+    try:
+        dt = datetime.datetime.fromisoformat(f"{base}{tz_norm}")
+    except ValueError:
+        return None
+    subsec_ns = int((frac or "")[:9].ljust(9, "0"))
+    delta = dt.astimezone(datetime.timezone.utc) - _EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + subsec_ns
 
 
 def text_of(content) -> str | None:
@@ -124,20 +160,37 @@ def recovery_events(
 ) -> list[dict] | None:
     if session is None:
         return None
-    since = datetime.datetime.fromtimestamp(
-        since_ns / 1_000_000_000, datetime.timezone.utc
-    ).isoformat()
     try:
-        records = connection.execute(
-            "SELECT hash, outcome, tool_use_id FROM retrieve_events WHERE session_id = ? AND timestamp >= ?",
-            (session, since),
-        ).fetchall()
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(retrieve_events)").fetchall()
+        }
+        if not columns:
+            return None
+        if "timestamp_ns" in columns:
+            records = connection.execute(
+                "SELECT hash, outcome, tool_use_id, timestamp, timestamp_ns "
+                "FROM retrieve_events WHERE session_id = ?",
+                (session,),
+            ).fetchall()
+        else:
+            records = connection.execute(
+                "SELECT hash, outcome, tool_use_id, timestamp, NULL "
+                "FROM retrieve_events WHERE session_id = ?",
+                (session,),
+            ).fetchall()
     except sqlite3.Error:
         return None
-    return [
-        {"key": key, "outcome": outcome, "call_id": call_id}
-        for key, outcome, call_id in records
-    ]
+    events = []
+    for key, outcome, call_id, stamp, stamp_ns in records:
+        if isinstance(stamp_ns, int) and not isinstance(stamp_ns, bool):
+            event_ns: int | None = stamp_ns
+        else:
+            event_ns = _parse_iso_ns(stamp)
+        if event_ns is None or event_ns < since_ns:
+            continue
+        events.append({"key": key, "outcome": outcome, "call_id": call_id})
+    return events
 
 
 def from_stats(
@@ -319,12 +372,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.max_rows < 1 or args.min_chars < 0:
         parser.error("max-rows must be positive and min-chars must be non-negative")
-    try:
-        since = datetime.datetime.fromisoformat(args.since.replace("Z", "+00:00"))
-    except ValueError:
+    since_ns = _parse_iso_ns(args.since)
+    if since_ns is None:
         parser.error(f"invalid --since value: {args.since!r}; expected a UTC ISO-8601 timestamp")
-    if since.tzinfo is None:
-        since = since.replace(tzinfo=datetime.timezone.utc)
+    since = datetime.datetime.fromtimestamp(
+        since_ns // 1_000_000_000, datetime.timezone.utc
+    ).replace(microsecond=(since_ns % 1_000_000_000) // 1_000)
     known = []
     if args.instance_list and args.instance_list.exists():
         known = [
@@ -338,8 +391,6 @@ def main() -> int:
         if not args.stats_db.exists():
             print(f"[capture] arm {args.arm}: no stats store at {args.stats_db}")
             return 1
-        # Integer nanoseconds: a float product would round away the boundary.
-        since_ns = int(since.timestamp()) * 1_000_000_000 + since.microsecond * 1000
         rows = from_stats(args.stats_db, since_ns, args.arm, attribution)
         origin = "tokenless stats store (compress-response/compress-toon before_text/after_text)"
     else:
