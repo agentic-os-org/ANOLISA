@@ -379,3 +379,149 @@ def test_integration_preserves_explicit_and_default_selection(
     with pytest.raises(SystemExit):
         integration.main()
     assert selected == [f"T{i:03d}" for i in expected]
+
+
+@pytest.mark.parametrize(
+    ("results", "requested", "trials", "native", "pass_hat", "expected"),
+    [
+        # #15919 repro: a failed trial rules out all-pass, while 0 remains valid.
+        (
+            [{"task_id": "T001", "trials": [{"passed": True}, {"passed": False}]}],
+            ["T001"],
+            2,
+            False,
+            1,
+            False,
+        ),
+        (
+            [{"task_id": "T001", "trials": [{"passed": True}, {"passed": False}]}],
+            ["T001"],
+            2,
+            False,
+            0,
+            True,
+        ),
+        # Execution errors rule out all-pass even with a retained passed=True flag.
+        (
+            [{"task_id": "T001", "trials": [{"passed": True, "error": "timeout"}, {"passed": True}]}],
+            ["T001"],
+            2,
+            False,
+            1,
+            False,
+        ),
+        (
+            [{"task_id": "T001", "trials": [{"passed": True, "error": "timeout"}, {"passed": True}]}],
+            ["T001"],
+            2,
+            False,
+            0,
+            True,
+        ),
+        (
+            [{"task_id": "T001", "error": "worker crash", "trials": [{"passed": True}, {"passed": True}]}],
+            ["T001"],
+            2,
+            False,
+            1,
+            False,
+        ),
+        # All-passing trials require pass_hat to reflect them.
+        (
+            [{"task_id": "T001", "trials": [{"passed": True}, {"passed": True}]}],
+            ["T001"],
+            2,
+            False,
+            1,
+            True,
+        ),
+        (
+            [{"task_id": "T001", "trials": [{"passed": True}, {"passed": True}]}],
+            ["T001"],
+            2,
+            False,
+            0,
+            False,
+        ),
+        # Unknown outcomes remain undecided; a single failure still rules out all-pass.
+        (
+            [{"task_id": "T001", "trials": [{"passed": True}, {}]}],
+            ["T001"],
+            2,
+            False,
+            0,
+            True,
+        ),
+        (
+            [{"task_id": "T001", "trials": [{"passed": True}, {}]}],
+            ["T001"],
+            2,
+            False,
+            1,
+            True,
+        ),
+        (
+            [{"task_id": "T001", "trials": [{"passed": False}, {}]}],
+            ["T001"],
+            2,
+            False,
+            1,
+            False,
+        ),
+        # Unrequested native tasks stay undecided (contribute 0..1 each).
+        (
+            [
+                {"task_id": "T001", "trials": [{"passed": True}, {"passed": False}]},
+                {"task_id": "T001_extra", "trials": [{"passed": True}, {"passed": True}]},
+            ],
+            ["T001"],
+            2,
+            True,
+            1,
+            True,
+        ),
+        (
+            [
+                {"task_id": "T001", "trials": [{"passed": True}, {"passed": False}]},
+                {"task_id": "T001_extra", "trials": [{"passed": True}, {"passed": True}]},
+            ],
+            ["T001"],
+            2,
+            True,
+            2,
+            False,
+        ),
+        (
+            [
+                {"task_id": "T001", "trials": [{"passed": True}, {"passed": True}]},
+                {"task_id": "T001_extra", "trials": [{"passed": False}, {"passed": False}]},
+            ],
+            ["T001"],
+            2,
+            True,
+            0,
+            False,
+        ),
+    ],
+)
+def test_check_batch_artifacts_bounds_pass_hat_by_recorded_trials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    results: list[dict],
+    requested: list[str],
+    trials: int,
+    native: bool,
+    pass_hat: int,
+    expected: bool,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    (tmp_path / "batch_results.json").write_text(json.dumps(results), encoding="utf-8")
+    (tmp_path / "batch_summary.json").write_text(
+        json.dumps({f"pass_hat_{trials}": pass_hat}), encoding="utf-8"
+    )
+    assert (
+        integration._check_batch_artifacts(tmp_path, requested, trials, native=native)
+        is expected
+    )
