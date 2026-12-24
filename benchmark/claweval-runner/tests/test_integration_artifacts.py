@@ -105,7 +105,7 @@ def _run_cli(tmp_path, monkeypatch, mode, produce, *, tasks="T001", trials=1):
 
 def _write_batch(run, results, summary, task_id="T001"):
     run.mkdir(parents=True)
-    (run / f"{task_id}_12345678.jsonl").touch()
+    (run / f"{task_id}_12345678.jsonl").write_bytes(b"{}\n")
     for filename, value in [("batch_results.json", results), ("batch_summary.json", summary)]:
         if value is not None:
             (run / filename).write_text(json.dumps(value), encoding="utf-8")
@@ -162,6 +162,15 @@ def test_no_new_trace_rejects_complete_prior_batch(tmp_path, monkeypatch, capsys
     # Phase 1 already fails here. Phase 2 must not report the old batch as valid.
     lines = capsys.readouterr().out.splitlines()
     assert any("Phase 2 (" in line and "失败" in line for line in lines)
+
+
+def test_empty_trace_cannot_validate_complete_batch(tmp_path, monkeypatch):
+    def produce(command):
+        current = tmp_path / "traces" / "openclaw_current"
+        _write_batch(current, RESULTS, SUMMARY)
+        (current / "T001_12345678.jsonl").write_bytes(b"")
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce) == 1
 
 
 @pytest.mark.parametrize(("complete", "exit_code"), [(True, 0), (False, 1)])

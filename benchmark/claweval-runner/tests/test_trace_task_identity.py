@@ -50,6 +50,45 @@ def test_latest_trace_matches_full_task_id(
 
 
 @pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("mode", ["native", "ce-runner"])
+def test_successful_process_needs_nonempty_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch: bool, mode: str
+) -> None:
+    task = "T001_lookup"
+    tasks = tmp_path / "tasks"
+    (tasks / task).mkdir(parents=True)
+    (tasks / task / "task.yaml").write_text(f"task_id: {task}\n", encoding="utf-8")
+    monkeypatch.setattr(run_task_compare, "TASKS_DIR", tasks)
+    monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
+    trace = tmp_path / "traces" / "run" / f"{task}_12345678.jsonl"
+    trace.parent.mkdir(parents=True)
+    if batch:
+        trace.write_bytes(b"archived\n")
+
+    def run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess:
+        trace.write_bytes(b"")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    args = ["--batch", "--tasks", task] if batch else [task]
+    monkeypatch.setattr(sys, "argv", ["compare", "--mode", mode, *args])
+    with pytest.raises(SystemExit) as error:
+        run_task_compare.main()
+    assert error.value.code == 1
+
+
+def test_empty_placeholder_does_not_hide_new_trace(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
+    run = tmp_path / "traces" / "run"
+    run.mkdir(parents=True)
+    fresh = run / "T001_00000001.jsonl"
+    fresh.write_bytes(b"{}\n")
+    os.utime(fresh, (1, 1))
+    (run / "T001_00000002.jsonl").touch()
+    assert run_task_compare._changed_traces(["T001"], {}) == {"T001": fresh}
+
+
+@pytest.mark.parametrize("batch", [False, True])
 def test_second_backend_cannot_reuse_first_trace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch: bool
 ) -> None:
