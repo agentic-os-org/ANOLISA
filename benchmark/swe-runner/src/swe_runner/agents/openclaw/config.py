@@ -25,14 +25,25 @@ import json5
 # ---------------------------------------------------------------------------
 
 
+def _has_control_char(value: str) -> bool:
+    """Return True when *value* contains an ASCII control character."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_path_text(raw: str, label: str) -> str:
+    """Reject control characters in a path selected from env or arguments."""
+    if _has_control_char(raw):
+        raise RuntimeError(f"Invalid {label}: path must not contain control characters")
+    return raw
+
+
 def resolve_openclaw_state_dir_from_env() -> Path | None:
     """Return the OpenClaw state dir selected by env vars, or None for the default."""
     for env_name in ("OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):
         raw = (os.getenv(env_name) or "").strip()
         if not raw:
             continue
-        if "\x00" in raw:
-            raise RuntimeError(f"Invalid {env_name}: path must not contain NUL bytes")
+        _validate_path_text(raw, env_name)
         return Path(raw).expanduser()
     return None
 
@@ -50,8 +61,7 @@ def resolve_openclaw_config_path_from_env() -> Path | None:
     env_config_path = (os.getenv("OPENCLAW_CONFIG_PATH") or "").strip()
     if not env_config_path:
         return None
-    if "\x00" in env_config_path:
-        raise RuntimeError("Invalid OPENCLAW_CONFIG_PATH: path must not contain NUL bytes")
+    _validate_path_text(env_config_path, "OPENCLAW_CONFIG_PATH")
     return Path(env_config_path).expanduser()
 
 
@@ -59,8 +69,9 @@ def resolve_openclaw_config_path(config_path: Path | None = None) -> Path:
     """Resolve the host OpenClaw config used as the per-case profile template."""
     if config_path is not None:
         raw_path = str(config_path)
-        if not raw_path.strip() or "\x00" in raw_path:
-            raise RuntimeError("Invalid OpenClaw config path: path must be non-empty and free of NUL bytes")
+        if not raw_path.strip():
+            raise RuntimeError("Invalid OpenClaw config path: path must be non-empty and free of control characters")
+        _validate_path_text(raw_path, "OpenClaw config path")
         return Path(config_path).expanduser()
     env_config_path = resolve_openclaw_config_path_from_env()
     if env_config_path is not None:
