@@ -99,6 +99,40 @@ def entrypoint(
     return module
 
 
+def test_task_only_archive_keeps_outcomes_in_summary(entrypoint: ModuleType) -> None:
+    data = [
+        {"task_id": "placeholder", "trials": []},
+        {
+            "task_id": "finished",
+            "task_name": "Finished task",
+            "difficulty": "hard",
+            "avg_passed": True,
+            "avg_score": 0.875,
+            "pass_at_1": 1,
+            "pass_hat_k": 1,
+        },
+        {"task_id": "failed", "avg_passed": False, "avg_score": 0, "trials": []},
+        {"task_id": "score-only", "avg_score": 0, "trials": []},
+        {"task_id": "worker-error", "error": "worker timed out", "trials": []},
+    ]
+    entrypoint.validate_pass_flags(data)
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    rows = list(csv.DictReader(entrypoint.render_csv(build(data)).splitlines()))
+    assert [row["Task ID"] for row in rows] == [
+        "failed",
+        "finished",
+        "score-only",
+        "worker-error",
+    ]
+    assert [row["Overall"] for row in rows] == ["N", "Y", "N/A", "ERROR"]
+    assert [row["Avg Score"] for row in rows[:3]] == ["0", "0.88", "0"]
+    assert rows[1]["Task Name"] == "Finished task"
+    assert rows[1]["Difficulty"] == "hard"
+    assert rows[1]["Pass@1"] == rows[1]["PassHatK"] == "1"
+    assert rows[3]["Failure Reason"] == "worker timed out"
+    assert all(not row["Trial"] and not row["Trial ID"] and not row["Passed"] for row in rows)
+
+
 @pytest.mark.parametrize("with_reports", [False, True])
 def test_trial_rows_keep_order_and_summary_cells(
     entrypoint: ModuleType, with_reports: bool
