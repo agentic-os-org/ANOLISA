@@ -242,6 +242,11 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 精确任务名须为 `--tasks-dir` 下的单段目录名（禁止路径分隔符、盘符及 `.`/`..`），
 且解析后的任务目录与 `task.yaml` 均须位于 `--tasks-dir` 之内（禁止符号链接越界）。
 
+使用 `ce-runner batch --range N-N` 前，可用相同的任务目录和前缀运行
+`python scripts/task_index_map.py` 查询序号。两个命令在编号前都会跳过
+任务目录或 `task.yaml` 指向任务目录树之外的条目。若还要按标签或名称
+筛选，可用 `--dry-run` 预览实际选择的任务。
+
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
 是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
 `--trace-prefix` 必须是非空的单段目录名前缀，不能包含路径分隔符、盘符前缀、
