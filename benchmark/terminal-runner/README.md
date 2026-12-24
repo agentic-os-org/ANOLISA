@@ -199,6 +199,10 @@ Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_C
 
 A successful CLI exit without a JSON reply on either stream stops the trial with an error. The no-output timeout still permits one retry. A valid reply with no command can still prompt another turn.
 
+Blank payload text and empty content lists alone do not count as a reply.
+For example, a whitespace-only payload on stdout cannot hide an abort on
+stderr. A payload with a tool call still counts even when its text is blank.
+
 A zero CLI exit code does not guarantee a successful turn. The external agent
 fails the trial if the reply sets `meta.aborted` to `true`, reports `error` or
 `aborted` in `meta.stopReason`, or supplies a nonempty `meta.error.kind` string.

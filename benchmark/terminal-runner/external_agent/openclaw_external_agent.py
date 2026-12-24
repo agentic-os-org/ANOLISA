@@ -488,6 +488,31 @@ def _no_output_timeout(stdout: str, stderr: str) -> bool:
     ) is not None
 
 
+def _has_payload_content(item: Any) -> bool:
+    """A blank text placeholder must not shadow a reply on the other stream."""
+    if not isinstance(item, dict):
+        return False
+    text = item.get("text")
+    if isinstance(text, str) and text.strip():
+        return True
+    content = item.get("content")
+    if not isinstance(content, list):
+        return False
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            return True
+        # A named tool call can be a valid turn even without an exec command.
+        if block.get("type") in ("toolCall", "function"):
+            function = _dict_or_empty(block.get("function"))
+            name = block.get("name") or function.get("name")
+            if isinstance(name, str) and name.strip():
+                return True
+    return False
+
+
 def _has_reply_fields(reply: dict[str, Any] | None) -> bool:
     """Distinguish a reply envelope from standalone JSON log records."""
     if not reply:
@@ -495,7 +520,7 @@ def _has_reply_fields(reply: dict[str, Any] | None) -> bool:
     meta = _dict_or_empty(reply.get("meta"))
     payloads = reply.get("payloads")
     if isinstance(payloads, list) and (
-        _turn_failed(reply) or any(isinstance(item, dict) and item for item in payloads)
+        _turn_failed(reply) or any(_has_payload_content(item) for item in payloads)
     ):
         return True
     for key in ("finalAssistantVisibleText", "finalAssistantRawText"):

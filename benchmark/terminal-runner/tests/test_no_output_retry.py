@@ -253,6 +253,8 @@ def test_repeated_hangs_stop_after_exactly_one_retry(runner: Any) -> None:
         ("", ""),
         ('{"payloads": []}', ""),
         ('{"payloads": [null, {}]}', ""),
+        ('{"payloads": [{"text": "  "}, {"text": null}]}', ""),
+        ('{"payloads": [{"content": []}]}', ""),
         ('{"meta":{"finalAssistantVisibleText":null,"toolCalls":[]}}', ""),
         ('{"payloads": [', "truncated"),
         ("", '{"level":"warn","meta":{"source":"cli"}}'),
@@ -285,10 +287,55 @@ def test_empty_payloads_preserve_explicit_failure(runner: Any, envelope: dict[st
     assert result["parsed_json"] == failure
 
 
-def test_empty_envelope_does_not_shadow_stderr_reply(runner: Any) -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"text": "  "},
+        {"content": []},
+        {"content": [{"type": "text", "text": " "}]},
+        {"content": [{"type": "toolCall"}]},
+    ],
+)
+def test_blank_payload_does_not_hide_stderr_abort(
+    runner: Any, payload: dict[str, Any]
+) -> None:
+    abort = {"meta": {"aborted": True}}
+    result, calls = _run_loop(
+        runner,
+        [
+            _reply("```bash\nprintf ok\n```"),
+            (0, json.dumps({"payloads": [payload]}), json.dumps(abort)),
+            _reply("TASK_COMPLETE"),
+        ],
+    )
+    assert len(calls) == 2
+    assert result["returncode"] != 0
+    assert result["parsed_json"] == abort
+    assert [item["command"] for item in result["harbor_executions"]] == ["printf ok"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"type": "toolCall", "name": "exec", "arguments": {"command": "printf ok"}},
+        {
+            "type": "function",
+            "function": {"name": "exec", "arguments": '{"command":"printf ok"}'},
+        },
+    ],
+)
+def test_blank_text_keeps_payload_tool_call(runner: Any, call: dict[str, Any]) -> None:
+    output = json.dumps({"payloads": [{"text": " ", "content": [call]}]})
+    result, _ = _run_loop(runner, [(0, output, ""), _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert [item["command"] for item in result["harbor_executions"]] == ["printf ok"]
+
+
+@pytest.mark.parametrize("output", ['{"payloads":[]}', '{"payloads":[{"text":" "}]}'])
+def test_empty_envelope_does_not_shadow_stderr_reply(runner: Any, output: str) -> None:
     _, reply, _ = _reply("```bash\nprintf ok\n```")
     result, calls = _run_loop(runner, [
-        (0, '{"payloads":[]}', reply),
+        (0, output, reply),
         _reply("TASK_COMPLETE"),
     ])
     assert len(calls) == 2
