@@ -272,6 +272,14 @@ def extract_markdown(html, url, final_url=None):
     for tag in markdown_body.find_all(['script', 'style', 'nav', 'footer', 'header']):
         tag.decompose()
 
+    # Separators and breaks can produce nonempty Markdown even when the
+    # response contains no instructions. Keep an existing cache in that case.
+    if not markdown_body.get_text(strip=True) and not any(
+        (image.get("src") or "").strip() for image in markdown_body.find_all("img")
+    ):
+        print("  ❌ 提取的文档内容为空")
+        return None
+
     # Cached Markdown no longer has the source page's URL context.
     link_base = _link_base(soup, final_url or BASE_URL + url)
     for element, attribute in (("a", "href"), ("img", "src")):

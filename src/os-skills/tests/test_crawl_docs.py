@@ -654,6 +654,32 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual((summary["success_count"], summary["failed_count"]), (0, 2))
             self.assertEqual([r["status"] for r in summary["results"]], ["failed", "failed"])
 
+    def test_separator_only_article_does_not_replace_cached_instructions(self) -> None:
+        html = '<h1>FAQ</h1><div class="markdown-body"><hr><br><p> </p></div>'
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_dir = Path(tmp)
+            cached = ref_dir / "faq.md"
+            cached.write_bytes(CACHED_VALID_MD.encode("utf-8"))
+            # Real markdownify emits a thematic break for this empty wrapper.
+            with mock.patch.object(self.crawl_docs, "_convert_guide", return_value="\n---\n"):
+                summary = self._crawl(
+                    ref_dir,
+                    [("faq", "/zh/alinux/faq")],
+                    {"https://help.aliyun.com/zh/alinux/faq": self._response(200, html, "OK")},
+                )
+            self.assertEqual(cached.read_bytes(), CACHED_VALID_MD.encode("utf-8"))
+            self.assertEqual((summary["success_count"], summary["failed_count"]), (0, 1))
+            self.assertEqual(summary["results"][0]["status"], "failed")
+
+    def test_image_only_article_stays_eligible_for_conversion(self) -> None:
+        html = '<h1>Diagram</h1><div class="markdown-body"><img src="/guide.svg"></div>'
+        with mock.patch.object(
+            self.crawl_docs, "_convert_guide", return_value="![](https://help.aliyun.com/guide.svg)"
+        ) as convert:
+            data = self.crawl_docs.extract_markdown(html, "/guide")
+        convert.assert_called_once()
+        self.assertEqual(data["content"], "![](https://help.aliyun.com/guide.svg)")
+
     def test_crawl_all_docs_partial_failure_saves_valid_and_preserves_failed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ref_dir = Path(tmp)
