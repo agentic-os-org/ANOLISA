@@ -115,6 +115,11 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
                 )
                 self.assertEqual((result.returncode, result.stdout), (0, "guide-ok"))
 
+    def test_quantity_exponents_and_indices_survive_caching(self) -> None:
+        text = self._saved("<p>2<sup>10</sup> bytes, x<sub>i</sub></p>")
+        self.assertIn("2<sup>10</sup> bytes", text)
+        self.assertIn("x<sub>i</sub>", text)
+
     def test_explicit_cell_breaks_survive_without_a_pre_or_image(self) -> None:
         content = self._saved(
             "<table><tr><th>Action<br>Command</th><th>Unit</th></tr>"
