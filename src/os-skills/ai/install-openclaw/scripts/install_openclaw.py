@@ -252,7 +252,7 @@ def find_dropped_provider_model_refs(existing, config, merged):
     A ref is reported only when its provider is configured in this run, the
     model was listed under that provider in the existing config, it is no
     longer listed in the merged config, and the ref is still present in
-    the model catalog or default fallback list. Ignore malformed values.
+    the default catalog or a model selection. Ignore malformed values.
     """
 
     def providers(value):
@@ -278,17 +278,31 @@ def find_dropped_provider_model_refs(existing, config, merged):
         return result
 
     agent_models = set()
+
+    def add_selection(selection: object) -> None:
+        if isinstance(selection, str):
+            agent_models.add(selection)
+        elif isinstance(selection, dict):
+            primary = selection.get("primary")
+            if isinstance(primary, str):
+                agent_models.add(primary)
+            fallbacks = selection.get("fallbacks")
+            if isinstance(fallbacks, list):
+                agent_models.update(ref for ref in fallbacks if isinstance(ref, str))
+
     if isinstance(merged, dict):
         agents = merged.get("agents")
         defaults = agents.get("defaults") if isinstance(agents, dict) else None
         models = defaults.get("models") if isinstance(defaults, dict) else None
         if isinstance(models, dict):
             agent_models.update(models)
-        selection = defaults.get("model") if isinstance(defaults, dict) else None
-        if isinstance(selection, dict):
-            fallbacks = selection.get("fallbacks")
-            if isinstance(fallbacks, list):
-                agent_models.update(ref for ref in fallbacks if isinstance(ref, str))
+        if isinstance(defaults, dict):
+            add_selection(defaults.get("model"))
+        entries = agents.get("entries") if isinstance(agents, dict) else None
+        if isinstance(entries, dict):
+            for agent in entries.values():
+                if isinstance(agent, dict):
+                    add_selection(agent.get("model"))
 
     existing_providers = providers(existing)
     merged_providers = providers(merged)
