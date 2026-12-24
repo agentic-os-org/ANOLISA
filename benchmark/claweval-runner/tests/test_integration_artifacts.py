@@ -270,6 +270,8 @@ def test_reject_mixed_batch_directories(tmp_path, monkeypatch):
         ["--trials", "0"],
         ["--keep-traces", "-1"],
         ["--tasks-string", "T001, T002, T001 "],
+        ["--tasks-string", "T001", "--typ", "T"],
+        ["--tasks-string", "T001", "--cou=5"],
     ],
 )
 def test_invalid_selection_stops_before_cleanup_or_execution(
@@ -304,7 +306,9 @@ def test_invalid_selection_stops_before_cleanup_or_execution(
     [
         ([], [1, 2, 3, 4, 5]),
         (["--count", "0"], [1, 2, 3, 4, 5, 6]),
-        (["--range", "2-3"], [2, 3]),
+        (["--range", "2-3"], [1, 2]),
+        (["--typ", "T", "--range", "1-1"], [1]),
+        (["--type=T", "--range", "1-1"], [1]),
         (["--tasks-string", "T002"], [2]),
         (["--tasks-string", "T002", "--trials", "2", "--keep-traces", "0"], [2]),
     ],
@@ -317,7 +321,10 @@ def test_integration_preserves_explicit_and_default_selection(
     import run_integration_test as integration
 
     tasks = [f"T{i:03d}" for i in range(1, 7)]
-    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: tasks)
+    monkeypatch.setattr(
+        integration, "_discover_tasks",
+        lambda kind: ["C001", *tasks] if kind is None else tasks,
+    )
 
     selected = []
 
