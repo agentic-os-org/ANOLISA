@@ -99,6 +99,20 @@ def get_page_content(url, final_urls=None):
         print(f"  ❌ 获取失败: {e}")
         return None
 
+
+def _separate_bold_labels(body: Any) -> None:
+    """Let CommonMark close bold warning labels before the following word."""
+    for label in body.find_all(["b", "strong"]):
+        if not label.get_text().endswith((":", "：")):
+            continue
+        following = label.next_sibling
+        if not isinstance(following, str) or not following[:1].isalnum():
+            continue
+        if label.find_parent(["pre", "code", "kbd", "samp", re.compile(r"^h[1-6]$")]):
+            continue
+        label.insert_after(" ")
+
+
 def _separate_cell_paragraphs(body):
     """Keep adjacent paragraphs distinct without splitting a Markdown row."""
     for cell in body.find_all(["td", "th"]):
@@ -307,6 +321,7 @@ def extract_markdown(html, url, final_url=None):
             if isinstance(title, str):
                 tag["title"] = _sanitize_link_title(title)
 
+    _separate_bold_labels(markdown_body)
     _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
     _use_newlines_in_code_blocks(markdown_body)
