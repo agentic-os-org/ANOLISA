@@ -150,3 +150,4 @@ test-packaging: ## Check file installation and RPM/raw packaging with fixtures
 	python3 "$(DELIVERY_ROOT)/tests/test_packaging_layout.py"
 	python3 "$(DELIVERY_ROOT)/tests/test_check_install.py"
 	python3 -m unittest discover -s "$(DELIVERY_ROOT)/tests" -p test_raw_packaging.py
+	python3 "$(DELIVERY_ROOT)/tests/test_raw_packaging_inputs.py"
