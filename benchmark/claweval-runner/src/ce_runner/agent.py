@@ -36,8 +36,10 @@ from typing import Any
 
 import httpx
 
-from ._common import (OPENCLAW_CONFIG, SESSIONS_DIR, _agent_sessions_dir,
-                       _resolve_openclaw_config_path, load_task_yaml, log)
+from ._common import (MAX_ENV_TIMEOUT_S, OPENCLAW_CONFIG, SESSIONS_DIR,
+                       _agent_sessions_dir, _resolve_openclaw_config_path,
+                       load_task_yaml, log, parse_nonnegative_int_env,
+                       parse_positive_float_env)
 from .session_files import SessionSnapshot
 from . import session_order
 
@@ -199,14 +201,8 @@ def _run_first_turn_via_api(text: str,
         "stream": True,
     }
 
-    try:
-        inactivity_s = float(os.environ.get("CE_RUNNER_HTTP_INACTIVITY_S", "120"))
-    except ValueError:
-        inactivity_s = 120.0
-    try:
-        max_retries = int(os.environ.get("CE_RUNNER_HTTP_MAX_RETRIES", "5"))
-    except ValueError:
-        max_retries = 5
+    inactivity_s = parse_positive_float_env("CE_RUNNER_HTTP_INACTIVITY_S", 120.0)
+    max_retries = parse_nonnegative_int_env("CE_RUNNER_HTTP_MAX_RETRIES", 5)
     payload_bytes = len(json.dumps(body))
     n_images = len(image_attachments)
     n_text = len(text_attachments)
@@ -234,7 +230,7 @@ def _run_first_turn_via_api(text: str,
     deadline = t0 + timeout
     for attempt in range(1, max_retries + 2):  # max_retries+1 total attempts
         if attempt > 1:
-            backoff = 2 ** (attempt - 1)
+            backoff = 2 ** min(attempt - 1, 30)
             if time.monotonic() + backoff > deadline:
                 log(f"  [WARNING] Wall-clock timeout ({timeout}s) reached, "
                     f"aborting before attempt {attempt}")
@@ -253,7 +249,10 @@ def _run_first_turn_via_api(text: str,
         # transient stalls), then doubles from attempt 4 onward to accommodate
         # genuinely slow upstream paths.  With inactivity_s=120:
         #   attempts 1-3: 120s, attempt 4: 240s, 5: 480s, 6: 960s
-        read_s = inactivity_s * max(1, 2 ** (attempt - 3))
+        read_s = min(
+            inactivity_s * (2 ** min(max(attempt - 3, 0), 10)),
+            MAX_ENV_TIMEOUT_S,
+        )
         http_timeout = httpx.Timeout(
             connect=30.0,
             read=read_s,
