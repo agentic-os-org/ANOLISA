@@ -741,24 +741,36 @@ def iter_openclaw_jsonl_traces(
     """Return OpenClaw JSONL traces matching explicit sessions or a time window."""
     traces: list[dict[str, Any]] = []
     root = Path(profiles_root).expanduser() if profiles_root is not None else None
-    for session_file in _iter_session_files(root, profile_dirs):
+    # Aliases can supply different fallback session or agent IDs. Only a
+    # matching path may claim the file, preferring direct paths on ties.
+    seen: set[tuple[Path, int, int] | Path] = set()
+    files = _iter_session_files(root, profile_dirs)
+    for session_file in sorted(files, key=Path.is_symlink):
+        try:
+            info = session_file.stat()
+        except OSError as exc:
+            raise ExtractionError(f"Cannot inspect OpenClaw session {session_file}: {exc}") from exc
+        # Scope file identity to <profile>/agents/<agent>/sessions/*.jsonl.
+        key = (session_file.parents[3], info.st_dev, info.st_ino) if info.st_ino else session_file
+        if key in seen:
+            continue
         trace_data = reconstruct_openclaw_jsonl_session(session_file)
         if trace_data is None:
             continue
-        session_id = trace_data.get("session_id")
         if session_ids is not None:
+            session_id = trace_data.get("session_id")
             if not isinstance(session_id, str) or session_id not in session_ids:
                 continue
-            traces.append(trace_data)
-            continue
-        issue_id = trace_data.get("issue_id")
-        if not isinstance(issue_id, str) or not issue_id:
-            logger.warning("Skipping OpenClaw session without issue_id: %s", trace_data.get("session_id"))
-            continue
-        if instance_ids is not None and issue_id not in instance_ids:
-            continue
-        if not _trace_started_in_window(trace_data, start_ns, end_ns):
-            continue
+        else:
+            issue_id = trace_data.get("issue_id")
+            if not isinstance(issue_id, str) or not issue_id:
+                logger.warning("Skipping OpenClaw session without issue_id: %s", trace_data.get("session_id"))
+                continue
+            if instance_ids is not None and issue_id not in instance_ids:
+                continue
+            if not _trace_started_in_window(trace_data, start_ns, end_ns):
+                continue
+        seen.add(key)
         traces.append(trace_data)
     traces.sort(key=lambda item: item.get("first_event_at") or "")
     return traces
