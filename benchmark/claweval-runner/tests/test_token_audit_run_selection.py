@@ -164,6 +164,23 @@ def test_audit_skips_bad_records_and_session_directories(tmp_path: Path) -> None
     assert b"run,trial,ok" in (tmp_path / "new/audit.csv").read_bytes()
 
 
+@pytest.mark.parametrize("filename", ["sessions/trial.session.jsonl", "trial.jsonl"])
+def test_cli_does_not_match_a_pair_with_truncated_json(
+    tmp_path: Path, filename: str
+) -> None:
+    write_pair(tmp_path, "run")
+    path = tmp_path / "run" / filename
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('{"message":')
+    output = tmp_path / "audit.csv"
+    result = invoke(tmp_path, "--csv", str(output))
+    assert result.returncode == 0, result.stderr
+    assert "  matched: 0\n" in result.stdout
+    assert "  insufficient_evidence: 1\n" in result.stdout
+    assert f"{path}:2: malformed JSON record" in result.stderr
+    assert b"run,trial,insufficient_evidence" in output.read_bytes()
+
+
 def test_token_counts_require_ascii_integers() -> None:
     count = runpy.run_path(str(SCRIPT))["_token_count"]
     for value in ["８０", "٥٠", "1_000", "+5", " 2", 2.0, False, -1, "9" * 20000]:
