@@ -183,10 +183,16 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
             session_id = raw_session_id
         elif session_id != raw_session_id:
             raise SqliteUsageError(f"multiple billed sessions in OpenClaw agent store {store_path}")
+        # The query orders a single billed session by seq. Repeated usage
+        # amounts are fine, but the same turn must not be billed twice.
+        if type(seq) is not int or seq < 0:
+            raise SqliteUsageError(f"invalid billed sequence in OpenClaw agent store {store_path}")
+        if turns and turns[-1].seq == seq:
+            raise SqliteUsageError(f"duplicate billed sequence {seq} in OpenClaw agent store {store_path}")
         model = message.get("model")
         turns.append(
             TurnUsage(
-                seq=_as_int(seq),
+                seq=seq,
                 model=model if isinstance(model, str) else None,
                 input_tokens=_billing_int(usage, "input"),
                 output_tokens=_billing_int(usage, "output"),
