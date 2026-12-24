@@ -39,6 +39,8 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 from . import batch_runner
 from .sandbox import (_atomic_write_json, execute_task_sandbox,
                       convert_and_grade_sandbox)
@@ -52,7 +54,8 @@ if _CLAW_EVAL_SRC.is_dir():
 
 from ._common import (DEFAULT_AGENT_TIMEOUT_S, first_nonblank_config,
                        load_config, load_task_yaml, log, make_trace_dir,
-                       require_valid_config, validate_trace_prefix)
+                       require_valid_config, resolve_config_file_path,
+                       validate_trace_prefix)
 
 from . import __version__ as VERSION  # single source of truth
 
@@ -191,7 +194,7 @@ def run_single(args):
     """Run a single task through the full pipeline."""
     task_path = args.task
     timeout = args.timeout
-    config_path = getattr(args, "config", None)
+    raw_config_path = getattr(args, "config", None)
     sandbox_image = getattr(args, "sandbox_image", None)
     try:
         trace_prefix = validate_trace_prefix(getattr(args, "trace_prefix", "openclaw"))
@@ -204,7 +207,12 @@ def run_single(args):
     if getattr(args, "sandbox_tools", False):
         log("[WARNING] --sandbox-tools is deprecated: always-sandbox mode is now the default")
 
-    raw_cfg = load_config(config_path) if config_path else {}
+    try:
+        config_path = resolve_config_file_path(raw_config_path)
+        raw_cfg = load_config(config_path) if config_path is not None else {}
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        log(f"[ERROR] Invalid --config file {raw_config_path!r}: {exc}")
+        sys.exit(1)
     cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     judge_config = get_judge_config(cfg)
     model_config = get_model_config(cfg)
@@ -371,6 +379,16 @@ def _nonblank_selector(value: str) -> str:
     return value
 
 
+def _config_path_arg(value: str) -> str:
+    """Parse a non-blank --config file path, trimming whitespace and expanding ~."""
+    try:
+        resolved = resolve_config_file_path(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    assert resolved is not None
+    return resolved
+
+
 def _trace_prefix_arg(value: str) -> str:
     """Parse a single-segment trace directory prefix."""
     try:
@@ -412,7 +430,7 @@ def main():
               "For T/M tasks this is the total wall (single CLI subprocess or HTTP "
               "request). For C tasks each round gets its own budget, so the worst-case "
               "total wall is approximately this x max_rounds (configured in task.yaml)."))
-    p_run.add_argument("--config", default=None, help="Path to config.yaml")
+    p_run.add_argument("--config", type=_config_path_arg, default=None, help="Path to config.yaml")
     p_run.add_argument("--sandbox", action="store_true", default=False,
                        help="(deprecated) Always-sandbox mode is now the default")
     p_run.add_argument("--sandbox-tools", action="store_true", default=False,
@@ -494,7 +512,7 @@ Task filtering examples:
                          help="Number of tasks to setup/execute/cleanup per chunk. "
                               "Controls peak memory usage by limiting concurrent MCP/mock "
                               "processes. Auto-raised to --parallel if smaller (default: 4)")
-    p_batch.add_argument("--config", default=None, help="Path to config.yaml")
+    p_batch.add_argument("--config", type=_config_path_arg, default=None, help="Path to config.yaml")
     p_batch.add_argument(
         "--timeout", type=_positive_int, default=DEFAULT_AGENT_TIMEOUT_S,
         help=(f"Per-call agent timeout in seconds (default: {DEFAULT_AGENT_TIMEOUT_S}). "

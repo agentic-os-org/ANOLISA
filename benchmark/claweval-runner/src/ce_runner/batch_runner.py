@@ -39,7 +39,8 @@ import yaml
 from ._common import (OPENCLAW_CONFIG, _REPO_DIR, _resolve_openclaw_config_path,
                        attach_log_file, clean_config_value, detach_log_file,
                        is_sandbox_task, load_config, load_task_yaml, log,
-                       make_trace_dir, require_valid_config, task_agent_id,
+                       make_trace_dir, require_valid_config,
+                       resolve_config_file_path, task_agent_id,
                        validate_trace_prefix)
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
@@ -360,7 +361,14 @@ def _run_batch(
         sys.exit(1)
 
     # Load config only after task selection so dry runs need no credentials.
-    cfg = load_config(config_path) if config_path else {}
+    raw_config_path = config_path
+    try:
+        config_path = resolve_config_file_path(raw_config_path)
+        raw_cfg = load_config(config_path) if config_path is not None else {}
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        log(f"[ERROR] Invalid --config file {raw_config_path!r}: {error}")
+        sys.exit(1)
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     # Match the grader's normalization before validation and checkpointing.
     judge_config = _normalize_endpoint_config(
         get_judge_config(cfg), ("api_key", "base_url", "model")
@@ -373,7 +381,9 @@ def _run_batch(
         get_user_agent_config(cfg), ("api_key", "base_url", "model_id")
     )
     require_valid_config(config_path, judge_config, model_config)
-    skip_cleanup_dirs = cfg.get("runner", {}).get("skip_cleanup_agent_dirs", False)
+    raw_runner = cfg.get("runner")
+    runner_cfg = raw_runner if isinstance(raw_runner, dict) else {}
+    skip_cleanup_dirs = bool(runner_cfg.get("skip_cleanup_agent_dirs", False))
 
     ordered_task_ids = list(task_meta.keys())
     yaml_to_task_id = dict(zip(task_yamls_unique, ordered_task_ids))
