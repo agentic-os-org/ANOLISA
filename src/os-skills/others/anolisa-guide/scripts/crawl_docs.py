@@ -317,7 +317,11 @@ def _convert_guide(html: str) -> str:
     )
     table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
-    if "<pre" not in html and "<code" not in html and not has_labels and not table_markup:
+    has_scripts = "<sup" in html or "<sub" in html
+    if (
+        "<pre" not in html and "<code" not in html
+        and not has_labels and not table_markup and not has_scripts
+    ):
         return markdownify.markdownify(html, **options)
 
     class GuideConverter(markdownify.MarkdownConverter):
@@ -356,6 +360,14 @@ def _convert_guide(html: str) -> str:
             ):
                 return "<br>"
             return super().convert_br(el, text, *args, **kwargs)
+
+        def convert_sup(self, el: Any, text: str, parent_tags: Any) -> str:
+            # Flattening an exponent can change a documented quantity.
+            if not text or "pre" in parent_tags or "code" in parent_tags:
+                return text
+            return f"<{el.name}>{text}</{el.name}>"
+
+        convert_sub = convert_sup
 
         def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             if "```" not in text:
