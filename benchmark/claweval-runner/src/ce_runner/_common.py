@@ -28,7 +28,7 @@ import sys
 import threading
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -357,6 +357,45 @@ def is_sandbox_task(task_yaml: str) -> bool:
 
 # ── Trace directory helpers ──────────────────────────────────────────────────
 
+def validate_trace_prefix(prefix: object) -> str:
+    """Validate and trim a single-segment trace directory prefix.
+
+    Rejects non-strings, blank values, path separators, drive/root prefixes,
+    dot-prefixed hidden names (``"."``, ``".."``, ``".hidden"``), and control
+    characters so :func:`make_trace_dir` always creates a direct child of
+    ``claw-eval/traces``.
+    """
+    if not isinstance(prefix, str):
+        raise ValueError("trace prefix must be a non-empty string")
+    cleaned = prefix.strip()
+    if not cleaned:
+        raise ValueError("trace prefix must not be blank")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(
+            f"Invalid trace prefix {prefix!r}: control characters are not allowed"
+        )
+    if "/" in cleaned or "\\" in cleaned:
+        raise ValueError(
+            f"Invalid trace prefix {prefix!r}: path separators are not allowed"
+        )
+    win_path = PureWindowsPath(cleaned)
+    posix_path = PurePosixPath(cleaned)
+    if (
+        cleaned.startswith(".")
+        or win_path.drive
+        or win_path.root
+        or win_path.is_absolute()
+        or posix_path.root
+        or posix_path.is_absolute()
+        or len(posix_path.parts) != 1
+        or len(win_path.parts) != 1
+    ):
+        raise ValueError(
+            f"Invalid trace prefix {prefix!r}: must be a single directory name prefix"
+        )
+    return cleaned
+
+
 def make_trace_dir(prefix: str = "openclaw") -> str:
     """Create an independent trace directory with a readable timestamp prefix.
 
@@ -365,10 +404,20 @@ def make_trace_dir(prefix: str = "openclaw") -> str:
     import tempfile
     from datetime import datetime
 
+    safe_prefix = validate_trace_prefix(prefix)
     ts = datetime.now().strftime("%y-%m-%d-%H-%M")
     trace_root = _REPO_DIR / "claw-eval" / "traces"
     trace_root.mkdir(parents=True, exist_ok=True)
-    return tempfile.mkdtemp(prefix=f"{prefix}_{ts}-", dir=trace_root)
+    created = Path(tempfile.mkdtemp(prefix=f"{safe_prefix}_{ts}-", dir=trace_root))
+    if created.resolve().parent != trace_root.resolve():
+        try:
+            created.rmdir()
+        except OSError:
+            pass
+        raise ValueError(
+            f"Invalid trace prefix {prefix!r}: resolved path escapes {trace_root}"
+        )
+    return str(created)
 
 
 def _reject_constant(_token: str) -> float:

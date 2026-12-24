@@ -52,7 +52,7 @@ if _CLAW_EVAL_SRC.is_dir():
 
 from ._common import (DEFAULT_AGENT_TIMEOUT_S, first_nonblank_config,
                        load_config, load_task_yaml, log, make_trace_dir,
-                       require_valid_config)
+                       require_valid_config, validate_trace_prefix)
 
 from . import __version__ as VERSION  # single source of truth
 
@@ -193,6 +193,11 @@ def run_single(args):
     timeout = args.timeout
     config_path = getattr(args, "config", None)
     sandbox_image = getattr(args, "sandbox_image", None)
+    try:
+        trace_prefix = validate_trace_prefix(getattr(args, "trace_prefix", "openclaw"))
+    except ValueError as exc:
+        log(f"[ERROR] {exc}")
+        sys.exit(1)
 
     if getattr(args, "sandbox", False):
         log("[WARNING] --sandbox is deprecated: always-sandbox mode is now the default")
@@ -217,7 +222,7 @@ def run_single(args):
     log(f" Mode: sandbox")
     log("=" * 42)
 
-    trace_dir = make_trace_dir(args.trace_prefix)
+    trace_dir = make_trace_dir(trace_prefix)
 
     wall_start = time.time()
 
@@ -366,6 +371,14 @@ def _nonblank_selector(value: str) -> str:
     return value
 
 
+def _trace_prefix_arg(value: str) -> str:
+    """Parse a single-segment trace directory prefix."""
+    try:
+        return validate_trace_prefix(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _positive_int(value: str) -> int:
     """Parse an execution limit that must be at least one."""
     parsed = int(value)
@@ -408,7 +421,7 @@ def main():
                        help="(deprecated) MCP server mode is now the default")
     p_run.add_argument("--sandbox-image", default=None,
                        help="Docker image for sandbox (default: claw-eval-agent:latest)")
-    p_run.add_argument("--trace-prefix", default="openclaw",
+    p_run.add_argument("--trace-prefix", type=_trace_prefix_arg, default="openclaw",
                        help="Prefix for trace directory name (default: openclaw)")
 
     # batch subcommand
@@ -497,7 +510,7 @@ Task filtering examples:
                          help="(deprecated) Always-sandbox mode is now the default")
     p_batch.add_argument("--mcp-server", action="store_true", default=False,
                          help="(deprecated) MCP server mode is now the default")
-    p_batch.add_argument("--trace-prefix", default="openclaw",
+    p_batch.add_argument("--trace-prefix", type=_trace_prefix_arg, default="openclaw",
                          help="Prefix for trace directory name (default: openclaw)")
     p_batch.add_argument("--skip-preflight", action="store_true", default=False,
                          help="Skip openclaw plugins + docker pre-flight checks")

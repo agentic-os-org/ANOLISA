@@ -205,7 +205,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--filter` | — | 对任务目录名做不区分大小写的子串匹配；忽略父目录路径 |
 | `--grade-parallel` | min(parallel,2) | LLM 裁判打分的并行 worker 数 |
 | `--chunk-size` | 4 | 每 chunk 的任务数(控制峰值内存;会自动提升到 --parallel) |
-| `--trace-prefix` | `openclaw` | trace 目录名前缀 |
+| `--trace-prefix` | `openclaw` | `claw-eval/traces/` 下单段 trace 目录名前缀（自动去首尾空白；禁止空白、路径分隔符、盘符前缀、控制字符或以 `.` 开头） |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
 | `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
@@ -220,7 +220,9 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
 是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
-无效限制会在评测环境初始化前报错。
+`--trace-prefix` 必须是非空的单段目录名前缀，不能包含路径分隔符、盘符前缀、
+控制字符或以 `.` 开头，以确保轨迹目录始终位于 `claw-eval/traces/` 下。
+无效的限制参数或目录前缀会在评测环境初始化前报错。
 `ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
 `--timeout` 取值范围和默认值相同。
 
