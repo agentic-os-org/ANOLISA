@@ -451,6 +451,13 @@ conversion reports its line number and preserves the previous trace. Restore
 the complete session and retry. Blank lines and plain diagnostic text are
 still ignored. A complete final record needs no trailing newline.
 
+An unanswered follow-up stops conversion and leaves the previous trace
+intact. Restore the missing response or retry with `--retry-failed`.
+The final answer can only come from the latest user turn. Tool results
+do not start a new turn. If any dialogue timestamp is missing or
+invalid, sessions with assistant turns use file order for the messages
+sent to the grader, the final answer and the stop reason.
+
 If the last assistant turn in trace order has `stopReason` set to `aborted`,
 `error` or `toolUse`, conversion stops without replacing the trace. A tool
 result alone leaves the assistant turn unfinished. Restore the complete

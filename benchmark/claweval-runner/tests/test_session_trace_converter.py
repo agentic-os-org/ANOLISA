@@ -282,7 +282,7 @@ class TestUserAgentMessages:
     def test_convert_user_agent_messages(self, tmp_path):
         """Convert multi-turn conversation with [user_agent] prefix."""
         from ce_runner.session_trace_converter import convert_session_to_trace
-        
+
         session_file = tmp_path / "session.jsonl"
         session_file.write_text(
             '{"type": "message", "timestamp": "2024-01-15T10:00:00.000Z", '
@@ -292,19 +292,28 @@ class TestUserAgentMessages:
             '{"type": "message", "timestamp": "2024-01-15T10:00:10.000Z", '
             '"message": {"role": "user", "content": [{"type": "text", "text": "[user_agent]\\nFollow-up"}]}}\n'
         )
-        
+
         task_yaml = tmp_path / "task.yaml"
         task_yaml.write_text("task_id: C01\nservices: []\ntools: []\n")
-        
+
         output_file = tmp_path / "output.jsonl"
         from ce_runner._common import load_task_yaml
 
         task = load_task_yaml(str(task_yaml))
 
-        result = convert_session_to_trace(str(session_file), task, str(output_file))
-        
+        with pytest.raises(ValueError, match="unanswered"):
+            convert_session_to_trace(str(session_file), task, str(output_file))
+        assert not output_file.exists()
+
+        with session_file.open("a", encoding="utf-8") as stream:
+            stream.write(
+                '{"type":"message","timestamp":"2024-01-15T10:00:12.000Z",'
+                '"message":{"role":"assistant","content":"Updated"}}\n'
+            )
+        convert_session_to_trace(str(session_file), task, str(output_file))
         assert output_file.exists()
-        events = [json.loads(line) for line in output_file.read_text().strip().split('\n')]
+        events = [json.loads(line) for line in output_file.read_text().splitlines()]
+        assert events[-1]["final_text"] == "Updated"
         user_events = [e for e in events if e.get("message", {}).get("role") == "user"]
         assert len(user_events) == 2  # Initial + follow-up
 
@@ -968,3 +977,88 @@ def test_session_headers_keep_tool_evidence_and_answers_in_one_trial(
     with pytest.raises(ValueError, match="session header at line 4"):
         convert(header, request, result, {**header, "id": second_id}, answer)
     assert trace.read_bytes() == saved
+
+
+def _turn(role: str, text: str, second: int | None, **extra: str) -> dict:
+    event: dict = {
+        "type": "message",
+        "message": {"role": role, "content": text, **extra},
+    }
+    if second is not None:
+        event["timestamp"] = f"2026-01-01T00:00:{second:02d}Z"
+    return event
+
+
+def _convert_follow_up(tmp_path: Path, *events: dict) -> str:
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    convert_session_to_trace(
+        str(session), {"task_id": "T093"}, str(trace), preloaded_audit_data={}
+    )
+    return json.loads(trace.read_bytes().splitlines()[-1])["final_text"]
+
+
+@pytest.mark.parametrize("second", [2, 1, None])
+def test_unanswered_follow_up_keeps_the_previous_trace(
+    tmp_path: Path, second: int | None
+) -> None:
+    question = _turn("user", "Summarize", 0)
+    answer = _turn("assistant", "First report", 1, stopReason="stop")
+    update = _turn("user", "Use confirmed facts only", second)
+    assert _convert_follow_up(tmp_path, question, answer) == "First report"
+    trace = tmp_path / "trace.jsonl"
+    saved = trace.read_bytes()
+    with pytest.raises(ValueError, match="unanswered"):
+        _convert_follow_up(tmp_path, question, answer, update)
+    assert trace.read_bytes() == saved
+    reply = _turn("assistant", "Revised report", 3)
+    assert (
+        _convert_follow_up(tmp_path, question, answer, update, reply)
+        == "Revised report"
+    )
+
+
+def test_follow_up_uses_trace_order_and_ignores_tool_results(tmp_path: Path) -> None:
+    answer = _turn("assistant", "Draft", 1)
+    update = _turn("user", "Revise", 2)
+    result = _turn("toolResult", "OK", 3, toolCallId="call", toolName="read")
+    with pytest.raises(ValueError, match="unanswered"):
+        _convert_follow_up(tmp_path, update, answer, result)
+    final = _turn("assistant", "Revised", 3)
+    assert _convert_follow_up(tmp_path, answer, final, update, result) == "Revised"
+    assert (
+        _convert_follow_up(tmp_path, answer, update, _turn("assistant", " ", 3)) == ""
+    )
+
+
+@pytest.mark.parametrize("reason", ["error", "aborted", "toolUse"])
+def test_undated_turns_use_one_order_for_reply_and_stop_reason(
+    tmp_path: Path, reason: str
+) -> None:
+    # A generated display time for the first row could move it past a failure.
+    draft = _turn("assistant", "Draft", None, stopReason="stop")
+    failed = _turn("assistant", "Partial", 1, stopReason=reason)
+    with pytest.raises(ValueError, match=reason):
+        _convert_follow_up(tmp_path, draft, failed)
+    assert not (tmp_path / "trace.jsonl").exists()
+
+    # A missing timestamp anywhere in the dialogue affects earlier turns too.
+    prompt = _turn("user", "Review", None)
+    later_clock = _turn("assistant", "Earlier", 2, stopReason="stop")
+    with pytest.raises(ValueError, match=reason):
+        _convert_follow_up(tmp_path, prompt, later_clock, failed)
+    retry = _turn("assistant", "Recovered", 0, stopReason="stop")
+    for user in (prompt, dict(prompt, timestamp="invalid")):
+        assert _convert_follow_up(tmp_path, user, failed, retry) == "Recovered"
+        trace = (tmp_path / "trace.jsonl").read_bytes().splitlines()
+        messages = [
+            row["message"] for row in map(json.loads, trace) if row["type"] == "message"
+        ]
+        assert [msg["content"][0]["text"] for msg in messages] == [
+            "Review",
+            "Partial",
+            "Recovered",
+        ]

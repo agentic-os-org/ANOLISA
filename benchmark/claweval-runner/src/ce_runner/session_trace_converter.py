@@ -674,10 +674,17 @@ def convert_session_to_trace(
     # 1. Use the same time bounds for trace_start and elapsed time.
     first_ts = now_iso()
     first = latest = None
+    undated_dialogue = False
     for event in session_events:
         ts = _session_timestamp(event)
         instant = _event_time(ts)
         if instant is None:
+            # Decide before selecting any turn. Even a late timestamp gap
+            # switches both the final answer and stop reason to file order.
+            if event.get("type") == "message":
+                role = event.get("message", {}).get("role")
+                if role in ("user", "assistant"):
+                    undated_dialogue = True
             continue
         if first is None or instant < first:
             first = instant
@@ -903,9 +910,13 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            # Match the stable trace order, including retries at the same instant.
+            # Keep file order for undated dialogue and for timestamp ties.
             key = _event_sort_key(body_events[-1])
-            if last_assistant_key is None or key >= last_assistant_key:
+            if (
+                undated_dialogue
+                or last_assistant_key is None
+                or key >= last_assistant_key
+            ):
                 last_assistant_key = key
                 last_stop_reason = msg.get("stopReason")
 
@@ -990,11 +1001,13 @@ def convert_session_to_trace(
             f"Final assistant turn ended with stopReason={last_stop_reason}"
         )
 
-    # Sort body events by timestamp (stable sort preserves original order for ties)
-    # Keep unparseable events in source order after the timed events.
-    body_events.sort(key=_event_sort_key)
+    # A generated display time cannot place a prompt relative to its reply.
+    # Emit the same dialogue order used to validate the final stop reason.
+    # Prompt-only archives have no assistant turn to align with a reply.
+    if not undated_dialogue or not total_turns:
+        body_events.sort(key=_event_sort_key)
 
-    # 3. Build output: trace_start + sorted body + tail (audit + trace_end)
+    # 3. Build output: trace_start + body + tail (audit + trace_end)
     output_events: list[dict] = [
         {
             "type": "trace_start",
@@ -1009,15 +1022,23 @@ def convert_session_to_trace(
         output_events[0]["env_snapshot_id"] = env_snapshot_id
     output_events.extend(body_events)
 
-    # A session can arrive out of order. Use the same chronology as the trace.
     final_text = ""
+    saw_reply = False
     for event in reversed(body_events):
         if event.get("type") != "message":
             continue
         msg = event.get("message", {})
+        content = msg.get("content", [])
+        if msg.get("role") == "user":
+            # Trace conversion wraps tool results in synthetic user messages.
+            if content and content[0].get("type") == "tool_result":
+                continue
+            if not saw_reply and last_assistant_key is not None:
+                raise ValueError("Session ends with an unanswered user follow-up")
+            break
         if msg.get("role") != "assistant":
             continue
-        content = msg.get("content", [])
+        saw_reply = True
         final_text = "\n".join(
             block.get("text", "") for block in content if block.get("type") == "text"
         ).strip()
