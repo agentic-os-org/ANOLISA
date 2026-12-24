@@ -123,9 +123,21 @@ echo ""
 
 # Check GCC version compatibility
 echo "Compiler Information:"
+GCC_PROBE_FAILED=false
 if command -v gcc &>/dev/null; then
-    GCC_VERSION=$(gcc --version | head -1)
-    echo -e "  ${GREEN}✓${NC} $GCC_VERSION"
+    if ! GCC_OUTPUT=$(LC_ALL=C gcc --version 2>&1); then
+        GCC_PROBE_FAILED=true
+        echo -e "  ${RED}✗${NC} gcc --version failed"
+    else
+        GCC_VERSION="${GCC_OUTPUT%%$'\n'*}"
+        GCC_VERSION="${GCC_VERSION%$'\r'}"
+        if [[ "$GCC_VERSION" =~ [^[:space:]] ]]; then
+            echo -e "  ${GREEN}✓${NC} $GCC_VERSION"
+        else
+            GCC_PROBE_FAILED=true
+            echo -e "  ${RED}✗${NC} gcc --version failed (empty version output)"
+        fi
+    fi
 else
     echo -e "  ${RED}✗${NC} gcc not found"
 fi
@@ -135,7 +147,7 @@ echo ""
 echo "========================================"
 echo "  Summary"
 echo "========================================"
-if [ ${#MISSING[@]} -eq 0 ] && [ "$BUILD_DIR_MISSING" = false ]; then
+if [ ${#MISSING[@]} -eq 0 ] && [ "$BUILD_DIR_MISSING" = false ] && [ "$GCC_PROBE_FAILED" = false ]; then
     echo -e "${GREEN}✓ All dependencies are installed!${NC}"
     echo ""
     echo "You can now compile kernel modules."
@@ -147,6 +159,9 @@ else
     done
     if [ "$BUILD_DIR_MISSING" = true ]; then
         echo "    - the build directory $BUILD_DIR (created by installing $DEVEL_PKG)"
+    fi
+    if [ "$GCC_PROBE_FAILED" = true ]; then
+        echo "    - gcc --version failed (the compiler binary is present but could not report a version)"
     fi
     echo ""
     echo -e "${YELLOW}To install missing packages, run:${NC}"

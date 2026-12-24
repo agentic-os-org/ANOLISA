@@ -55,7 +55,12 @@ def _restore_tree_perms(root: Path) -> None:
 
 class TestCheckEnvBuildDir(unittest.TestCase):
     def _run_check_env(
-        self, setup_build_entry, *, unprivileged: bool = False, missing: str | None = None
+        self,
+        setup_build_entry,
+        *,
+        unprivileged: bool = False,
+        missing: str | None = None,
+        gcc_body: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         run_kwargs: dict = {}
         if unprivileged:
@@ -83,7 +88,10 @@ class TestCheckEnvBuildDir(unittest.TestCase):
                     "echo 1.0.0\nexit 0\n"
                 )
             _write_exe(fake_bin / "rpm", rpm_body)
-            _write_exe(fake_bin / "gcc", "#!/bin/sh\necho 'gcc (fake) 12.0'\n")
+            _write_exe(
+                fake_bin / "gcc",
+                gcc_body or "#!/bin/sh\necho 'gcc (fake) 12.0'\n",
+            )
 
             mod_dir = root / "lib" / "modules" / KERNEL_VER
             mod_dir.mkdir(parents=True)
@@ -233,6 +241,41 @@ class TestCheckEnvBuildDir(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertIn(f"{missing} (missing)", proc.stdout)
                 self.assertNotIn("All dependencies are installed!", proc.stdout)
+
+    def test_failing_gcc_version_probe_fails_check(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(
+            valid_build,
+            gcc_body="#!/bin/sh\necho 'gcc (fake) 12.0'\nexit 126\n",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("gcc --version failed", proc.stdout)
+        self.assertNotIn("All dependencies are installed!", proc.stdout)
+        self.assertNotIn("You can now compile kernel modules.", proc.stdout)
+
+    def test_whitespace_gcc_version_output_fails_check(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(valid_build, gcc_body="#!/bin/sh\nprintf '   \\n'\n")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("gcc --version failed", proc.stdout)
+        self.assertNotIn("All dependencies are installed!", proc.stdout)
+        self.assertNotIn("You can now compile kernel modules.", proc.stdout)
+
+    def test_healthy_gcc_version_probe_still_passes(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(valid_build)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("gcc (fake) 12.0", proc.stdout)
+        self.assertIn("All dependencies are installed!", proc.stdout)
 
 
 if __name__ == "__main__":
