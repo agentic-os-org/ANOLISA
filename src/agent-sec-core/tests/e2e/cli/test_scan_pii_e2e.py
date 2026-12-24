@@ -558,3 +558,33 @@ def test_scan_pii_model_input_source(mode: str, tmp_path: Path) -> None:
     assert data["verdict"] == "deny"
     assert "redacted_text" not in data
     assert secret not in result.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_scan_pii_redacts_url_userinfo_password(mode: str, tmp_path: Path) -> None:
+    password = "s3cr3tpassw0rd"
+    url = f"https://admin:{password}@db.internal.example:5432/prod?ssl=true"
+    data_dir = tmp_path / mode / "url-userinfo"
+    result = _run_cli(
+        mode,
+        "scan-pii",
+        "--text",
+        url,
+        "--source",
+        "tool_output",
+        "--format",
+        "json",
+        "--redact-output",
+        data_dir=data_dir,
+    )
+    data = _load_json(result)
+    assert data["verdict"] == "deny"
+    assert data["summary"]["by_type"] == {"api_key": 1}
+    assert (
+        data["redacted_text"]
+        == "https://admin:s3cr...[REDACTED]...w0rd@db.internal.example:5432/prod?ssl=true"
+    )
+    assert password not in result.stdout
+    events = _read_events(mode, data_dir)
+    assert len(events) == 1
+    assert password not in json.dumps(events[0])

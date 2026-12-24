@@ -954,3 +954,199 @@ fn ordinary_and_empty_cookie_fields_are_not_flagged() {
         );
     }
 }
+
+#[test]
+fn url_userinfo_credentials_are_classified_and_redacted() {
+    let scanner = PiiScanner::new().unwrap();
+    for (input, password, expected_redacted) in [
+        (
+            "https://admin:s3cr3tpassw0rd@db.internal.example/prod",
+            "s3cr3tpassw0rd",
+            "https://admin:s3cr...[REDACTED]...w0rd@db.internal.example/prod",
+        ),
+        (
+            "https://admin:s3cr3tpassw0rd@db.company.cn:5432/prod?ssl=true",
+            "s3cr3tpassw0rd",
+            "https://admin:s3cr...[REDACTED]...w0rd@db.company.cn:5432/prod?ssl=true",
+        ),
+        (
+            "http://user:shortpw@10.0.0.1:8080/app",
+            "shortpw",
+            "http://user:[REDACTED]@10.0.0.1:8080/app",
+        ),
+        (
+            "HTTPS://deploy:SuperSecret99@registry.example.com/v2/",
+            "SuperSecret99",
+            "HTTPS://deploy:Supe...[REDACTED]...et99@registry.example.com/v2/",
+        ),
+        (
+            "https://svc:part1:part2:part3@api.internal:8443/v1",
+            "part1:part2:part3",
+            "https://svc:part...[REDACTED]...art3@api.internal:8443/v1",
+        ),
+        (
+            "https://admin:p%40ss%3Aw0rd123@db.example.org/status",
+            "p%40ss%3Aw0rd123",
+            "https://admin:p%40...[REDACTED]...d123@db.example.org/status",
+        ),
+        (
+            "https://admin:s3cr3tpassw0rd@[2001:db8::1]:8443/prod",
+            "s3cr3tpassw0rd",
+            "https://admin:s3cr...[REDACTED]...w0rd@[2001:db8::1]:8443/prod",
+        ),
+        (
+            "访问 \"https://admin:s3cr3tpassw0rd@db.company.cn/prod\" 失败",
+            "s3cr3tpassw0rd",
+            "访问 \"https://admin:s3cr...[REDACTED]...w0rd@db.company.cn/prod\" 失败",
+        ),
+        (
+            "http://foo:https://admin:s3cr3tpassw0rd@db.company.cn/prod",
+            "s3cr3tpassw0rd",
+            "http://foo:https://admin:s3cr...[REDACTED]...w0rd@db.company.cn/prod",
+        ),
+    ] {
+        let report = scanner
+            .scan(
+                input,
+                &PiiScanOptions {
+                    redact_output: true,
+                    raw_evidence: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(report.verdict, Verdict::Deny, "{input}");
+        assert_eq!(report.findings.len(), 1, "{input}: {:?}", report.findings);
+        let finding = &report.findings[0];
+        assert_eq!(finding.pii_type, "api_key", "{input}");
+        assert_eq!(finding.category, "credential", "{input}");
+        assert_eq!(finding.raw_evidence.as_deref(), Some(password), "{input}");
+        assert_eq!(finding.metadata["pattern"], "url_userinfo", "{input}");
+        let char_start = input[..input.find(password).unwrap()].chars().count();
+        assert_eq!(
+            (finding.span.start, finding.span.end),
+            (char_start, char_start + password.chars().count()),
+            "{input}"
+        );
+        assert_eq!(
+            report.redacted_text.as_deref(),
+            Some(expected_redacted),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn url_userinfo_preserves_email_username_and_suppresses_password_host_email() {
+    let scanner = PiiScanner::new().unwrap();
+    let input = "https://alice@company.cn:s3cr3tpassw0rd@db.company.cn/prod";
+    let report = scanner
+        .scan(
+            input,
+            &PiiScanOptions {
+                redact_output: true,
+                raw_evidence: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.verdict, Verdict::Deny);
+    let pairs: Vec<_> = report
+        .findings
+        .iter()
+        .map(|f| (f.pii_type.as_str(), f.raw_evidence.as_deref().unwrap()))
+        .collect();
+    assert_eq!(pairs, [("api_key", "s3cr3tpassw0rd")]);
+    assert_eq!(
+        report.redacted_text.as_deref(),
+        Some("https://alice@company.cn:s3cr...[REDACTED]...w0rd@db.company.cn/prod")
+    );
+
+    let low_conf = scanner
+        .scan(
+            input,
+            &PiiScanOptions {
+                include_low_confidence: true,
+                redact_output: true,
+                raw_evidence: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let low_pairs: Vec<_> = low_conf
+        .findings
+        .iter()
+        .map(|f| (f.pii_type.as_str(), f.raw_evidence.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        low_pairs,
+        [("email", "alice@company.cn"), ("api_key", "s3cr3tpassw0rd")]
+    );
+}
+
+#[test]
+fn ordinary_urls_and_malformed_userinfo_are_not_flagged_as_api_keys() {
+    let scanner = PiiScanner::new().unwrap();
+    for input in [
+        "https://db.internal.example:8443/prod",
+        "https://admin@db.internal.example/prod",
+        "https://admin@db.internal.example:8443/prod",
+        "https://example.com:8080/packages/@scope/pkg",
+        "https://example.com:8080?reply=alice@company.cn",
+        "https://example.com:8080#user@section",
+        "https://example.com:8080,alice@company.cn",
+        "https://:password@example.com/prod",
+        "https://admin:@example.com/prod",
+        "https://admin:password@/prod",
+        "https://admin:password@",
+        "https://admin:password@:8080/prod",
+        "https://admin:password@[]:8080/prod",
+        "https://admin:password@[2001:db8::1/prod",
+        "https://admin[1]:password@example.com/prod",
+        "mailto:user:pass@company.cn",
+        "ssh://deploy@securecorp.cn/home/deploy",
+        "nothttps://admin:s3cr3tpassw0rd@db.internal.example/prod",
+        "my_http://admin:s3cr3tpassw0rd@db.internal.example/prod",
+        "foo-https://admin:s3cr3tpassw0rd@db.internal.example/prod",
+    ] {
+        let report = scanner
+            .scan(
+                input,
+                &PiiScanOptions {
+                    include_low_confidence: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            !report.findings.iter().any(|f| f.pii_type == "api_key"),
+            "{input}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn long_unterminated_url_authority_stays_linear_and_reaches_trailing_credential() {
+    let scanner = PiiScanner::new().unwrap();
+    let input = format!(
+        "https://user:{} https://admin:s3cr3tpassw0rd@db.company.cn/prod",
+        "a".repeat(256_000)
+    );
+    let report = scanner
+        .scan(
+            &input,
+            &PiiScanOptions {
+                raw_evidence: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.summary.coverage.status, CoverageStatus::Complete);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].pii_type, "api_key");
+    assert_eq!(
+        report.findings[0].raw_evidence.as_deref(),
+        Some("s3cr3tpassw0rd")
+    );
+}

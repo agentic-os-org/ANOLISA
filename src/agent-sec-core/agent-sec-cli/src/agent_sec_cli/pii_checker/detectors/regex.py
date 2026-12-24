@@ -202,6 +202,8 @@ _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]+?-----END \1-----"
 )
 _ALIYUN_ACCESS_KEY_ID_RE = re.compile(r"\bLTAI[A-Za-z0-9]{12,30}\b")
+_URL_SCHEME_RE = re.compile(r"https?://", re.IGNORECASE)
+_URL_AUTHORITY_TERMINATORS = frozenset("/?#\"'<>`\\{}|^,;)")
 _SECRET_FIELD_RE = re.compile(
     r"(?i)(?<![\w\u4e00-\u9fff])(?P<name>password|passwd|secret|token|"
     r"api[_-]?key|apikey|access[_-]?key[_-]?secret|accessKeySecret|"
@@ -357,6 +359,55 @@ def _severity_for(pii_type: str) -> tuple[str, str]:
     return PiiCategory.CREDENTIAL.value, PiiSeverity.DENY.value
 
 
+def _is_url_scheme_boundary(text: str, start: int) -> bool:
+    """Return whether an HTTP(S) scheme starts at an independent token boundary."""
+    if start == 0:
+        return True
+    before = text[start - 1]
+    return not (before.isascii() and (before.isalnum() or before in "_-"))
+
+
+def _has_valid_url_host(host: str) -> bool:
+    """Return whether the authority host segment after '@' is non-empty and valid."""
+    if not host:
+        return False
+    if host.startswith("["):
+        close = host.find("]")
+        if close < 2:
+            return False
+        literal = host[1:close]
+        return all(ch in "0123456789abcdefABCDEF:." for ch in literal)
+    trimmed = host.rstrip("]")
+    return bool(trimmed) and not trimmed.startswith(":")
+
+
+def _parse_url_userinfo(
+    text: str, authority_start: int
+) -> tuple[tuple[int, int], int, int]:
+    """Parse authority after '://' into (password_span, at_pos, authority_end)."""
+    authority_end = authority_start
+    length = len(text)
+    while authority_end < length:
+        ch = text[authority_end]
+        if ch.isspace() or ch in _URL_AUTHORITY_TERMINATORS:
+            break
+        authority_end += 1
+    authority = text[authority_start:authority_end]
+    at_rel = authority.rfind("@")
+    if at_rel <= 0:
+        return (-1, -1), -1, authority_end
+    userinfo = authority[:at_rel]
+    host = authority[at_rel + 1 :]
+    if "[" in userinfo or "]" in userinfo or not _has_valid_url_host(host):
+        return (-1, -1), -1, authority_end
+    colon_rel = userinfo.find(":")
+    if colon_rel <= 0 or colon_rel + 1 >= len(userinfo):
+        return (-1, -1), -1, authority_end
+    password_start = authority_start + colon_rel + 1
+    password_end = authority_start + at_rel
+    return (password_start, password_end), password_end, authority_end
+
+
 class RegexPiiDetector:
     """Built-in detector using regexes, validators, and context scoring."""
 
@@ -366,16 +417,18 @@ class RegexPiiDetector:
     def detect(self, text: str) -> list[PiiCandidate]:
         """Run all regex-backed detectors and return raw candidates."""
         candidates: list[PiiCandidate] = []
+        userinfo_ats: set[int] = set()
         self._detect_private_keys(text, candidates)
         self._detect_bearer_tokens(text, candidates)
         self._detect_secret_fields(text, candidates)
         self._detect_api_keys(text, candidates)
+        self._detect_url_userinfo(text, candidates, userinfo_ats)
         self._detect_aliyun_access_key_ids(text, candidates)
         self._detect_jwts(text, candidates)
         self._detect_credit_cards(text, candidates)
         self._detect_cn_ids(text, candidates)
         self._detect_phone_numbers(text, candidates)
-        self._detect_emails(text, candidates)
+        self._detect_emails(text, candidates, userinfo_ats)
         return candidates
 
     def _add_candidate(
@@ -492,6 +545,37 @@ class RegexPiiDetector:
                 metadata={"pattern": "token_prefix"},
             )
 
+    def _detect_url_userinfo(
+        self,
+        text: str,
+        candidates: list[PiiCandidate],
+        userinfo_ats: set[int],
+    ) -> None:
+        cursor = 0
+        while True:
+            match = _URL_SCHEME_RE.search(text, cursor)
+            if match is None:
+                break
+            if not _is_url_scheme_boundary(text, match.start()):
+                cursor = match.end()
+                continue
+            span, at_pos, authority_end = _parse_url_userinfo(text, match.end())
+            if at_pos >= 0:
+                userinfo_ats.add(at_pos)
+                self._add_candidate(
+                    candidates,
+                    pii_type="api_key",
+                    value=text[span[0] : span[1]],
+                    span=span,
+                    confidence=_score_with_context(
+                        text, *span, _BASE_CONFIDENCE["api_key"]
+                    ),
+                    metadata={"pattern": "url_userinfo"},
+                )
+                cursor = authority_end
+            else:
+                cursor = max(match.end(), authority_end - 6)
+
     def _detect_aliyun_access_key_ids(
         self, text: str, candidates: list[PiiCandidate]
     ) -> None:
@@ -589,7 +673,12 @@ class RegexPiiDetector:
                 ),
             )
 
-    def _detect_emails(self, text: str, candidates: list[PiiCandidate]) -> None:
+    def _detect_emails(
+        self,
+        text: str,
+        candidates: list[PiiCandidate],
+        userinfo_ats: set[int] | None = None,
+    ) -> None:
         separator_cursor = 0
         command_start = -1
         for match in _EMAIL_RE.finditer(text):
@@ -602,6 +691,10 @@ class RegexPiiDetector:
             separator_cursor = match.end()
 
             value = match.group(0)
+            if userinfo_ats:
+                at_offset = value.find("@")
+                if at_offset >= 0 and (match.start() + at_offset) in userinfo_ats:
+                    continue
             if not validate_email(value):
                 continue
 
