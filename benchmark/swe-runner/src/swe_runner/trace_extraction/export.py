@@ -15,6 +15,7 @@
 """CSV export for trace analysis results."""
 
 import csv
+import errno
 import os
 import shutil
 import stat
@@ -23,6 +24,7 @@ from collections.abc import Iterable
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
+from typing import BinaryIO
 
 from swe_runner.trace_extraction.analysis import _usage_samples, analyze_trace_files
 from swe_runner.trace_extraction.helpers import ExtractionError, _format_metric, _mean, sanitize_path_component
@@ -169,14 +171,36 @@ def write_trace_analysis_csvs(
         with tempfile.TemporaryDirectory(dir=output_path, prefix=".trace-csv-") as temp:
             staged = Path(temp)
             _write_csvs(staged, per_trace_rows, per_instance_rows)
-            _publish_csvs(staged, output_path)
+            # Keep the lock path in place so all writers open the same file.
+            # Closing the descriptor releases the lock even if publication fails.
+            with (output_path / ".trace-export.lock").open("a+b") as lock:
+                _lock_csv_publication(lock, output_path)
+                _publish_csvs(staged, output_path)
     except (OSError, UnicodeError) as exc:
         raise ExtractionError(f"Could not export trace CSVs to {output_path}: {exc}") from exc
     return output_path / "trace_details", output_path / "trace_summary.csv"
 
 
+def _lock_csv_publication(lock: BinaryIO, output: Path) -> None:
+    """Acquire an exclusive, nonblocking lock for this output directory."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+            raise ExtractionError(f"Trace CSVs are already being published to {output}; retry after it finishes") from exc
+        raise
+
+
 def _publish_csvs(staged: Path, output: Path) -> None:
-    """Roll back ordinary publication failures, not crashes or concurrent exports."""
+    """Roll back ordinary publication failures while the writer holds the lock."""
     details = output / "trace_details"
     metrics = output / "trace_metrics"
     details.mkdir(exist_ok=True)
