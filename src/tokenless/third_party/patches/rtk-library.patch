@@ -184,7 +184,7 @@ index f0a144a..7feba68 100644
      evaluate_with_verdict(cmd, check_command(cmd), excluded, transparent_prefixes)
  }
 diff --git a/src/main.rs b/src/main.rs
-index 4ac0df0..3a7b180 100644
+index 4ac0df0..86ecaf3 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -6,6 +6,29 @@ mod hooks;
@@ -217,7 +217,32 @@ index 4ac0df0..3a7b180 100644
  // Re-export command modules for routing
  use cmds::cloud::{aws_cmd, container, curl_cmd, psql_cmd, wget_cmd};
  use cmds::dotnet::{binlog, dotnet_cmd, dotnet_format_report, dotnet_trx};
-@@ -1517,7 +1540,11 @@ fn configured_awareness_level() -> core::config::AwarenessLevel {
+@@ -930,11 +953,21 @@ enum Commands {
+ 
+     /// Rewrite a raw command to its RTK equivalent (single source of truth for hooks)
+     ///
+-    /// Exits 0 and prints the rewritten command if supported.
+-    /// Exits 1 with no output if the command has no RTK equivalent.
++    /// Exit codes:
++    ///   0  Rewrite available and allowed (prints rewritten command; hook may auto-allow)
++    ///   1  No RTK equivalent (passthrough, no output)
++    ///   2  Deny rule matched (defer to host deny, no output)
++    ///   3  Rewrite available, ask/default permission (prints rewritten command; let host prompt)
+     ///
+     /// Used by Claude Code, Gemini CLI, and other LLM hooks:
+-    ///   REWRITTEN=$(rtk rewrite "$CMD") || exit 0
++    ///   RC=0
++    ///   REWRITTEN=$(tokenless rtk rewrite "$CMD") || RC=$?
++    ///   case "$RC" in
++    ///     0) ;; # auto-allow $REWRITTEN
++    ///     3) ;; # rewrite to $REWRITTEN, let host prompt
++    ///     *) exit 0 ;; # passthrough (1) or host deny (2)
++    ///   esac
++    #[command(verbatim_doc_comment)]
+     Rewrite {
+         /// Raw command to rewrite (e.g. "git status", "cargo test && git push")
+         /// Accepts multiple args: `rtk rewrite ls -al` is equivalent to `rtk rewrite "ls -al"`
+@@ -1517,7 +1550,11 @@ fn configured_awareness_level() -> core::config::AwarenessLevel {
  }
  
  fn run_fallback(parse_error: clap::Error) -> Result<i32> {
@@ -230,7 +255,7 @@ index 4ac0df0..3a7b180 100644
  
      // No args → show Clap's error (user ran just "rtk" with bad syntax)
      if args.is_empty() {
-@@ -1763,7 +1790,20 @@ fn validate_pnpm_filters(filters: &[String], command: &PnpmCommands) -> Option<S
+@@ -1763,7 +1800,20 @@ fn validate_pnpm_filters(filters: &[String], command: &PnpmCommands) -> Option<S
      }
  }
  
@@ -252,7 +277,7 @@ index 4ac0df0..3a7b180 100644
      // Reset SIGPIPE to default handler so writing to a closed pipe
      // e.g `rtk git log | head` exits silently instead of panicking.
      // Rust ignores SIGPIPE by default and with panic="abort" in the
-@@ -1775,14 +1815,13 @@ fn main() {
+@@ -1775,14 +1825,13 @@ fn main() {
          libc::signal(libc::SIGPIPE, libc::SIG_DFL);
      }
  
@@ -269,7 +294,7 @@ index 4ac0df0..3a7b180 100644
  }
  
  #[allow(clippy::too_many_arguments)]
-@@ -1837,7 +1876,7 @@ fn run_cli() -> Result<i32> {
+@@ -1837,7 +1886,7 @@ fn run_cli() -> Result<i32> {
      // Fire-and-forget telemetry ping (1/day, non-blocking)
      core::telemetry::maybe_ping();
  
@@ -278,7 +303,7 @@ index 4ac0df0..3a7b180 100644
          Ok(cli) => cli,
          Err(e) => {
              if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
-@@ -1848,8 +1887,9 @@ fn run_cli() -> Result<i32> {
+@@ -1848,8 +1897,9 @@ fn run_cli() -> Result<i32> {
      };
  
      // Warn if installed hook is outdated/missing (1/day, non-blocking).

@@ -694,6 +694,52 @@ class RtkIntegrationTest(unittest.TestCase):
         finally:
             os.umask(old_umask)
 
+    def test_rtk_rewrite_help_documents_exit_codes_and_hook_idiom(self) -> None:
+        help_result = self.run_rtk("rewrite", "--help")
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        help_text = help_result.stdout
+        for expected in (
+            "Exit codes:",
+            "0  Rewrite available and allowed",
+            "1  No RTK equivalent",
+            "2  Deny rule matched",
+            "3  Rewrite available, ask/default permission",
+            'REWRITTEN=$(tokenless rtk rewrite "$CMD") || RC=$?',
+        ):
+            self.assertIn(expected, help_text)
+        self.assertNotIn('REWRITTEN=$(rtk rewrite "$CMD") || exit 0', help_text)
+
+        # Isolate HOME so default Claude Code permission settings yield the
+        # least-privilege Ask/Default verdict (rc=3) for supported commands.
+        hook_env = {**self.env, "HOME": str(self.root / "empty-home")}
+        Path(hook_env["HOME"]).mkdir()
+        hook_script = (
+            "set -eu\n"
+            "RC=0\n"
+            f'REWRITTEN=$({shlex.quote(str(TOKENLESS))} rtk rewrite "$1") || RC=$?\n'
+            'case "$RC" in\n'
+            '  0) printf "allow:%s\\n" "$REWRITTEN" ;;\n'
+            '  3) printf "ask:%s\\n" "$REWRITTEN" ;;\n'
+            '  *) exit 0 ;;\n'
+            "esac\n"
+        )
+        for cmd, expected_stdout in (
+            ("ls -la", "ask:rtk ls -la\n"),
+            ("git status", "ask:rtk git status\n"),
+            ("sudo ls", ""),
+        ):
+            with self.subTest(cmd=cmd):
+                res = subprocess.run(
+                    ["/bin/sh", "-c", hook_script, "hook", cmd],
+                    cwd=self.root,
+                    env=hook_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, expected_stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
