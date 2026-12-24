@@ -1062,6 +1062,40 @@ def test_usage_skips_invalid_numbers_before_valid_aliases(invalid):
     assert usage == {"input_tokens": 17, "cost": 0.25}
 
 
+@pytest.mark.parametrize(
+    ("envelope", "expected"),
+    [({}, (31, 12)), (None, (31, 12)), ({"input": 0}, (0, 0)), ({"input": 5, "output": 7}, (5, 7))],
+)
+def test_openclaw_message_usage_beneath_envelope(tmp_path: Path, envelope, expected) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "session.jsonl"
+    message = {"role": "assistant", "usage": {"input": 31, "output": 12}}
+    event = {"type": "message", "message": message, "usage": envelope}
+    path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["llm_turn_count"] == 1
+    assert (trace["total_input_tokens"], trace["total_output_tokens"]) == expected
+
+
+def test_empty_usage_preserves_cost_and_ignores_non_model_messages(tmp_path: Path) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "session.jsonl"
+    usage = {"input": 7, "cost": 0.25, "model": "m", "provider": "p"}
+    events = [{"usage": {}, "message": {"role": role, "usage": usage}} for role in ("user", "assistant")]
+    events.append({"role": "assistant", "usage": {"input": 3, "cost": 0.5}})
+    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["llm_turn_count"] == 2
+    assert trace["total_input_tokens"] == 10
+    assert trace["total_cost"] == 0.75
+    assert trace["models"] == ["m"]
+    assert trace["providers"] == ["p"]
+
+
 def test_usage_overflow_does_not_break_trace_export():
     from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
 
