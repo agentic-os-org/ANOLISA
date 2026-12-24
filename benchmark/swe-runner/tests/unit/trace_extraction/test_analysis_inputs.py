@@ -87,6 +87,36 @@ def test_valid_trace_results_are_preserved(tmp_path: Path) -> None:
     assert summaries[0]["avg_total_tokens"] == "12.00"
 
 
+def test_directory_scan_deduplicates_symlink_aliases_per_case(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    case.mkdir()
+    first = case / "trace-1.json"
+    second = case / "trace-2.json"
+    first.write_text(
+        json.dumps({"session_id": "s1", "total_input_tokens": 100, "total_output_tokens": 0}),
+        encoding="utf-8",
+    )
+    second.write_text(
+        json.dumps({"session_id": "s2", "total_input_tokens": 300, "total_output_tokens": 0}),
+        encoding="utf-8",
+    )
+    alias = case / "trace-recent.json"
+    try:
+        alias.symlink_to(first)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
+
+    details, summaries = analyze_trace_files(tmp_path)
+
+    assert [row["total_input_tokens"] for row in details] == [100, 300]
+    assert summaries[0]["execution_count"] == 2
+    assert summaries[0]["avg_input_tokens"] == "200.00"
+
+    selected, selected_summaries = analyze_trace_files(tmp_path, trace_files=[first, second, alias])
+    assert [row["total_input_tokens"] for row in selected] == [100, 300]
+    assert selected_summaries[0]["execution_count"] == 2
+
+
 def test_cli_reports_nonobject_trace_as_normal_error(tmp_path: Path) -> None:
     from typer.testing import CliRunner
 

@@ -97,6 +97,7 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
     except OSError as exc:
         raise ExtractionError(f"Cannot scan trace directory {root}: {exc}") from exc
 
+    seen: set[tuple[str, Path]] = set()
     for instance_dir in children:
         # glob can hide scan errors. An unreadable case would look empty,
         # causing the exporter to retire its previous detail CSV.
@@ -107,6 +108,10 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
         except OSError as exc:
             raise ExtractionError(f"Cannot scan trace directory {instance_dir}: {exc}") from exc
         for trace_file in traces:
+            key = (instance_dir.name, trace_file.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
             yield instance_dir.name, trace_file
 
 
