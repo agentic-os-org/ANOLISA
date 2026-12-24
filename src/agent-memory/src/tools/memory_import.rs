@@ -201,7 +201,16 @@ pub fn memory_import(
         );
     }
 
-    let clear_planned = strategy == ImportStrategy::Overwrite && !archive_is_malformed;
+    let archive_is_empty = archive.memories.is_empty() && archive.tasks.is_empty();
+    if strategy == ImportStrategy::Overwrite && archive_is_empty {
+        tracing::warn!(
+            "overwrite strategy skipped the destructive wipe: \
+             the archive contains no memories or tasks"
+        );
+    }
+
+    let clear_planned =
+        strategy == ImportStrategy::Overwrite && !archive_is_malformed && !archive_is_empty;
     let backup_path = if clear_planned && !dry_run {
         let path = (|| -> Result<PathBuf> {
             let backup = crate::tools::memory_export::memory_export(
