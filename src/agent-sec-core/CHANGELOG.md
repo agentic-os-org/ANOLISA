@@ -1,5 +1,132 @@
 # Changelog
 
+## 1.5.1
+
+**Breaking Changes**
+
+- Rejected numeric `observedAt` values in V2 observability ingestion; epoch
+  integers, decimal strings and numeric-coerced values now fail with a type
+  error. Convert all producers to emit timezone-aware ISO 8601 date-time
+  strings before upgrading. (#15360)
+
+**RPM User-facing Changes**
+
+### Code Scanner & Prompt Scanner
+
+- Matched Python subprocess `args` keyword argument in any positional slot,
+  not only the first. (#13385)
+- Normalized decoded prompt variants so invisible word-splitting characters
+  no longer cause false negatives. (#13703)
+- Scanned all inline interpreter forms including path-qualified, versioned,
+  flagged and compound invocations. (#13702)
+- Checked scan-code frame boundaries by encoding instead of raw bytes,
+  preventing misaligned frame detection. (#14902)
+- Respected Bash command boundaries so quoted and escaped separators no
+  longer split a single command into fragments. (#15024)
+- Kept inline payloads in large Bash inputs so the regex budget no longer
+  drops inner command findings. (#14988)
+- Applied code_scan wire defaults (`language=bash`, `code=""`) when callers
+  omit them. (#14932)
+- Made prompt_scan `--mode` case-insensitive so `LLM`, `llm` and mixed
+  casing all resolve correctly. (#15013)
+- Scanned escaped Python commands including triple-quoted and
+  backslash-escaped inline code. (#15028)
+- Honored prompt model endpoints so the CLI sends `modelServiceBaseUrl`
+  through to the daemon. (#15323)
+- Normalized invisible prompt characters (format controls, variation
+  selectors, dedup) before pattern matching. (#12231)
+- Handled split ANSI-C quote openers in Bash scan normalization. (#11566)
+- Resolved tilde paths and value flags in inline interpreter extraction.
+  (#14581)
+- Scanned extra scripts and shebangs including `.bash`, `.zsh`, `.dash`,
+  `.ksh`, `.pyw` and dotted shebangs. (#13704)
+- Honored `ExecutionControl` in code and prompt scan executors so denied
+  commands are not silently skipped. (#12237)
+
+### PII & Credentials
+
+- Redacted `auth_token` and `x-api-key` fields in V2 PII output. (#15009)
+- Detected cookie secret fields in the V2 PII scanner. (#13510)
+- Normalized pii_scan text (`null` → empty) and source (`unknown`
+  normalization). (#15100)
+
+### Cedar Policy Engine
+
+- Bound Cedar file rules to cgroups through a new `SecCore::Cgroup`
+  principal and SQLite v4 schema. (#15026)
+- Reused empty Cedar registrations to reduce allocation traffic in policy
+  evaluation. (#14455)
+- Deduplicated CWD writable root and required `gitdir:` prefix in `.git`
+  file pointers. (#14349)
+- Rejected gitdir pointers above writable roots. (#14626)
+- Rejected doubled intent path slashes. (#14680)
+- Escaped invalid prompt model names to prevent control characters in
+  diagnostics. (#14681)
+- Reported curl uploads written as option clusters or sibling options.
+  (#13877)
+- Withheld execution grants on alias when Landlock enforcement is
+  best-effort, failing closed. (#15476)
+
+### Sandbox
+
+- Explained Landlock startup failures with kernel limit, LSM ordering and
+  Cedar `forbid` context messages. (#15358)
+- Staged noexec mounts before bwrap to prevent `EPERM` on nested sandbox
+  launches. (#14973)
+- Hardened sandbox proxy bridge by denying `process_vm_readv`/`writev` and
+  clearing `PR_SET_DUMPABLE`. (#11676)
+- Added validated container wrapper with socket, data and policy path safety
+  checks. (#15233)
+
+### SkillSec & Skill Score
+
+- Preserved SkillSec snapshot file permissions across save and restore.
+  (#13881)
+- Kept skill-score evidence collection alive on damaged artifacts instead of
+  aborting the assessment. (#14836)
+- Scanned `bat`/`cmd`/`fish`/`lua`/`php`/`psm1` scripts in skill-sec
+  static checks. (#14597)
+- Hardened skill-sec static checks with case-insensitive secret file
+  detection, BOM handling and extra extensions. (#13728)
+
+### Events & Observability
+
+- Kept V1 envelope on AgentSight dispatch timeouts instead of dropping the
+  response. (#15037)
+- Parsed trace after global options so socket path no longer breaks trace
+  context. (#15038)
+- Reported empty observability IDs in queries instead of silently skipping
+  them. (#15036)
+- Rounded ISO time bound ranks up for sub-microsecond queries. (#14986)
+
+### Codex & OpenClaw Hook Integrations
+
+- Hardened Codex user-prompt hooks with UTF-8 normalization, bounded
+  timeouts and JSON resilience. (#15254)
+- Resolved Qwen skills in Rust by declared name instead of directory name.
+  (#14949)
+
+### Build & Packaging
+
+- Reduced daemon memory use through Cedar validator sharing, `opt-level=z`
+  LTO, RELR packing and off-by-default SkillSec directories. (#13709)
+
+**Source-only Changes (not included in this RPM release)**
+
+- Aligned policy DB state directory permissions for Deb `/var/log 0775`.
+  (#14588)
+- Matched `cosh-shell` in the built-in cosh matcher for Deb packaging.
+  (#14584)
+- Handled AppArmor userns `EPERM` in linux-sandbox for Deb hosts. (#14579)
+
+**Testing & CI**
+
+- Repaired prompt scan warmup tests. (#15653)
+
+**Documentation**
+
+- Clarified version-level clear rules. (#15040)
+
 ## 1.5.0
 
 **Breaking Changes**
