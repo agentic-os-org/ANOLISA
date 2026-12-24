@@ -33,5 +33,6 @@ def build_instance_result_summary(result: InstanceResult) -> dict[str, Any]:
         "agent_name": result.prediction.model_name_or_path if result.prediction else None,
         "metadata": result.agent_result.metadata,
     }
-    summary.update(collect_result_metadata(result.agent_result.metadata).instance_result_fields)
+    for key, value in collect_result_metadata(result.agent_result.metadata).instance_result_fields.items():
+        summary.setdefault(key, value)
     return summary

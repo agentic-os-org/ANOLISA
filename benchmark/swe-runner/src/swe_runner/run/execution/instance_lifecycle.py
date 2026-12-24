@@ -164,7 +164,7 @@ class InstanceRunLifecycle:
 
     def _finish_failed_manifest(self, prepared: PreparedAgentRun, error: str) -> InstanceResult:
         result = _failed_result(prepared.instance, error, metadata=prepared.metadata)
-        prepared.cleanup()
+        prepared.cleanup_after_abort()
         self._output_store.save_instance_result(result)
         return result
 
