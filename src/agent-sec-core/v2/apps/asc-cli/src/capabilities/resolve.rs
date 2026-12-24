@@ -236,10 +236,11 @@ fn resolve_int_timeout(
     };
     let stripped = v1_strip(raw);
     let Ok(mut value) = stripped.parse::<i64>() else {
-        if clamp_positive_overflow && is_positive_decimal_overflow(stripped) {
-            if let Some(max) = max {
-                return EnvValue::Text(max.to_string());
-            }
+        if clamp_positive_overflow
+            && is_positive_decimal_overflow(stripped)
+            && let Some(max) = max
+        {
+            return EnvValue::Text(max.to_string());
         }
         diagnostics.push(fallback(name, &EnvValue::text(default)));
         return EnvValue::text(default);
@@ -663,6 +664,36 @@ mod tests {
                 Some("SKILL_LEDGER_TIMEOUT has an invalid value; using '5'"),
             ),
             (
+                "qoder",
+                "prompt-scan",
+                "PROMPT_SCANNER_TIMEOUT",
+                "999",
+                "999",
+                None,
+            ),
+        ];
+        for (agent, capability, name, raw, expected, diagnostic) in cases {
+            let (values, diagnostics) = resolve_pair(agent, capability, &[(name, raw)]);
+            assert_eq!(
+                timeout(agent, capability, &values),
+                expected,
+                "{name}={raw}"
+            );
+            assert_eq!(
+                diagnostics,
+                diagnostic
+                    .map(ToOwned::to_owned)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{name}={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_bounded_timeouts_clamp_positive_overflow() {
+        let cases = [
+            (
                 "codex",
                 "prompt-scan",
                 "PROMPT_SCANNER_TIMEOUT",
@@ -693,14 +724,6 @@ mod tests {
                 "99999999999999999999",
                 "10",
                 Some("PROMPT_SCANNER_TIMEOUT has an invalid value; using '10'"),
-            ),
-            (
-                "qoder",
-                "prompt-scan",
-                "PROMPT_SCANNER_TIMEOUT",
-                "999",
-                "999",
-                None,
             ),
         ];
         for (agent, capability, name, raw, expected, diagnostic) in cases {
