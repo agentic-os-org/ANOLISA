@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from swe_runner.agents import get_agent
 from swe_runner.agents.env_checks import check_agent_environment
+from swe_runner.agents.registry import requested_agent_run_options, validate_agent_run_options
 from swe_runner.common.models import InstanceResult, Settings
 from swe_runner.run.dataset import load_dataset
 from swe_runner.run.execution.orchestrator import Orchestrator
@@ -49,14 +50,26 @@ class RunSession:
 
         Raises:
             KeyError: if the agent name is not recognized.
+            ValueError: if the selected agent does not support a requested run option.
             AgentEnvironmentError: if the agent environment check fails.
         """
         from swe_runner.run.io.report import RunReport
 
-        agent_name = self._settings.agent.name
+        agent_cfg = self._settings.agent
+        agent_name = agent_cfg.name
         output_dir = self._settings.output.output_dir
 
         logger.info("SESSION_AGENT_RESOLVE agent=%s", agent_name)
+        validate_agent_run_options(
+            agent_name,
+            requested_agent_run_options(
+                tokenless=agent_cfg.tokenless,
+                headroom=agent_cfg.headroom,
+                base_config=agent_cfg.base_config,
+                temperature=agent_cfg.temperature,
+                seed=agent_cfg.seed,
+            ),
+        )
         agent_instance = get_agent(agent_name)
 
         logger.info("SESSION_ENV_CHECK agent=%s output_dir=%s", agent_name, output_dir)

@@ -363,9 +363,18 @@ injected files are written; source permissions are preserved when copied.
 | `--per-case-prompt` | `false` | Load per-instance prompt files from `--prompts-dir` |
 | `--prompts-dir` | none | Per-instance prompt resource root directory |
 | `--tokenless` | `false` | Enable tokenless/rtk injection; currently supported by `openclaw` |
+| `--headroom` | `false` | Enable the Headroom context engine; mutually exclusive with `--tokenless`, currently supported by `openclaw` |
+| `--base-config` | none | Agent base config copied into per-instance profiles; currently supported by `openclaw` |
+| `--temperature` | none | Sampling temperature override (`0.0` to `2.0`); currently supported by `openclaw` |
+| `--seed` | none | Sampling seed override (takes effect above temperature `0`); currently supported by `openclaw` |
 | `--redo` | `false` | Rerun instances that already have result files |
 | `--retry-failed` | `false` | Retry unsuccessful saved runs and run new instances; keep saved successes |
 | `--verbose, -v` | `false` | Write DEBUG logs |
+
+Agent-specific options (`--tokenless`, `--headroom`, `--base-config`,
+`--temperature`, `--seed`) are checked against the selected agent's declared
+capabilities before creating logs or running environment checks. Passing an
+unsupported option fails fast instead of silently ignoring it.
 
 Selected batches must have unique `instance_id` values. Duplicate IDs are
 reported before agent preparation because cases share workspace and output
