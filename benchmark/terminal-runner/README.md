@@ -198,7 +198,11 @@ harbor run \
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
 A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
 
-A successful CLI exit without a JSON reply on either stream stops the trial with an error. The no-output timeout still permits one retry. A valid reply with no command can still prompt another turn.
+A successful CLI exit without a JSON reply on either stream stops the trial with an error.
+The no-output timeout permits one retry when neither stream contains an agent reply.
+If the guard fires after a reply arrives on stderr, the trial fails and retains
+the reply for diagnosis. The runner neither resubmits that turn nor runs its commands.
+A valid reply with no command on a normal exit can still prompt another turn.
 
 Blank payload text and empty content lists alone do not count as a reply.
 For example, a whitespace-only payload on stdout cannot hide an abort on
