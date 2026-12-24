@@ -556,6 +556,30 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
             self.assertEqual(data["title"], expected)
 
+    def test_warning_labels_before_letters_close_before_the_message(self) -> None:
+        crawler = self.crawl_docs
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        for markup, expected in (
+            (
+                "<blockquote><b>重要：</b>Gateway setup</blockquote>",
+                "> **重要：** Gateway setup",
+            ),
+            ("<p><strong>Note:</strong>Restart.</p>", "**Note:** Restart."),
+            (
+                "<p><b>重要：</b>云盘<b>只能扩容</b>。</p>",
+                "**重要：** 云盘**只能扩容**。",
+            ),
+            ("<p><b>Note:</b> Ready.</p>", "**Note:** Ready."),
+            ("<p><b>Note:</b>(optional)</p>", "**Note:**(optional)"),
+            ("<h2><b>步骤：</b>配置</h2>", "## 步骤：配置"),
+            ("<pre><b>Label:</b>value</pre>", "```\nLabel:value\n```"),
+        ):
+            with self.subTest(markup=markup):
+                html = f'<div class="markdown-body">{markup}</div>'
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                self.assertEqual(content, expected)
+
     def test_extract_markdown_supports_fallback_container(self) -> None:
         html_doc = '<html><head><title>Guide</title></head><body><div class="doc-content"><p>Fallback body.</p></div></body></html>'
         with contextlib.redirect_stdout(io.StringIO()):
