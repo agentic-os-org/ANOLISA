@@ -674,6 +674,13 @@ def test_email_categories_come_from_the_grader(
         ('{"format":{"score":1},"score":false}', None),
         ('{"score":0,"format":{"score":1},"score":0}', None),
         ('{"format":{"score":1}}', None),
+        ('Verdict: {"score":0.1,"reasoning":"poor"}', 0.1),
+        ('"score":1e-2', None),
+        ('{"score":1e-2,"reasoning":"wrong', None),
+        ('{"score":1e-2 "reasoning":"wrong"}', None),
+        ('{"score":1/10,"reasoning":"one of ten"}', None),
+        ('{"score":0.1,"format":{"score":1,"reasoning":"good"}', None),
+        ('{"score":0.9,"format":{"score":0,"reasoning":"bad"}', None),
     ],
 )
 def test_judge_preserves_the_selected_score(
@@ -699,12 +706,11 @@ def test_judge_preserves_the_selected_score(
         text = reply.choices[0].message.content
         # Match the pinned judge's first flat object, even inside a rubric.
         selected = re.search(r"\{[^{}]*\}", text)
-        assert selected
-        raw = selected.group()
-        parsed = json.loads(raw)
-        if "reasoning" in parsed:
-            score = parsed["score"]
-        else:
+        raw = selected.group() if selected else text
+        try:
+            parsed = json.loads(raw)
+            score, _ = parsed["score"], parsed["reasoning"]
+        except (json.JSONDecodeError, KeyError):
             # The pinned judge's fallback only reads digits and periods.
             match = re.search(r'"score"\s*:\s*([0-9.]+)', raw)
             assert match

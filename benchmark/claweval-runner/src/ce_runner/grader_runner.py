@@ -253,17 +253,14 @@ def _prepare_judge_score(choice: Any) -> str | None:
     # All three evaluation methods select this first brace-free object.
     selected = re.search(r"\{[^{}]*\}", content)
     if not selected:
-        return None
+        return "missing verdict object"
     start = content.index("{")
     try:
         pairs, end = json.JSONDecoder(object_pairs_hook=list).raw_decode(content, start)
     except (ValueError, RecursionError):
-        # Keep the existing checks on flat replies embedded in malformed text.
-        try:
-            pairs = json.loads(selected.group(), object_pairs_hook=list)
-        except ValueError:
-            return None
-        start, end = selected.span()
+        # Even a normal stop can leave a numeric prefix or a complete
+        # subscore that the pinned parser accepts as the final verdict.
+        return "malformed verdict object"
 
     flatten = selected.span() != (start, end)
     scores = [value for key, value in pairs if key == "score"]

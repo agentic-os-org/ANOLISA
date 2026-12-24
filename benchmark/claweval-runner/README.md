@@ -567,6 +567,12 @@ cannot stand in for a missing or invalid overall score. Literal braces
 in the judge's explanation, such as `{name}`, stay in the call log and
 no longer cause retries.
 
+Even after a normal stop, the judge must supply a complete JSON object.
+A score fragment such as `"score":1/10` or a missing outer brace can
+otherwise turn a partial score into a full pass. If the final attempt
+is malformed, grading fails and keeps the previous trace. A complete
+verdict in a Markdown code block still works.
+
 If a judge uses a completion marked `length` or `content_filter`, grading
 fails even when the partial reply contains a parseable score. The previous
 trace stays intact. A completed retry within the same evaluation can still
