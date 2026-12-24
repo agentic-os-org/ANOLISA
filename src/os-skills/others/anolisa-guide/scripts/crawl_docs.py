@@ -358,6 +358,27 @@ def _convert_guide(html: str) -> str:
             return super().convert_br(el, text, *args, **kwargs)
 
         def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            body = text.strip("\n")
+            if el.find_parent(["td", "th"]) and "\n" in body:
+                # markdownify's convert_td flattens every newline to a space.
+                # Keep each code line in its own inline span, separated by
+                # literal br tags, so the boundary survives the table row.
+                parts = []
+                for line in body.split("\n"):
+                    if not line:
+                        parts.append("")
+                    elif "```" in line:
+                        fence = "`" * (
+                            1 + max(map(len, re.findall(r"`+", line)))
+                        )
+                        parts.append(f"{fence} {line} {fence}")
+                    else:
+                        parts.append(
+                            super().convert_pre(
+                                el, line, *args, **kwargs
+                            ).strip()
+                        )
+                return "<br>".join(parts)
             if "```" not in text:
                 return super().convert_pre(el, text, *args, **kwargs)
             fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))

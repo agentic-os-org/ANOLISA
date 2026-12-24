@@ -126,6 +126,22 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         self.assertEqual(rows[0], "| Action<br>Command | Unit |")
         self.assertEqual(rows[2], "| `stop`<br>`start` | demo |")
 
+    def test_multiline_pre_in_table_cell_keeps_a_visible_line_boundary(self):
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        content = self._saved(
+            "<table><tr><th>test</th><th>use</th></tr>"
+            "<tr><td>cmd</td><td><pre>echo 1\necho 2</pre></td></tr></table>"
+        )
+        rows = [line for line in content.splitlines() if line.startswith("|")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[2], "| cmd | ``` echo 1 ```<br>``` echo 2 ``` |")
+        rendered = MarkdownIt("commonmark").enable("table").render(content)
+        self.assertIn("<td><code>echo 1</code><br><code>echo 2</code></td>", rendered)
+        self.assertNotIn("<code>echo 1 echo 2</code>", rendered)
+
     def test_prose_tables_and_long_fences_keep_their_layout(self) -> None:
         content = self._saved(
             "<p>note<br>line</p>"
@@ -134,7 +150,7 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             "<pre><code>```<br>    x<br>```</code></pre>"
         )
         self.assertIn("note  \nline", content)
-        self.assertIn("| a<br>b | ``` c d ``` |", content)
+        self.assertIn("| a<br>b | ``` c ```<br>``` d ``` |", content)
         self.assertIn("````\n```\n    x\n```\n````", content)
 
 
