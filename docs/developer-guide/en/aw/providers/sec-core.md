@@ -2,12 +2,12 @@
 
 [中文版](../../../zh/aw/providers/sec-core.md)
 
-Use this reference to build, wire, tune, and diagnose `aw-provider-sec-core` (`--transport cli` or `--transport daemon`) across code scanning, user submission checks, tool PII masking, Skill verification, and Linux session binding.
+Use this reference to build, wire, tune, and diagnose `aw-provider-sec-core` (`--transport cli` or `--transport daemon`) across code scanning, user submission checks, tool PII masking, Skill verification, session directory checks, and Linux session binding.
 For quick setup and daily usage, see [Use sec-core](../../../../user-guide/en/aw/security.md).
 
 ## Prerequisites and build
 
-Prerequisites:
+For operations that use a backend, prepare the following components.
 - Running Rust V2 `agent-sec-core` daemon reachable at `--socket` (see [sec-core guide](../../../../user-guide/en/agent-sec-core/index.md)).
 - For `--transport cli` (default), `check_skill`, or `sandbox_bash`: Rust V2 `agent-sec-cli` (`--cli`) supporting `--socket`, `--timeout-ms`, and `scan-code --code --language --mode` (legacy Python CLI is unsupported).
 
@@ -22,15 +22,61 @@ cargo build --locked -p aw-host --example host
 2. Use `../../providers/agent-sec-core/target/debug/aw-provider-sec-core` with this CLI syntax:
 
 ```text
+aw-provider-sec-core [--transport cli|daemon]
 aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABSOLUTE_PATH [--wait-for-backend]
 ```
 
 | Flag | Requirement | Behavior |
 | --- | --- | --- |
 | `--transport cli\|daemon` | Optional (default `cli`) | `daemon` talks directly to `--socket` (checking `SO_PEERCRED` UID 0, `DaemonRequest`, `TraceCarrierV1`) without spawning `agent-sec-cli`. Switch back to `cli` to roll back. |
-| `--socket ABSOLUTE_PATH` | Required | Existing V2 daemon Unix socket. |
-| `--cli ABSOLUTE_PATH` | Required for `cli`, `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` | Public `agent-sec-cli` path (omitting `--cli` in daemon mode omits `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` from `describe`). |
+| `--socket ABSOLUTE_PATH` | Required for backend operations | Absolute path to the V2 daemon Unix socket. |
+| `--cli ABSOLUTE_PATH` | Required for backend calls in `cli` mode, `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` | Public `agent-sec-cli` path (omitting `--cli` in daemon mode omits `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` from `describe`). |
 | `--wait-for-backend` | Optional | Waits for absent socket within the invoke budget during parallel startup. |
+
+## Check session directories before tool calls
+
+Use `session_dir_isolation` to check explicit paths on every `tool.before` event.
+Give each session a separate directory. Set the Host working directory to that
+directory. For this check alone, set `transport.argv` to the absolute path of
+`aw-provider-sec-core` as its only entry. The Provider needs no CLI or daemon.
+Refresh the deployment manifest and apply this [short policy](../configuration.md).
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    session_dir_isolation: enforce
+```
+
+| Policy mode | Private `session_dir.mode` | Path outside the root | Provider error |
+| --- | --- | --- | --- |
+| `enforce` | `block` | Block the call | `on_error: block` |
+| `best_effort` | `observe` | Report the path violation | `on_error: report` |
+
+The policy binds only `check_session_dir`. It needs no session lifecycle Hook.
+With `session.registry_path`, an active binding for the root instance and session
+sets the directory boundary. A Host directory outside that boundary is a violation.
+Without an active binding, the Provider uses `event.cwd` from the Host.
+The root must resolve to an existing absolute directory. Invalid roots and
+unreadable registries cause Provider errors.
+
+The check reads nested path fields, local `file:` URIs and literal shell paths,
+including executable paths and redirections. It resolves relative paths from
+the working directory, including an in-root `workdir`, `cwd` or `working_directory`.
+It follows existing symbolic links even for new files. It treats dangling links
+and home shortcuts such as `~/file` as violations. Shell device exceptions include
+`/dev/null`, `/dev/stdout`, `/dev/stderr`, `/dev/zero` and numeric `/dev/fd/` entries.
+
+From the root, compare `cat ./notes` with `cat ../other/notes`.
+Expect `session_directory_pass` and `session_directory_escape`, respectively.
+The check covers the arguments available before execution. Shell expansion,
+paths computed by programs and later filesystem changes remain outside its scope.
+Use [Bash sandboxing](../../../../user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls)
+for runtime restrictions.
+
+You can combine this check with `shell_scan` and one output masking capability.
+Keep the backend arguments for those operations. To disable the check, remove
+`session_dir_isolation` from the policy.
 
 ## Bind Linux tool sessions
 
@@ -234,6 +280,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | --- | --- |
 | `version` | Required: `1` |
 | `mode` | Required: `observe` or `block` (controls `scan_code` and `check_skill`) |
+| `session_dir.mode` | Optional. Set `observe` or `block` for `check_session_dir` independently of `mode` and `pii`. |
 | `unmapped_tool` | Optional: `error` (default -> `tool_unmapped`) or `observe` (-> `observe/tool_unmapped`) |
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
@@ -241,7 +288,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | `skill` | Optional boolean (default `false`); enables `check_skill` |
 | `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash_approval` and `sandbox_bash` |
 | `bash_sandbox_approval` | Optional boolean (default `false`); when `true`, enables `sandbox_bash_approval` and makes `sandbox_bash` consume its one-time approval. Requires `bash_sandbox`; when omitted or `false`, `sandbox_bash` runs single-step |
-| `tools` | Up to 128 normalized `event.tool.name` entries (optional if `skill`/`prompt`/`pii`/`session`/`bash_sandbox` set) |
+| `tools` | Up to 128 normalized `event.tool.name` entries (optional if `skill`/`prompt`/`pii`/`session`/`session_dir`/`bash_sandbox` set) |
 | `tools.<name>.language` | `bash` or `python` |
 | `tools.<name>.input_pointer` | JSON Pointer into `event.tool.input` resolving to a string (`""` = root, `/command`, `/items/0`) |
 
@@ -251,6 +298,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | --- | --- | --- |
 | `sandbox_bash_approval` | `tool.before` | Requires `bash_sandbox_approval: true`; `ask` when the PDP requires approval (command, directory and permission summary; returns `block` when out of scope and `block` admitted), otherwise empty effects to continue the chain |
 | `sandbox_bash` | `tool.before` | Single-step by default: evaluates once, pins one decision and returns `replace_input` for `allow`/`modify` while `step_up` fails closed. With `bash_sandbox_approval: true`, consumes the one-time approval from the confirm step and returns `replace_input` (returns `block` when out of scope and `block` admitted) |
+| `check_session_dir` | `tool.before` | Observe `session_directory_pass`. Observe or block `session_directory_escape` per `session_dir.mode`. |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`; `warn`/`deny` -> `observe/code_risk` or `block/code_risk` (runs `--mode regex`; never executes code) |
 | `check_skill` | `tool.before`, `input.submit` | `pass` -> `observe/skill_pass`; untrusted states observe or block per `mode` |
 | `observe_tool` | `tool.after` | `observe/tool_observed` (no backend call) |

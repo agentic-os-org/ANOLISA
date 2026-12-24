@@ -5,51 +5,63 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
+
+#[path = "session/isolation.rs"]
+mod isolation;
+#[path = "support/protocol.rs"]
+mod protocol;
 #[path = "support/session_dir.rs"]
 mod session_dir;
 use session_dir::SessionDir;
 
+fn runtime_request(mut request: Value, task: Option<&str>) -> aw_provider::Request {
+    let context = IdentityContext {
+        instance_id: request["event"]["agent"]["instance_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+        startup_generation: Some("generation".into()),
+        provenance: Provenance::PeerVerified,
+        task_id: task.map(str::to_owned),
+    };
+    if let Some(task) = task {
+        request["event"]["agent"]["instance_id"] = json!(task);
+    }
+    Protocol::new()
+        .unwrap()
+        .bind_runtime_invocation(request, &context)
+        .unwrap()
+}
+
 fn run(request: Value) -> Value {
-    let input = if request["method"] == "invoke" && request.get("input_digest").is_none() {
-        let protocol = Protocol::new().unwrap();
-        let bound = if request.get("identity").is_some() {
-            protocol.bind_invocation(request)
-        } else {
-            let context = IdentityContext {
-                instance_id: request["event"]["agent"]["instance_id"]
-                    .as_str()
-                    .unwrap()
-                    .into(),
-                startup_generation: Some("generation".into()),
-                provenance: Provenance::PeerVerified,
-                task_id: None,
-            };
-            protocol.bind_runtime_invocation(request, &context)
-        };
-        bound.unwrap().as_value().clone()
+    let input = if request["method"] == "invoke"
+        && request.get("identity").is_none()
+        && request.get("input_digest").is_none()
+    {
+        runtime_request(request, None).as_value().clone()
     } else {
         request
     };
-    let bytes = serde_json::to_vec(&input).unwrap();
-    let mut output = Vec::new();
-    aw_provider_sec_core::run(
-        &mut bytes.as_slice(),
-        &mut output,
+    protocol::run(
+        input,
         Path::new("/unused"),
         Path::new("/unused.sock"),
         Duration::from_secs(5),
     )
-    .unwrap();
-    serde_json::from_slice(&output).unwrap()
 }
 
 fn request(path: &Path, event: &str, id: &str) -> Value {
-    json!({"api_version":VERSION,"method":"invoke","request_id":"bind",
-        "operation":"bind_session","config_revision":"a".repeat(64),
-        "budget_ms":5000,"allowed_effects":["observe"],
-        "config":{"mode":"observe","version":1,"session":{"registry_path":path}},
-        "event":{"name":event,"agent":{"adapter":"qwenpaw","binding_id":"app","instance_id":"app-1"},
-            "session_id":id,"cwd":"/workspace","native":{}}})
+    let mut req = protocol::invocation(
+        "bind",
+        "bind_session",
+        json!({"mode":"observe","version":1,"session":{"registry_path":path}}),
+        json!({"name":event,"agent":{"adapter":"qwenpaw","binding_id":"app","instance_id":"app-1"},
+            "session_id":id,"cwd":"/workspace","native":{}}),
+    );
+    req["budget_ms"] = json!(5000);
+    req["config_revision"] = json!("a".repeat(64));
+    req["allowed_effects"] = json!(["observe"]);
+    req
 }
 
 fn contents(path: &Path) -> Value {
@@ -255,20 +267,7 @@ fn root_instance_owns_one_session_across_callback_scopes() {
     let dir = SessionDir::new();
     let path = dir.path().join("registry");
     let start = request(&path, "session.start", "one");
-    let identity = Protocol::new()
-        .unwrap()
-        .bind_runtime_invocation(
-            start.clone(),
-            &IdentityContext {
-                instance_id: "app-1".into(),
-                startup_generation: Some("generation".into()),
-                provenance: Provenance::PeerVerified,
-                task_id: None,
-            },
-        )
-        .unwrap()
-        .as_value()["identity"]
-        .clone();
+    let identity = runtime_request(start.clone(), None).as_value()["identity"].clone();
     assert_eq!(run(start)["status"], "ok");
     let scoped = |event: &str, scope: &str| {
         let mut request = request(&path, event, "one");
@@ -376,6 +375,8 @@ fn aw_cli_session_round_trip() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let step = json!({"id":"bind","provider":"security","operation":"bind_session","effects":["observe"],"on_error":"report"});
     let hooks = json!({"enabled":true,"required":true,"steps":[step]});
+    let guard = json!({"id":"guard","provider":"security","operation":"check_session_dir",
+        "effects":["observe","block"],"on_error":"block"});
     let config = json!({"apiVersion":"aw/v1alpha1","kind":"AWConfiguration",
     "metadata":{"name":"session-test"},"spec":{
         "daemon":{"startup":"external","endpoint":"auto","state_dir":state},
@@ -384,8 +385,10 @@ fn aw_cli_session_round_trip() {
         "agents":{"app":{"adapter":"sdk","argv":["/bin/true"]}},
         "providers":{"security":{"protocol":"aw-provider/v1alpha2","timeout_ms":2000,"max_output_bytes":4096,
             "transport":{"type":"stdio","location":"agent","argv":[env!("CARGO_BIN_EXE_aw-provider-sec-core"),"--transport","daemon","--socket","/unused.sock"]},
-            "config":{"mode":"observe","version":1,"session":{"registry_path":registry}}}},
-        "events":{"session.start":hooks,"session.end":hooks}
+            "config":{"mode":"observe","version":1,"session":{"registry_path":registry},
+                "session_dir":{"mode":"block"}}}},
+        "events":{"session.start":hooks,"session.end":hooks,
+            "tool.before":{"enabled":true,"required":true,"steps":[guard]}}
     }});
     fs::write(dir.path().join("aw.json"), config.to_string()).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/session_app.py");
@@ -422,18 +425,7 @@ fn notifications_publish_only_after_acknowledgement() {
     for (event, active) in [("session.start", true), ("session.end", false)] {
         let mut req = request(&registry, event, "one");
         req["config"]["session"]["notify_daemon"] = json!(true);
-        let bound = Protocol::new()
-            .unwrap()
-            .bind_runtime_invocation(
-                req,
-                &IdentityContext {
-                    instance_id: "app-1".into(),
-                    startup_generation: Some("generation".into()),
-                    provenance: Provenance::PeerVerified,
-                    task_id: None,
-                },
-            )
-            .unwrap();
+        let bound = runtime_request(req, None);
         let backend_session = bound.as_value()["identity"]["session"]["binding_generation"]
             .as_str()
             .unwrap()

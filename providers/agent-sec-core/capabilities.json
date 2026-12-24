@@ -235,6 +235,36 @@
           ]
         }
       ]
+    },
+    "session_dir_isolation": {
+      "modes": [
+        "enforce",
+        "best_effort"
+      ],
+      "tool_class": "all",
+      "mode_config": {
+        "enforce": {
+          "session_dir": {
+            "mode": "block"
+          }
+        },
+        "best_effort": {
+          "session_dir": {
+            "mode": "observe"
+          }
+        }
+      },
+      "bindings": [
+        {
+          "id": "guard-session-dir",
+          "event": "tool.before",
+          "operation": "check_session_dir",
+          "effects": [
+            "observe",
+            "block"
+          ]
+        }
+      ]
     }
   }
 }

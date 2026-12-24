@@ -2,12 +2,12 @@
 
 [English](../../../en/aw/providers/sec-core.md)
 
-本页说明如何构建、配置、调优和诊断 `aw-provider-sec-core`（支持 `--transport cli` 与 `--transport daemon`），覆盖代码扫描、用户提交检查、工具 PII 脱敏、Skill 校验与 Linux 会话线程归属。
+本页说明如何构建、配置、调优和诊断 `aw-provider-sec-core`（支持 `--transport cli` 与 `--transport daemon`），覆盖代码扫描、用户提交检查、工具 PII 脱敏、Skill 校验、会话目录检查与 Linux 会话线程归属。
 快速安装与日常使用请先看[使用 sec-core](../../../../user-guide/zh/aw/security.md)。
 
 ## 前置条件与构建
 
-前提条件：
+使用后端的操作需要以下组件。
 - 已按 [sec-core 指南](../../../../user-guide/zh/agent-sec-core/index.md)启动可访问的 Rust V2 `agent-sec-core` 守护进程（`--socket`）。
 - 使用 `--transport cli`（默认）、`check_skill` 或 `sandbox_bash` 时，需具备支持 `--socket`、`--timeout-ms` 和 `scan-code --code --language --mode` 的 Rust V2 `agent-sec-cli`（不支持旧 Python CLI）。
 
@@ -22,15 +22,54 @@ cargo build --locked -p aw-host --example host
 2. 生成的二进制位于 `../../providers/agent-sec-core/target/debug/aw-provider-sec-core`，命令格式：
 
 ```text
+aw-provider-sec-core [--transport cli|daemon]
 aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABSOLUTE_PATH [--wait-for-backend]
 ```
 
 | 参数 | 要求 | 说明 |
 | --- | --- | --- |
 | `--transport cli\|daemon` | 可选（默认 `cli`） | `daemon` 直连 `--socket`（校验 `SO_PEERCRED` UID 0、`DaemonRequest` 与 `TraceCarrierV1`），不拉起 `agent-sec-cli`；切回 `cli` 即可回退。 |
-| `--socket ABSOLUTE_PATH` | 必填 | 已有 V2 daemon Unix socket 绝对路径。 |
-| `--cli ABSOLUTE_PATH` | `cli`、`check_skill`、`sandbox_bash_approval`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill`、`sandbox_bash_approval` 与 `sandbox_bash`）。 |
+| `--socket ABSOLUTE_PATH` | 后端操作必填 | V2 daemon Unix socket 的绝对路径。 |
+| `--cli ABSOLUTE_PATH` | `cli` 模式的后端调用、`check_skill`、`sandbox_bash_approval`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill`、`sandbox_bash_approval` 与 `sandbox_bash`）。 |
 | `--wait-for-backend` | 可选 | 并行启动阶段在调用预算内等待缺失的 socket 就绪。 |
+
+## 在工具调用前检查会话目录
+
+用 `session_dir_isolation` 检查所有 `tool.before` 事件中的显式路径。
+为每个会话分配独立目录。将 Host 工作目录设为该目录。
+如果只用这项检查，在 `transport.argv` 中只填 `aw-provider-sec-core` 的绝对路径。
+这项检查无需 CLI 或守护进程。更新部署清单后，应用以下[短策略](../configuration.md)。
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    session_dir_isolation: enforce
+```
+
+| 策略模式 | 私有配置 `session_dir.mode` | 路径越界 | Provider 出错 |
+| --- | --- | --- | --- |
+| `enforce` | `block` | 阻断调用 | `on_error: block` |
+| `best_effort` | `observe` | 报告越界 | `on_error: report` |
+
+该策略仅绑定 `check_session_dir`，无需会话生命周期 Hook。
+配置 `session.registry_path` 后，Provider 以根实例和会话对应的活跃绑定目录为边界。
+Host 工作目录超出该边界时，Provider 判定越界。
+没有活跃绑定时，Provider 使用 Host 提供的 `event.cwd`。
+根目录必须是可解析且已存在的绝对目录。根目录无效或注册表无法读取时，Provider 返回错误。
+
+检查范围包括嵌套路径字段、本地 `file:` URI 和 Shell 显式路径，包括可执行文件路径和重定向目标。
+Provider 以工作目录为基准解析相对路径，也接受根目录内的 `workdir`、`cwd` 或 `working_directory`。
+即使目标文件尚未创建，Provider 也会解析已有的符号链接。悬空链接和 `~/file` 等主目录简写按越界处理。
+Shell 设备例外包括 `/dev/null`、`/dev/stdout`、`/dev/stderr`、`/dev/zero` 和 `/dev/fd/` 下的数字描述符。
+
+在根目录分别检查 `cat ./notes` 和 `cat ../other/notes`。
+预期依次返回 `session_directory_pass` 和 `session_directory_escape`。
+检查仅覆盖执行前可见的参数。Shell 展开、程序动态计算的路径和后续文件系统变化超出检查范围。
+如需运行时限制，请使用 [Bash 沙箱](../../../../user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
+
+可同时启用 `shell_scan` 和一项输出脱敏能力。保留这些操作所需的后端参数。
+要停用目录检查，从策略中删除 `session_dir_isolation`。
 
 ## 绑定 Linux 工具会话
 
@@ -213,6 +252,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | --- | --- |
 | `version` | 必填：`1` |
 | `mode` | 必填：`observe` 或 `block`（控制 `scan_code` 与 `check_skill`） |
+| `session_dir.mode` | 可选。用 `observe` 或 `block` 单独控制 `check_session_dir`，与 `mode` 和 `pii` 相互独立。 |
 | `unmapped_tool` | 可选：`error`（默认 -> `tool_unmapped`）或 `observe`（-> `observe/tool_unmapped`） |
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
@@ -220,7 +260,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `skill` | 可选布尔值（默认 `false`），启用 `check_skill` |
 | `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash_approval` 与 `sandbox_bash` |
 | `bash_sandbox_approval` | 可选布尔值（默认 `false`）；设为 `true` 时启用 `sandbox_bash_approval`，并让 `sandbox_bash` 消费其一次性批准。须同时配置 `bash_sandbox`；省略时 `sandbox_bash` 采用单步模式 |
-| `tools` | 最多 128 个规范化 `event.tool.name`（配置 `skill`/`prompt`/`pii`/`session`/`bash_sandbox` 时可省略） |
+| `tools` | 最多 128 个规范化 `event.tool.name`（配置 `skill`/`prompt`/`pii`/`session`/`session_dir`/`bash_sandbox` 时可省略） |
 | `tools.<name>.language` | `bash` 或 `python` |
 | `tools.<name>.input_pointer` | 指向 `event.tool.input` 中字符串的 JSON Pointer（`""` 表示根、`/command`、`/items/0`） |
 
@@ -230,6 +270,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | --- | --- | --- |
 | `sandbox_bash_approval` | `tool.before` | 须配置 `bash_sandbox_approval: true`；PDP 要求审批时返回 `ask`（命令、目录与权限摘要；超出范围且准入 `block` 时返回 `block`），否则返回空效果以继续链 |
 | `sandbox_bash` | `tool.before` | 默认单步模式：只求值一次并固定一个决定，`allow`/`modify` 返回 `replace_input`，`step_up` 安全失败。配置 `bash_sandbox_approval: true` 时消费 confirm 步骤的一次性批准并返回 `replace_input`（超出范围且准入 `block` 时返回 `block`） |
+| `check_session_dir` | `tool.before` | 通过时观察并返回 `session_directory_pass`。越界时返回 `session_directory_escape`，按 `session_dir.mode` 观察或阻断。 |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`；`warn`/`deny` 按 `mode` 返回 `observe/code_risk` 或 `block/code_risk`（使用 `--mode regex`，不执行代码） |
 | `check_skill` | `tool.before`、`input.submit` | `pass` -> `observe/skill_pass`；不可信状态按 `mode` 观察或阻断 |
 | `observe_tool` | `tool.after` | `observe/tool_observed`（不访问后端） |

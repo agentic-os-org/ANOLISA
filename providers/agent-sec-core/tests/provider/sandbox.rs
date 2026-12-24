@@ -52,6 +52,18 @@ fn shell_request(template: &str, adapter: &str, tool: &str, operation: &str) -> 
     request
 }
 
+fn single_request() -> Value {
+    shell_request(HERMES, "hermes", "terminal", "sandbox_bash")
+}
+
+fn confirm_request() -> Value {
+    shell_request(PI, "pi", "bash", "sandbox_bash_approval")
+}
+
+fn wrap_request() -> Value {
+    shell_request(PI, "pi", "bash", "sandbox_bash")
+}
+
 fn forwarded(directory: &support::Directory) -> Value {
     serde_json::from_slice(&std::fs::read(directory.0.join("stdin.bin")).unwrap()).unwrap()
 }
@@ -134,7 +146,7 @@ fn sandbox_single_step_prepares_original_shell_text_and_only_replaces_command() 
         let directory = support::Directory::new(json!({
             "stdout":{"verdict":verdict,"decision_id":"test-decision"}
         }));
-        let mut request = shell_request(HERMES, "hermes", "terminal", "sandbox_bash");
+        let mut request = single_request();
         let command = request["event"]["tool"]["input"]["command"]
             .as_str()
             .unwrap()
@@ -171,7 +183,7 @@ fn sandbox_single_step_denials_and_prepare_errors_stay_distinct() {
         ("defer", "shell_denied"),
     ] {
         let directory = support::Directory::new(json!({"stdout":{"verdict":verdict}}));
-        let request = shell_request(HERMES, "hermes", "terminal", "sandbox_bash");
+        let request = single_request();
         let mut unblocked = request.clone();
         unblocked["allowed_effects"] = json!(["replace_input"]);
         assert_eq!(run(unblocked, &directory.cli())["error_code"], block_reason);
@@ -184,10 +196,7 @@ fn sandbox_single_step_denials_and_prepare_errors_stay_distinct() {
     }
     let directory = support::Directory::new(json!({"stdout":{"verdict":"allow"}}));
     assert_eq!(
-        run(
-            shell_request(HERMES, "hermes", "terminal", "sandbox_bash"),
-            &directory.cli()
-        )["error_code"],
+        run(single_request(), &directory.cli())["error_code"],
         "invalid_shell_handoff"
     );
     for (exit, expected) in [
@@ -200,17 +209,14 @@ fn sandbox_single_step_denials_and_prepare_errors_stay_distinct() {
             "stderr":"private diagnostic",
             "exit":exit
         }));
-        let reply = run(
-            shell_request(HERMES, "hermes", "terminal", "sandbox_bash"),
-            &directory.cli(),
-        );
+        let reply = run(single_request(), &directory.cli());
         assert_eq!(reply["error_code"], expected);
         assert!(reply.get("effects").is_none());
         assert!(!reply.to_string().contains("private diagnostic"));
     }
     // A rejected step-up publishes a block only when that block is admitted.
     let directory = support::Directory::new(json!({"exit":77,"stderr":"private"}));
-    let mut request = shell_request(HERMES, "hermes", "terminal", "sandbox_bash");
+    let mut request = single_request();
     request["allowed_effects"] = json!(["replace_input", "block"]);
     assert_eq!(
         run(request, &directory.cli())["effects"],
@@ -225,7 +231,7 @@ fn sandbox_two_step_confirm_asks_with_the_evaluated_command_and_permissions() {
         "reason":"Security policy requires one-time approval.\nCommand: printf target",
         "requested_permissions":{"filesystem":["/tmp/work"],"network":["off"]}
     }}));
-    let request = shell_request(PI, "pi", "bash", "sandbox_bash_approval");
+    let request = confirm_request();
     let reply = run(request.clone(), &directory.cli());
     let ask = &reply["effects"][0];
     assert_eq!(ask["type"], "ask");
@@ -263,7 +269,7 @@ fn sandbox_two_step_confirm_asks_with_the_evaluated_command_and_permissions() {
 
 #[test]
 fn sandbox_confirm_preserves_a_full_unicode_prompt_and_surfaces_receipt_errors() {
-    let request = shell_request(PI, "pi", "bash", "sandbox_bash_approval");
+    let request = confirm_request();
     let reason = "🧪".repeat(4096);
     let stdout =
         json!({"verdict":"step_up","reason":reason,"requested_permissions":{"network":["off"]}})
@@ -285,7 +291,7 @@ fn sandbox_confirm_preserves_a_full_unicode_prompt_and_surfaces_receipt_errors()
 
 #[test]
 fn sandbox_confirm_rejects_incomplete_approval_displays_without_asking() {
-    let request = shell_request(PI, "pi", "bash", "sandbox_bash_approval");
+    let request = confirm_request();
     let launch = "Command: \"echo ok\"\nWorking directory: \"/work\"";
     for reply in [
         json!({"requested_permissions":{"network":["off"]}}),
@@ -314,8 +320,8 @@ fn sandbox_separates_the_call_identity_from_the_full_tool_input() {
         run(request, &directory.cli());
         forwarded(&directory)
     };
-    let confirm = send(shell_request(PI, "pi", "bash", "sandbox_bash_approval"));
-    let mut request = shell_request(PI, "pi", "bash", "sandbox_bash");
+    let confirm = send(confirm_request());
+    let mut request = wrap_request();
     request["request_id"] = json!("wrap-2");
     let wrap = send(request.clone());
     assert_eq!(wrap["invocation_id"], confirm["invocation_id"]);
@@ -344,10 +350,7 @@ fn sandbox_two_step_wrap_publishes_a_handoff_only_after_the_grant() {
         let directory = support::Directory::new(json!({
             "stdout":{"verdict":verdict,"decision_id":"test-decision"}
         }));
-        let reply = run(
-            shell_request(PI, "pi", "bash", "sandbox_bash"),
-            &directory.cli(),
-        );
+        let reply = run(wrap_request(), &directory.cli());
         let replacement = &reply["effects"][0];
         assert_eq!(replacement["type"], "replace_input");
         assert_eq!(replacement["input"]["timeout"], 45);
@@ -363,19 +366,13 @@ fn sandbox_two_step_wrap_publishes_a_handoff_only_after_the_grant() {
     for verdict in ["deny", "defer"] {
         let directory = support::Directory::new(json!({"stdout":{"verdict":verdict}}));
         assert_eq!(
-            run(
-                shell_request(PI, "pi", "bash", "sandbox_bash"),
-                &directory.cli()
-            )["effects"],
+            run(wrap_request(), &directory.cli())["effects"],
             json!([{"type":"block","reason_code":"shell_denied"}])
         );
     }
     let directory = support::Directory::new(json!({"stdout":{"verdict":"allow"}}));
     assert_eq!(
-        run(
-            shell_request(PI, "pi", "bash", "sandbox_bash"),
-            &directory.cli()
-        )["error_code"],
+        run(wrap_request(), &directory.cli())["error_code"],
         "invalid_shell_handoff"
     );
     for (response, expected) in [
@@ -390,25 +387,19 @@ fn sandbox_two_step_wrap_publishes_a_handoff_only_after_the_grant() {
     ] {
         let directory = support::Directory::new(response);
         assert_eq!(
-            run(
-                shell_request(PI, "pi", "bash", "sandbox_bash"),
-                &directory.cli()
-            )["error_code"],
+            run(wrap_request(), &directory.cli())["error_code"],
             expected
         );
     }
     let directory = support::Directory::new(json!({"exit":77,"stderr":"private"}));
     assert_eq!(
-        run(
-            shell_request(PI, "pi", "bash", "sandbox_bash"),
-            &directory.cli()
-        )["effects"],
+        run(wrap_request(), &directory.cli())["effects"],
         json!([{"type":"block","reason_code":"shell_approval_not_granted"}])
     );
     let directory = support::Directory::new(json!({
         "stdout":{"verdict":"allow","decision_id":"test-decision"}
     }));
-    let mut request = shell_request(PI, "pi", "bash", "sandbox_bash");
+    let mut request = wrap_request();
     request["event"]["tool"]["input"]["workdir"] = json!(directory.0);
     assert_eq!(
         run(request, &directory.cli())["effects"],
@@ -425,10 +416,7 @@ fn sandbox_response_preserves_bounded_unique_permission_entries() {
         "reason":"permission details",
         "requested_permissions":{"filesystem":entries,"network":["off"]}
     }}));
-    let reply = run(
-        shell_request(PI, "pi", "bash", "sandbox_bash_approval"),
-        &directory.cli(),
-    );
+    let reply = run(confirm_request(), &directory.cli());
     let returned = reply["effects"][0]["requested_permissions"]["filesystem"]
         .as_array()
         .unwrap();
@@ -448,7 +436,7 @@ fn sandbox_response_preserves_bounded_unique_permission_entries() {
             "reason":"permission details",
             "requested_permissions":{"filesystem":invalid["filesystem"],"network":["off"]}
         }}));
-        let input = encode(shell_request(PI, "pi", "bash", "sandbox_bash_approval"));
+        let input = encode(confirm_request());
         let mut output = Vec::new();
         assert!(aw_provider_sec_core::run(
             &mut Cursor::new(input),

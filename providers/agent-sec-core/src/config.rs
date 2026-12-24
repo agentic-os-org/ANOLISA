@@ -23,6 +23,13 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) bash_sandbox_approval: bool,
     pub(super) session: Option<Session>,
+    pub(super) session_dir: Option<SessionDir>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SessionDir {
+    pub(super) mode: Mode,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +131,7 @@ impl Config {
                 && config.pii.is_none()
                 && config.bash_sandbox.is_none()
                 && config.session.is_none()
+                && config.session_dir.is_none()
                 && !config.bash_sandbox_approval)
             || config.session.as_ref().is_some_and(|s| {
                 !s.registry_path.is_absolute()

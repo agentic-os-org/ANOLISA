@@ -48,53 +48,39 @@ fn daemon_only_describe_omits_check_skill_until_cli_is_supplied() {
     }))
     .unwrap();
 
-    let mut input = raw.as_slice();
-    let mut out_no_cli = Vec::new();
-    run_with_transport(
-        &mut input,
-        &mut out_no_cli,
-        Path::new(""),
-        Path::new("/tmp/nonexistent.sock"),
-        Duration::from_secs(1),
-        false,
-        Transport::Daemon,
-    )
-    .unwrap();
-    let desc_no_cli: Value = serde_json::from_slice(&out_no_cli).unwrap();
-    let ops_no_cli: Vec<&str> = desc_no_cli["operations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|op| op["name"].as_str())
-        .collect();
-    assert!(!ops_no_cli.contains(&"check_skill"));
-    assert!(ops_no_cli.contains(&"scan_code"));
-    assert!(ops_no_cli.contains(&"scan_prompt"));
-    assert!(ops_no_cli.contains(&"scan_user_input"));
-    assert!(ops_no_cli.contains(&"scan_tool_input"));
-    assert!(ops_no_cli.contains(&"scan_tool_output"));
-    assert!(ops_no_cli.contains(&"check_final_tool_output"));
+    let describe = |cli: &str| {
+        let mut out = Vec::new();
+        run_with_transport(
+            &mut raw.as_slice(),
+            &mut out,
+            Path::new(cli),
+            Path::new("/tmp/nonexistent.sock"),
+            Duration::from_secs(1),
+            false,
+            Transport::Daemon,
+        )
+        .unwrap();
+        let description: Value = serde_json::from_slice(&out).unwrap();
+        description["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op["name"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let ops_no_cli = describe("");
+    assert!(ops_no_cli.contains("check_session_dir"));
+    assert!(!ops_no_cli.contains("check_skill"));
+    assert!(ops_no_cli.contains("scan_code"));
+    assert!(ops_no_cli.contains("scan_prompt"));
+    assert!(ops_no_cli.contains("scan_user_input"));
+    assert!(ops_no_cli.contains("scan_tool_input"));
+    assert!(ops_no_cli.contains("scan_tool_output"));
+    assert!(ops_no_cli.contains("check_final_tool_output"));
 
-    let mut input2 = raw.as_slice();
-    let mut out_with_cli = Vec::new();
-    run_with_transport(
-        &mut input2,
-        &mut out_with_cli,
-        Path::new("/usr/bin/agent-sec-cli"),
-        Path::new("/tmp/nonexistent.sock"),
-        Duration::from_secs(1),
-        false,
-        Transport::Daemon,
-    )
-    .unwrap();
-    let desc_with_cli: Value = serde_json::from_slice(&out_with_cli).unwrap();
-    let ops_with_cli: Vec<&str> = desc_with_cli["operations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|op| op["name"].as_str())
-        .collect();
-    assert!(ops_with_cli.contains(&"check_skill"));
+    let ops_with_cli = describe("/usr/bin/agent-sec-cli");
+    assert!(ops_with_cli.contains("check_session_dir"));
+    assert!(ops_with_cli.contains("check_skill"));
 }
 
 #[test]
@@ -378,51 +364,36 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
         }
     });
 
-    // 1. scan_code pass & block + traceContext/compatibility
-    let pass_code = invoke_binary_daemon(&sock, &scan_code_request("echo safe", 2000));
-    assert_eq!(pass_code["status"], "ok");
-    assert_eq!(
-        pass_code["effects"],
-        json!([{"type": "observe", "reason_code": "code_pass"}])
-    );
+    for (request, effect, reason) in [
+        (scan_code_request("echo safe", 2000), "observe", "code_pass"),
+        (
+            scan_code_request("rm -rf /tmp/x", 2000),
+            "block",
+            "code_risk",
+        ),
+        (scan_prompt_request("hello", 2000), "observe", "prompt_pass"),
+        (
+            scan_prompt_request("  \n\t ", 2000),
+            "observe",
+            "prompt_pass",
+        ),
+        (scan_prompt_request("INJECT", 2000), "block", "prompt_risk"),
+        (scan_user_pii_request("public", 2000), "observe", "pii_pass"),
+        (
+            scan_user_pii_request("my SENSITIVE token", 2000),
+            "block",
+            "pii_risk",
+        ),
+    ] {
+        let reply = invoke_binary_daemon(&sock, &request);
+        assert_eq!(reply["status"], "ok");
+        assert_eq!(
+            reply["effects"],
+            json!([{"type":effect, "reason_code":reason}])
+        );
+    }
 
-    let deny_code = invoke_binary_daemon(&sock, &scan_code_request("rm -rf /tmp/x", 2000));
-    assert_eq!(deny_code["status"], "ok");
-    assert_eq!(
-        deny_code["effects"],
-        json!([{"type": "block", "reason_code": "code_risk"}])
-    );
-
-    // 2. scan_prompt pass, whitespace skip, and block
-    let pass_prompt = invoke_binary_daemon(&sock, &scan_prompt_request("hello", 2000));
-    assert_eq!(
-        pass_prompt["effects"],
-        json!([{"type": "observe", "reason_code": "prompt_pass"}])
-    );
-    let empty_prompt = invoke_binary_daemon(&sock, &scan_prompt_request("  \n\t ", 2000));
-    assert_eq!(
-        empty_prompt["effects"],
-        json!([{"type": "observe", "reason_code": "prompt_pass"}])
-    );
-    let deny_prompt = invoke_binary_daemon(&sock, &scan_prompt_request("INJECT", 2000));
-    assert_eq!(
-        deny_prompt["effects"],
-        json!([{"type": "block", "reason_code": "prompt_risk"}])
-    );
-
-    // 3. scan_user_input pass & block
-    let pass_pii = invoke_binary_daemon(&sock, &scan_user_pii_request("public", 2000));
-    assert_eq!(
-        pass_pii["effects"],
-        json!([{"type": "observe", "reason_code": "pii_pass"}])
-    );
-    let deny_pii = invoke_binary_daemon(&sock, &scan_user_pii_request("my SENSITIVE token", 2000));
-    assert_eq!(
-        deny_pii["effects"],
-        json!([{"type": "block", "reason_code": "pii_risk"}])
-    );
-
-    // 4. scan_tool_input and scan_tool_output over daemon without --cli
+    // scan_tool_input and scan_tool_output over daemon without --cli
     let deny_tool_in = invoke_binary_daemon(
         &sock,
         &scan_tool_input_pii_request("curl -H SENSITIVE", 2000),
@@ -450,7 +421,7 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     assert_eq!(deny_final["effects"][0]["type"], "block");
     assert_eq!(deny_final["effects"][0]["reason_code"], "pii_risk");
 
-    // 5. Verify traceContext.version == 1, baggage, and compatibility on scan_code call
+    // Verify traceContext.version == 1, baggage, and compatibility on scan_code call
     let calls = recorded.lock().unwrap().clone();
     assert!(!calls.is_empty());
     let first = &calls[0];
@@ -558,7 +529,7 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     assert_eq!(reply["error_code"], "daemon_transport_error");
     assert!(reply.get("effects").is_none());
 
-    // 6. Daemon error & timeout never retry and never fall back to CLI
+    // Daemon error & timeout never retry and never fall back to CLI
     *mode.lock().unwrap() = "error".to_string();
     let count_before_err = connections.load(Ordering::Relaxed);
     let err_reply = invoke_binary_daemon(&sock, &scan_code_request("echo ok", 2000));

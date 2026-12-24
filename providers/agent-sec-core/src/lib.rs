@@ -8,10 +8,15 @@ mod prompt;
 mod sandbox;
 mod scan;
 mod session;
+mod session_dir;
 mod skill;
 mod startup;
 mod tool_pii;
 mod trace_context;
+
+#[cfg(test)]
+#[path = "../tests/support/session_dir.rs"]
+mod test_session_dir;
 
 use std::cell::Cell;
 use std::io::{Read, Write};
@@ -166,7 +171,15 @@ fn dispatch(
 ) -> Result<serde_json::Map<String, Value>, &'static str> {
     let value = request.as_value();
     if value["method"] == "describe" {
+        let guard = json!({"name":"check_session_dir", "events":["tool.before"], "effects":["observe","block"]});
+        if socket.as_os_str().is_empty() {
+            return Ok(serde_json::Map::from_iter([(
+                "operations".into(),
+                json!([guard]),
+            )]));
+        }
         let mut operations = vec![
+            guard,
             json!({"name":"scan_code", "events":["tool.before"], "effects":["observe","block"]}),
             json!({"name":"observe_tool", "events":["tool.after"], "effects":["observe"]}),
             json!({"name":"scan_prompt", "events":["input.submit"], "effects":["observe","block"]}),
@@ -203,6 +216,9 @@ fn dispatch(
         return Ok(serde_json::Map::new());
     }
     remaining_budget(value, timeout, started)?;
+    if socket.as_os_str().is_empty() && value["operation"] != "check_session_dir" {
+        return Err("socket_path_required");
+    }
     let output_grace = Cell::new(Duration::from_millis(200));
     let backend_budget = || {
         if wait_for_backend {
@@ -252,6 +268,26 @@ fn dispatch(
         return Ok(fields);
     }
     let (effect, reason) = match (value["operation"].as_str(), event["name"].as_str()) {
+        (Some("check_session_dir"), Some("tool.before")) => {
+            let mode = config
+                .session_dir
+                .as_ref()
+                .ok_or("session_dir_not_configured")?
+                .mode;
+            if mode == Mode::Block && !admitted(value, "block") {
+                return Err("block_not_admitted");
+            }
+            if session_dir::escapes(value, config.session.as_ref())? {
+                let effect = if mode == Mode::Block {
+                    "block"
+                } else {
+                    "observe"
+                };
+                (effect, "session_directory_escape")
+            } else {
+                ("observe", "session_directory_pass")
+            }
+        }
         (Some("bind_session"), Some("session.start" | "session.end")) => {
             let session = config.session.as_ref().ok_or("session_not_configured")?;
             if !admitted(value, "observe") {
