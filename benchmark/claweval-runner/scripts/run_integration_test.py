@@ -286,6 +286,7 @@ def _check_batch_artifacts(
     ok = True
     results = run_dir / "batch_results.json"
     task_count = None
+    all_pass_bounds = None
     try:
         data = json.loads(results.read_text(encoding="utf-8"))
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
@@ -300,6 +301,8 @@ def _check_batch_artifacts(
                 if task_id in by_id:
                     raise ValueError(f"duplicate task {task_id}")
                 by_id[task_id] = row
+        all_pass_lower = 0
+        all_pass_upper = 0
         for task_id in task_ids:
             if task_id not in by_id:
                 raise ValueError(f"missing task {task_id}")
@@ -323,6 +326,19 @@ def _check_batch_artifacts(
                 numbers.add(number)
             if not native and numbers and len(numbers) != trials:
                 raise ValueError(f"{task_id}: incomplete trial numbering")
+            blocked = bool(by_id[task_id].get("error"))
+            definite = not blocked
+            for entry in entries:
+                if entry.get("error") or entry.get("passed") is False:
+                    blocked = True
+                    definite = False
+                elif entry.get("passed") is not True:
+                    definite = False
+            if definite:
+                all_pass_lower += 1
+            if not blocked:
+                all_pass_upper += 1
+        all_pass_bounds = (all_pass_lower, all_pass_upper + len(data) - len(by_id))
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"   ❌ {results}: {error}")
@@ -339,6 +355,10 @@ def _check_batch_artifacts(
             raise ValueError(f"{key} must be a nonnegative task count")
         if task_count is not None and passed > task_count:
             raise ValueError(f"{key} exceeds the {task_count} recorded tasks")
+        if all_pass_bounds is not None and not (
+            all_pass_bounds[0] <= passed <= all_pass_bounds[1]
+        ):
+            raise ValueError(f"{key} disagrees with the recorded trial results")
         print(f"   ✅ {summary.name}: {key}")
     except (OSError, ValueError) as error:
         print(f"   ❌ {summary}: {error}")

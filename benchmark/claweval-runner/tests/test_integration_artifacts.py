@@ -379,3 +379,37 @@ def test_integration_preserves_explicit_and_default_selection(
     with pytest.raises(SystemExit):
         integration.main()
     assert selected == [f"T{i:03d}" for i in expected]
+
+
+@pytest.mark.parametrize(
+    ("results", "summary", "native", "exit_code"),
+    [
+        ([{"task_id": "T001", "trials": [{"passed": True}, {"passed": False}]}],
+         {"pass_hat_2": 1}, False, 1),
+        ([{"task_id": "T001", "trials": [{"passed": True}, {"passed": False}]}],
+         {"pass_hat_2": 0}, False, 0),
+        ([{"task_id": "T001", "trials": [{"passed": True}, {"passed": True}]}],
+         {"pass_hat_2": 1}, False, 0),
+        ([{"task_id": "T001", "trials": [{}, {}]}],
+         {"pass_hat_2": 1}, False, 0),
+        ([{"task_id": "T001", "trials": [{"passed": True, "error": "timeout"}, {"passed": True}]}],
+         {"pass_hat_2": 1}, False, 1),
+        ([{"task_id": "T001", "trials": [{"passed": True, "error": "timeout"}, {"passed": True}]}],
+         {"pass_hat_2": 0}, False, 0),
+        ([{"task_id": "T001", "trials": [{}], "error": "timeout"}],
+         {"pass_hat_1": 1}, False, 1),
+        ([{"task_id": "T001", "trials": [{"passed": False}]},
+          {"task_id": "T001_extra", "trials": [{}]}],
+         {"pass_hat_1": 1}, True, 0),
+    ],
+)
+def test_integration_bounds_pass_hat_by_recorded_trials(
+    tmp_path, monkeypatch, results, summary, native, exit_code
+):
+    def produce(command):
+        _write_batch(tmp_path / "traces" / "run", results, summary)
+
+    mode = "native" if native else "ce-runner"
+    assert _run_cli(tmp_path, monkeypatch, mode, produce, trials=2 if len(
+        results[0]["trials"]
+    ) == 2 else 1) == exit_code
