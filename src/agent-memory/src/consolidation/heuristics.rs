@@ -268,27 +268,23 @@ fn extract_search_query(path: &str) -> Option<String> {
 }
 
 // ── Rule 3: Change ──────────────────────────────────────────────
-// Trigger: ≥2 mem_edit on the same file, or mem_edit followed by mem_read.
+// Trigger: ≥2 successful edits, or a successful edit and immediate reread.
 // Extracts: "Agent made N edits to <file>"
 
 fn rule_change(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<ConsolidatedFact> {
     let mut edit_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut verified_paths = std::collections::BTreeSet::new();
 
-    for e in entries {
-        if e.tool == "mem_edit" && e.ok && !e.path.is_empty() {
-            *edit_counts.entry(e.path.clone()).or_default() += 1;
+    for (index, edit) in entries.iter().enumerate() {
+        if edit.tool != "mem_edit" || !edit.ok || edit.path.is_empty() {
+            continue;
         }
-    }
-
-    // Detect edit-then-read pattern (verification).
-    for window in entries.windows(2) {
-        if window[0].tool == "mem_edit"
-            && window[1].tool == "mem_read"
-            && !window[0].path.is_empty()
-            && window[0].path == window[1].path
+        *edit_counts.entry(edit.path.clone()).or_default() += 1;
+        if entries
+            .get(index + 1)
+            .is_some_and(|read| read.ok && read.tool == "mem_read" && read.path == edit.path)
         {
-            verified_paths.insert(window[0].path.clone());
+            verified_paths.insert(edit.path.clone());
         }
     }
 
@@ -296,7 +292,8 @@ fn rule_change(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Consolidate
 
     // Emit verified edit facts (higher confidence).
     for path in &verified_paths {
-        let count = edit_counts.get(path).copied().unwrap_or(1);
+        // Only counted edits can enter verified_paths.
+        let count = edit_counts[path];
         let title = format!("修改并验证: {path}");
         let content = format!(
             "Agent 对 {} 进行了 {count} 次编辑，并回读验证了修改结果。",
@@ -738,6 +735,19 @@ mod tests {
         assert_eq!(facts.len(), 1);
         assert!(facts[0].title.contains("验证"));
         assert!(facts[0].confidence >= 0.85);
+    }
+
+    #[test]
+    fn rule3_failed_read_does_not_verify_successful_edits() {
+        let entries = [
+            make_entry("mem_edit", "a.md", true, None),
+            make_entry("mem_edit", "a.md", true, None),
+            make_entry("mem_read", "a.md", false, Some("read failed")),
+        ];
+        assert!(rule_change(&entries[1..], "sid").is_empty());
+        let facts = rule_change(&entries, "sid");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].title, "对 a.md 进行了 2 次编辑");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use agent_memory::audit::diff_audit_path;
 use agent_memory::consolidation::episode::EpisodeOutcome;
 use agent_memory::consolidation::{OwnedAuditEntry, extract_episodes};
+use agent_memory::tools::session_context::memory_session_context;
 use agent_memory::{config::AppConfig, service::MemoryService, tools::grep::GrepOptions};
 
 fn setup_service() -> (tempfile::TempDir, MemoryService) {
@@ -98,6 +99,31 @@ fn failed_edit_remains_partial_after_successful_reread_and_consolidation() {
             .contains("4 steps, partial")
     );
     assert_eq!(episode["confidence"], 0.7);
+    assert!(!facts.iter().any(|fact| fact["category"] == "change"));
+    let context = memory_session_context(&svc, None).unwrap();
+    assert!(!context.contains("修改并验证: notes/config.md"));
+}
+
+#[test]
+fn successful_edit_and_reread_still_persist_a_verified_change() {
+    let (_tmp, svc) = setup_service();
+    let path = "notes/config.md";
+    svc.write(path, "timeout=30", false).unwrap();
+    svc.read(path).unwrap();
+    svc.edit(path, "timeout=30", "timeout=60").unwrap();
+    assert_eq!(svc.read(path).unwrap(), "timeout=60");
+    assert!(svc.consolidate() > 0);
+
+    let persisted = std::fs::read_to_string(svc.mount.root.join("facts/facts.jsonl")).unwrap();
+    let change = persisted
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|fact| fact["category"] == "change")
+        .unwrap();
+    assert_eq!(change["confidence"], 0.85);
+    assert!(change["content"].as_str().unwrap().contains("1 次编辑"));
+    let context = memory_session_context(&svc, None).unwrap();
+    assert!(context.contains("修改并验证: notes/config.md"));
 }
 
 #[test]
