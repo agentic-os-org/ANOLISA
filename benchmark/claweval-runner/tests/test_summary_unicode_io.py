@@ -83,7 +83,8 @@ def test_raw_utf8_batch_is_decoded_as_utf8(tmp_path: Path) -> None:
     assert list(csv.reader(io.StringIO(result.stdout.decode("utf-8"))))[1][1] == TITLE
 
 
-def test_raw_utf8_reports_retain_failure_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_raw_utf8_reports_retain_failure_text(tmp_path: Path, encoding: str) -> None:
     source = batch_file(tmp_path / "input.json", title="ASCII control")
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -100,7 +101,7 @@ def test_raw_utf8_reports_retain_failure_text(tmp_path: Path) -> None:
             },
             ensure_ascii=False,
         ),
-        encoding="utf-8",
+        encoding=encoding,
     )
     original = report.read_bytes()
     result = run_summary(

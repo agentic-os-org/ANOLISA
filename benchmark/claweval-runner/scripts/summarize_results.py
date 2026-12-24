@@ -116,7 +116,7 @@ def resolve_input(args) -> Path:
 
 
 def load_data(path):
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         return json.load(f, object_pairs_hook=unique_batch_fields)
 
 
@@ -136,7 +136,7 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
         return reports
     for rp in rd.glob("*.json"):
         try:
-            with open(rp, encoding="utf-8") as f:
+            with open(rp, encoding="utf-8-sig") as f:
                 report = json.load(f)
             if not isinstance(report, dict):
                 continue

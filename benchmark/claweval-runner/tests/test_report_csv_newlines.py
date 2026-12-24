@@ -131,6 +131,21 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assert_csv_records(output)
         self.assertEqual(pipe.stdout, output.read_bytes())
 
+    def test_bom_batch_keeps_interior_bom_and_matches_plain_export(self) -> None:
+        batch = self.input_file.read_text(encoding="utf-8").replace("Email", "E\ufeffmail")
+        self.input_file.write_bytes(batch.encode("utf-8-sig"))
+        summary = self.run_cli(
+            "summarize_results.py", "--input", str(self.input_file), "--format", "csv"
+        )
+        self.assertIn("E\ufeffmail".encode(), summary.stdout)
+        self.run_cached_analyze()
+        cached_summary = self.run_cli(
+            "summarize_results.py", "--input", str(self.input_file),
+            "--format", "csv", "--report-dir", str(self.run_output / "reports"),
+        )
+        self.assertEqual((self.run_output / "summary.csv").read_bytes(), cached_summary.stdout)
+        self.assertEqual(self.input_file.read_bytes(), batch.encode("utf-8-sig"))
+
     def run_cached_analyze(self) -> subprocess.CompletedProcess[bytes]:
         report_dir = self.run_output / "reports"
         report_dir.mkdir(parents=True)
