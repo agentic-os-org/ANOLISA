@@ -9,15 +9,13 @@ from contextvars import ContextVar, copy_context
 from unittest.mock import AsyncMock
 
 from aw_sdk.profile_source import ProfileSource
-from test_profile_eval import capability, document
-from test_profile_source import CONTINUE, ProfileFixture, tool_target
+from profile_fixture import CONTINUE, MODULE, ProfileFixture, document, target
 
 
 class ProfileCleanupTests(ProfileFixture):
     async def activate_stream(self, stream):
         self.module.stream = stream
-        spec = tool_target("stream", call="sync_iter")
-        spec.update(hooks={"session.start": capability()}, fields={})
+        spec = target(MODULE, "stream", call="sync_iter")
         profile = ProfileSource.probe(document(spec))
         self.addAsyncCleanup(profile.teardown)
         profile.install()

@@ -6,22 +6,21 @@ import unittest
 from types import SimpleNamespace
 
 from aw_sdk import Admission, AwError
-import test_client
+from service_fixture import ServiceCase
 
 
-class AdmissionTests(unittest.IsolatedAsyncioTestCase):
+class AdmissionTests(ServiceCase):
     async def asyncSetUp(self) -> None:
-        self.fixture = test_client.Lifecycle()
-        await self.fixture.asyncSetUp()
-        config = json.loads(self.fixture.config.read_text())
+        await super().asyncSetUp()
+        config = json.loads(self.config.read_text())
         config["spec"]["agents"]["app"]["adapter"] = "sdk"
         config["spec"]["events"]["input.submit"] = {
             "enabled": True,
             "required": False,
             "steps": [],
         }
-        self.fixture.config.write_text(json.dumps(config))
-        self.client = self.fixture.instance(
+        self.config.write_text(json.dumps(config))
+        self.client = self.new_instance(
             capabilities={
                 "adapter": "sdk",
                 "version": "aw-hook-source/v1",
@@ -34,11 +33,8 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.gates = []
 
     async def asyncTearDown(self) -> None:
-        try:
-            for gate in self.gates:
-                await gate.close()
-        finally:
-            await self.fixture.asyncTearDown()
+        for gate in self.gates:
+            await gate.close()
 
     def gate(self, events: list[str], **options: object) -> Admission:
         gate = Admission(self.client, events=events, **options)
@@ -46,14 +42,14 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         return gate
 
     async def test_attachment_waits_once_and_recovers_on_a_new_task(self) -> None:
-        self.client = self.fixture.instance(availability="required", capabilities=self.client.capabilities)
+        self.client = self.new_instance(availability="required", capabilities=self.client.capabilities)
         with self.assertRaises(TimeoutError):
             await self.gate(["input.submit"], timeout_ms=100).prepare_attached()
         offline = self.gate(["input.submit"])
         with self.assertRaisesRegex(AwError, "attachment_pending"):
             await asyncio.wait_for(offline.prepare_attached(), 1)
         self.assertIsNone(offline.task)
-        await self.fixture.start()
+        await self.start()
         await self.client.connect()
         with self.assertRaisesRegex(AwError, "admission_closed"):
             await offline.prepare_attached()
@@ -69,7 +65,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(first.done())
             self.assertFalse(second.done())
             self.assertFalse(self.client.tasks)
-            await self.fixture.start()
+            await self.start()
             await self.client.connect()
             await asyncio.gather(first, second)
             self.assertEqual(len(self.client.tasks), 1)
@@ -100,7 +96,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(input_gate.fallback)
 
     async def test_required_timeout_and_explicit_errors_never_fall_back(self) -> None:
-        self.client = self.fixture.instance(
+        self.client = self.new_instance(
             availability="required", capabilities=self.client.capabilities
         )
         gate = self.gate(["tool.after"], timeout_ms=100)
@@ -135,7 +131,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             await installed.wait()
             return True
 
-        await self.fixture.start()
+        await self.start()
         await self.client.connect()
         gate = self.gate(["tool.before"], install=install)
         preparing = asyncio.create_task(gate.prepare())
@@ -170,7 +166,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.client.tasks)
 
     async def test_task_install_failure_releases_the_unacknowledged_scope(self) -> None:
-        await self.fixture.start()
+        await self.start()
         await self.client.connect()
         gate = self.gate(["tool.before"], install=lambda _: False)
         with self.assertRaisesRegex(AwError, "ready_not_confirmed"):

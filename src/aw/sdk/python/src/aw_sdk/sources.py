@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
 from aw_sdk._execution_context import ExecutionContext, current_execution_context
@@ -43,7 +43,7 @@ from aw_sdk._source_profile import (
     source_presenter,
     tool_sources,
 )
-from aw_sdk.admission import Admission
+from aw_sdk.admission import Admission, _check_attach_timeout
 from aw_sdk.client import _UNSET, Instance, Task
 from aw_sdk.transport import AwError
 
@@ -191,9 +191,8 @@ class SourceSession:
             decision = await self._emit_admitted_lifecycle(
                 event, resolved_session, **fields
             )
-            if decision["decision"] == "block":
-                return decision
-            self._require_open()
+            if decision["decision"] != "block":
+                self._require_open()
             return decision
 
         return await self._run_admitted_call(emit)
@@ -407,11 +406,7 @@ class SourceSession:
                         self._require_open()
                         yield item
                 finally:
-                    try:
-                        await stream.close()
-                    finally:
-                        if stream.closing is not None and stream.closing.done():
-                            self._active_streams.discard(stream)
+                    await stream.release(self._active_streams)
 
             setattr(wrapped_stream, _INSTRUMENTED_ATTR, True)
             return wrapped_stream
@@ -473,26 +468,17 @@ class SourceSession:
             raise AwError("sdk_tool_sources_unsupported")
         patched: list[tuple[Any, str, str, Any, Any]] = []
         try:
-            for attr, opts in input_spec.items():
-                patched.append(
-                    patch_method(
-                        target,
-                        attr,
-                        self.wrap_input,
-                        {"snapshot_arg": snapshot_arg, **opts},
-                        _INSTRUMENTED_ATTR,
+            for specs, factory, tool in (
+                (input_spec, self.wrap_input, False),
+                (tool_spec, self.wrap_tool, True),
+            ):
+                for attr, opts in specs.items():
+                    defaults = {"snapshot_arg": snapshot_arg}
+                    if tool:
+                        defaults["name"] = attr
+                    patched.append(
+                        patch_method(target, attr, factory, {**defaults, **opts}, _INSTRUMENTED_ATTR)
                     )
-                )
-            for attr, opts in tool_spec.items():
-                patched.append(
-                    patch_method(
-                        target,
-                        attr,
-                        self.wrap_tool,
-                        {"name": attr, "snapshot_arg": snapshot_arg, **opts},
-                        _INSTRUMENTED_ATTR,
-                    )
-                )
         except BaseException:
             Instrumentation(patched).restore()
             raise
@@ -503,8 +489,7 @@ class SourceSession:
     async def close(self, *, timeout_ms: int | None = None) -> None:
         """Drain admitted work, restore patches and release the Task."""
         budget_ms = self.admission.timeout_ms if timeout_ms is None else timeout_ms
-        if type(budget_ms) is not int or not 100 <= budget_ms <= 60000:
-            raise AwError("invalid_attach_timeout")
+        _check_attach_timeout(budget_ms)
         self.closed = True
         if self._closing is None:
             self._closing = asyncio.create_task(self._drain())
@@ -655,10 +640,8 @@ class LanguageSource:
         self, *, close_instance: bool | None = None, timeout_ms: int | None = None
     ) -> None:
         """Close active sessions and optionally close the underlying Instance."""
-        if timeout_ms is not None and (
-            type(timeout_ms) is not int or not 100 <= timeout_ms <= 60000
-        ):
-            raise AwError("invalid_attach_timeout")
+        if timeout_ms is not None:
+            _check_attach_timeout(timeout_ms)
         self._closed = True
         errors: list[BaseException] = []
         active = list(self._sessions)

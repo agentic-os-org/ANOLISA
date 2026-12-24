@@ -14,7 +14,7 @@ from unittest.mock import patch
 from aw_sdk import AwError
 from aw_sdk.sources import LanguageSource, SourceDenied, current_execution_context
 from source_fixture import read_provider_log
-from test_source_mutation import PROVIDER_SCRIPT, start_aw_service, stop_service
+from service_fixture import PROVIDER_SCRIPT, mutation_service
 
 
 ENTRY_PROVIDER = PROVIDER_SCRIPT + r"""
@@ -29,9 +29,7 @@ class ToolOwnerServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_cold_session_tool_inputs_and_ids(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aw-entry-", dir="/tmp") as tmp:
             root = Path(tmp)
-            with patch("test_source_mutation.PROVIDER_SCRIPT", ENTRY_PROVIDER):
-                service, endpoint, _ = start_aw_service(root)
-            try:
+            async with mutation_service(root, provider_script=ENTRY_PROVIDER) as (endpoint, _):
                 config = json.loads((root / "aw.json").read_text())
                 events = config["spec"]["events"]
                 events["tool.before"]["match"] = {"tools": ["native:sdk:run"]}
@@ -73,8 +71,6 @@ class ToolOwnerServiceTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(selected.code, "source_input_snapshot_required")
                         self.assertIs(other, id_error)
                         self.assertEqual(after.code, "source_invalid_payload")
-            finally:
-                stop_service(service)
 
     async def check_entry(self, source: LanguageSource, log: Path, mode: str) -> None:
         start = len(read_provider_log(log))
@@ -110,8 +106,7 @@ class ToolOwnerServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_unselected_tool_inputs_and_ids(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aw-skip-", dir="/tmp") as tmp:
             root = Path(tmp)
-            service, endpoint, log = start_aw_service(root)
-            try:
+            async with mutation_service(root) as (endpoint, log):
                 config = json.loads((root / "aw.json").read_text())
                 for phase in ("tool.before", "tool.after"):
                     config["spec"]["events"][phase]["match"] = {"tools": ["native:sdk:run"]}
@@ -124,8 +119,6 @@ class ToolOwnerServiceTests(unittest.IsolatedAsyncioTestCase):
                             with self.subTest(warm=warm, mode=mode):
                                 await self.check_unselected(source, warm, mode)
                 self.assertEqual(read_provider_log(log), [])
-            finally:
-                stop_service(service)
 
     async def check_unselected(self, source: LanguageSource, warm: bool, mode: str) -> None:
         async with source.session() as session:
@@ -171,11 +164,8 @@ class ToolOwnerServiceTests(unittest.IsolatedAsyncioTestCase):
         for can_rewrite in (True, False):
             with self.subTest(can_rewrite=can_rewrite):
                 with tempfile.TemporaryDirectory(prefix="aw-tools-", dir="/tmp") as tmp:
-                    service, endpoint, log = start_aw_service(Path(tmp))
-                    try:
+                    async with mutation_service(Path(tmp)) as (endpoint, log):
                         await self.check_callbacks(endpoint, log, can_rewrite)
-                    finally:
-                        stop_service(service)
 
     async def check_callbacks(self, endpoint: Path, log: Path, can_rewrite: bool) -> None:
         effects = ["observe", "block"] + (["replace_input"] if can_rewrite else [])

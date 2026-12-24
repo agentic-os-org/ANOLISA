@@ -17,8 +17,9 @@ import aw_sdk
 from aw_sdk import AwError
 from aw_sdk.deployment import SDK_PROFILE
 from aw_sdk.profile_source import ProfileSource
-from test_profile_eval import capability, document, field, target
-from test_profile_source import CONTINUE, ProfileFixture, tool_target
+from profile_fixture import (
+    CONTINUE, ProfileFixture, capability, document, field, target, tool_target,
+)
 
 
 class RequestOutcomeTests(ProfileFixture):
@@ -208,7 +209,7 @@ class PreloadOutcomeTests(unittest.TestCase):
             from unittest.mock import AsyncMock
             from aw_sdk.profile_source import ProfileSource
             from source_fixture import fake_source
-            from test_profile_eval import document, target
+            from profile_fixture import document, target
 
             async def main():
                 profile = ProfileSource.for_deployment(

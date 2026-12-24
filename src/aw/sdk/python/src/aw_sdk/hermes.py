@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from aw_sdk.admission import _check_attach_timeout
 from aw_sdk.transport import AwError
 
 
@@ -11,8 +12,7 @@ def listen(runner, *, config_file: str, descriptor_file: str, target: str | None
     from hermes_cli.plugins import discover_plugins, get_plugin_manager
     from hermes_constants import get_hermes_home
 
-    if type(attach_timeout_ms) is not int or not 100 <= attach_timeout_ms <= 60000:
-        raise AwError("invalid_attach_timeout")
+    _check_attach_timeout(attach_timeout_ms)
     discover_plugins()
     manager = get_plugin_manager()
     expected = (Path(get_hermes_home()) / "plugins" / "aw-native-hooks").resolve()

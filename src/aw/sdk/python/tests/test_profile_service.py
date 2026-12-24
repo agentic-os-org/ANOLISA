@@ -20,23 +20,10 @@ from aw_sdk._profile_bootstrap import bootstrap_profile
 from aw_sdk.profile_source import ProfileSource
 from aw_sdk.sources import SourceDenied, SourceResultWithheld
 from aw_sdk.transport import rpc
-from test_profile_eval import capability, document, field, target
-from test_profile_source import MODULE, load_module, tool_target
-from test_source_mutation import start_aw_service, stop_service
-
-
-def submit_target() -> dict:
-    return target(
-        MODULE,
-        "prompt",
-        call="async",
-        hooks={"input.submit": capability("block", actions=("block",), mode="control")},
-        fields={
-            "prompt": field("arg.0"),
-            "session_id": field("arg.1"),
-            "turn_id": field("arg.2"),
-        },
-    )
+from profile_fixture import (
+    MODULE, capability, document, field, load_module, submit_target, target, tool_target,
+)
+from service_fixture import start_aw_service, stop_service
 
 
 @unittest.skipUnless("AW_TEST_BINARY" in os.environ, "requires AW_TEST_BINARY")
@@ -83,8 +70,8 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
             tempfile.TemporaryDirectory(dir="/tmp") as tmp,
             patch("aw_sdk.profile_source.version", return_value="1.4"),
         ):
-            service, endpoint, _ = await asyncio.to_thread(
-                start_aw_service, Path(tmp), approvals=True, logical_rewrite=True
+            service, endpoint, _ = await start_aw_service(
+                Path(tmp), approvals=True, logical_rewrite=True
             )
             try:
                 profile = ProfileSource.probe(
@@ -132,7 +119,7 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                 tempfile.TemporaryDirectory(prefix="awprofile-", dir="/tmp") as tmp,
             ):
                 root = Path(tmp)
-                service, endpoint, _ = await asyncio.to_thread(start_aw_service, root)
+                service, endpoint, _ = await start_aw_service(root)
                 config = root / "aw.json"
                 descriptor = root / "deployment.json"
                 descriptor.write_text(
@@ -242,7 +229,7 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
 
         module.run, module.prompt = run, prompt
         with tempfile.TemporaryDirectory(prefix="awprofile-", dir="/tmp") as tmp:
-            service, endpoint, _ = await asyncio.to_thread(start_aw_service, Path(tmp))
+            service, endpoint, _ = await start_aw_service(Path(tmp))
             try:
                 with patch("aw_sdk.profile_source.version", return_value="1.5.2"):
                     profile = ProfileSource.probe(
@@ -321,7 +308,7 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
         stream_target = submit_target()
         stream_target["call"] = "async_iter"
         with tempfile.TemporaryDirectory(prefix="awprofile-", dir="/tmp") as tmp:
-            service, endpoint, _ = await asyncio.to_thread(start_aw_service, Path(tmp))
+            service, endpoint, _ = await start_aw_service(Path(tmp))
             try:
                 with patch("aw_sdk.profile_source.version", return_value="1.5.2"):
                     profile = ProfileSource.probe(

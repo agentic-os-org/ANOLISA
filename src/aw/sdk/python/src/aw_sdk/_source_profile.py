@@ -8,7 +8,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
-from aw_sdk._source_helpers import is_plain_json, snapshot_tool_input, validate_identity
+from aw_sdk._source_helpers import (
+    is_plain_json, matches_tool, snapshot_tool_input, validate_identity,
+)
 from aw_sdk.transport import AwError
 
 if TYPE_CHECKING:
@@ -100,13 +102,17 @@ def source_capabilities(
         declared["tool.before"].append("replace_input")
     if replace_result:
         declared["tool.after"].append("replace_result")
+    return _capabilities(declared, withhold_result)
+
+
+def _capabilities(events: dict[str, list[str]], withhold: bool) -> dict[str, Any]:
     caps: dict[str, Any] = {
         "adapter": "sdk",
         "version": SOURCE_PROTOCOL,
         "entrypoint": "application",
-        "events": declared,
+        "events": events,
     }
-    if withhold_result:
+    if withhold:
         caps["failure_actions"] = {"tool.after": ["withhold_result"]}
     return caps
 
@@ -253,29 +259,30 @@ def confirm_source_routes(capabilities: Mapping[str, Any], routes: Mapping[str, 
 
 def profile_capabilities(hooks: dict, on_approval_requested: Callable | None) -> dict:
     """Project verified profile effects onto the installed presentation surface."""
-    capabilities: dict[str, Any] = {
-        "adapter": "sdk",
-        "version": SOURCE_PROTOCOL,
-        "entrypoint": "application",
-        "events": {
-            event: [
-                effect
-                for effect in cap["effects"]
-                if effect != "ask" or on_approval_requested
-            ]
-            for event, cap in hooks.items()
-        },
+    events = {
+        event: [effect for effect in cap["effects"] if effect != "ask" or on_approval_requested]
+        for event, cap in hooks.items()
     }
-    if (
-        "permission.request" in hooks
-        and "ask" not in capabilities["events"]["permission.request"]
-    ):
+    if "permission.request" in hooks and "ask" not in events["permission.request"]:
         raise AwError("approval_presenter_required")
-    if "withhold_result" in hooks.get("tool.after", {}).get(
-        "failure_actions", ()
-    ):
-        capabilities["failure_actions"] = {"tool.after": ["withhold_result"]}
-    return capabilities
+    actions = hooks.get("tool.after", {}).get("failure_actions", ())
+    return _capabilities(events, "withhold_result" in actions)
+
+
+def confirm_profile_routes(capabilities: dict, hooks: dict, routes: dict) -> bool:
+    # The reserved observation step has no configured provider failure action.
+    return confirm_source_routes(capabilities, routes) and all(
+        (
+            route.get("step") == "$aw.permission"
+            and "ask" in capabilities["events"].get("permission.request", ())
+        )
+        or (
+            route.get("step") == "$aw.observe" and route.get("on_error") == "report"
+        )
+        or route.get("on_error", "report")
+        in hooks[route["event"]]["failure_actions"]
+        for route in routes["hooks"]
+    )
 
 
 def check_source_capabilities(capabilities: dict, declared: dict) -> None:
@@ -333,6 +340,41 @@ def approval_snapshot(
             raise AwError("approval_snapshot_changed")
 
     return check_snapshot
+
+
+def prepare_semantic_emission(
+    capabilities: Mapping[str, Any],
+    routes: Mapping[str, Any],
+    tool_owners: Mapping[str, str] | None,
+    cwd: str | None,
+    event: str,
+    payload: dict,
+    verify_native: Callable | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], Any, Callable[[], None] | None] | dict[str, Any]:
+    """Validate capabilities, tool ownership and snapshot before Task dispatches hooks."""
+    if capabilities.get("adapter") != "sdk":
+        raise AwError("semantic_profile_required")
+    if event not in capabilities["events"]:
+        raise AwError("semantic_event_unavailable")
+    if (
+        tool_owners and event in tool_owners
+        and payload.get("aw_tool_source") != tool_owners[event]
+    ):
+        raise AwError("sdk_tool_source_mismatch")
+    native = {**deepcopy(payload), "api_version": SOURCE_PROTOCOL, "event": event}
+    interactive = routes.get("events", {}).get(event, {}).get("approval_timeout_ms")
+    if event == "permission.request" and not interactive:
+        raise AwError("approval_unavailable")
+    hooks = [hook for hook in routes["hooks"] if hook["event"] == event]
+    if event == "permission.request" and not any(
+        matches_tool(h.get("event_tools", ["*"]), native["name"], native.get("native_name"))
+        for h in hooks
+    ):
+        return {"decision": "continue", "coverage": "not_configured"}
+    check_snapshot = (
+        approval_snapshot(native, payload, cwd, verify_native) if interactive else None
+    )
+    return native, hooks, interactive, check_snapshot
 
 
 def skipped_tool_decision(session: SourceSession, event: str, source: str | None) -> dict[str, str]:

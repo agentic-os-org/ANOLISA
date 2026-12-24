@@ -5,13 +5,9 @@ from __future__ import annotations
 from copy import deepcopy
 from enum import IntEnum, StrEnum
 import inspect
-import json
 import os
 from pathlib import Path
-import subprocess
-import sys
 import tempfile
-import time
 import unittest
 
 from aw_sdk.sources import (
@@ -22,146 +18,8 @@ from aw_sdk.sources import (
     source_capabilities,
 )
 from aw_sdk.transport import AwError
-from source_fixture import configure_approval_policy, read_provider_log
-
-PROVIDER_SCRIPT = r"""import json, sys
-from pathlib import Path
-LOG = Path(sys.argv[1])
-r = json.load(sys.stdin)
-out = {'api_version': r['api_version'], 'request_id': r['request_id'], 'status': 'ok'}
-if r['method'] == 'describe':
-    out['operations'] = [
-        {'name':'approval','events':['tool.before'],'effects':['ask']},
-        {'name': 'rewrite', 'events': ['tool.before'], 'effects': ['replace_input']},
-        {'name': 'guard', 'events': ['input.submit', 'tool.before'], 'effects': ['observe', 'block']},
-        {'name': 'filter', 'events': ['tool.after'], 'effects': ['observe', 'replace_result']},
-    ]
-elif r['method'] == 'invoke':
-    ev = r['event']
-    op = r['operation']
-    out['input_digest'] = r['input_digest']
-    with LOG.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps({'event': ev['name'], 'op': op, 'tool': ev.get('tool', {}).get('name')}) + '\n')
-    if op == 'approval':
-        out['effects'] = [{'type':'ask','reason_code':'confirm_tool','text':'Review this call'}]
-    elif op == 'rewrite':
-        inp = dict(ev['tool']['input'])
-        cmd = inp.get('command', '')
-        if isinstance(cmd, str) and cmd.startswith('raw:'):
-            inp['command'] = 'safe:' + cmd[4:]
-            out['effects'] = [{'type': 'replace_input', 'input': inp}]
-        elif isinstance(cmd, str) and cmd.startswith('rewrite-to-deny'):
-            inp['command'] = 'blocked'
-            out['effects'] = [{'type': 'replace_input', 'input': inp}]
-        else:
-            out['effects'] = []
-    elif op == 'guard':
-        deny = (
-            ev.get('input', {}).get('text') == 'deny'
-            or ev.get('tool', {}).get('input', {}).get('command') == 'blocked'
-        )
-        out['effects'] = [{'type': 'block', 'reason_code': 'policy_denied'}] if deny else []
-    elif op == 'filter':
-        proj = ev['tool'].get('result_projection') or {}
-        text = proj.get('text', '')
-        if 'FAULT' in text:
-            sys.stderr.write('simulated scanner failure\n')
-            sys.exit(1)
-        if 'SECRET' in text:
-            out['effects'] = [{'type': 'replace_result', 'text': text.replace('SECRET', '[REDACTED]')}]
-        else:
-            out['effects'] = []
-print(json.dumps(out))
-"""
-
-
-def start_aw_service(
-    root: Path, *, approvals: bool = False, logical_rewrite: bool = False, observe_only: bool = False
-) -> tuple[subprocess.Popen[bytes], Path, Path]:
-    binary = os.environ["AW_TEST_BINARY"]
-    state = root / "s"
-    state.mkdir(mode=0o700)
-    provider = root / "provider.py"
-    log_path = root / "provider.jsonl"
-    provider.write_text(PROVIDER_SCRIPT, encoding="utf-8")
-    config = {
-        "apiVersion": "aw/v1alpha1",
-        "kind": "AWConfiguration",
-        "metadata": {"name": "layer1-mutation-py"},
-        "spec": {
-            "daemon": {"startup": "external", "endpoint": "auto", "state_dir": str(state)},
-            "execution": {"guarantee": "native_hook", "default_event_budget_ms": 4000},
-            "audit": {"enabled": True, "payload": "metadata_only"},
-            "agents": {"app": {"adapter": "sdk", "argv": ["/bin/true"]}},
-            "providers": {} if observe_only else {
-                "p": {
-                    "protocol": "aw-provider/v1alpha2",
-                    "transport": {
-                        "type": "stdio",
-                        "location": "agent",
-                        "argv": [sys.executable, str(provider), str(log_path)],
-                    },
-                    "timeout_ms": 2000,
-                    "max_output_bytes": 65536,
-                    "config": {},
-                }
-            },
-            "events": {
-                "input.submit": {
-                    "enabled": True,
-                    "required": True,
-                    "steps": [{"id": "g", "provider": "p", "operation": "guard", "effects": ["observe", "block"], "on_error": "block"}],
-                },
-                "tool.before": {
-                    "enabled": True,
-                    "required": True,
-                    "steps": [
-                        {"id": "rw", "provider": "p", "operation": "rewrite", "effects": ["replace_input"], "on_error": "block"},
-                        {"id": "g", "provider": "p", "operation": "guard", "effects": ["observe", "block"], "on_error": "block"},
-                    ],
-                },
-                "tool.after": {
-                    "enabled": True,
-                    "required": True,
-                    "steps": [{"id": "flt", "provider": "p", "operation": "filter", "effects": ["observe", "replace_result"], "on_error": "withhold_result"}],
-                },
-            },
-        },
-    }
-    if observe_only:
-        for event in config["spec"]["events"].values():
-            event["steps"] = []
-    elif approvals:
-        configure_approval_policy(config)
-        if logical_rewrite:
-            config["spec"]["events"]["tool.before"]["steps"].reverse()
-    cfg_path = root / "aw.json"
-    cfg_path.write_text(json.dumps(config), encoding="utf-8")
-    endpoint = state / "aw.sock"
-    log = (root / "service.log").open("wb")
-    proc = subprocess.Popen(
-        [binary, "service", "serve", "--config", str(cfg_path), "--state-dir", str(state)],
-        stdout=log,
-        stderr=log,
-    )
-    deadline = time.monotonic() + 10
-    while not endpoint.exists():
-        if proc.poll() is not None or time.monotonic() > deadline:
-            log.close()
-            stop_service(proc)
-            raise RuntimeError((root / "service.log").read_text("utf-8"))
-        time.sleep(0.01)
-    log.close()
-    return proc, endpoint, log_path
-
-
-def stop_service(proc: subprocess.Popen[bytes]) -> None:
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
+from service_fixture import mutation_service
+from source_fixture import read_provider_log
 
 
 class CapabilityTests(unittest.TestCase):
@@ -213,8 +71,7 @@ class LanguageSourceMutationTests(unittest.IsolatedAsyncioTestCase):
             ENABLED = "enabled"
 
         with tempfile.TemporaryDirectory(prefix="awp-", dir="/tmp") as tmp:
-            proc, endpoint, _ = start_aw_service(Path(tmp))
-            try:
+            async with mutation_service(Path(tmp)) as (endpoint, _):
                 async with LanguageSource.create(
                     endpoint=str(endpoint),
                     target="app",
@@ -265,13 +122,10 @@ class LanguageSourceMutationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(executed[0]["command"], "safe:types")
                         self.assertIs(executed[0]["level"], Level.ONE)
                         self.assertIs(executed[0]["mode"], Mode.ENABLED)
-            finally:
-                stop_service(proc)
 
     async def test_rewrite_withhold_and_streaming_boundaries(self) -> None:
         with tempfile.TemporaryDirectory(prefix="awp-", dir="/tmp") as tmp:
-            proc, endpoint, _ = start_aw_service(Path(tmp))
-            try:
+            async with mutation_service(Path(tmp)) as (endpoint, _):
                 async with LanguageSource.create(
                     endpoint=str(endpoint),
                     target="app",
@@ -365,13 +219,10 @@ class LanguageSourceMutationTests(unittest.IsolatedAsyncioTestCase):
                             async for chunk in buffered({"command": "FAULT"}):
                                 leaked.append(chunk)
                         self.assertEqual(leaked, [])
-            finally:
-                stop_service(proc)
 
     async def test_strict_isolation_lazy_iterators_and_unified_extract_byte_budget(self) -> None:
         with tempfile.TemporaryDirectory(prefix="awp-h-", dir="/tmp") as tmp:
-            proc, endpoint, log_path = start_aw_service(Path(tmp))
-            try:
+            async with mutation_service(Path(tmp)) as (endpoint, log_path):
                 async with LanguageSource.create(
                     endpoint=str(endpoint),
                     target="app",
@@ -691,8 +542,6 @@ class LanguageSourceMutationTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(after_closed, after_before + 1)
                         finally:
                             await close_session.close()
-            finally:
-                stop_service(proc)
 
 
 if __name__ == "__main__":

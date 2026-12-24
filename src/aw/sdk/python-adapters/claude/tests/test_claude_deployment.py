@@ -2,21 +2,22 @@
 
 import asyncio
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field
 from io import StringIO
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from aw_sdk import AwError
+from claude_fixture import isolated_worker, sdk_stubs
+
+with patch.object(sys, "path", [*sys.path, str(Path(__file__).resolve().parents[3] / "python/tests")]):
+    from deployment_fixture import descriptor_bytes
 
 FIXTURE = json.loads(
     (Path(__file__).resolve().parents[3] / "tests/fixtures/deployment.json").read_text()
@@ -27,16 +28,11 @@ HTTP_HOSTS = ["llm-gateway.internal.:8080", "llm-gateway.internal"]
 
 class ClaudeDeployment(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="aw-claude-descriptor-")
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="aw-claude-descriptor-")))
         self.config = self.root / "config.json"
         self.descriptor = self.root / "descriptor.json"
         # Cooperative workers must lead their own session; emulate setsid here.
-        for name in ("getpgrp", "getsid"):
-            patcher = patch(f"aw_sdk_claude.os.{name}", return_value=os.getpid())
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        self.enterContext(isolated_worker())
 
     def write(self, input_enabled: bool) -> None:
         document = deepcopy(FIXTURE["configuration"])
@@ -53,15 +49,12 @@ class ClaudeDeployment(unittest.TestCase):
         self.config.chmod(0o600)
 
     def compile(self) -> dict:
-        result = subprocess.run(
-            [BINARY, "config", "descriptor", "--config", str(self.config),
-             "--agent", "app", "--profile", "claude-resident-hooks"],
-            check=True, capture_output=True, timeout=10,
-        )
+        raw = descriptor_bytes(self.config, "claude-resident-hooks")
+        descriptor = json.loads(raw)
         self.descriptor.unlink(missing_ok=True)
-        self.descriptor.write_bytes(result.stdout)
-        self.descriptor.chmod(0o400 if "allow_plaintext_http_hosts" in json.loads(result.stdout) else 0o600)
-        return json.loads(result.stdout)
+        self.descriptor.write_bytes(raw)
+        self.descriptor.chmod(0o400 if "allow_plaintext_http_hosts" in descriptor else 0o600)
+        return descriptor
 
     def test_descriptor_and_parser_select_the_same_required_worker(self) -> None:
         from aw_sdk.claude import ResidentClaude as CompatResidentClaude
@@ -160,65 +153,8 @@ class ClaudeDeployment(unittest.TestCase):
 
 
 class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
-    @contextmanager
-    def sdk_stubs(self):
-        @dataclass
-        class Options:
-            cwd: str | None = None
-            env: dict = field(default_factory=dict)
-            mcp_servers: dict = field(default_factory=dict)
-            hooks: dict | None = None
-            can_use_tool: object = None
-            permission_prompt_tool_name: str | None = None
-            setting_sources: list | None = None
-
-        class ClientStub:
-            def __init__(self, options: Options) -> None:
-                self.options = options
-                self._query = None
-
-            async def interrupt(self) -> None:
-                raise RuntimeError("Not connected. Call connect() first.")
-
-        anyio_stub = ModuleType("anyio")
-        anyio_stub.CancelScope = lambda *, shield: nullcontext()
-        sdk_stub = ModuleType("claude_agent_sdk")
-        sdk_stub.__dict__.update(
-            ClaudeAgentOptions=Options,
-            ClaudeSDKClient=ClientStub,
-            HookMatcher=dict,
-            PermissionResultDeny=dict,
-            ResultMessage=type("ResultMessage", (), {}),
-            SdkMcpTool=object,
-            Transport=object,
-            create_sdk_mcp_server=lambda *args, **kwargs: {},
-        )
-        internal_stub = ModuleType("claude_agent_sdk._internal")
-        transport_pkg = ModuleType("claude_agent_sdk._internal.transport")
-        subprocess_stub = ModuleType("claude_agent_sdk._internal.transport.subprocess_cli")
-        subprocess_stub.SubprocessCLITransport = object
-        pid = os.getpid()
-        with (
-            patch.dict(
-                sys.modules,
-                {
-                    "anyio": anyio_stub,
-                    "httpx": ModuleType("httpx"),
-                    "claude_agent_sdk": sdk_stub,
-                    "claude_agent_sdk._internal": internal_stub,
-                    "claude_agent_sdk._internal.transport": transport_pkg,
-                    "claude_agent_sdk._internal.transport.subprocess_cli": subprocess_stub,
-                },
-            ),
-            patch("aw_sdk_claude.os.getpgrp", return_value=pid),
-            patch("aw_sdk_claude.os.getsid", return_value=pid),
-            patch("os.getpgrp", return_value=pid),
-            patch("os.getsid", return_value=pid),
-        ):
-            yield Options
-
     async def test_hook_assurance_applies_to_the_selected_tool_and_phase(self) -> None:
-        with self.sdk_stubs():
+        with sdk_stubs():
             from aw_sdk_claude._native.aw_claude import Bridge
 
             before = {"event": "tool.before", "step": "check", "assurance": "enforce",
@@ -250,7 +186,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             bridge._transport.assert_awaited_once()
 
     async def test_optional_pretool_keeps_host_and_aw_matchers_separate(self) -> None:
-        with self.sdk_stubs() as Options:
+        with sdk_stubs() as Options:
             from aw_sdk_claude import ResidentClaude
             from claude_agent_sdk import ClaudeSDKClient
 
@@ -317,7 +253,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                     await client.disconnect()
 
     async def test_attached_optional_post_survives_transport_loss(self) -> None:
-        with self.sdk_stubs() as Options:
+        with sdk_stubs() as Options:
             from aw_sdk_claude import ResidentClaude
             from aw_sdk_claude.optional import OptionalToolClient
             from claude_agent_sdk import ClaudeSDKClient
@@ -357,7 +293,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                 task.close_attachment.assert_awaited_once()
 
     async def test_optional_detached_client_preserves_native_hooks(self) -> None:
-        with self.sdk_stubs() as Options:
+        with sdk_stubs() as Options:
             from aw_sdk_claude import ResidentClaude
             from aw_sdk_claude._native.aw_resident import DetachedClient
 
@@ -372,7 +308,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                 await client.connect()
 
     async def test_precompact_shares_metadata_and_continues_after_failure(self) -> None:
-        with self.sdk_stubs():
+        with sdk_stubs():
             from aw_sdk_claude._native.aw_claude import Bridge
 
             hooks = [
@@ -402,7 +338,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bridge._transport.await_count, 5)
 
     async def test_closing_fences_late_open_and_unconnected_stop_skips_killpg(self) -> None:
-        with self.sdk_stubs() as Options:
+        with sdk_stubs() as Options:
             from aw_sdk_claude import ResidentClaude
             import aw_sdk_claude._native.aw_resident as resident
 
@@ -436,7 +372,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                     await late._aw_bridge.scope.open(temporary, {})
 
     async def test_resident_disconnect_isolates_cleanup_failures(self) -> None:
-        with self.sdk_stubs() as Options:
+        with sdk_stubs() as Options:
             import aw_sdk_claude._native.aw_resident as resident
 
             async def connected() -> resident.ManagedClient:
@@ -542,7 +478,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                         await following.disconnect()
 
     async def test_cooperative_response_timeout_fences_only_the_client(self) -> None:
-        with self.sdk_stubs() as Options, patch("os.killpg") as kill:
+        with sdk_stubs() as Options, patch("os.killpg") as kill:
             from aw_sdk_claude import ResidentClaude
 
             worker = ResidentClaude(endpoint="/tmp/aw-response.sock", target="app")
@@ -559,7 +495,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             kill.assert_not_called()
 
     async def test_disconnect_preserves_caller_cancellation_after_interrupt(self) -> None:
-        with self.sdk_stubs() as Options, patch("os.killpg") as kill:
+        with sdk_stubs() as Options, patch("os.killpg") as kill:
             from aw_sdk_claude import ResidentClaude
             from claude_agent_sdk import ClaudeSDKClient
 
@@ -587,7 +523,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             kill.assert_not_called()
 
     async def test_native_callback_failure_boundaries(self) -> None:
-        with self.sdk_stubs():
+        with sdk_stubs():
             from aw_sdk_claude._native.aw_resident import ResidentBridge
             from aw_sdk_claude._native.aw_sdk_scope import SdkScope
 
@@ -641,7 +577,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                         bridge.stop.assert_awaited_once()
 
     async def test_pretool_wire_reply_requires_a_verified_decision(self) -> None:
-        with self.sdk_stubs():
+        with sdk_stubs():
             from aw_sdk_claude._native.aw_resident import ResidentBridge
             from aw_sdk_claude._native.aw_sdk_scope import SdkScope
 
@@ -678,7 +614,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                         bridge.invocations.finish.assert_not_awaited()
 
     async def test_submission_keeps_ownership_of_its_failed_step(self) -> None:
-        with self.sdk_stubs():
+        with sdk_stubs():
             from aw_sdk_claude._native.aw_sdk_scope import SdkScope
 
             scope = SdkScope(None, 1000, None)

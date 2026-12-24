@@ -14,6 +14,11 @@ from aw_sdk.transport import AwError
 _TRANSIENT = {"attachment_pending", "admission_closed", "instance_closed"}
 
 
+def _check_attach_timeout(timeout_ms: int, *, minimum: int = 100) -> None:
+    if type(timeout_ms) is not int or not minimum <= timeout_ms <= 60000:
+        raise AwError("invalid_attach_timeout")
+
+
 def report_attachment_fault(instance: Instance, error: BaseException) -> None:
     """Report one deployment fault by code only; payloads and credentials stay private."""
     code = getattr(error, "code", None)
@@ -48,8 +53,7 @@ class Admission:
         environment: dict[str, str] | None = None,
         install: Callable | None = None,
     ) -> None:
-        if type(timeout_ms) is not int or not 100 <= timeout_ms <= 60000:
-            raise AwError("invalid_attach_timeout")
+        _check_attach_timeout(timeout_ms)
         if not isinstance(events, list) or any(
             event not in instance.capabilities["events"] for event in events
         ):

@@ -19,11 +19,11 @@ from aw_sdk._cleanup import (
     schedule_release_retry,
     shutdown,
 )
-from aw_sdk._source_profile import SOURCE_PROTOCOL, approval_snapshot, confirm_tool_owners
-from aw_sdk._source_helpers import matches_tool, parse_sdk_directive, reply_directive
+from aw_sdk._source_profile import SOURCE_PROTOCOL, confirm_tool_owners, prepare_semantic_emission
+from aw_sdk._source_helpers import callback_response, parse_sdk_directive
 from aw_sdk.approval import _present_approvals, _presenter_slots
 from aw_sdk.approval import poll_approval, presenter_capabilities
-from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
+from aw_sdk.transport import AwError, SDK, callback_command, register_sdk_command, rpc, same_identity
 from aw_sdk.scope_watch import ScopeWatch
 
 _UNSET: Any = object()
@@ -543,14 +543,7 @@ class Task:
         if self.fallback:
             return 0, b"", b"", None
         result = await self.call(
-            {
-                "method": "sdk_callback",
-                "instance_id": self.binding["instance_id"],
-                "event": hook["event"],
-                "step_id": hook["step"],
-                "native_input": payload,
-                "close": False,
-            },
+            callback_command(self.binding["instance_id"], hook, payload, close=False),
             max(self.instance.timeout_ms, hook.get("budget_ms", 0) + 1000),
         )
         if result and "approval_pending" in result:
@@ -559,19 +552,7 @@ class Task:
             )
         if result is None:
             return 0, b"", b"", None
-        if type(result.get("code")) is not int or result["code"] not in (0, 2):
-            raise AwError("invalid_callback_response")
-        outputs = []
-        for key in ("stdout", "stderr"):
-            value = result.get(key)
-            if (
-                not isinstance(value, list)
-                or len(value) > 1024 * 1024
-                or any(type(n) is not int or not 0 <= n <= 255 for n in value)
-            ):
-                raise AwError("invalid_callback_response")
-            outputs.append(bytes(value))
-        return result["code"], outputs[0], outputs[1], reply_directive(result)
+        return callback_response(result)
 
     async def _invoke_step(self, hook: dict, payload: dict, check_snapshot: Callable | None = None) -> tuple[int, bytes, bytes]:
         code, stdout, stderr, _ = await self._invoke_step_raw(hook, payload, check_snapshot)
@@ -592,63 +573,40 @@ class Task:
     async def emit(self, event: str, payload: dict, *, verify_native: Callable | None = None, string_binding: bool = False) -> dict[str, Any]:
         """Emit at an installed boundary; caller adopts block, rewrites and withholding."""
         self._check_open()
-        if self.instance.capabilities.get("adapter") != "sdk":
-            raise AwError("semantic_profile_required")
-        if event not in self.instance.capabilities["events"]:
-            raise AwError("semantic_event_unavailable")
-        if (self.tool_owners and event in self.tool_owners
-                and payload.get("aw_tool_source") != self.tool_owners[event]):
-            raise AwError("sdk_tool_source_mismatch")
-        native = {**deepcopy(payload), "api_version": "aw-hook-source/v1", "event": event}
-        check_snapshot = None
-        interactive = (
-            self.routes.get("events", {}).get(event, {}).get("approval_timeout_ms")
+        prepared = prepare_semantic_emission(
+            self.instance.capabilities,
+            self.routes,
+            self.tool_owners,
+            self.cwd,
+            event,
+            payload,
+            verify_native,
         )
-        if event == "permission.request" and not interactive:
-            raise AwError("approval_unavailable")
-        hooks = [hook for hook in self.routes["hooks"] if hook["event"] == event]
-        if event == "permission.request" and not any(
-            matches_tool(h.get("event_tools", ["*"]), native["name"], native.get("native_name"))
-            for h in hooks
-        ):
-            return {"decision": "continue", "coverage": "not_configured"}
-        if interactive:
-            check_snapshot = approval_snapshot(native, payload, self.cwd, verify_native)
-
-        updated_input: dict[str, Any] | None = None
-        replacement_json = None
-        replaced_result: Any = _UNSET
+        if isinstance(prepared, dict):
+            return prepared
+        native, hooks, interactive, check_snapshot = prepared
+        changes: dict[str, Any] = {}
         for hook in hooks:
             code, directive = await self._invoke_semantic(hook, native, check_snapshot)
             if code == 2:
                 return {"decision": "block", "coverage": "checked", **(directive or {})}
             if self.fallback:
                 break
-            if directive is not None:
-                kind, value = parse_sdk_directive(event, directive, string_binding)
-                if kind == "withhold":
-                    return {"decision": "withhold", "coverage": "checked"}
-                if kind == "replace_input":
-                    updated_input = value
-                    if string_binding:
-                        replacement_json = directive.get("input_json")
-                elif kind == "replace_result":
-                    replaced_result = value
+            kind, value = parse_sdk_directive(event, directive, string_binding)
+            if kind == "withhold":
+                return {"decision": "withhold", "coverage": "checked"}
+            if kind == "replace_input":
+                changes["updated_input"] = value
+                if string_binding and "input_json" in directive:
+                    changes["updated_input_json"] = directive["input_json"]
+                else:
+                    changes.pop("updated_input_json", None)
+            elif kind == "replace_result":
+                changes["replaced_result"] = value
         if interactive and self.fallback:
             raise AwError("approval_unavailable")
-        reply: dict[str, Any] = {
-            "decision": "continue",
-            "coverage": (
-                "unavailable" if self.fallback else "checked" if hooks else "not_configured"
-            ),
-        }
-        if updated_input is not None:
-            reply["updated_input"] = updated_input
-        if replacement_json is not None:
-            reply["updated_input_json"] = replacement_json
-        if replaced_result is not _UNSET:
-            reply["replaced_result"] = replaced_result
-        return reply
+        coverage = "unavailable" if self.fallback else "checked" if hooks else "not_configured"
+        return {"decision": "continue", "coverage": coverage, **changes}
 
     async def close(self) -> None:
         if self.closed:

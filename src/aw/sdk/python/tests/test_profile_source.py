@@ -7,60 +7,20 @@ import io
 import json
 import sys
 import threading
-import types
 import unittest
 from collections.abc import AsyncIterator, Iterator
 from contextlib import redirect_stdout
 from contextvars import ContextVar
 from importlib.metadata import PackageNotFoundError
-from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
-from aw_sdk import AwError, Instance
+from aw_sdk import AwError
 from aw_sdk.profile_source import ProfileSource
-from aw_sdk.sources import LanguageSource, SourceDenied, SourceResultWithheld
-from source_fixture import FakeTask
-from test_profile_eval import capability, document, field, target
-
-MODULE = "aw_profile_runtime_demo"
-CONTINUE = {"decision": "continue", "coverage": "checked"}
-BLOCK = {"decision": "block", "coverage": "checked"}
-
-
-def tool_target(
-    name: str = "run",
-    *,
-    call: str = "async",
-    codec: str = "json",
-    result: dict[str, str] | None = None,
-    **extra: Any,
-) -> dict[str, Any]:
-    return target(
-        MODULE,
-        name,
-        call=call,
-        hooks={
-            "tool.before": capability(
-                "block", "replace_input", actions=("block", "report"), mode="control"
-            ),
-            "tool.after": capability(
-                "replace_result", actions=("withhold_result", "report"), mode="control"
-            ),
-        },
-        fields={
-            "tool_name": {"const": "run"},
-            "input": field("arg.0", codec),
-            "result": result or field("result", "json"),
-        },
-        **extra,
-    )
-
-
-def load_module() -> types.ModuleType:
-    module = types.ModuleType(MODULE)
-    sys.modules[MODULE] = module
-    return module
+from aw_sdk.sources import SourceDenied, SourceResultWithheld
+from profile_fixture import (
+    BLOCK, CONTINUE, MODULE, ProfileFixture, capability, document, field, target, tool_target,
+)
 
 
 class ProbeTests(unittest.TestCase):
@@ -114,87 +74,6 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn(profile["targets"][0]["module"], sys.modules)
 
 
-class ProfileFixture(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self.module = load_module()
-        self.addCleanup(sys.modules.pop, MODULE, None)
-        metadata = patch("aw_sdk.profile_source.version", return_value="1.5.2")
-        metadata.start()
-        self.addCleanup(metadata.stop)
-        self.tasks: list[FakeTask] = []
-
-    async def drain_requests(
-        self, profile: ProfileSource, *, exclude: set[asyncio.Task] | None = None
-    ) -> None:
-        pending = profile._requests.difference(exclude or ())
-        await asyncio.wait_for(asyncio.gather(*pending), 2)
-
-    def fake_language(
-        self,
-        profile: ProfileSource,
-        handler: Any,
-        routes: list[dict] | None,
-        *,
-        on_approval_requested: Any = None,
-    ) -> LanguageSource:
-        source = LanguageSource(
-            Instance(
-                endpoint="/unused/aw.sock",
-                target="app",
-                availability=profile.availability,
-                capabilities=profile.capabilities,
-                install=lambda _: True,
-                on_approval_requested=on_approval_requested,
-            )
-        )
-        source.instance.state = "ready"
-
-        negotiated = (
-            [
-                {"event": event, "step": "$aw.observe", "on_error": "report"}
-                for event in profile.hooks
-            ]
-            if routes is None
-            else routes
-        )
-        source.instance.connection = {"routes": {"hooks": negotiated}}
-
-        async def open_task(**options: Any) -> FakeTask:
-            task = FakeTask(handler)
-            task.binding = {"instance_id": f"task-{len(self.tasks)}"}
-            task.routes["hooks"] = negotiated
-            self.tasks.append(task)
-            await source.instance.installed(task.routes, install=options.get("install"))
-            return task
-
-        source.connect = AsyncMock(return_value=True)
-        source.instance.task = open_task
-        return source
-
-    async def activate(
-        self,
-        declarations: list[dict],
-        handler: Any,
-        *,
-        routes: list[dict] | None = None,
-        origin: str = "builtin",
-        **options: Any,
-    ) -> ProfileSource:
-        profile = ProfileSource.probe(document(*declarations, origin=origin), **options)
-        self.addAsyncCleanup(profile.teardown)
-        profile.install()
-        profile.verify()
-        await profile.activate(
-            self.fake_language(
-                profile,
-                handler,
-                routes,
-                on_approval_requested=options.get("on_approval_requested"),
-            )
-        )
-        return profile
-
-
 class ProfileRuntimeTests(ProfileFixture):
     async def test_sync_stream_reserves_cleanup_before_first_native_step(self) -> None:
         identity = ContextVar("identity", default="first reader")
@@ -205,8 +84,7 @@ class ProfileRuntimeTests(ProfileFixture):
             yield "item"
 
         self.module.stream = stream
-        spec = tool_target("stream", call="sync_iter")
-        spec.update(hooks={"session.start": capability()}, fields={})
+        spec = target(MODULE, "stream", call="sync_iter")
         profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
         async with profile.request():
             chunks = self.module.stream()

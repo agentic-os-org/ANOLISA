@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import json
+import operator
 import os
 import re
 import stat
@@ -338,3 +339,69 @@ def load_descriptor(
         "input_enabled": value["wait_for_input_submit"],
         "availability": value["availability"],
     }
+
+
+COMPARATOR = re.compile(r"(>=|<=|>|<|==)([0-9]+(?:\.[0-9]+){0,3})")
+# PEP 440 spellings are accepted, with comparisons defined over release segments.
+INSTALLED_VERSION = re.compile(
+    r"v?(?:(0*[0-9]+)!)?([0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?:alpha|a|beta|b|preview|pre|rc|c)[-_.]?[0-9]*)?"
+    r"(?:-[0-9]+|[-_.]?(?:post|rev|r)[-_.]?[0-9]*)?"
+    r"(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?",
+    re.ASCII | re.IGNORECASE,
+)
+COMPARISONS = {
+    ">=": operator.ge,
+    "<=": operator.le,
+    ">": operator.gt,
+    "<": operator.lt,
+    "==": operator.eq,
+}
+
+
+def valid_range(versions: str) -> bool:
+    if not isinstance(versions, str) or not 0 < len(versions) <= 128:
+        return False
+    parts = versions.split(",")
+    return len(parts) <= 8 and all(COMPARATOR.fullmatch(part) for part in parts)
+
+
+def _release(version: str) -> tuple[int, ...]:
+    segments = [int(part) for part in version.split(".")]
+    while segments and segments[-1] == 0:
+        segments.pop()
+    return tuple(segments)
+
+
+def version_matches(installed: str, versions: str) -> bool:
+    """Compare PEP 440 release segments numerically, padding with implicit zeros."""
+    if not isinstance(installed, str):
+        return False
+    match = INSTALLED_VERSION.fullmatch(installed.strip())
+    if not match:
+        return False
+    try:
+        if match[1] and int(match[1]):
+            return False
+        actual = _release(match[2])
+        for comparator in versions.split(","):
+            expected = COMPARATOR.fullmatch(comparator)
+            if expected is None or not COMPARISONS[expected[1]](
+                actual, _release(expected[2])
+            ):
+                return False
+    except ValueError:
+        return False
+    return True
+
+
+def bind_release(document: dict, installed: str) -> None:
+    """Resolve the private parsed targets before probing loaded or deferred seams."""
+    if not version_matches(installed, document["package"]["versions"]):
+        raise AwError("source_probe_package_mismatch")
+    for target in document["targets"]:
+        pins = target.get("code_sha256")
+        if isinstance(pins, dict):
+            if installed not in pins:
+                raise AwError("source_probe_package_mismatch")
+            target["code_sha256"] = pins[installed]

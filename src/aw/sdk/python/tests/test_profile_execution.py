@@ -11,8 +11,9 @@ from aw_sdk._execution_context import tool_execution
 from aw_sdk._profile_process import ProcessProfile
 from aw_sdk.profile_source import function_code_sha256
 from aw_sdk.sources import ExecutionContext, SourceDenied, current_execution_context
-from test_profile_eval import capability, document, field, target
-from test_profile_source import BLOCK, CONTINUE, MODULE, ProfileFixture, tool_target
+from profile_fixture import (
+    BLOCK, CONTINUE, MODULE, ProfileFixture, capability, document, field, target, tool_target,
+)
 from tid_carrier_fixture import CarrierCase
 
 

@@ -4,7 +4,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Callable, Coroutine
 
-from aw_sdk.transport import AwError, same_identity
+from aw_sdk.transport import AwError, callback_command, same_identity
 
 if TYPE_CHECKING:
     from aw_sdk.client import Instance, Task
@@ -46,14 +46,7 @@ async def close_task_event(
         await rpc_fn(
             task.instance.endpoint,
             task.connection["identity"],
-            {
-                "method": "sdk_callback",
-                "instance_id": task.binding["instance_id"],
-                "event": hook["event"],
-                "step_id": hook["step"],
-                "native_input": payload,
-                "close": True,
-            },
+            callback_command(task.binding["instance_id"], hook, payload, close=True),
             task.instance.timeout_ms,
         )
     except AwError as error:
@@ -71,8 +64,14 @@ async def close_task_event(
         raise
 
 
+def _retry_enabled(instance: "Instance") -> bool:
+    return bool(
+        not instance.closed and not getattr(instance, "_release_paused", False) and instance._releases
+    )
+
+
 def schedule_release_retry(instance: "Instance", *, immediate: bool = False) -> None:
-    if instance.closed or getattr(instance, "_release_paused", False) or not instance._releases:
+    if not _retry_enabled(instance):
         return
     loop = getattr(instance, "_release_loop", None)
     if loop is None or loop.done():
@@ -82,11 +81,11 @@ def schedule_release_retry(instance: "Instance", *, immediate: bool = False) -> 
 async def _run_release_loop(instance: "Instance", immediate: bool = False) -> None:
     if immediate and not instance.closed and instance._releases:
         await asyncio.sleep(0)
-        if not instance.closed and not getattr(instance, "_release_paused", False) and instance._releases:
+        if _retry_enabled(instance):
             await retry_pending_releases(instance)
-    while not instance.closed and not getattr(instance, "_release_paused", False) and instance._releases:
+    while _retry_enabled(instance):
         await asyncio.sleep(min(instance.reconnect_ms, 1000) / 1000)
-        if instance.closed or getattr(instance, "_release_paused", False) or not instance._releases:
+        if not _retry_enabled(instance):
             return
         await retry_pending_releases(instance)
 
@@ -108,6 +107,12 @@ async def join_reconciliation(instance: "Instance") -> None:
             instance._reconciling = None
 
 
+def _retire_task(instance: "Instance", task: "Task") -> None:
+    task.closed = True
+    instance.tasks.discard(task)
+    instance._releases.pop(task, None)
+
+
 async def retry_pending_releases(
     instance: "Instance", *, allow_paused: bool = False
 ) -> None:
@@ -126,9 +131,7 @@ async def retry_pending_releases(
                     break
                 task = next(iter(instance._releases))
                 if task.closed or task.connection.get("released"):
-                    task.closed = True
-                    instance.tasks.discard(task)
-                    instance._releases.pop(task, None)
+                    _retire_task(instance, task)
                     continue
                 identity = task.connection["identity"]
                 if (
@@ -136,20 +139,20 @@ async def retry_pending_releases(
                     and task.connection is not instance.connection
                     and not same_identity(instance.connection["identity"], identity)
                 ):
-                    task.closed = True
-                    instance.tasks.discard(task)
-                    instance._releases.pop(task, None)
+                    _retire_task(instance, task)
                     continue
                 try:
                     discovery = await client_module.rpc(
                         instance.endpoint, None, {"method": "status"}, instance.timeout_ms
                     )
                 except AwError:
-                    if not task.closed and not task.connection.get("released") and task in instance._releases:
-                        instance._releases.pop(task, None)
+                    retry = (
+                        not task.closed and not task.connection.get("released")
+                        and task in instance._releases
+                    )
+                    instance._releases.pop(task, None)
+                    if retry:
                         instance._releases[task] = None
-                    else:
-                        instance._releases.pop(task, None)
                     break
                 if task.closed or task.connection.get("released") or task not in instance._releases:
                     if task.connection.get("released"):
@@ -160,9 +163,7 @@ async def retry_pending_releases(
                 if not same_identity(discovery["identity"], identity):
                     if task.connection is instance.connection:
                         instance.lost(task.connection, AwError("stale_service"))
-                    task.closed = True
-                    instance.tasks.discard(task)
-                    instance._releases.pop(task, None)
+                    _retire_task(instance, task)
                     continue
                 await task.close_attachment()
                 if not task.closed:
@@ -226,9 +227,7 @@ async def release_task(task: "Task", rpc_fn: Callable) -> None:
             )
             if not (already_released or lost_connection):
                 raise
-    task.closed = True
-    task.instance.tasks.discard(task)
-    task.instance._releases.pop(task, None)
+    _retire_task(task.instance, task)
 
 
 async def drain(operation: Coroutine | asyncio.Task) -> None:

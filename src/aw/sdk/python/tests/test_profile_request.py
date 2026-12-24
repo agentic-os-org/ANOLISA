@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock
 
 from aw_sdk import AwError
 from aw_sdk.profile_source import ProfileSource
-from test_profile_eval import capability, document, field, target
-from test_profile_source import CONTINUE, MODULE, ProfileFixture, tool_target
+from profile_fixture import (
+    CONTINUE, MODULE, ProfileFixture, capability, document, field, observed_stream, target, tool_target,
+)
 
 
 class ProfileRequestTests(ProfileFixture):
@@ -377,11 +378,9 @@ class ProfileRequestTests(ProfileFixture):
         self.module.sync_stream, self.module.async_stream = sync_stream, async_stream
         self.module.cleanup = cleanup
         specs = [
-            tool_target("sync_stream", call="sync_iter"),
-            tool_target("async_stream", call="async_iter"),
+            observed_stream("sync_stream", call="sync_iter"),
+            observed_stream("async_stream", call="async_iter"),
         ]
-        for spec in specs:
-            spec["hooks"]["tool.after"] = capability()
         specs.append(tool_target("cleanup", call="sync"))
         profile = await self.activate(
             specs, AsyncMock(return_value=CONTINUE), session_id_context=identity
@@ -449,10 +448,8 @@ class ProfileRequestTests(ProfileFixture):
                 await self.module.cleanup({})
 
         self.module.cleanup, self.module.stream = cleanup, stream
-        spec = tool_target("stream", call="async_iter")
-        spec["hooks"]["tool.after"] = capability()
         profile = await self.activate(
-            [spec, tool_target("cleanup")], AsyncMock(return_value=CONTINUE)
+            [observed_stream(), tool_target("cleanup")], AsyncMock(return_value=CONTINUE)
         )
         ready = asyncio.get_running_loop().create_future()
 
@@ -509,9 +506,7 @@ class ProfileRequestTests(ProfileFixture):
                 yield "late"
 
         self.module.stream = stream
-        spec = tool_target("stream", call="async_iter")
-        spec["hooks"]["tool.after"] = capability()
-        profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
+        profile = await self.activate([observed_stream()], AsyncMock(return_value=CONTINUE))
         async with profile.request():
             for factory in (stream, self.module.stream):
                 with self.subTest(factory=factory):
@@ -545,9 +540,7 @@ class ProfileRequestTests(ProfileFixture):
                     finalized.set()
 
         self.module.stream = stream
-        spec = tool_target("stream", call="async_iter")
-        spec["hooks"]["tool.after"] = capability()
-        profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
+        profile = await self.activate([observed_stream()], AsyncMock(return_value=CONTINUE))
         async with profile.request():
             chunks = self.module.stream({})
             try:
@@ -576,9 +569,7 @@ class ProfileRequestTests(ProfileFixture):
                 finalized.set()
 
         self.module.stream = stream
-        spec = tool_target("stream", call="async_iter")
-        spec["hooks"]["tool.after"] = capability()
-        profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
+        profile = await self.activate([observed_stream()], AsyncMock(return_value=CONTINUE))
         async with profile.request():
             self.assertEqual(await anext(self.module.stream({})), "first")
             await asyncio.wait_for(finalized.wait(), 2)
@@ -614,10 +605,8 @@ class ProfileRequestTests(ProfileFixture):
                     await self.module.cleanup({})
 
         self.module.cleanup, self.module.stream = cleanup, stream
-        spec = tool_target("stream", call="async_iter")
-        spec["hooks"]["tool.after"] = capability()
         profile = await self.activate(
-            [spec, tool_target("cleanup")], AsyncMock(return_value=CONTINUE)
+            [observed_stream(), tool_target("cleanup")], AsyncMock(return_value=CONTINUE)
         )
         ready = asyncio.get_running_loop().create_future()
 
@@ -671,8 +660,7 @@ class ProfileRequestTests(ProfileFixture):
             yield "item"
 
         self.module.run, self.module.stream = run, stream
-        spec = tool_target("stream", call="sync_iter")
-        spec["hooks"]["tool.after"] = capability()
+        spec = observed_stream(call="sync_iter")
         profile = await self.activate(
             [tool_target(), spec],
             AsyncMock(return_value=CONTINUE),
