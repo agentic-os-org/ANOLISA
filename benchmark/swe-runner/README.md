@@ -675,6 +675,7 @@ creating output directories, writing logs, or analyzing existing traces.
 | `--start` | none | Trace collection window start, ISO-8601 or epoch |
 | `--end` | `now` | Trace collection window end (requires `--start` or `--run-metadata`) |
 | `--run-metadata` | none | `run_metadata.json` produced by `run` |
+| `--dry-run` | off | Preview the collection plan, trace root and all four report locations as JSON, including `planned_report_paths.model_summary_csv`. Writes no files. |
 
 ## `swe-runner token-report`
 

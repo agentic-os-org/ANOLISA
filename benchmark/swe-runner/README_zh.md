@@ -616,6 +616,7 @@ swe-runner analyze-traces \
 | `--start` | 无 | 补录窗口开始时间，ISO-8601 或 epoch |
 | `--end` | `now` | 补录窗口结束时间（须配合 `--start` 或 `--run-metadata`） |
 | `--run-metadata` | 无 | `run` 命令生成的 `run_metadata.json` |
+| `--dry-run` | 关闭 | 以 JSON 预览采集计划、trace 根目录和四个报告位置，包括 `planned_report_paths.model_summary_csv`。预览不会写入文件。 |
 
 ## `swe-runner token-report`
 
