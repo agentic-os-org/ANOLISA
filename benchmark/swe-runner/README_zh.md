@@ -243,14 +243,14 @@ swe-runner run \
 
 `--use-skill` 和 `--per-case-prompt` 互斥。两者都通过用户指定目录匹配资源。
 
-Run settings 会展开 `output.output_dir`、`agent.skills_dir`、`agent.prompts_dir`
-和 `agent.base_config` 中的 `~/` 等用户主目录前缀。各命令的路径参数（`run` 的
-`--output`、`--skills-dir`、`--prompts-dir`、`--base-config`、`--instances-file`，
-`evaluate` 的 `--predictions`、`--output`，`analyze-traces` 的 `--output`、
-`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata`，以及 `token-report`
-的 `--profiles-dir`、`--output`）均接受加引号的主目录路径，profile、日志、结果与
-报告会使用相同的展开路径。相对路径仍以工作目录为基准，名称内部的 tilde 字符保持
-字面含义。
+Run settings 会展开 `output.output_dir`、`dataset.subset`、`agent.skills_dir`、
+`agent.prompts_dir` 和 `agent.base_config` 中的 `~/` 等用户主目录前缀。各命令的路径参数
+（`run` 的 `--subset`、`--output`、`--skills-dir`、`--prompts-dir`、`--base-config`、
+`--instances-file`，`evaluate` 的 `--predictions`、`--subset`、`--output`，`analyze-traces`
+的 `--output`、`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata`，以及
+`token-report` 的 `--profiles-dir`、`--output`）均接受加引号的主目录路径，profile、
+日志、结果与报告会使用相同的展开路径。相对路径仍以工作目录为基准，HuggingFace
+数据集 ID 与名称内部的 tilde 字符保持字面含义。
 
 #### Skill
 
@@ -331,8 +331,8 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
 | `--agent, -a` | 必填 | 已注册的 agent 名称：`cosh` 或 `openclaw`；未知名称会在创建日志和环境检查前报错 |
-| `--subset, -s` | `lite` | 数据集别名或 HuggingFace dataset path |
-| `--split` | `test` | 数据集 split |
+| `--subset, -s` | `lite` | 非空数据集别名、HuggingFace 数据集 ID 或本地数据集路径（展开 `~/`） |
+| `--split` | `test` | 非空数据集 split |
 | `--output, -o` | `./output` | 输出根目录，run 结果写入其 `run/` 子目录 |
 | `--timeout` | `1200` | 单实例 agent 超时时间，单位秒，必须为正数 |
 | `--step-limit` | `0` | 非负的最大步骤数；`0` 表示不限制。当前 `cosh` 会映射为 CLI turn limit |
@@ -467,7 +467,8 @@ swe-runner evaluate \
 ```
 
 `evaluate` 的 `--subset` 接受 `lite`、`verified`、`full`、`multilingual`
-四个内置别名，也接受 Hugging Face 数据集 ID 或本地数据集路径。使用 Hub
+四个内置别名，也接受 Hugging Face 数据集 ID 或本地数据集路径（相对路径与 `~/`
+主目录路径都会按调用目录展开并锚定，不受 `--output` 位置影响）。使用 Hub
 数据集时，给 `run` 和 `evaluate` 传入相同的 `--subset` 值，例如
 `--subset your-org/your-swe-dataset`。
 

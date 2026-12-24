@@ -21,14 +21,16 @@ import re
 
 import datasets as hf_datasets
 
-from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name
+from swe_runner.common.dataset_registry import resolve_dataset_source
 from swe_runner.common.models import DatasetConfig, SWEInstance
 
 logger = logging.getLogger(__name__)
 
 
 def load_dataset(config: DatasetConfig) -> list[SWEInstance]:
-    path = get_dataset_name(config.subset) if config.subset in DATASET_MAPPING else config.subset
+    if not isinstance(config.split, str) or not config.split.strip() or "\x00" in config.split:
+        raise ValueError("Dataset split must be a non-empty string without NUL bytes")
+    path = resolve_dataset_source(config.subset)
     logger.info(
         "DATASET_LOAD_START instance=global subset=%s resolved_path=%s split=%s",
         config.subset,

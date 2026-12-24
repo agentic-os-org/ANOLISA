@@ -35,7 +35,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name
+from swe_runner.common.dataset_registry import resolve_dataset_source
 from swe_runner.common.models import EvaluationConfig
 from swe_runner.evaluation.models import EvalReport
 
@@ -426,23 +426,9 @@ def run_evaluation(
     instance_ids = list(predictions)
     output_dir = output_dir.resolve()
 
-    # run/dataset.py passes custom subset paths straight through; the
-    # evaluator must resolve the same way so a dataset the run command
-    # accepts can also be evaluated.
-    if subset in DATASET_MAPPING:
-        dataset_name = get_dataset_name(subset)
-    else:
-        # The harness runs inside output_dir. Anchor local inputs before that
-        # directory change while leaving Hugging Face repository IDs intact.
-        source = Path(subset)
-        # SWE-bench also treats these file suffixes as local when the file is
-        # missing. Do not let an unrelated file in output_dir fulfill the request.
-        is_local = (
-            source.exists()
-            or source.suffix in {".json", ".jsonl", ".parquet"}
-            or subset.startswith(("./", "../", f".{os.sep}", f"..{os.sep}"))
-        )
-        dataset_name = str(source.resolve()) if is_local else subset
+    # Share dataset resolution with run/dataset.py and anchor local paths
+    # before the harness switches into output_dir.
+    dataset_name = resolve_dataset_source(subset, anchor_local=True)
 
     _verify_run_dataset(output_dir, run_id, dataset_name, split)
     _verify_completed_patches(output_dir, run_id, predictions)

@@ -255,14 +255,15 @@ swe-runner run \
 their resources from user-specified directories.
 
 Run settings expand home prefixes such as `~/` in `output.output_dir`,
-`agent.skills_dir`, `agent.prompts_dir`, and `agent.base_config`. All CLI path
-options (`run` `--output`, `--skills-dir`, `--prompts-dir`, `--base-config`,
-`--instances-file`; `evaluate` `--predictions`, `--output`; `analyze-traces`
+`dataset.subset`, `agent.skills_dir`, `agent.prompts_dir`, and
+`agent.base_config`. All CLI path options (`run` `--subset`, `--output`,
+`--skills-dir`, `--prompts-dir`, `--base-config`, `--instances-file`;
+`evaluate` `--predictions`, `--subset`, `--output`; `analyze-traces`
 `--output`, `--trace-root`, `--openclaw-profiles-dir`, `--run-metadata`; and
 `token-report` `--profiles-dir`, `--output`) accept quoted home paths so
 profiles, logs, results, and reports use the same expanded paths. Relative paths
-retain their working-directory meaning, and tilde characters inside names stay
-literal.
+retain their working-directory meaning, HuggingFace dataset IDs stay unchanged,
+and tilde characters inside names stay literal.
 
 #### Skill
 
@@ -347,8 +348,8 @@ injected files are written; source permissions are preserved when copied.
 | Option | Default | Description |
 |---|---:|---|
 | `--agent, -a` | required | Registered agent name: `cosh` or `openclaw`; unknown names fail before log setup or environment checks |
-| `--subset, -s` | `lite` | Dataset alias or HuggingFace dataset path |
-| `--split` | `test` | Dataset split |
+| `--subset, -s` | `lite` | Non-empty dataset alias, HuggingFace dataset ID, or local dataset path (expands `~/`) |
+| `--split` | `test` | Non-empty dataset split |
 | `--output, -o` | `./output` | Output root; run artifacts go under `run/` |
 | `--timeout` | `1200` | Positive agent timeout per instance, in seconds |
 | `--step-limit` | `0` | Nonnegative max steps; `0` means unlimited. Currently maps to a cosh CLI turn limit |
@@ -454,8 +455,9 @@ it, the runner rejects missing, blank, non-string or differing model names
 on submitted patches. Split mixed predictions by model and evaluate each
 file separately. Skipped empty patches do not affect this check.
 
-When `--subset` points to a local dataset, a relative path is resolved from
-the directory where you invoke the command, including when `--output` is elsewhere.
+When `--subset` points to a local dataset, a relative or `~/` home-prefixed
+path is expanded and resolved from the directory where you invoke the command,
+including when `--output` is elsewhere.
 
 On a rerun, the evaluator checks the saved prediction snapshot against the
 SHA-256 of the current normalized predictions. If the file has changed,
