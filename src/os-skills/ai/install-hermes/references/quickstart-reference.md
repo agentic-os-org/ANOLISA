@@ -24,6 +24,7 @@
 - **网关启动存活校验**：无 systemd 的后台启动分支在 `nohup hermes gateway` 后校验进程存活（含僵尸进程判定），入口缺失/不可执行时仅告警并提示手动 `hermes gateway`，避免把「未启动」报告为 `Gateway started`。
 - **Termux Node 探测与 root 构建工具**：`install_node()` 的 Termux 分支会 trim `node --version` 输出并要求非空版本（空白/CR 只告警，`HAS_NODE=false`）；Debian/Ubuntu 构建工具在 root 且无 `sudo` 时直接经 `apt-get` 安装，失败仅告警，既非 root 又无 `sudo` 时给出手动安装提示。
 - **系统可选工具可用性探测**：`install_system_packages()` 会校验 `PATH` 上的 `rg --version` 与 `ffmpeg -version` 均正常退出且输出非空版本后再标记 `HAS_RIPGREP=true`/`HAS_FFMPEG=true`；遇到损坏或空输出 shim 时仅告警并继续触发包管理器安装（含 `cargo` 回退或手动安装提示），避免误报已安装或泄露错误输出。
+- **配置模板路径类型校验**：`copy_config_templates()` 对 `~/.hermes/config.yaml`、`SOUL.md` 与 `.env` 采用一致校验——已存在的普通文件或指向普通文件的软链予以保留；悬空软链或指向目录的软链经 `umask 077` 暂存并以 `_replace_env_file` 原子替换（`0600`，不写入目标目录，若 `config.yaml` 缺少模板则拒绝目录软链）；实际目录、FIFO 等非普通路径直接报错返回非零并保留原路径内容。
 
 ## config.yaml 配置结构
 
