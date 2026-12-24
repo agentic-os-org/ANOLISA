@@ -26,6 +26,7 @@ from typing import Any
 
 from swe_runner.agents import PreparedAgentRun
 from swe_runner.agents.input_manifest import collect_input_manifest
+from swe_runner.common.models import SWEInstance
 from swe_runner.common.path_validation import resolve_directory_path
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.run.io.manifest_records import (
@@ -111,11 +112,20 @@ def _manifest_path(output_dir: Path, instance_id: str) -> Path:
     return output_dir / _INPUT_MANIFESTS_DIR / component / "input_manifest.json"
 
 
+def dataset_row_digest(instance: SWEInstance) -> str:
+    """Use the same canonical row for the input manifest and the saved result."""
+    return sha256_bytes(canonical_json_bytes(instance.model_dump(mode="json")))
+
+
+def is_current_manifest(output_dir: Path, path: Path, instance_id: str) -> bool:
+    """Only the writer's path can identify a saved row. Ignore backup manifests."""
+    return path == _manifest_path(output_dir, instance_id)
+
+
 def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifest_path: Path) -> dict[str, Any]:
     """Build the input manifest payload for one prepared instance."""
     instance = prepared.instance
     settings = prepared.settings
-    instance_payload = instance.model_dump(mode="json")
     agent_settings = settings.agent.model_dump(mode="json")
     dataset_settings = settings.dataset.model_dump(mode="json")
     metadata = dict(prepared.metadata)
@@ -145,7 +155,10 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
         "instance_id": instance.instance_id,
         "agent_name": agent_name,
         "dataset": {
-            "row_sha256": sha256_bytes(canonical_json_bytes(instance_payload)),
+            "row_sha256": dataset_row_digest(instance),
+            # Publish this requirement atomically with the new row. After an interrupted
+            # redo, an older result without a digest cannot belong to this manifest.
+            "result_requires_row_sha256": True,
             "repo": instance.repo,
             "version": instance.version,
             "base_commit": instance.base_commit,
