@@ -57,7 +57,6 @@ def test_counter_golden_values_and_tolerant_lines(
     path = tmp_path / "log.jsonl"
     lines = [
         "",
-        "{broken",
         "null",
         "[]",
         '"non-record"',
@@ -456,6 +455,27 @@ def test_bom_and_invalid_bytes(
     assert (result["input"], result["output"]) == (6, 4)
     assert not result["has_usage_evidence"]
     assert f"{path}:2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("reader", ["session_totals", "trace_totals"])
+def test_malformed_json_marks_token_evidence_incomplete(
+    tmp_path: Path, reader: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    valid = json.dumps(_record(reader))
+    read = getattr(MODULE, reader)
+
+    # Blank separators and a valid final record without a newline still work.
+    path.write_text(valid + "\n\n" + valid, encoding="utf-8")
+    assert read(path)["has_usage_evidence"]
+
+    # A damaged line between readable records must not look like a smaller,
+    # complete transcript. Retain the neighboring counts for diagnostics.
+    path.write_text(valid + '\n{"message":\n' + valid, encoding="utf-8")
+    result = read(path)
+    assert (result["assistants"], result["input"], result["output"]) == (2, 6, 4)
+    assert not result["has_usage_evidence"]
+    assert f"{path}:2: malformed JSON record" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

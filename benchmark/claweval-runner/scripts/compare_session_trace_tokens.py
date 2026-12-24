@@ -66,6 +66,10 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
                 print(f"{path}:{number}: duplicate JSON field", file=sys.stderr)
                 yield None
                 continue
+            except json.JSONDecodeError:
+                print(f"{path}:{number}: malformed JSON record", file=sys.stderr)
+                yield None
+                continue
             except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):
