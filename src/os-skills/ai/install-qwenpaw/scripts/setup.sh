@@ -60,6 +60,26 @@ for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/
   fi
 done
 
+# Validate service state paths before uv, qwenpaw, configs, or ~/.bashrc are touched.
+PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
+LOG_FILE="$QWENPAW_DIR/qwenpaw.log"
+if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
+  echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
+  exit 1
+fi
+if [ -L "$LOG_FILE" ] || [ -d "$LOG_FILE" ]; then
+  echo "错误: 日志文件不能是符号链接或目录: $LOG_FILE" >&2
+  exit 1
+fi
+if [ -e "$LOG_FILE" ] && [ ! -f "$LOG_FILE" ]; then
+  echo "错误: 日志文件必须是普通文件: $LOG_FILE" >&2
+  exit 1
+fi
+if [ -e "$LOG_FILE" ] && [ ! -w "$LOG_FILE" ]; then
+  echo "错误: 日志文件不可写: $LOG_FILE" >&2
+  exit 1
+fi
+
 # ── 步骤 1: 检查并安装 uv ─────────────────────────────────
 echo "[1/6] 检查 uv..."
 _probe_uv() {
@@ -385,15 +405,6 @@ fi
 
 # ── 步骤 6: 启动服务 ─────────────────────────────────────
 echo "[6/6] 启动服务..."
-PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
-if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
-  echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
-  exit 1
-fi
-if [ -L "$QWENPAW_DIR/qwenpaw.log" ] || [ -d "$QWENPAW_DIR/qwenpaw.log" ]; then
-  echo "错误: 日志文件不能是符号链接或目录: $QWENPAW_DIR/qwenpaw.log" >&2
-  exit 1
-fi
 # 仅停掉上一次由本脚本启动且通过 UID 与命令行校验的 QwenPaw 进程（如果有）
 OLD_QWENPAW_PID="$(python3 - "$PID_FILE" "$$" "$PPID" <<'PY'
 import os, re, stat, subprocess, sys
@@ -559,7 +570,7 @@ if [ -n "$OLD_QWENPAW_PID" ]; then
   kill "$OLD_QWENPAW_PID" 2>/dev/null || true
   sleep 2
 fi
-nohup qwenpaw app --host 0.0.0.0 --port 8088 > "$QWENPAW_DIR/qwenpaw.log" 2>&1 &
+nohup qwenpaw app --host 0.0.0.0 --port 8088 > "$LOG_FILE" 2>&1 &
 QWENPAW_PID=$!
 tmp_pid="$(mktemp "$QWENPAW_DIR/.qwenpaw.pid.XXXXXX")"
 if ! (chmod 600 "$tmp_pid" && printf '%s\n' "$QWENPAW_PID" > "$tmp_pid" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_pid" "$PID_FILE"); then
@@ -574,7 +585,7 @@ sleep 5
 if curl -s -o /dev/null -w "%{http_code}" "http://localhost:8088/" 2>/dev/null | grep -q "200\|404"; then
   echo "  服务已就绪"
 else
-  echo "  警告: 服务可能未就绪，请查看日志: tail -f $QWENPAW_DIR/qwenpaw.log"
+  echo "  警告: 服务可能未就绪，请查看日志: tail -f $LOG_FILE"
 fi
 
 echo ""
@@ -583,7 +594,7 @@ echo " 部署完成!"
 echo "=============================="
 echo ""
 echo "服务地址:  http://localhost:8088/"
-echo "日志文件:  $QWENPAW_DIR/qwenpaw.log"
+echo "日志文件:  $LOG_FILE"
 echo "PID 文件:  $PID_FILE"
 echo "停止服务:  kill $QWENPAW_PID"
 echo ""
