@@ -33,6 +33,8 @@ Environment variables:
     MODEL_API_KEY        API key shared by agent model, judge, and user-agent model.
 
   Optional:
+    MODEL_BASE_URL       Override base URL shared by all roles
+                         (default: https://dashscope.aliyuncs.com/compatible-mode/v1).
     MODEL_ID             Override agent model id (default: qwen3.6-plus).
     JUDGE_MODEL_ID       Override judge model id (default: qwen3.6-plus).
                          Use this together with MODEL_ID to evaluate one model
@@ -615,7 +617,7 @@ def ensure_openclaw_gateway(config_path: str | Path | None = None):
 
 def setup_model_config():
     """Configure model settings for claw-eval (non-interactive, uses env var)."""
-    api_key = os.environ.get("MODEL_API_KEY")
+    api_key = os.environ.get("MODEL_API_KEY", "").strip()
     if not api_key:
         print()
         log("╔" + "═" * 58 + "╗")
@@ -633,9 +635,11 @@ def setup_model_config():
         return
 
     cmd = [str(_venv_python()), str(configure_script), "--api-key", api_key]
-    if model_id := os.environ.get("MODEL_ID"):
+    if base_url := os.environ.get("MODEL_BASE_URL", "").strip():
+        cmd += ["--base-url", base_url]
+    if model_id := os.environ.get("MODEL_ID", "").strip():
         cmd += ["--model-id", model_id]
-    if judge_model_id := os.environ.get("JUDGE_MODEL_ID"):
+    if judge_model_id := os.environ.get("JUDGE_MODEL_ID", "").strip():
         cmd += ["--judge-model-id", judge_model_id]
 
     log("Configuring model settings...")

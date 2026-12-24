@@ -356,23 +356,30 @@ def run_interactive(config_dir: Path | str, api_key: str = None):
             else prompt_input("User Agent API Key", default=api_key, hide_default=True)
         )
 
+        model_default = _clean_optional_str(os.environ.get("MODEL_ID")) or _DEFAULT_MODEL_ID
+        base_url_default = (
+            _clean_optional_str(os.environ.get("MODEL_BASE_URL")) or _DEFAULT_BASE_URL
+        )
+        judge_default = (
+            _clean_optional_str(os.environ.get("JUDGE_MODEL_ID")) or _DEFAULT_JUDGE_MODEL_ID
+        )
+
         # Model config with defaults
         print("\n-- Model (agent under test) --")
-        model_id = prompt_input("Model ID", _DEFAULT_MODEL_ID)
-        base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        model_id = prompt_input("Model ID", model_default)
+        base_url = prompt_input("Base URL", base_url_default)
         model = {"api_key": api_key, "base_url": base_url, "model_id": model_id}
 
         # Judge config with defaults
         print("\n-- Judge --")
-        judge_default = _clean_optional_str(os.environ.get("JUDGE_MODEL_ID")) or _DEFAULT_JUDGE_MODEL_ID
         judge_model_id = prompt_input("Model ID", judge_default)
-        judge_base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        judge_base_url = prompt_input("Base URL", base_url_default)
         judge = {"api_key": judge_api_key, "base_url": judge_base_url, "model_id": judge_model_id}
 
         # User agent config with defaults
         print("\n-- User Agent --")
-        ua_model_id = prompt_input("Model ID", _DEFAULT_MODEL_ID)
-        ua_base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        ua_model_id = prompt_input("Model ID", model_default)
+        ua_base_url = prompt_input("Base URL", base_url_default)
         ua_model = {"api_key": ua_api_key, "base_url": ua_base_url, "model_id": ua_model_id}
     except (EOFError, KeyboardInterrupt):
         print("\nError: interactive input aborted", file=sys.stderr)
@@ -415,8 +422,16 @@ def run_cli(args):
         print("Error: --api-key is required in CLI mode", file=sys.stderr)
         sys.exit(1)
 
-    base_url = _clean_optional_str(args.base_url) or _DEFAULT_BASE_URL
-    model_id = _clean_optional_str(args.model_id) or _DEFAULT_MODEL_ID
+    base_url = (
+        _clean_optional_str(args.base_url)
+        or _clean_optional_str(os.environ.get("MODEL_BASE_URL"))
+        or _DEFAULT_BASE_URL
+    )
+    model_id = (
+        _clean_optional_str(args.model_id)
+        or _clean_optional_str(os.environ.get("MODEL_ID"))
+        or _DEFAULT_MODEL_ID
+    )
     judge_model_id = (
         _clean_optional_str(args.judge_model_id)
         or _clean_optional_str(os.environ.get("JUDGE_MODEL_ID"))

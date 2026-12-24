@@ -47,7 +47,7 @@ These must be installed **before** running `setup_env.py`:
 | 5 | Install ce-runner `[dev]` + claw-eval `[mock,sandbox]` + sandbox-server reqs via `uv pip` |
 | 6 | Run `scripts/configure_openclaw.py` to set openclaw config (with pre/post gateway health check) |
 | 7 | Ensure openclaw gateway service: `install` if missing/disabled, `start` if stopped |
-| 8 | Run `scripts/configure_model.py --api-key $MODEL_API_KEY` (skipped if env unset) |
+| 8 | Run `scripts/configure_model.py --api-key $MODEL_API_KEY` (forwarding optional `MODEL_BASE_URL`, `MODEL_ID`, `JUDGE_MODEL_ID`; skipped if `MODEL_API_KEY` is unset/blank) |
 | 9 | Install `mcporter` via npm (required for MCP tool dispatch) |
 | 10 | Patch `claw-eval/Dockerfile.agent` — backup to `.bak` and remove TUNA mirror lines |
 | 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
@@ -98,6 +98,8 @@ uv run python scripts/configure_model.py --api-key sk-xxx \
 # Or via environment
 export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=gpt-4o
 ```
+
+When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence.
 
 If several config names in the directory are symlinks to the same file, for
 example `config_general.yaml -> config.yaml`, the script updates that file once
