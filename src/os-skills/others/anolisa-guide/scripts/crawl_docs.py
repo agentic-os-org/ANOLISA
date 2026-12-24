@@ -303,9 +303,9 @@ def extract_markdown(html, url, final_url=None):
             if "(" in resolved or ")" in resolved:
                 resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
             tag[attribute] = resolved
-            title = tag.get("title")
-            if isinstance(title, str):
-                tag["title"] = _sanitize_link_title(title)
+            link_title = tag.get("title")
+            if isinstance(link_title, str):
+                tag["title"] = _sanitize_link_title(link_title)
 
     _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
@@ -824,6 +824,9 @@ def save_markdown_file(data, output_path):
     """保存为 Markdown 文件"""
     if not data or not isinstance(data.get('content'), str) or not data['content'].strip():
         raise ValueError("Markdown content is empty")
+    title = data.get('title')
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("Markdown title is empty")
 
     # Keep the offset: hosts and containers in other zones may read this cache.
     # Starting from UTC also keeps a repeated daylight-saving hour unambiguous.
@@ -899,8 +902,8 @@ def crawl_all_docs(reference_dir):
         output_path = reference_dir / f"{filename}.md"
         try:
             save_markdown_file(data, output_path)
-        except OSError as exc:
-            reason = f"Cannot save {output_path.name}: {exc.strerror or type(exc).__name__}"
+        except (OSError, ValueError) as exc:
+            reason = f"Cannot save {output_path.name}: {getattr(exc, 'strerror', None) or str(exc)}"
             print(reason, file=sys.stderr)
             results.append({
                 'filename': filename,
