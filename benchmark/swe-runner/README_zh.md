@@ -159,6 +159,11 @@ swe-runner run \
   --split test
 ```
 
+如需读取单个本地文件，可以直接指定路径，例如 `--subset ./cases.jsonl`。
+该文件中的数据对应指定的 split。支持 JSON 数组（`.json`）、每行一个对象的
+JSONL（`.jsonl`）以及 Parquet 表（`.parquet`）。仍然可以按 ID、正则表达式
+和切片过滤用例。
+
 自定义数据集需要提供 SWE-bench 兼容字段：`instance_id`、`repo`、
 `version`、`base_commit`、`problem_statement`、`patch`、`test_patch`。
 `image_name` 和 `docker_image` 为可选字段。
