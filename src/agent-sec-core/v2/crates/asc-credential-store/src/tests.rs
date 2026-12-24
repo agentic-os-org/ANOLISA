@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
+use crate::filesystem::PinnedDirectory;
 use crate::{
     CredentialId, CredentialState, CredentialStore, CredentialStoreError, FakeFormat,
     MAX_ACTIVE_FAKES_PER_SCOPE, MAX_FAKES_TOTAL, PairInput, STORE_FILE_NAME, ScopeId, Secret,
@@ -1222,6 +1223,30 @@ fn fake_file_is_create_new_private_and_validation_or_generation_failure_creates_
             .is_err()
     );
     assert!(!absent.exists());
+}
+
+#[test]
+fn pinned_directory_file_operations_validate_single_component_names() {
+    let Some(root) = token_fixture() else { return };
+    let directory = root.path().join("pinned");
+    let pinned = PinnedDirectory::create_owner_only(&directory).unwrap();
+    let outside = root.path().join("escaped");
+    for name in ["", ".", "..", "../escaped", "a/b"] {
+        assert!(
+            pinned.read_file(name, 0o600, 16).is_err(),
+            "read_file accepted {name:?}"
+        );
+        assert!(
+            pinned.write_atomic(name, b"data", 0o600, None).is_err(),
+            "write_atomic accepted {name:?}"
+        );
+    }
+    assert!(!outside.exists());
+    assert!(pinned.write_atomic("safe", b"data", 0o600, None).is_ok());
+    assert_eq!(
+        pinned.read_file("safe", 0o600, 16).unwrap().unwrap(),
+        b"data"
+    );
 }
 
 #[test]
