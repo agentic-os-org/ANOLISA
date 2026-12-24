@@ -406,10 +406,10 @@ def test_archive_keeps_unknown_and_boolean_pass_flags(
     entrypoint: ModuleType,
 ) -> None:
     data = [
-        {"trials": [{}]},
-        {"avg_passed": None, "trials": [{"passed": None}]},
-        {"avg_passed": False, "trials": [{"passed": False}]},
-        {"avg_passed": True, "trials": [{"passed": True}]},
+        {"task_id": "T001", "trials": [{}]},
+        {"task_id": "T002", "avg_passed": None, "trials": [{"passed": None}]},
+        {"task_id": "T003", "avg_passed": False, "trials": [{"passed": False}]},
+        {"task_id": "T004", "avg_passed": True, "trials": [{"passed": True}]},
     ]
     entrypoint.validate_pass_flags(data)
     assert entrypoint.count_passed_tasks(data) == 1
@@ -572,7 +572,7 @@ def test_load_reports_collects_only_valid_sources(
 @pytest.mark.parametrize("error", [None, "", "timeout"])
 def test_batch_error_markers_keep_recorded_meaning(entrypoint, error):
     trial = {"error": error, "passed": True}
-    task = {"error": error, "avg_passed": True, "trials": [trial]}
+    task = {"task_id": "T001", "error": error, "avg_passed": True, "trials": [trial]}
     entrypoint.validate_pass_flags([task])
     assert entrypoint.count_passed_tasks([task]) == int(not error)
     assert entrypoint.count_passed_trials([trial]) == int(not error)

@@ -166,10 +166,11 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
         check_container(task, dict, f"task[{index}]")
         check_error(task, f"task[{index}]")
         task_id = task.get("task_id")
-        if isinstance(task_id, str) and task_id.strip():
-            if task_id in seen:
-                raise ValueError(f"duplicate task_id: {task_id}")
-            seen.add(task_id)
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError(f"task[{index}].task_id must be a non-empty string")
+        if task_id in seen:
+            raise ValueError(f"duplicate task_id: {task_id}")
+        seen.add(task_id)
         # Archives may omit unknown outcomes or record them as JSON null.
         overall = task.get("avg_passed")
         if overall is not None and not isinstance(overall, bool):
