@@ -69,6 +69,23 @@ def test_summary_cli_uses_only_configured_trace_root(tmp_path: Path, setting: st
         assert list(csv.reader(result.stdout.splitlines()))[1][0] == expected
 
 
+@pytest.mark.parametrize("configured", ["  evidence  ", "   "])
+def test_summary_and_analysis_select_same_configured_batch(tmp_path, configured):
+    config = tmp_path / "config.yaml"
+    config.write_text(f"defaults:\n  trace_dir: {json.dumps(configured)}\n")
+    for directory, task in [(configured, "stale"), (configured.strip() or "traces", "live")]:
+        target = tmp_path / directory / "run"
+        target.mkdir(parents=True)
+        (target / "batch_results.json").write_text(
+            json.dumps([{"task_id": task, "trials": [{}]}])
+        )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "summarize_results.py"), "-c", str(config), "-f", "csv"],
+        capture_output=True, text=True, check=True,
+    )
+    assert list(csv.reader(result.stdout.splitlines()))[1][0] == "live"
+
+
 @pytest.fixture(params=["analyze", "summarize_results"])
 def entrypoint(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch

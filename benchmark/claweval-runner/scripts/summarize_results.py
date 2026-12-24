@@ -98,6 +98,9 @@ def resolve_input(args) -> Path:
             directory = (defaults or {}).get("trace_dir")
             if directory is not None and not isinstance(directory, str):
                 raise ValueError("defaults.trace_dir must be a string or null")
+            # Match resolve_report_configuration before selecting a run.
+            if directory is not None:
+                directory = directory.strip()
             if directory and _ASCII_FS:
                 # Match the filesystem representation of UTF-8 paths passed via argv.
                 directory = os.fsdecode(directory.encode("utf-8"))
