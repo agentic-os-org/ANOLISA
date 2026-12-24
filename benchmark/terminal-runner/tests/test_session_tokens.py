@@ -119,6 +119,49 @@ def test_replayed_event_id_counted_once_but_distinct_and_legacy_rows_remain(
     assert [r["round"] for r in report["rounds"]] == [1, 2, 3, 4]
 
 
+@pytest.mark.parametrize(
+    ("field", "extra"),
+    [
+        (b'"id":', b'"id":"other"'),
+        (b'"type":', b'"type":"session"'),
+        (b'"message":', b'"message":{}'),
+        (b'"role":', b'"role":"user"'),
+        (b'"usage":', b'"usage":{}'),
+        (b'"input":', b'"in\\u0070ut":7'),
+        (b'"output":', b'"output":0'),
+        (b'"totalTokens":', b'"totalTokens":0'),
+    ],
+)
+def test_ambiguous_usage_does_not_consume_event_id(
+    runner: Any, tmp_path: Path, field: bytes, extra: bytes
+) -> None:
+    first = _message(input=8, output=2, totalTokens=10)
+    event = (
+        b'{"type":"message","id":"b","message":{"role":"assistant",'
+        b'"usage":{"input":997,"output":3,"totalTokens":1000}}}'
+    )
+    damaged = event.replace(field, extra + b"," + field)
+    good = (
+        b'{"type":"message","id":"b","message":'
+        b'{"usage":{"input":7,"output":3,"totalTokens":10}}}'
+    )
+    expected = _collect(runner, tmp_path / "clean", first, good)
+    assert expected is not None and expected["total_tokens"] == 20
+    assert _collect(runner, tmp_path / "mixed", first, damaged, good, good) == expected
+    assert _collect(runner, tmp_path / "only", damaged) is None
+
+
+def test_duplicate_unrelated_metadata_preserves_usage(
+    runner: Any, tmp_path: Path
+) -> None:
+    row = (
+        b'{"type":"message","metadata":{"input":1,"input":2},'
+        b'"message":{"usage":{"input":8,"output":2,"totalTokens":10}}}'
+    )
+    report = _collect(runner, tmp_path, row)
+    assert report is not None and report["total_tokens"] == 10
+
+
 def test_keep_existing_counter_defaults_and_total_gate(
     runner: Any, tmp_path: Path
 ) -> None:
