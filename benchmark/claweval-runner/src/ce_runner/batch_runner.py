@@ -142,6 +142,9 @@ def _collect_task_inputs(
             "task_name": task.get("task_name", "") or "",
             "difficulty": task.get("difficulty", "") or "",
         }
+        dialogue = task.get("user_agent")
+        if isinstance(dialogue, dict) and dialogue.get("enabled"):
+            metadata[task_id]["user_agent_enabled"] = True
         if include_graders:
             # Match the pinned get_grader lookup, including renamed task folders.
             grader = Path(directory).parent / task_id / "grader.py"
@@ -384,6 +387,13 @@ def _run_batch(
     raw_runner = cfg.get("runner")
     runner_cfg = raw_runner if isinstance(raw_runner, dict) else {}
     skip_cleanup_dirs = bool(runner_cfg.get("skip_cleanup_agent_dirs", False))
+
+    # The simulator can fall back to the judge. Record the resolved model
+    # only on tasks that route their replies through the UserAgent.
+    if ua_config.get("api_key"):
+        for meta in task_meta.values():
+            if meta.get("user_agent_enabled"):
+                meta["user_agent_model"] = ua_config.get("model_id", "")
 
     ordered_task_ids = list(task_meta.keys())
     yaml_to_task_id = dict(zip(task_yamls_unique, ordered_task_ids))
@@ -680,8 +690,12 @@ def _run_batch(
             for field in ("input_tokens", "output_tokens"):
                 if field in result:
                     entry[field] = result[field]
+            recorded_trial = {"task_id": task_id, "trial": entry}
+            simulator = task_meta[task_id].get("user_agent_model")
+            if simulator and not entry["error"]:
+                recorded_trial["user_agent_model"] = simulator
             with results_lock:
-                batch_results.append({"task_id": task_id, "trial": entry})
+                batch_results.append(recorded_trial)
             del grade_futures[fut]
             if recovering:
                 continue

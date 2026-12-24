@@ -63,11 +63,26 @@ def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Batch:
 
     monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", judge)
 
+    def dialogue(session_id, yaml, timeout, config, *, agent_id, progress):
+        assert config["model_id"]
+        return batch_runner.run_agent(session_id, yaml, timeout, agent_id=agent_id)
+
+    monkeypatch.setattr(batch_runner, "run_agent_with_user_agent", dialogue)
+
     def run(
-        model: str, *, resume: bool = False, retry: bool = False, key: str = "test-key"
+        model: str,
+        *,
+        resume: bool = False,
+        retry: bool = False,
+        key: str = "test-key",
+        simulator: str = "",
+        trials: int = 1,
     ) -> None:
         args = _make_batch_args(
-            tasks, resume_from=str(traces) if resume else None, retry_failed=retry
+            tasks,
+            trials=trials,
+            resume_from=str(traces) if resume else None,
+            retry_failed=retry,
         )
         batch_runner.run_batch(
             args,
@@ -81,7 +96,15 @@ def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Batch:
                 "api_key": "k",
                 "base_url": "offline",
             },
-            get_user_agent_config=lambda _: {},
+            get_user_agent_config=lambda _: run_task.get_user_agent_config(
+                {
+                    "judge": {"api_key": key, "model_id": model},
+                    "user_agent_model": {
+                        "model_id": simulator,
+                        "base_url": "offline-user",
+                    },
+                }
+            ),
             discover_tasks=run_task.discover_tasks,
         )
 
@@ -201,3 +224,118 @@ def test_old_checkpoint_keeps_its_existing_resume_path(batch: Batch) -> None:
     run("judge-a", resume=True)
     assert work == [("T001", 1)]
     assert outcomes(traces) == {"T001": 1.0}
+
+
+def _dialogue_task(tasks: Path) -> None:
+    task = _make_task_dir(tasks, "C001", "C001") / "task.yaml"
+    with task.open("a", encoding="utf-8") as stream:
+        stream.write("user_agent:\n  enabled: true\n")
+
+
+@pytest.mark.parametrize("judge", ["judge-a", "judge-b"])
+def test_resume_keeps_the_simulator_for_retained_grades(
+    batch: Batch, judge: str
+) -> None:
+    tasks, traces, work, gateway, scores, run = batch
+    _dialogue_task(tasks)
+    scores["C001", 2] = {"error": "timeout", "task_score": 0, "passed": False}
+    run(judge, simulator="sim-a", trials=2)
+    before = {f: f.read_bytes() for f in traces.glob("*.json")}
+    work.clear()
+    gateway.clear()
+    scores.clear()
+
+    with pytest.raises(SystemExit) as error:
+        run(judge, simulator="sim-b", trials=2, resume=True, retry=True)
+    assert error.value.code == 1
+    assert not gateway and not work
+    assert before == {f: f.read_bytes() for f in traces.glob("*.json")}
+
+    run(judge, simulator=" sim-a ", trials=2, resume=True, retry=True, key="rotated")
+    assert work == [("C001", 2)]
+    raw = (traces / "batch_checkpoint.json").read_text(encoding="utf-8")
+    for row in json.loads(raw)["entries"]:
+        if row["task_id"] == "C001":
+            assert row["user_agent_model"] == "sim-a"
+        else:
+            assert "user_agent_model" not in row
+    assert "rotated" not in raw and "offline-user" not in raw
+
+
+def test_only_retained_dialogue_scores_bind_the_simulator(batch: Batch) -> None:
+    tasks, traces, work, _, scores, run = batch
+    _dialogue_task(tasks)
+    scores["C001", 1] = {"error": "timeout", "task_score": 0, "passed": False}
+    run("judge-a", simulator="sim-a")
+    scores.clear()
+    work.clear()
+    # T001 is retained. C001 has no grade, so it can use the judge fallback.
+    run("judge-a", simulator=" ", resume=True, retry=True)
+    assert work == [("C001", 1)]
+    run("judge-a", simulator="judge-a", resume=True)
+    with pytest.raises(SystemExit):
+        run("judge-a", simulator="sim-b", resume=True)
+    checkpoint = traces / "batch_checkpoint.json"
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    row = next(r for r in saved["entries"] if r["task_id"] == "C001")
+    assert row.pop("user_agent_model") == "judge-a"
+    checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    run("judge-a", simulator="sim-b", resume=True)
+    assert work == [("C001", 1)]
+
+
+@pytest.mark.parametrize("invalid", [None, 7, " "])
+def test_invalid_saved_simulator_preserves_the_checkpoint(
+    batch: Batch, invalid: Any
+) -> None:
+    tasks, traces, work, gateway, _, run = batch
+    _dialogue_task(tasks)
+    run("judge-a", simulator="sim-a")
+    path = traces / "batch_checkpoint.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    row = next(r for r in saved["entries"] if r["task_id"] == "C001")
+    row["user_agent_model"] = invalid
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    before = path.read_bytes()
+    work.clear()
+    gateway.clear()
+    with pytest.raises(SystemExit):
+        run("judge-a", simulator="sim-a", resume=True)
+    assert not work and not gateway and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("legacy_results", [False, True])
+def test_rewrite_preserves_unknown_simulator_per_trial(
+    batch: Batch, legacy_results: bool
+) -> None:
+    tasks, traces, work, gateway, scores, run = batch
+    _dialogue_task(tasks)
+    scores["C001", 2] = {"error": "timeout", "task_score": 0, "passed": False}
+    run("judge-a", simulator="sim-a", trials=2)
+    path = traces / "batch_checkpoint.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if legacy_results:
+        path.unlink()
+    else:
+        for row in saved["entries"]:
+            row.pop("user_agent_model", None)
+        path.write_text(json.dumps(saved), encoding="utf-8")
+    scores.clear()
+    work.clear()
+    run("judge-a", simulator="sim-b", trials=2, resume=True, retry=True)
+    assert work == [("C001", 2)]
+
+    rewritten = json.loads(path.read_text(encoding="utf-8"))
+    rows = {
+        row["trial"]["trial"]: row
+        for row in rewritten["entries"]
+        if row["task_id"] == "C001"
+    }
+    assert "user_agent_model" not in rows[1]
+    assert rows[2]["user_agent_model"] == "sim-b"
+    run("judge-a", simulator="sim-b", trials=2, resume=True)
+    assert json.loads(path.read_bytes())["entries"] == rewritten["entries"]
+    gateway.clear()
+    with pytest.raises(SystemExit):
+        run("judge-a", simulator="sim-c", trials=2, resume=True)
+    assert not gateway and work == [("C001", 2)]

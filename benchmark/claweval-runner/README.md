@@ -346,6 +346,13 @@ You can rotate credentials or switch models when only errors remain. The
 check cannot detect a different deployment behind the same ID. For older
 checkpoints without an ID, verify the judge yourself before resuming.
 
+For a retained dialogue grade, keep the same simulated user model as well.
+The checkpoint records the resolved `user_agent_model.model_id` on each
+new dialogue grade, including fallback to the judge. Credential rotation is fine.
+You can switch simulators when only ordinary tasks or execution errors remain.
+Check older results manually before resuming. Grades without a recorded
+simulator stay unidentified after a retry, even alongside new grades.
+
 Only one batch can write to a trace directory at a time. If a new run or
 another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for
