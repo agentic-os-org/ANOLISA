@@ -3,7 +3,7 @@
 use crate::store::{require, Result};
 use aw_exec::PackageLock;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::Write,
     os::{
         fd::AsRawFd,
@@ -11,6 +11,15 @@ use std::{
     },
     path::{Component, Path},
 };
+
+/// Compare the size and timestamps of a held descriptor across a bounded read.
+pub(super) fn unchanged(before: &Metadata, after: &Metadata) -> bool {
+    before.len() == after.len()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+}
 
 /// Validate an absolute path without symbolic ancestors.
 pub fn absolute(path: &Path) -> Result<()> {
@@ -31,12 +40,10 @@ pub fn absolute(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn relative(path: &str) -> Result<()> {
-    let parts: Vec<_> = path.split('/').collect();
+    let mut parts = path.split('/');
     require(
-        matches!(parts.first(), Some(&"bin" | &"libexec" | &"share"))
-            && parts
-                .iter()
-                .all(|p| !p.is_empty() && *p != "." && *p != ".."),
+        matches!(parts.next(), Some("bin" | "libexec" | "share"))
+            && parts.all(|p| !matches!(p, "" | "." | "..")),
         format!("invalid payload path: {path}"),
     )
 }

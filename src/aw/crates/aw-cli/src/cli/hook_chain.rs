@@ -5,7 +5,7 @@ mod worker;
 use super::{adapter, hook, run, Arguments, Exit, Result};
 use aw_adapter::{Adapter, HookOutput, NativeExit};
 use aw_exec::{CommandSpec, Limits};
-use aw_service::{Client, Operation};
+use aw_service::Client;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -272,27 +272,12 @@ fn invoke(
         if client.identity() != &binding.binding.identity {
             return Err("stale hook chain binding".into());
         }
-        let session_id = normalized["session_id"]
-            .as_str()
-            .ok_or("missing session")?
-            .into();
-        let operation = if event == "input.submit" {
-            Operation::CloseInputEvent {
-                instance_id: binding.binding.instance_id.clone(),
-                session_id,
-                turn_id: normalized["turn_id"].as_str().ok_or("missing turn")?.into(),
-            }
-        } else {
-            Operation::CloseHookEvent {
-                instance_id: binding.binding.instance_id.clone(),
-                event: event.into(),
-                session_id,
-                call_id: normalized["tool"]["call_id"]
-                    .as_str()
-                    .ok_or("missing call")?
-                    .into(),
-            }
-        };
+        let operation = hook::close_operation(
+            binding.binding.instance_id.clone(),
+            event,
+            &normalized,
+            "missing call",
+        )?;
         client.call(operation, deadline)?;
         Ok(())
     })();

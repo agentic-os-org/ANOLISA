@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -88,10 +88,7 @@ fn location(config: &Path, create: bool) -> Result<Option<(PathBuf, PathBuf)>> {
             return Err("invalid XDG_RUNTIME_DIR for AW connections".into());
         }
     }
-    if !private_directory(&root, create)? {
-        return Ok(None);
-    }
-    if !private_directory(&directory, create)? {
+    if !private_directory(&root, create)? || !private_directory(&directory, create)? {
         return Ok(None);
     }
     Ok(Some((configuration, path)))
@@ -99,32 +96,20 @@ fn location(config: &Path, create: bool) -> Result<Option<(PathBuf, PathBuf)>> {
 
 fn private_file(file: &File) -> Result<()> {
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.nlink() != 1
-    {
+    if !super::private_regular_file(&metadata) || metadata.nlink() != 1 {
         return Err("unsafe AW connection file".into());
     }
     Ok(())
 }
 
 fn read(path: &Path, configuration: &Path) -> Result<Option<Connection>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match super::open_record(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     private_file(&file)?;
-    let mut bytes = Vec::new();
-    file.take(65537).read_to_end(&mut bytes)?;
-    if bytes.len() > 65536 {
-        return Err("AW connection file exceeds limit".into());
-    }
+    let bytes = super::read_bounded(file, 65536, "AW connection file exceeds limit")?;
     let connection: Connection = serde_json::from_slice(&bytes)?;
     if connection.configuration != configuration {
         return Err("AW connection configuration path mismatch".into());

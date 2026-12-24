@@ -151,6 +151,18 @@ mod tests {
         })
     }
 
+    #[track_caller]
+    fn assert_arguments(args: Arguments, expected: Vec<(&str, &str)>) {
+        assert_eq!(
+            args.flags,
+            expected
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect()
+        );
+        assert!(args.native.is_empty());
+    }
+
     #[test]
     fn native_connections_keep_runtime_arguments() {
         for (input, expected) in [
@@ -186,14 +198,7 @@ mod tests {
         ] {
             let (command, args) = route(input).unwrap();
             assert_eq!(command, "install");
-            assert_eq!(
-                args.flags,
-                expected
-                    .into_iter()
-                    .map(|(key, value)| (key.into(), value.into()))
-                    .collect()
-            );
-            assert!(args.native.is_empty());
+            assert_arguments(args, expected);
         }
     }
 
@@ -244,14 +249,7 @@ mod tests {
             } else {
                 ("--socket", "/socket")
             });
-            assert_eq!(
-                args.flags,
-                expected
-                    .into_iter()
-                    .map(|(key, value)| (key.into(), value.into()))
-                    .collect()
-            );
-            assert!(args.native.is_empty());
+            assert_arguments(args, expected);
         }
     }
 

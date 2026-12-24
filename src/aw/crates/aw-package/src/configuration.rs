@@ -71,13 +71,10 @@ pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
         .and_then(|name| name.to_str())
         .ok_or_else(|| crate::Error::Invalid("short policy requires a UTF-8 filename".into()))?;
     let binding_path = aw_config::default_binding(settings.config);
+    let empty = Value::Object(Default::default());
     let capabilities = match &settings.policy {
-        Policy::None => Value::Object(Default::default()),
-        Policy::Template { definition, .. } => definition
-            .get("capabilities")
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Default::default())),
-        Policy::Command { .. } => Value::Object(Default::default()),
+        Policy::Template { definition, .. } => definition.get("capabilities").unwrap_or(&empty),
+        Policy::None | Policy::Command { .. } => &empty,
     };
     configure_using(
         settings,
@@ -102,13 +99,16 @@ pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
             } else {
                 None
             };
+            const MISSING_CAPABILITIES: &str =
+                "short policy templates must declare their enabled capabilities";
+            let capabilities = capabilities
+                .as_object()
+                .ok_or_else(|| crate::Error::Invalid(MISSING_CAPABILITIES.into()))?;
             require(
-                capabilities.as_object().is_some_and(|capabilities| {
-                    command.is_some()
-                        || !capabilities.is_empty()
-                        || bound["spec"]["events"] == serde_json::json!({})
-                }),
-                "short policy templates must declare their enabled capabilities",
+                command.is_some()
+                    || !capabilities.is_empty()
+                    || bound["spec"]["events"] == serde_json::json!({}),
+                MISSING_CAPABILITIES,
             )?;
             bound["spec"]["events"] = Value::Object(Default::default());
             let default_dir = settings.prefix.join("share/aw/providers");
@@ -122,10 +122,7 @@ pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
             paths::absolute(manifest_dir)?;
             let mut manifests = serde_json::Map::new();
             let mut providers = serde_json::Map::new();
-            for (id, selection) in capabilities
-                .as_object()
-                .ok_or_else(|| crate::Error::Invalid("invalid capability selection".into()))?
-            {
+            for (id, selection) in capabilities {
                 require(
                     !id.is_empty()
                         && id != "."
@@ -304,17 +301,17 @@ pub(crate) fn configure_using(
             )?;
         }
     }
-    let value = templates::document(settings, Some(&selection.packages))?;
+    let mut value = templates::document(settings, Some(&selection.packages))?;
     let yaml = serde_yaml_ng::to_string(&value)?;
-    let checked = if short_policy {
-        let mut binding = value.clone();
-        binding["spec"]["events"] = Value::Object(Default::default());
-        serde_yaml_ng::to_string(&binding)?.into_bytes()
+    let binding = if short_policy {
+        value["spec"]["events"] = Value::Object(Default::default());
+        Some(serde_yaml_ng::to_string(&value)?)
     } else {
-        yaml.clone().into_bytes()
+        None
     };
+    let checked = binding.as_deref().unwrap_or(&yaml);
     aw_config::Validator::new()
-        .and_then(|validator| validator.parse(&checked))
+        .and_then(|validator| validator.parse(checked.as_bytes()))
         .map_err(|error| crate::Error::Invalid(error.to_string()))?;
     selection.verify(prefix)?;
     publish(config, yaml.as_bytes())

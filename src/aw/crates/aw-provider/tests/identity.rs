@@ -14,15 +14,19 @@ fn invocation() -> Value {
     })
 }
 
-#[test]
-fn invocation_digest_binds_all_identity_layers_and_event() {
-    let protocol = Protocol::new().unwrap();
-    let context = IdentityContext {
+fn verified_context() -> IdentityContext {
+    IdentityContext {
         instance_id: "root".into(),
         startup_generation: Some("generation".into()),
         provenance: Provenance::PeerVerified,
         task_id: Some("task".into()),
-    };
+    }
+}
+
+#[test]
+fn invocation_digest_binds_all_identity_layers_and_event() {
+    let protocol = Protocol::new().unwrap();
+    let context = verified_context();
     let checked = protocol
         .bind_runtime_invocation(invocation(), &context)
         .unwrap();
@@ -87,12 +91,7 @@ fn invocation_identity_preserves_the_event_tool_name_limit() {
 #[test]
 fn obligations_require_the_identity_of_their_authorized_action() {
     let protocol = Protocol::new().unwrap();
-    let context = IdentityContext {
-        instance_id: "root".into(),
-        startup_generation: Some("generation".into()),
-        provenance: Provenance::PeerVerified,
-        task_id: Some("task".into()),
-    };
+    let context = verified_context();
     let identity = protocol
         .bind_runtime_invocation(invocation(), &context)
         .unwrap()
@@ -133,12 +132,7 @@ fn legacy_descriptions_report_protocol_version_mismatch() {
 #[test]
 fn process_reference_requires_verified_identity_and_binds_to_the_digest() {
     let protocol = Protocol::new().unwrap();
-    let mut context = IdentityContext {
-        instance_id: "root".into(),
-        startup_generation: Some("generation".into()),
-        provenance: Provenance::PeerVerified,
-        task_id: Some("task".into()),
-    };
+    let mut context = verified_context();
     let process = aw_provider::LinuxProcess {
         pid: 42,
         start_ticks: 456,

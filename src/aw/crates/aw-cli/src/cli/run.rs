@@ -8,13 +8,9 @@ use aw_adapter::LaunchFiles;
 use aw_exec::{CommandSpec, Limits, PackageLeases};
 use aw_service::{Binding, Operation, RunOutcome};
 use std::{
-    collections::BTreeMap,
     ffi::OsString,
     fs::{self, DirBuilder},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
-        process::ExitStatusExt,
-    },
+    os::unix::{fs::DirBuilderExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicI32},
     thread,
@@ -111,38 +107,41 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
         .as_str()
         .ok_or("configured Agent target not found")?;
     let adapter = adapter::select(name)?;
-    let argv: Vec<String> = agent["argv"]
+    let (program, configured) = agent["argv"]
         .as_array()
-        .ok_or("Agent argv missing")?
+        .and_then(|argv| argv.split_first())
+        .ok_or("Agent argv missing")?;
+    let program = program.as_str().ok_or("invalid Agent argument")?;
+    let mut native = configured
         .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
+        .map(|arg| {
+            arg.as_str()
+                .map(OsString::from)
                 .ok_or("invalid Agent argument")
         })
-        .collect::<std::result::Result<_, _>>()?;
-    let mut native = argv[1..].to_vec();
-    native.extend(args.native.clone());
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    native.extend(args.native.iter().map(OsString::from));
     let cwd = std::env::current_dir()?.canonicalize()?;
     let working_directory = cwd
         .to_str()
         .ok_or("non-UTF-8 working directory")?
         .to_owned();
     install_signals()?;
-    let executable = std::env::current_exe()?;
-    let _core_package_leases = PackageLeases::for_paths([executable.clone()])?;
-    if !std::fs::metadata(&executable)?.is_file() {
-        return Err("current AW executable is no longer available".into());
-    }
+    let (executable, _core_package_leases) = super::lease_executable()?;
     let mut command = CommandSpec {
-        program: argv[0].clone().into(),
-        args: native.iter().map(OsString::from).collect(),
+        program: program.into(),
+        args: native,
         cwd: cwd.clone(),
-        environment: std::env::vars_os().collect::<BTreeMap<_, _>>(),
+        environment: std::env::vars_os().collect(),
     };
     if !input.profiles().is_empty() {
         return super::profile_launch::launch(args, &bytes, input, command, shutdown_grace);
     }
+    let bypass_hook_trust = name == "codex"
+        && command
+            .args
+            .iter()
+            .any(|arg| arg == "--dangerously-bypass-hook-trust");
     let _agent_package_leases = PackageLeases::acquire([&mut command])?;
     let prepared = adapter.prepare(
         LaunchInput {
@@ -163,11 +162,7 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
         Ok(prepared) => prepared,
         Err(error) => return interrupted_error(error.into()),
     };
-    if name == "codex"
-        && native
-            .iter()
-            .any(|arg| arg == "--dangerously-bypass-hook-trust")
-    {
+    if bypass_hook_trust {
         eprintln!(
             "AW: honoring the explicitly supplied Codex hook-trust bypass for this invocation"
         );
@@ -432,10 +427,7 @@ fn hermes_retired(artifacts: &Artifacts, command: &CommandSpec, deadline: Instan
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Err(error) => return Err(error.into()),
     };
-    if !metadata.is_file()
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
+    if !super::private_regular_file(&metadata) {
         return Err("AW Hermes session list is not a private regular file".into());
     }
     let sessions: Vec<String> = serde_json::from_slice(&read_file(&path, 256 * 1024)?)?;

@@ -39,11 +39,10 @@ impl Installation {
             return Err("startup directory must be absolute".into());
         }
         let path = if python {
+            const REQUIRE_VENV: &str =
+                "Python setup requires an explicit dedicated venv site-packages directory";
             if path.file_name().and_then(|name| name.to_str()) != Some("site-packages") {
-                return Err(
-                    "Python setup requires an explicit dedicated venv site-packages directory"
-                        .into(),
-                );
+                return Err(REQUIRE_VENV.into());
             }
             let parent = path
                 .parent()
@@ -55,10 +54,7 @@ impl Installation {
                 .nth(3)
                 .ok_or("missing virtual environment")?;
             if !environment.join("pyvenv.cfg").is_file() {
-                return Err(
-                    "Python setup requires an explicit dedicated venv site-packages directory"
-                        .into(),
-                );
+                return Err(REQUIRE_VENV.into());
             }
             Cow::Owned(canonical)
         } else {
@@ -138,6 +134,16 @@ impl Installation {
         Err(format!("{name} changed during cleanup. The replacement was restored").into())
     }
 
+    fn publish(mut self, guidance: &Value) -> Result<Exit> {
+        self.verify()?;
+        let mut output = std::io::stdout().lock();
+        serde_json::to_writer(&mut output, guidance)?;
+        writeln!(output)?;
+        output.flush()?;
+        self.retained = true;
+        Ok(Exit::Code(0))
+    }
+
     fn verify(&self) -> Result<()> {
         let pinned = self.directory.metadata()?;
         let current = fs::symlink_metadata(&self.path)?;
@@ -209,11 +215,7 @@ pub(super) fn exec(args: &Arguments) -> Result<Exit> {
     let agent = &input.configuration().as_value()["spec"]["agents"][target];
     let argv: Vec<String> = serde_json::from_value(agent["argv"].clone())?;
     let (program, configured) = argv.split_first().ok_or("Agent argv missing")?;
-    let executable = std::env::current_exe()?;
-    let _core_package_leases = PackageLeases::for_paths([executable.clone()])?;
-    if !std::fs::metadata(&executable)?.is_file() {
-        return Err("current AW executable is no longer available".into());
-    }
+    let (executable, _core_package_leases) = super::lease_executable()?;
     let mut command = CommandSpec {
         program: program.into(),
         args: configured
@@ -287,13 +289,7 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
             installation.write_mode(name, bytes, 0o400)
         })?;
         let guidance = profile_launch::guidance(runtime, files)?;
-        installation.verify()?;
-        let mut output = std::io::stdout().lock();
-        serde_json::to_writer(&mut output, &guidance)?;
-        writeln!(output)?;
-        output.flush()?;
-        installation.retained = true;
-        return Ok(Exit::Code(0));
+        return installation.publish(&guidance);
     }
     let asset = aw_adapter::startup::asset(name)?;
     let mut descriptor = json!({"binary":std::env::current_exe()?.canonicalize()?,
@@ -343,16 +339,7 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
             json!(format!("{current} --import={import}").trim()),
         );
     }
-    installation.verify()?;
-    let mut output = std::io::stdout().lock();
-    serde_json::to_writer(
-        &mut output,
-        &json!({"environment":environment,"files":files}),
-    )?;
-    writeln!(output)?;
-    output.flush()?;
-    installation.retained = true;
-    Ok(Exit::Code(0))
+    installation.publish(&json!({"environment":environment,"files":files}))
 }
 
 fn qoder(args: &Arguments, configuration: &Path, config: &Value, target: &str) -> Result<Exit> {
