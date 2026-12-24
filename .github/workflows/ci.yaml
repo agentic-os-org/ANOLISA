@@ -18,6 +18,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_agent_sec_cgroup_probe:
+        description: 'Force run the SecCore Kubernetes cgroup probe checks'
+        required: false
+        type: boolean
+        default: false
       run_agentsight:
         description: 'Force run agentsight tests (ignore change detection)'
         required: false
@@ -82,6 +87,7 @@ jobs:
     outputs:
       copilot_shell: ${{ steps.changes.outputs.copilot_shell }}
       agent_sec_core: ${{ steps.changes.outputs.agent_sec_core }}
+      agent_sec_cgroup_probe: ${{ steps.changes.outputs.agent_sec_cgroup_probe }}
       agentsight: ${{ steps.changes.outputs.agentsight }}
       agentsight_resource: ${{ steps.changes.outputs.run_resources }}
       tokenless: ${{ steps.changes.outputs.tokenless }}
@@ -142,6 +148,7 @@ jobs:
 
           COPILOT_SHELL=false
           AGENT_SEC=false
+          AGENT_SEC_CGROUP_PROBE=false
           AGENTSIGHT=false
           TOKENLESS=false
           WS_CKPT=false
@@ -158,6 +165,9 @@ jobs:
           fi
           if echo "$CHANGED" | grep -q "^src/agent-sec-core/"; then
             AGENT_SEC=true
+          fi
+          if echo "$CHANGED" | grep -Eq '^src/agent-sec-core/v2/apps/asc-daemon/cgroup/|^src/agent-sec-core/packaging/build.mk$|^src/agent-sec-core/tests/packaging/test-daemon-build.sh$|^src/agentsight/src/bpf/vmlinux_x86.h$'; then
+            AGENT_SEC_CGROUP_PROBE=true
           fi
           if echo "$CHANGED" | grep -q "^src/agentsight/"; then
             AGENTSIGHT=true
@@ -208,7 +218,7 @@ jobs:
           # selects its resource check above, before functional-only triggers.
           while IFS= read -r path; do
             case "$path" in
-              .github/workflows/ci-sec-core.yaml) AGENT_SEC=true ;;
+              .github/workflows/ci-sec-core.yaml) AGENT_SEC=true; AGENT_SEC_CGROUP_PROBE=true ;;
               .github/workflows/ci-copilot-shell.yaml) COPILOT_SHELL=true ;;
               .github/workflows/ci-tokenless.yaml) TOKENLESS=true ;;
               .github/workflows/ci-ws-ckpt.yaml) WS_CKPT=true ;;
@@ -245,6 +255,10 @@ jobs:
           if [[ "${{ inputs.run_agent_sec }}" == "true" ]]; then
             AGENT_SEC=true
           fi
+          if [[ "${{ inputs.run_agent_sec_cgroup_probe }}" == "true" ]]; then
+            AGENT_SEC=true
+            AGENT_SEC_CGROUP_PROBE=true
+          fi
           if [[ "${{ inputs.run_agentsight }}" == "true" ]]; then
             AGENTSIGHT=true
             run_resources=true
@@ -273,6 +287,7 @@ jobs:
 
           echo "copilot_shell=$COPILOT_SHELL" >> $GITHUB_OUTPUT
           echo "agent_sec_core=$AGENT_SEC" >> $GITHUB_OUTPUT
+          echo "agent_sec_cgroup_probe=$AGENT_SEC_CGROUP_PROBE" >> $GITHUB_OUTPUT
           echo "agentsight=$AGENTSIGHT" >> $GITHUB_OUTPUT
           echo "run_resources=$run_resources" >> "$GITHUB_OUTPUT"
           echo "tokenless=$TOKENLESS" >> $GITHUB_OUTPUT
@@ -292,6 +307,7 @@ jobs:
           echo "|-----------|---------|" >> $GITHUB_STEP_SUMMARY
           echo "| copilot-shell | $COPILOT_SHELL |" >> $GITHUB_STEP_SUMMARY
           echo "| agent-sec-core | $AGENT_SEC |" >> $GITHUB_STEP_SUMMARY
+          echo "| agent-sec-core Kubernetes cgroup probe | $AGENT_SEC_CGROUP_PROBE |" >> $GITHUB_STEP_SUMMARY
           echo "| agentsight | $AGENTSIGHT |" >> $GITHUB_STEP_SUMMARY
           echo "| agentsight resources | $run_resources |" >> "$GITHUB_STEP_SUMMARY"
           echo "| tokenless | $TOKENLESS |" >> $GITHUB_STEP_SUMMARY
@@ -365,6 +381,8 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.agent_sec_core == 'true'
     uses: ./.github/workflows/ci-sec-core.yaml
+    with:
+      run_cgroup_probe: ${{ needs.detect-changes.outputs.agent_sec_cgroup_probe == 'true' }}
     secrets:
       CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 

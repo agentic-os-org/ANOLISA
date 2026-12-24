@@ -2,6 +2,12 @@ name: CI / sec-core tests
 
 on:
   workflow_call:
+    inputs:
+      run_cgroup_probe:
+        description: Run the real Kubernetes cgroup probe build and load checks
+        required: false
+        type: boolean
+        default: false
     secrets:
       CI_SCCACHE_REDIS_WRITER_PASSWORD:
         required: false
@@ -14,6 +20,103 @@ env:
   RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
 
 jobs:
+  test-agent-sec-cgroup-probe:
+    name: Test SecCore Kubernetes cgroup probe
+    if: inputs.run_cgroup_probe
+    runs-on: anolisa-k8s-general-ci-x64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /src/agentsight/src/bpf/vmlinux_x86.h
+            /LICENSE
+          sparse-checkout-cone-mode: false
+
+      - name: Install probe build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm gcc pkg-config libbpf-dev libelf-dev
+
+      - name: Compile and inspect the real probe artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_dir="$RUNNER_TEMP/sec-core-cgroup-probe"
+          headers="$GITHUB_WORKSPACE/src/agentsight/src/bpf"
+          make -C src/agent-sec-core stage-kubernetes-cgroup-probe \
+            BUILD_DIR="$build_dir" TARGET_ARCH=x86_64 BPF_HEADERS="$headers"
+          helper="$build_dir/v2/cgroup-probe/rootfs/usr/libexec/agent-sec/kubernetes-memory-cgroup"
+          object="$helper.bpf.o"
+          test -x "$helper"
+          test -s "$object"
+          llvm-readelf -h "$object" | grep -q 'ELF Header'
+          llvm-readelf -S "$object" | grep -Eq '\.BTF(\.ext)?'
+
+  test-agent-sec-cgroup-probe-load:
+    name: Load SecCore Kubernetes cgroup probe (Linux 5.10)
+    if: inputs.run_cgroup_probe
+    needs: test-agent-sec-cgroup-probe
+    runs-on: anolisa-agentsight-kernel510-x64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /src/agentsight/src/bpf/vmlinux_x86.h
+            /LICENSE
+          sparse-checkout-cone-mode: false
+
+      - name: Verify the isolated kernel runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_kernel=$(uname -r)
+          case "$actual_kernel" in
+            5.10.*) ;;
+            *)
+              echo "Expected a Linux 5.10 runner, got $actual_kernel" >&2
+              exit 1
+              ;;
+          esac
+          sudo -n true
+          sudo test -r /sys/kernel/btf/vmlinux
+          test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+          echo "Kernel: $actual_kernel"
+
+      - name: Install probe build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-15 llvm-15 gcc pkg-config libbpf-dev libelf-dev
+          echo "/usr/lib/llvm-15/bin" >> "$GITHUB_PATH"
+
+      - name: Compile, load and release the probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_dir="$RUNNER_TEMP/sec-core-cgroup-probe"
+          headers="$GITHUB_WORKSPACE/src/agentsight/src/bpf"
+          make -C src/agent-sec-core stage-kubernetes-cgroup-probe \
+            BUILD_DIR="$build_dir" TARGET_ARCH=x86_64 BPF_HEADERS="$headers" \
+            CLANG=clang-15
+          helper="$build_dir/v2/cgroup-probe/rootfs/usr/libexec/agent-sec/kubernetes-memory-cgroup"
+          object="$helper.bpf.o"
+          install_dir=/usr/libexec/agent-sec
+          cleanup() {
+            sudo rm -f "$install_dir/kubernetes-memory-cgroup" \
+              "$install_dir/kubernetes-memory-cgroup.bpf.o"
+          }
+          trap cleanup EXIT
+          sudo install -Dm755 "$helper" "$install_dir/kubernetes-memory-cgroup"
+          sudo install -Dm644 "$object" "$install_dir/kubernetes-memory-cgroup.bpf.o"
+
+          pod_uid=00000000-0000-0000-0000-000000000000
+          observer=$(printf '%064d' 0)
+          printf '' | sudo -n timeout --signal=TERM 30s \
+            "$install_dir/kubernetes-memory-cgroup" "$pod_uid" "$observer"
+
   test-agent-sec-core:
     name: Test sec-core components
     runs-on: anolisa-k8s-general-ci-x64
