@@ -87,6 +87,43 @@ def test_counter_golden_values_and_tolerant_lines(
     assert result == expected
 
 
+def test_unreadable_logs_do_not_abort_token_audit_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "traces"
+    for name in ("bad-run", "good-run"):
+        run = root / name
+        sessions = run / "sessions"
+        sessions.mkdir(parents=True)
+        session = {"message": {"role": "assistant", "usage": {"input": 10, "output": 3}}}
+        trace = {
+            "type": "message",
+            "message": {"role": "assistant"},
+            "usage": {"input_tokens": 10, "output_tokens": 3},
+        }
+        (sessions / "trial.session.jsonl").write_text(json.dumps(session) + "\n", encoding="utf-8")
+        (run / "trial.jsonl").write_text(json.dumps(trace) + "\n", encoding="utf-8")
+    bad_session = root / "bad-run" / "sessions" / "trial.session.jsonl"
+    original_open = Path.open
+
+    def fail_bad_session(self: Path, *args: Any, **kwargs: Any):
+        if self == bad_session:
+            raise PermissionError("denied")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_bad_session)
+    csv_path = tmp_path / "audit.csv"
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), "--root", str(root), "--csv", str(csv_path)]
+    )
+    MODULE.main()
+    captured = capsys.readouterr()
+    assert "unreadable input: denied" in captured.err
+    assert "good-run" in csv_path.read_text(encoding="utf-8")
+    assert "total_pairs: 2" in captured.out
+    assert "matched: 1" in captured.out
+
+
 @pytest.mark.parametrize("reader", ["session_totals", "trace_totals"])
 def test_large_logs_use_less_memory_than_the_file(tmp_path: Path, reader: str) -> None:
     path = tmp_path / "large.jsonl"

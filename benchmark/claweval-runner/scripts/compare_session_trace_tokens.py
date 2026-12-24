@@ -49,31 +49,35 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
     """Stream physical records without buffering the complete transcript."""
-    with path.open("rb") as source:
-        for number, raw in enumerate(source, 1):
-            try:
-                line = raw.decode("utf-8-sig" if number == 1 else "utf-8")
-            except UnicodeDecodeError:
-                print(f"{path}:{number}: invalid UTF-8", file=sys.stderr)
-                yield None
-                continue
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line, object_pairs_hook=_unique_fields)
-            except _DuplicateField:
-                # Never certify a pair after silently discarding an earlier count.
-                print(f"{path}:{number}: duplicate JSON field", file=sys.stderr)
-                yield None
-                continue
-            except json.JSONDecodeError:
-                print(f"{path}:{number}: malformed JSON record", file=sys.stderr)
-                yield None
-                continue
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(record, dict):
-                yield record
+    try:
+        with path.open("rb") as source:
+            for number, raw in enumerate(source, 1):
+                try:
+                    line = raw.decode("utf-8-sig" if number == 1 else "utf-8")
+                except UnicodeDecodeError:
+                    print(f"{path}:{number}: invalid UTF-8", file=sys.stderr)
+                    yield None
+                    continue
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line, object_pairs_hook=_unique_fields)
+                except _DuplicateField:
+                    # Never certify a pair after silently discarding an earlier count.
+                    print(f"{path}:{number}: duplicate JSON field", file=sys.stderr)
+                    yield None
+                    continue
+                except json.JSONDecodeError:
+                    print(f"{path}:{number}: malformed JSON record", file=sys.stderr)
+                    yield None
+                    continue
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except OSError as exc:
+        print(f"{path}: unreadable input: {exc}", file=sys.stderr)
+        yield None
 
 
 def _token_count(value: Any) -> int | None:
