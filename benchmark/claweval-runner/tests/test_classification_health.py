@@ -246,8 +246,9 @@ def test_invalid_saved_classification_is_local_to_one_trial(monkeypatch, invalid
     assert valid["failure_category"] == "other"
 
 
+@pytest.mark.parametrize("language", ["json", " json", "\tjson", ""])
 @pytest.mark.parametrize("delimiter", [" ", "\r", "\n"])
-def test_analyzer_reuses_valid_fenced_judgments(tmp_path, monkeypatch, delimiter):
+def test_analyzer_reuses_valid_fenced_judgments(tmp_path, monkeypatch, delimiter, language):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
     import analyze
 
@@ -258,7 +259,7 @@ def test_analyzer_reuses_valid_fenced_judgments(tmp_path, monkeypatch, delimiter
 
     def create(**kwargs):
         calls.append(kwargs["model"])
-        content = "```json" + delimiter + json.dumps(verdict) + "```"
+        content = "```" + language + delimiter + json.dumps(verdict) + "```"
         message = types.SimpleNamespace(content=content)
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
 

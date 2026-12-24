@@ -268,7 +268,7 @@ Do NOT include any other text or explanation. Only output the JSON."""
 def parse_classification(text: str) -> dict:
     if not text:
         raise ValueError("empty classification")
-    fence = re.fullmatch(r"```(?:[\w+-]+)?\s*(.*?)\s*```", text, re.DOTALL)
+    fence = re.fullmatch(r"```(?:[ \t]*[\w+-]+)?\s*(.*?)\s*```", text, re.DOTALL)
     result = json.loads(fence.group(1) if fence else text)
     if not _valid_classification(result):
         raise ValueError("invalid failure classification")
