@@ -28,7 +28,7 @@ Usage:
     python scripts/run_task_compare.py --batch --tasks T001zh_email_triage T002zh_invoice
     python scripts/run_task_compare.py --batch --range 1-10 --prefix T
     python scripts/run_task_compare.py --batch --tag general --parallel 8
-    python scripts/run_task_compare.py --batch --tasks-file tests/input_tasks.txt
+    python scripts/run_task_compare.py --mode ce-runner --batch --tasks-file tests/input_tasks.txt
 
     # Specify config file
     python scripts/run_task_compare.py T009zh_contact_lookup --config config_general.yaml
@@ -57,6 +57,8 @@ def find_task_dir(task_id: str) -> Path | None:
         return task_dir
 
     # Only use a case-insensitive fallback when it identifies one task.
+    if not TASKS_DIR.is_dir():
+        return None
     match = None
     for d in TASKS_DIR.iterdir():
         if (
@@ -251,6 +253,15 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     Returns dict mapping task_id -> trace_path. A failed command with no
     explicit task IDs raises CalledProcessError because no row can carry it.
     """
+    if parallel <= 0:
+        raise ValueError(f"--parallel must be a positive integer, got {parallel}")
+    if trials <= 0:
+        raise ValueError(f"--trials must be a positive integer, got {trials}")
+    if tasks_file:
+        raise ValueError(
+            "native batch does not support --tasks-file; use --mode ce-runner"
+        )
+
     cmd = [
         "claw-eval", "batch",
         "--parallel", str(parallel),
@@ -315,6 +326,13 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
     Returns dict mapping task_id -> trace_path. A failed command with no
     explicit task IDs raises CalledProcessError because no row can carry it.
     """
+    if parallel <= 0:
+        raise ValueError(f"--parallel must be a positive integer, got {parallel}")
+    if timeout <= 0:
+        raise ValueError(f"--timeout must be a positive integer, got {timeout}")
+    if trials <= 0:
+        raise ValueError(f"--trials must be a positive integer, got {trials}")
+
     cmd = [
         "ce-runner", "batch",
         "--parallel", str(parallel),
@@ -386,7 +404,7 @@ Batch mode:
   %(prog)s --batch --tasks T001zh_email_triage T002zh_invoice --parallel 4
   %(prog)s --batch --range 1-10 --prefix T
   %(prog)s --batch --tag general
-  %(prog)s --batch --tasks-file tests/input_tasks.txt
+  %(prog)s --mode ce-runner --batch --tasks-file tests/input_tasks.txt
 """,
     )
     parser.add_argument("task", nargs="?", default=None,
@@ -421,6 +439,13 @@ Batch mode:
 
     args = parser.parse_args()
 
+    if args.parallel <= 0:
+        print(f"--parallel must be a positive integer, got {args.parallel}", file=sys.stderr)
+        sys.exit(1)
+    if args.timeout <= 0:
+        print(f"--timeout must be a positive integer, got {args.timeout}", file=sys.stderr)
+        sys.exit(1)
+
     # ── Batch mode ────────────────────────────────────────────────────────
     if args.batch:
         return _run_batch_mode(args)
@@ -435,13 +460,16 @@ Batch mode:
         parser.error(str(error))
     if not task_dir:
         print(f"❌ Task not found: {args.task}", file=sys.stderr)
-        print(f"\nAvailable tasks (first 20):")
-        for i, d in enumerate(sorted(TASKS_DIR.iterdir())):
-            if d.is_dir() and (d / "task.yaml").is_file():
-                print(f"  {d.name}")
-                if i >= 19:
-                    print(f"  ...")
-                    break
+        if TASKS_DIR.is_dir():
+            print("\nAvailable tasks (first 20):")
+            shown = 0
+            for d in sorted(TASKS_DIR.iterdir()):
+                if d.is_dir() and (d / "task.yaml").is_file():
+                    if shown >= 20:
+                        print("  ...")
+                        break
+                    print(f"  {d.name}")
+                    shown += 1
         sys.exit(1)
 
     print(f"\nTask: {task_dir.name}")
@@ -502,10 +530,34 @@ def _run_batch_mode(args) -> None:
               file=sys.stderr)
         sys.exit(1)
 
-    if args.mode != "ce-runner" and args.prefix and (
-        args.tag or args.filter_str or args.tasks_file or task_ids
-    ):
-        print("Combine native --prefix only with --range for task selection", file=sys.stderr)
+    if args.mode != "ce-runner" and args.tasks_file:
+        print(
+            "native batch does not support --tasks-file; use --mode ce-runner",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    selector_groups: list[str] = []
+    if task_ids:
+        selector_groups.append("--tasks")
+    if args.tasks_file:
+        selector_groups.append("--tasks-file")
+    if args.filter_str:
+        selector_groups.append("--filter")
+    if args.tag:
+        selector_groups.append("--tag")
+    if args.prefix or args.range_str:
+        selector_groups.append("--prefix/--range")
+    if len(selector_groups) > 1:
+        if args.mode != "ce-runner" and args.prefix:
+            print("Combine native --prefix only with --range for task selection", file=sys.stderr)
+        else:
+            joined = ", ".join(selector_groups)
+            print(
+                f"Cannot combine multiple batch task selectors ({joined}); "
+                "only --prefix with --range may be combined",
+                file=sys.stderr,
+            )
         sys.exit(1)
 
     print(f"\n{'='*60}")
