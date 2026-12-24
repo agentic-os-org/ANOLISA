@@ -227,6 +227,7 @@ def phase_grade(
     env_snapshot_path: str | None = None,
     *,
     task_snapshot: str | None = None,
+    expected_grader_sha256: str | None = None,
 ) -> dict:
     """Grade the converted trace. Returns scores from the trace's grading_result event.
 
@@ -266,6 +267,8 @@ def phase_grade(
         cmd.extend(["--env-snapshot", resolved_env_snapshot])
     if resolved_task_snapshot is not None:
         cmd.extend(["--task-snapshot", resolved_task_snapshot])
+    if expected_grader_sha256 is not None:
+        cmd.extend(["--expected-grader-sha256", expected_grader_sha256])
 
     err_log = os.path.join(
         os.path.dirname(resolved_trace),

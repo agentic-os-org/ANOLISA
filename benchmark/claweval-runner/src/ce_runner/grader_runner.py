@@ -33,6 +33,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import inspect
 import json
 import math
@@ -80,6 +82,53 @@ class _TraceChanged(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("trace changed during grading; retry with the latest evidence")
+
+
+class _GraderChanged(RuntimeError):
+    """A batch worker would grade a different revision from the checkpoint."""
+
+
+def _load_batch_grader(directory: Path, task_id: str, expected: str) -> Any:
+    """Compile the exact bytes checked against the batch checkpoint."""
+    from ce_runner._common import task_grader_digest, task_grader_path
+
+    path = task_grader_path(directory, task_id)
+    changed = _GraderChanged(
+        "Grader changed since batch selection. Restore grader.py and retry "
+        "with --retry-failed or start a new batch."
+    )
+    if not path.is_file():
+        if expected == "missing":
+            raise FileNotFoundError(f"No grader found at {path} for task_id={task_id!r}")
+        raise changed
+    if expected == "missing":
+        raise changed
+    spec = importlib.util.spec_from_file_location(f"task_grader_{task_id}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load grader module from {path}")
+    try:
+        source = spec.loader.get_data(str(path))
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        raise changed from exc
+    if hashlib.sha256(source).hexdigest() != expected:
+        raise changed
+
+    # Mirror the pinned registry's class lookup without reopening the source.
+    from claw_eval.graders.base import AbstractGrader
+
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(source, str(path), "exec", dont_inherit=True), vars(module))
+    for _, cls in inspect.getmembers(module, inspect.isclass):
+        if cls.__module__ == module.__name__ and issubclass(cls, AbstractGrader):
+            grader = cls()
+            try:
+                current = task_grader_digest(directory, task_id)
+            except (FileNotFoundError, IsADirectoryError) as exc:
+                raise changed from exc
+            if current != expected:
+                raise changed
+            return grader
+    raise ValueError(f"No AbstractGrader subclass found in {path}")
 
 
 class _IncompleteTrace(RuntimeError):
@@ -670,6 +719,7 @@ def grade_trace(
     grading_attempt_id: str | None = None,
     require_trace_end: bool = False,
     task_snapshot: str | Path | None = None,
+    expected_grader_sha256: str | None = None,
 ) -> dict:
     """Grade an offline archive. Require a terminal event for live inputs."""
     trace_path = Path(validate_grader_file_path(trace_path, label="--trace", must_exist=False))
@@ -772,7 +822,10 @@ def grade_trace(
 
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
-    grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
+    if expected_grader_sha256 is None:
+        grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
+    else:
+        grader = _load_batch_grader(task_yaml_path.parent, task.task_id, expected_grader_sha256)
     print(f"[grader]   grader: {type(grader).__name__}", file=sys.stderr)
 
     # Configure LLM judge
@@ -930,6 +983,7 @@ def main():
         help="Grade a closed legacy archive without trace_end. Never use on a live trace.",
     )
     parser.add_argument("--grading-attempt-id", help=argparse.SUPPRESS)
+    parser.add_argument("--expected-grader-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--trace", required=True, help="Path to trace JSONL")
     parser.add_argument("--task-yaml", required=True, help="Path to task.yaml")
     parser.add_argument("--task-snapshot", help=argparse.SUPPRESS)
@@ -983,8 +1037,9 @@ def main():
                 grading_attempt_id=args.grading_attempt_id,
                 require_trace_end=not args.allow_missing_trace_end,
                 task_snapshot=str(task_snapshot_path) if task_snapshot_path is not None else None,
+                expected_grader_sha256=args.expected_grader_sha256,
             )
-        except (_TraceChanged, _IncompleteTrace) as exc:
+        except (_TraceChanged, _IncompleteTrace, _GraderChanged) as exc:
             # Distinguish a rejected publication from a post-write failure.
             parser.exit(getattr(os, "EX_TEMPFAIL", 75), f"[grader] {exc}\n")
         finally:
