@@ -38,38 +38,87 @@ static SHAPES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     // Keep the leading delimiter in the replacement; Rust regex does not need lookbehind.
-    Regex::new(r#"(?i)(^|[^A-Za-z0-9_])(["']?(?:agent_sec_model_api_key|anthropic_api_key|anthropic_auth_token|openai_api_key|api[_-]?(?:key|token)|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|token|secret|password|passwd)["']?[^\S\r\n\x1c-\x1e\x85\x{2028}\x{2029}]*[:=][^\S\r\n\x1c-\x1e\x85\x{2028}\x{2029}]*)(["']?)([^\s,;"'}]{4,})"#)
+    // Quoted values match through the closing quote or the end of the line (fail-closed).
+    // The line break is captured so the scan can resume at it and keep it as the next
+    // line's leading delimiter.
+    Regex::new(r#"(?i)(^|[^A-Za-z0-9_])(["']?(?:agent_sec_model_api_key|anthropic_api_key|anthropic_auth_token|openai_api_key|api[_-]?(?:key|token)|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|token|secret|password|passwd)["']?[^\S\r\n\x1c-\x1e\x85\x{2028}\x{2029}]*[:=][^\S\r\n\x1c-\x1e\x85\x{2028}\x{2029}]*)(?:"((?:\\[^\r\n]|[^"\\\r\n])*(?:\\)?)(?:"|(\r\n|\r|\n|$))|'((?:\\[^\r\n]|[^'\\\r\n])*(?:\\)?)(?:'|(\r\n|\r|\n|$))|([^\s,;"'}]{4,}))"#)
         .expect("fixed credential assignment expression must compile")
 });
+
+fn placeholder(value: &str) -> bool {
+    value == "[REDACTED]" || value.starts_with("[REDACTED]__ASC_OPAQUE_")
+}
+
+fn redact_quoted(
+    captures: &Captures<'_>,
+    quote: char,
+    value: &str,
+    unclosed: bool,
+) -> Option<String> {
+    let too_short = if unclosed {
+        value.is_empty()
+    } else {
+        value.chars().count() < 4
+    };
+    if placeholder(value) || too_short {
+        return None;
+    }
+    Some(format!(
+        "{}{}{}[REDACTED]{}",
+        &captures[1], &captures[2], quote, quote
+    ))
+}
+
+fn replacement(captures: &Captures<'_>) -> Option<String> {
+    if let Some(value) = captures.get(3) {
+        return redact_quoted(captures, '"', value.as_str(), captures.get(4).is_some());
+    }
+    if let Some(value) = captures.get(5) {
+        return redact_quoted(captures, '\'', value.as_str(), captures.get(6).is_some());
+    }
+    let value = &captures[7];
+    let identifier = value.contains('.')
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+    if placeholder(value) || identifier || value.contains(['(', ')', '[', ']']) {
+        None
+    } else {
+        Some(format!("{}{}\"[REDACTED]\"", &captures[1], &captures[2]))
+    }
+}
 
 pub(crate) fn text(input: &str) -> String {
     let mut result = input.to_owned();
     for pattern in SHAPES.iter() {
         result = pattern.replace_all(&result, "[REDACTED]").into_owned();
     }
-    ASSIGNMENT
-        .replace_all(&result, |captures: &Captures<'_>| {
-            let quote = &captures[3];
-            let value = &captures[4];
-            let identifier = value.contains('.')
-                && value
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
-            if value.starts_with("[REDACTED]")
-                || (quote.is_empty() && (identifier || value.contains(['(', ')', '[', ']'])))
-            {
-                captures[0].to_owned()
-            } else if quote.is_empty() {
-                format!("{}{}\"[REDACTED]\"", &captures[1], &captures[2])
-            } else {
-                format!("{}{}{}[REDACTED]", &captures[1], &captures[2], quote)
-            }
-        })
-        .into_owned()
+    let mut output = String::with_capacity(result.len());
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(captures) = ASSIGNMENT.captures_at(&result, search) {
+        let whole = captures
+            .get(0)
+            .expect("the assignment match is never empty");
+        let line_break = captures
+            .get(4)
+            .or_else(|| captures.get(6))
+            .filter(|line_break| !line_break.is_empty());
+        let end = line_break.map_or(whole.end(), |line_break| line_break.start());
+        output.push_str(&result[copied..whole.start()]);
+        match replacement(&captures) {
+            Some(value) => output.push_str(&value),
+            None => output.push_str(&result[whole.start()..end]),
+        }
+        copied = end;
+        search = end;
+    }
+    output.push_str(&result[copied..]);
+    output
 }
 
 fn sensitive(key: &str) -> bool {
@@ -383,6 +432,146 @@ mod tests {
             text("if not api_key:\n  stop()"),
             "if not api_key:\n  stop()"
         );
+    }
+
+    #[test]
+    fn quoted_assignments_redact_through_the_closing_quote() {
+        for (source, expected) in [
+            ("token = \"secret,with,commas\"", "token = \"[REDACTED]\""),
+            ("token = \"abc,secret\"", "token = \"[REDACTED]\""),
+            ("token = 'abc,secret'", "token = '[REDACTED]'"),
+            ("api_key = 'part1;part2,part3}'", "api_key = '[REDACTED]'"),
+            (
+                "password = \"my secret passphrase\"",
+                "password = \"[REDACTED]\"",
+            ),
+            (
+                r#"password = "foo\"barsecret""#,
+                "password = \"[REDACTED]\"",
+            ),
+            (r"token = 'a\'b; c'  # keep", "token = '[REDACTED]'  # keep"),
+            (
+                "token = \"[REDACTED] more-secret\"",
+                "token = \"[REDACTED]\"",
+            ),
+            ("token = \"[REDACTED],secret\"", "token = \"[REDACTED]\""),
+            (
+                "{\"password\":\"abc,def\"}",
+                "{\"password\":\"[REDACTED]\"}",
+            ),
+            (
+                "token = \"abc,def\"\nnext = \"keep\"",
+                "token = \"[REDACTED]\"\nnext = \"keep\"",
+            ),
+        ] {
+            assert_eq!(text(source), expected, "{source}");
+            assert_eq!(text(expected), expected, "idempotent: {expected}");
+        }
+    }
+
+    #[test]
+    fn unclosed_quoted_assignments_fail_closed_through_end_of_line() {
+        for (source, expected) in [
+            ("token = \"abc unclosed", "token = \"[REDACTED]\""),
+            ("token = \"unclosed,secret", "token = \"[REDACTED]\""),
+            ("token = 'abc unclosed", "token = '[REDACTED]'"),
+            ("token = 'unclosed;secret", "token = '[REDACTED]'"),
+            ("password = \"s3cr3t-value", "password = \"[REDACTED]\""),
+            (
+                "password = 'my unclosed passphrase",
+                "password = '[REDACTED]'",
+            ),
+            ("password = \"ab", "password = \"[REDACTED]\""),
+            ("password = 'ab", "password = '[REDACTED]'"),
+            (
+                r#"password = "escaped\"quote-secret"#,
+                "password = \"[REDACTED]\"",
+            ),
+            (
+                r"password = 'escaped\'quote-secret",
+                "password = '[REDACTED]'",
+            ),
+            ("token = \"[REDACTED] more-secret", "token = \"[REDACTED]\""),
+            ("token = \"abc,\ndef\"", "token = \"[REDACTED]\"\ndef\""),
+            ("token = 'abc,\ndef'", "token = '[REDACTED]'\ndef'"),
+            (
+                "password = \"line1-secret\nline2\"",
+                "password = \"[REDACTED]\"\nline2\"",
+            ),
+            (
+                "password = 'line1-secret\nline2'",
+                "password = '[REDACTED]'\nline2'",
+            ),
+            (
+                "password = \"line1-secret\r\nline2\"",
+                "password = \"[REDACTED]\"\r\nline2\"",
+            ),
+            (
+                "password = 'line1-secret\rline2'",
+                "password = '[REDACTED]'\rline2'",
+            ),
+            (
+                "token = \"unfinished\\\ncontinued\"",
+                "token = \"[REDACTED]\"\ncontinued\"",
+            ),
+            (
+                "token = 'unfinished\\\ncontinued'",
+                "token = '[REDACTED]'\ncontinued'",
+            ),
+            (
+                "token = \"abc\ntoken = \"def,ghi\"",
+                "token = \"[REDACTED]\"\ntoken = \"[REDACTED]\"",
+            ),
+            (
+                "token = \"abc\r\ntoken = \"def,ghi\"",
+                "token = \"[REDACTED]\"\r\ntoken = \"[REDACTED]\"",
+            ),
+            (
+                "token = \"abc\rtoken = \"def,ghi\"",
+                "token = \"[REDACTED]\"\rtoken = \"[REDACTED]\"",
+            ),
+            (
+                "token = \"[REDACTED]\ntoken = \"def,ghi\"",
+                "token = \"[REDACTED]\ntoken = \"[REDACTED]\"",
+            ),
+        ] {
+            assert_eq!(text(source), expected, "{source}");
+            assert_eq!(text(expected), expected, "idempotent: {expected}");
+        }
+    }
+
+    #[test]
+    fn unclosed_quoted_assignments_with_many_backslashes_fail_closed() {
+        for quote in ['"', '\''] {
+            for count in [5000, 5001] {
+                let source = format!("password = {quote}{}", "\\".repeat(count));
+                let expected = format!("password = {quote}[REDACTED]{quote}");
+                assert_eq!(text(&source), expected, "{quote} x {count}");
+                assert_eq!(text(&expected), expected, "idempotent: {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_assignments_preserve_short_values_placeholders_and_expressions() {
+        for source in [
+            "token = \"\"",
+            "token = \"abc\"",
+            "token = 'abc'",
+            "token = \"",
+            "token = '",
+            "token = \"[REDACTED]\"",
+            "token = '[REDACTED]'",
+            "token = \"[REDACTED]",
+            "token = '[REDACTED]",
+            "token = \"[REDACTED]__ASC_OPAQUE_00000000_00000001__\"",
+            "token = Path('input').read_text()",
+            "token = os.environ['TOKEN']",
+            "token = config.token",
+            "token = get_secret()",
+        ] {
+            assert_eq!(text(source), source, "{source}");
+        }
     }
 
     #[test]

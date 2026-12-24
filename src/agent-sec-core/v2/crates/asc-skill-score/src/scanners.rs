@@ -257,6 +257,30 @@ mod tests {
     }
 
     #[test]
+    fn evidence_scan_redacts_quoted_secrets_with_delimiters() -> Result<()> {
+        let model = RemoteModel::resolve(
+            std::path::Path::new("/nonexistent/score-test"),
+            &BTreeMap::from([
+                ("ANTHROPIC_API_KEY".into(), "local-test-model-secret".into()),
+                (
+                    "ANTHROPIC_BASE_URL".into(),
+                    "https://dashscope.aliyuncs.com/apps/anthropic".into(),
+                ),
+            ]),
+        )?;
+        let raw = "token = \"secret,with,commas\"\npassword = 'abc;def}'\n";
+        let mut files = BTreeMap::from([("event:1".into(), raw.into())]);
+        let result = scan(&mut files, &model, false)?;
+        assert_eq!(
+            files["event:1"],
+            "token = \"[REDACTED]\"\npassword = '[REDACTED]'\n"
+        );
+        assert!(!result.to_string().contains("secret,with,commas"));
+        assert!(!result.to_string().contains("abc;def}"));
+        Ok(())
+    }
+
+    #[test]
     fn review_masks_do_not_rewrite_execution_files_or_collide_with_documented_output() -> Result<()>
     {
         let model = RemoteModel::resolve(
