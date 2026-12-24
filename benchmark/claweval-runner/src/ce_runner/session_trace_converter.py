@@ -692,7 +692,7 @@ def convert_session_to_trace(
         if latest is None or instant > latest:
             latest = instant
 
-    # 2. Convert messages — collect into body_events, sort by timestamp later
+    # 2. Convert messages and collect tool dispatches.
     # Track tool calls for tool_dispatch events
     tool_call_map: dict[str, _PendingCalls] = defaultdict(_PendingCalls)
     tool_dispatches = 0
@@ -808,7 +808,10 @@ def convert_session_to_trace(
         role = msg.get("role")
         content = msg.get("content", [])
         source_timestamp = _session_timestamp(event)
-        timestamp = normalize_timestamp(source_timestamp or now_iso())
+        # A replay clock can be hours ahead of the next recorded reply.
+        timestamp = normalize_timestamp(
+            source_timestamp or (first_ts if undated_dialogue else now_iso())
+        )
 
         if role == "user":
             # Convert user message
@@ -1009,6 +1012,26 @@ def convert_session_to_trace(
     # Prompt-only archives have no assistant turn to align with a reply.
     if not undated_dialogue or not total_turns:
         body_events.sort(key=_event_sort_key)
+        # Generated tool timestamps can precede the recording. The sort
+        # places unparseable times last, outside the recorded time bounds.
+        if body_events and _event_time(body_events[0]["timestamp"]) is not None:
+            first_ts = min(first_ts, body_events[0]["timestamp"], key=_event_time)
+        tail_ts = next(
+            (e["timestamp"] for e in reversed(body_events) if _event_time(e["timestamp"])),
+            first_ts,
+        )
+    else:
+        # Keep the grader's dialogue order. In file order, a clock can go
+        # backwards even between two dated replies. Bound display times only,
+        # leaving tool matching and elapsed time based on the original session.
+        tail_ts = first_ts
+        tail_time = _event_time(first_ts)
+        for event in body_events:
+            instant = _event_time(event["timestamp"])
+            if instant is None or instant < tail_time:
+                event["timestamp"] = tail_ts
+            else:
+                tail_ts, tail_time = event["timestamp"], instant
 
     # 3. Build output: trace_start + body + tail (audit + trace_end)
     output_events: list[dict] = [
@@ -1067,13 +1090,14 @@ def convert_session_to_trace(
             )
     _check_branch_audit(task, audit_data, service_audit_urls, branch_calls)
     for svc_name, svc_audit in audit_data.items():
+        tail_ts = max(tail_ts, now_iso(), key=_event_time)
         output_events.append({
             "type": "audit_snapshot",
             "trace_id": trace_id,
             "service_name": svc_name,
             "audit_url": service_audit_urls.get(svc_name, ""),
             "audit_data": svc_audit,
-            "timestamp": now_iso(),
+            "timestamp": tail_ts,
         })
 
     # 5. trace_end — compute wall_time from session timestamps when available
@@ -1113,7 +1137,7 @@ def convert_session_to_trace(
         "user_agent_rounds": observed_replies if user_agent_rounds is None else user_agent_rounds,
         "user_agent_max_rounds": max_rounds,
         "user_agent_done": bool(enabled and user_agent_done),
-        "timestamp": now_iso(),
+        "timestamp": max(tail_ts, now_iso(), key=_event_time),
     })
 
     # Write output atomically so a mid-write failure never truncates a prior trace

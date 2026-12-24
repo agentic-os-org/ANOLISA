@@ -72,3 +72,68 @@ def test_final_text_uses_all_visible_blocks_of_last_nonempty_response(
     trace = [json.loads(line) for line in output_path.read_text(encoding="utf-8").splitlines()]
     assert trace[-1]["type"] == "trace_end"
     assert trace[-1]["final_text"] == expected
+
+
+@pytest.mark.parametrize("hour", ["06", "08"])
+def test_replay_clock_cannot_change_the_final_turn(
+    tmp_path: Path, monkeypatch, hour: str
+) -> None:
+    from ce_runner import session_trace_converter as converter
+
+    monkeypatch.setattr(converter, "now_iso", lambda: f"2026-05-20T{hour}:00:00+00:00")
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+
+    def reply(text, reason="stop", timestamp=None):
+        message = {"role": "assistant", "content": text, "stopReason": reason}
+        if timestamp:
+            message["timestamp"] = timestamp
+        return {"type": "message", "message": message}
+
+    def convert(*rows):
+        session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        convert_session_to_trace(
+            str(session),
+            {"task_id": "T001"},
+            str(trace),
+            preloaded_audit_data={"test": {}},
+        )
+        events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+        times = [converter._event_time(event["timestamp"]) for event in events]
+        assert all(t is not None for t in times)
+        assert times == sorted(times)
+        return events
+
+    stamp = "2026-05-20T07:00:00Z"
+    complete = reply("answer", timestamp=stamp)
+    events = convert(reply("draft"), complete)
+    messages = [
+        event["message"]["content"][0]["text"]
+        for event in events
+        if event["type"] == "message"
+    ]
+    assert messages == ["draft", "answer"]
+    assert events[1]["timestamp"] == events[2]["timestamp"] == "2026-05-20T07:00:00+00:00"
+    assert events[-1]["final_text"] == "answer"
+    assert events[-2]["type"] == "audit_snapshot"
+    assert convert(reply("", "error"), complete)[-1]["final_text"] == "answer"
+
+    # A missing user timestamp also makes the whole dialogue use file order.
+    later = reply("", "error", "2026-05-20T09:00:00Z")
+    prompt = {"type": "message", "message": {"role": "user", "content": "retry"}}
+    retry = convert(later, prompt, complete)
+    assert retry[-1]["final_text"] == "answer"
+    assert retry[-1]["wall_time_s"] == 7200
+    assert session.read_text(encoding="utf-8").splitlines() == list(
+        map(json.dumps, (later, prompt, complete))
+    )
+
+    saved = trace.read_bytes()
+    # An undated header is not a gap in the dialogue.
+    with pytest.raises(ValueError, match="stopReason=error"):
+        convert({"type": "session"}, later, complete)
+    assert trace.read_bytes() == saved
+    for reason in ("error", "aborted", "toolUse"):
+        with pytest.raises(ValueError, match=f"stopReason={reason}"):
+            convert(reply("draft"), reply("", reason, stamp))
+        assert trace.read_bytes() == saved
