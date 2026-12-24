@@ -286,6 +286,7 @@ def _check_batch_artifacts(
     ok = True
     results = run_dir / "batch_results.json"
     task_count = None
+    passed_bounds = None
     try:
         data = json.loads(results.read_text(encoding="utf-8"))
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
@@ -323,6 +324,20 @@ def _check_batch_artifacts(
                 numbers.add(number)
             if not native and numbers and len(numbers) != trials:
                 raise ValueError(f"{task_id}: incomplete trial numbering")
+        # Bound pass_hat_{trials} using requested trials; leave unrequested
+        # native tasks and unknown outcomes undecided.
+        min_all_pass = 0
+        max_all_pass = task_count - len(by_id)
+        for row in by_id.values():
+            entries = row["trials"]
+            if row.get("error") or any(
+                entry.get("error") or entry.get("passed") is False for entry in entries
+            ):
+                continue
+            if trials > 0 and all(entry.get("passed") is True for entry in entries):
+                min_all_pass += 1
+            max_all_pass += 1
+        passed_bounds = (min_all_pass, max_all_pass)
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"   ❌ {results}: {error}")
@@ -339,6 +354,13 @@ def _check_batch_artifacts(
             raise ValueError(f"{key} must be a nonnegative task count")
         if task_count is not None and passed > task_count:
             raise ValueError(f"{key} exceeds the {task_count} recorded tasks")
+        if passed_bounds is not None:
+            min_all_pass, max_all_pass = passed_bounds
+            if not min_all_pass <= passed <= max_all_pass:
+                raise ValueError(
+                    f"{key}={passed} contradicts recorded trials "
+                    f"(expected {min_all_pass}..{max_all_pass})"
+                )
         print(f"   ✅ {summary.name}: {key}")
     except (OSError, ValueError) as error:
         print(f"   ❌ {summary}: {error}")
