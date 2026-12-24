@@ -9,24 +9,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from semantic_contract import run as semantic
-from event_contract import run as events
-from source_contract import run as language_source
 
-
-def run(command: list[str], cwd: Path, environment: dict[str, str]) -> str:
-    result = subprocess.run(
-        command,
-        cwd=cwd,
-        env=environment,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=90,
-    )
-    if result.returncode:
-        raise RuntimeError(result.stdout)
-    return result.stdout
+from package_harness import CONTRACTS, complete_contracts, run, submit_contracts
 
 
 def pack(package: Path, destination: Path, environment: dict[str, str]) -> Path:
@@ -124,21 +108,11 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path, Path] | None = Non
         assert_core_tarball_boundary(core_artifact)
         core_root = root / "core-app"
         core_root.mkdir(mode=0o700)
-        run(
-            [
-                "npm",
-                "install",
-                "--offline",
-                "--ignore-scripts",
-                "--no-audit",
-                "--no-fund",
-                "--prefix",
-                str(core_root),
-                str(core_artifact),
-            ],
-            core_root,
-            environment,
-        )
+        install = [
+            "npm", "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+            "--prefix", str(core_root),
+        ]
+        run([*install, str(core_artifact)], core_root, environment)
         check_session_tool_example(core_root, environment, binary)
         # Observe transitive imports from the public root in a fresh Node process.
         loader = core_root / "check-root.mjs"
@@ -152,12 +126,11 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path, Path] | None = Non
              "import '@anolisa/aw-sdk'"], core_root, environment)
         # Core-only install passes semantic, event and language-source contracts and gives
         # clear installation guidance when optional framework adapters are absent.
-        semantic_consumer = core_root / "semantic-consumer.mjs"
-        shutil.copyfile(sdk / "tests/semantic-consumer.mjs", semantic_consumer)
-        event_consumer = core_root / "event-consumer.mjs"
-        shutil.copyfile(sdk / "tests/event-consumer.mjs", event_consumer)
-        source_consumer = core_root / "source-consumer.mjs"
-        shutil.copyfile(sdk / "tests/source-consumer.mjs", source_consumer)
+        commands = {}
+        for name in CONTRACTS:
+            consumer = core_root / f"{name}-consumer.mjs"
+            shutil.copyfile(sdk / "tests" / consumer.name, consumer)
+            commands[name] = ["node", str(consumer)]
 
         missing_check = core_root / "missing-adapters.mjs"
         missing_check.write_text(
@@ -194,94 +167,44 @@ await assert.rejects(
 );
 """
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            contract_futures = [
-                pool.submit(
-                    semantic, binary, ["node", str(semantic_consumer)], core_root, environment
-                ),
-                pool.submit(
-                    events, binary, ["node", str(event_consumer)], core_root, environment
-                ),
-                pool.submit(
-                    language_source, binary, ["node", str(source_consumer)], core_root, environment
-                ),
-                pool.submit(run, ["node", str(missing_check)], core_root, environment),
-            ]
-            for future in contract_futures:
-                future.result()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(CONTRACTS) + 1) as pool:
+            contract_futures = submit_contracts(pool, binary, commands, core_root, environment)
+            missing_future = pool.submit(run, ["node", str(missing_check)], core_root, environment)
+            completed = complete_contracts(contract_futures)
+            missing_future.result()
 
         # Install optional framework adapter tarballs alongside core and verify compatibility.
         run(
-            [
-                "npm",
-                "install",
-                "--offline",
-                "--ignore-scripts",
-                "--no-audit",
-                "--no-fund",
-                "--prefix",
-                str(core_root),
-                str(qoder_artifact),
-                str(pi_artifact),
-                str(dsh_artifact),
-                str(openclaw_artifact),
-            ],
+            [*install, str(qoder_artifact), str(pi_artifact), str(dsh_artifact), str(openclaw_artifact)],
             core_root,
             environment,
         )
-        deployment = json.loads((sdk / "tests/fixtures/deployment.json").read_text())[
-            "configuration"
-        ]
-        deployment["spec"]["daemon"]["state_dir"] = str(root / "state")
+
+        def deployment(config: Path, descriptor: Path, profile: str, adapter: str | None = None) -> None:
+            document = json.loads((sdk / "tests/fixtures/deployment.json").read_text())["configuration"]
+            if adapter is not None:
+                document["spec"]["agents"]["app"]["adapter"] = adapter
+            document["spec"]["daemon"]["state_dir"] = str(root / "state")
+            config.write_text(json.dumps(document))
+            config.chmod(0o600)
+            descriptor.write_text(
+                run(
+                    [
+                        str(Path(binary).resolve()), "config", "descriptor",
+                        "--config", str(config), "--agent", "app", "--profile", profile,
+                    ],
+                    root,
+                    environment,
+                )
+            )
+            descriptor.chmod(0o600)
+
         config = root / "deployment-config.json"
-        config.write_text(json.dumps(deployment))
-        config.chmod(0o600)
         descriptor = root / "deployment.json"
-        descriptor.write_text(
-            run(
-                [
-                    str(Path(binary).resolve()),
-                    "config",
-                    "descriptor",
-                    "--config",
-                    str(config),
-                    "--agent",
-                    "app",
-                    "--profile",
-                    "qoder-public-hooks",
-                ],
-                root,
-                environment,
-            )
-        )
-        descriptor.chmod(0o600)
-        pi_deployment = json.loads((sdk / "tests/fixtures/deployment.json").read_text())[
-            "configuration"
-        ]
-        pi_deployment["spec"]["agents"]["app"]["adapter"] = "pi"
-        pi_deployment["spec"]["daemon"]["state_dir"] = str(root / "state")
+        deployment(config, descriptor, "qoder-public-hooks")
         pi_config = root / "pi-config.json"
-        pi_config.write_text(json.dumps(pi_deployment))
-        pi_config.chmod(0o600)
         pi_descriptor = root / "pi-deployment.json"
-        pi_descriptor.write_text(
-            run(
-                [
-                    str(Path(binary).resolve()),
-                    "config",
-                    "descriptor",
-                    "--config",
-                    str(pi_config),
-                    "--agent",
-                    "app",
-                    "--profile",
-                    "pi-worker-hooks",
-                ],
-                root,
-                environment,
-            )
-        )
-        pi_descriptor.chmod(0o600)
+        deployment(pi_config, pi_descriptor, "pi-worker-hooks", "pi")
         pi_worker = root / "pi-worker.mjs"
         pi_worker.write_text("export function createSession() {}\n")
         consumer = core_root / "consumer.mjs"
@@ -347,7 +270,7 @@ for (const runner of [runPiWorker, directPiWorker]) {
             core_root,
             environment,
         )
-    print(json.dumps({"status": "passed", "package": "typescript"}))
+    print(json.dumps({"status": "passed", "package": "typescript", "contracts": completed}))
 
 
 if __name__ == "__main__":

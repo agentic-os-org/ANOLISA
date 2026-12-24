@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from direct_contract import exchange, FIXTURE
+from contract_harness import FIXTURE, exchange, owner, serve
 
 VERSION = "aw-provider/v1alpha2"
 PROVIDER = Path(__file__).parent / "fixtures" / "identity-provider.py"
@@ -58,40 +58,20 @@ def document(directory):
 @contextmanager
 def service(binary, directory, config):
     path = directory / "config.json"
-    path.write_text(json.dumps(config))
     state = directory / "state"
     control, semantic = state / "aw.sock", state / "io.sock"
-    with (directory / "service.log").open("w+b") as log:
-        child = subprocess.Popen(
-            [binary, "service", "serve", "--config", str(path), "--state-dir", str(state)],
-            stdout=log, stderr=log,
-        )
-        try:
-            limit = time.monotonic() + 8
-            while not semantic.exists():
-                if child.poll() is not None or time.monotonic() >= limit:
-                    raise RuntimeError((directory / "service.log").read_text())
-                time.sleep(0.01)
-            identity = exchange(control, None, {"method": "status"})["identity"]
-            yield control, semantic, identity
-            call(control, identity, "stop")
-            assert child.wait(timeout=8) == 0
-            assert not semantic.exists() and not control.exists()
-        finally:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait(timeout=5)
+    with serve(binary, path, config, semantic, directory / "service.log", startup_timeout=8) as child:
+        identity = exchange(control, None, {"method": "status"})["identity"]
+        yield control, semantic, identity
+        call(control, identity, "stop")
+        assert child.wait(timeout=8) == 0
+        assert not semantic.exists() and not control.exists()
 
 
 def registration(directory):
-    ticks = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
     return {
         "action": "register_sdk", "sdk_version": FIXTURE["sdk_protocol"], "availability": "required",
-        "key": {"request_id": "same-request", "owner": {"pid": os.getpid(), "start_ticks": ticks}},
+        "key": {"request_id": "same-request", "owner": owner()},
         "target": "app",
         "capabilities": {"adapter": "qoder-sdk", "version": "public-hooks/v1",
                          "entrypoint": "sdk-worker", "events": {"tool.before": ["observe"]}},

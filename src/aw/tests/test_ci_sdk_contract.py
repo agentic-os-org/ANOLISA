@@ -65,6 +65,31 @@ class SdkContractTests(unittest.TestCase):
                 all(result["file"].startswith("fixtures/") for result in case["results"])
             )
 
+    def test_contract_registry_matches_both_consumer_sets_and_rejects_omission(self) -> None:
+        tests = AW / "sdk/tests"
+        with patch.object(sys, "path", [str(tests), *sys.path]):
+            import package_harness
+            import semantic_contract
+
+        self.assertEqual(
+            package_harness.check_registered_contracts(tests),
+            ["event", "semantic", "source"],
+        )
+        reduced = {k: v for k, v in package_harness.CONTRACTS.items() if k != "semantic"}
+        with patch.object(package_harness, "CONTRACTS", reduced):
+            with self.assertRaisesRegex(RuntimeError, "contract registry mismatch"):
+                package_harness.check_registered_contracts(tests)
+        with tempfile.TemporaryDirectory(prefix="aw-semantic-receipt-") as out_dir:
+            completed = unittest.mock.Mock(
+                stdout=json.dumps({"status": "passed", "contracts": ["event", "source"]})
+            )
+            with patch.object(
+                sys, "argv", ["semantic_contract.py", "--bin", "/tmp", "--output", out_dir]
+            ), patch.object(semantic_contract.subprocess, "run", return_value=completed):
+                with self.assertRaisesRegex(RuntimeError, "did not complete semantic contract"):
+                    semantic_contract.main()
+            self.assertFalse((Path(out_dir) / "result.json").exists())
+
 
 class CoreWheelTests(GateFixture):
     def setUp(self) -> None:

@@ -5,29 +5,13 @@ import json
 import os
 import shutil
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import zipfile
-from semantic_contract import run as semantic
-from event_contract import run as events
-from source_contract import run as language_source
+
+from package_harness import CONTRACTS, complete_contracts, run, submit_contracts
 
 CORE_SHARDS = 4
-
-
-def run(command: list[str], cwd: Path, environment: dict[str, str]) -> None:
-    result = subprocess.run(
-        command,
-        cwd=cwd,
-        env=environment,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=90,
-    )
-    if result.returncode:
-        raise RuntimeError(result.stdout)
 
 
 def core_test_counts(installed: Path, tests: Path, index: int) -> tuple[int, int]:
@@ -170,21 +154,11 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             agentscope_wheels = []  # Existing release bundles contain three Python wheels.
         assert_core_wheel_boundary(core_wheel)
         core_installed = root / "installed-core"
-        run(
-            [
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--no-deps",
-                "--no-index",
-                "--target",
-                str(core_installed),
-                str(core_wheel),
-            ],
-            root,
-            environment,
-        )
+        install = [
+            python, "-m", "pip", "install", "--no-deps", "--no-index",
+            "--target", str(core_installed),
+        ]
+        run([*install, str(core_wheel)], root, environment)
         core_env = dict(environment, PYTHONPATH=str(core_installed))
         # Core-only install loads zero framework adapters and gives actionable install errors.
         run(
@@ -215,49 +189,18 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             root,
             core_env,
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=CORE_SHARDS + 3) as pool:
-            futures = [
-                pool.submit(
-                    semantic,
-                    binary,
-                    [sys.executable, "-B", str(sdk / "tests/semantic_consumer.py")],
-                    root,
-                    core_env,
-                ),
-                pool.submit(
-                    events,
-                    binary,
-                    [sys.executable, "-B", str(sdk / "tests/event_consumer.py")],
-                    root,
-                    core_env,
-                ),
-                pool.submit(
-                    language_source,
-                    binary,
-                    [sys.executable, "-B", str(sdk / "tests/source_consumer.py")],
-                    root,
-                    core_env,
-                ),
-            ]
+        commands = {
+            name: [sys.executable, "-B", str(sdk / f"tests/{name}_consumer.py")]
+            for name in CONTRACTS
+        }
+        with concurrent.futures.ThreadPoolExecutor(max_workers=CORE_SHARDS + len(CONTRACTS)) as pool:
+            futures = submit_contracts(pool, binary, commands, root, core_env)
             run_core_tests(pool, root, core_package / "tests", core_env)
-            for future in futures:
-                future.result()
+            completed = complete_contracts(futures)
 
         # Install optional framework adapter wheels alongside core and verify zero regression.
         run(
-            [
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--no-deps",
-                "--no-index",
-                "--target",
-                str(core_installed),
-                str(claude_wheel),
-                str(qwenpaw_wheel),
-                *agentscope_wheels,
-            ],
+            [*install, str(claude_wheel), str(qwenpaw_wheel), *agentscope_wheels],
             root,
             environment,
         )
@@ -301,7 +244,7 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             ]
             for future in adapter_futures:
                 future.result()
-    print(json.dumps({"status": "passed", "package": "python"}))
+    print(json.dumps({"status": "passed", "package": "python", "contracts": completed}))
 
 
 if __name__ == "__main__":

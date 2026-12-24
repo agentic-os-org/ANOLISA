@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn confirm_requires_an_admitted_before_event_and_empty_config() {
-    let mut request = json!({
+    let request = json!({
         "method":"invoke", "request_id":"test", "operation":"confirm", "config":{},
         "event":{"name":"tool.before"}, "allowed_effects":["ask"], "input_digest":"digest"
     });
@@ -16,10 +16,9 @@ fn confirm_requires_an_admitted_before_event_and_empty_config() {
         ("allowed_effects", json!(["observe"])),
         ("config", json!({"enabled":true})),
     ] {
-        let original = request[field].take();
-        request[field] = value;
-        assert_eq!(respond(&request)["status"], "error");
-        request[field] = original;
+        let mut invalid = request.clone();
+        invalid[field] = value;
+        assert_eq!(respond(&invalid)["status"], "error");
     }
 }
 
