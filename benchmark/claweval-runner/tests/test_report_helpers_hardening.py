@@ -372,6 +372,31 @@ def test_resolve_report_configuration_ignores_whitespace_only_dirs(
     assert resolved["output_dir"] == str(tmp_path / "reports")
 
 
+@pytest.mark.parametrize("primary", ["results", "directory"])
+def test_find_latest_batch_dir_compares_nanoseconds(tmp_path: Path, primary: str) -> None:
+    newer = tmp_path / "a-new"
+    older = tmp_path / "z-old"
+    newer.mkdir()
+    older.mkdir()
+    fresh_results = newer / "batch_results.json"
+    old_results = older / "batch_results.json"
+    fresh_results.write_text('[{"task_id":"newer"}]', encoding="utf-8")
+    old_results.write_text('[{"task_id":"older"}]', encoding="utf-8")
+
+    stamp = 1_790_000_000_000_000_000
+    for path in (fresh_results, old_results, newer, older):
+        os.utime(path, ns=(stamp, stamp))
+    fresher, stale = (fresh_results, old_results) if primary == "results" else (newer, older)
+    os.utime(fresher, ns=(stamp + 50, stamp + 50))
+    if fresher.stat().st_mtime_ns == stale.stat().st_mtime_ns:
+        pytest.skip("filesystem rounds submicrosecond timestamps")
+    if primary == "results":
+        # The directory tie-breaker only applies after comparing result files.
+        os.utime(older, ns=(stamp + 1_000_000_000, stamp + 1_000_000_000))
+
+    assert report_paths.find_latest_batch_dir(tmp_path) == newer
+
+
 def test_find_latest_batch_dir_skips_unreadable_entries(tmp_path: Path) -> None:
     root = tmp_path / "traces"
     root.mkdir()
