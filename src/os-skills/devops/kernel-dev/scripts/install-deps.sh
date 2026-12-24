@@ -28,14 +28,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-is_valid_kernel_ver() {
-    local ver="$1"
-    [ -n "$ver" ] || return 1
-    case "$ver" in
-        .|..|-*) return 1 ;;
-    esac
-    [[ "$ver" =~ ^[A-Za-z0-9._+-]+$ ]]
-}
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
 
 echo "========================================"
 echo "  Installing Kernel Development Dependencies"
@@ -76,8 +70,6 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# shellcheck source-path=SCRIPTDIR source=packages.sh
-source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
 SUDO_CMD=""
 PKG_MGR=$(detect_package_manager) || exit 1
 set_package_lists

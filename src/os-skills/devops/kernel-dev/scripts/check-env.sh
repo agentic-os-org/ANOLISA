@@ -26,15 +26,16 @@ echo ""
 
 # Detect architecture
 ARCH=$(uname -m)
-KERNEL_VER=$(uname -r)
+
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+KERNEL_VER=$(require_kernel_release)
 
 echo "System Information:"
 echo "  Architecture: $ARCH"
 echo "  Kernel:       $KERNEL_VER"
 echo ""
 
-# shellcheck source-path=SCRIPTDIR source=packages.sh
-source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
 if command -v dpkg-query &>/dev/null &&
     { command -v apt-get &>/dev/null || ! command -v rpm &>/dev/null; }; then
     PKG_MGR=apt-get

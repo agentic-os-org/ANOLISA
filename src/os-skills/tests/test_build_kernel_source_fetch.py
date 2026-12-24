@@ -457,7 +457,10 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                     """
                 )
                 self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
-                self.assertIn("Invalid kernel version", res.stdout + res.stderr)
+                if kernel_ver == "latest":
+                    self.assertIn("invalid running kernel version", res.stdout + res.stderr)
+                else:
+                    self.assertIn("Invalid kernel version", res.stdout + res.stderr)
                 self.assertFalse(called.exists())
                 self.assertFalse((tmp / "rpmbuild").exists())
 

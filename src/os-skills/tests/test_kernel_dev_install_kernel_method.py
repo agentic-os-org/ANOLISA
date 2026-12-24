@@ -3,6 +3,7 @@
 """Regression tests for install_kernel() method and artifact validation."""
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -49,6 +50,7 @@ class TestKernelDevInstallKernelMethod(unittest.TestCase):
             .replace('LOG_FILE="/root/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
         )
         _write_exe(patched, text)
+        shutil.copy(SCRIPT.with_name("packages.sh"), root)
         return patched, fake_bin, call_log, out_dir, work_dir
 
     def _run(self, args: List[str], fake_bin: Path) -> subprocess.CompletedProcess:

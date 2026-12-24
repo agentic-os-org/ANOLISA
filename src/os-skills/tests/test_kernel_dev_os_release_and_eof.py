@@ -45,6 +45,7 @@ def _rewrite_script_os_release(src: Path, dst: Path, fake_os_rel: Path) -> None:
     text = src.read_text(encoding="utf-8").replace("/etc/os-release", str(fake_os_rel))
     dst.write_text(text, encoding="utf-8")
     dst.chmod(0o755)
+    shutil.copy(src.with_name("packages.sh"), dst.parent)
 
 
 class KernelDevOsReleaseAndEofTests(unittest.TestCase):

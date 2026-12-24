@@ -77,3 +77,30 @@ is_alinux_os_release() {
     done < "$file"
     return 1
 }
+
+# Accept only a single path-safe release token for package names and
+# /lib/modules/<release> lookups.
+is_valid_kernel_ver() {
+    local ver="$1"
+    [ -n "$ver" ] || return 1
+    case "$ver" in
+        .|..|-*) return 1 ;;
+    esac
+    [[ "$ver" =~ ^[A-Za-z0-9._+-]+$ ]]
+}
+
+# Print the running kernel release, or exit with a diagnostic when uname -r
+# cannot be used as a package suffix or path component.
+require_kernel_release() {
+    local raw ver
+    raw=$(uname -r 2>/dev/null)
+    ver="${raw%$'\r'}"
+    case "$raw" in
+        *$'\n'*) ver="" ;;
+    esac
+    if ! is_valid_kernel_ver "$ver"; then
+        echo "Error: invalid running kernel version from uname -r: '$raw'" >&2
+        exit 1
+    fi
+    printf '%s\n' "$ver"
+}

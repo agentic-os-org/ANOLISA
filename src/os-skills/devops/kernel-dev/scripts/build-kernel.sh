@@ -12,6 +12,9 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+
 # Detect default parallel jobs without aborting when nproc is unavailable or invalid.
 detect_parallel_jobs() {
     local detected=""
@@ -64,7 +67,7 @@ check_root() {
 # Detect system info
 detect_system() {
     ARCH=$(uname -m)
-    KERNEL_VER=$(uname -r)
+    KERNEL_VER=$(require_kernel_release)
     local os_release_file="${OS_RELEASE_FILE:-/etc/os-release}"
     OS_ID=""
     if [ -f "$os_release_file" ] && [ -r "$os_release_file" ]; then
@@ -128,8 +131,6 @@ validate_config_type() {
 install_deps() {
     step "Installing Build Dependencies"
     
-    # shellcheck source-path=SCRIPTDIR source=packages.sh
-    source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
     local PKG_MGR
     PKG_MGR=$(detect_package_manager) || exit 1
     if [ "$PKG_MGR" = apt-get ] && [ "$BUILD_METHOD" = srpm ]; then
@@ -198,7 +199,7 @@ build_srpm() {
     
     local kernel_ver="$KERNEL_VERSION"
     if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
-        kernel_ver="$(uname -r)"
+        kernel_ver=$(require_kernel_release)
     fi
     validate_srpm_version "$kernel_ver"
     # uname -r includes the binary architecture, but a source RPM normally

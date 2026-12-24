@@ -31,6 +31,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+
 PASS=0
 FAIL=0
 WARN=0
@@ -48,40 +51,6 @@ check_fail() {
 check_warn() {
     echo -e "  ${YELLOW}⚠${NC} $1"
     ((WARN++))
-}
-
-is_valid_kernel_ver() {
-    local ver="$1"
-    [ -n "$ver" ] || return 1
-    case "$ver" in
-        .|..|-*) return 1 ;;
-    esac
-    [[ "$ver" =~ ^[A-Za-z0-9._+-]+$ ]]
-}
-
-is_alinux_os_release() {
-    local file="$1" line trimmed key
-    [ -f "$file" ] && [ -r "$file" ] || return 1
-    while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%$'\r'}"
-        trimmed="${line#"${line%%[![:space:]]*}"}"
-        case "$trimmed" in
-            ""|\#*) continue ;;
-        esac
-        key="${trimmed%%=*}"
-        [ "$key" != "$trimmed" ] || continue
-        # Only the identity fields decide what the host is: a mirror URL or a
-        # VERSION such as "22.04 (alinux-derived)" must not make an Ubuntu
-        # host look like Alinux4.
-        case "$key" in
-            ID|ID_LIKE|NAME|PRETTY_NAME|VARIANT|VARIANT_ID|CPE_NAME) ;;
-            *) continue ;;
-        esac
-        case "${trimmed#*=}" in
-            *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
-        esac
-    done < "$file"
-    return 1
 }
 
 read_os_release_field() {
