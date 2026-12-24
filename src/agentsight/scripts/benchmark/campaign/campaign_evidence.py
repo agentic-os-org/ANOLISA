@@ -8,12 +8,13 @@ import json
 import math
 import shlex
 import sys
+import zlib
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from campaign_evaluation import bounded_measurement
+from campaign_evaluation import bounded_measurement, lifecycle_gate
 
 # Campaign evidence uses the same percentile calculation as a single run.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "single_run"))
@@ -199,21 +200,25 @@ def _resource_series(
         return samples
     opener = gzip.open if path.suffix == ".gz" else Path.open
     previous_time: float | None = None
-    with opener(path, mode="rt", encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            sample_time = timestamp(row.get("timestamp"))
-            if sample_time is None:
-                if preserve_gaps:
-                    # An unplaced sample cannot be excluded from any recovery window.
+    try:
+        with opener(path, mode="rt", encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                sample_time = timestamp(row.get("timestamp"))
+                if sample_time is None:
+                    if preserve_gaps:
+                        # An unplaced sample cannot be excluded from any recovery window.
+                        return {field: [] for field in fields}
+                    continue
+                if preserve_gaps and previous_time is not None and sample_time <= previous_time:
                     return {field: [] for field in fields}
-                continue
-            if preserve_gaps and previous_time is not None and sample_time <= previous_time:
-                return {field: [] for field in fields}
-            previous_time = sample_time
-            for field in fields:
-                value = finite_float(row.get(field))
-                if value is not None or (preserve_gaps and field in row):
-                    samples[field].append((sample_time, value))
+                previous_time = sample_time
+                for field in fields:
+                    value = finite_float(row.get(field))
+                    if value is not None or (preserve_gaps and field in row):
+                        samples[field].append((sample_time, value))
+    except (OSError, EOFError, zlib.error, UnicodeError, csv.Error) as error:
+        print(f"Cannot read campaign artifact {path}: {error}", file=sys.stderr)
+        return {field: [] for field in fields}
     return samples
 
 
@@ -228,23 +233,27 @@ def load_samples(
     latencies: dict[int, list[float]] = defaultdict(list)
     if not path.exists():
         return {"effective_qps": [], "latency_p99_ms": []}
-    for item in json_lines(path):
-        data = item.get("data", {})
-        if not isinstance(data, dict):
-            continue
-        sample_time = timestamp(data.get("time"))
-        value = finite_float(data.get("value"))
-        if sample_time is None or value is None:
-            continue
-        if (started_at is not None and sample_time < started_at) or (
-            ended_at is not None and sample_time > ended_at
-        ):
-            continue
-        second = int(sample_time)
-        if item.get("metric") == "benchmark_requests":
-            requests[second] += value
-        elif item.get("metric") == "benchmark_latency":
-            latencies[second].append(value)
+    try:
+        for item in json_lines(path):
+            data = item.get("data", {})
+            if not isinstance(data, dict):
+                continue
+            sample_time = timestamp(data.get("time"))
+            value = finite_float(data.get("value"))
+            if sample_time is None or value is None:
+                continue
+            if (started_at is not None and sample_time < started_at) or (
+                ended_at is not None and sample_time > ended_at
+            ):
+                continue
+            second = int(sample_time)
+            if item.get("metric") == "benchmark_requests":
+                requests[second] += value
+            elif item.get("metric") == "benchmark_latency":
+                latencies[second].append(value)
+    except (OSError, EOFError, zlib.error, UnicodeError, ValueError, RecursionError) as error:
+        print(f"Cannot read campaign artifact {path}: {error}", file=sys.stderr)
+        return {"effective_qps": [], "latency_p99_ms": []}
     throughput = []
     previous_second: int | None = None
     for second in sorted(requests):
@@ -395,16 +404,19 @@ def recovery_outcome(
         phase_run = phases[label][1]
         phase_summary = phase_run.get("summary", {})
         quality_checks[f"{label}_process_survived"] = (
-            nested(phase_summary, "process_survived"),
+            lifecycle_gate(nested(phase_summary, "process_survived")),
             True,
         )
         quality_checks[f"{label}_runtime_clean"] = (
-            nested(phase_summary, "runtime_clean"),
+            lifecycle_gate(nested(phase_summary, "runtime_clean")),
             True,
         )
     for label in ("stable", "recover"):
         verdict = evaluation_dict(phases[label][1]).get("verdict")
-        quality_checks[f"{label}_load_gates"] = (verdict == "PASS", True)
+        gate_value: bool | None = (
+            True if verdict == "PASS" else False if verdict == "FAIL" else None
+        )
+        quality_checks[f"{label}_load_gates"] = (gate_value, True)
     for name, (actual, expected) in quality_checks.items():
         if actual is None:
             missing.append(name)
@@ -429,8 +441,10 @@ def fault_outcome(
     path = run_path.parent / "measurement" / "fault-results.json"
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        # Interrupted writes are missing evidence, just like an absent file.
+    except (OSError, UnicodeError, ValueError, RecursionError) as error:
+        # Interrupted or corrupt writes are missing evidence, just like an absent file.
+        if path.exists():
+            print(f"Cannot read campaign artifact {path}: {error}", file=sys.stderr)
         value = None
     if not isinstance(value, dict):
         return {
@@ -484,8 +498,8 @@ def fault_outcome(
             bounded_measurement(nested(summary, "token_accuracy"), maximum=1),
             thresholds["min_token_accuracy"],
         ),
-        "process_survived": (nested(summary, "process_survived"), True),
-        "runtime_clean": (nested(summary, "runtime_clean"), True),
+        "process_survived": (lifecycle_gate(nested(summary, "process_survived")), True),
+        "runtime_clean": (lifecycle_gate(nested(summary, "runtime_clean")), True),
     }
     for name, (actual, expected) in checks.items():
         if actual is None:
@@ -514,6 +528,13 @@ def confirmation_verdicts(evidence: object, level: int) -> list[str]:
 def positive_int(value: object) -> bool:
     """Return True only for positive integers, rejecting booleans."""
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _exact_number_equal(actual: object, expected: int | None) -> bool:
+    """Compare numeric campaign parameters while rejecting booleans."""
+    if expected is None or isinstance(actual, bool):
+        return False
+    return isinstance(actual, (int, float)) and actual == expected
 
 
 def audit_campaign(
@@ -616,9 +637,13 @@ def audit_campaign(
                         f"{version} matrix {qps} QPS rep {repetition} is missing"
                     )
                 elif (
-                    runs[0].get("qps") != qps
-                    or runs[0].get("duration_seconds") != matrix["duration_seconds"]
-                    or runs[0].get("warmup_seconds") != matrix["warmup_seconds"]
+                    not _exact_number_equal(runs[0].get("qps"), qps)
+                    or not _exact_number_equal(
+                        runs[0].get("duration_seconds"), matrix["duration_seconds"]
+                    )
+                    or not _exact_number_equal(
+                        runs[0].get("warmup_seconds"), matrix["warmup_seconds"]
+                    )
                     or evaluation_dict(runs[0]).get("verdict") != "PASS"
                 ):
                     issues.append(
@@ -635,10 +660,14 @@ def audit_campaign(
             issues.append(f"{version} soak run is missing")
         else:
             if (
-                soak[0].get("qps") != soak_qps
+                not _exact_number_equal(soak[0].get("qps"), soak_qps)
                 or soak[0].get("label") != f"qps-{soak_qps}"
-                or soak[0].get("duration_seconds") != soak_settings["duration_seconds"]
-                or soak[0].get("warmup_seconds") != soak_settings["warmup_seconds"]
+                or not _exact_number_equal(
+                    soak[0].get("duration_seconds"), soak_settings["duration_seconds"]
+                )
+                or not _exact_number_equal(
+                    soak[0].get("warmup_seconds"), soak_settings["warmup_seconds"]
+                )
                 or evaluation_dict(soak[0]).get("verdict") != "PASS"
             ):
                 issues.append(f"{version} soak run did not pass the frozen window")
@@ -657,9 +686,9 @@ def audit_campaign(
                         f"{version} recovery {label} rep {repetition} is missing"
                     )
                 elif (
-                    runs[0].get("qps") != expected_qps
-                    or runs[0].get("duration_seconds") != duration
-                    or runs[0].get("warmup_seconds") != 0
+                    not _exact_number_equal(runs[0].get("qps"), expected_qps)
+                    or not _exact_number_equal(runs[0].get("duration_seconds"), duration)
+                    or not _exact_number_equal(runs[0].get("warmup_seconds"), 0)
                 ):
                     issues.append(
                         f"{version} recovery {label} rep {repetition} has drifted inputs"
@@ -675,11 +704,15 @@ def audit_campaign(
         if len(fault_runs) != 1 or (
             fault_runs
             and (
-                fault_runs[0].get("qps") != soak_qps
-                or fault_runs[0].get("duration_seconds")
-                != fault_settings["duration_seconds"]
-                or fault_runs[0].get("warmup_seconds")
-                != fault_settings["warmup_seconds"]
+                not _exact_number_equal(fault_runs[0].get("qps"), soak_qps)
+                or not _exact_number_equal(
+                    fault_runs[0].get("duration_seconds"),
+                    fault_settings["duration_seconds"],
+                )
+                or not _exact_number_equal(
+                    fault_runs[0].get("warmup_seconds"),
+                    fault_settings["warmup_seconds"],
+                )
             )
         ):
             issues.append(f"{version} fault run is missing or has drifted inputs")
