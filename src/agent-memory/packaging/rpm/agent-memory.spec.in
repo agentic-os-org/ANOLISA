@@ -224,6 +224,13 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
+* Thu Dec 24 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.2.19-1
+- Apply recency before limiting BM25 results and stabilize hybrid search ties
+- Enforce edit and diff byte limits and restrict file operations to the memory root
+- Exclude superseded profile entries and correct recovery and session summaries
+- Reduce memory use for search, session listings and consolidation
+- Update OpenClaw installation and document client-managed MCP sessions
+
 * Sun Dec 20 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.2.18-1
 - Recover OpenClaw memory calls after worker failures and improve recall
 - Refresh restored files on rescan and keep search results after incomplete scans

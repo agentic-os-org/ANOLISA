@@ -1,6 +1,6 @@
 {
   "name": "memory-anolisa-openclaw-plugin",
-  "version": "0.2.18",
+  "version": "0.2.19",
   "type": "module",
   "main": "dist/index.js",
   "files": [

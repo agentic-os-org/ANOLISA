@@ -7,6 +7,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.19] - 2026-12-24
+
+### Fixed
+
+- BM25 search applies the recency adjustment before selecting the top matches. Hybrid search breaks ties by path, and very large result limits no longer cause Rust callers to lose matches (#15383, #14690, #14912).
+- The index recognizes supported text extensions regardless of case. When a directory replaces a file, rescanning removes the stale file entry and keeps the directory's indexed contents (#13815, #14660).
+- `mem_edit` rejects edits that exceed `max_write_bytes`. `mem_diff` rejects directories and files larger than `max_read_bytes`. OpenClaw uses the default byte limit for malformed strings such as `16MiB`. Specify the byte count as an integer (#13727, #14404, #14508).
+- Directory creation, file removal and `MEMORY.md` updates check paths against the memory root to prevent symlinks from redirecting these operations outside the store (#13701, #14931).
+- `mem_dream` excludes superseded facts and observations from the user profile. When a category is missing, `memory_summary` infers it only from directories under `facts/`. AMA imports preserve empty and list-like observation hints as text (#14914, #14720, #13602).
+- `memory_task_list` reports an error for an unknown status. Use `in-progress`, `blocked`, `done` or `cancelled`, or omit the filter to list active tasks. `memory_sessions` preserves commas and count annotations inside quoted tool names (#15199, #14759).
+- Consolidation marks a failed operation as recovered only when it can match a successful retry to the same operation and target. The `mem_diff` audit `path` field now stores both paths as a JSON-encoded pair. Tied facts have a repeatable order at the selection limit (#14941, #14607).
+- OpenClaw detection honors `OPENCLAW_BIN`. The adapter scripts work without `HOME` when the state directory is configured. If capturing installer output fails after a successful installation, the script still configures conversation hooks and reports the capture error (#14408).
+- `make install` prints the MCP descriptor path and launch settings. Configure the MCP client to start the server over stdio. The optional systemd user unit uses `userland`, resolves the user's state directory and leaves restarts to the client (#15346, #14662, #11470).
+- Source installs include the full license and system installs also include the tmpfiles rule. Installation and adapter staging reject unsafe destinations. An interrupted adapter copy preserves the previous file. Release checks validate manifest versions and templates, and raw packaging reads text inputs as UTF-8 even in an ASCII locale (#14578, #14774, #15245, #15244, #15353).
+
+### Performance
+
+- Vector and hybrid searches, `memory_sessions` and `memory_auto_created` use less temporary memory when returning short lists from large stores. Consolidating long sessions also uses less memory when selecting episodes, lessons and promoted facts (#14547, #13716, #14512, #14599, #14687).
+
 ## [0.2.18] - 2026-12-20
 
 ### Fixed
