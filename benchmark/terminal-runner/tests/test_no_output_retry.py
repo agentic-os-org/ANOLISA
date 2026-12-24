@@ -256,6 +256,8 @@ def test_repeated_hangs_stop_after_exactly_one_retry(runner: Any) -> None:
         ('{"payloads": [{"text": "  "}, {"text": null}]}', ""),
         ('{"payloads": [{"content": []}]}', ""),
         ('{"meta":{"finalAssistantVisibleText":null,"toolCalls":[]}}', ""),
+        ('{"meta":{"toolCalls":[{"id":"c1"}]}}', ""),
+        ('{"meta":{"tool_calls":[{"function":{"name":" "}}]}}', ""),
         ('{"payloads": [', "truncated"),
         ("", '{"level":"warn","meta":{"source":"cli"}}'),
     ],
@@ -288,23 +290,25 @@ def test_empty_payloads_preserve_explicit_failure(runner: Any, envelope: dict[st
 
 
 @pytest.mark.parametrize(
-    "payload",
+    "envelope",
     [
-        {"text": "  "},
-        {"content": []},
-        {"content": [{"type": "text", "text": " "}]},
-        {"content": [{"type": "toolCall"}]},
+        {"payloads": [{"text": "  "}]},
+        {"payloads": [{"content": []}]},
+        {"payloads": [{"content": [{"type": "text", "text": " "}]}]},
+        {"payloads": [{"content": [{"type": "toolCall"}]}]},
+        {"meta": {"toolCalls": [{"id": "c1", "name": None}]}},
+        {"meta": {"tool_calls": [{"id": "c1", "function": {}}]}},
     ],
 )
-def test_blank_payload_does_not_hide_stderr_abort(
-    runner: Any, payload: dict[str, Any]
+def test_empty_envelope_does_not_hide_stderr_abort(
+    runner: Any, envelope: dict[str, Any]
 ) -> None:
     abort = {"meta": {"aborted": True}}
     result, calls = _run_loop(
         runner,
         [
             _reply("```bash\nprintf ok\n```"),
-            (0, json.dumps({"payloads": [payload]}), json.dumps(abort)),
+            (0, json.dumps(envelope), json.dumps(abort)),
             _reply("TASK_COMPLETE"),
         ],
     )
@@ -331,7 +335,24 @@ def test_blank_text_keeps_payload_tool_call(runner: Any, call: dict[str, Any]) -
     assert [item["command"] for item in result["harbor_executions"]] == ["printf ok"]
 
 
-@pytest.mark.parametrize("output", ['{"payloads":[]}', '{"payloads":[{"text":" "}]}'])
+@pytest.mark.parametrize("call", [{"name": "read"}, {"function": {"name": "read"}}])
+def test_named_tool_metadata_counts_without_text(
+    runner: Any, call: dict[str, Any]
+) -> None:
+    reply = {"meta": {"tool_calls": [None, {"id": "c1"}, call]}}
+    parse = runner.OpenClawExternalAgent._parse_openclaw_response
+    assert parse(json.dumps(reply), '{"meta":{"aborted":true}}') == reply
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        '{"payloads":[]}',
+        '{"payloads":[{"text":" "}]}',
+        '{"meta":{"toolCalls":[{"name":" "}]}}',
+        '{"meta":{"tool_calls":[{"function":null}]}}',
+    ],
+)
 def test_empty_envelope_does_not_shadow_stderr_reply(runner: Any, output: str) -> None:
     _, reply, _ = _reply("```bash\nprintf ok\n```")
     result, calls = _run_loop(runner, [
