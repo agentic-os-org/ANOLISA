@@ -16,10 +16,8 @@
 denominator of the real batch aggregation.
 """
 
-import ast
 import importlib.util
 import json
-import math
 import os
 import sys
 import types
@@ -300,25 +298,9 @@ def test_grader_crash_is_excluded_from_the_real_batch_average(
     failed = dict(result, trial=1, wall_time_s=1.0)
     healthy = dict(failed, trial=2, task_score=0.9, passed=True, error=None)
     entries = [{"task_id": "fixture-task", "trial": trial} for trial in (failed, healthy)]
-    source = RUNNER / "batch_runner.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    run = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_run_batch"
-    )
+    from ce_runner.batch_resume import aggregate_trials
 
-    def assigns(node: ast.stmt, name: str) -> bool:
-        return isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == name for target in node.targets
-        )
-
-    begin = next(i for i, node in enumerate(run.body) if assigns(node, "task_results"))
-    end = next(i for i, node in enumerate(run.body) if assigns(node, "avg_score_final"))
-    estimator = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "pass_at_k"
-    )
-    context = {"math": math, "batch_results": entries}
-    module = ast.Module(body=[estimator, *run.body[begin : end + 1]], type_ignores=[])
-    exec(compile(module, str(source), "exec"), context)
-    assert context["task_results"]["fixture-task"]["avg_score"] == 0.9
-    assert context["avg_score_final"] == 0.9
-    assert context["n_errored"] == 1
+    score = aggregate_trials(entries, task_meta={})["fixture-task"]
+    assert score.result["avg_score"] == 0.9
+    assert score.mean == 0.9
+    assert score.has_errors
