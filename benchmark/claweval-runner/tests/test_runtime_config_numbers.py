@@ -111,7 +111,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
         monkeypatch.setattr(module, "log", space.logs.append)
         monkeypatch.setattr(module.subprocess, "run", run)
     _stub_claw_eval(monkeypatch)
-    monkeypatch.setattr(tool_injector, "init_config_defaults", lambda: None)
+    monkeypatch.setattr(tool_injector, "init_config_defaults", lambda _config_path=None: None)
     monkeypatch.setattr(infra, "_check_user_bus", lambda _env: None)
     monkeypatch.setattr(infra, "_gateway_env", dict)
     monkeypatch.setattr(infra.time, "sleep", lambda _seconds: None)

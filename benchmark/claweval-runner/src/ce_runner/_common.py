@@ -223,18 +223,28 @@ def log(msg: str):
                 pass
 
 
-def init_config_defaults():
+def init_config_defaults(config_path: str | Path | None = None):
     """Initialize openclaw config with ce-runner defaults.
 
-    Sets contextWindow=256000, reserveTokensFloor=256000, disables heartbeat,
-    and sets temperature=0. Idempotent — safe to call multiple times.
+    Sets contextWindow=256000, reserveTokensFloor=40000 (or CE_RESERVE_TOKENS),
+    disables heartbeat, and sets temperature=0. Idempotent — safe to call
+    multiple times.
+
+    When *config_path* is provided, passes it to ``configure_openclaw.py``
+    via ``--config`` so defaults are written to that file instead of falling
+    back to ``$OPENCLAW_CONFIG`` or ``~/.openclaw/openclaw.json``.
     """
     script = os.path.join(_SCRIPTS_DIR, "configure_openclaw.py")
     if not os.path.exists(script):
         log(f"[WARNING] Config init script not found: {script}")
         return
+    if config_path is not None and str(os.fspath(config_path)).strip():
+        target = os.path.expanduser(os.fspath(config_path))
+    else:
+        target = _resolve_openclaw_config_path()
     result = subprocess.run(
-        [_PYTHON, script], capture_output=True, text=True, encoding="utf-8", errors="replace"
+        [_PYTHON, script, f"--config={target}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if result.returncode != 0:
         reason = (result.stderr.strip().splitlines() or ["no error output"])[-1]

@@ -329,7 +329,7 @@ class ToolInjector:
             log(f"[tool-injector] openclaw agents add {agent_id} skipped: {exc}")
 
         # Step 2: Collect MCP server configs
-        init_config_defaults()
+        init_config_defaults(self.config_path)
         mcp_servers: dict[str, dict] = {}
         mcp_servers[mcp_name] = {
             "command": _PYTHON,
@@ -485,8 +485,8 @@ class ToolInjector:
         if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1:
             raise ValueError(f"parallel must be a positive integer, got {parallel!r}")
 
-        init_config_defaults()
-        config = _load_openclaw_config(self.config_path)
+        # Refuse an unusable config before loading tasks or running configure_openclaw.py.
+        _load_openclaw_config(self.config_path)
 
         task_slots = {}
         contexts = {}
@@ -575,7 +575,11 @@ class ToolInjector:
 
             task_slots[task_yaml] = slot_info
 
-        # Single atomic config write: MCP servers + agents together
+        # Apply defaults after validating config and task YAMLs, then reload before
+        # merging MCP servers and agents into a single atomic config write.
+        init_config_defaults(self.config_path)
+        config = _load_openclaw_config(self.config_path)
+
         mcp_section = _ensure_dict(config, "mcp")
         servers = _ensure_dict(mcp_section, "servers")
         servers.update(mcp_servers)
