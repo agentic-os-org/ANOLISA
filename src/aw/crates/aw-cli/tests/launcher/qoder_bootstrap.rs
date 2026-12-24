@@ -1,5 +1,10 @@
 //! Native exec-form startup uses the real service over a deterministic Qoder host.
 
+#[path = "qoder_bootstrap/native_only.rs"]
+mod native_only;
+#[path = "qoder_bootstrap/occupancy.rs"]
+mod occupancy;
+
 use super::{
     attachment::{action, native_command, send_action, success, wait},
     support::{Fixture, Process, Service},
@@ -167,7 +172,7 @@ fn native_print_startup_updates_and_releases_without_aw_run() {
     );
 }
 
-fn start(fixture: &Fixture, work: &Path) -> Process {
+fn spawn(fixture: &Fixture, work: &Path) -> Process {
     fs::create_dir_all(work).unwrap();
     let mut command = native_command(fixture);
     command
@@ -177,7 +182,11 @@ fn start(fixture: &Fixture, work: &Path) -> Process {
         .env("HOME", fixture.root.join("home"))
         .env("FAKE_ROOT", work)
         .env("FAKE_NATIVE_START", "1");
-    let process = Process::spawn(fixture, command);
+    Process::spawn(fixture, command)
+}
+
+fn start(fixture: &Fixture, work: &Path) -> Process {
+    let process = spawn(fixture, work);
     let result = wait(&work.join("native-start.json"));
     assert!(
         result
@@ -416,6 +425,19 @@ fn rejected_configuration_keeps_active_policy_and_exit_independent_of_disk() {
     setup(&fixture, true);
 }
 
+fn locators(fixture: &Fixture) -> Vec<std::path::PathBuf> {
+    fs::read_dir(fixture.root.join("startup"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("owner-")
+        })
+        .collect()
+}
+
 #[test]
 fn shared_profile_owners_reject_missing_stale_and_cross_owner_locators() {
     let fixture = Fixture::new();
@@ -428,16 +450,7 @@ fn shared_profile_owners_reject_missing_stale_and_cross_owner_locators() {
     let second = start(&fixture, &second_work);
     assert_eq!(service.status()["instances"].as_array().unwrap().len(), 2);
     let pid = wait(&first_work.join("native-pid.json")).as_u64().unwrap();
-    let locators: Vec<_> = fs::read_dir(fixture.root.join("startup"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("owner-")
-        })
-        .collect();
+    let locators = locators(&fixture);
     assert_eq!(locators.len(), 2);
     let path = locators
         .iter()

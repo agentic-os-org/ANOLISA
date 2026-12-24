@@ -34,6 +34,12 @@ impl HookBinding {
         ))?)?)
     }
 
+    pub(super) fn native_fallback(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_some_and(|r| r.native_fallback)
+    }
+
     pub(super) fn native_context(&self) -> NativeContext {
         NativeContext {
             target: self.binding.target.clone(),

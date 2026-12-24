@@ -138,8 +138,10 @@ qoder -p 'Review this harmless prompt.'
    a version probe timeout or Service connection failure during preparation
    leaves the verified session in native mode. Restart Qoder to try AW again.
    After registration, a failed AW callback lets Qoder continue with its
-   native permission checks and results. To add required checks, start a
-   new instance. A live update returns `native_fallback_policy_conflict`.
+   native permission checks and results. AW allows two seconds for each
+   policy lookup. Cleanup has a separate deadline. To add required checks,
+   start a new instance. A live update that adds these checks returns
+   `native_fallback_policy_conflict`.
 
 2. While an instance is idle, edit permitted policy fields and run:
 

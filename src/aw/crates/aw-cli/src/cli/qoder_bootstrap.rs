@@ -202,10 +202,7 @@ fn invoke(args: &Arguments) -> Result<Exit> {
                 return Ok(Exit::Code(0));
             }
             let root = HookBinding::read(binding.as_deref().ok_or("prepared binding missing")?)?;
-            let optional = root
-                .registration
-                .as_ref()
-                .is_some_and(|r| r.native_fallback);
+            let optional = root.native_fallback();
             callback_result(optional, super::bridge::invoke_bound(root, bytes))
         })();
         if result.is_err() {
@@ -271,10 +268,7 @@ fn invoke(args: &Arguments) -> Result<Exit> {
     if binding.cwd != native.command.cwd || binding.binding.target != target {
         return Err("Qoder startup launch identity changed".into());
     }
-    let optional = binding
-        .registration
-        .as_ref()
-        .is_some_and(|r| r.native_fallback);
+    let optional = binding.native_fallback();
     let result = match event {
         "PreToolUse" | "PostToolUse" => {
             let event = if event == "PreToolUse" {

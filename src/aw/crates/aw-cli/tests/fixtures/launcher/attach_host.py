@@ -95,8 +95,8 @@ while time.monotonic() < deadline:
                 publish(root / f"model-dispatch-{index}.json", {"dispatched": True})
                 result += event("PreToolUse")
             if all(item["code"] == 0 for item in result):
-                event("PostToolUse")
-            event("Notification")
+                result += event("PostToolUse")
+            result += event("Notification")
         else:
             raise ValueError(action)
         publish(root / f"attach-result-{index}.json", result)

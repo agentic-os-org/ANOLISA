@@ -397,7 +397,12 @@ pub(super) fn release(args: &Arguments) -> Result<Exit> {
         .registration
         .as_ref()
         .ok_or("not an application-owned binding")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now()
+        + if registration.native_fallback {
+            super::hook::TRANSPORT_ALLOWANCE
+        } else {
+            Duration::from_secs(10)
+        };
     let client = Client::from_identity(&root.socket, root.binding.identity.clone());
     if let Err(error) = client.call(
         Operation::Registration {
@@ -407,23 +412,44 @@ pub(super) fn release(args: &Arguments) -> Result<Exit> {
         },
         deadline,
     ) {
-        // The original generation cannot acknowledge release after a crash.
-        // Do not discard live assets on a timeout or a rejected owner check.
-        let gone = match &error {
-            aw_service::Error::Io(io) => matches!(
-                io.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-            ),
-            aw_service::Error::Rejected(code) => code == "stale_service",
-            _ => false,
-        };
-        if !registration.native_fallback || !gone {
+        if !registration.native_fallback || !unavailable(&error) {
             return Err(error.into());
         }
-        eprintln!("AW optional service unavailable. Removing local assets only.");
+        // An explicit release by the original worker ends local use. Service
+        // still owns remote cleanup and monitors this process until it exits.
+        let owner = &registration.handle.key.owner;
+        // SAFETY: getppid reads the application that invoked this CLI.
+        let pid = unsafe { libc::getppid() } as u32;
+        if pid != owner.pid
+            || ProcessIdentity::read(pid)?.metadata()["start_ticks"] != owner.start_ticks
+        {
+            return Err(error.into());
+        }
+        eprintln!("AW optional service release unconfirmed. Removing local assets only.");
     }
     fs::remove_dir_all(directory)?;
     Ok(Exit::Code(0))
+}
+
+fn unavailable(error: &aw_service::Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        aw_service::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::NotFound
+                | ErrorKind::TimedOut
+                | ErrorKind::WouldBlock
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionAborted
+        ),
+        aw_service::Error::Rejected(code) => {
+            matches!(code.as_str(), "stale_service" | "deadline_exceeded")
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn owned_directory(root: &HookBinding, path: &Path) -> Result<PathBuf> {
@@ -451,4 +477,56 @@ pub(super) fn owned_directory(root: &HookBinding, path: &Path) -> Result<PathBuf
         return Err("unsafe native asset directory".into());
     }
     Ok(directory.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_release_requires_optional_policy_and_original_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("native-test");
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let path = directory.join("binding.json");
+        // SAFETY: the test process stands in for the CLI.
+        let pid = unsafe { libc::getppid() } as u32;
+        let ticks = ProcessIdentity::read(pid).unwrap().metadata()["start_ticks"].clone();
+        let binding = json!({"identity":{"generation":"old","config_revision":"rev"},
+            "instance_id":"instance","target":"target","audit_key":"audit"});
+        let args = Arguments {
+            flags: [("--binding".into(), path.to_string_lossy().into_owned())].into(),
+            native: Vec::new(),
+        };
+        for (optional, start, allowed) in [
+            (false, ticks.clone(), false),
+            (true, json!("0"), false),
+            (true, ticks, true),
+        ] {
+            let data = json!({
+                "adapter":"agentscope","socket":root.path().join("missing.sock"),
+                "cwd":root.path(),"events":{},"binding":binding,
+                "registration":{"native_fallback":optional,"policy_revision":"rev",
+                    "handle":{"binding":binding,"key":{"request_id":"test",
+                        "owner":{"pid":pid,"start_ticks":start}}}}
+            });
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            serde_json::to_writer(file, &data).unwrap();
+            assert_eq!(release(&args).is_ok(), allowed);
+            assert_eq!(directory.exists(), !allowed);
+        }
+        assert!(unavailable(&aw_service::Error::Io(
+            std::io::ErrorKind::TimedOut.into()
+        )));
+        assert!(!unavailable(&aw_service::Error::Rejected(
+            "registration_owner".into()
+        )));
+    }
 }
