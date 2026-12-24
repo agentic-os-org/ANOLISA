@@ -355,6 +355,39 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         self.assertIn("control characters", output)
         self.assertNotIn("Done! Run", res.stdout)
 
+    def test_python3_rejects_control_char_and_blank_key_without_touching_settings(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        original = '{"env": {"KEEP_ME": "yes"}}\n'
+        self.settings.write_text(original, encoding="utf-8")
+        for label, bad_key, expected in (
+            ("newline", "dummy-api-key\nfixture", "control characters"),
+            ("carriage-return", "dummy-api-key\r", "control characters"),
+            ("whitespace-only", "   ", "whitespace-only"),
+        ):
+            with self.subTest(case=label):
+                env = dict(
+                    os.environ,
+                    HOME=str(self.home),
+                    PATH=f"{self.bin}:{os.environ.get('PATH', '')}",
+                    TEST_PREFIX=str(self.prefix),
+                    CLAUDE_API_KEY=bad_key,
+                )
+                res = subprocess.run(
+                    ["bash", str(SCRIPT), "--config", "--skip-tokenless"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                output = res.stdout + res.stderr
+                self.assertEqual(res.returncode, 1, output)
+                self.assertIn(expected, output)
+                self.assertNotIn("dummy-api-key", output)
+                self.assertNotIn("Configuration written", res.stdout)
+                self.assertNotIn("Done! Run", res.stdout)
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
+                self.assertEqual(list(self.settings.parent.glob("settings.json.bak*")), [])
+
     def test_unpaired_surrogate_settings_exits_nonzero_without_backup(self):
         self.settings.parent.mkdir(parents=True, exist_ok=True)
         original = '{"env": {"NOTE": "\\ud800"}}\n'
