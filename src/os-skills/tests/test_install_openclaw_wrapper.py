@@ -259,6 +259,78 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
             "https://coding.dashscope.aliyuncs.com/apps/anthropic",
         )
 
+    def test_dash_prefixed_apikey_uses_attached_form(self) -> None:
+        for raw, expected in [
+            (["--apikey=-key-fixture"], ["--api-key=-key-fixture"]),
+            (["--apikey", "-key-fixture"], ["--api-key=-key-fixture"]),
+        ]:
+            with self.subTest(raw=raw):
+                proc, captured = self._run_with_stub_python(raw)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(captured[1:], expected)
+
+    def test_dash_prefixed_provider_uses_attached_form(self) -> None:
+        for raw, expected in [
+            (["--provider=-custom"], ["--provider-id=-custom"]),
+            (["--provider", "-custom"], ["--provider-id=-custom"]),
+        ]:
+            with self.subTest(raw=raw):
+                proc, captured = self._run_with_stub_python(raw)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(captured[1:], expected)
+
+    def test_dash_prefixed_equals_and_separate_forms_match(self) -> None:
+        for value in ("-custom", "--", "-h", "--help", "-123"):
+            with self.subTest(value=value):
+                eq_proc, eq_captured = self._run_with_stub_python([f"--provider={value}"])
+                sep_proc, sep_captured = self._run_with_stub_python(["--provider", value])
+                self.assertEqual(eq_proc.returncode, 0, msg=eq_proc.stderr)
+                self.assertEqual(sep_proc.returncode, 0, msg=sep_proc.stderr)
+                self.assertEqual(eq_captured[1:], sep_captured[1:])
+
+    def test_normal_values_keep_separate_tokens(self) -> None:
+        for raw, expected in [
+            (["--apikey=key-fixture", "--provider=custom"], ["--api-key", "key-fixture", "--provider-id", "custom"]),
+            (["--apikey", "key-fixture", "--provider", "coding"], ["--api-key", "key-fixture", "--billing", "coding"]),
+        ]:
+            with self.subTest(raw=raw):
+                proc, captured = self._run_with_stub_python(raw)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(captured[1:], expected)
+
+    def test_dash_prefixed_values_preserve_other_flags(self) -> None:
+        for raw, expected in [
+            (["--apikey=-key-fixture", "--provider=-custom", "--dry-run"], ["--api-key=-key-fixture", "--provider-id=-custom", "--dry-run"]),
+            (["--apikey=-key-fixture", "--provider=-custom", "--region", "singapore"], ["--api-key=-key-fixture", "--provider-id=-custom", "--region", "singapore"]),
+        ]:
+            with self.subTest(raw=raw):
+                proc, captured = self._run_with_stub_python(raw)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(captured[1:], expected)
+
+    def test_dash_prefixed_values_with_end_of_options_marker(self) -> None:
+        for raw, expected in [
+            (["--provider=-custom", "--", "--apikey=literal"], ["--provider-id=-custom", "--apikey=literal"]),
+            (["--apikey=-key-fixture", "--provider=-custom", "--", "--help"], ["--api-key=-key-fixture", "--provider-id=-custom", "--help"]),
+        ]:
+            with self.subTest(raw=raw):
+                proc, captured = self._run_with_stub_python(raw)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(captured[1:], expected)
+
+    def test_real_python_accepts_dash_prefixed_values(self) -> None:
+        for raw in (["--apikey=-key-fixture", "--provider=-custom", "--help"], ["--apikey", "-key-fixture", "--provider", "-custom", "--help"]):
+            with self.subTest(raw=raw):
+                proc = subprocess.run(
+                    [self.bash, str(WRAPPER_SH), *raw],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertIn("--billing", proc.stdout)
 
 class TestInstallOpenclawWrapperMissingValueMessages(unittest.TestCase):
     """A missing --apikey/--provider value prints the same clean message as --flag=."""
