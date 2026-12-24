@@ -232,18 +232,24 @@ def build_table(
         avg_score = task.get("avg_score")
         pass_at_1 = task.get("pass_at_1")
         pass_hat_k = task.get("pass_hat_k")
+        avg_passed = task.get("avg_passed")
         task_error = task.get("error")
-        overall = "ERROR" if task_error else fmt(task.get("avg_passed"))
+        overall = "ERROR" if task_error else fmt(avg_passed)
+        summary = [fmt(avg_score), fmt(pass_at_1), fmt(pass_hat_k), overall]
 
         trials = task.get("trials", [])
-        if not trials and task_error:
-            # Native worker failures have no trial record. Retain the task
-            # and diagnostic without inventing a trial ID, score or usage.
-            row = [""] * len(header)
-            row[:3] = [task_id, task_name, difficulty]
-            row[header.index("Overall")] = overall
-            row[header.index("Failure Reason")] = str(task_error)
-            rows.append(row)
+        if not trials:
+            has_aggregate = any(
+                value is not None for value in (avg_score, pass_at_1, pass_hat_k, avg_passed)
+            )
+            if task_error or has_aggregate:
+                # Some archives retain the task aggregate without trial details.
+                task_summary = ["", "", "", overall] if task_error else summary
+                row = [task_id, task_name, difficulty] + [""] * len(trial_cols) + task_summary
+                if show_failure_reason:
+                    row.append(str(task_error) if task_error else "")
+                rows.append(row)
+            continue
         # A retry checkpoint can retain trial 2 while trial 1 is pending.
         # Fall back per task so legacy rows never mix two numbering schemes.
         numbers = [trial.get("trial") for trial in trials]
@@ -275,10 +281,7 @@ def build_table(
                 fmt(trial.get("safety")),
                 fmt(trial.get("task_score")),
                 fmt(trial.get("passed")),
-                fmt(avg_score) if i == 1 else "",
-                fmt(pass_at_1) if i == 1 else "",
-                fmt(pass_hat_k) if i == 1 else "",
-                overall if i == 1 else "",
+                *(summary if i == 1 else [""] * len(summary)),
             ]
             if show_failure_reason:
                 execution_error = trial.get("error")
