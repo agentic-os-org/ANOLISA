@@ -9,29 +9,87 @@
 set -euo pipefail
 
 # ── 参数校验 ──────────────────────────────────────────────
-DASHSCOPE_API_KEY="${1:-}"
-DINGTALK_CLIENT_ID="${2:-}"
-DINGTALK_CLIENT_SECRET="${3:-}"
-MODEL_NAME="${4:-qwen3-max}"
+usage() {
+  printf '%s\n' \
+    '用法: bash setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]' \
+    '      bash setup.sh -h | --help' \
+    '' \
+    '必填参数:' \
+    '  百炼API_KEY        以 sk- 开头，从 https://bailian.console.aliyun.com/ 获取' \
+    '  钉钉CLIENT_ID      即 AppKey，从钉钉开发者后台获取' \
+    '  钉钉CLIENT_SECRET  即 AppSecret，从钉钉开发者后台获取' \
+    '' \
+    '可选参数:' \
+    '  模型名称           默认 qwen3-max，可选 qwen3-235b-a22b-thinking-2507, deepseek-v3.2 等' \
+    '  -h, --help         显示本帮助信息并退出'
+}
 
-if [ "$#" -gt 4 ] || [ -z "$DASHSCOPE_API_KEY" ] ||
-   [ -z "$DINGTALK_CLIENT_ID" ] || [ -z "$DINGTALK_CLIENT_SECRET" ]; then
-  echo "用法: bash setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]"
-  echo ""
-  echo "必填参数:"
-  echo "  百炼API_KEY        以 sk- 开头，从 https://bailian.console.aliyun.com/ 获取"
-  echo "  钉钉CLIENT_ID      即 AppKey，从钉钉开发者后台获取"
-  echo "  钉钉CLIENT_SECRET  即 AppSecret，从钉钉开发者后台获取"
-  echo ""
-  echo "可选参数:"
-  echo "  模型名称           默认 qwen3-max，可选 qwen3-235b-a22b-thinking-2507, deepseek-v3.2 等"
+_trim_ascii_ws() {
+  local _var="$1"
+  local _val="$2"
+  local _ws=$' \t\r\n'
+  while [[ -n "$_val" && "$_ws" == *"${_val:0:1}"* ]]; do
+    _val="${_val:1}"
+  done
+  while [[ -n "$_val" && "$_ws" == *"${_val: -1}"* ]]; do
+    _val="${_val:0:${#_val}-1}"
+  done
+  printf -v "$_var" '%s' "$_val"
+}
+
+_has_ws_or_ctrl() {
+  case "$1" in
+    *[$' \t\r\n\v\f\x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f']*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+if [ "$#" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+  usage
+  exit 0
+fi
+
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+  usage >&2
   exit 1
 fi
 
-if [[ "$DASHSCOPE_API_KEY" != sk-* ]]; then
-  echo "错误: 百炼 API Key 应以 sk- 开头，请检查"
+RAW_MODEL_NAME="${4:-}"
+_trim_ascii_ws DASHSCOPE_API_KEY "$1"
+_trim_ascii_ws DINGTALK_CLIENT_ID "$2"
+_trim_ascii_ws DINGTALK_CLIENT_SECRET "$3"
+_trim_ascii_ws MODEL_NAME "$RAW_MODEL_NAME"
+
+if [ -z "$DASHSCOPE_API_KEY" ] ||
+   [ -z "$DINGTALK_CLIENT_ID" ] ||
+   [ -z "$DINGTALK_CLIENT_SECRET" ]; then
+  usage >&2
   exit 1
 fi
+
+if [ "$#" -eq 4 ] && [ -n "$RAW_MODEL_NAME" ] && [ -z "$MODEL_NAME" ]; then
+  echo "错误: 模型名称不能为空白字符，请检查" >&2
+  exit 1
+fi
+MODEL_NAME="${MODEL_NAME:-qwen3-max}"
+
+if [[ "$DASHSCOPE_API_KEY" != sk-* ]] || [ "${#DASHSCOPE_API_KEY}" -le 3 ]; then
+  echo "错误: 百炼 API Key 应以 sk- 开头且包含有效密钥内容，请检查" >&2
+  exit 1
+fi
+
+for _field_entry in \
+  "百炼 API Key:$DASHSCOPE_API_KEY" \
+  "钉钉 Client ID:$DINGTALK_CLIENT_ID" \
+  "钉钉 Client Secret:$DINGTALK_CLIENT_SECRET" \
+  "模型名称:$MODEL_NAME"; do
+  if _has_ws_or_ctrl "${_field_entry#*:}"; then
+    echo "错误: ${_field_entry%%:*} 不能包含空白或控制字符，请检查" >&2
+    exit 1
+  fi
+done
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"

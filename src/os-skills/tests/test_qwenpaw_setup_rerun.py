@@ -130,6 +130,26 @@ class QwenPawSetupRerunTests(unittest.TestCase):
             self.assertTrue(pid_file.is_file() and not pid_file.is_symlink())
             self.assertGreater(int(pid_file.read_text(encoding="utf-8").strip()), 1)
 
+    def test_help_and_malformed_args_leave_existing_rerun_state_untouched(self):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        rc_file = self.home / ".bashrc"
+        rc_text = 'export PATH="$HOME/.qwenpaw/bin:$PATH"\n'
+        rc_file.write_text(rc_text, encoding="utf-8")
+        self.run_setup()
+        config_path, pid_path = self.home / ".qwenpaw/config.json", self.home / ".qwenpaw/qwenpaw.pid"
+        config_before, pid_before = config_path.read_bytes(), pid_path.read_bytes()
+        for args, expected_rc in (
+            (["--help"], 0),
+            (["sk-", "fixture-id", "fixture-value"], 1),
+            (["sk-fixture", "   ", "fixture-value"], 1),
+            (["sk-fixture", "fixture-id", "bad\nsecret"], 1),
+        ):
+            with self.subTest(args=args):
+                self.log.write_text("", encoding="utf-8")
+                res = subprocess.run(["/bin/bash", str(SETUP_SCRIPT), *args], env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
+                self.assertEqual((self.log.read_text(encoding="utf-8"), config_path.read_bytes(), pid_path.read_bytes(), rc_file.read_text(encoding="utf-8")), ("", config_before, pid_before, rc_text))
+
 
 if __name__ == "__main__":
     unittest.main()

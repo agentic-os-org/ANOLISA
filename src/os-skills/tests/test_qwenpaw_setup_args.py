@@ -58,6 +58,38 @@ class QwenPawSetupArgsTest(unittest.TestCase):
         self.assertTrue(called)
         self.assertIn("模型: model-a", result.stdout)
 
+    def test_help_flags_exit_zero_without_installing(self):
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                result, called = self._setup(flag)
+                self.assertFalse(called)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertIn("用法:", result.stdout)
+                self.assertIn("--help", result.stdout)
+
+    def test_surrounding_ascii_whitespace_is_trimmed_before_install(self):
+        result, called = self._setup("  sk-fixture\r\n", "\texample-id ", " example-value\t", "  model-a \r")
+        self.assertTrue(called)
+        self.assertIn("模型: model-a", result.stdout)
+
+    def test_blank_bare_prefix_and_control_char_args_stop_before_install(self):
+        for label, args in (
+            ("bare-prefix", ("sk-", "example-id", "example-value")),
+            ("padded-bare-prefix", ("  sk-  ", "example-id", "example-value")),
+            ("blank-client-id", ("sk-fixture", "   \t", "example-value")),
+            ("blank-client-secret", ("sk-fixture", "example-id", "\r\n  ")),
+            ("blank-explicit-model", (*REQUIRED, "   \t")),
+            ("space-in-key", ("sk-bad key", "example-id", "example-value")),
+            ("newline-in-id", ("sk-fixture", "bad\nid", "example-value")),
+            ("ctrl-in-secret", ("sk-fixture", "example-id", "bad\x07secret")),
+            ("space-in-model", (*REQUIRED, "model name")),
+        ):
+            with self.subTest(case=label):
+                result, called = self._setup(*args)
+                self.assertFalse(called)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr.strip(), "expected diagnostic on stderr")
+
 
 if __name__ == "__main__":
     unittest.main()
