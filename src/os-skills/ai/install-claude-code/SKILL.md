@@ -87,7 +87,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-安装脚本追加 `export PATH=...` 前会补齐 `~/.bashrc` 末尾缺失的换行（避免把导出语句粘到上一条命令上），只把非注释且精确包含该目录的 `PATH=` 赋值视为已存在（同时识别 `$HOME/...`、`${HOME}/...` 和未加引号的 `~/...` 写法；忽略同名后缀变量、近似路径、行尾注释、单引号内的字面量或同行其他命令），并在 `~/.bashrc` 不可写时给出警告而不中断安装。
+安装脚本追加 `export PATH=...` 前会补齐 `~/.bashrc` 末尾缺失的换行（避免把导出语句粘到上一条命令上），只把非注释且精确包含该目录的 `PATH=` 赋值视为已存在（同时识别 `$HOME/...`、`${HOME}/...` 和未加引号的 `~/...` 写法；忽略同名后缀变量、近似路径、行尾注释、单引号内的字面量或同行其他命令），并在 `~/.bashrc` 不可写时给出警告而不中断安装。验证阶段回退到 `~/.local/bin/claude` 时也会确保 `~/.local/bin` 在 PATH 中。
 
 **Method B: npm Global Install (Fallback)**
 
@@ -112,6 +112,8 @@ echo 'export PATH="$HOME/.npm-global/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 npm install -g @anthropic-ai/claude-code
 ```
+
+如果 npm 的 `prefix` 已配置为其他用户可写目录（例如 `~/.local`），安装脚本在 `claude` 尚未出现在 PATH 中时会把该前缀的 `bin` 目录写入 `~/.bashrc`，新开的 shell 可直接运行 `claude`。
 
 **Method C: nvm + npm (When No Node.js 18+ Available)**
 
