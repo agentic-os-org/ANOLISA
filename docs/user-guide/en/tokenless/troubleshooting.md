@@ -260,6 +260,10 @@ RTK does not have a rewrite rule for every command. Test it directly:
 tokenless rtk rewrite "ls -la"
 ```
 
+Exit codes `0` (allow) and `3` (ask/default) both print a supported rewrite; only
+exit `1` (no output) means no rewrite rule matched, and exit `2` defers to a host
+deny rule.
+
 RTK is linked into `tokenless`, so no separate `rtk` executable is needed. If
 `tokenless rtk` is not a recognized command, the active `tokenless` predates the
 embedded RTK; check which one runs:

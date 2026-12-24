@@ -709,10 +709,11 @@ class RtkIntegrationTest(unittest.TestCase):
             self.assertIn(expected, help_text)
         self.assertNotIn('REWRITTEN=$(rtk rewrite "$CMD") || exit 0', help_text)
 
-        # Isolate HOME so default Claude Code permission settings yield the
-        # least-privilege Ask/Default verdict (rc=3) for supported commands.
-        hook_env = {**self.env, "HOME": str(self.root / "empty-home")}
-        Path(hook_env["HOME"]).mkdir()
+        if any((parent / ".claude").exists() for parent in [self.root, *self.root.parents]):
+            self.skipTest("temporary directory has a .claude ancestor")
+
+        empty_home = self.root / "empty-home"
+        empty_home.mkdir()
         hook_script = (
             "set -eu\n"
             "RC=0\n"
@@ -723,12 +724,50 @@ class RtkIntegrationTest(unittest.TestCase):
             '  *) exit 0 ;;\n'
             "esac\n"
         )
-        for cmd, expected_stdout in (
-            ("ls -la", "ask:rtk ls -la\n"),
-            ("git status", "ask:rtk git status\n"),
-            ("sudo ls", ""),
-        ):
-            with self.subTest(cmd=cmd):
+
+        # Cover all four exit codes deterministically by pinning CLAUDE_CONFIG_DIR
+        # per scenario so caller environment rules cannot alter the verdict.
+        scenarios: list[tuple[str, dict | None, str, int, str]] = [
+            ("default-ask-ls", None, "ls -la", 3, "ask:rtk ls -la\n"),
+            ("default-ask-git", None, "git status", 3, "ask:rtk git status\n"),
+            ("passthrough-sudo", None, "sudo ls", 1, ""),
+            (
+                "explicit-allow-ls",
+                {"permissions": {"allow": ["Bash(ls:*)"]}},
+                "ls -la",
+                0,
+                "allow:rtk ls -la\n",
+            ),
+            (
+                "explicit-deny-ls",
+                {"permissions": {"deny": ["Bash(ls:*)"]}},
+                "ls -la",
+                2,
+                "",
+            ),
+        ]
+        for label, settings, cmd, expected_rc, expected_stdout in scenarios:
+            with self.subTest(scenario=label, cmd=cmd):
+                claude_dir = self.root / f"claude-{label}"
+                claude_dir.mkdir()
+                if settings is not None:
+                    (claude_dir / "settings.json").write_text(
+                        json.dumps(settings), encoding="utf-8"
+                    )
+                hook_env = {
+                    **self.env,
+                    "HOME": str(empty_home),
+                    "CLAUDE_CONFIG_DIR": str(claude_dir),
+                }
+                direct = subprocess.run(
+                    [str(TOKENLESS), "rtk", "rewrite", cmd],
+                    cwd=self.root,
+                    env=hook_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(direct.returncode, expected_rc, direct.stderr)
                 res = subprocess.run(
                     ["/bin/sh", "-c", hook_script, "hook", cmd],
                     cwd=self.root,

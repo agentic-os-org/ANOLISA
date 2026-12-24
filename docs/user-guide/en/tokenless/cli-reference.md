@@ -256,11 +256,24 @@ Use `tokenless rtk rewrite 'COMMAND'` to inspect a proposed rewrite without exec
 command. It uses RTK's four-code permission protocol: `0` prints an allowed rewrite,
 `1` passes through with no output when no rule applies, `2` defers to the host's deny
 rule with no output, and `3` prints a rewrite that still requires the host's default/ask
-confirmation. Custom shell hooks should accept both `0` and `3` (for example
-`RC=0; REWRITTEN=$(tokenless rtk rewrite "$CMD") || RC=$?` followed by checking `0|3`)
-rather than `|| exit 0`, which discards ask/default rewrites. Tokenless keeps its recognized build/test commands and native `find`, `head`, `tail`, `grep`, and `rg` calls,
-including whole compound commands containing such a call, outside RTK rewriting as described above. PostTool can
-share profitable pure path lists; mixed output and unsupported `find` formats remain native.
+confirmation. Custom shell hooks should handle both `0` and `3` instead of `|| exit 0`
+(which discards ask/default rewrites); exiting `0` on `1` or `2` leaves the host's
+native passthrough or deny decision intact:
+
+```sh
+RC=0
+REWRITTEN=$(tokenless rtk rewrite "$CMD") || RC=$?
+case "$RC" in
+  0) ;; # auto-allow $REWRITTEN
+  3) ;; # rewrite to $REWRITTEN, let host prompt
+  *) exit 0 ;; # passthrough (1) or host deny (2)
+esac
+```
+
+Tokenless keeps its recognized build/test commands and native `find`, `head`, `tail`,
+`grep`, and `rg` calls, including whole compound commands containing such a call,
+outside RTK rewriting as described above. PostTool can share profitable pure path
+lists; mixed output and unsupported `find` formats remain native.
 
 ### Output recovery
 

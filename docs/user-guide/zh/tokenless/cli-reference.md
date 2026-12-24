@@ -229,8 +229,19 @@ Shell 表达式都会被重写。`sudo` 命令保持原样透传，自动重写�
 该子命令沿用 RTK 的四状态退出码协议：`0` 表示已匹配放行规则并输出重写命令，
 `1` 表示无重写规则并静默透传，`2` 表示命中拒绝规则并交由宿主拒绝（无输出），
 `3` 表示存在重写结果但按宿主默认/询问策略仍需确认（输出重写命令）。自定义 Shell Hook
-应同时处理退出码 `0` 和 `3`（例如 `RC=0; REWRITTEN=$(tokenless rtk rewrite "$CMD") || RC=$?`
-再按 `0|3` 分支），不要使用 `|| exit 0`，否则会丢弃退出码为 `3` 的重写结果。
+应同时处理退出码 `0` 和 `3`，不要使用 `|| exit 0`（否则会丢弃退出码为 `3` 的重写结果）；
+对 `1` 或 `2` 直接 `exit 0` 不做改写决策，即可保留宿主原本的透传或拒绝流程：
+
+```sh
+RC=0
+REWRITTEN=$(tokenless rtk rewrite "$CMD") || RC=$?
+case "$RC" in
+  0) ;; # auto-allow $REWRITTEN
+  3) ;; # rewrite to $REWRITTEN, let host prompt
+  *) exit 0 ;; # passthrough (1) or host deny (2)
+esac
+```
+
 Tokenless 按上文规则让已识别的构建/测试命令及原生 `find`、`head`、`tail`、`grep`、`rg` 调用（包括含此类调用的整条复合命令）
 跳过 RTK 改写。PostTool 可以共享有净收益的纯路径列表；混合输出和不支持的 `find` 格式保持原样。
 

@@ -243,6 +243,9 @@ curl -sIL -o /dev/null -w '%{http_code}\n' "<wheel URL from the message>"
 tokenless rtk rewrite "ls -la"
 ```
 
+退出码 `0`（放行）和 `3`（询问/默认）均表示存在重写并会输出改写后的命令；只有退出码 `1`
+（无输出）表示未命中任何重写规则，退出码 `2` 则表示命中宿主拒绝规则并交由宿主处理。
+
 RTK 已链接进 `tokenless`，不需要单独的 `rtk` 可执行文件。如果 `tokenless rtk`
 不是可识别的命令，说明当前生效的 `tokenless` 早于内嵌 RTK 的版本；检查实际运行的版本：
 
