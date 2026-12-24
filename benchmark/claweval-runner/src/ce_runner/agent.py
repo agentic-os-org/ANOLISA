@@ -644,6 +644,8 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
             text = session_order.message_text(msg)
             if text:
                 messages.append((instant, {"role": msg["role"], "text": text}))
+    except session_order.InvalidBranch:
+        return []
     except (OSError, ValueError):
         timed = False
     if timed:

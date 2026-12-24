@@ -28,6 +28,13 @@ from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
 
+# Keep this standalone audit free of the runner's optional runtime imports.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
+try:
+    from session_order import InvalidBranch, active_entries
+finally:
+    sys.path.pop(0)
+
 
 def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
     """Stream physical records without buffering the complete transcript."""
@@ -67,13 +74,32 @@ def session_totals(path: Path) -> dict:
     in_sum = out_sum = total_sum = cache_r = cache_w = 0
     last_total = None
     readable = True
-    for rec in _iter_jsonl_records(path):
-        if rec is None:
-            readable = False
-            continue
+
+    def records() -> Iterator[dict]:
+        nonlocal readable
+        for rec in _iter_jsonl_records(path):
+            if rec is None:
+                readable = False
+            else:
+                yield rec
+
+    def usage(rec: dict) -> dict | None:
         msg = rec.get("message")
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            continue
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            return {"usage": msg.get("usage")}
+        return None
+
+    def active_usage() -> Iterator[dict]:
+        nonlocal readable
+        try:
+            for msg in active_entries(records(), usage):
+                if msg is not None:
+                    yield msg
+        except InvalidBranch as exc:
+            print(f"{path}: {exc}", file=sys.stderr)
+            readable = False
+
+    for msg in active_usage():
         n_assist += 1
         u = msg.get("usage")
         if not isinstance(u, dict):
