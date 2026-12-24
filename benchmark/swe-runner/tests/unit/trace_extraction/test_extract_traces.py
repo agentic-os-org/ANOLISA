@@ -1076,6 +1076,35 @@ def test_unrepresentable_integer_cost_uses_valid_estimate():
     assert _normalize_usage({"cost": 10**400, "estimated_cost": 0.0}) == {"cost": 0.0}
 
 
+@pytest.mark.parametrize(
+    ("status", "exit_code", "flag", "expected"),
+    [
+        ("failed", None, False, 1),
+        ("error", None, False, 1),
+        ("failed", 1, True, 1),
+        ("completed", 2, False, 1),
+        ("completed", 0, False, 0),
+        ("running", None, False, 0),
+        ([], None, False, 0),
+    ],
+)
+def test_failure_evidence_counts_once_per_tool_result(tmp_path, status, exit_code, flag, expected):
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    details = {"status": status}
+    if exit_code is not None:
+        details["exitCode"] = exit_code
+    result = {"role": "toolResult", "toolName": "exec", "isError": flag, "details": details}
+    next_turn = {"role": "assistant", "usage": {"input": 2}}
+    path = tmp_path / "case.jsonl"
+    path.write_text(json.dumps(result) + "\n" + json.dumps(next_turn), encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["tool_result_count"] == 1
+    assert trace["failed_tool_result_count"] == expected
+    assert trace["steps"][0]["failed_tool_response_count"] == expected
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
 def test_blank_issue_id_uses_agent_instead_of_next_prompt_field(tmp_path, newline):
     from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
