@@ -71,30 +71,26 @@ export async function invoke(config, hook, payload, signal) {
     ["hook", "--adapter", "qoder-sdk", "--binding", config.binding,
       "--event", hook.event, "--step", hook.step, "--on-error", hook.on_error],
     payload, signal, callbackTimeoutMs(hook));
-  if (code === 2 && hook.event === "input.submit") {
-    const reason = stdout.length ? JSON.parse(stdout.toString("utf8")) : "Input blocked by AW policy";
+  if (code === 2 && (hook.event === "input.submit" || hook.event === "tool.before")) {
+    const submission = hook.event === "input.submit";
+    const fallback = submission ? "Input blocked by AW policy" : "Tool blocked by AW policy";
+    const reason = stdout.length ? JSON.parse(stdout.toString("utf8")) : fallback;
     if (typeof reason !== "string") throw new Error("invalid_native_response");
-    return { decision: "block", reason };
-  }
-  if (code === 2 && hook.event === "tool.before") {
-    const reason = stdout.length ? JSON.parse(stdout.toString("utf8")) : "Tool blocked by AW policy";
-    if (typeof reason !== "string") throw new Error("invalid_native_response");
+    if (submission) return { decision: "block", reason };
     return { hookSpecificOutput: { hookEventName: "PreToolUse",
       permissionDecision: "deny", permissionDecisionReason: reason } };
   }
   if (code !== 0) throw new Error(`callback_exit_${code}`);
   const value = stdout.length ? JSON.parse(stdout.toString("utf8")) : {};
-  if (hook.event === "tool.before" && payload.hook_event_name === "PreToolUse" &&
-      value && Object.keys(value).length === 1 &&
-      Object.keys(value.hookSpecificOutput ?? {}).length === 2 &&
-      value.hookSpecificOutput.hookEventName === "PreToolUse" &&
-      value.hookSpecificOutput.updatedInput && typeof value.hookSpecificOutput.updatedInput === "object" &&
-      !Array.isArray(value.hookSpecificOutput.updatedInput)) return value;
+  const output = value?.hookSpecificOutput;
+  const matchesEvent = value && Object.keys(value).length === 1 &&
+    Object.keys(output ?? {}).length === 2 && output.hookEventName === payload.hook_event_name;
+  if (hook.event === "tool.before" && payload.hook_event_name === "PreToolUse" && matchesEvent &&
+      output.updatedInput && typeof output.updatedInput === "object" && !Array.isArray(output.updatedInput))
+    return value;
   if (hook.event === "tool.after" && hook.replace_result && value) {
-    if (payload.hook_event_name === "PostToolUse" &&
-        Object.keys(value).length === 1 && Object.keys(value.hookSpecificOutput ?? {}).length === 2 &&
-        value.hookSpecificOutput.hookEventName === "PostToolUse" &&
-        typeof value.hookSpecificOutput.updatedToolOutput === "string") return value;
+    if (payload.hook_event_name === "PostToolUse" && matchesEvent &&
+        typeof output.updatedToolOutput === "string") return value;
     if (payload.hook_event_name === "PostToolUseFailure" && payload.tool_name === "Bash" &&
         Object.keys(value).length === 2 && value.decision === "block" &&
         typeof value.reason === "string" && value.reason.length) return value;

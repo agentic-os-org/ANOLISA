@@ -50,6 +50,7 @@ from aw_scope_ledger import (  # noqa: E402
     AwTaskScope,
     CallbackFailure,
     _ensure_task_scope,
+    _run_callback,
     turn_scope,
 )
 
@@ -292,39 +293,14 @@ class AwToolMiddleware(MiddlewareBase):
                 deadline - asyncio.get_running_loop().time(),
                 close_event=close_event,
             )
-        proc = None
-        try:
-            async with asyncio.timeout_at(deadline):
-                proc = await asyncio.create_subprocess_exec(
-                    self.config["executable"],
-                    "hook",
-                    "--adapter",
-                    "agentscope",
-                    "--binding",
-                    self.config["binding"],
-                    "--event",
-                    self.hook["event"],
-                    "--step",
-                    self.hook["step"],
-                    "--on-error",
-                    self.hook["on_error"],
-                    *(["--close-event", "true"] if close_event else []),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                )
-                stdout, stderr = await proc.communicate(encoded)
-        except BaseException:
-            if proc is not None:
-                if proc.returncode is None:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                await proc.wait()
-            raise
-        return proc.returncode, stdout, stderr
+        arguments = [
+            self.config["executable"], "hook", "--adapter", "agentscope",
+            "--binding", self.config["binding"], "--event", self.hook["event"],
+            "--step", self.hook["step"], "--on-error", self.hook["on_error"],
+        ]
+        if close_event:
+            arguments += ["--close-event", "true"]
+        return await _run_callback(arguments, encoded, deadline)
 
     async def _close_event(self, payload: dict[str, Any]) -> None:
         # An early phase close retires the event on the scope's own instance

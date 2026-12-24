@@ -142,6 +142,20 @@ pub struct Readiness {
     pub timeout: Duration,
 }
 
+impl Readiness {
+    pub(crate) fn for_hooks(path: PathBuf, adapter: &str, hooks: usize) -> Result<Self> {
+        Ok(Self {
+            path,
+            token: std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
+                .trim()
+                .to_owned(),
+            adapter: adapter.into(),
+            hooks,
+            timeout: Duration::from_secs(30),
+        })
+    }
+}
+
 /// Prepared native integration, completed only after Provider admission.
 pub trait PreparedLaunch {
     /// Runtime capabilities supported by this exact native launch.

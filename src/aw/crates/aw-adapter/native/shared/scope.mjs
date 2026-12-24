@@ -3,6 +3,11 @@ import { readFileSync, realpathSync } from "node:fs";
 import { NativeInputLimit, run } from "./transport.mjs";
 import { randomUUID } from "node:crypto";
 
+function requireUnused(scope, message) {
+  if (scope.reservation || scope.handle || scope.closed || scope.pid !== process.pid)
+    throw new Error(message);
+}
+
 export class Scope {
   constructor(config, adapter = "pi") {
     this.config = config ?? JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG, "utf8"));
@@ -56,15 +61,13 @@ export class Scope {
   }
 
   async ready() {
-    if (this.reservation || this.handle || this.closed || this.pid !== process.pid)
-      throw new Error("AW worker readiness requires an unused scope");
+    requireUnused(this, "AW worker readiness requires an unused scope");
     const reply = await this.command("ready", { pid: this.pid }, 6000);
     if (reply.code !== 0) throw new Error("AW worker readiness failed");
   }
 
   async reserve() {
-    if (this.reservation || this.handle || this.closed || this.pid !== process.pid)
-      throw new Error("AW task cannot reserve admission");
+    requireUnused(this, "AW task cannot reserve admission");
     // Retain the identity before transport: a lost response may already be busy.
     this.reservation = { pid: this.pid, key: randomUUID() };
     const reply = await this.command("reserve", this.reservation, 6000);

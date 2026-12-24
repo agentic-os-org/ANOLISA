@@ -18,6 +18,10 @@ const deny = (reason) => ({ hookSpecificOutput: { hookEventName: "PreToolUse",
   permissionDecision: "deny", permissionDecisionReason: reason } });
 const stopped = () => ({ continue: false, stopReason: "AW required Hook failed" });
 
+function withholdsResult(hook) {
+  return hook.event === "tool.after" && hook.on_error === "withhold_result";
+}
+
 /** Launch and task snapshots share the same native Hook contract. */
 export function validateHooks(config) {
   if (!Array.isArray(config.hooks)) throw new Error("Missing AW hooks");
@@ -25,7 +29,7 @@ export function validateHooks(config) {
     if (!hook || typeof hook !== "object" || !["compact.before", "session.start", "input.submit", "tool.before", "tool.after", "security.violation", "session.end"].includes(hook.event) ||
         typeof hook.step !== "string" || !hook.step ||
         !(["block", "report"].includes(hook.on_error) ||
-          (config.resident && hook.event === "tool.after" && hook.on_error === "withhold_result")) ||
+          (config.resident && withholdsResult(hook))) ||
         !(typeof hook.replace_result === "boolean" &&
           (!hook.replace_result || hook.event === "tool.after")) ||
         !Number.isInteger(hook.budget_ms) || hook.budget_ms < 1 || hook.budget_ms > 55000)
@@ -62,8 +66,7 @@ export class Resident {
     this.failure = null;
     this.background = new Set();
     this.cleanupAbort = new AbortController();
-    this.strictPost = config.hooks.some(hook => hook.event === "tool.after" &&
-      hook.on_error === "withhold_result");
+    this.strictPost = config.hooks.some(withholdsResult);
   }
 
   track(callback, entry) {
@@ -465,8 +468,7 @@ export class Resident {
     // Task snapshots cannot replace launch identity or executable fields.
     this.config = { ...this.config, policy_revision: policy.policy_revision,
       hooks: Object.freeze(hooks) };
-    this.strictPost = this.config.hooks.some(hook => hook.event === "tool.after" &&
-      hook.on_error === "withhold_result");
+    this.strictPost = this.config.hooks.some(withholdsResult);
   }
 
   async create(prompt, options, compose, ready, initializationOptions = {}) {

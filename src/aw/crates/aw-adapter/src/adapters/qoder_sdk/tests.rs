@@ -3,7 +3,7 @@
 use super::*;
 use crate::NativeOptions;
 use aw_exec::CommandSpec;
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -11,10 +11,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let parent =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/qoder-sdk-admission");
-        fs::create_dir_all(&parent).unwrap();
-        let root = tempfile::tempdir_in(parent).unwrap();
+        let root = crate::test_support::target_tempdir("qoder-sdk-admission");
         fs::write(
             root.path().join("node"),
             r#"#!/bin/sh
@@ -62,9 +59,7 @@ printf '{"global":{"entry":"%s/sdk.mjs","version":"1.0.57","worker_version":"1.1
             .capabilities()
             .events
             .contains_key("compact.before"));
-        let launch = self.root.path().join("launch");
-        fs::create_dir(&launch).unwrap();
-        let files = crate::test_support::Artifacts(launch);
+        let files = crate::test_support::Artifacts::create(self.root.path().join("launch"));
         let plan = prepared
             .configure(&LaunchContext {
                 files: &files,
@@ -75,8 +70,7 @@ printf '{"global":{"entry":"%s/sdk.mjs","version":"1.0.57","worker_version":"1.1
             .unwrap();
         assert!(self.root.path().join("probed").is_file());
         assert!(!plan.readiness.unwrap().path.exists());
-        let config: Value =
-            serde_json::from_slice(&fs::read(files.0.join("qoder-sdk.json")).unwrap()).unwrap();
+        let config: Value = files.json("qoder-sdk.json");
         assert_eq!(config["sdk_metadata"]["global"]["version"], "1.0.57");
         assert_eq!(config["sdk_metadata"]["global"]["worker_version"], "1.1.79");
         config
@@ -273,9 +267,7 @@ fn shadow_final_gate_passes_launch_validation_and_enforce_remains_fail_closed() 
         assert_eq!(steps[0].on_error, expected_action);
         if success {
             prepared.validate_steps(&steps).unwrap();
-            let launch = fixture.root.path().join("launch");
-            fs::create_dir(&launch).unwrap();
-            let files = crate::test_support::Artifacts(launch);
+            let files = crate::test_support::Artifacts::create(fixture.root.path().join("launch"));
             prepared
                 .configure(&LaunchContext {
                     files: &files,
@@ -284,8 +276,7 @@ fn shadow_final_gate_passes_launch_validation_and_enforce_remains_fail_closed() 
                     steps: &steps,
                 })
                 .unwrap();
-            let private: Value =
-                serde_json::from_slice(&fs::read(files.0.join("qoder-sdk.json")).unwrap()).unwrap();
+            let private: Value = files.json("qoder-sdk.json");
             assert_eq!(private["final_enforcing"], mode == "enforce");
         } else {
             assert!(prepared

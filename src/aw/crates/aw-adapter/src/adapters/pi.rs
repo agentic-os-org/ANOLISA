@@ -10,7 +10,7 @@ use crate::{
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
 use aw_core::routes::PreparedRoutes;
 use serde_json::{json, Value};
-use std::{ffi::OsString, fs, path::PathBuf, time::Duration};
+use std::{ffi::OsString, path::PathBuf};
 
 use super::sdk_tools::invocation_uuid;
 
@@ -243,16 +243,17 @@ impl PreparedLaunch for Prepared {
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
         let prepared = routes(&self.input.document, context.steps)?;
         let (events, hooks) = super::sdk_tools::convert_routes(&prepared);
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let ready = context.files.directory().join("pi-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("pi-ready.json"),
+            "pi",
+            hooks.len(),
+        )?;
         let observe = adapter::observation_enabled(&self.input.document, &self.input.target);
         let config = context.files.write("pi-hooks.json", &serde_json::to_vec(&json!({
             "executable": context.executable,
             "binding": context.binding_path,
-            "ready_path": ready,
-            "ready_token": token,
+            "ready_path": readiness.path,
+            "ready_token": readiness.token,
             "observation_enabled": observe,
             "explicit_hooks": prepared.explicit_hooks(),
             "resident_policy_reload": self.input.options.resident_policy_reload,
@@ -322,13 +323,7 @@ impl PreparedLaunch for Prepared {
             command,
             provider_environment,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "pi".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
     }
 }

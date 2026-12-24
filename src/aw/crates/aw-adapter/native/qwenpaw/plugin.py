@@ -162,6 +162,13 @@ def adopt_reply(
         raise CallbackFailure("invalid_result_replacement")
     return None
 
+def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 class AwToolMiddleware(MiddlewareBase):
     """Observe completed native responses or deny entry with the AW exit-2 convention."""
 
@@ -200,10 +207,7 @@ class AwToolMiddleware(MiddlewareBase):
             )
         except BaseException:
             if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _kill_group(proc)
             await proc.wait()
             raise
         return proc.returncode, stdout, stderr
@@ -296,10 +300,7 @@ class AwReloadMiddleware(MiddlewareBase):
             return tool_name is not None and stdout.strip() != b"false"
         finally:
             if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _kill_group(proc)
                 await proc.wait()
 
     async def on_reply(self, agent: Any, input_kwargs: dict[str, Any], next_handler: Callable[..., AsyncGenerator[Any, None]]) -> AsyncGenerator[Any, None]:

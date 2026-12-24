@@ -207,17 +207,22 @@ if __name__ == '__main__':
         String::from_utf8(output.stdout).unwrap().trim().into()
     }
 
-    #[test]
-    fn generated_consoles_share_the_lightweight_probe_and_managed_interpreter() {
-        let directory = tempfile::tempdir().unwrap();
-        let package = directory.path().join("qwenpaw");
+    fn lightweight_package(root: &Path, version_source: &str) -> std::path::PathBuf {
+        let package = root.join("qwenpaw");
         fs::create_dir(&package).unwrap();
         fs::write(
             package.join("__init__.py"),
             "raise RuntimeError('heavy import')",
         )
         .unwrap();
-        fs::write(package.join("__version__.py"), "__version__ = '2.1.1b3'\n").unwrap();
+        fs::write(package.join("__version__.py"), version_source).unwrap();
+        package
+    }
+
+    #[test]
+    fn generated_consoles_share_the_lightweight_probe_and_managed_interpreter() {
+        let directory = tempfile::tempdir().unwrap();
+        lightweight_package(directory.path(), "__version__ = '2.1.1b3'\n");
         let python = python();
         let interpreter = python.to_str().unwrap();
         let bin = directory.path().join("runtime with spaces/bin");
@@ -297,21 +302,9 @@ if __name__ == '__main__':
         let console = root.join("qwenpaw-console");
         fs::write(&console, format!("#!{}\n{DISTLIB}", interpreter.display())).unwrap();
         fs::set_permissions(&console, fs::Permissions::from_mode(0o700)).unwrap();
-        let package = root.join("qwenpaw");
-        fs::create_dir(&package).unwrap();
-        fs::write(
-            package.join("__init__.py"),
-            "raise RuntimeError('heavy import')",
-        )
-        .unwrap();
-        fs::write(
-            package.join("__version__.py"),
-            "__version__ = '2.2.2.post1'",
-        )
-        .unwrap();
+        lightweight_package(root, "__version__ = '2.2.2.post1'");
 
-        let files = crate::test_support::Artifacts(root.join("launch"));
-        fs::create_dir(&files.0).unwrap();
+        let files = crate::test_support::Artifacts::create(root.join("launch"));
         let input = LaunchInput {
             document: serde_json::json!({"spec":{"events":{},"execution":{"default_event_budget_ms":5000}}}),
             target: "qwenpaw".into(),
@@ -512,14 +505,7 @@ esac
     #[test]
     fn literal_version_avoids_package_import_and_custom_entries_keep_their_probe() {
         let directory = tempfile::tempdir().unwrap();
-        let package = directory.path().join("qwenpaw");
-        fs::create_dir(&package).unwrap();
-        fs::write(
-            package.join("__init__.py"),
-            "raise RuntimeError('heavy import')",
-        )
-        .unwrap();
-        fs::write(package.join("__version__.py"), "__version__ = '2.1.1b3'\n").unwrap();
+        let package = lightweight_package(directory.path(), "__version__ = '2.1.1b3'\n");
         let program = directory.path().join("qwenpaw-cli");
         let python = python();
         let python_path = python.to_str().unwrap();

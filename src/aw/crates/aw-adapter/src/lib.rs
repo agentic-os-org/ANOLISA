@@ -12,6 +12,7 @@ pub mod completion;
 pub mod configuration;
 pub mod deployment;
 pub mod projection;
+mod publication;
 mod qoder;
 pub mod reload;
 pub mod startup;

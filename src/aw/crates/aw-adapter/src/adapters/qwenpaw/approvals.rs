@@ -14,12 +14,7 @@ pub(crate) fn approval_routes(_: &str) -> aw_core::routes::RouteOptions<'static>
 pub(crate) fn approval_capabilities() -> Capabilities {
     let mut caps = crate::adapter::catalog::QWENPAW.capabilities(PROFILE, "app-tool-approvals");
     caps.events.clear();
-    for event in ["tool.before", "permission.request"] {
-        caps.events.insert(
-            event.into(),
-            vec!["observe".into(), "block".into(), "ask".into()],
-        );
-    }
+    crate::deployment::set_approval_only_effects(&mut caps);
     caps
 }
 

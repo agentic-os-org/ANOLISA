@@ -52,13 +52,11 @@ impl Registration {
         context: &LaunchContext<'_>,
     ) -> Result<Self> {
         files::directory(settings.parent().ok_or("settings have no parent")?)?;
-        let created = match files::read(&settings) {
-            Ok(bytes) => {
-                crate::qoder::enabled(&serde_json::from_slice(&bytes)?)?;
-                false
-            }
-            Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => return Err(error),
+        let created = if let Some(value) = files::settings(&settings)? {
+            crate::qoder::enabled(&value)?;
+            false
+        } else {
+            true
         };
         let token = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
@@ -162,22 +160,18 @@ impl Registration {
 
     /// Remove only this registration, preserving native configuration edits and the Agent.
     pub fn remove(&self) -> Result<()> {
-        self.remove_groups()
+        match self {
+            Self::Qoder {
+                settings, groups, ..
+            } => Self::remove_qoder_groups(settings, groups),
+            Self::Qwenpaw { .. } => self.remove_plugin(),
+        }
     }
 
     /// Confirm native removal before the caller deletes the private bridge files.
     pub fn detach(&self) -> Result<()> {
         match self {
             Self::Qoder { .. } => self.detach_qoder(),
-            Self::Qwenpaw { .. } => self.remove_plugin(),
-        }
-    }
-
-    fn remove_groups(&self) -> Result<()> {
-        match self {
-            Self::Qoder {
-                settings, groups, ..
-            } => Self::remove_qoder_groups(settings, groups),
             Self::Qwenpaw { .. } => self.remove_plugin(),
         }
     }
@@ -295,9 +289,7 @@ mod tests {
 
     #[test]
     fn edited_owned_groups_are_retained_and_unrelated_groups_survive_removal() {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/attachment-tests");
-        fs::create_dir_all(&parent).unwrap();
-        let directory = tempfile::tempdir_in(parent).unwrap();
+        let directory = crate::test_support::target_tempdir("attachment-tests");
         let settings = directory.path().join("settings.json");
         fs::write(&settings, b"{}").unwrap();
         fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();

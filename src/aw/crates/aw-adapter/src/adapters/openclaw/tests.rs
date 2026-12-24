@@ -104,35 +104,9 @@ fn after_identity_matches_native_completion_case_and_aliases() {
 
 #[test]
 fn generated_profile_marks_only_the_admitted_replacement_step() {
-    use aw_core::admission::StepExecution;
-    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tokenless-validation");
-    fs::create_dir_all(&parent).unwrap();
-    let root = tempfile::tempdir_in(parent).unwrap();
-    let launch = root.path().join("launch");
-    fs::create_dir(&launch).unwrap();
-    let files = crate::test_support::Artifacts(launch);
-    let steps: Vec<_> = ["observe", "compress"]
-        .into_iter()
-        .map(|id| AdmittedStep {
-            assurance: None,
-            post_permission: false,
-            event: "tool.after".into(),
-            step_id: id.into(),
-            provider: "fixture".into(),
-            event_tools: vec!["*".into()],
-            step_tools: vec!["*".into()],
-            on_error: "report".into(),
-            execution: StepExecution::Provider {
-                operation: "record".into(),
-                effects: vec![if id == "compress" {
-                    "replace_result"
-                } else {
-                    "observe"
-                }
-                .into()],
-            },
-        })
-        .collect();
+    let root = crate::test_support::target_tempdir("tokenless-validation");
+    let files = crate::test_support::Artifacts::create(root.path().join("launch"));
+    let steps = crate::test_support::replacement_steps();
     let mut prepared = Prepared {
         version: "2026.10.1".into(),
         bundle_verified: false,
@@ -177,8 +151,7 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
             steps: &steps,
         })
         .unwrap();
-    let settings: Value =
-        serde_json::from_slice(&fs::read(files.0.join("openclaw.json")).unwrap()).unwrap();
+    let settings: Value = files.json("openclaw.json");
     let hooks = &settings["plugins"]["entries"][PLUGIN]["config"]["hooks"]["after"];
     assert_eq!(hooks[0]["replaceResult"], false);
     assert_eq!(hooks[1]["replaceResult"], true);

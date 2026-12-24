@@ -87,9 +87,8 @@ class ResidentBridge(Bridge):
         if event == "tool.after" and hook.get("on_error") == "report" and not self.failure and not self.scope.failed:
             return {}
         self.failure = "AW managed task stopped after a callback failure"
-        if event == "tool.before":
-            return {**_deny(self.failure), "continue_": False, "stopReason": self.failure}
-        return {"continue_": False, "stopReason": self.failure}
+        reply = _deny(self.failure) if event == "tool.before" else {}
+        return {**reply, "continue_": False, "stopReason": self.failure}
 
     async def callback(
         self, payload: dict[str, Any], tool_use_id: str | None, context: dict[str, Any]
@@ -126,11 +125,12 @@ class ResidentBridge(Bridge):
             reply = await super().callback(payload, tool_use_id, context)
             if phase == "before" and self.approvals and not self.approvals.current_directory():
                 reply = _deny("The approved Bash directory changed")
-            denied = reply.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+            output = reply.get("hookSpecificOutput", {})
+            denied = output.get("permissionDecision") == "deny"
             if phase == "after" or denied:
                 await self.invocations.finish(entry)
             else:
-                updated = reply.get("hookSpecificOutput", {}).get("updatedInput")
+                updated = output.get("updatedInput")
                 if updated is not None:
                     entry.arguments = digest(updated)
                 entry.phase = "allowed"
@@ -139,6 +139,10 @@ class ResidentBridge(Bridge):
         if self.failure:
             await self.stop_task()
         return reply
+
+    async def _fail_and_stop(self, event: str) -> None:
+        self.failure_reply(event, {})
+        await self.stop_task()
 
     async def stop_task(self) -> None:
         # The CLI cancels its Hook callback when interruption succeeds. Keep the
@@ -303,8 +307,7 @@ class ManagedClient(ClaudeSDKClient):
                             self._aw_bridge.invocations.native_denial()
                         return result
                     except Exception:
-                        self._aw_bridge.failure_reply("tool.after", {})
-                        await self._aw_bridge.stop_task()
+                        await self._aw_bridge._fail_and_stop("tool.after")
                         raise
 
             return invoke
@@ -331,7 +334,6 @@ class ManagedClient(ClaudeSDKClient):
 
     async def connect(self, prompt: str | AsyncIterable[dict[str, Any]] | None = None) -> None:
         self._aw_check()
-        checked_input = False
         async with self._aw_lock:
             if self._aw_state != "new":
                 raise RuntimeError("AW task clients cannot reconnect; create a new client")
@@ -342,11 +344,12 @@ class ManagedClient(ClaudeSDKClient):
                         "can_use_tool callback requires streaming mode when connecting with a prompt"
                     )
                 reloadable = self._aw_bridge.config.get("resident_policy_reload", False)
-                if reloadable and not self._aw_cooperative:
+                manage_routes = reloadable and not self._aw_cooperative
+                if manage_routes:
                     await self._aw_bridge.scope.reserve()
                 await self._aw_bridge.scope.open(self._aw_cwd, self._aw_environment,
                                                  acknowledge=not reloadable)
-                if reloadable and not self._aw_cooperative:
+                if manage_routes:
                     self._aw_install_routes(await self._aw_bridge.scope.policy())
                 checked_input = any(hook["event"] == "input.submit"
                                     for hook in self._aw_bridge.config["hooks"])
@@ -445,9 +448,7 @@ class ManagedClient(ClaudeSDKClient):
                 )
                 try:
                     turn_id = await check(self._aw_bridge, payload)
-                except SubmissionDenied:
-                    raise
-                except asyncio.CancelledError:
+                except (SubmissionDenied, asyncio.CancelledError):
                     raise
                 except Exception:
                     self._aw_bridge.failure_reply("input.submit", {})
@@ -474,8 +475,7 @@ class ManagedClient(ClaudeSDKClient):
             await super().query(prompt, session_id)
         except BaseException:
             if begun:
-                self._aw_bridge.failure_reply("tool.before", {})
-                await self._aw_bridge.stop_task()
+                await self._aw_bridge._fail_and_stop("tool.before")
             else:
                 self._aw_task_started = False
             raise
@@ -485,16 +485,14 @@ class ManagedClient(ClaudeSDKClient):
     async def _aw_complete(self) -> None:
         async with self._aw_completion:
             if not self._aw_task_started or self._aw_query_finished:
-                self._aw_bridge.failure_reply("tool.after", {})
-                await self._aw_bridge.stop_task()
+                await self._aw_bridge._fail_and_stop("tool.after")
                 raise CallbackFailure("AW received an unsolicited execution result")
             try:
                 if self._aw_relay is not None:
                     await self._aw_relay.drain()
                 await self._aw_bridge.invocations.drain()
             except BaseException as error:
-                self._aw_bridge.failure_reply("tool.after", {})
-                await self._aw_bridge.stop_task()
+                await self._aw_bridge._fail_and_stop("tool.after")
                 if isinstance(error, TimeoutError) and not self._aw_cooperative and (
                     self._aw_bridge.invocations.pending or
                     (self._aw_relay is not None and self._aw_relay.exchanges)
