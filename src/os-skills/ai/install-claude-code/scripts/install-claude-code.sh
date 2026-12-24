@@ -4,12 +4,13 @@
 # Automated Claude Code installer for RPM-based Linux, Debian and Ubuntu
 #
 # Usage:
-#   bash install-claude-code.sh [--config] [--skip-tokenless]
+#   bash install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]
 #
 # Options:
-#   --config    Also write DashScope/Qwen configuration to ~/.claude/settings.json
-#               (will prompt for API key interactively, or use CLAUDE_API_KEY env var)
+#   --config          Also write DashScope/Qwen configuration to ~/.claude/settings.json
+#                     (will prompt for API key interactively, or use CLAUDE_API_KEY env var)
 #   --skip-tokenless  Skip tokenless plugin auto-installation
+#   -h, --help        Show this help message and exit
 #
 # Installation priority:
 #   1. Native installer (curl from claude.ai)
@@ -39,13 +40,57 @@ SKIP_TOKENLESS=false
 # tokenless step still runs, then the script exits non-zero: callers only see
 # the exit code, and "configured" must not be reported for a failed write.
 CONFIG_WRITE_FAILED=false
-for arg in "$@"; do
-  case "$arg" in
-    --config) WRITE_CONFIG=true ;;
-    --skip-tokenless) SKIP_TOKENLESS=true ;;
-    *) warn "Unknown argument: $arg" ;;
-  esac
-done
+
+usage() {
+  printf '%s\n' \
+    'Usage: bash install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]' \
+    '' \
+    'Automated Claude Code installer for RPM-based Linux, Debian and Ubuntu.' \
+    '' \
+    'Options:' \
+    '  --config          Also write DashScope/Qwen configuration to ~/.claude/settings.json' \
+    '                    (prompts for API key interactively, or uses CLAUDE_API_KEY)' \
+    '  --skip-tokenless  Skip tokenless plugin auto-installation' \
+    '  -h, --help        Show this help message and exit'
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --config)
+        WRITE_CONFIG=true
+        shift
+        ;;
+      --skip-tokenless)
+        SKIP_TOKENLESS=true
+        shift
+        ;;
+      --)
+        shift
+        if [[ $# -gt 0 ]]; then
+          err "Unexpected argument: $1" >&2
+          usage >&2
+          exit 2
+        fi
+        break
+        ;;
+      -*)
+        err "Unknown option: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+      *)
+        err "Unexpected argument: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+}
 
 # --- Helpers ---
 command_exists() { command -v "$1" &>/dev/null; }
@@ -818,6 +863,8 @@ install_tokenless_plugin() {
 # Main
 # =============================================================================
 main() {
+  parse_args "$@"
+
   echo ""
   echo "============================================"
   echo "  Claude Code Installer for Linux"

@@ -125,7 +125,7 @@ Or use the automated script (auto-fallback all 3 methods):
 bash scripts/install-claude-code.sh
 ```
 
-Pass `--skip-tokenless` to skip the tokenless Claude Code plugin auto-installation.
+Pass `--skip-tokenless` to skip the tokenless Claude Code plugin auto-installation, `--config` to configure DashScope/Qwen in `~/.claude/settings.json`, or `-h` / `--help` to print usage and exit without installing. Unknown options or unexpected arguments exit with status 2 before modifying the system.
 
 ### Step 3: Verify Installation
 
