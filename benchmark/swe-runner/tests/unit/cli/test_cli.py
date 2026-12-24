@@ -797,6 +797,69 @@ def test_analyze_traces_dry_run_rejects_malformed_metadata_without_output_dirs(t
     assert not (output / "analyze-traces").exists()
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_profiles_dir_without_start_or_metadata(tmp_path: Path, dry_run: bool) -> None:
+    output = tmp_path / "out"
+    analyze_dir = output / "analyze-traces"
+    stale_trace = analyze_dir / "traces" / "stale__case-1" / "trace1.json"
+    stale_trace.parent.mkdir(parents=True, exist_ok=True)
+    stale_trace.write_text(
+        json.dumps({"session_id": "stale-sess", "total_input_tokens": 99, "total_output_tokens": 1, "total_steps": 1}),
+        encoding="utf-8",
+    )
+    existing_log = analyze_dir / "swe-runner.analyze-traces.log"
+    existing_log.write_text("prior analyze log\n", encoding="utf-8")
+
+    args = [
+        "analyze-traces",
+        "--openclaw-profiles-dir",
+        str(tmp_path / "openclaw-profiles"),
+        "--output",
+        str(output),
+    ]
+    if dry_run:
+        args.append("--dry-run")
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1
+    assert "--openclaw-profiles-dir requires --start or --run-metadata" in result.output
+    assert not (analyze_dir / "trace_summary.csv").exists()
+    assert existing_log.read_text(encoding="utf-8") == "prior analyze log\n"
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_error"),
+    [
+        (["--openclaw-profiles-dir", "{profiles}"], "--openclaw-profiles-dir requires --start or --run-metadata"),
+        (["--end", "1700000000"], "--end requires --start or --run-metadata"),
+        (["--start", "not-a-timestamp"], "Invalid timestamp value"),
+        (["--start", "1700000010", "--end", "1700000000"], "Trace window end must be greater than or equal to start"),
+        (["--run-metadata", "{bad_metadata}"], "Failed to load run metadata"),
+    ],
+)
+def test_analyze_traces_rejects_invalid_collection_options_before_logging(
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_error: str,
+) -> None:
+    bad_metadata = tmp_path / "bad_metadata.json"
+    bad_metadata.write_text("{not valid json", encoding="utf-8")
+    profiles = tmp_path / "openclaw-profiles"
+    output = tmp_path / "out"
+    resolved_args = [
+        arg.format(profiles=str(profiles), bad_metadata=str(bad_metadata)) for arg in extra_args
+    ]
+
+    patches = _forbid_side_effects()
+    with patches[0], patches[1], patches[2]:
+        result = runner.invoke(app, ["analyze-traces", "--output", str(output), *resolved_args])
+
+    assert result.exit_code == 1
+    assert expected_error in result.output
+    assert not (output / "analyze-traces").exists()
+
+
 def test_evaluate_success_mock(mocker: MockerFixture) -> None:
     """Test evaluate command with mocked evaluation module."""
     from swe_runner.evaluation import EvalInstanceResult, EvalReport

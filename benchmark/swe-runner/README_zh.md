@@ -584,6 +584,9 @@ swe-runner analyze-traces \
 覆盖 `run_metadata.json` 中记录的 `openclaw_profile_dirs` 路径，同时保留记录的
 `session_ids` 与实例绑定关系。
 
+`--openclaw-profiles-dir` 与 `--end` 均须配合 `--start` 或 `--run-metadata` 使用。
+正常运行和 `--dry-run` 都会在创建输出目录、写入日志或分析已有 trace 之前拒绝无效的采集参数。
+
 ### Analyze 参数速查
 
 | 参数 | 默认值 | 说明 |
@@ -591,9 +594,9 @@ swe-runner analyze-traces \
 | `--trace-root` | `<output>/analyze-traces/traces` | trace JSON 根目录 |
 | `--output, -o` | `./output` | 输出根目录 |
 | `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)`。正常运行和预演都会在写入日志或采集 trace 前拒绝无效值。 |
-| `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录 |
+| `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录（须配合 `--start` 或 `--run-metadata`） |
 | `--start` | 无 | 补录窗口开始时间，ISO-8601 或 epoch |
-| `--end` | `now` | 补录窗口结束时间 |
+| `--end` | `now` | 补录窗口结束时间（须配合 `--start` 或 `--run-metadata`） |
 | `--run-metadata` | 无 | `run` 命令生成的 `run_metadata.json` |
 
 ## `swe-runner token-report`
