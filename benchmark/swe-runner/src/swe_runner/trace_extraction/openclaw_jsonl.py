@@ -121,14 +121,15 @@ def _timestamp_ns(entry: dict[str, Any]) -> int | None:
 
 def _entry_role(entry: dict[str, Any]) -> str | None:
     role = entry.get("role")
-    if isinstance(role, str):
+    if isinstance(role, str) and role.strip():
         return role
     message = entry.get("message")
     if isinstance(message, dict):
         message_role = message.get("role")
         if isinstance(message_role, str):
             return message_role
-    return None
+    # Only absent roles qualify for the legacy role-less usage fallback.
+    return role if isinstance(role, str) else None
 
 
 def _normalize_part(part: dict[str, Any]) -> dict[str, Any]:
