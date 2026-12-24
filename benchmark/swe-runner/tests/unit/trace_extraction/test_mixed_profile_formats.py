@@ -247,3 +247,89 @@ def test_unused_profile_without_sessions_is_optional(tmp_path: Path) -> None:
     (tmp_path / "unused/agents/notes.txt").touch()
     traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2)
     assert [trace["session_id"] for trace in traces] == ["case-a"]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_transcript_aliases_do_not_repeat_usage(tmp_path: Path, kind: str, explicit: bool) -> None:
+    profile = _jsonl_profile(tmp_path, "case-a")
+    original = profile / "agents/case-a/sessions/session.jsonl"
+    copy = original.with_name("independent.jsonl")
+    shutil.copyfile(original, copy)
+    try:
+        if kind == "symlink":
+            original.with_name("alias.jsonl").symlink_to(original)
+        else:
+            original.with_name("second-name.jsonl").hardlink_to(original)
+    except OSError as error:
+        pytest.skip(f"{kind} unavailable: {error}")
+
+    traces = iter_openclaw_jsonl_traces(
+        profiles_root=tmp_path, start_ns=0, end_ns=2, session_ids={"case-a"} if explicit else None
+    )
+    assert sum(t["total_input_tokens"] for t in traces) == 20
+    paths = [Path(t["session_file"]) for t in traces]
+    assert len(paths) == 2
+    assert copy in paths
+    assert any(p.samefile(original) for p in paths)
+    if kind == "symlink":
+        assert original in paths
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+@pytest.mark.parametrize("name", ["a", "z"])
+def test_headerless_transcript_can_be_selected_by_alias(tmp_path: Path, kind: str, name: str) -> None:
+    profile = _jsonl_profile(tmp_path, "case-a")
+    original = profile / "agents/case-a/sessions/session.jsonl"
+    original.write_text(original.read_text().split("\n", 1)[1])
+    alias = original.with_name(f"{name}.jsonl")
+    try:
+        if kind == "symlink":
+            alias.symlink_to(original)
+        else:
+            alias.hardlink_to(original)
+    except OSError as error:
+        pytest.skip(f"{kind} unavailable: {error}")
+
+    for selected in (alias, original):
+        traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, session_ids={selected.stem})
+        assert [trace["total_input_tokens"] for trace in traces] == [10]
+        assert traces[0]["session_id"] == selected.stem
+        assert Path(traces[0]["session_file"]) == selected
+    both = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, session_ids={name, "session"})
+    assert len(both) == 1
+    assert not iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, session_ids={"absent"})
+
+
+def test_explicit_session_header_takes_precedence_over_alias(tmp_path: Path) -> None:
+    profile = _jsonl_profile(tmp_path, "case-a")
+    original = profile / "agents/case-a/sessions/session.jsonl"
+    try:
+        original.with_name("z.jsonl").hardlink_to(original)
+    except OSError as error:
+        pytest.skip(f"hardlinks unavailable: {error}")
+    assert not iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, session_ids={"z"})
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+@pytest.mark.parametrize("name", ["a", "z"])
+def test_agent_selection_precedes_alias_deduplication(tmp_path: Path, kind: str, name: str) -> None:
+    profile = _jsonl_profile(tmp_path, "case-a")
+    original = profile / "agents/case-a/sessions/session.jsonl"
+    alias = profile / "agents" / name / "sessions/session.jsonl"
+    alias.parent.mkdir(parents=True)
+    try:
+        if kind == "symlink":
+            alias.symlink_to(original)
+        else:
+            alias.hardlink_to(original)
+    except OSError as error:
+        pytest.skip(f"{kind} unavailable: {error}")
+
+    for selected in (alias, original):
+        agent = selected.parents[1].name
+        traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, instance_ids={agent})
+        assert [t["issue_id"] for t in traces] == [agent]
+        assert Path(traces[0]["session_file"]) == selected
+    both = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, instance_ids={name, "case-a"})
+    assert [t["total_input_tokens"] for t in both] == [10]
