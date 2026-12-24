@@ -47,6 +47,7 @@ sudo ./scripts/install-deps.sh
 
 检查成功时，脚本显示 `All dependencies are installed!`。如果软件仓库缺少与运行内核匹配的
 `linux-headers-$(uname -r)` 或 `kernel-devel-$(uname -r)`，请先从内核提供方获取对应的开发包。
+缺失的内核开发包与构建目录不会在安装提示中重复列出同一个内核开发包。
 
 ### 编译内核（可选）
 

@@ -106,6 +106,16 @@ class CheckEnvMissingHintTests(unittest.TestCase):
         self.assertIn(f"sudo yum install -y kernel-devel-{FAKE_KERNEL}", lines)
         self.assertNotIn("kernel-build-dir", output)
 
+    def test_missing_kernel_devel_and_directory_are_not_repeated(self):
+        result, output = self.run_check(missing=f"kernel-devel-{FAKE_KERNEL}")
+        self.assertEqual(result.returncode, 1)
+
+        lines = self.install_lines(output)
+        self.assertEqual(
+            lines.count(f"sudo yum install -y kernel-devel-{FAKE_KERNEL}"), 1
+        )
+        self.assertIn("the build directory", output)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

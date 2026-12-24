@@ -16,6 +16,19 @@ detect_package_manager() {
     fi
 }
 
+# Return success when the first argument matches one of the remaining
+# package names, so callers can avoid repeating a package in install hints.
+contains_package() {
+    local needle="$1" pkg
+    shift
+    for pkg in "$@"; do
+        if [ "$pkg" = "$needle" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # The module installer also needs Kbuild for the running kernel. A source
 # build uses its own tree and can run without matching host headers.
 # The calling scripts consume the package arrays.
