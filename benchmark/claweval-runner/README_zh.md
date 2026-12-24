@@ -301,6 +301,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 原缓存会保留。请使用目标版本的源码在新一轮运行中对受影响的轨迹重新评分。
 直接调用 Python 的 `grade_trace` 时仍沿用调用方的缓存设置。
 
+每组任务启动前，运行器会核对排队任务的定义是否与批次开始时一致。若任务 ID
+或提示词发生变化，请恢复原来的 `task.yaml`，再从检查点续跑以保留已完成的评分。
+仅修改注释或 YAML 排版不影响运行。
+
 复用试验前，运行器会将解析后的 `task.yaml` 和实际选用的 `grader.py`
 与 `batch_checkpoint.json` 中各自的 SHA-256 摘要比对。可以移动任务或
 修改 YAML 注释。若评分器文件的任一字节发生变化，请恢复原文件或新建批次。
