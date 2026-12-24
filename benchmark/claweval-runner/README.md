@@ -417,6 +417,11 @@ the task YAML must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 
+A native ClawEval run can write `trace_end` even when the agent loop
+fails. If `trace_end.failure_modes` is nonempty, the grader exits without
+changing the trace. Rerun the trial to collect a complete trace. An
+earlier failing grade alone does not prevent regrading.
+
 If the grader detects that the trace changed while it was scoring, it
 exits with status 75. The runner reports `grader_rc_75` for that attempt
 and leaves the concurrent writer's result in place. Wait for other writers

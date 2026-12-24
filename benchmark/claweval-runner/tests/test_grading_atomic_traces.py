@@ -147,6 +147,41 @@ def test_concatenated_trials_preserve_both_grades(
     assert trace.read_bytes() == original
 
 
+@pytest.mark.parametrize("prior_grade", [False, True])
+def test_native_loop_failure_preserves_trace_before_grading(
+    grader_module: ModuleType,
+    trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prior_grade: bool,
+) -> None:
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    end = json.loads(lines[2])
+    end["failure_modes"] = ["TimeoutError: offline response deadline"]
+    lines[2] = json.dumps(end)
+    original = ("\n".join(lines if prior_grade else lines[:3]) + "\n").encode()
+    trace.write_bytes(original)
+
+    def unexpected_lookup(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("An interrupted agent loop must be retried before grading")
+
+    monkeypatch.setattr(grader_module, "get_grader", unexpected_lookup)
+    with pytest.raises(ValueError, match=r"trace_end\.failure_modes") as exc:
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert "offline response deadline" not in str(exc.value)
+    assert trace.read_bytes() == original
+
+
+def test_prior_grade_failure_does_not_block_regrading(
+    grader_module: ModuleType, trace: Path
+) -> None:
+    events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+    events[2]["failure_modes"] = []
+    events[3]["failure_modes"] = ["incomplete_answer"]
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+    assert grader_module.grade_trace(str(trace), "task.yaml")["passed"] is True
+
+
 def test_regrade_single_trace_without_end(
     grader_module: ModuleType, trace: Path
 ) -> None:

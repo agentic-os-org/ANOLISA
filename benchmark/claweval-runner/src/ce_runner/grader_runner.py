@@ -98,6 +98,12 @@ def _validate_single_trial(events: list[dict[str, Any]], trace_id: str) -> None:
         elif ended and kind != "grading_result":
             raise ValueError(f"Cannot grade trace: {kind} after trace_end")
         elif kind == "trace_end":
+            # The native loop writes trace_end even when it re-raises for retry.
+            if event.get("failure_modes"):
+                raise ValueError(
+                    "Cannot grade trace: trace_end.failure_modes records an "
+                    "execution failure. Rerun the trial before grading."
+                )
             ended = True
 
 
