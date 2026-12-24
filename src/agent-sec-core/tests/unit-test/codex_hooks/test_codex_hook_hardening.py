@@ -718,6 +718,25 @@ class TestSkillCatalogSecurityHardening:
             user_skill.resolve()
         )
 
+    def test_codex_home_preserves_significant_trailing_space(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        codex_home = tmp_path / "config "
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+        assert skill_ledger_hook._codex_home_dir(tmp_path / "home") == codex_home
+        assert (codex_home / "skills") in skill_ledger_hook._skill_roots(str(repo))
+
+        if os.name == "nt":
+            # Win32 strips trailing spaces from directory names.
+            return
+        skill_dir = _make_skill(codex_home / "skills", "space-skill")
+        catalog = skill_ledger_hook._build_skill_catalog(str(repo))
+        assert catalog["space-skill"] == [str(skill_dir.resolve())]
+
     def test_missing_home_dir_does_not_crash_with_explicit_codex_home(
         self, tmp_path: Path, monkeypatch
     ) -> None:
