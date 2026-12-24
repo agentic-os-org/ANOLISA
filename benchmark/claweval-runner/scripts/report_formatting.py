@@ -132,12 +132,19 @@ def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def validate_pass_flags(data: list[dict[str, Any]]) -> None:
     """Reject ambiguous verdicts before either CLI publishes a batch report."""
+    def check_error(record: dict[str, Any], field: str) -> None:
+        error = record.get("error")
+        if error is not None and not isinstance(error, str):
+            raise ValueError(f"{field}.error must be a string or null")
+
     for index, task in enumerate(data):
+        check_error(task, f"task[{index}]")
         # Archives may omit unknown outcomes or record them as JSON null.
         overall = task.get("avg_passed")
         if overall is not None and not isinstance(overall, bool):
             raise ValueError(f"task[{index}].avg_passed must be a boolean or null")
         for trial_index, trial in enumerate(task.get("trials", [])):
+            check_error(trial, f"task[{index}].trials[{trial_index}]")
             passed = trial.get("passed")
             if passed is not None and not isinstance(passed, bool):
                 raise ValueError(

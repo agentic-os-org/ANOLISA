@@ -264,7 +264,10 @@ def test_failure_fallbacks_remain_stable(
 
 @pytest.mark.parametrize(
     ("field", "invalid"),
-    [("avg_passed", "false"), ("avg_passed", 1), ("passed", "false"), ("passed", 0)],
+    [
+        ("avg_passed", "false"), ("avg_passed", 1), ("passed", "false"), ("passed", 0),
+        ("error", {}), ("error", True), ("trial.error", []), ("trial.error", 1),
+    ],
 )
 def test_invalid_batch_pass_flags_preserve_previous_summary(
     entrypoint: ModuleType,
@@ -277,8 +280,11 @@ def test_invalid_batch_pass_flags_preserve_previous_summary(
     trace.mkdir()
     trial = {"passed": False, "task_score": 0}
     task = {"task_id": "second", "avg_passed": False, "trials": [trial]}
-    if field == "avg_passed":
+    if field in ("avg_passed", "error"):
         task[field] = invalid
+    elif field == "trial.error":
+        field = "error"
+        trial[field] = invalid
     else:
         trial[field] = invalid
     batch = [
@@ -456,3 +462,12 @@ def test_load_reports_collects_only_valid_sources(
 
     assert reports == {" good.jsonl ": valid}
     assert sources == [good]
+
+
+@pytest.mark.parametrize("error", [None, "", "timeout"])
+def test_batch_error_markers_keep_recorded_meaning(entrypoint, error):
+    trial = {"error": error, "passed": True}
+    task = {"error": error, "avg_passed": True, "trials": [trial]}
+    entrypoint.validate_pass_flags([task])
+    assert entrypoint.count_passed_tasks([task]) == int(not error)
+    assert entrypoint.count_passed_trials([trial]) == int(not error)
