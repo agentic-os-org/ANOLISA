@@ -93,9 +93,28 @@ def test_discarded_creation_cannot_credit_a_new_answer(
 
 
 @pytest.mark.parametrize("saved", [True, False])
-def test_gmail_sent_messages_check_discarded_sends(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool
+@pytest.mark.parametrize(
+    ("endpoint", "field", "receipt", "optional_send"),
+    [
+        ("/gmail/send", "sent_messages", ("sent", "message"), False),
+        ("/gmail/drafts/save", "drafts", ("draft_saved", "draft"), False),
+        ("/gmail/send", "sent_messages", ("sent", "message"), True),
+    ],
+)
+def test_discarded_gmail_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    saved: bool,
+    endpoint: str,
+    field: str,
+    receipt: tuple[str, str],
+    optional_send: bool,
 ) -> None:
+    actions = [
+        {"service": "gmail", "action_key": "sent", "required": not optional_send}
+    ]
+    if optional_send:
+        actions.append({"service": "gmail", "action_key": "drafts"})
     task = {
         **TASK,
         "services": [
@@ -105,20 +124,20 @@ def test_gmail_sent_messages_check_discarded_sends(
             }
         ],
         "tool_endpoints": [
-            {"tool_name": "create", "url": "http://localhost:9100/gmail/send"}
+            {"tool_name": "create", "url": "http://localhost:9100" + endpoint}
         ],
-        "expected_actions": [{"service": "gmail", "action_key": "sent"}],
+        "expected_actions": actions,
     }
     mail = {"to": "ops@company.com", "subject": "JOB-007"}
     call = {
-        "endpoint": "/gmail/send",
-        "response_body": {"status": "sent", "message": mail},
+        "endpoint": endpoint,
+        "response_body": {"status": receipt[0], receipt[1]: mail},
     }
-    audit = {"gmail": {"sent_messages": [mail], "calls": [call]}}
+    audit = {"gmail": {field: [mail], "calls": [call]}}
     monkeypatch.setattr(converter, "fetch_audit_data", lambda *a, **kw: audit)
     trace = tmp_path / "trace.jsonl"
 
-    def convert(rewrite):
+    def convert(rewrite: bool) -> None:
         converter.convert_session_to_trace(
             _session(tmp_path, rewrite=rewrite),
             task,

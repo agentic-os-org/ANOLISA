@@ -448,6 +448,11 @@ an active write. If a discarded branch used the write endpoint, the
 request must match the active branch alone. Missing or ambiguous evidence
 stops conversion and preserves the previous trace. Retry with fresh services.
 
+For T041zh and T042, a saved draft can earn partial credit for a notification.
+For T031zh and T032, the judge also sees optional sends. The converter checks
+both Gmail lists for discarded writes before grading these tasks. A draft on
+the active branch still counts as a draft.
+
 For older logs without a response body, the converter uses the known write
 endpoint. For unknown action formats, it still rejects an audited endpoint
 used only by a discarded branch. Shortened results with the original call

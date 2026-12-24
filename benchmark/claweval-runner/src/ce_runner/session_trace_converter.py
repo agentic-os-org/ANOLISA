@@ -541,19 +541,31 @@ def _branch_calls(
     return calls
 
 
+def _branch_audit_keys(task: dict) -> list[tuple[str, str]]:
+    """Include the evidence the grader reads from each required service."""
+    required = _required_audit_services(task)
+    keys = []
+    for action in task.get("expected_actions") or []:
+        if not isinstance(action, dict):
+            continue
+        service, key = action.get("service"), action.get("action_key")
+        if service == "gmail" and key == "sent" and service in required:
+            # T041zh/T042 credit drafts instead of a send. T031zh/T032
+            # show the judge both lists even though sending is optional.
+            keys.extend([("gmail", "sent"), ("gmail", "drafts")])
+        elif action.get("required", True):
+            keys.append((service, key))
+    return list(dict.fromkeys(keys))
+
+
 def _check_branch_audit(
     task: dict, audits: dict, audit_urls: dict, branch_calls: dict
 ) -> None:
     """Do not credit a discarded write without evidence of active ownership."""
     if not branch_calls:
         return
-    for action in task.get("expected_actions") or []:
-        if not isinstance(action, dict) or not action.get("required", True):
-            continue
-        service = action.get("service")
-        audits = audit_for_action(audits, service, action.get("action_key"))
-        audit = audits.get(service)
-        key = action.get("action_key")
+    for service, key in _branch_audit_keys(task):
+        audit = audit_for_action(audits, service, key).get(service)
         actions = audit.get(key) if isinstance(audit, dict) else None
         if not actions:
             continue
