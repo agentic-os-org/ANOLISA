@@ -116,7 +116,7 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
 _FALSE_TASK_COMPLETE_RE = re.compile(
-    r"""\bTASK_COMPLETE\b["']?[ \t\r\n]*[:=][ \t\r\n]*["']?"""
+    r"""\bTASK_COMPLETE\b["']?\*{0,3}[ \t\r\n]*[:=]\*{0,3}[ \t\r\n]*\*{0,3}["']?"""
     r"(?:false\b|null\b|no\b|-?0(?:\.0+)?(?:e[+-]?[0-9]+)?(?![\w.]))",
     re.IGNORECASE,
 )
@@ -351,6 +351,12 @@ def _kill_process_tree(
         pass
 
 
+def _inline_status_value(match: re.Match[str]) -> str:
+    """Only retain a negative flag value, never a marker from a code example."""
+    value = match[0].strip("`").strip()
+    return value if _FALSE_TASK_COMPLETE_RE.fullmatch("TASK_COMPLETE: " + value) else " "
+
+
 def _has_affirmative_task_complete(text: str) -> bool:
     """Return True only when *text* contains an affirmative, non-code TASK_COMPLETE signal."""
     if not text:
@@ -362,7 +368,7 @@ def _has_affirmative_task_complete(text: str) -> bool:
         # end the paragraph so unmatched backticks cannot hide a later signal.
         for paragraph in re.split(r"(?m)^[ \t]*(?:>.*)?$", segment.content):
             # JSON permits a newline before or after the field separator.
-            prose = _INLINE_CODE_RE.sub(" ", paragraph)
+            prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
             for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
                     continue
