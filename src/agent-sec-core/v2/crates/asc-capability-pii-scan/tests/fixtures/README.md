@@ -52,3 +52,4 @@ to other numeric fields. Both suites leave the historical `v1.json` oracle uncha
 Scanner 2.2.3 also treats `Cookie`/`Set-Cookie`/`set_cookie` as secret fields.
 Scanner 2.2.4 classifies standalone AWS access key IDs starting with `ASIA` as `api_key`.
 Scanner 2.2.5 also classifies Slack `xoxe-` tokens as `api_key` findings.
+Scanner 2.2.6 recognizes secret field names enclosed in matching quotes.
