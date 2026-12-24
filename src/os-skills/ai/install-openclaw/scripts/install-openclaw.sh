@@ -45,6 +45,20 @@ trim_provider_value() {
   printf '%s' "$value"
 }
 
+append_option() {
+  local flag="$1" value="$2"
+  # argparse reads a separate value beginning with "-" as an option; attach it
+  # so values such as "-custom" or "--" reach the installer unchanged.
+  case "$value" in
+    -*)
+      args+=("$flag=$value")
+      ;;
+    *)
+      args+=("$flag" "$value")
+      ;;
+  esac
+}
+
 append_provider() {
   local provider="$1"
   local normalized
@@ -64,7 +78,7 @@ append_provider() {
       args+=(--billing token)
       ;;
     *)
-      args+=(--provider-id "$provider")
+      append_option --provider-id "$provider"
       ;;
   esac
 }
@@ -82,7 +96,7 @@ while [ "$#" -gt 0 ]; do
         echo "missing value for --apikey" >&2
         exit 1
       fi
-      args+=(--api-key "$2")
+      append_option --api-key "$2"
       shift 2
       ;;
     --apikey=*)
@@ -91,7 +105,7 @@ while [ "$#" -gt 0 ]; do
         echo "missing value for --apikey" >&2
         exit 1
       fi
-      args+=(--api-key "$apikey")
+      append_option --api-key "$apikey"
       shift
       ;;
     --provider)
