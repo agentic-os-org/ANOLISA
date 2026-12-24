@@ -56,16 +56,19 @@ def find_task_dir(task_id: str) -> Path | None:
     if task_dir.is_dir() and (task_dir / "task.yaml").is_file():
         return task_dir
 
-    # Try fuzzy match (case-insensitive)
+    # Only use a case-insensitive fallback when it identifies one task.
+    match = None
     for d in TASKS_DIR.iterdir():
         if (
             d.is_dir()
             and d.name.lower() == task_id.lower()
             and (d / "task.yaml").is_file()
         ):
-            return d
+            if match is not None:
+                raise ValueError(f"ambiguous task {task_id!r}: use the exact directory name")
+            match = d
 
-    return None
+    return match
 
 
 def _resolve_config(config: str | None) -> str | None:
@@ -426,7 +429,10 @@ Batch mode:
     if not args.task:
         parser.error("task is required in single mode (use --batch for batch mode)")
 
-    task_dir = find_task_dir(args.task)
+    try:
+        task_dir = find_task_dir(args.task)
+    except ValueError as error:
+        parser.error(str(error))
     if not task_dir:
         print(f"❌ Task not found: {args.task}", file=sys.stderr)
         print(f"\nAvailable tasks (first 20):")
