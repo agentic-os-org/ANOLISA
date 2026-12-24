@@ -35,6 +35,22 @@ def _model_rows(root: Path, output: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(source))
 
 
+@pytest.mark.parametrize(
+    ("total", "expected"),
+    [(107, "2.68"), (109, "2.72"), (40 * (2**53 + 1), "9007199254740993.00"), (40 * 10**350, "1" + "0" * 350 + ".00")],
+)
+def test_token_means_round_only_once(tmp_path: Path, total: int, expected: str) -> None:
+    root = tmp_path / "traces"
+    for number in range(40):
+        _trace(root, "case", number, model="m", total_input_tokens=total if number == 0 else 0)
+    _, cases = analyze_trace_files(root, trim_ratio=0)
+    assert cases[0]["avg_input_tokens"] == expected
+    assert cases[0]["trimmed_avg_total_tokens"] == expected
+    row = _model_rows(root, tmp_path / "report")[0]
+    assert row["平均总Token数"] == expected
+    assert row["总输入Token数"] == str(total)
+
+
 def test_repeated_model_names_share_one_summary_with_step_metadata(tmp_path: Path) -> None:
     root = tmp_path / "traces"
     _trace(root, "case-1", 1, models=["a", "a"], total_input_tokens=10, total_output_tokens=5)

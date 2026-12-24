@@ -619,6 +619,10 @@ Counts show each model's case coverage; means weight executions equally. A sessi
 multiple models stays in its reported model-combination group and is counted once. Traces
 without a recorded model use a blank model group.
 
+CSV means, including trimmed means, are rounded from the exact counts
+to two decimal places. Ties go to the even hundredth. For example,
+107 input tokens over 40 executions give `2.68`.
+
 If an object in a trace JSON file or `run_metadata.json` repeats a field,
 analysis stops and reports the file path and field name. Both normal and
 `--dry-run` invocations check metadata before collecting sessions. A case
