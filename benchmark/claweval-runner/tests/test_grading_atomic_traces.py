@@ -431,3 +431,66 @@ def test_cli_reports_trace_conflict_before_publication(
     with pytest.raises(SystemExit) as stopped:
         grader_module.main()
     assert stopped.value.code == 75
+
+
+@pytest.mark.parametrize("prior_grade", [False, True])
+def test_cli_waits_for_trace_end_before_replacing_open_writer(
+    grader_module: ModuleType,
+    trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prior_grade: bool,
+) -> None:
+    start, message, end, grade = trace.read_bytes().splitlines(keepends=True)
+    pending = start + message + (grade if prior_grade else b"")
+    trace.write_bytes(pending)
+    monkeypatch.setattr(
+        sys, "argv", ["grader_runner", "--trace", str(trace), "--task-yaml", "task.yaml"]
+    )
+
+    def unexpected_lookup(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("A live trace must not reach the grader")
+
+    # Like TraceWriter, keep the same append handle across the grading attempt.
+    with trace.open("ab") as writer:
+        with monkeypatch.context() as patch:
+            patch.setattr(grader_module, "get_grader", unexpected_lookup)
+            with pytest.raises(SystemExit) as stopped:
+                grader_module.main()
+        assert stopped.value.code == 75
+        assert "trace_end" in capsys.readouterr().err
+        assert trace.read_bytes() == pending
+        assert os.path.samestat(trace.stat(), os.fstat(writer.fileno()))
+        writer.write(end)
+
+    assert trace.read_bytes() == pending + end
+    grader_module.main()
+    events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+    assert [event["type"] for event in events] == [
+        "trace_start", "message", "trace_end", "grading_result"
+    ]
+    assert events[-1]["task_score"] == 0.75
+
+
+def test_cli_legacy_archive_still_checks_failed_end(
+    grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "grader_runner", "--trace", str(trace), "--task-yaml", "task.yaml",
+            "--allow-missing-trace-end",
+        ],
+    )
+    start, message, end, _ = trace.read_bytes().splitlines(keepends=True)
+    trace.write_bytes(start + message)
+    grader_module.main()
+    assert json.loads(trace.read_bytes().splitlines()[-1])["passed"] is True
+
+    failed = dict(json.loads(end), failure_modes=["timeout"])
+    original = start + message + json.dumps(failed).encode() + b"\n"
+    trace.write_bytes(original)
+    with pytest.raises(ValueError, match="failure_modes"):
+        grader_module.main()
+    assert trace.read_bytes() == original
