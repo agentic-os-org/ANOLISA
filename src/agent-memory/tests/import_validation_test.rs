@@ -6,9 +6,9 @@
 
 use agent_memory::config::AppConfig;
 use agent_memory::service::MemoryService;
-use agent_memory::tools::memory_export::{ExportFilter, memory_export};
-use agent_memory::tools::memory_import::{ImportStrategy, memory_import};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use agent_memory::tools::memory_export::{memory_export, ExportFilter};
+use agent_memory::tools::memory_import::{memory_import, ImportStrategy};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use tempfile::tempdir;
 
 fn setup() -> (tempfile::TempDir, MemoryService) {
@@ -435,4 +435,33 @@ fn overwrite_persists_a_private_recoverable_backup() {
         backup.to_str().unwrap()
     );
     assert_eq!(std::fs::read_to_string(backup).unwrap(), saved);
+}
+
+#[test]
+fn overwrite_empty_archive_preserves_existing_memories() {
+    let (_tmp, svc) = setup();
+    svc.write("notes/keep.md", "KEEP-ME", false).unwrap();
+
+    // Reproduce #15903: export with a non-matching category produces a valid
+    // zero-entry archive (total_memories=0, memories=[], tasks=[]).
+    let empty_archive = memory_export(
+        &svc,
+        &ExportFilter {
+            category: Some("no-such-category".into()),
+            ..ExportFilter::default()
+        },
+    )
+    .unwrap();
+
+    for dry_run in [true, false] {
+        let out = memory_import(&svc, &empty_archive, ImportStrategy::Overwrite, dry_run).unwrap();
+        assert!(out.contains("0 imported"), "summary: {out}");
+        assert!(out.contains("0 errors"), "summary: {out}");
+        assert!(!out.contains("Backup:"), "unexpected backup: {out}");
+        assert_eq!(
+            svc.read("notes/keep.md").unwrap(),
+            "KEEP-ME",
+            "zero-entry overwrite import must preserve existing memories (dry_run={dry_run})"
+        );
+    }
 }
