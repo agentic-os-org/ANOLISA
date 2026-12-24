@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Check whether a QwenPaw heartbeat configuration will actually run (exit 0/1)."""
+
+import argparse
+import json
+import os
+import re
+import sys
+from datetime import time
+
+MAX_TIMEOUT_SECONDS = 3600
+TARGETS = ("main", "last", "inbox")
+EVERY_RE = re.compile(r"^(?:(?P<hours>\d+)h)?(?:(?P<minutes>\d+)m)?(?:(?P<seconds>\d+)s)?$", re.IGNORECASE)
+CRON_FIELD_RE = re.compile(r"^[\d*\-/,]+$")
+DOW_NAMED = r"(?:mon|tue|wed|thu|fri|sat|sun)"
+DOW_FIELD_RE = re.compile(r"^(?:[\d*\-/,]+|" + DOW_NAMED + r"(?:-" + DOW_NAMED + r")?(?:/[\d]+)?)$", re.IGNORECASE)
+TRUE_STRINGS = frozenset(("1", "on", "t", "true", "y", "yes"))
+FALSE_STRINGS = frozenset(("0", "off", "f", "false", "n", "no"))
+_UNREADABLE = object()
+
+
+def _parse_every(value):
+    """Return (seconds, None) for a duration or (None, None) for cron."""
+    if not isinstance(value, str):
+        return None, "every must be a string"
+    text = value.strip()
+    if not text:
+        return None, "every must not be empty"
+    parts = text.split()
+    if len(parts) == 5:
+        if not all(CRON_FIELD_RE.match(p) for p in parts[:4]):
+            return None, "every cron fields must use digits and * - , /"
+        if not DOW_FIELD_RE.match(parts[4]):
+            return None, "every cron day-of-week field is invalid"
+        return None, None
+    match = EVERY_RE.match(text)
+    if not match or not any(match.groupdict().values()):
+        return None, "every must be Nh/Nm/Ns (for example 1h30m) or a 5-field cron"
+    total = sum(int(match.group(k) or 0) * m for k, m in (("hours", 3600), ("minutes", 60), ("seconds", 1)))
+    if total <= 0:
+        return None, "every must be greater than zero"
+    return total, None
+
+
+def _coerce_bool(value):
+    """Mirror the lax bool coercion QwenPaw's config model applies to enabled."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.lower()
+        if text in TRUE_STRINGS:
+            return True
+        if text in FALSE_STRINGS:
+            return False
+    return None
+
+
+def _coerce_timeout(value):
+    """Mirror the lax int coercion QwenPaw's config model applies to timeoutSeconds."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        if re.match(r"^[+-]?[\d_]+\.[0]+$", text):
+            return int(text.split(".", 1)[0])
+    return None
+
+
+def _parse_active_time(value):
+    """Return (hour, minute) the way QwenPaw parses activeHours, or None."""
+    try:
+        parts = value.strip().split(":")
+        hour = int(parts[0])
+        minute = int(parts[1]) if len(parts) > 1 else 0
+        time(hour, minute)
+    except (ValueError, IndexError, AttributeError):
+        return None
+    return hour, minute
+
+
+def _validate_heartbeat(heartbeat):
+    if not isinstance(heartbeat, dict):
+        return ["heartbeat must be an object"], []
+    problems = []
+    warnings = []
+    enabled = heartbeat.get("enabled", False)
+    if _coerce_bool(enabled) is not True:
+        problems.append("heartbeat.enabled is %r (default false); set it to true" % (enabled,))
+    _seconds, error = _parse_every(heartbeat.get("every", "6h"))
+    if error:
+        problems.append("heartbeat.every: %s" % error)
+    target = heartbeat.get("target", "main")
+    if not isinstance(target, str):
+        problems.append("heartbeat.target must be a string; got %r" % (target,))
+    elif target.strip().lower() not in TARGETS:
+        warnings.append("heartbeat.target is %r; QwenPaw only dispatches for last or inbox and falls back to main" % (target,))
+    timeout = heartbeat.get("timeoutSeconds", 300)
+    seconds = _coerce_timeout(timeout)
+    if seconds is None or not 1 <= seconds <= MAX_TIMEOUT_SECONDS:
+        problems.append("heartbeat.timeoutSeconds must be an integer in 1..%d; got %r" % (MAX_TIMEOUT_SECONDS, timeout))
+    active = heartbeat.get("activeHours")
+    if active is not None:
+        if not isinstance(active, dict):
+            problems.append("heartbeat.activeHours must be an object or null")
+        else:
+            for key, default in (("start", "08:00"), ("end", "22:00")):
+                value = active.get(key, default)
+                if not isinstance(value, str):
+                    problems.append("heartbeat.activeHours.%s must be a string; got %r" % (key, value))
+                elif _parse_active_time(value) is None:
+                    warnings.append("heartbeat.activeHours.%s is %r; QwenPaw cannot parse it and ignores the active-hours window" % (key, value))
+    return problems, warnings
+
+
+def _read_json(path, problems):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError) as exc:
+        problems.append("cannot read %s: %s" % (path, exc))
+        return _UNREADABLE
+
+
+def check_heartbeat(working_dir, agent_id, environ=None):
+    """Return (problems, info) for one agent's heartbeat configuration."""
+    env = os.environ if environ is None else environ
+    root = os.path.expanduser(working_dir)
+    workspace = os.path.join(root, "workspaces", agent_id)
+    filename = env.get("QWENPAW_HEARTBEAT_FILE", "HEARTBEAT.md")
+    heartbeat_file = os.path.join(workspace, filename)
+    agent_json = os.path.join(workspace, "agent.json")
+    problems = []
+    warnings = []
+    info = {"workspace": workspace, "heartbeat_file": heartbeat_file, "agent_json": agent_json, "heartbeat": None, "warnings": warnings}
+    if not os.path.isfile(heartbeat_file):
+        problems.append("%s not found; QwenPaw reads it from the agent workspace" % heartbeat_file)
+    else:
+        try:
+            with open(heartbeat_file, "r", encoding="utf-8") as handle:
+                if not handle.read().strip():
+                    problems.append("%s is empty; heartbeat is skipped" % heartbeat_file)
+        except OSError as exc:
+            problems.append("cannot read %s: %s" % (heartbeat_file, exc))
+    if not os.path.isfile(agent_json):
+        problems.append("%s not found" % agent_json)
+    else:
+        data = _read_json(agent_json, problems)
+        if data is not _UNREADABLE:
+            if isinstance(data, dict):
+                heartbeat = data.get("heartbeat")
+                info["heartbeat"] = heartbeat
+                if heartbeat is None:
+                    problems.append("%s has no heartbeat config" % agent_json)
+                else:
+                    heartbeat_problems, heartbeat_warnings = _validate_heartbeat(heartbeat)
+                    problems.extend(heartbeat_problems)
+                    warnings.extend(heartbeat_warnings)
+            else:
+                problems.append("%s must contain a JSON object" % agent_json)
+    legacy = os.path.join(root, "config.json")
+    if os.path.isfile(legacy):
+        data = _read_json(legacy, [])
+        agents = data.get("agents") if isinstance(data, dict) else None
+        defaults = agents.get("defaults") if isinstance(agents, dict) else None
+        if isinstance(defaults, dict) and defaults.get("heartbeat") is not None:
+            info["legacy_heartbeat"] = True
+    return problems, info
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Check whether a QwenPaw heartbeat configuration will run.")
+    parser.add_argument("--working-dir", default=os.path.join("~", ".qwenpaw"))
+    parser.add_argument("--agent-id", default="default")
+    args = parser.parse_args(argv)
+    problems, info = check_heartbeat(args.working_dir, args.agent_id)
+    print("Agent: %s\nWorkspace: %s\nHEARTBEAT.md: %s" % (args.agent_id, info["workspace"], info["heartbeat_file"]))
+    if info.get("legacy_heartbeat"):
+        print("Note: config.json agents.defaults.heartbeat is legacy; configure agent.json directly.")
+    if problems:
+        print("Heartbeat will NOT run:")
+        print("\n".join("- %s" % p for p in problems))
+        return 1
+    if info["warnings"]:
+        print("Warnings:")
+        print("\n".join("- %s" % w for w in info["warnings"]))
+    print("Heartbeat is enabled and the configuration is valid.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
