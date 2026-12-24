@@ -34,6 +34,19 @@ impl Fixture {
             .args(["--qoder", "/bin/true"]);
         command
     }
+    fn command_policy(&self) -> Command {
+        let mut command = self.command();
+        command.args([
+            "--provider",
+            "command",
+            "--check",
+            "/bin/true",
+            "--effect",
+            "block",
+        ]);
+        command
+    }
+
     fn config(&self) -> PathBuf {
         self.directory.path().join("aw.yaml")
     }
@@ -82,14 +95,8 @@ fn command_options_generate_policy_and_preserve_argument_boundaries() {
     let f = Fixture::new();
     let literal = "literal ; $(touch NEVER) $HOME";
     let output = f
-        .command()
+        .command_policy()
         .args([
-            "--provider",
-            "command",
-            "--check",
-            "/bin/true",
-            "--effect",
-            "block",
             "--reason-code",
             "parameter_match",
             "--",
@@ -128,17 +135,8 @@ fn command_reason_codes_match_in_both_config_formats() -> Result<(), Box<dyn std
             ("é", false),
         ] {
             let f = Fixture::new();
-            let mut init = f.command();
-            init.args([
-                "--provider",
-                "command",
-                "--check",
-                "/bin/true",
-                "--effect",
-                "block",
-            ])
-            .arg(format!("--reason-code={code}"))
-            .arg("--json");
+            let mut init = f.command_policy();
+            init.arg(format!("--reason-code={code}")).arg("--json");
             if short {
                 init.arg("--short");
             }
@@ -312,21 +310,15 @@ fn explicit_template_preserves_literal_variables_and_rejects_invalid_inputs() {
 #[test]
 fn native_or_unregistered_aw_initializes_without_package_database() {
     for existing in [false, true] {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
         let root = f.directory.path().canonicalize().unwrap();
-        let prefix = root.join("native-prefix");
+        f.prefix = root.join("native-prefix");
         if existing {
-            fs::create_dir(&prefix).unwrap();
+            fs::create_dir(&f.prefix).unwrap();
         }
         let state_home = root.join("empty-state-home");
-        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
-            .args(["config", "init", "--prefix"])
-            .arg(&prefix)
-            .arg("--config")
-            .arg(root.join("aw.yaml"))
-            .arg("--state-dir")
-            .arg(root.join("state"))
-            .args(["--qoder", "/bin/true"])
+        let output = f
+            .command()
             .env("XDG_STATE_HOME", &state_home)
             .output()
             .unwrap();
@@ -336,8 +328,8 @@ fn native_or_unregistered_aw_initializes_without_package_database() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(f.read()["spec"]["providers"], json!({}));
-        assert!(!prefix.join(".local-packages").exists());
-        assert!(!prefix.join(".local-install.lock").exists());
+        assert!(!f.prefix.join(".local-packages").exists());
+        assert!(!f.prefix.join(".local-install.lock").exists());
         assert!(!state_home.exists());
     }
 }

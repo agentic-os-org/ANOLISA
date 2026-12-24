@@ -233,15 +233,9 @@ fn serial_steps_share_the_original_event_deadline() {
         &binding,
         event(&binding, "tool.before", "observe"),
     );
-    let first = service
-        .client
-        .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-        .unwrap();
+    let first = service.call(invoke(&handle, "check")).unwrap();
     assert_eq!(first["status"], "ok");
-    let second = service
-        .client
-        .call(invoke(&handle, "second"), Instant::now() + TIMEOUT)
-        .unwrap();
+    let second = service.call(invoke(&handle, "second")).unwrap();
     assert_eq!(second["status"], "error");
     assert_eq!(second["effects"], json!([]));
     assert_eq!(second["failure_action"], "block");

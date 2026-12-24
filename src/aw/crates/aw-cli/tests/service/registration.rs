@@ -69,10 +69,7 @@ fn configured(fixture: &Fixture, adapter: &str) -> Value {
 }
 
 fn bindings(service: &Running) -> u64 {
-    service
-        .client
-        .call(Operation::Status, Instant::now() + TIMEOUT)
-        .unwrap()["bindings"]
+    service.call(Operation::Status).unwrap()["bindings"]
         .as_u64()
         .unwrap()
 }
@@ -227,10 +224,7 @@ fn registration(
     service: &Running,
     command: aw_service::RegistrationCommand,
 ) -> Result<Value, aw_service::Error> {
-    service.client.call(
-        Operation::Registration { command },
-        Instant::now() + TIMEOUT,
-    )
+    service.call(Operation::Registration { command })
 }
 
 #[test]
@@ -250,37 +244,25 @@ fn independent_release_drains_provider_descendants_before_reclaiming_capacity() 
     .unwrap();
     let task: Binding = serde_json::from_value(
         service
-            .client
-            .call(
-                Operation::OpenScope {
-                    parent_id: handle.binding.instance_id.clone(),
-                    pid: std::process::id(),
-                    cwd: fixture.0.to_str().unwrap().into(),
-                    environment: Default::default(),
-                },
-                Instant::now() + TIMEOUT,
-            )
+            .call(Operation::OpenScope {
+                parent_id: handle.binding.instance_id.clone(),
+                pid: std::process::id(),
+                cwd: fixture.0.to_str().unwrap().into(),
+                environment: Default::default(),
+            })
             .unwrap(),
     )
     .unwrap();
     service
-        .client
-        .call(
-            Operation::AcknowledgeScope {
-                instance_id: task.instance_id.clone(),
-            },
-            Instant::now() + TIMEOUT,
-        )
+        .call(Operation::AcknowledgeScope {
+            instance_id: task.instance_id.clone(),
+        })
         .unwrap();
     let mut value = event(&task, "tool.before", "descendant");
     value["agent"]["adapter"] = json!("qoder-sdk");
     let event = open(&service.client, &task, value);
     thread::scope(|scope| {
-        let invocation = scope.spawn(|| {
-            service
-                .client
-                .call(invoke(&event, "check"), Instant::now() + TIMEOUT)
-        });
+        let invocation = scope.spawn(|| service.call(invoke(&event, "check")));
         let deadline = Instant::now() + TIMEOUT;
         while !fixture.0.join("descendant-ready").exists() {
             assert!(Instant::now() < deadline);

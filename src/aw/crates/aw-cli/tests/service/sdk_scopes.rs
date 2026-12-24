@@ -90,22 +90,12 @@ fn host_owned_by(
     if let Operation::Bind { capabilities, .. } = &mut operation {
         capabilities.adapter = adapter.into();
     }
-    let parent: Binding = serde_json::from_value(
-        service
-            .client
-            .call(operation, Instant::now() + TIMEOUT)
-            .unwrap(),
-    )
-    .unwrap();
+    let parent: Binding = serde_json::from_value(service.call(operation).unwrap()).unwrap();
     service
-        .client
-        .call(
-            Operation::OwnInstance {
-                instance_id: parent.instance_id.clone(),
-                pid,
-            },
-            Instant::now() + TIMEOUT,
-        )
+        .call(Operation::OwnInstance {
+            instance_id: parent.instance_id.clone(),
+            pid,
+        })
         .unwrap();
     let binding = fixture.0.join("binding.json");
     fs::write(&binding, serde_json::to_vec(&json!({"adapter":adapter,"binding":parent,"socket":service.socket,"cwd":fixture.0,
@@ -180,22 +170,8 @@ fn sdk_scope_cli_corroborates_child_workers_and_rejects_unrelated_launchers() {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0]["environment"]["AW_SERVICE_MARKER"], "child-worker");
             }
-            service
-                .client
-                .call(
-                    Operation::ReleaseInstance {
-                        instance_id: parent.instance_id,
-                    },
-                    Instant::now() + TIMEOUT,
-                )
-                .unwrap();
-            assert_eq!(
-                service
-                    .client
-                    .call(Operation::Status, Instant::now() + TIMEOUT)
-                    .unwrap()["bindings"],
-                0
-            );
+            service.release(&parent);
+            assert_eq!(service.call(Operation::Status).unwrap()["bindings"], 0);
             fixture.assert_reaped();
         }
     }
@@ -350,19 +326,8 @@ fn sdk_scope_cli_isolates_context_and_rejects_failures_and_forwarded_handles() {
             assert_eq!(call["cwd"], task.to_str().unwrap());
             assert_eq!(call["environment"]["AW_SERVICE_MARKER"], "task-context");
         }
-        service
-            .client
-            .call(
-                Operation::ReleaseInstance {
-                    instance_id: parent.instance_id,
-                },
-                Instant::now() + TIMEOUT,
-            )
-            .unwrap();
-        let status = service
-            .client
-            .call(Operation::Status, Instant::now() + TIMEOUT)
-            .unwrap();
+        service.release(&parent);
+        let status = service.call(Operation::Status).unwrap();
         assert_eq!(status["bindings"], 0);
         assert_eq!(status["events"], 0);
         fixture.assert_reaped();
@@ -418,19 +383,8 @@ fn expired_sdk_handoff_can_close_without_reviving_callbacks() {
         assert!(cli(&binding, adapter, "close", &replacement, false)
             .status
             .success());
-        service
-            .client
-            .call(
-                Operation::ReleaseInstance {
-                    instance_id: parent.instance_id,
-                },
-                Instant::now() + TIMEOUT,
-            )
-            .unwrap();
-        let status = service
-            .client
-            .call(Operation::Status, Instant::now() + TIMEOUT)
-            .unwrap();
+        service.release(&parent);
+        let status = service.call(Operation::Status).unwrap();
         assert_eq!(status["bindings"], 0);
         assert_eq!(status["events"], 0);
         drop(service);

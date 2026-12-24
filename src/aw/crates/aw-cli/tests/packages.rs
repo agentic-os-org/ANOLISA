@@ -196,18 +196,7 @@ fn config_init_accepts_xdg_state_beside_payloads_under_the_prefix() {
         for parent in [config.parent().unwrap(), state.parent().unwrap()] {
             make_private_dir(parent);
         }
-        success(
-            f.command()
-                .args(["config", "init", "--prefix"])
-                .arg(&local)
-                .arg("--config")
-                .arg(&config)
-                .arg("--state-dir")
-                .arg(&state)
-                .args(["--qoder", "/bin/true"])
-                .output()
-                .unwrap(),
-        );
+        success(f.init_at(&local, &config, &state).output().unwrap());
         assert!(config.is_file());
         assert!(!state.exists(), "configuration must not start a runtime");
 
@@ -224,14 +213,7 @@ fn config_init_accepts_xdg_state_beside_payloads_under_the_prefix() {
         ] {
             let target = f.root.join(format!(".config/aw/aw2-{root}.yaml"));
             failure(
-                f.command()
-                    .args(["config", "init", "--prefix"])
-                    .arg(&local)
-                    .arg("--config")
-                    .arg(&target)
-                    .arg("--state-dir")
-                    .arg(local.join(root))
-                    .args(["--qoder", "/bin/true"])
+                f.init_at(&local, &target, &local.join(root))
                     .output()
                     .unwrap(),
             );
@@ -482,16 +464,19 @@ fn unified_config_validate_keeps_relative_paths_and_policy_update_validation() {
 
 #[test]
 fn package_help_uses_the_unified_frontend_name() {
+    let help = |args: &[&str]| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_aw"))
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
     for (args, usage) in [
         (vec!["install", "--help"], "Usage: aw install"),
         (vec!["config", "init", "--help"], "Usage: aw config init"),
     ] {
-        let output = success(
-            Command::new(env!("CARGO_BIN_EXE_aw"))
-                .args(&args)
-                .output()
-                .unwrap(),
-        );
+        let output = help(&args);
         assert!(output.contains(usage));
         assert!(output.contains("--prefix <ABS_DIR>"));
         if args[0] == "install" {
@@ -502,30 +487,15 @@ fn package_help_uses_the_unified_frontend_name() {
         }
         assert!(!output.contains("aw-package"));
     }
-    let output = success(
-        Command::new(env!("CARGO_BIN_EXE_aw"))
-            .args(["config", "--help"])
-            .output()
-            .unwrap(),
-    );
+    let output = help(&["config", "--help"]);
     assert!(output.contains("Usage: aw config <COMMAND>"));
     assert!(output.contains("init"));
     assert!(output.contains("validate"));
     assert!(!output.contains("aw-package"));
-    let output = success(
-        Command::new(env!("CARGO_BIN_EXE_aw"))
-            .args(["config", "validate", "--help"])
-            .output()
-            .unwrap(),
-    );
+    let output = help(&["config", "validate", "--help"]);
     assert!(output.contains("--config <FILE>"));
     assert!(output.contains("--against <BASELINE_FILE>"));
-    let output = success(
-        Command::new(env!("CARGO_BIN_EXE_aw"))
-            .arg("--help")
-            .output()
-            .unwrap(),
-    );
+    let output = help(&["--help"]);
     assert!(output.contains("Install a local Provider extension"));
     assert!(output.contains("Provider bundles with package.json"));
 }
@@ -548,16 +518,7 @@ fn config_init_reports_prefix_overlap_before_parent_io() {
             } else {
                 f.state.clone()
             };
-            let mut command = f.command();
-            command
-                .args(["config", "init", "--prefix"])
-                .arg(&f.prefix)
-                .arg("--config")
-                .arg(&config)
-                .arg("--state-dir")
-                .arg(&state)
-                .args(["--qoder", "/bin/true"]);
-            let output = support::invoke(&command);
+            let output = support::invoke(&f.init_at(&f.prefix, &config, &state));
             if destination != "outside" {
                 assert_eq!(output.status.code(), Some(1));
                 assert!(output.stdout.is_empty());

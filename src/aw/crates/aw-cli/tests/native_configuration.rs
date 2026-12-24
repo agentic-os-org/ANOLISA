@@ -3,7 +3,7 @@
 use aw_adapter::configuration::{NativeConfiguration, NativeLoad};
 use aw_config::{
     native::{NativeSource, SourceKind},
-    Validator,
+    Configuration, Validator,
 };
 use aw_core::admission::AdapterCapabilities;
 use aw_host::{FailureAction, Host, ProcessContext, StepOutput};
@@ -62,6 +62,13 @@ impl Fixture {
         document
     }
 
+    fn read_config(&self) -> Configuration {
+        Validator::new()
+            .unwrap()
+            .parse(&fs::read(&self.aw).unwrap())
+            .unwrap()
+    }
+
     fn snapshot(&self) -> Vec<(PathBuf, Vec<u8>, u64)> {
         ["user", "project", "local"]
             .into_iter()
@@ -93,6 +100,13 @@ impl Fixture {
 
 // The fixture native framework owns merge order, relative path interpretation,
 // credentials, Hook order and native errors. The AW layer never copies its fields.
+fn parse_document(document: &Value) -> Configuration {
+    Validator::new()
+        .unwrap()
+        .parse(&serde_json::to_vec(document).unwrap())
+        .unwrap()
+}
+
 fn native_loader(sources: &[NativeSource]) -> Result<NativeLoad<Value>, String> {
     Ok(NativeLoad {
         value: native_load(sources)?,
@@ -171,8 +185,7 @@ fn original_native_loader_and_host_preserve_sources_and_enforce_only_admitted_sc
         json!({"id":"argv","kind":"argument","scope":"process","reference":"--model"}),
         json!({"id":"future","kind":"discovery","scope":"future","reference":"native-defaults"}),
     ]);
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let config = Validator::new().unwrap().parse(&bytes).unwrap();
+    let config = parse_document(&document);
     let baseline = native_load(&config.native_sources("qoder").unwrap()).unwrap();
     let loaded = NativeConfiguration::new(&config, "qoder")
         .unwrap()
@@ -242,10 +255,7 @@ fn native_errors_and_covered_provider_failures_never_become_uncovered_success() 
     let mut document = fixture.document();
     document["spec"]["providers"]["same"]["transport"]["argv"] =
         json!(["/bin/sh", "-c", "cat >/dev/null; exit 23"]);
-    let config = Validator::new()
-        .unwrap()
-        .parse(&serde_json::to_vec(&document).unwrap())
-        .unwrap();
+    let config = parse_document(&document);
     let loaded = NativeConfiguration::new(&config, "qoder")
         .unwrap()
         .load(native_loader)
@@ -284,10 +294,7 @@ fn native_errors_and_covered_provider_failures_never_become_uncovered_success() 
 #[test]
 fn native_live_handle_retains_updates_without_mutating_admitted_policy() {
     let fixture = Fixture::new();
-    let config = Validator::new()
-        .unwrap()
-        .parse(&fs::read(&fixture.aw).unwrap())
-        .unwrap();
+    let config = fixture.read_config();
     // This loader returns a live reader, as a watcher-backed native loader would.
     let loaded = NativeConfiguration::new(&config, "qoder")
         .unwrap()
@@ -334,16 +341,10 @@ fn editor_conflicts_invalid_candidates_and_stale_saves_preserve_native_files() {
     editor.save().unwrap();
     stale.remove_native_source("qoder", "local").unwrap();
     assert!(stale.save().is_err());
-    let current = Validator::new()
-        .unwrap()
-        .parse(&fs::read(&fixture.aw).unwrap())
-        .unwrap();
+    let current = fixture.read_config();
     let mut candidate = fixture.document();
     candidate["spec"]["agents"]["qoder"]["native_config"]["sources"] = json!([]);
-    let next = Validator::new()
-        .unwrap()
-        .parse(&serde_json::to_vec(&candidate).unwrap())
-        .unwrap();
+    let next = parse_document(&candidate);
     assert!(current.validate_policy_update(&next).is_err());
     assert_eq!(snapshot, fixture.snapshot());
 }
@@ -385,10 +386,7 @@ fn cli_records_and_removes_only_descriptors_and_reports_no_runtime_claims() {
     for id in ["user", "project", "local"] {
         assert!(run("remove-native-source", &["--id", id]).status.success());
     }
-    let config = Validator::new()
-        .unwrap()
-        .parse(&fs::read(&fixture.aw).unwrap())
-        .unwrap();
+    let config = fixture.read_config();
     assert!(config.as_value()["spec"]["agents"]["qoder"]
         .get("native_config")
         .is_none());
@@ -406,10 +404,7 @@ fn native_loader_receives_original_context_and_runs_once_with_or_without_descrip
         json!({"id":"env","kind":"environment","scope":"process","reference":"NATIVE_MODEL"}),
         json!({"id":"argv","kind":"argument","scope":"process","reference":"--model"}),
     ]);
-    let config = Validator::new()
-        .unwrap()
-        .parse(&serde_json::to_vec(&document).unwrap())
-        .unwrap();
+    let config = parse_document(&document);
     let environment = BTreeMap::from([("NATIVE_MODEL", "private-environment-value")]);
     for argv in [vec![], vec!["--model", "private-argument-value"]] {
         let expected = native_load_with(
@@ -455,10 +450,7 @@ fn native_loader_receives_original_context_and_runs_once_with_or_without_descrip
         .as_object_mut()
         .unwrap()
         .remove("native_config");
-    let config = Validator::new()
-        .unwrap()
-        .parse(&serde_json::to_vec(&document).unwrap())
-        .unwrap();
+    let config = parse_document(&document);
     let loaded = NativeConfiguration::new(&config, "qoder")
         .unwrap()
         .load(|sources| {

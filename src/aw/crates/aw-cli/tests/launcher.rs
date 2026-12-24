@@ -75,12 +75,8 @@ fn hermes_install_rejects_configured_entrypoints_before_probing_or_writing() {
         let mut document = fixture.document();
         document["spec"]["agents"] = json!({"hermes":{"adapter":"hermes","argv":argv}});
         fixture.save(&document);
-        let mut command = fixture.command();
-        command
-            .args(["connect", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "hermes", "--native-profile"])
-            .arg(&profile);
+        let mut command = fixture.agent_command("connect", "hermes");
+        command.arg("--native-profile").arg(&profile);
         let output = fixture.run(command);
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -199,8 +195,7 @@ fn native_bytes_exit_two_signals_and_existing_settings_survive_the_bridge() {
 #[test]
 fn structured_before_and_after_outputs_and_agent_exit_status_are_preserved() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     document["spec"]["providers"]["policy"]["include_process_identity"] = json!(true);
     let service = Service::start(&fixture, &document);
     let allowed =
@@ -247,8 +242,7 @@ fn structured_before_and_after_outputs_and_agent_exit_status_are_preserved() {
 #[test]
 fn native_query_separator_keeps_generated_hooks_and_literal_query() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let document = fixture.with_provider();
     let service = Service::start(&fixture, &document);
     let query = ["--cwd", "/literal", "-dw", "--settings=literal", LITERAL];
     let native: Vec<_> = ["-p", "--run-id", "separator", "--"]
@@ -325,8 +319,7 @@ fn native_commands_use_verified_directory_and_callback_environment() {
 #[test]
 fn validated_integral_float_budgets_launch_before_and_after_hooks() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     document["spec"]["execution"]["default_event_budget_ms"] = json!(5000.0);
     document["spec"]["events"]["tool.after"]["budget_ms"] = json!(4500.0);
     let service = Service::start(&fixture, &document);
@@ -382,8 +375,7 @@ fn fake_host_can_schedule_generated_steps_in_parallel_or_serially() {
 #[test]
 fn qoder_resume_requires_an_explicit_session_id() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let document = fixture.with_provider();
     let service = Service::start(&fixture, &document);
     for native in [
         &["--resume"][..],
@@ -414,8 +406,7 @@ fn qoder_resume_requires_an_explicit_session_id() {
 #[test]
 fn unsafe_native_launch_options_and_disabled_hooks_are_rejected_before_binding() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let document = fixture.with_provider();
     let service = Service::start(&fixture, &document);
     for native in [
         vec!["--settings=override.json"],
@@ -469,8 +460,7 @@ fn unsafe_native_launch_options_and_disabled_hooks_are_rejected_before_binding()
 #[test]
 fn two_agent_instances_release_independently_and_leave_the_daemon_running() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let document = fixture.with_provider();
     let service = Service::start(&fixture, &document);
     let pid = service.status()["pid"].clone();
     let first = Process::spawn(
@@ -502,8 +492,7 @@ fn two_agent_instances_release_independently_and_leave_the_daemon_running() {
 fn terminating_during_preparation_cancels_only_that_binding() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGKILL] {
         let fixture = Fixture::new();
-        let mut document = fixture.document();
-        fixture.provider(&mut document);
+        let document = fixture.with_provider();
         let service = Service::start(&fixture, &document);
         let mut command = fixture.launch(&[], None);
         command.env("FAKE_PREPARE_BLOCK", "1");
@@ -547,8 +536,7 @@ fn terminating_during_preparation_cancels_only_that_binding() {
 fn byte_environment_reaches_agent_native_hooks_and_structured_providers() {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     fixture.native(&mut document, "raw", "observe");
     let service = Service::start(&fixture, &document);
     let mut command = fixture.launch(&[], None);

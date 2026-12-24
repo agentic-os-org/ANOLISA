@@ -5,28 +5,39 @@
 mod support;
 
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 use support::Fixture;
+
+fn qoder_settings(fixture: &Fixture) -> PathBuf {
+    let profile = fixture.root.join("home/.qoder");
+    fs::create_dir(&profile).unwrap();
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+    profile.join("settings.json")
+}
+
+fn setup_command(fixture: &Fixture, config: &Path, agent: &str, directory: &Path) -> Command {
+    let mut command = fixture.command();
+    command
+        .args(["instance", "setup", "--config"])
+        .arg(config)
+        .args(["--agent", agent, "--directory"])
+        .arg(directory);
+    command
+}
 
 #[test]
 fn qoder_setup_keeps_a_referenced_descriptor_until_removal() {
     let fixture = Fixture::new();
     fixture.save(&fixture.document());
-    let profile = fixture.root.join("home/.qoder");
-    fs::create_dir(&profile).unwrap();
-    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
-    let settings = profile.join("settings.json");
+    let settings = qoder_settings(&fixture);
     let startup = fixture.root.join("startup \"quoted\"");
     let descriptor = startup.join("aw-native-bootstrap.json");
-    let setup = || {
-        let mut command = fixture.command();
-        command
-            .args(["instance", "setup", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "qoder", "--directory"])
-            .arg(&startup);
-        command
-    };
+    let setup = || setup_command(&fixture, &fixture.root.join("aw.json"), "qoder", &startup);
     let remove = || {
         let mut command = setup();
         command.arg("--remove");
@@ -77,10 +88,7 @@ fn qoder_setup_keeps_a_referenced_descriptor_until_removal() {
 #[test]
 fn qoder_setup_rejects_a_new_policy_when_hooks_still_reference_a_missing_descriptor() {
     let fixture = Fixture::new();
-    let profile = fixture.root.join("home/.qoder");
-    fs::create_dir(&profile).unwrap();
-    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
-    let settings = profile.join("settings.json");
+    let settings = qoder_settings(&fixture);
     let startup = fixture.root.join("startup");
     let descriptor = startup.join("aw-native-bootstrap.json");
     let setup = |name: &str| {
@@ -88,13 +96,7 @@ fn qoder_setup_rejects_a_new_policy_when_hooks_still_reference_a_missing_descrip
         let mut document = fixture.document();
         document["spec"]["daemon"]["state_dir"] = json!(config.with_extension("state"));
         fs::write(&config, document.to_string()).unwrap();
-        let mut command = fixture.command();
-        command
-            .args(["instance", "setup", "--config"])
-            .arg(config)
-            .args(["--agent", "qoder", "--directory"])
-            .arg(&startup);
-        command
+        setup_command(&fixture, &config, "qoder", &startup)
     };
     fixture.successful(setup("first.yaml"));
     let original = fs::read(&settings).unwrap();
@@ -119,15 +121,7 @@ fn python_setup_is_explicit_private_and_preserves_existing_startup() {
     fs::set_permissions(&site, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(environment.join("pyvenv.cfg"), "home = /fixture/python\n").unwrap();
     fs::write(site.join("sitecustomize.py"), "USER_STARTUP = True\n").unwrap();
-    let setup = || {
-        let mut command = fixture.command();
-        command
-            .args(["instance", "setup", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "native", "--directory"])
-            .arg(&site);
-        command
-    };
+    let setup = || setup_command(&fixture, &fixture.root.join("aw.json"), "native", &site);
     let receipt = fixture.successful(setup());
     assert_eq!(receipt["environment"].as_object().unwrap().len(), 1);
     assert_eq!(receipt["files"].as_array().unwrap().len(), 3);
@@ -171,12 +165,13 @@ fn node_setup_quotes_preload_paths_and_keeps_native_settings() {
     fs::write(&settings, "{\"user\":true}\n").unwrap();
     let state = fixture.root.join("native-state");
     fs::create_dir(&state).unwrap();
-    let mut command = fixture.command();
+    let mut command = setup_command(
+        &fixture,
+        &fixture.root.join("aw.json"),
+        "native",
+        &fixture.root.join("startup space"),
+    );
     command
-        .args(["instance", "setup", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "native", "--directory"])
-        .arg(fixture.root.join("startup space"))
         .arg("--native-settings")
         .arg(&settings)
         .arg("--native-state-dir")

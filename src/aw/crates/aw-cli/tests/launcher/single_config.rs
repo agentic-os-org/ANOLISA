@@ -54,12 +54,7 @@ fn configured_shutdown_grace_reaches_the_foreground_launcher() {
 }
 
 fn update(fixture: &Fixture) -> Output {
-    let mut command = fixture.command();
-    command
-        .args(["update", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qoder"]);
-    fixture.run(command)
+    fixture.run(fixture.agent_command("update", "qoder"))
 }
 
 fn denial(document: &mut Value, label: &str) {

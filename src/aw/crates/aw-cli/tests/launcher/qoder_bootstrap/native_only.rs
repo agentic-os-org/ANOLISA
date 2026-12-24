@@ -7,8 +7,7 @@ use std::fs;
 fn offline(required: bool) -> Fixture {
     let fixture = Fixture::new();
     prepare(&fixture);
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     let events = &mut document["spec"]["events"];
     events.as_object_mut().unwrap().remove("tool.before");
     events["tool.after"]["required"] = json!(required);

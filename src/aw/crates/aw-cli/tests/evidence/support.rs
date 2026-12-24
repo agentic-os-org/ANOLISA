@@ -128,6 +128,14 @@ impl Source {
         }
     }
 
+    pub fn start_bound(&self, fixture: &Fixture) -> (common::Running, Binding) {
+        let mut document = fixture.document();
+        self.configure(&mut document);
+        let service = common::Running::start(fixture, &document);
+        let binding = fixture.bind(&service.client);
+        (service, binding)
+    }
+
     pub fn configure(&self, document: &mut Value) {
         document["spec"]["agents"]["target"]["evidence"] = json!({
             "source_id":"fixture", "endpoint":self.endpoint,
