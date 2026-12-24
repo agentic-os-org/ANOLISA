@@ -66,7 +66,10 @@ does not start a task with such a config, and cleanup logs an error and keeps
 `openclaw.json`, `openclaw.json.last-good` and `openclaw.json.bak` as they are.
 It also runs the script against the active OpenClaw config path before each
 task; if the script fails for another reason, the log shows a warning and the
-task continues without the ClawEval defaults.
+task continues without the ClawEval defaults. When `OPENCLAW_CONFIG` is set,
+both `ce-runner run` (including multimodal gateway requests) and
+`ce-runner batch` expand `~`, trim whitespace, read the file as UTF-8, and fall
+back to `~/.openclaw/openclaw.json` when the variable is blank.
 
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,

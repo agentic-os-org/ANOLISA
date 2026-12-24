@@ -32,9 +32,20 @@ from typing import Any
 import httpx
 
 from ._common import (OPENCLAW_CONFIG, SESSIONS_DIR, _agent_sessions_dir,
-                       load_task_yaml, log)
+                       _resolve_openclaw_config_path, load_task_yaml, log)
 from .session_files import SessionSnapshot
 from . import session_order
+
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+
+
+def _resolve_agent_openclaw_config() -> str:
+    """Resolve the active OpenClaw config path for multimodal gateway calls."""
+    if OPENCLAW_CONFIG is not None and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        override = str(os.fspath(OPENCLAW_CONFIG)).strip()
+        if override:
+            return os.path.expanduser(override)
+    return _resolve_openclaw_config_path()
 
 
 # ── Last-error reporting (per-thread) ────────────────────────────────────────
@@ -124,7 +135,7 @@ def _run_first_turn_via_api(text: str,
 
     Returns the session file path or empty string on failure.
     """
-    with open(OPENCLAW_CONFIG) as f:
+    with open(_resolve_agent_openclaw_config(), encoding="utf-8") as f:
         oc_config = json.load(f)
 
     gateway_port = oc_config["gateway"]["port"]

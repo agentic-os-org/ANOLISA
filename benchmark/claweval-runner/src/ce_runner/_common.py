@@ -68,9 +68,9 @@ DEFAULT_AGENT_TIMEOUT_S = 600
 
 def _default_openclaw_config() -> str:
     """Resolve openclaw config path: env var > ~/.openclaw/openclaw.json."""
-    env = os.environ.get("OPENCLAW_CONFIG")
+    env = os.environ.get("OPENCLAW_CONFIG", "").strip()
     if env:
-        return env
+        return os.path.expanduser(env)
     return str(Path.home() / ".openclaw" / "openclaw.json")
 
 
@@ -84,12 +84,11 @@ def _default_sessions_dir() -> str:
 
 def _resolve_openclaw_config_path() -> str:
     """Resolve OpenClaw config path dynamically: override > env > ~/.openclaw."""
-    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
-    env = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env:
-        return os.path.expanduser(env)
-    return str(Path.home() / ".openclaw" / "openclaw.json")
+    if OPENCLAW_CONFIG is not None and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        override = str(os.fspath(OPENCLAW_CONFIG)).strip()
+        if override:
+            return os.path.expanduser(override)
+    return _default_openclaw_config()
 
 
 OPENCLAW_CONFIG = _default_openclaw_config()
@@ -238,8 +237,9 @@ def init_config_defaults(config_path: str | Path | None = None):
     if not os.path.exists(script):
         log(f"[WARNING] Config init script not found: {script}")
         return
-    if config_path is not None and str(os.fspath(config_path)).strip():
-        target = os.path.expanduser(os.fspath(config_path))
+    raw_target = str(os.fspath(config_path)).strip() if config_path is not None else ""
+    if raw_target:
+        target = os.path.expanduser(raw_target)
     else:
         target = _resolve_openclaw_config_path()
     result = subprocess.run(
