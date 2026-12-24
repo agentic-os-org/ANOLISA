@@ -278,6 +278,11 @@ reads UTF-8 (with optional BOM) and rejects directories, and exact names must
 be single directory names whose resolved task directory and `task.yaml` stay
 within `--tasks-dir` (no path separators, `.`/`..`, or symlink escapes).
 
+To look up a position for `ce-runner batch --range N-N`, run
+`python scripts/task_index_map.py` with the same task directory and prefix.
+Both commands skip entries whose directory or `task.yaml` resolves outside
+the task tree. Use `--dry-run` to preview additional tag or name filters.
+
 Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
 must be positive integers. `--grade-parallel` accepts zero for automatic worker
 selection or a positive worker count. `--trace-prefix` must be a non-blank

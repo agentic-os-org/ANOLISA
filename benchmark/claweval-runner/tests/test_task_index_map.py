@@ -153,6 +153,42 @@ class TestScanTaskIndex:
             selected = discover_tasks(str(tmp_path), range_str=f"{index}-{index}")
             assert [Path(p).name for p in selected] == [task_id]
 
+    @pytest.mark.parametrize("prefix", [None, "T"])
+    @pytest.mark.parametrize("link_manifest", [False, True])
+    def test_linked_tasks_keep_batch_positions(
+        self, tmp_path: Path, prefix: str | None, link_manifest: bool
+    ) -> None:
+        from ce_runner.run_task import discover_tasks
+
+        tasks = tmp_path / "tasks"
+        tasks.mkdir()
+        _make_tasks(tasks, ["C01", "T02", "T04"])
+        # One shared task lives outside the tree, another under a nested folder.
+        nested = tasks / "fixtures"
+        nested.mkdir()
+        for source, name in [(tmp_path, "T01"), (nested, "T03")]:
+            _make_tasks(source, [name])
+            target = source / name
+            link = tasks / name
+            if link_manifest:
+                link.mkdir()
+                target, link = target / "task.yaml", link / "task.yaml"
+            try:
+                link.symlink_to(target, target_is_directory=not link_manifest)
+            except OSError as exc:
+                pytest.skip(f"symlinks unavailable: {exc}")
+
+        mapping = scan_task_index(tasks, prefix=prefix)
+        expected = ["T02", "T03", "T04"]
+        if prefix is None:
+            expected.insert(0, "C01")
+        assert mapping == list(enumerate(expected, start=1))
+        for index, name in mapping:
+            selected = discover_tasks(
+                str(tasks), prefix=prefix, range_str=f"{index}-{index}"
+            )
+            assert selected == [str(tasks / name)]
+
     def test_prefix_no_match(self, tmp_path):
         _make_tasks(tmp_path, ["T001_a"])
         assert scan_task_index(tmp_path, prefix="Z") == []
