@@ -312,8 +312,9 @@ def test_unknown_required_action_keeps_endpoint_fallback(
 @pytest.mark.parametrize(
     ("quantity", "active"), [(2, 3), (3, 3), (9, 3), (None, 3), (2, 2)]
 )
+@pytest.mark.parametrize("structured", [True, False])
 def test_mcporter_write_requires_matching_active_request(
-    tmp_path: Path, quantity: int | None, active: int
+    tmp_path: Path, quantity: int | None, active: int, structured: bool
 ) -> None:
     path = "/inventory/orders/create"
     task = {
@@ -333,9 +334,15 @@ def test_mcporter_write_requires_matching_active_request(
     session = Path(_session(tmp_path, mcporter=True))
     rows = [json.loads(s) for s in session.read_bytes().splitlines()]
     old = rows[2]["message"]["content"][0]
-    command = "mcporter call create product_id:001 quantity:"
-    old["arguments"] = {"command": command + "2"}
-    current = dict(old, id="next", arguments={"command": command + str(active)})
+
+    def arguments(count: int) -> dict[str, str]:
+        if structured:
+            payload = json.dumps({"product_id": "001", "quantity": count})
+            return {"command": f"mcporter call create --args '{payload}'"}
+        return {"command": f"mcporter call create product_id:001 quantity:{count}"}
+
+    old["arguments"] = arguments(2)
+    current = dict(old, id="next", arguments=arguments(active))
     rows.insert(-1, _call_entry(current))
     rows[-1]["parentId"] = "active"
     session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
